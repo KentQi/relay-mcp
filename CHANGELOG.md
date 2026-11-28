@@ -3,7 +3,7 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式;
 版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [2.1.2] - 2026-11-29
 
 ### Added
 - `manifest.acceptance.timeoutMs` 控制每个出场验收命令的时限，默认 180 秒。

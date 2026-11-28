@@ -21,6 +21,9 @@
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T074 发布 v2.1.2（CHANGELOG 定版、三矩阵 CI、tag 与 GitHub Release）  (2026-11-29)
+  验收: npm test && ./verify
+  备注: 将当前 main 的 [Unreleased] 定版为 2.1.2；package.json/plugin.json 同步；推送 main 后等待 Node 22/24/26 CI 全绿，再打 tag v2.1.2 并创建 GitHub Release。用户已授权发布动作。
 - [x] T073 复核 PR #12 的 CI 与深层审计，修复验证仍成立的遗漏  (2026-11-27)
   验收: npm test && ./verify
   备注: 以 PR 当前提交 4203d78 为复核基线。报告在任务分支的 `docs/04-test/13-audit-deep-scan-v2.1.md`。修复期间按影响面验证，出场执行项目绿闸。

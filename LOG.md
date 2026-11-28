@@ -1,5 +1,11 @@
 # 会话日志(最新在上)
 
+## 2026-11-29 00:31 | model=hungerg-release-v2.1.2 | task=T074 完成
+- 摘要: T074 完成 v2.1.2 定版与发布前验证：package.json/plugin.json/CHANGELOG 同步为 2.1.2，31 套测试、全量 R 系列、插件校验和打包 dry-run 均通过。按用户授权，出场后推送 main，待 Node 22/24/26 CI 全绿再创建 v2.1.2 tag 与 GitHub Release。
+- 事实(v2): mode=single | 文件 3 | ± +3/-3 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 11·WARN 1·ERROR 0 | 耗时: 96s
+- 负结果: T055–T057 的 R9 WARN 是 DECISIONS 已批准的历史缺口，不回填或伪造完成证据。
+- 负结果: 发布 tag 必须打在 main 三矩阵 CI 全绿后的提交上，不能先打 tag 再等 CI。
+
 ## 2026-11-28 02:05 | model=codex-audit-followup-final | task=维护
 - 摘要: T073 最终续作已合并：PR #12 终稿代码 dfe39d1，GitHub merge commit 738240c，Node 22/24/26 两事件矩阵 6 个 CI job 全绿；本地在合并后的 main 上 npm test 31 套全绿（0 失败），双根 verify 为 controlRoot PASS 9/WARN 1/ERROR 0、executionRoot PASS 4/WARN 0/ERROR 0，插件校验 0 fatal，npm pack dry-run 56 文件，git diff --check 通过。MAX 审计确认项已全部落地并有行为回归；T055–T057 仍按 DECISIONS 有意保留 R9 WARN。T073 既有完成证据不改写，本次以维护出场记录后续修复、PR 合并与最终验证。
 - 事实(v2): mode=single | 文件 0 | ± +0/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 10·WARN 1·ERROR 0 | 耗时: 113s
