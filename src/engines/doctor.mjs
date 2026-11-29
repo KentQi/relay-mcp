@@ -69,16 +69,19 @@ const checkCompletionConsistency = async (root) => {
   const log = await readText(join(root, 'LOG.md'));
   if (tasks == null) return warn('D8', '完成状态', 'TASKS.md 缺失', '先 relay_init/onboard 建立任务队列');
   const doneIds = completedTaskIds(tasks);
-  const { completed, archived, archiveUnreadable } = await collectCompletionEvidence(root, log);
+  const { completed, archived, corrections, invalidCorrections, archiveUnreadable } = await collectCompletionEvidence(root, log);
   const issues = [];
   if (archiveUnreadable) issues.push('无法完整读取 LOG-* 归档证据');
+  if (invalidCorrections.length) {
+    issues.push(`归档中的历史校正条目无效:${invalidCorrections.map((c) => `${c.id}(${c.reason})`).join('; ')}`);
+  }
   const dangling = [];
   for (const line of stripProtocolCommentsKeepLines(log).split('\n')) {
     const pointer = line.match(LOG_ARCHIVE_POINTER_RE);
     if (pointer && await findArchiveBoundary(root, [line]) < 0) dangling.push(pointer[1]);
   }
   if (dangling.length) issues.push(`归档指针未被承认:${dangling.join('; ')}`);
-  const missing = doneIds.filter((id) => !completed.has(id) && !archived.has(id));
+  const missing = doneIds.filter((id) => !completed.has(id) && !archived.has(id) && !corrections.has(id));
   const { registry } = await readWorktreeRegistryState(root);
   const regMissing = registry.worktrees.filter((w) => w.controlCommitted === true && !doneIds.includes(w.task));
   const unsealed = registry.worktrees.filter((w) => w.status === 'active' && doneIds.includes(w.task)
@@ -90,7 +93,8 @@ const checkCompletionConsistency = async (root) => {
     return warn('D8', '完成状态', issues.join('; '), '让归档指针指向真实存在且非空的 docs/archive/LOG-*.md;旧式非 LOG 指针不会被承认,运行 relay_archive_log {confirm:true} 会新建 LOG-*.md 并改指它。补齐 LOG/归档完成条目或修正 TASKS 状态;证据不得删除,只可回填');
   }
   const archiveNote = archived.size ? `,${archived.size} 个任务号来自归档` : '';
-  return ok('D8', '完成状态', `TASKS [x] ${doneIds.length} 条与 LOG${archived.size ? '+归档' : ''} 完成条目一致${archiveNote}`);
+  const correctionNote = corrections.size ? `,${corrections.size} 个任务号来自已批准历史校正` : '';
+  return ok('D8', '完成状态', `TASKS [x] ${doneIds.length} 条与 LOG${archived.size ? '+归档' : ''} 完成证据一致${archiveNote}${correctionNote}`);
 };
 
 // D9 白名单命令落点:acceptance.commands 里的路径型首 token 不得指向仓库外

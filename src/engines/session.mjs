@@ -519,7 +519,7 @@ const interruptedCompletion = async (root, task) => {
   const liveLog = await readFileSafe(join(root, 'LOG.md'), null, { onlyMissing: true });
   if (liveLog == null) return false;
   const evidence = await collectCompletionEvidence(root, liveLog);
-  return !evidence.archiveUnreadable && !evidence.completed.has(task) && !evidence.archived.has(task);
+  return !evidence.archiveUnreadable && !evidence.completed.has(task) && !evidence.archived.has(task) && !evidence.corrections.has(task);
 };
 
 const text = (s) => (Array.isArray(s) ? s.join('\n') : s);

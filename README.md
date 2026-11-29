@@ -102,6 +102,15 @@ node scripts/smoke-plugin.mjs           # 51 断言：合规 + 真实 initialize
 
 **事实底账（R10）**由引擎在出场时写入，` || ` 分隔机检段与验收、verify 汇总和耗时。受管模式用注册表的 `baseSha` 和同一 LOG 条目唯一的 `worktree` 成对 SHA 重算文件数与增删行数。分支应包含该提交，合并并删除分支后可用当前 Git 历史验证。单根模式按修改 LOG 的完成提交及其父代对账文件数。缺少独立证据、证据不唯一或只有 v1 事实行时，R10 报 WARN。机检字段不符时报 ERROR。`manifest.facts.since` 限定日期范围，旧历史只有在引入提交是 `manifest.facts.baselineSha` 的祖先时才豁免；提交时间与标题时间不作为信任锚。
 
+### 历史校正证据（人工批准的历史回填）
+
+旧版本引擎一次只能记一个完成任务，多任务交付会缺逐任务完成条目。补这种缺口时不手写普通完成条目（那与引擎产物不可区分），而是写成独立证据类型：
+
+- 归档 `docs/archive/LOG-*.md` 中标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`；
+- `DECISIONS.md` 追加一条标题以 `(T###)` 结尾、状态「现行」的批准条目，含 `- 历史校正批准: T001,T002 | 依据: <sha>;<证据> | 决定: …`。
+
+R9 与 doctor D8 只认这类校正：形状非法或未批准 → ERROR；校正被删除 → ERROR（不再回落成不阻断的 WARN）。校正标题不匹配完成语义，因此不进入 R10/R7 的对账窗口，也不写事实行/worktree 行。
+
 ### 任务级 worktree
 
 启用 worktree 的项目中，`relay_claim` 返回两个根目录：

@@ -28,6 +28,8 @@ relay-mcp 把交接状态写进仓库文件(START / SPEC / DECISIONS / TASKS / L
 5. **出场**:`relay_session_end {root, model, summary, done_task?, done_tasks?, next?}` → 绿闸 + 可执行验收都通过才提交;失败不写 TASKS/LOG、不提交、保留认领锁。一次交付多个任务用 `done_tasks: ["T055","T056"]`(仅单根):每个任务各得独立 LOG 完成条目与 `[x]`,否则 D8/R9 不认。
 6. **交接**:LOG 记录负结果与下一步;下一个会话从简报恢复,而不是从聊天记录恢复。
 
+**历史校正(人工批准的历史回填)**:任务在旧版本引擎里已交付、但没有逐任务完成条目时,不手写普通完成条目,而是写成独立证据类型——归档 `docs/archive/LOG-*.md` 里标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`,并由 DECISIONS 里状态「现行」、标题以 `(T###)` 结尾的条目批准。R9/D8 只认这种校正:形状非法或未批准 → ERROR,校正被删 → ERROR。它不匹配 `DONE_TASK_RE`,因此不进入 R7/R10 的完成语义。
+
 ## 工具速查
 
 | 场景 | 工具 |

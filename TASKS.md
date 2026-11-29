@@ -21,6 +21,9 @@
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T075 清零 T055–T057 历史证据 WARN：新增可机检的「历史校正」证据类型  (2026-11-29)
+  验收: test:scripts/smoke-history-correction.mjs
+  备注: 按用户明确批准与 T046/T061 先例，把 T055–T057 的历史完成证据写成可与引擎完成条目区分的「历史校正」记录（task=T### 历史校正 + 批准锚点），由 R9/D8 机检强制校验：格式非法或未批准即 ERROR，删除校正即 ERROR（不再回落 WARN）。同步契约/模板/技能文档，新增负向测试套件并接入 npm test。不写事实行/worktree 行，不改 T061 原文，不打新 tag/Release。
 - [x] T074 发布 v2.1.2（CHANGELOG 定版、三矩阵 CI、tag 与 GitHub Release）  (2026-11-29)
   验收: npm test && ./verify
   备注: 将当前 main 的 [Unreleased] 定版为 2.1.2；package.json/plugin.json 同步；推送 main 后等待 Node 22/24/26 CI 全绿，再打 tag v2.1.2 并创建 GitHub Release。用户已授权发布动作。

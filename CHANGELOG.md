@@ -3,6 +3,19 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式;
 版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+- **历史校正证据类型（人工批准的历史回填）**:归档 `docs/archive/LOG-*.md` 里可用标题 `task=T### 历史校正` + `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>` 记录「代码已交付但旧引擎没留下逐任务完成条目」的历史事实,由 DECISIONS 里状态「现行」、标题以 `(T###)` 结尾的批准条目背书。校正标题不匹配 `DONE_TASK_RE`,不进入 R7/R10 的完成语义,也不冒充引擎写出的完成条目。
+
+### Fixed
+- **R9/D8 证据面**:除普通完成条目外,新增对「已批准历史校正」的识别;校正形状非法、缺批准锚点、锚点与条目不一致、指向不存在或已废弃的决定、同一任务重复校正 → R9 ERROR(阻断出场),不再被当成「完成」。
+- **移除 R9 的 T055–T057 硬编码例外**:该例外此前会让「校正被删除/改名」只报一条不阻断的 WARN(fail-open)。现在缺口一律 ERROR,历史事实改由可机检的校正证据承担。
+- **D8**:缺口计算纳入已批准历史校正,并在详情里注明来源;无效校正条目被点名报告。
+
+### 规模
+- `npm test` **32 套**(新增 `scripts/smoke-history-correction.mjs`,21 断言:有效校正、缺批准行、决定不存在/已废弃、evidence 不一致、model 缺后缀、重复校正、反向对账、删除/改名后 ERROR、校正不进入完成语义、真实仓库证据 commit 存在性)。
+
 ## [2.1.2] - 2026-11-29
 
 ### Added

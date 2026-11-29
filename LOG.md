@@ -1,5 +1,12 @@
 # 会话日志(最新在上)
 
+## 2026-11-29 12:55 | model=hungerg-history-correction | task=T075 完成
+- 摘要: T075 完成:清零 T055-T057 历史证据 WARN。新增可机检的第三类证据「历史校正」——归档 LOG-* 里的 task=T### 历史校正 条目(model 带 (历史校正) 后缀、正文恰有一条「- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>」),由 DECISIONS 里状态「现行」、标题以 (T###) 结尾的批准条目背书;R9/D8 只认形状合法且锚点一致的校正,非法/未批准/重复/指向不存在或已废弃的决定一律 ERROR。移除 R9 的 T055-T057 硬编码例外(删除或写错校正不再回落成不阻断的 WARN)。写入归档三条校正记录与 DECISIONS T075 批准锚点;新增 scripts/smoke-history-correction.mjs(21 断言)接入 npm test(32 套)。验证:npm test 32 套全绿,relay_verify full PASS 12 / WARN 0 / ERROR 0,doctor D8 OK 且 0 WARN,git diff --check 干净。
+- 事实(v2): mode=single | 文件 14 | ± +170/-29 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 12·WARN 0·ERROR 0 | 耗时: 97s
+- 负结果: 机器只能校验批准锚点与证据形状,不能证明人工批准本身;证据 commit 的存在性由校正任务自带的验收脚本核对,引擎不额外起 git 子进程(守 R-perf 预算)。
+- 负结果: 校正只写 docs/archive/LOG-*.md:写进 live LOG 会成为 R10 的最新完成目标并逼出假事实行(与 T006/T007 留下的负结果同型)。
+- 负结果: R9 的 T055-T057 硬编码例外是 fail-open:只要那行 DECISIONS 标题还在,回填被删或写错也只报不阻断的 WARN;必须靠机制而不是靠豁免来兜底。
+
 ## 2026-11-29 00:31 | model=hungerg-release-v2.1.2 | task=T074 完成
 - 摘要: T074 完成 v2.1.2 定版与发布前验证：package.json/plugin.json/CHANGELOG 同步为 2.1.2，31 套测试、全量 R 系列、插件校验和打包 dry-run 均通过。按用户授权，出场后推送 main，待 Node 22/24/26 CI 全绿再创建 v2.1.2 tag 与 GitHub Release。
 - 事实(v2): mode=single | 文件 3 | ± +3/-3 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 11·WARN 1·ERROR 0 | 耗时: 96s

@@ -1,7 +1,7 @@
 <!-- relay:generated v1 -->
 # relay-mcp — 规范入口(canonical)
 
-本文件由 relay-mcp 单源投影生成(2026-11-27);CLAUDE.md 与 GEMINI.md 只是它的指针副本。
+本文件由 relay-mcp 单源投影生成(2026-11-29);CLAUDE.md 与 GEMINI.md 只是它的指针副本。
 规则要改:改 relay 引擎模板后运行 `relay_sync` 重投影;不要只手改其中一份(会漂移,R1 拦)。
 
 ## 项目身份
@@ -39,7 +39,7 @@
 | R6 | 代码连动而文档未动 → staleness 提醒 |
 | R7 | 会话日志连续 3 条任务会话(task=维护/无 不计入)无「T### 完成」→ 停机,人类仲裁 |
 | R8 | 项目配了 format 工具链就跑;没配不硬加 |
-| R9 | 全局核对 TASKS `[x]` 与 live LOG 及 `docs/archive/LOG-*.md` 的完成标题;DECISIONS T061 具名批准的 T055–T057 历史缺口仍报 WARN |
+| R9 | 全局核对 TASKS `[x]` 与 live LOG 及 `docs/archive/LOG-*.md` 的完成标题;另认「历史校正」证据:`task=T### 历史校正` + DECISIONS 现行批准锚点,校正非法/未批准即 ERROR |
 | R10 | 对账范围内最新的完成条目须带「事实(v2)」;managed 用 registry.baseSha 与同一条目唯一的 worktree 成对 SHA 重算文件数及 ±,校验分支归属;single 按修改 LOG 的完成提交及其父代对账文件数;证据缺失或不唯一、v1 旧格式 → WARN,字段不符 → ERROR;叙述段不对账 |
 | R11 | 协议面 8 文件与 `docs/archive/*.md`(单层全部 .md)不得含密钥样式;出场写盘前阻断;`relay:secret-ok` 只豁免 R11 检测,写入路径一律拒绝 |
 | R12 | LOG 活跃区(归档指针之前的行)>150 行或活跃区内完成条目 >20 → WARN(manifest.logBoundary.strict 升 ERROR);只认第一个有效指针:格式为 docs/archive/LOG-*.md、真实存在且非空、realpath 在仓库内、目录组件非符号链接;失效指针 → WARN;归档动作留人工 |

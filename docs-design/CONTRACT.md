@@ -190,7 +190,7 @@ export const startServer = async ({ onInit, onMethod }) => {
 | R6 | 文档 staleness | src 与 docs 同期对比:src 最近 20 commit 内有改动而 docs 0 改动 → warn |
 | R7 | 发散报警 | LOG 最近 3 条任务会话(task=维护 / task=无 的条目不计入)task 均非「T### 完成」→ error:停机,升级人类仲裁 |
 | R8 | 风格归一化 | 项目存在 prettier/eslint 配置或 package.json scripts.format → 提示运行;不存在 → skip(不强加工具链) |
-| R9 | LOG/TASKS 全局一致性 | TASKS 的 `[x]` 与活跃 LOG、仓库内 `docs/archive/LOG-*.md` 的完成标题双向核对。缺口 → ERROR。DECISIONS T061 记录的 T055–T057 历史缺口 → 具名 WARN |
+| R9 | LOG/TASKS 全局一致性 | TASKS 的 `[x]` 与活跃 LOG、仓库内 `docs/archive/LOG-*.md` 的完成标题双向核对。另认「历史校正」证据(标题 `task=T### 历史校正` + DECISIONS 现行批准锚点)。缺口 → ERROR;校正形状非法或未批准 → ERROR;校正被删除 → ERROR(不再回落 WARN) |
 | R10 | 事实对账 | 对账范围内最新完成条目须含「事实(v2)」。managed 用 registry.baseSha 与同条目唯一的 worktree 成对 SHA 重算文件数及 ±，校验分支归属。single 按修改 LOG 的完成提交及其父代对账文件数。证据缺失或不唯一、v1 旧格式 → WARN，字段不符 → ERROR。叙述段不对账 |
 | R11 | 协议面敏感内容 | 协议面 8 个文件(TASKS/LOG/AGENTS/CLAUDE/GEMINI/START/SPEC/DECISIONS)+ `docs/archive/*.md`(单层全部 .md)内容级扫描(AWS/GitHub/Slack/OpenAI/Google 密钥样式 + PEM 私钥块);同行 `relay:secret-ok` **只豁免 R11 检测**,写入路径一律拒绝;命中 → error,`relay_session_end` 在任何写盘前阻断 |
 | R12 | LOG 边界 | 活跃区(归档指针之前的行)>150 行 或 活跃区内完成条目 >20 → warn(`manifest.logBoundary.strict=true` 升 error);只承认格式为 `docs/archive/LOG-*.md`、真实存在且非空、realpath 仍在仓库内、且父目录组件非符号链接的**第一个有效指针**;失效指针 → WARN 并说明未被承认,不静默 PASS;只报警不自动归档 |
@@ -217,7 +217,7 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **R2**:git 路径使用 `ls-files` 顶层并集;非 git 路径使用 `readdir` 并集。两者都排除 `.git`、`node_modules`、`*.relay-bak-*` 与明确运行时目录 `.v2c/`、`.zcode/`、`out/`,不能把这些本机工具目录误当项目宪法内容。
 - **R3**:默认宽松模式只查 YAML frontmatter 的 `title`/`status`;`strictDocs:true` 才同时强制 `NN-类型-主题-vX.Y.md` 命名。`docs/templates/`、`docs/archive/`、`docs/README.md` 与 `manifest.docsIgnore` 豁免。
 - **R4**:AGENTS.md 必查,不依赖它是否出现在 `entryFiles`;另查其余配置入口与 START.md,user-rules 保留区豁免。
-- **R9** 核对活跃 LOG 与仓库内 `docs/archive/LOG-*.md` 的完成标题，和 D8 共用证据读取。由 DECISIONS T061 具名批准的 T055–T057 历史缺口保留 WARN。
+- **R9** 核对活跃 LOG 与仓库内 `docs/archive/LOG-*.md` 的完成标题，和 D8 共用证据读取。**历史校正**是独立证据类(T075):标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`,且 DECISIONS 有状态「现行」、标题以 `(T###)` 结尾的批准条目;校正标题不匹配 `DONE_TASK_RE`,因此不进入 R7/R10 的完成语义。
 - **R10** 受管模式从注册表取 `baseSha`，从同一 LOG 条目唯一的 `worktree` 成对证据取代码提交。单根模式在控制分支上查找修改 LOG 的唯一完成提交并使用其父代。两种模式都用独立的 Git 范围重算事实。
 - **R11**:扫描协议 8 文件与 `docs/archive/*.md` 单层全部 `.md`。`relay:secret-ok` 只影响 R11 检测,协议写入路径不接受该豁免。
 - **R12**:只认第一个有效归档指针;目标须是 `docs/archive/LOG-*.md`、真实存在且非空、realpath 在仓库内且目录组件非符号链接。失效指针使活跃区按全文计算并明确 WARN。
@@ -484,3 +484,12 @@ export const startServer = async ({ onInit, onMethod }) => {
   - 非法输入(非数组、非 `T\d+` 形态)在任何写入之前拒收。
 - **autoLaunch prompt 脱敏**:注入 argv 的每个占位符变量(含 transcript 派生的 `prompt`)在替换前统一过 `redactSecrets`;argv 会出现在 `ps`/进程审计里,比 `.relay/rescue/` 更难清理。脱敏发生了几处会在 takeover 输出里显式报告(不静默改写注入内容)。
 - **机检**:`scripts/smoke.mjs` D5 段(9 断言)覆盖双任务出场、两个 `[x]`、两条独立完成条目、非法入参不写盘;`scripts/smoke-rescue-autolaunch.mjs` 第 9 段(9 断言)覆盖「prompt 含密钥时 argv / dispatch.json / dispatch.log 均无原文、非密钥部分保留」。
+
+## 2026-11-29 T075 补充契约(历史校正证据)
+
+- **第三类证据**:完成证据此前只有两类——引擎写出的完成条目(`task=T### 完成`)与归档里的同名条目。新增「历史校正」:`task=T### 历史校正`,用于「代码已交付、但旧引擎一次只能记一个完成任务」造成的历史缺口。
+- **形状**:`model` 必须带 `(历史校正)` 后缀;正文恰有一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`;只写 `docs/archive/LOG-*.md`,**不写 live LOG**(否则会成为 R10 的最新完成目标并逼出假事实行),不写 `事实(v2)` / `worktree:` 行。
+- **批准锚点**:DECISIONS 条目标题以 `(T###)` 结尾、含 `- 状态: 现行`、未标「已废弃」,且含 `- 历史校正批准: <T###,…> | 依据: <含 evidence sha 的文本> | 决定: <文本>`。条目的 `decision=` 必须等于锚点标题的任务号,`evidence` 必须出现在锚点的依据文本里。
+- **执法**:形状非法、缺锚点、锚点已废弃、锚点与条目不一致、同一任务多条校正 → R9 ERROR(阻断出场);校正被删除或改名 → 缺口 → R9 ERROR(不再回落成不阻断的 WARN)。D8 用同一份证据面,缺口与无效校正都点名报告。
+- **不越界**:校正标题不匹配 `DONE_TASK_RE`,因此不进入 R7 发散窗口、R10 事实对账、recall 的完成语义与 registry 收尾检查;机器校验的是批准锚点与证据形状,**不能证明人工批准本身**,证据 commit 的存在性由校正任务自带的验收脚本核对。
+- **机检**:`scripts/smoke-history-correction.mjs`(21 断言)覆盖有效校正、缺批准行、决定不存在/已废弃、evidence 与依据不一致、model 缺后缀、重复校正、反向对账、删除/改名后 ERROR、校正不进入完成语义,以及真实仓库的证据 commit 存在性;接入 `npm test`(32 套)。

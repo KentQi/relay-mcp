@@ -344,12 +344,84 @@ export const completionWorktreePair = (logText, taskId) => {
   return pairs.length === 1 ? pairs[0].match(WORKTREE_PAIR_RE) : null;
 };
 
+// —— 历史校正证据(T075)——
+// 第三类证据:人工批准的历史回填。标题形如 `task=T### 历史校正`,**不匹配** DONE_TASK_RE,
+// 因此不进入 R10/R7 的完成语义,也不冒充引擎写出的完成条目。
+// 只有「形状合法 + DECISIONS 有现行批准锚点 + 锚点与条目一致」的校正条目才被当作完成证据;
+// 形状非法或未批准 → R9 ERROR(阻断出场),不留 WARN 缺口。
+export const CORRECTION_TASK_RE = /^T(\d+)\s*历史校正$/;
+export const CORRECTION_MODEL_SUFFIX = '(历史校正)';
+const CORRECTION_APPROVAL_RE = /^- 校正批准:\s*decision=(T\d+)\s*\|\s*evidence=([0-9a-f]{40})\s*\|\s*source=(.+)$/;
+const APPROVAL_RECORD_RE = /^- 历史校正批准:\s*(.+?)\s*\|\s*依据:\s*(.+?)\s*\|\s*决定:\s*(.+)$/;
+
+// LOG 条目按块切分(标题 + 正文行):校正证据要读正文,只解析标题不够用。
+export const parseLogBlocks = (text) => {
+  const out = [];
+  let cur = null;
+  for (const line of stripHtmlCommentsKeepLines(text ?? '').replace(/\r\n/g, '\n').split('\n')) {
+    const m = line.match(LOG_TITLE_RE);
+    if (m) {
+      cur = { time: m[1], model: m[2], task: m[3], lines: [] };
+      out.push(cur);
+      continue;
+    }
+    if (cur) cur.lines.push(line);
+  }
+  return out;
+};
+
+// DECISIONS 里的历史校正批准锚点:只认标题以 (T###) 结尾、状态「现行」、且未标「已废弃」的条目。
+export const parseHistoricalCorrectionApprovals = (decisionsText) => {
+  const approvals = new Map();
+  const chunks = String(decisionsText ?? '').replace(/\r\n/g, '\n').split(/^## /m).slice(1);
+  for (const chunk of chunks) {
+    const heading = chunk.split('\n')[0].trim();
+    const idm = heading.match(/\((T\d+)\)\s*$/);
+    if (!idm) continue;
+    if (/已废弃/.test(chunk)) continue;
+    const status = chunk.match(/^- 状态:\s*(.+)$/m);
+    if (!status || !/^现行/.test(String(status[1]).trim())) continue;
+    for (const line of chunk.split('\n')) {
+      const m = line.match(APPROVAL_RECORD_RE);
+      if (!m) continue;
+      const ids = String(m[1]).split(',').map((s) => s.trim()).filter(Boolean);
+      const basis = String(m[2]).trim();
+      const decision = String(m[3]).trim();
+      if (!ids.length || !basis || !decision) continue;
+      for (const id of ids) {
+        if (!/^T\d+$/.test(id) || approvals.has(id)) continue;
+        approvals.set(id, { decisionId: idm[1], basis, decision });
+      }
+    }
+  }
+  return approvals;
+};
+
+// 单条校正条目的合法性:形状 + 批准锚点一致;不合法时返回原因(供 R9/D8 报错)。
+const correctionProblem = (block, id, approvals) => {
+  if (!String(block.model || '').endsWith(CORRECTION_MODEL_SUFFIX)) return `model 缺少 ${CORRECTION_MODEL_SUFFIX} 后缀`;
+  const lines = block.lines.filter((l) => /^- 校正批准:/.test(String(l)));
+  if (lines.length !== 1) return `校正批准行数量异常(${lines.length},应为 1)`;
+  const m = lines[0].match(CORRECTION_APPROVAL_RE);
+  if (!m) return '校正批准行格式非法(应为 decision=T### | evidence=<40位hex> | source=<文本>)';
+  const [, decisionId, evidence] = m;
+  const approval = approvals.get(id);
+  if (!approval) return `DECISIONS 中没有现行的 ${id} 历史校正批准`;
+  if (approval.decisionId !== decisionId) return `批准锚点不匹配(批准=${approval.decisionId},条目=${decisionId})`;
+  if (!approval.basis.includes(evidence)) return 'evidence 不在批准条目的依据文本中';
+  return null;
+};
+
 // R9 与 D8 共用活跃 LOG 与 LOG-* 归档的完成证据,文档旧版不参与。
 export const collectCompletionEvidence = async (root, logText) => {
   const completed = completionIdsOf(logText);
   const archived = new Set();
+  const corrections = new Set();
+  const invalidCorrections = [];
+  const seenCorrections = new Map();
   let archiveUnreadable = false;
   let names;
+  const approvals = parseHistoricalCorrectionApprovals(await readText(join(root, 'DECISIONS.md')));
   try {
     await assertNoSymlinkComponents(root, 'docs/archive', '归档证据目录');
     names = await readdir(join(root, 'docs', 'archive'), { withFileTypes: true });
@@ -364,8 +436,21 @@ export const collectCompletionEvidence = async (root, logText) => {
     const text = await readText(join(root, rel));
     if (text == null) { archiveUnreadable = true; continue; }
     for (const id of completionIdsOf(text)) archived.add(id);
+    for (const block of parseLogBlocks(text)) {
+      const cm = String(block.task || '').trim().match(CORRECTION_TASK_RE);
+      if (!cm) continue;
+      const id = `T${cm[1]}`;
+      const problem = correctionProblem(block, id, approvals);
+      if (problem) { invalidCorrections.push({ id, file: rel, reason: problem }); continue; }
+      if (seenCorrections.has(id)) {
+        invalidCorrections.push({ id, file: rel, reason: `同一任务已有校正条目(${seenCorrections.get(id)})` });
+        continue;
+      }
+      seenCorrections.set(id, rel);
+      corrections.add(id);
+    }
   }
-  return { completed, archived, archiveUnreadable };
+  return { completed, archived, corrections, invalidCorrections, archiveUnreadable };
 };
 export const completionIdsOf = (text) => new Set(
   parseLogEntries(text || '')
@@ -392,25 +477,23 @@ const checkR9 = async (root, snap, pendingTasks = []) => {
   if (tasksText == null) return bad('R9', 'ERROR', 'TASKS.md 不存在,无法对账全部已完成任务', '补建 TASKS.md,并核对所有 [x] 任务都有 LOG 或归档完成证据');
   const doneIds = completedTaskIds(tasksText);
   const evidence = await collectCompletionEvidence(root, logText);
-  const covered = new Set([...evidence.completed, ...evidence.archived]);
+  const covered = new Set([...evidence.completed, ...evidence.archived, ...evidence.corrections]);
   // 本会话正在收尾的任务:崩溃恢复时 TASKS 可能已盖 [x] 而 LOG 尚未写(上次进程死于两次写之间)。
   // 这类任务由本次出场负责补写证据,不能在绿闸里被自己阻断,否则崩溃后永远无法收敛。
   const pending = new Set((Array.isArray(pendingTasks) ? pendingTasks : []).filter(Boolean));
   const missing = doneIds.filter((id) => !covered.has(id) && !pending.has(id));
-  const legacyIds = missing.filter((id) => id === 'T055' || id === 'T056' || id === 'T057');
-  const decision = '## 2026-11-26 — 多任务出场用 `done_tasks[]` 落逐任务证据;历史 T055–T057 缺口保持可见(T061)';
-  const historical = legacyIds.length && (await readText(join(root, 'DECISIONS.md')))?.split(/\r?\n/).includes(decision)
-    ? legacyIds : [];
-  const newMissing = missing.filter((id) => !historical.includes(id));
-  if (newMissing.length || evidence.archiveUnreadable) {
-    return bad('R9', 'ERROR', `已完成任务缺少 LOG/归档完成证据:${newMissing.join(', ') || '(归档不可完整读取)'}`,
-      '补齐真实完成证据;历史 T055–T057 按 DECISIONS 2026-11-26 T061 保持具名 WARN,不得伪造条目');
+  // 历史校正条目形状非法或缺现行批准锚点 → ERROR:未批准的校正不得被当作完成证据,
+  // 也不允许「校正被删/写错」退化成一条不阻断的 WARN(T075 移除了 T061 的硬编码例外)。
+  if (evidence.invalidCorrections.length) {
+    const detail = evidence.invalidCorrections.map((c) => `${c.id}(${c.file}):${c.reason}`).join('; ');
+    return bad('R9', 'ERROR', `归档中的历史校正条目无效:${detail}`,
+      '修正校正条目:标题 task=T### 历史校正、model 带 (历史校正) 后缀、正文恰有一条「- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>」,且 DECISIONS 有状态「现行」并以 (T###) 结尾的批准条目');
   }
-  if (missing.length) {
-    return bad('R9', 'WARN', `${missing.join(', ')} 为已批准历史缺口(DECISIONS 2026-11-26 T061),保持可见、不汇总为通过`,
-      '保留 WARN;若要消除,须由人批准后按 T046 先例补记并在 DECISIONS 记录校正依据');
+  if (missing.length || evidence.archiveUnreadable) {
+    return bad('R9', 'ERROR', `已完成任务缺少 LOG/归档完成证据:${missing.join(', ') || '(归档不可完整读取)'}`,
+      '补齐真实完成证据,或按 DECISIONS 的现行批准锚点写「task=T### 历史校正」历史校正条目(只写 docs/archive/LOG-*.md,不写 live LOG,不伪造事实行)');
   }
-  // 反向对账:LOG 声称完成的任务也必须在 TASKS 中标 [x](含归档中的历史完成条目)。
+  // 反向对账:LOG/归档/校正声称完成的任务也必须在 TASKS 中标 [x](含归档中的历史完成条目)。
   const rows = new Map();
   for (const line of tasksText.replace(/\r\n/g, '\n').split('\n')) {
     const m = line.match(TASK_LINE_RE);
@@ -418,10 +501,12 @@ const checkR9 = async (root, snap, pendingTasks = []) => {
   }
   const reverseMissing = [...covered].filter((id) => rows.get(id) !== 'x');
   if (reverseMissing.length) {
-    return bad('R9', 'ERROR', `LOG/归档声明完成但 TASKS 未标 [x]:${reverseMissing.join(', ')}`,
+    return bad('R9', 'ERROR', `LOG/归档/校正声明完成但 TASKS 未标 [x]:${reverseMissing.join(', ')}`,
       '把对应任务标为 [x],或修正不真实的 LOG/归档完成条目(不得删除证据)');
   }
-  return pass('R9', `全局一致:TASKS [x] ${doneIds.length} 条均有 LOG/归档完成证据${evidence.archived.size ? `(归档覆盖 ${evidence.archived.size} 个)` : ''}`);
+  const archiveNote = evidence.archived.size ? `(归档覆盖 ${evidence.archived.size} 个)` : '';
+  const correctionNote = evidence.corrections.size ? `(其中 ${evidence.corrections.size} 个为已批准历史校正)` : '';
+  return pass('R9', `全局一致:TASKS [x] ${doneIds.length} 条均有 LOG/归档完成证据${archiveNote}${correctionNote}`);
 };
 
 const checkR7 = async (root, snap) => {
