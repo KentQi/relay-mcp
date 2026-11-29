@@ -1,5 +1,10 @@
 # 会话日志(最新在上)
 
+## 2026-11-29 14:25 | model=claude-fable-push-t075 | task=维护
+- 摘要: 维护出场:T075(清零 T055–T057 历史证据 WARN)已按用户指示推送 origin/main(9dcd6be,bc5da61..9dcd6be);CI run 46233084529 在 Node 22/24/26 三矩阵全绿(relay verify + smoke tests 均过);本地 main 与 origin/main 同步,工作区干净。推送前重新取证:npm test 32 套 0 失败、relay_verify full PASS 12/WARN 0/ERROR 0、doctor D8 OK 0 WARN。
+- 事实(v2): mode=single | 文件 0 | ± +0/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 12·WARN 0·ERROR 0 | 耗时: 97s
+- 留给下一个: T075 的变更仍在 CHANGELOG 的 [Unreleased] 段,未打 tag、未发 Release;下次发布按 v2.1.3 定版即可。当前跑着的 MCP server 进程仍持有旧引擎代码(本次校验走 CLI),客户端重启后加载新引擎。
+
 ## 2026-11-29 12:55 | model=hungerg-history-correction | task=T075 完成
 - 摘要: T075 完成:清零 T055-T057 历史证据 WARN。新增可机检的第三类证据「历史校正」——归档 LOG-* 里的 task=T### 历史校正 条目(model 带 (历史校正) 后缀、正文恰有一条「- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>」),由 DECISIONS 里状态「现行」、标题以 (T###) 结尾的批准条目背书;R9/D8 只认形状合法且锚点一致的校正,非法/未批准/重复/指向不存在或已废弃的决定一律 ERROR。移除 R9 的 T055-T057 硬编码例外(删除或写错校正不再回落成不阻断的 WARN)。写入归档三条校正记录与 DECISIONS T075 批准锚点;新增 scripts/smoke-history-correction.mjs(21 断言)接入 npm test(32 套)。验证:npm test 32 套全绿,relay_verify full PASS 12 / WARN 0 / ERROR 0,doctor D8 OK 且 0 WARN,git diff --check 干净。
 - 事实(v2): mode=single | 文件 14 | ± +170/-29 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 12·WARN 0·ERROR 0 | 耗时: 97s
