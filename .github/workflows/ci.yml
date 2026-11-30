@@ -9,7 +9,12 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # ── 本地 CI 切换 ───────────────────────────────────────────────
+    # runs-on 改为 runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}：
+    #   · 仓库变量 CI_RUNNER 未设置 -> 仍跑 GitHub 托管 runner（原行为）
+    #   · 仓库变量 CI_RUNNER=ci-local -> 跑本机自托管 runner（零托管分钟）
+    # 回退：gh variable delete CI_RUNNER -R <owner>/<repo>，无需改文件。
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
