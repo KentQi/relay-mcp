@@ -544,7 +544,7 @@ export const renderRescueCard = (card) => {
     '',
     '## 证据',
     `- transcript:${ev.transcript.path ? `${inline(ev.transcript.path)}(${ev.transcript.bytes} 字节 / ${ev.transcript.lineCount} 行 / sha256 ${inline(ev.transcript.sha256.slice(0, 12))}…)` : '未捕获(该来源只有元数据)'}`,
-    `- 快照:${ev.snapshot.ref ? `${inline(ev.snapshot.ref)}(${inline(ev.snapshot.description, '无说明')})` : '(无未提交改动或未生成)'}`,
+    `- 快照:${ev.snapshot.ref ? `${inline(ev.snapshot.ref)}(${inline(ev.snapshot.description, '无说明')}; sha256 ${inline(ev.snapshot.sha256.slice(0, 12))}…)` : '(无未提交改动或未生成)'}`,
   ];
 
   if (ev.receipts.length) {
