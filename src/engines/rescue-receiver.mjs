@@ -140,6 +140,15 @@ const assertKnownPlaceholders = (id, text, where) => {
       );
     }
   }
+  // 已知占位符之外残留的 {{ / }} 是拼写错误(如 `{{cardPath` 或 `cardPath}}`)。
+  // 旧实现只匹配完整占位符,残缺花括号会原样进入 argv;这里在注册期 fail-closed。
+  const stripped = String(text).replace(PLACEHOLDER_RE, '');
+  if (stripped.includes('{{') || stripped.includes('}}')) {
+    const available = RECEIVER_TEMPLATE_PLACEHOLDERS.map((x) => `{{${x}}}`).join(' ');
+    throw new RescueReceiverError(
+      `receiver ${id} 的 ${where} 含无法解析的花括号(仅支持完整占位符);可用:${available}`,
+    );
+  }
 };
 
 const renderTemplate = (text, card, ctx) => String(text).replace(PLACEHOLDER_RE, (m, name) => PLACEHOLDERS[name](card, ctx));
@@ -200,13 +209,24 @@ export const receiverFromSpec = (spec) => {
   }
   if (capabilities.buildInvocation) {
     profile.buildInvocation = (card, ctx = {}) => {
-      const argv = [renderTemplate(spec.command, card, ctx)];
-      for (const a of spec.args || []) argv.push(renderTemplate(a, card, ctx));
+      const renderArg = (text, where) => {
+        const out = renderTemplate(text, card, ctx);
+        // 替换后仍有 {{/}}:模板残缺或来源值自带花括号。argv 里静默保留字面量会误导接手方,
+        // 因此无论哪种来源都 fail-closed。
+        if (out.includes('{{') || out.includes('}}')) {
+          throw new RescueReceiverError(
+            `receiver ${id} 的 ${where} 替换后仍含 {{ 或 }}(模板残缺或卡片值含花括号),拒绝生成 argv`,
+          );
+        }
+        return out;
+      };
+      const argv = [renderArg(spec.command, 'command')];
+      for (const [i, a] of (spec.args || []).entries()) argv.push(renderArg(a, `args[${i}]`));
       const env = {};
-      for (const [k, v] of Object.entries(spec.env || {})) env[k] = renderTemplate(v, card, ctx);
+      for (const [k, v] of Object.entries(spec.env || {})) env[k] = renderArg(v, `env.${k}`);
       return {
         argv,
-        cwd: typeof spec.cwd === 'string' && spec.cwd ? renderTemplate(spec.cwd, card, ctx) : '',
+        cwd: typeof spec.cwd === 'string' && spec.cwd ? renderArg(spec.cwd, 'cwd') : '',
         env,
         mode: 'fresh',
       };
@@ -325,6 +345,10 @@ export const buildReceiverInvocation = async ({ receiver, card, ctx = {}, ...fla
   const argv = raw.argv;
   if (!Array.isArray(argv) || argv.length === 0 || argv.some((a) => typeof a !== 'string')) {
     throw new RescueReceiverError(`receiver ${receiver.id} 返回的调用描述非法:argv 必须是非空字符串数组`);
+  }
+  // 占位符替换后不得残留字面量 {{/}}:否则 argv 会带着模板语法启动,接手方看到的是假值。
+  if (argv.some((a) => a.includes('{{') || a.includes('}}'))) {
+    throw new RescueReceiverError(`receiver ${receiver.id} 的 argv 替换后仍含 {{ 或 }}(模板残缺或卡片值含花括号),拒绝启动`);
   }
   const mode = raw.mode === undefined || raw.mode === null ? 'fresh' : raw.mode;
   if (mode !== 'fresh' && mode !== 'native') {

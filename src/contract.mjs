@@ -177,9 +177,11 @@ export const TOOLS = [
       'Rescue a subagent killed mid-flight by a token-plan quota / 429 / idle kill: capture its transcript + a git ' +
       'snapshot of uncommitted work into a local rescue card (.relay/rescue/, never committed), then hand it to ' +
       'another model. Harness-agnostic: sources come from manifest.rescue format descriptors; none are scanned by default. ' +
-      'scan lists candidates; capture/checkpoint persist a card (checkpoint = pre-emptive save); show/takeover/report/drop ' +
-      'manage cards; export writes a hash-verified handoff.json; takeover needs confirm+model and registers the task; ' +
-      'report persists the result; drop removes it. A declarative receiver from manifest.rescue.receivers may drive ' +
+      'scan lists candidates; capture/checkpoint persist an anchored Card v2 (checkpoint = pre-emptive save); ' +
+      'show renders the Card v2 (identity, receipts, handoff, idempotency key); takeover needs confirm+model, ' +
+      'registers the task, writes the receiver/task/handoff identity back into the card, re-anchors its hash and ' +
+      'invalidates any prior handoff.json export; report persists the result; drop removes it; export writes a ' +
+      'hash-verified handoff.json. A declarative receiver from manifest.rescue.receivers may drive ' +
       'the handoff end to end; without one, takeover degrades to manual/fresh. autoLaunch is off unless configured.',
     inputSchema: {
       type: 'object',

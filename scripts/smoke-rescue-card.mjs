@@ -10,9 +10,10 @@
 //   6) createRescueCard 纯函数、无 I/O:补齐显式 unknown 默认值、派生确定性 id 与幂等键。
 import { createHash } from 'node:crypto';
 import {
-  canonicalJson, createRescueCard, hashRescueCard, renderRescueCard, validateRescueCard,
+  canonicalJson, createRescueCard, hashRescueCard, redactCardSecrets, renderRescueCard, validateRescueCard,
   RESCUE_CARD_SCHEMA_VERSION,
 } from '../src/engines/rescue-card.mjs';
+import { scanSecrets } from '../src/util.mjs';
 
 let pass = 0;
 let fail = 0;
@@ -162,6 +163,15 @@ console.log('== 规范化 hash ==');
 
 console.log('== 安全:密钥与不可信文本 ==');
 {
+  // 单一规则源回归:OpenRouter sk-or-v1-* 必须由 util.SECRET_CONTENT_RULES 命中,
+  // 否则卡片校验、输出脱敏与 R11 协议闸门会各漏一层(Critical 修复)。
+  const orKey = 'sk-or-v1-' + 'deadbeef'.repeat(4);
+  const utilHits = scanSecrets(`token=${orKey}`);
+  ok(utilHits.some((h) => h.rule === 'OpenRouter key'), 'util.scanSecrets 命中 OpenRouter 形态', JSON.stringify(utilHits));
+  const redacted = redactCardSecrets(`token=${orKey}`);
+  ok(!redacted.includes(orKey) && /\[REDACTED:OpenRouter key:/.test(redacted),
+    '卡片脱敏复用 util 规则并给出 OpenRouter 标记', redacted);
+
   const leaky = clone(base);
   // 合成串,不是真实凭据。
   leaky.task.title = 'please use sk-or-v1-' + 'deadbeef'.repeat(4);

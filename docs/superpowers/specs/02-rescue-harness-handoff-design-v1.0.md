@@ -42,7 +42,7 @@ status: 已实现（合成实验室通过；真实 harness 待验证）
 - **模型**：来源模型与接手模型分别记录，不再用一个 `model` 字段掩盖两者。
 - **额度账户**：只记录用户提供的非敏感别名，分别记录来源账户与接手账户；绝不记录 token、cookie 或密钥。
 
-实现注记（2026-12-02）：Card v2 的 `source.harness` 目前记录来源描述符的 `kind`/`id`（占位），`source.version`/`entrypoint` 取自描述符声明；尚未建立真实产品身份映射。`source.model`/`accountAlias` 在 capture 时为 null；接手侧 model/account 记录在 `state.takeover` 与 `dispatch.json`，不改写已落盘卡片。
+实现注记（2026-12-02，T087 收口）：Card v2 的 `source.harness` 目前记录来源描述符的 `kind`/`id`（占位），`source.version`/`entrypoint` 取自描述符声明；尚未建立真实产品身份映射。`source.model` 从已校验 transcript 的 assistant 记录中提取（解析不到为 null）；`source.accountAlias` 只在调用者提供时记录（当前 capture 无账户参数，故为 null；口径是“known/supplied 才记录”）。**takeover 成功后会改写已落盘卡片**：补齐 `receiver`（harness/version/entrypoint/profile/model/accountAlias/mode）、`task.id`、`handoff.mode`，并重锚 `state.cardSha256`；手动接管以 `mode=manual` 显式标注。既有 `handoff.json` 因卡片身份变化而失效（state.export 清空、文件删除，需要时重跑 export）。
 
 ### 4.2 三层适配
 
@@ -93,6 +93,12 @@ status: 已实现（合成实验室通过；真实 harness 待验证）
 - `actions`（命令/工具、结果 `succeeded|failed|unknown`、证据引用）；
 - `handoff`（模式、幂等键、未知结果警告）；
 - `provenance`。
+
+实现口径（T087）：
+
+- `actions` 由宿主/接手适配器填充（`outcome` 不能从 transcript 猜测）；capture 生成的卡片 `actions` 为空，未知副作用闸门因此由适配器提供的动作结果驱动。
+- `receiver` 在 capture/checkpoint 时为 `null`；takeover 成功后写回接手身份、`task.id` 与 `handoff.mode`，并重锚 `state.cardSha256`。手动接管写 `harness="manual"`、`mode="manual"`。
+- v2 state 写 `version: 2`；卡片锚点（`cardFile`/`cardSha256`）被删除或卡片被改动时，`show`/`takeover`/自动派发一律 fail-closed，不会降级成 v1 视图。
 
 卡片仍是本机运行时状态，落在 `.relay/rescue/`，不入库；读取时复核 sha256，非法或未校验即 fail-closed。面向人的输出继续围栏、横幅和脱敏。
 
@@ -175,5 +181,7 @@ Task 1 完成后，按以下门槛选择首批实现组合：
 
 - 真实 harness 接手全部待验证；验证环境只探测到 Claude Code 2.1.325，Codex/ZCode 未安装。
 - `source.harness` 是描述符 kind/id 占位，真实产品身份映射待后续任务。
+- `actions` 不由核心从 transcript 推断；capture 卡片为空，需由宿主/接手适配器填充动作结果后，未知副作用闸门才有输入。
+- `source.accountAlias` 采用「known/supplied 才记录」口径；当前 capture 无账户参数，故为 null。
 - MCP 传输不做未知键校验（CLI 按 `inputSchema` 拒绝），为预存缺口。
 - 各产品能力以能力矩阵为唯一真相源；本文件不复述逐产品状态。

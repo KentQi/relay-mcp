@@ -68,10 +68,11 @@ const setAutoLaunch = (root, autoLaunch) => {
 const makeSource = (root, sourceRoot, agentId = 'launch-agent') => {
   const d = path.join(sourceRoot, 'parent', `agent-${agentId}`);
   mkdirSync(d, { recursive: true });
+  const now = new Date().toISOString();
   writeFileSync(path.join(d, 'metadata.json'), JSON.stringify({
     agentId, cwd: root, workspaceRoot: root, prompt: '完成被中断的任务', status: 'failed',
     error: '[1308][已达到 5 小时的使用上限。]', parentSessionId: 'parent',
-    createdAt: '2026-11-26T01:00:00.000Z', updatedAt: '2026-11-26T01:00:10.000Z',
+    createdAt: now, updatedAt: now,
   }));
   const mp = path.join(root, '.relay', 'manifest.json');
   const m = JSON.parse(readFileSync(mp, 'utf8'));
@@ -79,6 +80,8 @@ const makeSource = (root, sourceRoot, agentId = 'launch-agent') => {
     ...(m.rescue || {}),
     sources: [{ profile: 'launch-meta', root: sourceRoot }],
     profiles: [{ id: 'launch-meta', kind: 'json-metadata', metaFile: 'metadata.json' }],
+    // 夹具时间戳已是相对时间;365 天窗口是额外保险,防止套件随墙钟老化。
+    maxAgeDays: 365,
   };
   writeFileSync(mp, JSON.stringify(m, null, 2) + '\n');
 };

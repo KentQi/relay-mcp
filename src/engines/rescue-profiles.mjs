@@ -29,8 +29,9 @@
 //   同时保留 transcriptPath(通常为空)。
 //
 //   Parsed 统一字段:
-//     { prompt, cwd, gitBranch, sessionId, agentId, edits[], commands[], todos[],
+//     { prompt, cwd, gitBranch, sessionId, agentId, model, edits[], commands[], todos[],
 //       narrative, recordCount, toolSignals }
+//     model 只在 transcript 明确给出 assistant 模型时非空(来源侧模型身份),解析不到为空串。
 //     toolSignals = { pendingToolUse, lastRecordKind, trailingToolError, apiError, anyToolError,
 //                     explicitCompletion, parseIssues[] }
 //     —— 引擎只根据 toolSignals 做**确定性分类**,不含任何 harness 语义。
@@ -141,6 +142,7 @@ const parseWithFieldMap = (text, map = {}) => {
     apiErrorCodePath: 'error', apiErrorStatusPath: 'apiErrorStatus', apiErrorTextPath: 'message.content',
     roleMap: {}, stopReasonPath: 'message.stop_reason',
     timestampField: 'timestamp', cwdField: 'cwd', sessionField: 'sessionId', agentField: 'agentId', branchField: 'gitBranch',
+    modelPath: 'message.model',
     ...map,
   };
   const { records, entries, total, badLines } = readJsonl(text);
@@ -167,6 +169,7 @@ const parseWithFieldMap = (text, map = {}) => {
   const callMeta = new Map();
   let prompt = '';
   let narrative = '';
+  let model = '';
   let lastSignalIndex = -1;
   let apiErrorIndex = -1;
 
@@ -239,6 +242,9 @@ const parseWithFieldMap = (text, map = {}) => {
     if (isAssistant) {
       sig.lastRecordKind = 'assistant';
       lastSignalIndex = i;
+      // 来源模型身份:只取 transcript 里 assistant 记录显式声明的模型,最后一条有效值生效。
+      const recModel = readPath(rec, m.modelPath);
+      if (typeof recModel === 'string' && recModel) model = recModel;
       // 完成信号只认**最后一条 assistant** 自己的 stop 原因:早期轮次的 end_turn 不能掩盖后续中断。
       const stopReason = String(readPath(rec, m.stopReasonPath) ?? rec.stop_reason ?? '');
       const completed = ['end_turn', 'completed', 'stop'].includes(stopReason);
@@ -321,6 +327,7 @@ const parseWithFieldMap = (text, map = {}) => {
     gitBranch: String(first[m.branchField] || ''),
     sessionId: String(first[m.sessionField] || ''),
     agentId: String(first[m.agentField] || ''),
+    model: model || '',
     edits,
     commands,
     toolCalls,

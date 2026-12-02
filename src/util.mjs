@@ -263,13 +263,15 @@ export const findSensitivePaths = (paths) => {
 // 一行只报一条,preview 只保留前 4 字符——扫描结果会进简报/LOG,绝不能回显完整密钥。
 export const SECRET_OK_MARKER = 'relay:secret-ok';
 // 规则集覆盖主流 provider 的**带连字符前缀**(旧规则 sk-[A-Za-z0-9]{20,} 会漏掉 sk-ant-/sk-proj-,
-// 而 sk-ant-* 恰是 Claude/Anthropic 生态最常被写进日志的形态)。
+// 而 sk-ant-* 恰是 Claude/Anthropic 生态最常被写进日志的形态)。OpenRouter 的 sk-or-v1-*
+// 同样是真实密钥形态;把它放进单一规则表,rescue 卡片/输出/协议文件闸门才能共用同一条规则。
 export const SECRET_CONTENT_RULES = [
   ['AWS access key', /AKIA[0-9A-Z]{16}/],
   ['GitHub classic token', /gh[pous]_[A-Za-z0-9]{36}/],
   ['GitHub fine-grained token', /github_pat_[A-Za-z0-9_]{20,}/],
   ['Slack token', /xox[baprs]-[A-Za-z0-9-]{10,}/],
   ['Anthropic key', /sk-ant-[A-Za-z0-9_-]{20,}/],
+  ['OpenRouter key', /sk-or-v1-[A-Za-z0-9]{16,}/],
   ['OpenAI project key', /sk-proj-[A-Za-z0-9_-]{20,}/],
   ['OpenAI legacy key', /sk-[A-Za-z0-9]{20,}/],
   ['Google API key', /AIza[0-9A-Za-z_-]{35}/],
