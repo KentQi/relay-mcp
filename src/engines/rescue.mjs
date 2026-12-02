@@ -32,7 +32,7 @@ import {
   MAX_RESCUE_DISCOVERY_CANDIDATES, MAX_RESCUE_SCAN_CANDIDATES, resolveAllProfiles, legacyProfileFor,
 } from './rescue-profiles.mjs';
 import {
-  createRescueCard, validateRescueCard,
+  createRescueCard, redactCardSecrets, validateRescueCard,
 } from './rescue-card.mjs';
 import { TASK_LINE_RE } from './verify.mjs';
 
@@ -1455,7 +1455,9 @@ const runCapture = async ({ controlRoot, executionRoot, cfg, args }, mode) => {
     const parsedForCard = described.parsed || null;
     const headRes = await gitRun(snapRoot, 'rev-parse', '--verify', 'HEAD').catch(() => ({ ok: false, stdout: '' }));
     const headSha = headRes.ok ? String(headRes.stdout || '').trim() : '';
-    const cardSafe = (v) => redactSecrets(String(v ?? '')).text;
+    // 复用卡片层的脱敏规则(含 OpenRouter key):否则卡片校验会在预脱敏缺口处 fail-closed,
+    // 让包含该形态密钥的常见 transcript 整次 capture 失败(可用性缺口)。
+    const cardSafe = (v) => redactCardSecrets(String(v ?? ''));
     const transcriptText = transcriptBuf ? transcriptBuf.toString('utf8') : '';
     const transcriptLineCount = transcriptText ? transcriptText.replace(/\n$/, '').split('\n').length : 0;
     const handoffWarnings = [];
@@ -1597,6 +1599,14 @@ const runCapture = async ({ controlRoot, executionRoot, cfg, args }, mode) => {
       fencing: fence, label: '接力单 state.json', mode: 0o600,
     });
 
+    // 人读输出必须与卡片同源:卡片里算出的安全警告要在文本里可见,且不能对
+    // 「可能仍在运行 / 归属未核验」的来源无条件推荐 takeover——那正是重复副作用的首要风险。
+    // 注意:普通 capture 的 liveness 默认 unknown 但来源已被判定中断(如 429),
+    // 只有「running 且未被探针证明 dead」才算 liveness 不安全。
+    const livenessUnsafe = !!described.liveness && (described.liveness.state === 'alive'
+      || (described.liveness.state !== 'dead' && /^running$/i.test(String(described.sourceStatus || ''))));
+    const takeoverBlocked = livenessUnsafe || card.source.ownership === 'explicit';
+    const shownWarnings = [...new Set([...card.workspace.warnings, ...card.handoff.warnings])];
     const lines = [
       `# 接力单已生成 — \`${id}\``,
       '',
@@ -1616,13 +1626,24 @@ const runCapture = async ({ controlRoot, executionRoot, cfg, args }, mode) => {
       ...(state.snapshotExcluded.length ? [`- 已排除疑似密钥文件:${state.snapshotExcluded.join(', ')}(不进快照)`] : []),
       ...(gi.added.length ? [`- .gitignore:补了 ${gi.added.length} 条运行时基线`] : []),
       ...(chainPrev ? [`- 接续链:上一棒 \`${chainPrev.id}\``] : []),
+      ...(shownWarnings.length ? ['', '## 安全警告', ...shownWarnings.map((w) => `- ${w}`)] : []),
       '',
       '接力单在本机 `.relay/rescue/` 内,不入库(transcript 含本机路径与潜在敏感内容)。',
       '',
-      '下一步:由另一个模型执行 takeover(会占用派发权,并把「重建任务」写进 TASKS 待办):',
-      '```json',
-      `{ "root": "${controlRoot}", "action": "takeover", "id": "${id}", "model": "<你的模型标识>", "confirm": true }`,
-      '```',
+      ...(takeoverBlocked
+        ? [
+          '## 不要直接 takeover',
+          livenessUnsafe
+            ? '> 来源可能仍在运行(liveness=alive/unknown):直接 takeover 可能重复副作用。先确认来源已停止(探针或人工),再决定是否接管。'
+            : '> 来源由调用者显式指定,归属未自动核验:先确认它属于本项目且任务确需接管,再决定是否 takeover。',
+          '> 本卡片不打印 takeover 命令;liveness 闸门(Task 5)落地前,自动派发不安全。',
+        ]
+        : [
+          '下一步:由另一个模型执行 takeover(会占用派发权,并把「重建任务」写进 TASKS 待办):',
+          '```json',
+          `{ "root": "${controlRoot}", "action": "takeover", "id": "${id}", "model": "<你的模型标识>", "confirm": true }`,
+          '```',
+        ]),
     ];
     return textResult(lines.join('\n'));
   } catch (e) {

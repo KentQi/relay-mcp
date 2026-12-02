@@ -500,10 +500,14 @@ const neutralizeFence = (text) => String(text ?? '').replace(/\r\n/g, '\n').spli
 const fence = (text, lang = 'text') => [FENCE_TICKS + lang, neutralizeFence(text), FENCE_TICKS].join('\n');
 
 // 脱敏后再进入输出;行内字段压成单行,防止不可信文本伪造 Markdown 结构。
-const redactAll = (text) => {
+// 导出为公共助手:生成卡片的**预脱敏**路径(capture/checkpoint、receipt 摘要)必须复用同一组规则,
+// 否则 util.SECRET_CONTENT_RULES 之外的卡片级规则(如 OpenRouter key)会让整次 capture 在
+// createRescueCard 的 fail-closed 校验处失败,而不是被安全地脱敏。
+export const redactCardSecrets = (text) => {
   const base = redactSecrets(String(text ?? '')).text;
   return base.replace(new RegExp(OPENROUTER_KEY.source, 'g'), (m) => `[REDACTED:OpenRouter key:${m.slice(0, 4)}…]`);
 };
+const redactAll = (text) => redactCardSecrets(String(text ?? ''));
 const inline = (v, fallback = '') => {
   const text = v === undefined || v === null || v === '' ? fallback : String(v);
   return redactAll(text).replace(/\r?\n/g, ' ');

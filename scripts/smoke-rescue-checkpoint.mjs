@@ -102,7 +102,7 @@ const engine = async (args) => {
 
 // 夹具里的两段完整工具回执内容(sha256 必须覆盖**完整**不可信内容,而不是摘要)。
 const RECEIPT1_FULL = 'RECEIPT_ID=ONLY-IN-RECEIPT-42\nproof line 1';
-const RECEIPT2_FULL = 'wrote src/receipt-proof.txt\nAPI_KEY=sk-ant-api03-DDDDDDDDDDDDDDDDDDDDDDDDDD';
+const RECEIPT2_FULL = 'wrote src/receipt-proof.txt\nAPI_KEY=sk-ant-api03-DDDDDDDDDDDDDDDDDDDDDDDDDD\nOR_KEY=sk-or-v1-EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE';
 const CC_SPEC = { id: 'cc-ref', title: 'reference jsonl', kind: 'jsonl-message', filePattern: '^agent-(.+)\\.jsonl$' };
 
 try {
@@ -123,6 +123,9 @@ try {
 
   const ck = await engine({ root: repo, action: 'checkpoint', id: 'receipt-only', confirm: true, task: 'T900' });
   ok(ck.status === 0, 'checkpoint 成功(中止来源)', ck.text);
+  ok(/下一步:.*takeover/.test(ck.text) && !/不要直接 takeover/.test(ck.text),
+    '普通中断来源仍给出 takeover 下一步', ck.text.slice(-500));
+  ok(/## 安全警告/.test(ck.text), '人读输出展示卡片里的安全警告');
   const ids1 = rescueIds(repo);
   ok(ids1.length === 1, 'checkpoint 恰好落下一张接力单', ids1.join(','));
   const ckId = ids1[0] || '';
@@ -145,9 +148,13 @@ try {
   ok(!!r2 && r2.tool === 'Write', '第二个 receipt 记录 Write 工具', JSON.stringify(r2));
   ok(r2 && r2.sha256 === sha256(RECEIPT2_FULL), 'receipt2 sha256 覆盖含密钥的完整内容', r2 && r2.sha256);
   ok(r2 && !r2.excerpt.includes('sk-ant-api03-DDDD') && /REDACTED/.test(r2.excerpt),
-    'receipt 摘要落盘前脱敏', r2 && r2.excerpt);
+    'receipt 摘要落盘前脱敏(Anthropic 形态)', r2 && r2.excerpt);
+  ok(r2 && !r2.excerpt.includes('sk-or-v1-EEEE') && /\[REDACTED:OpenRouter key:/.test(r2.excerpt),
+    'OpenRouter 形态密钥同样在 receipt 摘要中脱敏(复用卡片级规则)', r2 && r2.excerpt);
   const cardText = JSON.stringify(ckCard);
-  ok(!cardText.includes('sk-ant-api03-DDDDDDDDDDDDDDDDDDDDDDDDDD'), '卡片任何字段都不含原始密钥');
+  ok(!cardText.includes('sk-ant-api03-DDDDDDDDDDDDDDDDDDDDDDDDDD')
+    && !cardText.includes('sk-or-v1-EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE'),
+    '卡片任何字段都不含原始密钥(Anthropic/OpenRouter)');
 
   ok(ckCard && !String(ckCard.evidence.transcript.excerpt || '').includes('ONLY-IN-RECEIPT-42'),
     'assistant 文本/transcript 摘要不含该编号(只存在于回执)', ckCard && ckCard.evidence.transcript.excerpt);
@@ -268,6 +275,9 @@ try {
       root: wtPath, action: 'checkpoint', id: 'receipt-only', source: wtTranscript, confirm: true, task: 'T900',
     });
     ok(ck.status === 0, '在专用 worktree 内 checkpoint 成功', ck.text.slice(0, 500));
+    ok(/不要直接 takeover/.test(ck.text) && !/"action": "takeover"/.test(ck.text),
+      '显式来源不无条件推荐 takeover(归属未核验)', ck.text.slice(-700));
+    ok(/未自动核验/.test(ck.text), '人读输出展示「归属未自动核验」警告');
     const wtIds = rescueIds(wtRepo);
     const wtId = wtIds.find((x) => !ids1.includes(x) && x !== capId && x !== completeId) || wtIds[0] || '';
     const wtCard = wtId ? readCard(wtRepo, wtId) : null;
@@ -344,6 +354,9 @@ try {
 
       const liveCk = await engine({ root: liveRepo, action: 'checkpoint', id: 'probe-alive', confirm: true, _profiles: probes });
       ok(liveCk.status === 0, 'checkpoint 接受 live 来源', liveCk.text.slice(0, 400));
+      ok(/不要直接 takeover/.test(liveCk.text) && !/"action": "takeover"/.test(liveCk.text),
+        'live 来源不推荐 takeover(可能重复副作用)', liveCk.text.slice(-700));
+      ok(/可能仍在运行/.test(liveCk.text), 'live 来源的 handoff 警告进入人读输出');
       const liveId = rescueIds(liveRepo)[0] || '';
       const liveCard = liveId ? readCard(liveRepo, liveId) : null;
       ok(liveCard && liveCard.interruption.kind === 'alive', 'live 卡片 interruption.kind=alive', liveCard && liveCard.interruption.kind);
@@ -354,6 +367,9 @@ try {
 
       const unknownCk = await engine({ root: liveRepo, action: 'checkpoint', id: 'probe-unknown', confirm: true, _profiles: probes });
       ok(unknownCk.status === 0, 'checkpoint 接受 liveness=unknown 来源', unknownCk.text.slice(0, 400));
+      ok(/不要直接 takeover/.test(unknownCk.text) && !/"action": "takeover"/.test(unknownCk.text),
+        'running+unknown 来源不推荐 takeover', unknownCk.text.slice(-700));
+      ok(/liveness=unknown/.test(unknownCk.text), 'unknown 来源的「仅报告不自动派发」警告进入人读输出');
       const unknownId = rescueIds(liveRepo).find((x) => x !== liveId) || '';
       const unknownCard = unknownId ? readCard(liveRepo, unknownId) : null;
       ok(unknownCard && (unknownCard.handoff.warnings || []).some((w) => /unknown/.test(w) && /自动派发/.test(w)),

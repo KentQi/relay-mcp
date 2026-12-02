@@ -41,7 +41,8 @@
 
 import { readdir, stat as fsStat } from 'node:fs/promises';
 import path from 'node:path';
-import { readFileSafe, redactSecrets, sha256Hex } from '../util.mjs';
+import { readFileSafe, sha256Hex } from '../util.mjs';
+import { redactCardSecrets } from './rescue-card.mjs';
 
 export const MAX_RESCUE_SCAN_CANDIDATES = 400;
 export const MAX_RESCUE_DISCOVERY_CANDIDATES = MAX_RESCUE_SCAN_CANDIDATES * 10;
@@ -291,7 +292,7 @@ const parseWithFieldMap = (text, map = {}) => {
               callId,
               tool: (meta && meta.name) || 'unknown',
               status: receiptStatus(b, full),
-              excerpt: clip(redactSecrets(full).text, MAX_RECEIPT_EXCERPT_CODE_POINTS),
+              excerpt: clip(redactCardSecrets(full), MAX_RECEIPT_EXCERPT_CODE_POINTS),
               lineStart: meta && Number.isInteger(meta.line) ? meta.line : recordLine,
               lineEnd: recordLine,
               sha256: sha256Hex(full),
