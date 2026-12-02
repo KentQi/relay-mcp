@@ -140,4 +140,4 @@ Task 1 完成后，按以下门槛选择首批实现组合：
 - Codex app-server、Kimi KAP/ACP、MiniMax SDK/ACP、dsh SDK/ACP 是控制面，不是 foreign-session 格式导入器。
 - 因此首批实现仍以“通用 Card v2 + fresh launch”为准；native resume/import 作为版本受限 follow-up。
 
-2026-12-02 批准（T078）：按上述证据门，首批组合定为 Claude Code → Claude Code（同 harness）、Claude Code → Codex（跨 harness fresh）、ZCode → Claude Code（第二来源族候选）；Claude Code 父会话 → Kimi Code 仅作为 native import 受限 follow-up（跳过 subagent）。完整理由与否决项见 `DECISIONS.md` 同日条目；本设计基线状态改为“已批准”。
+2026-12-02 批准（T078）：按上述证据门，首批组合定为 Claude Code → Claude Code（同 harness）、Claude Code → Codex（跨 harness fresh）、ZCode → Claude Code（第二来源族候选）；Claude Code 父会话 → Kimi Code 仅作为 native import 受限 follow-up（跳过 subagent）。矩阵校验要求七个基线产品齐全，同时允许额外产品行（字段完整即可）；七个产品是基线证据样本，不是 relay 的支持边界。完整理由与否决项见 `DECISIONS.md` 同日条目；本设计基线状态改为“已批准”。

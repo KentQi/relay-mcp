@@ -19,7 +19,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 
 机器可读字段名：`evidenceGrade`，取值 `D` / `S` / `U`；仓库实测单独记为 `仓库实测`，不与 D/S/U 混用。
 
-**模式（`mode`）**：`手动` = relay 当前只能人工/编排器派发；`自动` = 真实 harness 的 `manifest.rescue.autoLaunch` 已实测；`手动+自动` = 两者都可用。七项当前均为手动；自动拉起目前只有合成 Node worker 冒烟。
+**模式（`mode`）**：`手动` = relay 当前只能人工/编排器派发；`自动` = 真实 harness 的 `manifest.rescue.autoLaunch` 已实测；`手动+自动` = 两者都可用。七个基线产品当前均为手动；自动拉起目前只有合成 Node worker 冒烟。
 
 本矩阵把“产品原生能力”和“relay 当前集成度”分开，避免把官方 resume 文档误写成 relay 已支持。
 
@@ -51,39 +51,41 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 
 ### 3.1 五项能力状态
 
-| 产品 | 发现中断 | 导出现场 | 接收卡片 | 启动接手 | 继续任务 |
-|---|---|---|---|---|---|
-| Claude Code | 仓库实测 | 仓库实测 | 待验证 | 文档 | 文档 |
-| Codex | 文档 | 文档/源码 | 待验证 | 文档 | 文档 |
-| Antigravity | 文档 | 文档 | 待验证 | 文档 | 文档 |
-| ZCode | 仓库实测 | 仓库实测 | 待验证 | 文档 | 文档 |
-| Kimi Code | 文档 | 文档 | 受限 | 文档 | 文档 |
-| MiniMax Code | 文档/源码 | 文档/源码 | 待验证 | 文档 | 待验证 |
-| dsh | 文档/源码 | 文档/源码 | 待验证 | 文档 | 文档 |
+| 产品 ID | 产品 | 发现中断 | 导出现场 | 接收卡片 | 启动接手 | 继续任务 |
+|---|---|---|---|---|---|---|
+| claude-code | Claude Code | 仓库实测 | 仓库实测 | 待验证 | 文档 | 文档 |
+| codex | Codex | 文档 | 文档/源码 | 待验证 | 文档 | 文档 |
+| antigravity | Antigravity | 文档 | 文档 | 待验证 | 文档 | 文档 |
+| zcode | ZCode | 仓库实测 | 仓库实测 | 待验证 | 文档 | 文档 |
+| kimi-code | Kimi Code | 文档 | 文档 | 受限 | 文档 | 文档 |
+| minimax-code | MiniMax Code | 文档/源码 | 文档/源码 | 待验证 | 文档 | 待验证 |
+| dsh | dsh | 文档/源码 | 文档/源码 | 待验证 | 文档 | 文档 |
+
+> 产品 ID 是机器校验键；七个基线产品必须齐全，额外产品行允许，但必须同时登记到 §3.1、§3.2 和 §4.x 且字段完整。
 
 > “文档/源码”表示产品原生能力已有一手证据，但 relay 侧尚未实现对应 descriptor/receiver；“受限”表示 Kimi foreign import 跳过 subagent。
 
 ### 3.2 版本、入口与跨工具结论
 
-| 产品与调研版本 | 入口 | relay 来源发现/导出 | 原生恢复/导入 | 跨工具接手结论 | 证据等级 | 模式 |
-|---|---|---|---|---|---|---|
-| Claude Code 2.1.334 | `claude` | **仓库实测**：通用 JSONL descriptor + fixture | `--continue`、`--resume`、`/resume`、`/branch`、`--fork-session`、`/rewind`；子代理 transcript 独立保留 | 无原生 foreign importer；JSONL 官方明确为内部不稳定格式，外部解析只能受限 | D / 仓库实测 | 手动 |
-| OpenAI Codex CLI rust-v0.173.0 | `codex`、`codex exec`、`codex app-server` | 待验证：无仓库 fixture | `codex resume`、`codex fork`、`codex exec resume`、`/resume`、`/fork`、`/worktree`；rollout JSONL 源码可核对 | app-server 可编程控制，但不是 foreign-session importer；fresh + card 是基线 | D / S | 手动 |
-| Google Antigravity CLI 1.5.21（App 文档引用 v2.30.0+） | `agy` | 待验证：仓库无证据 | `agy -c`、`agy --conversation`、`/resume`、`/fork`、`/rewind`；App ↔ CLI 可迁移 | 仅 first-party App/CLI 可移植；无 Claude/Codex/ZCode 原生导入 | D / S / U | 手动 |
-| ZCode 4.1.2（源码 tag v4.0.0） | `zcode`、`zcode --web`、Desktop | **仓库实测**：metadata + SQLite descriptor | `zcode --resume <id> --cwd ... --json`、`--continue`、`/resume`；share-link 可 import 到 ZCode | share-link 仅 ZCode→ZCode；无 foreign session importer | D / S / 仓库实测 | 手动 |
-| Kimi Code 2.8.1（Desktop 1.5.1；2.9.0 canary） | `kimi`、`kimi web`、`kimi acp` | 待验证：无仓库 fixture | `--continue`、`--session`、`/sessions`、`/fork`、`kimi export` ZIP、`/export-md` | **唯一明确文档化 foreign import**：`kimi import-sessions` 导入 Claude Code/Codex **父会话**；跳过子代理 | D | 手动 |
-| MiniMax Code v0.7.2 | `mcode`、`mcode exec`、`mcode acp` | 待验证：无仓库 fixture | `--continue`、`--session`、`--resume`、`/sessions`、`/fork`、`/rewind`、`/export`、`/transcript` | SDK/ACP 可驱动同一 runtime；无 native foreign importer | D / S / U | 手动 |
-| DeepSeek Harness（dsh）dsh-v0.2.3-alpha.3 | `dsh tui/web/headless/acp/sdk` | 待验证：无仓库 fixture | `dsh tui --resume`、`dsh headless --session-id`、Python `resume_session()`；Web ZIP 含子代理 | SDK/ACP 可驱动同一 runtime；无 native foreign importer；pre-release | D / S / U | 手动 |
+| 产品 ID | 产品与调研版本 | 入口 | relay 来源发现/导出 | 原生恢复/导入 | 跨工具接手结论 | 证据等级 | 模式 |
+|---|---|---|---|---|---|---|---|
+| claude-code | Claude Code 2.1.334 | `claude` | **仓库实测**：通用 JSONL descriptor + fixture | `--continue`、`--resume`、`/resume`、`/branch`、`--fork-session`、`/rewind`；子代理 transcript 独立保留 | 无原生 foreign importer；JSONL 官方明确为内部不稳定格式，外部解析只能受限 | D / 仓库实测 | 手动 |
+| codex | OpenAI Codex CLI rust-v0.173.0 | `codex`、`codex exec`、`codex app-server` | 待验证：无仓库 fixture | `codex resume`、`codex fork`、`codex exec resume`、`/resume`、`/fork`、`/worktree`；rollout JSONL 源码可核对 | app-server 可编程控制，但不是 foreign-session importer；fresh + card 是基线 | D / S | 手动 |
+| antigravity | Google Antigravity CLI 1.5.21（App 文档引用 v2.30.0+） | `agy` | 待验证：仓库无证据 | `agy -c`、`agy --conversation`、`/resume`、`/fork`、`/rewind`；App ↔ CLI 可迁移 | 仅 first-party App/CLI 可移植；无 Claude/Codex/ZCode 原生导入 | D / S / U | 手动 |
+| zcode | ZCode 4.1.2（源码 tag v4.0.0） | `zcode`、`zcode --web`、Desktop | **仓库实测**：metadata + SQLite descriptor | `zcode --resume <id> --cwd ... --json`、`--continue`、`/resume`；share-link 可 import 到 ZCode | share-link 仅 ZCode→ZCode；无 foreign session importer | D / S / 仓库实测 | 手动 |
+| kimi-code | Kimi Code 2.8.1（Desktop 1.5.1；2.9.0 canary） | `kimi`、`kimi web`、`kimi acp` | 待验证：无仓库 fixture | `--continue`、`--session`、`/sessions`、`/fork`、`kimi export` ZIP、`/export-md` | **唯一明确文档化 foreign import**：`kimi import-sessions` 导入 Claude Code/Codex **父会话**；跳过子代理 | D | 手动 |
+| minimax-code | MiniMax Code v0.7.2 | `mcode`、`mcode exec`、`mcode acp` | 待验证：无仓库 fixture | `--continue`、`--session`、`--resume`、`/sessions`、`/fork`、`/rewind`、`/export`、`/transcript` | SDK/ACP 可驱动同一 runtime；无 native foreign importer | D / S / U | 手动 |
+| dsh | DeepSeek Harness（dsh）dsh-v0.2.3-alpha.3 | `dsh tui/web/headless/acp/sdk` | 待验证：无仓库 fixture | `dsh tui --resume`、`dsh headless --session-id`、Python `resume_session()`；Web ZIP 含子代理 | SDK/ACP 可驱动同一 runtime；无 native foreign importer；pre-release | D / S / U | 手动 |
 
-> 模式口径见 §1。七项当前均为手动；自动拉起目前只有合成 Node worker 冒烟（`scripts/smoke-rescue-autolaunch.mjs`），真实产品自动拉起待后续任务实测。
+> 模式口径见 §1。七个基线产品当前均为手动；自动拉起目前只有合成 Node worker 冒烟（`scripts/smoke-rescue-autolaunch.mjs`），真实产品自动拉起待后续任务实测。
 
 ### 3.3 机器可读字段契约
 
-`scripts/smoke-rescue-matrix.mjs` 只读本文件，按以下映射校验；缺字段即失败：
+`scripts/smoke-rescue-matrix.mjs` 只读本文件，按以下映射校验；七个基线产品必须齐全，额外产品行必须同样字段完整；缺字段即失败：
 
 | 字段 | 载体 |
 |---|---|
-| product | 3.1 / 3.2 行首产品名 + 4.x 小节标题 |
+| product | 3.1 / 3.2 的「产品 ID」列 + 4.x `**产品 ID**` |
 | version | 3.2「产品与调研版本」列 |
 | entrypoint | 3.2「入口」列 |
 | capabilities | 3.1 五个能力列 |
@@ -96,12 +98,13 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 | evidenceGrade | 3.2「证据等级」列（D/S/U） |
 | mode | 3.2「模式」列（手动/自动/手动+自动） |
 
-产品集合恰好七个；这是 Task 1 的调研范围，不是 relay 的支持边界。
+七个基线产品是 `claude-code`、`codex`、`antigravity`、`zcode`、`kimi-code`、`minimax-code`、`dsh`；它们必须齐全。额外产品行允许，但必须同样字段完整。七个产品是证据/适配器样例，不是 relay 的支持边界。
 
 ## 4. 逐产品证据
 
 ### 4.1 Claude Code
 
+- **产品 ID**：claude-code
 - **身份/版本**：Anthropic 官方 terminal coding agent；调研时 changelog 2.1.334；入口 `claude`，npm `@anthropic-ai/claude-code`。
 - **父子关系**：非 fork 子代理使用独立上下文，transcript 位于 `~/.claude/projects/<project>/<session-id>/subagents/agent-<agent-id>.jsonl`；恢复父会话可恢复可恢复子代理。
 - **项目/工作树关联**：session 绑定项目/工作树；fork 可用 `isolation: "worktree"` 创建独立工作树。
@@ -114,6 +117,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 
 ### 4.2 OpenAI Codex CLI
 
+- **产品 ID**：codex
 - **身份/版本**：官方 `openai/codex` Rust CLI；调研时最新 release `rust-v0.173.0`（2026-12-02）；入口 `codex` / `codex exec` / `codex app-server`。
 - **父子关系**：subagent 是独立 thread；rollout metadata 带 `parent_thread_id` 与 fork lineage；继承父 sandbox/approval；主线程收集摘要；`/subagents` 可切换/检查/继续 thread。
 - **项目/工作树关联**：session fork/exec 可创建 managed worktree。
@@ -126,6 +130,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 
 ### 4.3 Google Antigravity
 
+- **产品 ID**：antigravity
 - **身份/版本**：Google Antigravity App + Antigravity CLI，不是同名第三方项目；CLI 1.5.21，入口 `agy`；App 版本未由 cited page 固定，部分功能文档引用 App v2.30.0+。
 - **父子关系**：subagent 可 `inherit`、`branch` worktree 或 `share` directory storage；空闲子代理带上下文重新唤醒；被杀子代理留下可读 JSONL。
 - **项目/工作树关联**：project 组一个或多个 folder/workspace；conversation 可在当前 folder 或新 Git worktree 运行。
@@ -138,6 +143,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 
 ### 4.4 ZCode
 
+- **产品 ID**：zcode
 - **身份/版本**：Z.ai 开源 coding workbench `zai-org/ZCode`；changelog 4.1.2（2026-12-01），源码核对 tag v4.0.0；入口 `zcode` / `zcode --web` / Desktop。
 - **父子关系**：SQLite `session.parent_id` 连接 fork/child；subagent 独立上下文、可检查 child-session、无嵌套 subagent。
 - **项目/工作树关联**：session 属于 project/workspace；支持 `isolation: "worktree"`；UI fork 可建新 worktree 并包含未提交改动。
@@ -150,6 +156,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 
 ### 4.5 Kimi Code
 
+- **产品 ID**：kimi-code
 - **身份/版本**：Moonshot AI 当前 `MoonshotAI/kimi-code`，区别于旧 `kimi-cli`；stable CLI 2.8.1、Desktop 1.5.1，另有 2.9.0 canary；入口 `kimi` / `kimi web` / `kimi acp`。
 - **父子关系**：main/subagent 各有 `agents/<id>/wire.jsonl`；subagent 独立上下文、只返回 final result；实验性 Tower mission 的 workers/reviewers 在 restart 后需重新 spawn。
 - **项目/工作树关联**：session 按 working directory 分组；普通 subagent 共享 session workspace；Tower mission 各自 branch/worktree，restart 后 `.tower/`、branches、worktrees 保留。
@@ -163,6 +170,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 
 ### 4.6 MiniMax Code
 
+- **产品 ID**：minimax-code
 - **身份/版本**：MiniMax AI 开源 `MiniMax-AI/minimax-code`，不是通用 MiniMax assistant；最新 release v0.7.2；入口 `mcode` / `mcode exec` / `mcode acp`；npm `@minimax-ai/code`。
 - **父子关系**：源码 schema 有 `parent_session_id`、`session_kind`、agent identity；普通 subagent 用户语义与自动 worktree 隔离未文档化（待验证）。
 - **项目/工作树关联**：schema 记录 workspace/project ID；fork recovery 可准备/恢复 owned Git worktrees。
@@ -175,6 +183,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 
 ### 4.7 DeepSeek Harness（dsh）
 
+- **产品 ID**：dsh
 - **身份/版本**：`deepseek-ai/deepseek-harness`，不是 generic shell；最新 tag `dsh-v0.2.3-alpha.3`（pre-release）；入口 `dsh`，提供 `tui/web/headless/acp/sdk/sdk-minimal` profiles。
 - **父子关系**：Session 是 append-only event log；header 持久化 `parentSession`、`delegationDepth`、`origin`、fork seed cut；subagent 是 child Session；普通 fork 复制 exact inherited prefix。
 - **项目/工作树关联**：worktree 由 `enter_worktree` 显式创建，不是自动 subagent isolation。
