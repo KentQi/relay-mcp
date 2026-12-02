@@ -41,10 +41,16 @@
 
 import { readdir, stat as fsStat } from 'node:fs/promises';
 import path from 'node:path';
-import { readFileSafe } from '../util.mjs';
+import { readFileSafe, sha256Hex } from '../util.mjs';
+import { redactCardSecrets } from './rescue-card.mjs';
 
 export const MAX_RESCUE_SCAN_CANDIDATES = 400;
 export const MAX_RESCUE_DISCOVERY_CANDIDATES = MAX_RESCUE_SCAN_CANDIDATES * 10;
+
+// T081:工具回执进入卡片的上限。摘要只保留有界脱敏片段;sha256 覆盖**完整**不可信内容,
+// 完整原文仍由已校验 transcript 承载(卡片不是第二真相源)。
+export const MAX_RECEIPT_ENTRIES = 200;
+export const MAX_RECEIPT_EXCERPT_CODE_POINTS = 4000;
 
 const clip = (s, n) => {
   const cps = Array.from(String(s ?? ''));
@@ -55,19 +61,27 @@ const clip = (s, n) => {
 /* 通用 JSONL 记录遍历器:大多数 harness 的 transcript 都是「一行一条 JSON」*/
 /* ------------------------------------------------------------------ */
 
-// 解析 JSONL,返回 { records(可解析对象数组), total, badLines }
+// 解析 JSONL,返回 { records(可解析对象数组), entries(带物理行号,1-based), total, badLines }
+// 行号用于 receipt 的 transcript 行范围:空行与坏行也计入物理行号,保证引用与原文一致。
 const readJsonl = (text) => {
-  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n').filter((l) => l.trim());
+  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
   const records = [];
+  const entries = [];
+  let total = 0;
   let bad = 0;
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    total += 1;
     try {
       const v = JSON.parse(line);
-      if (v && typeof v === 'object') records.push(v);
-      else bad += 1;
+      if (v && typeof v === 'object') {
+        records.push(v);
+        entries.push({ record: v, line: i + 1 });
+      } else bad += 1;
     } catch { bad += 1; }
   }
-  return { records, total: lines.length, badLines: bad };
+  return { records, entries, total, badLines: bad };
 };
 
 // 从一条记录里取出「消息外壳」:不同 harness 会把内容放在 message/content/parts 等不同位置。
@@ -129,7 +143,7 @@ const parseWithFieldMap = (text, map = {}) => {
     timestampField: 'timestamp', cwdField: 'cwd', sessionField: 'sessionId', agentField: 'agentId', branchField: 'gitBranch',
     ...map,
   };
-  const { records, total, badLines } = readJsonl(text);
+  const { records, entries, total, badLines } = readJsonl(text);
   const first = records[0] || {};
   const sig = {
     pendingToolUse: new Set(),
@@ -148,6 +162,9 @@ const parseWithFieldMap = (text, map = {}) => {
   const commands = [];
   const toolCalls = [];
   const todos = [];
+  const receipts = [];
+  // callId → {name, line}:receipt 用 tool_use 的行号作为 lineStart、结果行作为 lineEnd。
+  const callMeta = new Map();
   let prompt = '';
   let narrative = '';
   let lastSignalIndex = -1;
@@ -159,8 +176,33 @@ const parseWithFieldMap = (text, map = {}) => {
     return cur;
   };
 
-  for (let i = 0; i < records.length; i++) {
-    const rec = records[i];
+  // 工具结果块的完整文本(不可信):字符串原样;数组按 text 拼接;对象序列化兜底。
+  const toolResultText = (block) => {
+    const raw = block && block.content !== undefined ? block.content : (block ? block.output : undefined);
+    if (typeof raw === 'string') return raw;
+    if (Array.isArray(raw)) {
+      const parts = [];
+      for (const c of raw) {
+        if (typeof c === 'string') parts.push(c);
+        else if (c && typeof c === 'object' && typeof c.text === 'string') parts.push(c.text);
+      }
+      return parts.join('\n');
+    }
+    if (raw === undefined || raw === null) return '';
+    try { return JSON.stringify(raw); } catch { return String(raw); }
+  };
+  const receiptStatus = (block, full) => {
+    const s = String((block && block.status) || '').toLowerCase();
+    if (block && block.is_error === true) return 'failed';
+    if (s === 'error' || s === 'failed') return 'failed';
+    if (block && block.is_error === false) return 'succeeded';
+    if (['completed', 'succeeded', 'success', 'ok'].includes(s)) return 'succeeded';
+    if (['running', 'pending', 'in_progress'].includes(s)) return 'unknown';
+    return full ? 'succeeded' : 'unknown';
+  };
+
+  for (let i = 0; i < entries.length; i++) {
+    const { record: rec, line: recordLine } = entries[i];
     // 描述符可以在物化记录里标注 parseIssue(如来源行 JSON 损坏):这是损坏信号,不是内容。
     if (typeof rec.parseIssue === 'string' && rec.parseIssue) sig.parseIssues.push(clip(rec.parseIssue, 200));
     const msg = asMessage(rec, { roleField: m.role, roleMap: m.roleMap || {}, contentPath: m.contentPath });
@@ -212,6 +254,9 @@ const parseWithFieldMap = (text, map = {}) => {
           const input = b[m.toolInputPath] && typeof b[m.toolInputPath] === 'object' ? b[m.toolInputPath] : {};
           const id = b[m.toolIdPath];
           if (id) sig.pendingToolUse.add(String(id));
+          if (id != null && String(id) && !callMeta.has(String(id))) {
+            callMeta.set(String(id), { name: name || 'unknown', line: recordLine });
+          }
           toolCalls.push({ name: name || '(unknown)', input });
           if (m.writeTools.includes(name)) {
             const fp = m.filePathKeys.map((k) => input[k]).find((v) => typeof v === 'string' && v);
@@ -237,6 +282,22 @@ const parseWithFieldMap = (text, map = {}) => {
           const id = b[m.toolIdPath] ?? b.tool_use_id;
           if (id) sig.pendingToolUse.delete(String(id));
           if (b.is_error === true) hadError = true;
+          // receipt 级证据:编号可能只出现在工具结果里(assistant 文本从未提及)。
+          // 摘要脱敏 + 有界;sha256 覆盖完整不可信内容;行范围引用 transcript 原文。
+          if (id != null && String(id)) {
+            const callId = String(id);
+            const full = toolResultText(b);
+            const meta = callMeta.get(callId);
+            receipts.push({
+              callId,
+              tool: (meta && meta.name) || 'unknown',
+              status: receiptStatus(b, full),
+              excerpt: clip(redactCardSecrets(full), MAX_RECEIPT_EXCERPT_CODE_POINTS),
+              lineStart: meta && Number.isInteger(meta.line) ? meta.line : recordLine,
+              lineEnd: recordLine,
+              sha256: sha256Hex(full),
+            });
+          }
         }
         if (hadError) { sig.anyToolError = true; sig.trailingToolError = true; }
         else sig.trailingToolError = false;
@@ -264,6 +325,8 @@ const parseWithFieldMap = (text, map = {}) => {
     commands,
     toolCalls,
     todos: [...new Set(todos)],
+    // 只保留最近 200 条:长会话里最后发生的工具回执才是接手者最需要的;顺序保持 transcript 顺序。
+    receipts: receipts.slice(-MAX_RECEIPT_ENTRIES),
     narrative,
     recordCount: records.length,
     toolSignals: sig,
