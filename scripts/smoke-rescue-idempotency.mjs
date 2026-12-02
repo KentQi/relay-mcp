@@ -24,6 +24,7 @@ const CLI = path.join(RELAY, 'src', 'cli.mjs');
 const PROMPT_MARKER = 'PROMPT-MARKER-ONLY-IN-TRANSCRIPT-7f3c';
 // T077:新任务必须带可执行验收(Task 7 把缺省验收从警告翻转为硬拒绝)。
 const TAKEOVER_ACCEPTANCE = 'test:scripts/idempotency-acceptance.test.mjs';
+const nowIso = () => new Date().toISOString();
 
 let pass = 0;
 let fail = 0;
@@ -78,7 +79,8 @@ const waitDispatch = async (root, id, want, timeoutMs = 15000) => {
 const setRescue = (root, { sources = [], profiles = null } = {}) => {
   const p = path.join(root, '.relay', 'manifest.json');
   const mf = JSON.parse(read(p));
-  mf.rescue = { ...(mf.rescue || {}), sources };
+  // 夹具时间戳是相对当前时间写入的;365 天窗口是额外保险,避免任何固定日期再次变成时间炸弹。
+  mf.rescue = { ...(mf.rescue || {}), sources, maxAgeDays: 365 };
   if (profiles) mf.rescue.profiles = profiles;
   writeFileSync(p, JSON.stringify(mf, null, 2) + '\n');
 };
@@ -98,8 +100,8 @@ const makeMetaSource = (repo, srcRoot, agentId, { status = 'failed', error = '[1
     status,
     error,
     parentSessionId: 'parent',
-    createdAt: '2026-12-02T00:00:00.000Z',
-    updatedAt: '2026-12-02T00:00:10.000Z',
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
   });
   setRescue(repo, { sources: [{ profile: META_SPEC.id, root: srcRoot }], profiles: [META_SPEC] });
 };
@@ -110,11 +112,11 @@ const makeProbeSource = (repo, srcRoot, agentId, probeState, status = 'running')
   writeFileSync(file, [
     JSON.stringify({
       type: 'user', uuid: 'u1', sessionId: 's-probe', agentId, cwd: repo,
-      timestamp: '2026-12-02T00:00:00.000Z', message: { role: 'user', content: `任务 ${PROMPT_MARKER}` },
+      timestamp: nowIso(), message: { role: 'user', content: `任务 ${PROMPT_MARKER}` },
     }),
     JSON.stringify({
       type: 'assistant', uuid: 'a1', sessionId: 's-probe', agentId, cwd: repo,
-      timestamp: '2026-12-02T00:00:10.000Z',
+      timestamp: nowIso(),
       message: { role: 'assistant', model: 'fixture', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'pending-1', name: 'Read', input: {} }] },
     }),
   ].join('\n') + '\n');
@@ -213,7 +215,7 @@ const makeReceiver = (id, {
   }),
 });
 
-const { relayRescue, probeSourceLiveness } = await import('../src/engines/rescue.mjs');
+const { relayRescue, probeSourceLiveness, listRescueBrief } = await import('../src/engines/rescue.mjs');
 const { validateRescueCard } = await import('../src/engines/rescue-card.mjs');
 globalThis.__relayValidateCard = validateRescueCard;
 
@@ -281,6 +283,48 @@ try {
     'dispatch 记录 dispatchId/idempotencyKey', JSON.stringify(done));
     ok(done && ['alive', 'dead', 'unknown'].includes(done.sourceLiveness),
       'dispatch 记录 sourceLiveness', JSON.stringify(done));
+
+    // 四元组身份 + 卡片重锚(Important #2):takeover 后卡片必须补齐接手侧身份与任务号,
+    // state.cardSha256 必须指向新落盘字节,而不是旧卡 hash。
+    const cardAfter = readCard(repo, id);
+    const stateAfter = readState(repo, id);
+    const tasksAfterTk = read(path.join(repo, 'TASKS.md'));
+    const newTaskId = (tasksAfterTk.match(/^- \[ \] (T\d{3}) /m) || [])[1] || '';
+    ok(cardAfter && cardAfter.receiver && cardAfter.receiver.harness === 'fixture-fresh'
+      && cardAfter.receiver.profile === 'fixture-fresh' && cardAfter.receiver.model === 'taker-fresh'
+      && cardAfter.receiver.accountAlias === 'acct-1' && cardAfter.receiver.mode === 'fresh'
+      && cardAfter.receiver.version === '1.0.0',
+    'takeover 后卡片补齐 receiver harness/version/profile/model/account/mode', JSON.stringify(cardAfter && cardAfter.receiver));
+    ok(cardAfter && cardAfter.task.id === newTaskId && cardAfter.handoff.mode === 'fresh',
+      'takeover 后卡片补齐 task.id 与 handoff.mode', JSON.stringify({ task: cardAfter && cardAfter.task, handoff: cardAfter && cardAfter.handoff }));
+    ok(stateAfter && stateAfter.cardSha256 === sha256(Buffer.from(`${JSON.stringify(cardAfter, null, 2)}\n`, 'utf8')),
+      'state.cardSha256 已按新卡片字节重锚', String(stateAfter && stateAfter.cardSha256).slice(0, 12));
+    ok(/v2 卡片/.test(tk.text) && tk.text.includes(cardPath), 'takeover 输出包含卡片路径', tk.text.slice(0, 500));
+    const shownV2 = await engine({ root: repo, action: 'show', id });
+    ok(shownV2.status === 0 && /schema:v2/.test(shownV2.text) && /幂等键/.test(shownV2.text),
+      'show 渲染 v2 卡片(含 schema 与幂等键)', shownV2.text.slice(0, 600));
+    ok(shownV2.text.includes(cardPath), 'show 的接手说明包含卡片路径', shownV2.text.slice(-600));
+
+    // 导出失效:卡片身份更新后,旧 handoff.json 必须被明确失效,不能留下 stale 导出。
+    const exportRepo = freshRepo('fresh-export');
+    const exportSrc = mkTmp('fresh-export-src');
+    makeMetaSource(exportRepo, exportSrc, 'export-agent');
+    await engine({ root: exportRepo, action: 'capture', id: 'export-agent', confirm: true });
+    const exportId = rescueIds(exportRepo)[0] || '';
+    const exported = await engine({ root: exportRepo, action: 'export', id: exportId, confirm: true });
+    ok(exported.status === 0, '导出夹具生成 handoff.json', exported.text.slice(0, 400));
+    const handoffPath = path.join(cardDir(exportRepo, exportId), 'handoff.json');
+    ok(existsSync(handoffPath), '导出后 handoff.json 存在');
+    const exportReceiver = makeReceiver('fixture-export', { env: {} });
+    const exportTk = await engine({
+      root: exportRepo, action: 'takeover', id: exportId, model: 'taker-export', confirm: true,
+      acceptance: TAKEOVER_ACCEPTANCE, receiver: 'fixture-export', _receivers: [exportReceiver],
+    });
+    ok(exportTk.status === 0, '已导出卡片仍可 takeover', exportTk.text.slice(0, 500));
+    ok(!existsSync(handoffPath), 'takeover 更新卡片后旧 handoff.json 已删除(明确失效)');
+    ok((readState(exportRepo, exportId) || {}).export === null, 'state.export 已清空');
+    ok(/handoff\.json/.test(exportTk.text) && /失效|export/.test(exportTk.text),
+      'takeover 输出说明既有导出已失效', exportTk.text.slice(0, 800));
   }
 
   // ==========================================================================
@@ -557,11 +601,11 @@ try {
     const cardPath = path.join(cardDir(repo, id), 'card.json');
     writeFileSync(cardPath, `${read(cardPath)} `);
     const tk = await engine({ root: repo, action: 'takeover', id, model: 'taker-tamper', confirm: true, acceptance: TAKEOVER_ACCEPTANCE });
-    ok(tk.status === 0, '卡片损坏不阻止 takeover 本身', tk.text.slice(0, 500));
+    ok(tk.status === 1, '卡片被改动 → takeover 直接拒绝(fail-closed)', tk.text.slice(0, 500));
     ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')), 'v2 卡 hash 不一致 + autoLaunch:不派发');
     ok(!existsSync(marker), 'v2 卡 hash 不一致:副作用未执行');
-    ok(/卡片|校验|不可|card/i.test(tk.text) && /未启动|拒绝/.test(tk.text),
-      '输出可见 card 校验 blocker', tk.text.slice(0, 900));
+    ok((readState(repo, id) || {}).takeover === null, 'v2 卡 hash 不一致:未写 takeover 状态');
+    ok(/卡片|校验|不可|改动|card/i.test(tk.text), '输出可见 card 校验 blocker', tk.text.slice(0, 900));
   }
   {
     // (b) v2 state + 卡片是非法 JSON(hash 与 state 一致,走到解析失败分支)。
@@ -580,9 +624,10 @@ try {
     state.cardSha256 = sha256(Buffer.from(badRaw, 'utf8'));
     writeJson(statePath, state);
     const tk = await engine({ root: repo, action: 'takeover', id, model: 'taker-malformed', confirm: true, acceptance: TAKEOVER_ACCEPTANCE });
-    ok(tk.status === 0, '非法卡片不阻止 takeover 本身', tk.text.slice(0, 500));
+    ok(tk.status === 1, '非法卡片 → takeover 直接拒绝(fail-closed)', tk.text.slice(0, 500));
     ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')), 'v2 卡非法 JSON + autoLaunch:不派发');
     ok(!existsSync(marker), 'v2 卡非法 JSON:副作用未执行');
+    ok((readState(repo, id) || {}).takeover === null, 'v2 卡非法 JSON:未写 takeover 状态');
     ok(/卡片|JSON|校验|不可/i.test(tk.text), '输出可见卡片解析 blocker', tk.text.slice(0, 900));
   }
   {
@@ -598,6 +643,8 @@ try {
     rmSync(cardPath, { force: true });
     const statePath = path.join(cardDir(repo, id), 'state.json');
     const state = JSON.parse(read(statePath));
+    // 真实 v1 state 没有 version:2,也没有任何卡片锚点;把三者一起还原成 v1 形态。
+    state.version = 1;
     delete state.cardFile;
     delete state.cardSha256;
     writeJson(statePath, state);
@@ -607,9 +654,71 @@ try {
     ok(done && done.status === 'completed', 'v1 无卡片锚点:legacy autoLaunch 保持可用', JSON.stringify(done));
     ok(existsSync(marker), 'v1 无卡片锚点:副作用正常执行');
   }
+  {
+    // (d) v2 锚点被删除/篡改:不能降级成 v1 绕过卡片 hash 与 unknown-action 闸门。
+    //     三个变体都必须拒绝 takeover,且不派发、不写 state.takeover。
+    const tamperAnchor = async (tag, mutate) => {
+      const repo = freshRepo(tag);
+      const src = mkTmp(`${tag}-src`);
+      makeMetaSource(repo, src, `${tag}-agent`);
+      await engine({ root: repo, action: 'capture', id: `${tag}-agent`, confirm: true });
+      const id = rescueIds(repo)[0] || '';
+      const marker = path.join(mkTmp(`${tag}-marker`), 'ran.txt');
+      autoLaunchFor(repo, marker);
+      const sp = path.join(cardDir(repo, id), 'state.json');
+      const state = JSON.parse(read(sp));
+      mutate(state);
+      writeJson(sp, state);
+      const tk = await engine({ root: repo, action: 'takeover', id, model: `${tag}-taker`, confirm: true, acceptance: TAKEOVER_ACCEPTANCE });
+      return { tk, repo, id, marker };
+    };
+    {
+      const { tk, repo, id, marker } = await tamperAnchor('anchor-missing-sha', (s) => { delete s.cardSha256; });
+      ok(tk.status === 1 && /卡片|sha256|锚点/i.test(tk.text), 'v2 state 删除 cardSha256 → takeover 拒绝', tk.text.slice(0, 500));
+      ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')) && !existsSync(marker),
+        'v2 state 删除 cardSha256 → 不派发');
+      ok((readState(repo, id) || {}).takeover === null, 'v2 state 删除 cardSha256 → 未写 takeover');
+    }
+    {
+      const { tk, repo, id, marker } = await tamperAnchor('anchor-deleted', (s) => {
+        delete s.cardFile;
+        delete s.cardSha256;
+      });
+      ok(tk.status === 1 && /卡片|锚点|v2/i.test(tk.text),
+        'v2 state(version=2)删除全部锚点 → 仍 fail-closed,不降级为 v1', tk.text.slice(0, 500));
+      ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')) && !existsSync(marker),
+        'v2 state 删除全部锚点 → 不派发');
+      ok((readState(repo, id) || {}).takeover === null, 'v2 state 删除全部锚点 → 未写 takeover');
+    }
+    {
+      const { tk, repo, id, marker } = await tamperAnchor('anchor-path', (s) => { s.cardFile = '../../evil.json'; });
+      ok(tk.status === 1 && /cardFile|文件名|安全/i.test(tk.text),
+        'state.cardFile 路径逃逸 → takeover 拒绝', tk.text.slice(0, 500));
+      ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')) && !existsSync(marker),
+        'state.cardFile 路径逃逸 → 不派发');
+    }
+  }
 
   // ==========================================================================
-  console.log('\n== 8. probeSourceLiveness 永远向 unknown 失败,不向 dead ==');
+  console.log('\n== 8. session 简报:密钥型 agentId 在引擎边界前脱敏 ==');
+  // ==========================================================================
+  {
+    const repo = freshRepo('brief-redact');
+    const src = mkTmp('brief-redact-src');
+    const KEY = `sk-or-v1-${'C'.repeat(32)}`;
+    makeMetaSource(repo, src, `leak-${KEY}`);
+    const cap = await engine({ root: repo, action: 'capture', id: `leak-${KEY}`, confirm: true });
+    ok(cap.status === 0, '简报夹具 capture 成功', cap.text.slice(0, 400));
+    const brief = await listRescueBrief(repo);
+    const raw = JSON.stringify(brief);
+    ok(brief.pending.length === 1, '简报列出待接力卡', raw.slice(0, 400));
+    ok(!raw.includes(KEY), '简报对象不含密钥原文(agentId/sourcePath/cwd/evidence 均已脱敏)', raw.slice(0, 600));
+    ok(/REDACTED/.test(String(brief.pending[0] && brief.pending[0].agentId)),
+      '简报 agentId 保留可见脱敏标记', String(brief.pending[0] && brief.pending[0].agentId));
+  }
+
+  // ==========================================================================
+  console.log('\n== 8b. probeSourceLiveness 永远向 unknown 失败,不向 dead ==');
   // ==========================================================================
   {
     const noProbe = await probeSourceLiveness({ id: 'none' }, {});

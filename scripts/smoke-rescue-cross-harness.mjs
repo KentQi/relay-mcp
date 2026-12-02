@@ -379,7 +379,12 @@ try {
     'Step 3:B 接手引用 ONLY-IN-RECEIPT-42', marker3 && JSON.stringify(marker3).slice(0, 700));
   ok(marker3 && (marker3.snapshotDiff || []).includes(PROOF_PATH),
     'Step 3:B 看到快照 diff 中的未提交文件', marker3 && JSON.stringify(marker3.snapshotDiff));
-  ok(marker3 && marker3.cardSha256 === killedState.cardSha256, 'Step 3:B 校验卡片 hash', marker3 && marker3.cardSha256);
+  // T087:takeover 会把接手身份写回卡片并重锚 state.cardSha256,所以 B 读到的是**当前**卡片 hash;
+  // 不能用 takeover 前捕获的 killedState.cardSha256 做比较(那会要求卡片永远不变)。
+  const killedStateAfterTk = readState(repo1, killedId);
+  ok(marker3 && marker3.cardSha256 === (killedStateAfterTk && killedStateAfterTk.cardSha256)
+    && killedStateAfterTk.cardSha256 === sha256(read(path.join(cardDir(repo1, killedId), 'card.json'))),
+  'Step 3:B 校验卡片 hash(takeover 重锚后的当前卡片)', marker3 && marker3.cardSha256);
   const liveProof = existsSync(path.join(repo1, PROOF_PATH)) ? read(path.join(repo1, PROOF_PATH)) : '';
   ok(liveProof.includes(PROOF_CONTENT), 'Step 3:B 保留原有未提交修改(未被回滚)', liveProof);
   ok(existsSync(path.join(repo1, `${PROOF_PATH}.preserved-by-harness-b`)),

@@ -201,16 +201,16 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
 
 #### 接力单与交接（Card v2）
 
-每次 `capture` / `checkpoint` 在 `.relay/rescue/<id>/` 落本机现场（**永不入库**）：`state.json`（唯一锚点）、`card.json`（Card v2）、transcript 副本、工作区快照 ref，以及 `export` 产出的 `handoff.json`。读取时重算 sha256，卡片被改动即 fail-closed。
+每次 `capture` / `checkpoint` 在 `.relay/rescue/<id>/` 落本机现场（**永不入库**）：`state.json`（唯一锚点，`version: 2` + `cardSha256`）、`card.json`（Card v2）、transcript 副本、工作区快照 ref，以及 `export` 产出的 `handoff.json`。`show` / `takeover` / 自动派发都会重算卡片 sha256：卡片被改动、锚点被删除或 `cardFile` 路径不安全即 fail-closed（旧 v1 state 无锚点仍按 legacy 视图兼容）。
 
 Card v2 固定字段：
 
-- `source` / `receiver`（capture 时为 null）：来源与接手方的 harness/version/entrypoint/profile/model/accountAlias 身份；账户只存非敏感别名。当前 `source.harness` 记录来源描述符的 kind/id **占位**，尚未建立真实产品身份映射；`source.version` / `entrypoint` 取自描述符声明。takeover 的实际接手身份记录在 `state.takeover` 与 `dispatch.json`，不改写已落盘卡片。
+- `source` / `receiver`（capture 时为 null）：来源与接手方的 harness/version/entrypoint/profile/model/accountAlias 身份；账户只存非敏感别名。`source.harness` 记录来源描述符的 kind/id **占位**，尚未建立真实产品身份映射；`source.version` / `entrypoint` 取自描述符声明；`source.model` 只在已校验 transcript 明确给出 assistant 模型时记录，`accountAlias` 只在调用者提供时记录（当前 capture 无账户参数，故为 null）。**takeover 成功后会把接手侧身份写回卡片**（`receiver` 的 harness/version/entrypoint/profile/model/accountAlias/mode、`task.id`、`handoff.mode`），重锚 `state.cardSha256`；手动接管以 `receiver.mode="manual"`、`harness="manual"` 显式标注，不伪装成具体产品。既有 `handoff.json` 会因卡片身份更新而删除并清空 `state.export`（需要时重跑 `export`），不会留下 stale 导出。
 - `workspace`：controlRoot / executionRoot / cwd / branch / baseSha / headSha / changedPaths，以及归属 `dedicated | shared | unknown`（无法证明时填 `unknown`，绝不猜成 `dedicated`）。
 - `interruption`、`evidence`：transcript 路径 + sha256 + 字节数；快照 ref + 内容 sha256（`git diff HEAD..快照` 的摘要）；工具回执 `receipts`（callId、工具、状态、transcript 行范围、有界脱敏摘要、sha256；最多 200 条）。
 - `actions`（`succeeded | failed | unknown`）、`handoff`（mode / idempotencyKey / replayPolicy / warnings）、`provenance`。
 
-动作：`scan`（只读）→ `capture`（只抢救中断来源）或 `checkpoint`（事前保存，接受 live/complete 来源，不写 takeover）→ `show` / `takeover` / `report` / `drop`；`export` 把已校验卡片写成 `handoff.json` 并把 hash 记入 state，原样重跑为幂等复核。
+动作：`scan`（只读）→ `capture`（只抢救中断来源）或 `checkpoint`（事前保存，接受 live/complete 来源，不写 takeover）→ `show` / `takeover` / `report` / `drop`；`show` 以 Card v2 渲染为主（身份、receipts、actions、handoff、幂等键），再附从已校验 transcript 派生的现场与 takeover 推荐；`takeover` 的交接提示词带卡片路径与 receipts 摘要；`export` 把已校验卡片写成 `handoff.json` 并把 hash 记入 state，原样重跑为幂等复核。动作结果 `actions` 由宿主/接手适配器声明（核心不从 transcript 猜测副作用结果），capture 生成的卡片 `actions` 为空。
 
 #### 接手、liveness 与幂等
 

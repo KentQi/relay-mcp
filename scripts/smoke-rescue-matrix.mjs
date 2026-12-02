@@ -18,7 +18,7 @@
 // 用法:
 //   node scripts/smoke-rescue-matrix.mjs                # 校验仓库内矩阵
 //   node scripts/smoke-rescue-matrix.mjs <matrix-path>  # 校验副本(TDD 变异测试)
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -271,6 +271,25 @@ for (const id of allIds) {
   } else {
     ok(true, `${display} [${id}]${isExtra ? ' (额外产品)' : ''}: version/entrypoint/5 capabilities/evidence/evidenceGrade/mode 齐全`);
   }
+}
+
+// 时间炸弹守卫:发现型 rescue 套件若在夹具里写死日历日期,必须同时声明宽扫描窗口
+// (maxAgeDays;cross-harness 用 <<NOW>> 替换也算另一种解法——它没有固定日期,自然跳过)。
+// 这条检查很便宜,但能防止 `2026-11-26` 这类夹具再次在某一天突然全部失效。
+console.log('\n== 5. rescue 套件时间炸弹守卫 ==');
+{
+  const scriptsDir = path.join(REPO, 'scripts');
+  const files = readdirSync(scriptsDir).filter((f) => /^smoke-rescue.*\.mjs$/.test(f)).sort();
+  const fixedDate = /(?:createdAt|updatedAt|timestamp)\s*:\s*['"]20\d\d-\d\d-\d\dT/;
+  const discoverySource = /rescue\.sources|sources:\s*\[/;
+  let checked = 0;
+  for (const file of files) {
+    const text = readFileSync(path.join(scriptsDir, file), 'utf8');
+    if (!fixedDate.test(text) || !discoverySource.test(text)) continue;
+    checked += 1;
+    ok(/maxAgeDays/.test(text), `${file}: 固定时间戳 + 发现来源必须设置 maxAgeDays 宽窗口`);
+  }
+  ok(checked >= 2, '守卫至少覆盖两个发现型 rescue 套件', String(checked));
 }
 
 console.log(`\n===== 结果: ${pass} 通过 / ${fail} 失败 =====`);

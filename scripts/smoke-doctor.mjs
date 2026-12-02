@@ -112,6 +112,33 @@ try {
     writeFileSync(mfPath, mfBackup);
   }
 
+  console.log('\n== fixture 2b4:文档化的 profile 元数据键不再报未知 ==');
+  {
+    const mfUnknown = JSON.parse(mfBackup);
+    mfUnknown.rescue = {
+      ...(mfUnknown.rescue || {}),
+      profiles: [{
+        id: 'doc-profile',
+        title: 'documented metadata keys',
+        kind: 'jsonl-message',
+        filePattern: '^agent-(.+)\\.jsonl$',
+        roots: ['/tmp/example'],
+        version: '1.2.3',
+        entrypoint: 'fixture --resume',
+        capabilities: { discover: true, export: true, liveness: false },
+        maxRows: 10,
+      }],
+      sources: [{ profile: 'doc-profile', root: '/tmp/example' }],
+    };
+    writeFileSync(mfPath, JSON.stringify(mfUnknown, null, 2) + '\n');
+    const du = cli('relay_doctor', {});
+    const text = out(du);
+    ok(/D2[^\n]*OK/.test(text), 'D2 对完整 profile 元数据判定 OK', text.slice(0, 800));
+    ok(!/rescue\.profiles\[0\]\.(version|entrypoint|capabilities)/.test(text),
+      'version/entrypoint/capabilities 不再被报未知键', text.slice(0, 800));
+    writeFileSync(mfPath, mfBackup);
+  }
+
   console.log('\n== fixture 2c:D8 完成状态收敛(TASKS [x] 无 LOG 完成条目)==');
   {
     const tasksP = path.join(tmp, 'TASKS.md');

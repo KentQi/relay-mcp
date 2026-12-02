@@ -50,7 +50,7 @@ export const KNOWN_DEEP_KEYS = Object.freeze({
 });
 export const KNOWN_ARRAY_OBJECT_KEYS = Object.freeze({
   'rescue.sources': ['profile', 'root'],
-  'rescue.profiles': ['id', 'title', 'kind', 'roots', 'filePattern', 'metaFile', 'fieldMap', 'tables', 'session', 'message', 'part', 'maxRows'],
+  'rescue.profiles': ['id', 'title', 'kind', 'roots', 'filePattern', 'metaFile', 'fieldMap', 'tables', 'session', 'message', 'part', 'maxRows', 'version', 'entrypoint', 'capabilities'],
   'rescue.receivers': ['id', 'kind', 'title', 'harness', 'versions', 'capabilities', 'idempotentActions', 'command', 'args', 'env', 'cwd'],
   'rescue.profiles.tables': ['session', 'message', 'part'],
   'rescue.profiles.session': ['id', 'directory', 'parentId', 'title'],

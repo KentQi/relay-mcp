@@ -547,7 +547,7 @@ writeFileSync(process.argv[2], process.argv[3] || '');
     const external = { ...stateOf(repo, id), note: 'external-writer', updatedAt: new Date().toISOString() };
     const externalRaw = `${JSON.stringify(external, null, 2)}\n`;
     const rep = cli(repo, 'relay_rescue', { action: 'report', id, model: 'sc-taker', summary: 'CAS 应拦下', confirm: true },
-      { RELAY_TEST_EXTERNAL_STATE_WRITE: externalRaw });
+      { RELAY_RESCUE_TEST_MODE: '1', RELAY_TEST_EXTERNAL_STATE_WRITE: externalRaw });
     ok(rep.status === 1 && /CAS|冲突|被其他写入者/.test(out(rep)), '外部写入后 report 被 CAS 拒绝', out(rep).slice(0, 700));
     ok(read(statePath) === externalRaw, '外部写入被保留,没有被静默覆盖', read(statePath).slice(0, 300));
   }

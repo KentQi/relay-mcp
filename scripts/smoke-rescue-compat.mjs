@@ -140,6 +140,8 @@ const useJsonlSource = (repo, sourceRoot, agentId = 'compat-jsonl-agent', prompt
 const downgradeToV1 = (repo, id, harness) => {
   const dir = cardDir(repo, id);
   const st = stateOf(repo, id);
+  // 真实 v1 state 没有 version:2;只删锚点而保留 version 2 会(正确地)被当成被篡改的 v2 卡。
+  st.version = 1;
   delete st.profile;
   delete st.transcriptless;
   delete st.cardFile;

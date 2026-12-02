@@ -18,6 +18,9 @@
 //   interruption: {kind,label,evidence,detectedAt}
 //   evidence: {transcript:{path,sha256,bytes,lineCount,excerpt}, receipts:[...], snapshot:{ref,sha256,description}}
 //   actions: [{id,kind,name,outcome,evidenceRef,idempotent}]
+//            —— 核心 capture 不从 transcript 自行推断「动作结果」;outcome 由宿主/接手适配器
+//            填充后才用于未知副作用闸门。capture 生成的卡片 actions 为空是设计事实:
+//            「结果未知的副作用」不能靠猜测 transcript 得出,只能由适配器声明。
 //   handoff: {mode,idempotencyKey,replayPolicy,warnings}
 //   provenance: {generator,generatorVersion,generatedAt,sourceCardId,previousId,dispatchId}
 import { redactSecrets, scanSecrets, sha256Hex } from '../util.mjs';
@@ -30,10 +33,6 @@ const FENCE_TICKS = '`'.repeat(3);
 const HEX64 = /^[0-9a-f]{64}$/;
 // id 会进入 .relay/rescue/<id>/ 路径;与 rescue.mjs 的 isSafeId 同口径,防止 ../ 逃逸。
 const SAFE_ID = /^[a-z0-9][a-z0-9._-]{0,80}$/i;
-// OpenRouter 的 sk-or-v1-* 不在 util.SECRET_CONTENT_RULES 的旧规则里(sk- 后跟 'or' 会提前断在连字符),
-// 但它是真实的密钥形态;卡片层补一条窄规则。只用于检测/脱敏,错误信息不回显密钥本体。
-const OPENROUTER_KEY = /sk-or-v1-[A-Za-z0-9]{16,}/;
-const CARD_SECRET_RULES = [['OpenRouter key', OPENROUTER_KEY]];
 
 export class RescueCardError extends Error {
   constructor(errors) {
@@ -81,12 +80,11 @@ export const hashRescueCard = (card) => {
 /* ---------------------------- 密钥扫描 ---------------------------- */
 
 // 逐字符串定位,错误只报字段路径与规则名,绝不回显命中内容。
+// 规则只来自 util.SECRET_CONTENT_RULES(单一来源):rescue 卡片、输出脱敏与 R11 协议闸门
+// 必须使用同一份规则表,否则某一层漏掉的 provider 形态会成为旁路。
 const collectSecretErrors = (value, path, errors) => {
   if (typeof value === 'string') {
     for (const hit of scanSecrets(value)) errors.push(`${path} 含疑似密钥(${hit.rule})`);
-    for (const [rule, re] of CARD_SECRET_RULES) {
-      if (re.test(value)) errors.push(`${path} 含疑似密钥(${rule})`);
-    }
     return;
   }
   if (Array.isArray(value)) {
@@ -500,13 +498,10 @@ const neutralizeFence = (text) => String(text ?? '').replace(/\r\n/g, '\n').spli
 const fence = (text, lang = 'text') => [FENCE_TICKS + lang, neutralizeFence(text), FENCE_TICKS].join('\n');
 
 // 脱敏后再进入输出;行内字段压成单行,防止不可信文本伪造 Markdown 结构。
-// 导出为公共助手:生成卡片的**预脱敏**路径(capture/checkpoint、receipt 摘要)必须复用同一组规则,
-// 否则 util.SECRET_CONTENT_RULES 之外的卡片级规则(如 OpenRouter key)会让整次 capture 在
-// createRescueCard 的 fail-closed 校验处失败,而不是被安全地脱敏。
-export const redactCardSecrets = (text) => {
-  const base = redactSecrets(String(text ?? '')).text;
-  return base.replace(new RegExp(OPENROUTER_KEY.source, 'g'), (m) => `[REDACTED:OpenRouter key:${m.slice(0, 4)}…]`);
-};
+// 导出为公共助手:生成卡片的**预脱敏**路径(capture/checkpoint、receipt 摘要)必须复用同一组规则。
+// 规则来自 util.SECRET_CONTENT_RULES 的单一来源(含 OpenRouter sk-or-v1-*),这样卡片校验、
+// 输出脱敏与协议文件闸门不会出现「某一层认识、另一层不认识」的旁路。
+export const redactCardSecrets = (text) => redactSecrets(String(text ?? '')).text;
 const redactAll = (text) => redactCardSecrets(String(text ?? ''));
 const inline = (v, fallback = '') => {
   const text = v === undefined || v === null || v === '' ? fallback : String(v);

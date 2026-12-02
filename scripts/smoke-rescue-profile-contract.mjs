@@ -317,6 +317,8 @@ const main = async () => {
         ['未知 kind', [{ id: 'bad-kind', kind: 'mystery', versions: ['1.0'] }], /mystery/],
         ['声明 buildInvocation 但缺 command', [{ id: 'bad-cap', versions: ['1.0'], capabilities: { buildInvocation: true } }], /buildInvocation/],
         ['未知模板占位符', [{ id: 'bad-tpl', versions: ['1.0'], command: 'echo', args: ['{{nope}}'] }], /nope/],
+        ['残缺左花括号', [{ id: 'bad-brace-l', versions: ['1.0'], command: 'echo', args: ['{{cardPath'] }], /花括号/],
+        ['孤立右花括号', [{ id: 'bad-brace-r', versions: ['1.0'], command: 'echo', args: ['cardPath}}'] }], /花括号/],
       ];
       for (const [label, specs, pattern] of rejectCases) {
         const r = await tryCall(() => resolveReceiverProfiles({ specs }));
