@@ -111,10 +111,13 @@ const isFenced = (text, needles) => needles.every((n) => {
 
 // 把「来源根」声明进仓库的 manifest.rescue.sources(声明式来源),可选注册自定义描述符。
 // 这与生产用法一致:核心不扫描任何默认目录,来源一律显式声明。
+// 夹具内的时间戳是写死的历史值;这里用超宽扫描窗口,避免套件随墙钟老化后
+// 在发现阶段就被 maxAgeDays 丢掉(而不是被归属/admission 规则跳过)——T087 时间炸弹回归。
+// 产品默认窗口(7 天)不变,本套件验证的是归属/中断分类,不是窗口本身。
 const setRescueSources = (root, sources, profiles = null) => {
   const p = path.join(root, '.relay', 'manifest.json');
   const mf = JSON.parse(readFileSync(p, 'utf8'));
-  mf.rescue = { ...(mf.rescue || {}), sources };
+  mf.rescue = { ...(mf.rescue || {}), sources, maxAgeDays: 365 };
   if (profiles) mf.rescue.profiles = profiles;
   writeFileSync(p, JSON.stringify(mf, null, 2) + '\n');
 };
