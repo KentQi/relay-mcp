@@ -1,5 +1,12 @@
 # 会话日志(最新在上)
 
+## 2026-12-02 10:52 | model=claude-fable-release-v2.1.3 | task=维护
+- 摘要: 维护出场:v2.1.3 已发布。T076 完成提交 941ece1 已推 origin/main;CI run 46794996623 第 1 次尝试中 test(22)/test(24) 死在 actions/checkout 的拉仓库阶段(GnuTLS recv error -110 / SSL connection timeout / curl 16 HTTP2 framing error,零测试输出),判定为自托管 runner 到 github.com 的网络抖动而非代码缺陷,gh run rerun --failed 后 attempt 2 三个 job 全绿(Node 22/24/26)。tag v2.1.3 打在 941ece1(= CI 绿提交),GitHub Release「v2.1.3 — 历史校正证据机制与 CI runner 开关」已发布(非草稿、非预发布,publishedAt 2026-12-02T02:50:22Z,无附件)。发布后复核:远端 tag 剥离后指向 941ece1,sh ./verify 在该提交 PASS 10/WARN 0/ERROR 0。
+- 事实(v2): mode=single | 文件 0 | ± +0/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 12·WARN 0·ERROR 0 | 耗时: 98s
+- 负结果: CI 红灯先分辨是代码缺陷还是基础设施抖动:run 46794996623 的两个 job 零测试输出、全部死在 actions/checkout 的 Fetching the repository,重试三次同样报错,是链路问题;处置是 gh run rerun --failed 重跑同一提交,不是在红灯提交上打 tag。
+- 负结果: GnuTLS 报错签名说明 ci-local 是 Linux runner;同机(macOS)的 git push 与 git ls-remote 同时正常,说明故障只在 runner 那条网络路径——排查要往 runner 侧走,不要改仓库代码。
+- 负结果: 自托管 runner 的 checkout 阶段对 github.com 的稳定性不足,发布前应预留重跑余量;发布规则仍是 tag 必须打在 CI 全绿的提交上。
+
 ## 2026-12-02 10:25 | model=claude-fable-release-v2.1.3 | task=T076 完成
 - 摘要: T076 完成 v2.1.3 定版与发布前验证：package.json/plugin.json 同步为 2.1.3，CHANGELOG 的 [Unreleased] 定版为 [2.1.3] - 2026-12-02，并补记 7194581 的 CI runner 开关。发布前取证：npm test 32 套 0 失败、relay_verify full PASS 12/WARN 0/ERROR 0、doctor 9 检全 OK、插件校验 0 fatal（plugin.json version=2.1.3）、npm pack dry-run 56 文件 249.3 kB、git diff --check 干净。按用户授权，出场后推送 main，待 Node 22/24/26 CI 全绿再打 tag v2.1.3 并创建 GitHub Release。
 - 事实(v2): mode=single | 文件 3 | ± +6/-3 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 12·WARN 0·ERROR 0 | 耗时: 105s
