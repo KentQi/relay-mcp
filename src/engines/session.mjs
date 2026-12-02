@@ -727,7 +727,7 @@ export const relaySessionStart = async (args = {}) => {
     if (brief.pending.length) {
       rescueSection = brief.pending.slice(0, 4).map((st) => {
         const c = st.classification || {};
-        return `- \`${st.id}\` | ${c.label || '未知'} | ${st.harness} | ${st.agentId || ''}${st.task ? ` | task=${st.task}` : ''}`;
+        return `- \`${st.id}\` | ${c.label || '未知'} | ${st.source || st.profile || '未知'} | ${st.agentId || ''}${st.task ? ` | task=${st.task}` : ''}`;
       });
       const more = brief.pending.length > 4 ? `(另有 ${brief.pending.length - 4} 张)` : '';
       rescueSection.push(`- ${more}接手:\`relay_rescue { "action": "show", "id": "<上面的 rs-...>" }\`,再由另一模型 \`takeover\`。共 ${brief.total} 张接力单。`);

@@ -9,7 +9,7 @@
 //   - 有界收尾:超时后 SIGTERM → SIGKILL → 最终强制 close 结算,不无限等待。
 import { spawn } from 'node:child_process';
 import {
-  closeSync, existsSync, fdatasyncSync, openSync, readFileSync, renameSync, unlinkSync, writeSync,
+  closeSync, existsSync, fchmodSync, fdatasyncSync, openSync, readFileSync, renameSync, unlinkSync, writeSync,
 } from 'node:fs';
 import path from 'node:path';
 
@@ -35,6 +35,8 @@ const atomicWriteState = () => {
 const state = {
   status: 'running',
   pid: null,
+  // worker 自己的 pid:worker 在发布子进程 pid 后死亡时,读者据此判断 running 已无收尾人。
+  workerPid: process.pid,
   cwd: cfg.cwd,
   startedAt: cfg.startedAt || new Date().toISOString(),
   finishedAt: '',
@@ -45,7 +47,9 @@ const state = {
 };
 atomicWriteState();
 
-const fd = openSync(outPath, 'a');
+const fd = openSync(outPath, 'a', 0o600);
+// 已存在的 dispatch.log 可能是旧版本以 0644 创建的;显式收紧,避免子进程输出里的敏感内容被同机其他用户读取。
+try { fchmodSync(fd, 0o600); } catch { /* 非 POSIX/权限不足时保持原状,不阻断执行 */ }
 let outputBytes = 0;
 const writeOutput = (buf) => {
   if (outputBytes >= cfg.maxOutputBytes) return;
