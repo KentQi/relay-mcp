@@ -197,7 +197,7 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
 - `sources` 每条是 `{ profile?, root }` 或裸路径；**为空时不扫描任何目录**（不读 home、不猜安装位置）。描述符里的 `roots` 不会被扫描器读取——来源只来自 `sources` 或显式 `source`，`roots` 不能绕过 `rescue.sources`。
 - 显式 `source` 的归属由调用者确认：卡片记录 `ownership: "explicit"` 并附警告，不伪装成自动发现。
 - `maxAgeDays` / `maxBytes` 非法时回退默认。
-- `autoLaunch` 默认关闭；`command` 是 **argv 数组**(不经 shell),支持 `{{prompt}}/{{root}}/{{task}}/{{rescueId}}/{{model}}` 占位符。worker 独立后台运行,状态写 `.relay/rescue/<id>/dispatch.json`(原子发布);运行中或状态损坏时禁止 takeover/report/drop。
+- `autoLaunch` 默认关闭；`command` 是 **argv 数组**(不经 shell),支持 `{{prompt}}/{{root}}/{{task}}/{{rescueId}}/{{model}}` 占位符；未知 `{{...}}` 占位符在配置校验期拒绝（fail-closed），不会静默替换为空串。worker 独立后台运行,状态写 `.relay/rescue/<id>/dispatch.json`(原子发布);运行中或状态损坏时禁止 takeover/report/drop。
 
 #### 接力单与交接（Card v2）
 
@@ -215,11 +215,11 @@ Card v2 固定字段：
 #### 接手、liveness 与幂等
 
 - `takeover` 参数：`receiver`、`receiverVersion`、`account`、`mode`（`fresh | native`）、`force`、`acceptance`，以及必填 `model` + `confirm`。没有 `receiver` 时按手动 fresh 接力；若配置了 `autoLaunch`，则走旧的通用自动拉起路径。
-- 接手适配器在 `manifest.rescue.receivers` 声明（纯 JSON；声明式只支持 `fresh`）。argv 必须引用卡片路径或 `RELAY_RESCUE_CARD`，不得内联完整 prompt；env 强制携带 `RELAY_RESCUE_CARD / SNAPSHOT_REF / DISPATCH_ID / TASK / MODEL / ACCOUNT_ALIAS`。native 恢复只能由宿主注入的函数式 receiver 提供，且版本必须精确匹配；不匹配时拒绝并建议 `fresh`。relay 不内置任何产品 receiver。
+- 接手适配器在 `manifest.rescue.receivers` 声明（纯 JSON；声明式只支持 `fresh`）。argv 必须引用卡片路径或 `RELAY_RESCUE_CARD`，不得内联完整 prompt；env 强制携带 `RELAY_RESCUE_CARD / SNAPSHOT_REF / DISPATCH_ID / TASK / MODEL / ACCOUNT_ALIAS`。native 恢复只能由宿主注入的函数式 receiver 提供，且要求可核验的版本锁（`receiverVersion` 必须提供并匹配 `versions`）；缺失或不匹配时拒绝并建议 `fresh`。relay 不内置任何产品 receiver。
 - liveness：来源描述符可提供探针。`alive` 默认拒绝 takeover，只有 `force:true` 且 `confirm:true` 同时具备才允许；`unknown` 绝不当成 dead，自动派发在元数据状态为 `running/active` 且探针未证明 dead 时必须显式 `force:true`。元数据已声明 `failed`/429 等终态时，`unknown` 本身不要求 force。
 - 幂等：派发身份由卡片的 `handoff.idempotencyKey` 派生 `dispatchId`，同一张卡片重复 takeover 只启动一个 worker；`dispatch.json` 记录 `dispatchId / receiver / receiverVersion / model / accountAlias / mode / idempotencyKey / sourceLiveness`。卡片含 `outcome:"unknown"` 的动作时，自动派发默认拒绝，除非卡片策略 `allowed`、receiver 声明幂等或显式 `force:true`（当前 `force` 同时充当该确认开关）。
 - 验收：takeover 登记**新任务**必须提供可执行验收（`test:<js/ts 路径>` 或 `manifest.acceptance.commands` 白名单命令），缺失即硬拒绝；卡片已关联任务时从 TASKS 继承该任务的验收。
-- 自动拉起与 receiver 共用同一 worker 生命周期，注入 argv 前按基础密钥规则脱敏。**已知限制**：argv 注入目前只用 util 层脱敏规则，`sk-or-v1-*` 形态尚未覆盖（follow-up），不要宣称 argv 已完全脱敏。
+- 自动拉起与 receiver 共用同一 worker 生命周期；注入 argv 的 prompt 等值按**卡片级脱敏规则**处理（含 `sk-or-v1-*` OpenRouter 形态），未知 `{{...}}` 占位符在配置校验期 fail-closed。
 
 能力边界：真实 harness 的接手在本环境**全部待验证**（只探测到 Claude Code 2.1.325；合成 Node worker / 合成 receiver 夹具已通过）。各产品能力以 [能力矩阵](docs/04-test/14-rescue-harness-capability-matrix-v1.0.md) 为唯一真相源，本文不复述。
 

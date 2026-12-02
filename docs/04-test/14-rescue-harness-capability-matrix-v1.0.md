@@ -30,12 +30,12 @@ status: 能力基线（2026-12-02；relay 侧合成实测；真实 harness 待�
 | 环节 | 手动接管 | receiver 派发（声明式） | legacy autoLaunch |
 |---|---|---|---|
 | 触发 | `relay_rescue takeover` 输出 Card v2 渲染视图与交接说明，由人/编排器派发 | `takeover { receiver }` 解析 `manifest.rescue.receivers`、校验卡片/版本后启动 detached worker | `manifest.rescue.autoLaunch.command` 启动 detached worker |
-| 接手方拿到的提示 | Card v2（source/receiver 身份、任务、workspace、transcript 摘要、receipts、actions、handoff） | argv 必须引用卡片路径或 `RELAY_RESCUE_CARD`；卡片路径与快照 ref 等六个 `RELAY_RESCUE_*` env 注入，不内联完整 prompt | argv 内联 util 脱敏后的 `{{prompt}}` 与 root/task/rescueId/model 占位符；worker env 只加 `RELAY_RESCUE_ID/TASK/MODEL`，不传卡片路径或快照，继承环境 |
+| 接手方拿到的提示 | Card v2（source/receiver 身份、任务、workspace、transcript 摘要、receipts、actions、handoff） | argv 必须引用卡片路径或 `RELAY_RESCUE_CARD`；卡片路径与快照 ref 等六个 `RELAY_RESCUE_*` env 注入，不内联完整 prompt | argv 内联卡片级规则脱敏后的 `{{prompt}}`（含 OpenRouter 形态）与 root/task/rescueId/model 占位符；未知占位符拒绝；worker env 只加 `RELAY_RESCUE_ID/TASK/MODEL`，不传卡片路径或快照，继承环境 |
 | 接力单 | `.relay/rescue/<id>/card.json` + `state.json`（本机锚点）；`export` 可生成 `handoff.json` | 同一张卡片，argv/env 拿到卡片路径 | 不传卡片路径；只有内联 prompt 与 env ID，没有结构化卡片交接 |
 | 快照 | 卡片记录快照 ref + 内容 sha256；输出 `git diff HEAD..<ref>` 命令，不自动恢复 | `RELAY_RESCUE_SNAPSHOT_REF` 传给接手方，不自动恢复 | 不传快照，不恢复 |
 | cwd | 由接手方选择 | 缺省取 `card.workspace.executionRoot`（被救子代理自己的 cwd） | `manifest.rescue.autoLaunch.cwd` 或 `controlRoot`；不会自动等于 executionRoot |
 | 身份 | 来源/接手 harness/version/model/accountAlias 分别记录（`source.harness` 当前是描述符 kind/id 占位） | `dispatch.json` 记录 dispatchId/receiver/receiverVersion/model/accountAlias/mode/idempotencyKey/sourceLiveness | `dispatch.json` 记录 dispatchId/model/accountAlias/mode/sourceLiveness（receiver=null）；worker env 仅 ID/TASK/MODEL，不记录真实 harness/version/account |
-| 原生恢复 | 无内置 native receiver | 只能由宿主注入的函数式 receiver 提供；声明式只支持 fresh，且 native 要求精确版本匹配 | 无 |
+| 原生恢复 | 无内置 native receiver | 只能由宿主注入的函数式 receiver 提供；声明式只支持 fresh，且 native 要求可核验版本锁（`receiverVersion` 必填且匹配 `versions`），缺失或不匹配即拒绝并建议 fresh | 无 |
 
 当前核心是 descriptor-driven：内置只有通用 `jsonl-agent` / `json-meta`；来源与接手方都由 manifest 声明，没有内置的具体产品 adapter。合成实验室（harness-a / harness-b / eighth-harness）已通过；真实 harness 的 relay 接管仍只能手工完成，autoLaunch 只用合成 Node worker 验证，未验证真实产品。
 
@@ -47,8 +47,8 @@ status: 能力基线（2026-12-02；relay 侧合成实测；真实 harness 待�
 - **capture / checkpoint**：`state.json` 持久化 `profile/agentId/parentSessionId/sourcePath/transcriptFile/bytes/sha256/cwd/controlRoot/executionRoot/task/branch/sourceStatus/sourceError/snapshotRef/snapshotSha/snapshotNote/snapshotRoot/snapshotExcluded/previousId/note/takeover/report/cardFile/cardSha256/export`；`prompt/narrative/classification` 每次读取时从已校验 transcript 派生，不落盘。Card v2 落 `card.json`，`evidence.receipts` 最多 200 条，工作区归属 `dedicated/shared/unknown`。`checkpoint` 接受 live/complete，`capture` 拒绝 complete/alive。
 - **export / show**：`export` 复核 `state.cardSha256` 后写 `handoff.json`，写后读回校验并记录导出 hash；原样重跑为幂等复核，篡改 fail-closed。`show` 对 alive 或 running+unknown 来源不再推荐直接 takeover。
 - **takeover（手动）**：输出 Card v2 渲染视图、原始 prompt、已改文件、跑过的命令、最后叙述、快照 ref 与 `git diff HEAD..<ref>` 命令；不自动 checkout/reset。新任务缺 `acceptance` 硬拒绝；已有任务从 TASKS 继承。
-- **takeover（receiver）**：声明式 receiver 只支持 fresh；argv 必须引用卡片路径/`RELAY_RESCUE_CARD`，env 强制六个 `RELAY_RESCUE_*` 键；native 要求函数式 receiver 且版本精确匹配。派发身份由 `handoff.idempotencyKey` 派生，同一卡片只启动一个 worker。
-- **takeover（自动拉起）**：`validateAutoLaunch` 只替换 `{{prompt}}/{{root}}/{{task}}/{{rescueId}}/{{model}}`；`cwd` 默认 controlRoot，不会自动等于 executionRoot；worker 注入 `RELAY_RESCUE_ID/TASK/MODEL` 并继承环境。argv 注入只使用 util 层脱敏规则（`sk-or-v1-*` 形态未覆盖，follow-up）。
+- **takeover（receiver）**：声明式 receiver 只支持 fresh；argv 必须引用卡片路径/`RELAY_RESCUE_CARD`，env 强制六个 `RELAY_RESCUE_*` 键；native 要求函数式 receiver 且提供可核验版本锁（`receiverVersion` 必填且精确匹配 `versions`），缺失或不匹配即拒绝并建议 fresh。派发身份由 `handoff.idempotencyKey` 派生，同一卡片只启动一个 worker。
+- **takeover（自动拉起）**：`validateAutoLaunch` 只替换 `{{prompt}}/{{root}}/{{task}}/{{rescueId}}/{{model}}`，未知 `{{...}}` 占位符在配置校验期 fail-closed；`cwd` 默认 controlRoot，不会自动等于 executionRoot；worker 注入 `RELAY_RESCUE_ID/TASK/MODEL` 并继承环境。argv 注入的 prompt 等值按卡片级脱敏规则处理（含 `sk-or-v1-*` OpenRouter 形态）。
 - **liveness**：`alive` 默认拒绝 takeover，`force:true` + `confirm:true` 同时具备才放行；`unknown` 绝不当 dead；running/active + 未知时自动派发需 `force:true`；元数据 failed/429 终态本身不要求 force。
 - **report**：要求与 takeover 相同的 `model`；写入 `report` 后释放接力锁；同 model + 同 summary 为幂等重试；自动拉起仍在 running 时拒绝回写。
 
@@ -225,7 +225,6 @@ status: 能力基线（2026-12-02；relay 侧合成实测；真实 harness 待�
 1. 真实 harness 接手全部待验证；本环境只探测到 Claude Code 2.1.325，合成夹具通过不代表真实产品通过。
 2. 没有针对具体产品的来源/接手 adapter（设计上由 `rescue.profiles` / `rescue.receivers` 声明）；真实产品字段映射与版本证据仍待补齐。
 3. `source.harness` 当前记录来源描述符的 kind/id 占位，真实产品身份映射待后续任务；`source.version`/`entrypoint` 取决于描述符声明。
-4. `validateAutoLaunch` 的 argv 注入只使用 util 层脱敏规则，`sk-or-v1-*` 形态尚未覆盖、可能进入 worker argv（follow-up）。
-5. MCP 传输不做未知键校验（CLI 按 `inputSchema` 拒绝），为预存缺口。
-6. native 恢复没有内置 adapter：声明式 receiver 只支持 fresh，native 只能由宿主注入函数式 receiver 且要求精确版本匹配。
-7. liveness 探针由描述符可选提供；没有探针时一律 `unknown`（不视为 dead），running/active 来源的自动派发需要显式 `force:true`。
+4. MCP 传输不做未知键校验（CLI 按 `inputSchema` 拒绝），为预存缺口。
+5. native 恢复没有内置 adapter：声明式 receiver 只支持 fresh，native 只能由宿主注入函数式 receiver，且必须提供可核验版本锁（`receiverVersion` 必填且匹配 `versions`）；缺失或不匹配即拒绝并建议 fresh。
+6. liveness 探针由描述符可选提供；没有探针时一律 `unknown`（不视为 dead），running/active 来源的自动派发需要显式 `force:true`。
