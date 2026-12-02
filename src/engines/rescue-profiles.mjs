@@ -14,6 +14,12 @@
 //     parse(text) => Parsed|null                    把 transcript 文本解析成结构化摘要
 //     loadTranscript?(candidate) => Promise<Buffer|string>  可选:来源不是文件时用它读取字节
 //     transcriptless?: boolean  true = 该格式不提供可复制的 transcript(只有元数据)
+//     version?: string          可选:适配器/格式版本(写卡片 source.version)
+//     entrypoint?: string       可选:人类可读入口(写卡片 source.entrypoint)
+//     capabilities?: {discover:boolean, export:boolean, liveness:boolean}
+//                               可选能力声明;缺省 {discover:true, export:!transcriptless, liveness:false}
+//     probeLiveness?(candidate) => Promise<{state:'alive'|'dead'|'unknown', evidence:string[]}>
+//                               可选探活;提供探针且未显式声明 liveness 时缺省 liveness=true
 //   }
 //
 //   Candidate 统一字段(引擎只读这些,不读 harness 私有字段):
@@ -414,6 +420,31 @@ const jsonMetadataProfile = (id, title, { roots, metaFile = 'metadata.json', fie
 });
 
 /* ------------------------------------------------------------------ */
+/* 可选能力字段:旧描述符不需要改形状,注册时统一补齐缺省值             */
+/* ------------------------------------------------------------------ */
+
+// 能力声明是可选的:旧 profile(只有 discover/parse/transcriptless)在注册时得到
+//   { discover:true, export:!transcriptless, liveness:false }
+// —— discover/parse/roots 等行为原样保留,只是把隐含能力显式化。
+// 提供 probeLiveness 但未显式声明 liveness 的适配器按「能力存在」推导为 true;
+// 显式 false 仍然尊重(例如探针存在但当前版本禁用)。
+export const withProfileDefaults = (profile) => {
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile) || !profile.id) return profile;
+  const declared = profile.capabilities && typeof profile.capabilities === 'object' && !Array.isArray(profile.capabilities)
+    ? profile.capabilities
+    : {};
+  const pick = (key, fallback) => (typeof declared[key] === 'boolean' ? declared[key] : fallback);
+  return {
+    ...profile,
+    capabilities: {
+      discover: pick('discover', true),
+      export: pick('export', !profile.transcriptless),
+      liveness: pick('liveness', typeof profile.probeLiveness === 'function'),
+    },
+  };
+};
+
+/* ------------------------------------------------------------------ */
 /* 注册表                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -436,6 +467,18 @@ export { parseWithFieldMap, jsonlMessageProfile, jsonMetadataProfile, readJsonl,
 //   { id, kind: 'jsonl-message', roots?, filePattern?, fieldMap? }   记录型
 //   { id, kind: 'json-metadata',  roots?, metaFile?, fieldMap? }     元数据型
 // 需要更复杂逻辑时,调用方(嵌入 relay 的宿主)可用 _profiles 注入真函数。
+// 声明式 spec 可选的适配器元数据(纯 JSON):version / entrypoint / capabilities。
+// 能力值在 withProfileDefaults 里统一合并缺省;非布尔值按「未声明」处理,保持旧 spec 宽容。
+const specMeta = (spec) => {
+  const meta = {};
+  if (typeof spec.version === 'string' && spec.version) meta.version = spec.version;
+  if (typeof spec.entrypoint === 'string' && spec.entrypoint) meta.entrypoint = spec.entrypoint;
+  if (spec.capabilities && typeof spec.capabilities === 'object' && !Array.isArray(spec.capabilities)) {
+    meta.capabilities = spec.capabilities;
+  }
+  return meta;
+};
+
 export const profileFromSpec = (spec) => {
   if (!spec || typeof spec !== 'object' || !spec.id) return null;
   const roots = Array.isArray(spec.roots) ? spec.roots : (typeof spec.roots === 'string' ? [spec.roots] : []);
@@ -444,12 +487,15 @@ export const profileFromSpec = (spec) => {
     const pattern = spec.filePattern ? new RegExp(spec.filePattern) : undefined;
     const base = jsonlMessageProfile(spec.id, spec.title || spec.id, { roots, agentFilePattern: pattern });
     const map = spec.fieldMap || {};
-    return { ...base, parse: (text) => parseWithFieldMap(text, map) };
+    return { ...base, ...specMeta(spec), parse: (text) => parseWithFieldMap(text, map) };
   }
   if (kind === 'json-metadata' || (!kind && spec.metaFile)) {
-    return jsonMetadataProfile(spec.id, spec.title || spec.id, {
-      roots, metaFile: spec.metaFile || 'metadata.json', fieldMap: spec.fieldMap || {},
-    });
+    return {
+      ...jsonMetadataProfile(spec.id, spec.title || spec.id, {
+        roots, metaFile: spec.metaFile || 'metadata.json', fieldMap: spec.fieldMap || {},
+      }),
+      ...specMeta(spec),
+    };
   }
   if (kind === 'sqlite-conversation') {
     // 懒加载:没有配置 SQLite 来源的项目不需要为它付出 import/可用性检查成本。
@@ -460,6 +506,7 @@ export const profileFromSpec = (spec) => {
   return {
     id: spec.id, title: spec.title || spec.id, roots: () => roots,
     transcriptless: true, discover: async () => [], parse: () => null,
+    ...specMeta(spec),
     _unsupportedKind: kind || '(missing)',
   };
 };
@@ -477,13 +524,15 @@ export const resolveAllProfiles = async ({ builtin = BUILTIN_PROFILES, specs = [
     const p = profileFromSpec(spec);
     if (p && p.__lazySqlite) {
       const mod = await import('./rescue-sqlite-profile.mjs');
-      upsert(mod.sqliteConversationProfile(spec));
+      // sqlite 工厂只负责执行逻辑;spec 声明的适配器元数据(version/entrypoint/capabilities)在这里补回。
+      upsert({ ...mod.sqliteConversationProfile(spec), ...specMeta(spec) });
     } else {
       upsert(p);
     }
   }
   for (const fn of Array.isArray(fns) ? fns : []) upsert(fn);
-  return list;
+  // 注册即补能力缺省:旧 profile 行为不变,新字段只是显式化。
+  return list.map(withProfileDefaults);
 };
 
 /* ------------------------------------------------------------------ */
