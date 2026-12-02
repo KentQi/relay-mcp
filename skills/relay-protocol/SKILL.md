@@ -48,6 +48,16 @@ relay-mcp 把交接状态写进仓库文件(START / SPEC / DECISIONS / TASKS / L
 | worktree 清理(默认 dry-run) | `relay_worktree_cleanup` |
 | 子代理抢救(scan 只读;写操作需 confirm) | `relay_rescue` |
 
+## 子代理接力(relay_rescue)
+
+- 动作:`scan`(只读)→ `capture` / `checkpoint`(需 `confirm:true`)→ `show` / `takeover` / `report` / `drop`;`export` 生成 hash 可复核的 `handoff.json`。
+- 来源与接手方都由声明式描述符定义:内置只有通用 `jsonl-agent` / `json-meta`,没有具体产品 adapter;来源只来自 `rescue.sources` 或显式 `source`,`profiles[].roots` 不会被扫描。
+- 接力单是 Card v2(`.relay/rescue/<id>/card.json`),本机状态、永不入库;读取/导出复核 sha256。
+- `takeover` 需 `model` + `confirm:true`。来源 liveness=`alive` 默认拒绝,只有 `force:true` 且 `confirm:true` 才放行;`unknown` 不当 dead,自动派发在 running/active 且未证明 dead 时需 `force:true`。
+- 登记新任务必须传可执行 `acceptance`(`test:<js/ts 路径>` 或 manifest 白名单命令);卡片已有关联任务时从 TASKS 继承。
+- 同一卡片重复 takeover 只启动一个 worker(按 `handoff.idempotencyKey` 派生 dispatchId);`outcome:"unknown"` 的动作默认不得自动重放。
+- 真实 harness 接手待验证;各产品能力以[能力矩阵](../../docs/04-test/14-rescue-harness-capability-matrix-v1.0.md)为唯一真相源。
+
 ## 关键约束
 
 - **不绿不提交**:verify 有 ERROR 或验收不通过 → 不更新 TASKS/LOG、不提交、保留认领锁。
@@ -63,4 +73,4 @@ relay-mcp 把交接状态写进仓库文件(START / SPEC / DECISIONS / TASKS / L
 - 认领锁残留:等待 240 分钟 TTL 到期接管,或由原会话出场释放;`relay_doctor` 可诊断。
 - 出场报内容冲突:说明 TASKS/LOG 被外部改过;重跑 `relay_session_end` 会重读后重建,不要手工合并。
 - 入口漂移(R1):运行 `relay_sync` 重投影;无标记的既有 AGENTS.md 用 `relay_onboard` 接管。
-- 子代理被额度/429/悬空打断:先 `relay_rescue`(scan,只读)找到它,再 `capture {confirm:true}` 落成接力单,由另一个模型 `takeover` 接手续跑;接力单在 `.relay/rescue/`,不入库。
+- 子代理被额度/429/悬空打断:先 `relay_rescue`(scan,只读)找到它,再 `capture {confirm:true}` 落成接力单,由另一个模型 `takeover` 接手续跑;接力单在 `.relay/rescue/`,不入库。需要事前保存或工作树即将清理时用 `checkpoint`;接管被 liveness=alive 拒绝时,先确认来源已停止,确需覆盖才同时传 `force:true` + `confirm:true`。
