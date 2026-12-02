@@ -3104,7 +3104,28 @@ export const listRescueBrief = async (controlRoot, { profiles = null } = {}) => 
       } else {
         classification = { kind: 'unknown', label: '待查看(简报未展开)' };
       }
-      pending.push({ ...st, source, classification });
+      pending.push({
+        ...st,
+        // 简报会把 agentId/task/停因证据回显给模型:它们来自 metadata/transcript(不可信),
+        // 必须在离开引擎前按卡片级规则脱敏,不能只依赖调用方的渲染层。sourcePath/cwd/note
+        // 虽然不直接展示,也一并脱敏,避免调用方换一种渲染就重新泄漏。
+        agentId: st.agentId ? redactCardSecrets(String(st.agentId)) : st.agentId,
+        sourcePath: st.sourcePath ? redactCardSecrets(String(st.sourcePath)) : st.sourcePath,
+        cwd: st.cwd ? redactCardSecrets(String(st.cwd)) : st.cwd,
+        snapshotRoot: st.snapshotRoot ? redactCardSecrets(String(st.snapshotRoot)) : st.snapshotRoot,
+        snapshotNote: st.snapshotNote ? redactCardSecrets(String(st.snapshotNote)) : st.snapshotNote,
+        sourceError: st.sourceError ? redactCardSecrets(String(st.sourceError)) : st.sourceError,
+        note: st.note ? redactCardSecrets(String(st.note)) : st.note,
+        task: st.task ? redactCardSecrets(String(st.task)) : st.task,
+        source,
+        classification: {
+          ...classification,
+          label: redactCardSecrets(String(classification.label || '')),
+          evidence: Array.isArray(classification.evidence)
+            ? classification.evidence.map((e) => redactCardSecrets(String(e)))
+            : classification.evidence,
+        },
+      });
     }
     return { total: states.length, pending };
   } catch {

@@ -215,7 +215,7 @@ const makeReceiver = (id, {
   }),
 });
 
-const { relayRescue, probeSourceLiveness } = await import('../src/engines/rescue.mjs');
+const { relayRescue, probeSourceLiveness, listRescueBrief } = await import('../src/engines/rescue.mjs');
 const { validateRescueCard } = await import('../src/engines/rescue-card.mjs');
 globalThis.__relayValidateCard = validateRescueCard;
 
@@ -700,7 +700,25 @@ try {
   }
 
   // ==========================================================================
-  console.log('\n== 8. probeSourceLiveness 永远向 unknown 失败,不向 dead ==');
+  console.log('\n== 8. session 简报:密钥型 agentId 在引擎边界前脱敏 ==');
+  // ==========================================================================
+  {
+    const repo = freshRepo('brief-redact');
+    const src = mkTmp('brief-redact-src');
+    const KEY = `sk-or-v1-${'C'.repeat(32)}`;
+    makeMetaSource(repo, src, `leak-${KEY}`);
+    const cap = await engine({ root: repo, action: 'capture', id: `leak-${KEY}`, confirm: true });
+    ok(cap.status === 0, '简报夹具 capture 成功', cap.text.slice(0, 400));
+    const brief = await listRescueBrief(repo);
+    const raw = JSON.stringify(brief);
+    ok(brief.pending.length === 1, '简报列出待接力卡', raw.slice(0, 400));
+    ok(!raw.includes(KEY), '简报对象不含密钥原文(agentId/sourcePath/cwd/evidence 均已脱敏)', raw.slice(0, 600));
+    ok(/REDACTED/.test(String(brief.pending[0] && brief.pending[0].agentId)),
+      '简报 agentId 保留可见脱敏标记', String(brief.pending[0] && brief.pending[0].agentId));
+  }
+
+  // ==========================================================================
+  console.log('\n== 8b. probeSourceLiveness 永远向 unknown 失败,不向 dead ==');
   // ==========================================================================
   {
     const noProbe = await probeSourceLiveness({ id: 'none' }, {});
