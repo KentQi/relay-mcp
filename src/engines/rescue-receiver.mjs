@@ -278,17 +278,38 @@ export const buildReceiverInvocation = async ({ receiver, card, ctx = {}, ...fla
       `receiver ${receiver.id} 不支持 native 恢复(capabilities.nativeResume=false);建议改用 mode:"fresh"`,
     );
   }
-  const requestedVersion = context.receiverVersion;
-  if (requestedVersion !== undefined && requestedVersion !== null && String(requestedVersion) !== '') {
-    const versions = Array.isArray(receiver.versions) ? receiver.versions : [];
-    if (!versions.includes(String(requestedVersion))) {
-      const adoptFresh = requestedMode === 'native'
-        ? ';native 恢复要求精确版本匹配,建议改用 mode:"fresh"(或安装匹配版本的接手方)'
-        : '';
-      throw new RescueReceiverError(
-        `receiver ${receiver.id} 版本不匹配:请求 "${requestedVersion}",支持 [${versions.join(', ')}]${adoptFresh}`,
-      );
-    }
+  // native 恢复必须锁定可验证版本:显式 receiverVersion 优先,其次卡片记录的 receiver.version。
+  // 没有版本锁就不能 native(设计:必须锁定版本并验证入口,否则降级 fresh)。
+  const explicitVersion = context.receiverVersion;
+  const cardVersion = card && card.receiver && typeof card.receiver.version === 'string'
+    ? card.receiver.version.trim()
+    : '';
+  const lockVersion = (explicitVersion !== undefined && explicitVersion !== null && String(explicitVersion).trim() !== '')
+    ? String(explicitVersion).trim()
+    : cardVersion;
+  const versions = Array.isArray(receiver.versions) ? receiver.versions.map(String) : [];
+  const rejectVersionMismatch = (version, native) => {
+    const adoptFresh = native
+      ? ';native 恢复要求精确版本匹配,建议改用 mode:"fresh"(或安装匹配版本的接手方)'
+      : '';
+    throw new RescueReceiverError(
+      `receiver ${receiver.id} 版本不匹配:请求 "${version}",支持 [${versions.join(', ')}]${adoptFresh}`,
+    );
+  };
+  const rejectMissingNativeLock = (returnedByAdapter = false) => {
+    const prefix = returnedByAdapter ? '返回 mode="native" 但' : '的 native 恢复';
+    throw new RescueReceiverError(
+      `receiver ${receiver.id} ${prefix}要求可验证的版本锁`
+      + '(receiverVersion 或 card.receiver.version);当前没有版本锁;'
+      + '建议改用 mode:"fresh"(或补全版本后再 native)',
+    );
+  };
+  if (requestedMode === 'native' && !lockVersion) rejectMissingNativeLock();
+  if (explicitVersion !== undefined && explicitVersion !== null && String(explicitVersion).trim() !== '') {
+    if (!versions.includes(String(explicitVersion).trim())) rejectVersionMismatch(String(explicitVersion).trim(), requestedMode === 'native');
+  }
+  if (requestedMode === 'native' && lockVersion && !versions.includes(lockVersion)) {
+    rejectVersionMismatch(lockVersion, true);
   }
   const cardPath = typeof context.cardPath === 'string' ? context.cardPath : '';
   if (!cardPath) throw new RescueReceiverError('buildReceiverInvocation 缺少 ctx.cardPath(接力单落盘路径)');
@@ -314,6 +335,11 @@ export const buildReceiverInvocation = async ({ receiver, card, ctx = {}, ...fla
       `receiver ${receiver.id} 返回的 mode=${mode},与请求的 mode="${requestedMode}" 不一致;`
       + (requestedMode === 'native' ? '建议改用 mode:"fresh"' : '请改用 mode:"native" 或修正适配器'),
     );
+  }
+  // 适配器自行选择 native 时也必须能验证版本锁(不能绕过显式请求的检查)。
+  if (mode === 'native') {
+    if (!lockVersion) rejectMissingNativeLock(true);
+    if (!versions.includes(lockVersion)) rejectVersionMismatch(lockVersion, true);
   }
   if (mode === 'native' && !nonEmptyStr(raw.nativeResumeRef)) {
     throw new RescueReceiverError(`receiver ${receiver.id} 声明 native 模式但缺少 nativeResumeRef`);

@@ -304,6 +304,18 @@ try {
     ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')), '拒绝时不启动 worker');
     ok((readState(repo, id) || {}).takeover === null, '拒绝时未写 takeover 状态');
 
+    // native 必须锁定可验证版本:既没有 receiverVersion,卡片也没有 receiver.version → 拒绝。
+    const noLock = await engine({
+      root: repo, action: 'takeover', id, model: 'taker-native-nolock', confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
+      receiver: 'fixture-native', mode: 'native',
+      _receivers: [makeReceiver('fixture-native', { versions: ['1.0.0'], nativeResume: true, mode: 'native' })],
+    });
+    ok(noLock.status === 1, 'native 无版本锁被拒绝', noLock.text.slice(0, 600));
+    ok(/native/i.test(noLock.text) && /版本|receiverVersion|version/i.test(noLock.text) && /fresh/i.test(noLock.text),
+      '诊断要求版本锁并建议 fresh', noLock.text.slice(0, 600));
+    ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')), 'native 无版本锁被拒时不启动 worker');
+    ok((readState(repo, id) || {}).takeover === null, 'native 无版本锁被拒时未写 takeover 状态');
+
     const noNative = await engine({
       root: repo, action: 'takeover', id, model: 'taker-native2', confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-no-native', receiverVersion: '1.0.0', mode: 'native',
