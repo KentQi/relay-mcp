@@ -1,5 +1,12 @@
 # 会话日志(最新在上)
 
+## 2026-12-02 10:25 | model=claude-fable-release-v2.1.3 | task=T076 完成
+- 摘要: T076 完成 v2.1.3 定版与发布前验证：package.json/plugin.json 同步为 2.1.3，CHANGELOG 的 [Unreleased] 定版为 [2.1.3] - 2026-12-02，并补记 7194581 的 CI runner 开关。发布前取证：npm test 32 套 0 失败、relay_verify full PASS 12/WARN 0/ERROR 0、doctor 9 检全 OK、插件校验 0 fatal（plugin.json version=2.1.3）、npm pack dry-run 56 文件 249.3 kB、git diff --check 干净。按用户授权，出场后推送 main，待 Node 22/24/26 CI 全绿再打 tag v2.1.3 并创建 GitHub Release。
+- 事实(v2): mode=single | 文件 3 | ± +6/-3 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 12·WARN 0·ERROR 0 | 耗时: 105s
+- 负结果: 发布 tag 必须打在 main 三矩阵 CI 全绿后的提交上，不能先打 tag 再等 CI。
+- 负结果: npm 分发仍冻结（package.json private:true），v2.1.3 的发布面只有 git clone、Agent Plugins 插件包与 GitHub Release，不发 npm。
+- 负结果: CI 的 runs-on 现由仓库变量 CI_RUNNER 决定：变量设为 ci-local 时 CI 跑本机自托管 runner（不再消耗 GitHub 托管分钟），但校验矩阵仍是 Node 22/24/26，验证强度不变。
+
 ## 2026-11-29 14:25 | model=claude-fable-push-t075 | task=维护
 - 摘要: 维护出场:T075(清零 T055–T057 历史证据 WARN)已按用户指示推送 origin/main(9dcd6be,bc5da61..9dcd6be);CI run 46233084529 在 Node 22/24/26 三矩阵全绿(relay verify + smoke tests 均过);本地 main 与 origin/main 同步,工作区干净。推送前重新取证:npm test 32 套 0 失败、relay_verify full PASS 12/WARN 0/ERROR 0、doctor D8 OK 0 WARN。
 - 事实(v2): mode=single | 文件 0 | ± +0/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 12·WARN 0·ERROR 0 | 耗时: 97s

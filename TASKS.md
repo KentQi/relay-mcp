@@ -14,9 +14,6 @@
 (空——认领后由 relay_claim 移入;认领锁在 .relay/claims/,TTL 4 小时,崩溃会话的认领到期自动可接管)
 
 ## 待办
-- [ ] T076 把 T075 的历史校正证据机制打进下个版本发布
-  验收: npm test
-  备注: T075 的变更仍在 CHANGELOG 的 [Unreleased] 段,未打 tag、未发 Release;下次发布按 v2.1.3 定版即可。当前跑着的 MCP server 进程仍持有旧引擎代码(本次校验走 CLI),客户端重启后加载新引擎。
 
   T069/T070 曾用于提示队列为空。发布和 harness 注册的实际记录见 T068/T066。
 
@@ -24,6 +21,9 @@
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T076 把 T075 的历史校正证据机制打进下个版本发布  (2026-12-02)
+  验收: npm test
+  备注: T075 的变更仍在 CHANGELOG 的 [Unreleased] 段,未打 tag、未发 Release;下次发布按 v2.1.3 定版即可。当前跑着的 MCP server 进程仍持有旧引擎代码(本次校验走 CLI),客户端重启后加载新引擎。
 - [x] T075 清零 T055–T057 历史证据 WARN：新增可机检的「历史校正」证据类型  (2026-11-29)
   验收: test:scripts/smoke-history-correction.mjs
   备注: 按用户明确批准与 T046/T061 先例，把 T055–T057 的历史完成证据写成可与引擎完成条目区分的「历史校正」记录（task=T### 历史校正 + 批准锚点），由 R9/D8 机检强制校验：格式非法或未批准即 ERROR，删除校正即 ERROR（不再回落 WARN）。同步契约/模板/技能文档，新增负向测试套件并接入 npm test。不写事实行/worktree 行，不改 T061 原文，不打新 tag/Release。
