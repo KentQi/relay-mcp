@@ -29,7 +29,9 @@ const matrixPath = process.argv[2] ? path.resolve(process.argv[2]) : DEFAULT_MAT
 // 七个基线产品必须齐全;它们是证据/适配器样例,不是 relay 的支持边界。
 const BASELINE_PRODUCTS = ['claude-code', 'codex', 'antigravity', 'zcode', 'kimi-code', 'minimax-code', 'dsh'];
 const CAPABILITIES = ['发现中断', '导出现场', '接收卡片', '启动接手', '继续任务'];
-const CAPABILITY_STATUS = new Set(['仓库实测', '实测', '文档', '文档/源码', '待验证', '受限']);
+// 四档是能力矩阵 §1 的唯一合法取值;已退役的「仓库实测」「文档/源码」不得再被接受,
+// 否则旧的二义性标签会悄悄回到矩阵里。
+const CAPABILITY_STATUS = new Set(['实测', '文档', '待验证', '受限']);
 const MODES = new Set(['手动', '自动', '手动+自动']);
 const EVIDENCE_GRADES = new Set(['D', 'S', 'U']);
 const ID_RE = /^[a-z0-9][a-z0-9._-]*$/;

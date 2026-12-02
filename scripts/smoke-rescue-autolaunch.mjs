@@ -228,6 +228,28 @@ try {
     ok(r.status === 1 && /cwd|目录|仓库/.test(out(r)), 'cwd 逃出仓库被拒', out(r).slice(0, 400));
   }
 
+  {
+    const repo = fresh('badplaceholder');
+    const src = mkTmp('src');
+    makeSource(repo, src);
+    cli(repo, 'relay_rescue', { action: 'capture', id: 'launch-agent', confirm: true });
+    const id = idsOf(repo)[0];
+    const tasksBefore = readFileSync(path.join(repo, 'TASKS.md'), 'utf8');
+    // 拼错的占位符不得静默替换为空串:否则会生成语义错误的 argv 而没有诊断。
+    setAutoLaunch(repo, {
+      enabled: true,
+      command: [process.execPath, '-e', 'process.exit(0)', '{{bogus}}'],
+      timeoutMs: 10000,
+      maxOutputBytes: 65536,
+    });
+    const r = cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'badplaceholder-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE });
+    ok(r.status === 1 && /未知占位符|bogus/.test(out(r)), '未知占位符 fail-closed(诊断点名占位符)', out(r).slice(0, 500));
+    ok(readFileSync(path.join(repo, 'TASKS.md'), 'utf8') === tasksBefore, '未知占位符被拒时 TASKS.md 逐字节未变');
+    ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')), '未知占位符被拒时不启动 worker');
+    const st = JSON.parse(readFileSync(path.join(cardDir(repo, id), 'state.json'), 'utf8'));
+    ok(!st.takeover, '未知占位符被拒时 state.takeover 未写入');
+  }
+
   console.log('\n== 7. 第二轮审计:半写状态、快速退出竞态、孙进程 ==');
   {
     // (a) dispatch.json 损坏必须 fail-closed(busy),不能当成「没有任务」
@@ -354,7 +376,9 @@ process.exit(0);
     makeSource(repo, src);
     const marker = path.join(mkTmp('marker'), 'prompt.txt');
     const SECRET = 'sk-ant-api03-DDDDDDDDDDDDDDDDDDDDDDDDDDDD';
-    const promptWithSecret = `完成任务。参考密钥 ${SECRET} 不要外传。`;
+    // OpenRouter 形态:util 的 sk-[A-Za-z0-9]{20,} 规则匹配不到(连字符),必须走卡片级规则。
+    const OR_SECRET = `sk-or-v1-${'deadbeef'.repeat(4)}`;
+    const promptWithSecret = `完成任务。参考密钥 ${SECRET} 与 ${OR_SECRET} 不要外传。`;
     const metaPath = path.join(src, 'parent', 'agent-launch-agent', 'metadata.json');
     const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
     meta.prompt = promptWithSecret;
@@ -374,14 +398,16 @@ process.exit(0);
     await waitDispatch(repo, id, 'completed', 10000);
     ok(existsSync(marker), '子进程仍收到 prompt 参数');
     const got = existsSync(marker) ? readFileSync(marker, 'utf8') : '';
-    ok(!got.includes(SECRET), '注入 argv 的 prompt 不含密钥原文(T061 回归)', got.slice(0, 200));
+    ok(!got.includes(SECRET), '注入 argv 的 prompt 不含 Anthropic 密钥原文(T061 回归)', got.slice(0, 200));
+    ok(!got.includes(OR_SECRET), '注入 argv 的 prompt 不含 OpenRouter 密钥原文(卡片级脱敏)', got.slice(0, 200));
     ok(/REDACTED/.test(got), '密钥位置被替换为脱敏标记', got.slice(0, 200));
+    ok(/\[REDACTED:OpenRouter key:/.test(got), 'OpenRouter 形态使用显式卡片级脱敏标记', got.slice(0, 200));
     ok(got.includes('完成任务'), '非密钥部分保留(脱敏不破坏任务语义)', got.slice(0, 200));
     const dispatchRaw = readFileSync(path.join(cardDir(repo, id), 'dispatch.json'), 'utf8');
-    ok(!dispatchRaw.includes(SECRET), 'dispatch.json 不含密钥原文');
+    ok(!dispatchRaw.includes(SECRET) && !dispatchRaw.includes(OR_SECRET), 'dispatch.json 不含密钥原文');
     const logRaw = existsSync(path.join(cardDir(repo, id), 'dispatch.log'))
       ? readFileSync(path.join(cardDir(repo, id), 'dispatch.log'), 'utf8') : '';
-    ok(!logRaw.includes(SECRET), 'dispatch.log 不含密钥原文');
+    ok(!logRaw.includes(SECRET) && !logRaw.includes(OR_SECRET), 'dispatch.log 不含密钥原文');
   }
 
   console.log('\n== 8. 架构:核心零 harness ==');

@@ -510,6 +510,53 @@ writeFileSync(at('--out'), JSON.stringify({
   }
 
   // ==========================================================================
+  console.log('\n== 6b. 换 model 接管不得继承上一棒的派发身份(误归属回归)==');
+  // ==========================================================================
+  {
+    const repo = freshRepo('stale-identity');
+    const src = mkTmp('stale-identity-src');
+    useMetaSource(repo, src, 'stale-identity-agent', '完成待接管任务');
+    const workerDir = mkTmp('stale-identity-worker');
+    const worker = path.join(workerDir, 'worker.mjs');
+    writeFileSync(worker, 'process.exit(0);\n');
+    setManifest(repo, (mf) => {
+      mf.rescue.receivers = [{
+        id: 'stale-identity-receiver',
+        harness: 'compat-harness',
+        versions: ['1.0.0'],
+        command: process.execPath,
+        args: [worker, '--card', '{{cardPath}}'],
+      }];
+    });
+    ok(cli(repo, 'relay_rescue', { action: 'capture', id: 'stale-identity-agent', confirm: true }).status === 0,
+      '误归属夹具 capture', '');
+    const id = rescueIds(repo)[0];
+    const first = cli(repo, 'relay_rescue', {
+      action: 'takeover', id, model: 'identity-a', receiver: 'stale-identity-receiver',
+      receiverVersion: '1.0.0', mode: 'fresh', confirm: true, acceptance: ACCEPTANCE,
+    });
+    ok(first.status === 0, 'A 用 receiver 派发成功', out(first).slice(0, 500));
+    const done = await waitDispatch(repo, id, 'completed');
+    ok(done && done.status === 'completed', 'A 的 worker 完成', JSON.stringify(done).slice(0, 400));
+    const stA = stateOf(repo, id);
+    ok(stA.takeover && stA.takeover.receiver === 'stale-identity-receiver' && /^dsp-[0-9a-f]{24}$/.test(stA.takeover.dispatchId || ''),
+      'A 的 state.takeover 记录 receiver/dispatchId', JSON.stringify(stA.takeover));
+    // 模拟 A 崩溃(锁过期)后由另一个 model 手动接管:没有新的派发,不得继承 A 的身份。
+    rmSync(path.join(cardDir(repo, id), 'takeover.lock'), { force: true });
+    const second = cli(repo, 'relay_rescue', {
+      action: 'takeover', id, model: 'identity-b', confirm: true,
+    });
+    ok(second.status === 0, 'B 在旧锁失效后手动接管成功', out(second).slice(0, 500));
+    const stB = stateOf(repo, id);
+    ok(stB.takeover && stB.takeover.model === 'identity-b', 'state.takeover 指向 B', JSON.stringify(stB.takeover));
+    ok(!stB.takeover.receiver && !stB.takeover.receiverVersion && !stB.takeover.dispatchId
+      && !stB.takeover.mode && !stB.takeover.sourceLiveness,
+    'B 未派发时不继承 A 的 receiver/dispatchId/mode/sourceLiveness', JSON.stringify(stB.takeover));
+    const repB = cli(repo, 'relay_rescue', { action: 'report', id, model: 'identity-b', summary: 'B 手动接管完成', confirm: true });
+    ok(repB.status === 0, 'B 可正常 report(身份与锁一致)', out(repB).slice(0, 400));
+  }
+
+  // ==========================================================================
   console.log('\n== 7. renderCard 脱敏回归:sk-or-v1-* 不得在 show/takeover 原文出现 ==');
   // ==========================================================================
   {
@@ -532,6 +579,16 @@ writeFileSync(at('--out'), JSON.stringify({
         message: { role: 'assistant', model: 'm', stop_reason: 'error', content: [{ type: 'text', text: 'API Error: 429 rate_limit' }] } },
     ];
     writeFileSync(path.join(d, 'agent-or-agent.jsonl'), `${recs.map((r) => JSON.stringify(r)).join('\n')}\n`);
+    // 第二个候选的 cwd 在项目外且路径段里含同形态密钥:scan 的「已跳过」原因不得回显原文。
+    const skipRecs = [
+      { type: 'user', uuid: 'u2', sessionId: 'sess', agentId: 'or-skip', isSidechain: true,
+        timestamp: '2026-11-26T02:00:00.000Z', cwd: `/tmp/${OR_KEY}/outside`,
+        message: { role: 'user', content: '外部项目任务' } },
+      { type: 'assistant', uuid: 'a3', parentUuid: 'u2', sessionId: 'sess', agentId: 'or-skip', isSidechain: true,
+        timestamp: '2026-11-26T02:00:20.000Z', apiErrorStatus: 429, isApiErrorMessage: true, error: 'rate_limit',
+        message: { role: 'assistant', model: 'm', stop_reason: 'error', content: [{ type: 'text', text: 'API Error: 429 rate_limit' }] } },
+    ];
+    writeFileSync(path.join(d, 'agent-or-skip.jsonl'), `${skipRecs.map((r) => JSON.stringify(r)).join('\n')}\n`);
     setManifest(repo, (mf) => {
       mf.rescue.sources = [{ profile: 'compat-jsonl', root: path.join(home, 'projects') }];
       mf.rescue.profiles = PROFILE_SPECS;
@@ -540,6 +597,12 @@ writeFileSync(at('--out'), JSON.stringify({
     const cap = cli(repo, 'relay_rescue', { action: 'capture', id: 'or-agent', confirm: true });
     ok(cap.status === 0, '含 sk-or-v1 密钥的 transcript 可 capture(卡片层已脱敏)', out(cap).slice(0, 500));
     const id = rescueIds(repo)[0];
+    // scan 输出同样走卡片级脱敏(renderScan 复用 redactCardSecrets,不是 util-only)。
+    const scan = cli(repo, 'relay_rescue', { action: 'scan' });
+    ok(scan.status === 0, 'scan 成功', out(scan).slice(0, 300));
+    ok(!out(scan).includes(OR_KEY), 'scan 输出不含 sk-or-v1 原文(renderScan 走卡片级脱敏,含跳过原因)', out(scan).slice(0, 900));
+    ok(/\[REDACTED:OpenRouter key:/.test(out(scan)), 'scan 用显式脱敏标记替代密钥', out(scan).slice(0, 500));
+    ok(/已跳过/.test(out(scan)), '项目外候选仍报告在「已跳过」小节', out(scan).slice(0, 900));
     const cardRaw = read(path.join(cardDir(repo, id), 'card.json'));
     ok(!cardRaw.includes(OR_KEY), 'card.json 不含密钥原文');
     const show = cli(repo, 'relay_rescue', { id });

@@ -516,15 +516,19 @@ writeFileSync(process.argv[2], process.argv[3] || '');
     ok(cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'ri-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }).status === 0,
       'report 幂等夹具 takeover', '');
     const secret = 'sk-ant-api03-' + 'E'.repeat(28);
-    const longSummary = `参考密钥 ${secret} ${'长'.repeat(2600)}`;
+    // report summary 与 argv 同属「会把不可信文本回显」的路径:OpenRouter 形态也必须按卡片级规则脱敏。
+    const orSecret = `sk-or-v1-${'E'.repeat(32)}`;
+    const longSummary = `参考密钥 ${secret} 与 ${orSecret} ${'长'.repeat(2600)}`;
     const r1 = cli(repo, 'relay_rescue', { action: 'report', id, model: 'ri-taker', summary: longSummary, confirm: true });
     ok(r1.status === 0, '超长/含密钥 summary 首次 report 成功', out(r1).slice(0, 600));
+    ok(!out(r1).includes(secret) && !out(r1).includes(orSecret), 'report 输出不回显密钥原文(Anthropic/OpenRouter)', out(r1).slice(0, 600));
     const r2 = cli(repo, 'relay_rescue', { action: 'report', id, model: 'ri-taker', summary: longSummary, confirm: true });
     ok(r2.status === 0 && /幂等重试/.test(out(r2)), '超长/含密钥 summary 原样重试幂等', out(r2).slice(0, 700));
     const stored = stateOf(repo, id).report || {};
     ok(typeof stored.summary === 'string' && Array.from(stored.summary).length <= 2000,
       'state.report.summary 有界(<=2000 code points)', String(stored.summary || '').length);
-    ok(!stored.summary.includes(secret) && /REDACTED/.test(stored.summary), 'state.report.summary 已脱敏', String(stored.summary || '').slice(-200));
+    ok(!stored.summary.includes(secret) && !stored.summary.includes(orSecret) && /REDACTED/.test(stored.summary),
+      'state.report.summary 已脱敏(Anthropic/OpenRouter)', String(stored.summary || '').slice(-200));
     const r3 = cli(repo, 'relay_rescue', { action: 'report', id, model: 'ri-taker', summary: '完全不同的结果(短)', confirm: true });
     ok(r3.status === 1, '不同 summary 不得借幂等路径覆盖', out(r3).slice(0, 500));
   }
