@@ -10,7 +10,8 @@
 //     title:   string            人类可读名(仅用于输出,不参与逻辑)
 //     harness: string            接手 harness 标识(卡片 receiver.harness)
 //     versions: string[]         该适配器支持的版本(空数组/非字符串即非法)
-//     capabilities: {validateCard:boolean, buildInvocation:boolean, nativeResume:boolean}
+//     capabilities: {validateCard:boolean, buildInvocation:boolean, nativeResume:boolean, idempotentReplay?:boolean}
+//     idempotentActions?: string[]  该适配器能安全重放的动作 id(卡片 actions[].outcome=unknown 时据此放行)
 //     validateCard?(card) => {ok:boolean, errors:string[]} | boolean
 //     buildInvocation?(card, ctx) => {argv:string[], cwd:string, env:object, mode:'fresh'|'native', nativeResumeRef?}
 //                                   (允许返回 Promise)
@@ -71,17 +72,28 @@ const normalizeVersions = (versions, id) => {
   return versions.map((v) => String(v));
 };
 
+// 可选:适配器声明「这些动作 id 可以安全重放」。非数组/空串一律拒绝,不静默忽略。
+const normalizeIdempotentActions = (actions, id) => {
+  if (actions === undefined || actions === null) return undefined;
+  if (!Array.isArray(actions) || actions.some((a) => !nonEmptyStr(a))) {
+    throw new RescueReceiverError(`receiver ${id} 非法:idempotentActions 必须是非空字符串数组`);
+  }
+  return actions.map(String);
+};
+
 // 规范化任意 receiver 描述(函数注入或声明式构造的结果),并校验能力声明与实现一致。
 const normalizeReceiverProfile = (receiver) => {
   if (!isObj(receiver)) throw new RescueReceiverError('receiver 描述非法:必须是对象');
   const id = nonEmptyStr(receiver.id) ? receiver.id : '';
   if (!id) throw new RescueReceiverError('receiver 描述非法:缺少非空字符串 id');
   const versions = normalizeVersions(receiver.versions, id);
+  const idempotentActions = normalizeIdempotentActions(receiver.idempotentActions, id);
   const declared = isObj(receiver.capabilities) ? receiver.capabilities : {};
   const capabilities = {
     validateCard: boolOr(declared.validateCard, typeof receiver.validateCard === 'function'),
     buildInvocation: boolOr(declared.buildInvocation, typeof receiver.buildInvocation === 'function'),
     nativeResume: boolOr(declared.nativeResume, false),
+    idempotentReplay: boolOr(declared.idempotentReplay, false),
   };
   if (capabilities.validateCard && typeof receiver.validateCard !== 'function') {
     throw new RescueReceiverError(`receiver ${id} 声明 capabilities.validateCard=true 但未实现 validateCard`);
@@ -91,6 +103,7 @@ const normalizeReceiverProfile = (receiver) => {
   }
   return {
     ...receiver,
+    ...(idempotentActions ? { idempotentActions } : {}),
     id,
     title: nonEmptyStr(receiver.title) ? receiver.title : id,
     harness: nonEmptyStr(receiver.harness) ? receiver.harness : id,
@@ -144,12 +157,14 @@ export const receiverFromSpec = (spec) => {
     );
   }
   const versions = normalizeVersions(spec.versions, id);
+  const idempotentActions = normalizeIdempotentActions(spec.idempotentActions, id);
   const declared = isObj(spec.capabilities) ? spec.capabilities : {};
   const hasCommand = nonEmptyStr(spec.command);
   const capabilities = {
     validateCard: boolOr(declared.validateCard, true),
     buildInvocation: boolOr(declared.buildInvocation, hasCommand),
     nativeResume: boolOr(declared.nativeResume, false),
+    idempotentReplay: boolOr(declared.idempotentReplay, false),
   };
   if (capabilities.buildInvocation && !hasCommand) {
     throw new RescueReceiverError(`receiver ${id} 声明 capabilities.buildInvocation=true 但缺少 command 模板`);
@@ -178,6 +193,7 @@ export const receiverFromSpec = (spec) => {
     harness: nonEmptyStr(spec.harness) ? spec.harness : id,
     versions,
     capabilities,
+    ...(idempotentActions ? { idempotentActions } : {}),
   };
   if (capabilities.validateCard) {
     profile.validateCard = (card) => validateRescueCard(card);
@@ -252,12 +268,25 @@ export const buildReceiverInvocation = async ({ receiver, card, ctx = {}, ...fla
   if (capabilities.buildInvocation !== true || typeof receiver.buildInvocation !== 'function') {
     throw new RescueReceiverError(`receiver ${receiver.id} cannot build invocations(capabilities.buildInvocation=false)`);
   }
+  const requestedMode = context.mode === undefined || context.mode === null ? '' : String(context.mode);
+  if (requestedMode && requestedMode !== 'fresh' && requestedMode !== 'native') {
+    throw new RescueReceiverError(`receiver ${receiver.id} 请求的 mode "${requestedMode}" 非法:必须是 fresh|native`);
+  }
+  // native 恢复是精确能力:未声明就拒绝,并明确建议 fresh,不静默降级。
+  if (requestedMode === 'native' && capabilities.nativeResume !== true) {
+    throw new RescueReceiverError(
+      `receiver ${receiver.id} 不支持 native 恢复(capabilities.nativeResume=false);建议改用 mode:"fresh"`,
+    );
+  }
   const requestedVersion = context.receiverVersion;
   if (requestedVersion !== undefined && requestedVersion !== null && String(requestedVersion) !== '') {
     const versions = Array.isArray(receiver.versions) ? receiver.versions : [];
     if (!versions.includes(String(requestedVersion))) {
+      const adoptFresh = requestedMode === 'native'
+        ? ';native 恢复要求精确版本匹配,建议改用 mode:"fresh"(或安装匹配版本的接手方)'
+        : '';
       throw new RescueReceiverError(
-        `receiver ${receiver.id} 版本不匹配:请求 "${requestedVersion}",支持 [${versions.join(', ')}]`,
+        `receiver ${receiver.id} 版本不匹配:请求 "${requestedVersion}",支持 [${versions.join(', ')}]${adoptFresh}`,
       );
     }
   }
@@ -279,6 +308,12 @@ export const buildReceiverInvocation = async ({ receiver, card, ctx = {}, ...fla
   const mode = raw.mode === undefined || raw.mode === null ? 'fresh' : raw.mode;
   if (mode !== 'fresh' && mode !== 'native') {
     throw new RescueReceiverError(`receiver ${receiver.id} 返回的调用描述非法:mode 必须是 fresh|native`);
+  }
+  if (requestedMode && mode !== requestedMode) {
+    throw new RescueReceiverError(
+      `receiver ${receiver.id} 返回的 mode=${mode},与请求的 mode="${requestedMode}" 不一致;`
+      + (requestedMode === 'native' ? '建议改用 mode:"fresh"' : '请改用 mode:"native" 或修正适配器'),
+    );
   }
   if (mode === 'native' && !nonEmptyStr(raw.nativeResumeRef)) {
     throw new RescueReceiverError(`receiver ${receiver.id} 声明 native 模式但缺少 nativeResumeRef`);
