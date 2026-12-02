@@ -121,7 +121,7 @@ status: 已实现（合成实验室通过；真实 harness 待验证）
 - **事前 checkpoint**适用于宿主提供退出钩子或用户能显式触发保存的场景；否则只做事后 capture，并明确记录已消失状态。
 - fresh 启动是默认降级：接收方读取卡片，在正确工作树继续，不伪装成原生会话恢复。
 
-实现状态（2026-12-02）：没有内置 native receiver。声明式 `manifest.rescue.receivers` 只支持 fresh；native 只能由宿主注入的函数式 receiver 提供，且 `receiverVersion` 必须精确匹配 `versions`，不匹配时拒绝并建议 fresh。
+实现状态（2026-12-02）：没有内置 native receiver。声明式 `manifest.rescue.receivers` 只支持 fresh；native 只能由宿主注入的函数式 receiver 提供，且必须提供可核验版本锁（`receiverVersion` 必填并精确匹配 `versions`）；缺失或不匹配时拒绝并建议 fresh。
 
 ## 9. 验收场景
 
@@ -161,7 +161,7 @@ Task 1 完成后，按以下门槛选择首批实现组合：
 - **Card v2**：`src/engines/rescue-card.mjs` 纯函数校验/哈希/渲染；capture/checkpoint 落 `.relay/rescue/<id>/card.json`，`state.cardSha256` 锚定文件字节。
 - **动作与参数**：`checkpoint`、`export` 两个新 action；takeover 新增 `receiver` / `receiverVersion` / `account` / `mode` / `force` / `acceptance`。
 - **来源适配器**：描述符可选 `version` / `entrypoint` / `capabilities` / `probeLiveness`；内置仅 `jsonl-agent` / `json-meta` 两份通用格式，具体产品来源由 `manifest.rescue.sources` + `profiles` 声明。
-- **接手适配器**：`manifest.rescue.receivers` 声明式 spec（fresh）+ 宿主函数注入（native）；`BUILTIN_RECEIVERS` 为空。
+- **接手适配器**：`manifest.rescue.receivers` 声明式 spec（fresh）+ 宿主函数注入（native）；`BUILTIN_RECEIVERS` 为空。native 要求可核验版本锁（`receiverVersion` 必填且匹配 `versions`），缺失或不匹配即拒绝并建议 fresh。
 - **liveness / 幂等 / 验收**：按 §7 实现口径；新任务缺 `acceptance` 硬拒绝，已有任务从 TASKS 继承。
 - **证据**：`evidence.receipts` 最多 200 条（callId、工具、状态、行范围、有界摘要、sha256）；快照 sha256 绑定 `git diff HEAD..快照` 内容。
 - **兼容**：旧 state v1 / `state.harness=claude|zcode` 仍支持 show/takeover/report；v1 `export` fail-closed。
@@ -175,6 +175,5 @@ Task 1 完成后，按以下门槛选择首批实现组合：
 
 - 真实 harness 接手全部待验证；验证环境只探测到 Claude Code 2.1.325，Codex/ZCode 未安装。
 - `source.harness` 是描述符 kind/id 占位，真实产品身份映射待后续任务。
-- `validateAutoLaunch` 的 argv 注入只使用 util 层脱敏规则；`sk-or-v1-*` 形态可能进入 worker argv，属 follow-up，不能宣称 argv 已完全脱敏。
 - MCP 传输不做未知键校验（CLI 按 `inputSchema` 拒绝），为预存缺口。
 - 各产品能力以能力矩阵为唯一真相源；本文件不复述逐产品状态。

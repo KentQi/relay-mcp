@@ -10,7 +10,7 @@
 - **Rescue Card v2**：`capture`/`checkpoint` 在 `.relay/rescue/<id>/card.json` 落固定字段卡片（`source` / `receiver` / `task` / `workspace` / `interruption` / `evidence` / `actions` / `handoff` / `provenance`）；`state.cardSha256` 以文件字节 sha256 锚定卡片，读取与导出都复核。
 - **新 action**：`checkpoint`（事前保存：接受 live/complete 来源、不要求中断分类、不写 takeover）与 `export`（从已校验卡片写 `handoff.json`，state 记录导出 hash；原样重跑为幂等复核，被篡改 fail-closed）。
 - **takeover 新参数**：`receiver`、`receiverVersion`、`account`、`mode`（`fresh|native`）、`force`、`acceptance`。
-- **来源/接手适配器契约**：来源描述符可选 `version` / `entrypoint` / `capabilities` / `probeLiveness`；接手适配器支持 `manifest.rescue.receivers` 声明式 spec（纯 JSON，仅 fresh）与宿主函数注入（native）。`BUILTIN_RECEIVERS` 为空，核心与注册表不认识任何具体产品。
+- **来源/接手适配器契约**：来源描述符可选 `version` / `entrypoint` / `capabilities` / `probeLiveness`；接手适配器支持 `manifest.rescue.receivers` 声明式 spec（纯 JSON，仅 fresh）与宿主函数注入（native，要求可核验版本锁：`receiverVersion` 必填且匹配 `versions`）。`BUILTIN_RECEIVERS` 为空，核心与注册表不认识任何具体产品。
 - **liveness 闸门**：`alive` 默认拒绝 takeover，仅 `force:true` + `confirm:true` 同时具备才放行；`unknown` 绝不当成 dead；元数据为 `running/active` 且探针未证明 dead 时自动派发需显式 `force:true`；元数据 `failed`/429 等终态本身不要求 force。
 - **幂等派发**：按 `handoff.idempotencyKey` 派生 `dispatchId`；同一卡片重复 takeover 只启动一个 worker；副作用夹具按 `RELAY_RESCUE_DISPATCH_ID` 拒绝第二次执行。`dispatch.json` 记录 `dispatchId / receiver / receiverVersion / model / accountAlias / mode / idempotencyKey / sourceLiveness`。
 - **receipt 级证据与工作树归属**：`evidence.receipts` 保存 callId、工具、状态、transcript 行范围、有界脱敏摘要与 sha256（最多 200 条）；`workspace.attribution` 为 `dedicated|shared|unknown`，无法证明时显式 `unknown`；显式 `source` 记录 `ownership:"explicit"`。
@@ -33,6 +33,12 @@
 - worker 发布 pid 后死亡可判 stale；`failed|timed_out` 终态允许同 model 显式重试；不存在的 cwd 在 takeover 前拒绝；`{{task}}` 使用本次新登记的 T###。
 - `report` 对脱敏/截断后的 summary 做幂等比较；state/卡片写入走 CAS + fencing，敏感文件 `0600`。
 
+### Fixed（T086 对抗性复审）
+
+- **autoLaunch argv 脱敏**：注入 argv 的 prompt 等值改用卡片级脱敏规则（`redactCardSecrets`，含 `sk-or-v1-*` OpenRouter 形态），密钥不再进入 worker argv。
+- **未知占位符 fail-closed**：`autoLaunch.command` 中未知的 `{{...}}` 占位符在配置校验期拒绝，不再静默替换为空串。
+- **native 版本锁**：native 模式要求可核验的 `receiverVersion`（必填且与 `versions` 精确匹配）；缺失或不匹配即拒绝并建议 fresh。
+
 ### Compatibility
 
 - 旧 `state.json` v1（`state.harness=claude|zcode`、无 `card.json`）仍支持 show/takeover/report；v1 的 `export` 显式失败并提示重新 capture/checkpoint（没有卡片锚点，不伪造可复核导出）。
@@ -42,7 +48,6 @@
 
 - 真实 harness 接手全部**待验证**（验证环境只探测到 Claude Code 2.1.325）；合成实验室通过 ≠ 真实产品通过。
 - Card 的 `source.harness` 仍是来源描述符 kind/id 占位，真实产品身份映射待后续任务。
-- `validateAutoLaunch` 的 argv 注入只使用 util 层脱敏规则，`sk-or-v1-*` 形态尚未覆盖、可能进入 worker argv，属 follow-up；不要宣称 argv 已完全脱敏。
 - MCP 传输不做未知键校验（CLI 按 `inputSchema` 拒绝），为预存缺口。
 
 ## [2.1.3] - 2026-12-02
