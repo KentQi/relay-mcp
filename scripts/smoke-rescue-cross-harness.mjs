@@ -747,11 +747,20 @@ try {
   ok(!existsSync(path.join(cardDir(repo10, id10), 'dispatch.json')),
     'Step 5-5:被拒绝时没有启动 worker(无 dispatch.json)');
   ok(!existsSync(effects10), 'Step 5-5:被拒绝时副作用计数为 0');
-  const originalMarker = `original agent recovered at ${new Date().toISOString()}\n`;
-  writeFileSync(path.join(repo10, 'src', 'original-agent-recovered.txt'), originalMarker);
-  ok(read(path.join(repo10, 'src', 'original-agent-recovered.txt')) === originalMarker,
-    'Step 5-5:原代理自己写完成标记(不依赖 relay 派发)');
-  ok(!existsSync(effects10), 'Step 5-5:原代理恢复全过程没有重复派发');
+  // 原代理恢复是来源侧事实;relay 侧只能验证「恢复后没有触发重复派发」。
+  const state10 = readState(repo10, id10);
+  ok(state10 && state10.takeover === null, 'Step 5-5:拒绝后接力单未写 takeover(派发权未转移)');
+  const tk10again = await engine({
+    root: repo10, action: 'takeover', id: id10, model: 'harness-a-self',
+    receiver: 'harness-a-receiver', confirm: true, acceptance: ACCEPTANCE, _profiles: profiles,
+  });
+  ok(tk10again.status === 1 && /alive|仍在运行/.test(tk10again.text),
+    'Step 5-5:再次尝试仍被拒绝(alive 未被洗成 dead)', tk10again.text.slice(0, 600));
+  const scan10b = await engine({ root: repo10, action: 'scan', _profiles: profiles });
+  ok(/a-recovered/.test(section(scan10b.text, '仍在运行')) && !/a-recovered/.test(section(scan10b.text, '可抢救')),
+    'Step 5-5:拒绝后来源仍判 alive,不会转成可抢救');
+  ok(!existsSync(path.join(cardDir(repo10, id10), 'dispatch.json')) && !existsSync(effects10),
+    'Step 5-5:没有 dispatch.json / 副作用日志(恢复未触发第二次执行)');
 
   // ==========================================================================
   console.log('\n== Step 5-6. 方向矩阵汇总 ==');
@@ -806,13 +815,13 @@ try {
     };
   });
   console.log(JSON.stringify({ realHarnessMatrix: realMatrix, note: '合成夹具通过不等于真实产品通过;本实验室未发送真实请求' }, null, 2));
-  ok(realMatrix.length === 3, 'Step 5-2:三条 Task 1 首批组合齐全', JSON.stringify(realMatrix.map((x) => x.combo)));
-  ok(realMatrix.every((x) => x.result === '待验证'), 'Step 5-2:真实接手结果一律标“待验证”,不冒充真实通过');
+  ok(realMatrix.length === 3, 'Step 5b:三条 Task 1 首批组合齐全', JSON.stringify(realMatrix.map((x) => x.combo)));
+  ok(realMatrix.every((x) => x.result === '待验证'), 'Step 5b:真实接手结果一律标“待验证”,不冒充真实通过');
   ok(realMatrix.every((x) => /^[0-9a-f]{64}$/.test(String(x.representativeSyntheticCardSha256 || ''))),
-    'Step 5-2:每条组合记录代表卡片 hash(明确标注为合成)');
+    'Step 5b:每条组合记录代表卡片 hash(明确标注为合成)');
   ok(realMatrix.every((x) => x.entrypoint && x.takeoverCommand && x.reason),
-    'Step 5-2:每条组合记录入口、接手命令与原因');
-  ok(!/真实通过/.test(JSON.stringify(realMatrix)), 'Step 5-2:输出中没有“真实通过”的虚假声明');
+    'Step 5b:每条组合记录入口、接手命令与原因');
+  ok(!/真实通过/.test(JSON.stringify(realMatrix)), 'Step 5b:输出中没有“真实通过”的虚假声明');
   console.log('\n> 合成夹具通过 ≠ 真实产品通过;本实验室不对真实账户/网络发起请求。');
 } catch (e) {
   fail += 1;
