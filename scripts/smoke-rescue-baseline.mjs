@@ -18,12 +18,10 @@
 //  14) 卡片敏感文件 0600;
 //  15) session_start 简报从当前 state 派生来源与分类;
 //  16) takeover 接收/校验 acceptance(test: 路径或 manifest.acceptance.commands 白名单),
-//      旧卡已有 task 时继承其验收;旧调用缺失 acceptance 时保留可见的兼容告警。
+//      旧卡已有 task 时继承其验收;Task 7 起新任务缺失 acceptance 是**硬拒绝**(T077 裁决)。
 //
-// 说明:旧调用(不带 acceptance)的兼容路径是 Task 0 的刻意取舍——现有 smoke-rescue /
-// smoke-rescue-autolaunch / smoke-rescue-zcode-db 里 30 处 takeover 都不带该参数,而它们
-// 由 Task 7 拥有并在 Task 7 统一升级;本套件用「可见告警 + 旧默认验收」把缺口钉在测试里,
-// 防止它静默消失。
+// 说明:旧调用(不带 acceptance)的兼容分支已在 Task 7 移除——现有 rescue smoke 的 takeover
+// 调用点全部升级为显式 acceptance。本套件保留继承路径与硬拒绝两条回归,防止严格化被悄悄回退。
 import { spawnSync } from 'node:child_process';
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync,
@@ -35,6 +33,8 @@ import { DatabaseSync } from 'node:sqlite';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
+// T077:新任务必须带可执行验收。
+const TAKEOVER_ACCEPTANCE = 'test:scripts/baseline-acceptance.test.mjs';
 
 let pass = 0;
 let fail = 0;
@@ -410,7 +410,7 @@ try {
     const src = jsonlSource('dispatch-dead', 'p1', 'sess-dd', 'dd-a', pendingRecords(repo, 'dd-a', 'sess-dd'));
     ok(capturePending(repo, src.root, 'dd-a').status === 0, '死 pid 夹具 capture', '');
     const id = idsOf(repo)[0];
-    ok(cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'dd-taker', confirm: true }).status === 0,
+    ok(cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'dd-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }).status === 0,
       '死 pid 夹具 takeover', '');
     writeJson(path.join(cardDir(repo, id), 'dispatch.json'), {
       status: 'running', pid: 999999, workerPid: 999999, cwd: repo,
@@ -424,7 +424,7 @@ try {
     const src = jsonlSource('dispatch-live', 'p1', 'sess-dl', 'dl-a', pendingRecords(repo, 'dl-a', 'sess-dl'));
     ok(capturePending(repo, src.root, 'dl-a').status === 0, '活 pid 夹具 capture', '');
     const id = idsOf(repo)[0];
-    ok(cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'dl-taker', confirm: true }).status === 0,
+    ok(cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'dl-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }).status === 0,
       '活 pid 夹具 takeover', '');
     writeJson(path.join(cardDir(repo, id), 'dispatch.json'), {
       status: 'running', pid: process.pid, workerPid: process.pid, cwd: repo,
@@ -451,12 +451,12 @@ process.exit(1);
     setAutoLaunch(repo, { enabled: true, command: [process.execPath, worker, marker], timeoutMs: 10000, maxOutputBytes: 65536 });
     ok(cli(repo, 'relay_rescue', { action: 'capture', id: 'rf-a', confirm: true }).status === 0, '重试夹具 capture', '');
     const id = idsOf(repo)[0];
-    const t1 = cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'rf-taker', confirm: true });
+    const t1 = cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'rf-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE });
     ok(t1.status === 0, '重试夹具首次 takeover', out(t1).slice(0, 500));
     const failed = await waitFor(() => readDispatch(repo, id)?.status === 'failed');
     ok(failed, '首次自动拉起进入 failed 终态', JSON.stringify(readDispatch(repo, id)));
     const lines1 = existsSync(marker) ? read(marker).split('\n').filter(Boolean).length : 0;
-    const t2 = cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'rf-taker', confirm: true });
+    const t2 = cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'rf-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE });
     ok(t2.status === 0, '同 model 对 failed 终态再次 takeover 成功', out(t2).slice(0, 700));
     const relaunched = await waitFor(() => existsSync(marker) && read(marker).split('\n').filter(Boolean).length >= 2);
     ok(relaunched, 'failed 终态允许同 model 显式重试(第二次启动 worker)', `lines=${lines1}->${existsSync(marker) ? read(marker).split('\n').filter(Boolean).length : 0}`);
@@ -473,7 +473,7 @@ process.exit(1);
     ok(cli(repo, 'relay_rescue', { action: 'capture', id: 'cm-a', confirm: true }).status === 0, 'cwd 夹具 capture', '');
     const id = idsOf(repo)[0];
     const tasksBefore = read(path.join(repo, 'TASKS.md'));
-    const tk = cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'cm-taker', confirm: true });
+    const tk = cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'cm-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE });
     ok(tk.status === 1 && /cwd|目录|不存在/.test(out(tk)), '不存在的 cwd 被拒绝', out(tk).slice(0, 600));
     ok(read(path.join(repo, 'TASKS.md')) === tasksBefore, '拒绝时 TASKS.md 逐字节未变(无孤儿任务)');
     ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')), '拒绝时不启动 worker');
@@ -513,7 +513,7 @@ writeFileSync(process.argv[2], process.argv[3] || '');
     const src = jsonlSource('report-idem', 'p1', 'sess-ri', 'ri-a', pendingRecords(repo, 'ri-a', 'sess-ri'));
     ok(capturePending(repo, src.root, 'ri-a').status === 0, 'report 幂等夹具 capture', '');
     const id = idsOf(repo)[0];
-    ok(cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'ri-taker', confirm: true }).status === 0,
+    ok(cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'ri-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }).status === 0,
       'report 幂等夹具 takeover', '');
     const secret = 'sk-ant-api03-' + 'E'.repeat(28);
     const longSummary = `参考密钥 ${secret} ${'长'.repeat(2600)}`;
@@ -537,7 +537,7 @@ writeFileSync(process.argv[2], process.argv[3] || '');
     const src = jsonlSource('state-cas', 'p1', 'sess-sc', 'sc-a', pendingRecords(repo, 'sc-a', 'sess-sc'));
     ok(capturePending(repo, src.root, 'sc-a').status === 0, 'CAS 夹具 capture', '');
     const id = idsOf(repo)[0];
-    ok(cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'sc-taker', confirm: true }).status === 0,
+    ok(cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'sc-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }).status === 0,
       'CAS 夹具 takeover', '');
     const statePath = path.join(cardDir(repo, id), 'state.json');
     const external = { ...stateOf(repo, id), note: 'external-writer', updatedAt: new Date().toISOString() };
@@ -558,7 +558,7 @@ writeFileSync(process.argv[2], process.argv[3] || '');
     setAutoLaunch(repo, { enabled: true, command: [process.execPath, '-e', 'setTimeout(()=>{}, 400)'], timeoutMs: 10000, maxOutputBytes: 65536 });
     ok(cli(repo, 'relay_rescue', { action: 'capture', id: 'md-a', confirm: true }).status === 0, '权限夹具 capture', '');
     const id = idsOf(repo)[0];
-    ok(cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'md-taker', confirm: true }).status === 0,
+    ok(cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'md-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }).status === 0,
       '权限夹具 takeover', '');
     const logPath = path.join(cardDir(repo, id), 'dispatch.log');
     await waitFor(() => existsSync(logPath), 8000);
@@ -647,14 +647,18 @@ writeFileSync(process.argv[2], process.argv[3] || '');
     ok(/继承|test:scripts\/inherit\.test\.mjs/.test(engineText(tk)), 'takeover 输出显示继承的验收', engineText(tk).slice(0, 700));
   }
   {
-    // (e) 旧调用缺失 acceptance:保留旧行为,但必须可见告警(兼容取舍,Task 7 升级)
+    // (e) T077 裁决:旧调用缺失 acceptance 已从「兼容告警」翻转为硬拒绝;
+    // TASKS 必须逐字节不变,且不能留下半写状态。
     const repo = freshRepo('accept-legacy');
     const src = jsonlSource('accept-legacy', 'p1', 'sess-al', 'al-a', pendingRecords(repo, 'al-a', 'sess-al'));
-    ok(capturePending(repo, src.root, 'al-a').status === 0, '旧调用兼容夹具 capture', '');
+    ok(capturePending(repo, src.root, 'al-a').status === 0, '严格化夹具 capture', '');
     const id = idsOf(repo)[0];
+    const tasksBefore = read(path.join(repo, 'TASKS.md'));
     const tk = cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'al-taker', confirm: true });
-    ok(tk.status === 0, '旧调用(无 acceptance)保持成功', out(tk).slice(0, 600));
-    ok(/未提供可执行验收|acceptance.*兼容|旧调用/.test(out(tk)), '旧调用缺失 acceptance 时给出可见告警', out(tk).slice(0, 700));
+    ok(tk.status === 1, '旧调用(无 acceptance)被硬拒绝(T077 翻转)', out(tk).slice(0, 600));
+    ok(/acceptance|验收/.test(out(tk)) && /修复:/.test(out(tk)), '拒绝信息给出可执行 acceptance 指引', out(tk).slice(0, 700));
+    ok(read(path.join(repo, 'TASKS.md')) === tasksBefore, '拒绝时 TASKS.md 逐字节未变(不再写默认验收)');
+    ok(!stateOf(repo, id).takeover, '拒绝时 state.takeover 未写入');
   }
 } catch (e) {
   fail += 1;
