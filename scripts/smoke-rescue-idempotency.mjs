@@ -511,7 +511,91 @@ try {
   }
 
   // ==========================================================================
-  console.log('\n== 7. probeSourceLiveness 永远向 unknown 失败,不向 dead ==');
+  console.log('\n== 7. legacy autoLaunch:v2 卡不可校验必须 fail-closed;v1 无锚点保持兼容 ==');
+  // ==========================================================================
+  const setAutoLaunch = (repo, autoLaunch) => {
+    const p = path.join(repo, '.relay', 'manifest.json');
+    const mf = JSON.parse(read(p));
+    mf.rescue = { ...(mf.rescue || {}), autoLaunch };
+    writeFileSync(p, JSON.stringify(mf, null, 2) + '\n');
+  };
+  const autoWorker = () => {
+    const d = mkTmp('auto-worker');
+    const script = path.join(d, 'auto-worker.mjs');
+    writeFileSync(script, `import { appendFileSync } from 'node:fs';\nappendFileSync(process.argv[2], 'ran\\n');\n`);
+    return script;
+  };
+  const autoLaunchFor = (repo, marker) => setAutoLaunch(repo, {
+    enabled: true,
+    command: [process.execPath, autoWorker(), marker],
+    timeoutMs: 10000,
+    maxOutputBytes: 65536,
+  });
+  {
+    // (a) v2 state + 卡片被改动(hash 不一致):绝不能把载入失败当成「没有未知动作」而放行派发。
+    const repo = freshRepo('legacy-tamper');
+    const src = mkTmp('legacy-tamper-src');
+    makeMetaSource(repo, src, 'tamper-agent');
+    await engine({ root: repo, action: 'capture', id: 'tamper-agent', confirm: true });
+    const id = rescueIds(repo)[0] || '';
+    const marker = path.join(mkTmp('legacy-tamper-marker'), 'ran.txt');
+    autoLaunchFor(repo, marker);
+    const cardPath = path.join(cardDir(repo, id), 'card.json');
+    writeFileSync(cardPath, `${read(cardPath)} `);
+    const tk = await engine({ root: repo, action: 'takeover', id, model: 'taker-tamper', confirm: true });
+    ok(tk.status === 0, '卡片损坏不阻止 takeover 本身', tk.text.slice(0, 500));
+    ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')), 'v2 卡 hash 不一致 + autoLaunch:不派发');
+    ok(!existsSync(marker), 'v2 卡 hash 不一致:副作用未执行');
+    ok(/卡片|校验|不可|card/i.test(tk.text) && /未启动|拒绝/.test(tk.text),
+      '输出可见 card 校验 blocker', tk.text.slice(0, 900));
+  }
+  {
+    // (b) v2 state + 卡片是非法 JSON(hash 与 state 一致,走到解析失败分支)。
+    const repo = freshRepo('legacy-malformed');
+    const src = mkTmp('legacy-malformed-src');
+    makeMetaSource(repo, src, 'malformed-agent');
+    await engine({ root: repo, action: 'capture', id: 'malformed-agent', confirm: true });
+    const id = rescueIds(repo)[0] || '';
+    const marker = path.join(mkTmp('legacy-malformed-marker'), 'ran.txt');
+    autoLaunchFor(repo, marker);
+    const cardPath = path.join(cardDir(repo, id), 'card.json');
+    const badRaw = '{ not a valid card\n';
+    writeFileSync(cardPath, badRaw);
+    const statePath = path.join(cardDir(repo, id), 'state.json');
+    const state = JSON.parse(read(statePath));
+    state.cardSha256 = sha256(Buffer.from(badRaw, 'utf8'));
+    writeJson(statePath, state);
+    const tk = await engine({ root: repo, action: 'takeover', id, model: 'taker-malformed', confirm: true });
+    ok(tk.status === 0, '非法卡片不阻止 takeover 本身', tk.text.slice(0, 500));
+    ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')), 'v2 卡非法 JSON + autoLaunch:不派发');
+    ok(!existsSync(marker), 'v2 卡非法 JSON:副作用未执行');
+    ok(/卡片|JSON|校验|不可/i.test(tk.text), '输出可见卡片解析 blocker', tk.text.slice(0, 900));
+  }
+  {
+    // (c) v1 state(无 cardFile/cardSha256 锚点):legacy autoLaunch 不因缺 v2 卡片被阻断。
+    const repo = freshRepo('legacy-v1');
+    const src = mkTmp('legacy-v1-src');
+    makeMetaSource(repo, src, 'v1-agent');
+    await engine({ root: repo, action: 'capture', id: 'v1-agent', confirm: true });
+    const id = rescueIds(repo)[0] || '';
+    const marker = path.join(mkTmp('legacy-v1-marker'), 'ran.txt');
+    autoLaunchFor(repo, marker);
+    const cardPath = path.join(cardDir(repo, id), 'card.json');
+    rmSync(cardPath, { force: true });
+    const statePath = path.join(cardDir(repo, id), 'state.json');
+    const state = JSON.parse(read(statePath));
+    delete state.cardFile;
+    delete state.cardSha256;
+    writeJson(statePath, state);
+    const tk = await engine({ root: repo, action: 'takeover', id, model: 'taker-v1', confirm: true });
+    ok(tk.status === 0, 'v1 无卡片锚点:takeover 成功', tk.text.slice(0, 500));
+    const done = await waitDispatch(repo, id, 'completed');
+    ok(done && done.status === 'completed', 'v1 无卡片锚点:legacy autoLaunch 保持可用', JSON.stringify(done));
+    ok(existsSync(marker), 'v1 无卡片锚点:副作用正常执行');
+  }
+
+  // ==========================================================================
+  console.log('\n== 8. probeSourceLiveness 永远向 unknown 失败,不向 dead ==');
   // ==========================================================================
   {
     const noProbe = await probeSourceLiveness({ id: 'none' }, {});

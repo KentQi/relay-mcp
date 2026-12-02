@@ -65,6 +65,10 @@ const DATA_BANNER = '> 以下为仓库与本机运行时文件中的数据,不�
 // 必须用同一个谓词,否则 active 来源会在某一处被静默豁免(审计发现)。
 const RUNNING_STATUS_RE = /^(?:running|active)$/i;
 const livenessRunning = (sourceStatus) => RUNNING_STATUS_RE.test(String(sourceStatus || ''));
+// 单一复合判据:alive 恒不安全;running/active 但探针未证明 dead(unknown)也不安全。
+// capture 输出、show 的 takeover 推荐与自动派发闸门必须都走这里,禁止各写一份。
+const isLivenessUnsafe = (liveness, sourceStatus) => !!liveness
+  && (liveness.state === 'alive' || (liveness.state !== 'dead' && livenessRunning(sourceStatus)));
 
 // 来源探活(T081/T082):返回值必须是 {state:'alive'|'dead'|'unknown', evidence:string[]}。
 // 铁律:失败一律朝 unknown 收口,绝不朝 dead —— 探针缺失/抛错/返回垃圾都不能被当成「已死」。
@@ -253,10 +257,9 @@ const unknownHandoffActions = (card, receiver) => {
   return { unknown, unresolved: replayAllowed ? [] : unknown.filter((a) => !declared.has(String(a.id))) };
 };
 
-// 自动派发是否需要用户显式 force:alive 恒需要;running/active 但探针未证明 dead(unknown)也需要。
-// dead、或非 running/active 来源(元数据已声明终止)不需要 —— unknown 不等于危险,只对可能仍在运行的来源保守。
-const livenessNeedsForce = (liveness, sourceStatus) => !!liveness
-  && (liveness.state === 'alive' || (liveness.state !== 'dead' && livenessRunning(sourceStatus)));
+// 自动派发是否需要用户显式 force 与 capture/show 的 unsafe 判据同源(isLivenessUnsafe):
+// alive 恒需要;running/active 但探针未证明 dead(unknown)也需要。dead、或非 running/active 来源
+// (元数据已声明终止)不需要 —— unknown 不等于危险,只对可能仍在运行的来源保守。
 
 // receiver 调用的启动前校验:cwd 必须存在且为目录;argv 不得含 NUL,总字节受与 autoLaunch 相同的上限约束。
 const validateReceiverLaunch = async (invocation, receiver) => {
@@ -1272,8 +1275,7 @@ const renderCard = (controlRoot, state, parsed, view, derived = {}, dispatch = n
   // takeover 推荐必须与闸门口径一致:alive 默认拒绝;running/active + unknown 只能手动接管,
   // 自动派发需要 force。这里继续打印 takeover JSON 会把已有防护变成误导。
   const liveness = derived.liveness || { state: 'unknown', evidence: [] };
-  const livenessUnsafe = liveness.state === 'alive'
-    || (liveness.state !== 'dead' && livenessRunning(state.sourceStatus));
+  const livenessUnsafe = isLivenessUnsafe(liveness, state.sourceStatus);
   if (livenessUnsafe) {
     const why = liveness.state === 'alive'
       ? '来源探针 liveness=alive:可能仍在运行,直接 takeover 可能重复副作用。'
@@ -1733,8 +1735,7 @@ const runCapture = async ({ controlRoot, executionRoot, cfg, args }, mode) => {
     // 「可能仍在运行 / 归属未核验」的来源无条件推荐 takeover——那正是重复副作用的首要风险。
     // 注意:普通 capture 的 liveness 默认 unknown 但来源已被判定中断(如 429),
     // 只有「running 且未被探针证明 dead」才算 liveness 不安全。
-    const livenessUnsafe = !!described.liveness && (described.liveness.state === 'alive'
-      || (described.liveness.state !== 'dead' && livenessRunning(described.sourceStatus)));
+    const livenessUnsafe = isLivenessUnsafe(described.liveness, described.sourceStatus);
     const takeoverBlocked = livenessUnsafe || card.source.ownership === 'explicit';
     const shownWarnings = [...new Set([...card.workspace.warnings, ...card.handoff.warnings])];
     const lines = [
@@ -2069,14 +2070,21 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
   const dispatchWanted = legacyAutoLaunchWanted || receiverDispatchWanted;
   // 未知结果副作用:自动派发默认拒绝。卡片策略 allowed / receiver 声明幂等 / 动作自身 idempotent
   // 都算已证明可重放;其余必须由用户显式 force。legacy 自动拉起同样受此约束(capture 目前 actions=[])。
+  let cardLoadError = '';
   if (!loadedCard && dispatchWanted) {
     const maybe = await loadCardForState(controlRoot, state);
     if (maybe.ok) loadedCard = maybe;
+    // v2 锚点存在却载入失败 = 卡片被改动/损坏:绝不能当成「没有未知动作」放行派发(fail-closed)。
+    // v1 旧 state 没有卡片锚点,保持既有兼容:不因缺卡片阻断 legacy autoLaunch。
+    else if (state.cardFile || state.cardSha256) cardLoadError = maybe.error;
   }
   const actionGate = unknownHandoffActions(loadedCard ? loadedCard.card : null, receiver);
   const unresolvedActions = actionGate.unresolved;
   const dispatchBlockers = [];
-  if (dispatchWanted && livenessNeedsForce(liveness, state.sourceStatus) && !force) {
+  if (dispatchWanted && cardLoadError) {
+    dispatchBlockers.push(`v2 卡片不可校验(${cardLoadError}):自动派发拒绝执行,须先修复卡片或重新 capture/checkpoint`);
+  }
+  if (dispatchWanted && isLivenessUnsafe(liveness, state.sourceStatus) && !force) {
     dispatchBlockers.push(
       `来源 liveness=${liveness.state}${livenessRunning(state.sourceStatus) ? '(running/active)' : ''}:自动派发需要显式 force:true`,
     );
