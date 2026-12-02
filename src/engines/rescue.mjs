@@ -1157,10 +1157,10 @@ const renderScan = (controlRoot, described, states, notes, skipped) => {
   if (!rescuable.length) lines.push('- 无:来源目录下没有属于本项目的失败/中断子代理。');
   for (const d of rescuable) {
     lines.push(`- \`${d.agentId}\` | ${d.profile || '-'} | ${d.classification.label} | ${d.profile || '-'} | ${d.bytes ? `${d.bytes}B` : '仅元数据'} | ${d.updatedAt || ''}`);
-    const why = codePointClip(redactSecrets(d.description || d.prompt || '(无任务描述)').text, 160);
+    const why = codePointClip(redactCardSecrets(d.description || d.prompt || '(无任务描述)'), 160);
     if (why) lines.push(`  - 任务:${why}`);
     for (const e of d.classification.evidence.slice(0, 1)) {
-      lines.push(`  - 停因:${codePointClip(redactSecrets(e).text, 200)}`);
+      lines.push(`  - 停因:${codePointClip(redactCardSecrets(e), 200)}`);
     }
     for (const n of d.notes) lines.push(`  - 注:${n}`);
   }
@@ -1173,7 +1173,7 @@ const renderScan = (controlRoot, described, states, notes, skipped) => {
     for (const d of alive.slice(0, 5)) {
       lines.push(`- \`${d.agentId}\` | ${d.profile || '-'} | ${d.classification.label} | ${d.updatedAt || ''}`);
       for (const e of (d.liveness && d.liveness.evidence ? d.liveness.evidence : []).slice(0, 1)) {
-        lines.push(`  - 探针:${codePointClip(redactSecrets(e).text, 200)}`);
+        lines.push(`  - 探针:${codePointClip(redactCardSecrets(e), 200)}`);
       }
     }
   }
@@ -1218,33 +1218,33 @@ const renderCard = (controlRoot, state, parsed, view, derived = {}, dispatch = n
     `- 工作区:${state.executionRoot || controlRoot}`,
     `- 关联任务:${state.task || '未关联'}`,
     `- 状态:${state.takeover ? `已移交 ${state.takeover.model} @ ${state.takeover.at}` : '待接力'}`,
-    ...(dispatch ? [`- 自动拉起:${dispatch.status}${dispatch.pid ? `(pid ${dispatch.pid})` : ''}${dispatch.error ? ` — ${codePointClip(redactSecrets(dispatch.error).text, 160)}` : ''}`] : []),
+    ...(dispatch ? [`- 自动拉起:${dispatch.status}${dispatch.pid ? `(pid ${dispatch.pid})` : ''}${dispatch.error ? ` — ${codePointClip(redactCardSecrets(dispatch.error), 160)}` : ''}`] : []),
     `- 快照:${state.snapshotRef || (state.snapshotNote && !/无未提交改动/.test(state.snapshotNote) ? `**未生成**(${state.snapshotNote})` : '(已确认无未提交改动)')}`,
     `- transcript:${state.transcriptFile ? `${state.transcriptFile}(${state.bytes} 字节,sha256 ${String(state.sha256).slice(0, 12)}…)` : '未捕获(该来源只有元数据)'}`,
     ...(state.previousId ? [`- 上一棒:\`${state.previousId}\``] : []),
   ];
-  if (state.note) lines.push(`- 备注:${redactSecrets(state.note).text}`);
-  for (const e of (c.evidence || []).slice(0, 3)) lines.push(`- 停因证据:${codePointClip(redactSecrets(e).text, 300)}`);
+  if (state.note) lines.push(`- 备注:${redactCardSecrets(state.note)}`);
+  for (const e of (c.evidence || []).slice(0, 3)) lines.push(`- 停因证据:${codePointClip(redactCardSecrets(e), 300)}`);
 
   lines.push('', '## 现场');
   if (parsed) {
     if (parsed.toolCalls && parsed.toolCalls.length) {
       lines.push('工具调用:', ...parsed.toolCalls.slice(0, EDIT_CAP).map((t) => {
-        const safeName = redactSecrets(String(t.name || '(unknown)')).text;
-        const safeInput = redactSecrets(JSON.stringify(t.input ?? {})).text;
+        const safeName = redactCardSecrets(String(t.name || '(unknown)'));
+        const safeInput = redactCardSecrets(JSON.stringify(t.input ?? {}));
         return `- ${safeName} ${fence(codePointClip(safeInput, 240), 'json')}`;
       }));
     }
     lines.push(...(parsed.edits.length
-      ? ['已改文件:', ...parsed.edits.slice(0, EDIT_CAP).map((e) => `- ${e.tool} \`${redactSecrets(e.path).text}\``)]
+      ? ['已改文件:', ...parsed.edits.slice(0, EDIT_CAP).map((e) => `- ${e.tool} \`${redactCardSecrets(e.path)}\``)]
       : ['已改文件:(transcript 中未观察到写操作)']));
     if (parsed.commands.length) {
       // #11(审计):命令是 transcript 派生的不可信文本,必须与 prompt/narrative 同等脱敏。
-      const safeCmds = parsed.commands.slice(0, COMMAND_CAP).map((c) => redactSecrets(c).text);
+      const safeCmds = parsed.commands.slice(0, COMMAND_CAP).map((c) => redactCardSecrets(c));
       lines.push('', '跑过的命令:', fence(safeCmds.join('\n')));
     }
     if (parsed.todos.length) {
-      lines.push('', '它自己写的待办:', ...parsed.todos.map((t) => `- ${codePointClip(redactSecrets(t).text, 200)}`));
+      lines.push('', '它自己写的待办:', ...parsed.todos.map((t) => `- ${codePointClip(redactCardSecrets(t), 200)}`));
     }
   } else if (state.transcriptFile === '') {
     lines.push(`- 该来源只提供元数据(格式 \`${state.profile || '未知'}\`),没有可复制的对话;原始任务见下。`);
@@ -1255,11 +1255,11 @@ const renderCard = (controlRoot, state, parsed, view, derived = {}, dispatch = n
   if (view === 'tail' || view === 'card') {
     const lastText = (parsed && parsed.narrative) || derived.narrative || '';
     if (lastText) {
-      lines.push('', `## 它最后说的话${view === 'tail' ? '(tail)' : ''}`, fence(codePointClip(redactSecrets(lastText).text, NARRATIVE_CAP)));
+      lines.push('', `## 它最后说的话${view === 'tail' ? '(tail)' : ''}`, fence(codePointClip(redactCardSecrets(lastText), NARRATIVE_CAP)));
     }
   }
   if (view === 'commands') {
-    const cmds = (parsed && parsed.commands ? parsed.commands : []).map((c) => redactSecrets(c).text);
+    const cmds = (parsed && parsed.commands ? parsed.commands : []).map((c) => redactCardSecrets(c));
     lines.push('', '## 命令', cmds.length ? fence(cmds.slice(0, COMMAND_CAP).join('\n')) : '(无)');
   }
   if (view === 'edits') {
@@ -1271,7 +1271,7 @@ const renderCard = (controlRoot, state, parsed, view, derived = {}, dispatch = n
   }
 
   const originalPrompt = (parsed && parsed.prompt) || derived.prompt || '(该来源只有元数据,原始任务见 state.sourcePath)';
-  lines.push('', '## 原始任务(它当初收到的提示词)', fence(codePointClip(redactSecrets(originalPrompt).text, NARRATIVE_CAP)));
+  lines.push('', '## 原始任务(它当初收到的提示词)', fence(codePointClip(redactCardSecrets(originalPrompt), NARRATIVE_CAP)));
   // takeover 推荐必须与闸门口径一致:alive 默认拒绝;running/active + unknown 只能手动接管,
   // 自动派发需要 force。这里继续打印 takeover JSON 会把已有防护变成误导。
   const liveness = derived.liveness || { state: 'unknown', evidence: [] };
@@ -1301,12 +1301,10 @@ const renderCard = (controlRoot, state, parsed, view, derived = {}, dispatch = n
 
 /* ---------------------------- 任务登记(controlRoot) ---------------------------- */
 
-// 旧版本 takeover 无条件写入的自由文本验收。Task 0 起,新调用应传 acceptance;
-// 缺失时保留这个默认值只为兼容现有调用(由 Task 7 统一升级),并在输出里显式告警。
-const LEGACY_ACCEPTANCE = '在接力单现场继续完成任务;通过后由本人 relay_session_end';
-
-// 校验 takeover 的验收必须可执行:test:<js/ts 路径>(路径在仓库内且不是 CLI 选项)或
-// manifest.acceptance.commands 白名单命令。拒绝换行/控制字符,防止伪造 TASKS 行。
+// T077 裁决:登记**新任务**必须提供可执行验收。旧版本在这里回退到一段自由文本默认值,
+// 那会把不可执行的「完成标准」写进 TASKS;Task 7 起改为硬拒绝(已有任务仍从 TASKS 继承验收)。
+// 校验口径:test:<js/ts 路径>(路径在仓库内且不是 CLI 选项)或 manifest.acceptance.commands
+// 白名单命令;拒绝换行/控制字符,防止伪造 TASKS 行。
 const validateAcceptance = (raw, cfg, root) => {
   const text = String(raw ?? '').trim();
   if (!text) return { ok: false, error: 'acceptance 为空' };
@@ -2202,20 +2200,20 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
             ]);
           }
         } else {
-          if (args.acceptance != null) {
-            const verdict = validateAcceptance(args.acceptance, cfg, controlRoot);
-            if (!verdict.ok) {
-              return fail('relay rescue — takeover', `acceptance 非法:${verdict.error}`, [
-                '', '修复:传 test:<js/ts 测试路径>(位于项目内)或 manifest.acceptance.commands 白名单命令。',
-              ]);
-            }
-            acceptance = verdict.acceptance;
-          } else {
-            // 旧调用兼容:Task 7 会把现有 smoke 全部升级为显式 acceptance;在那之前保留旧默认值,
-            // 但必须在输出里可见,不能静默把不可执行验收写进 TASKS。
-            acceptance = LEGACY_ACCEPTANCE;
-            acceptanceNote = '未提供可执行验收(acceptance),使用旧调用兼容默认值;建议传 test:<js/ts 路径> 或 manifest 白名单命令';
+          // T077 裁决:新任务必须带可执行验收。缺 acceptance 不再回退到自由文本默认值
+          // (那会让「完成标准」不可判定),而是硬拒绝并给出可执行修复;已有任务走上面的继承分支。
+          if (args.acceptance == null) {
+            return fail('relay rescue — takeover', '登记新任务需要可执行验收(`acceptance`),已拒绝写入不可执行的默认验收。', [
+              '', '修复:传 acceptance(test:<js/ts 测试路径>(位于项目内)或 manifest.acceptance.commands 白名单命令)后重试;若接力单已关联任务,不传 acceptance 会从 TASKS.md 继承该任务的验收。',
+            ]);
           }
+          const verdict = validateAcceptance(args.acceptance, cfg, controlRoot);
+          if (!verdict.ok) {
+            return fail('relay rescue — takeover', `acceptance 非法:${verdict.error}`, [
+              '', '修复:传 test:<js/ts 测试路径>(位于项目内)或 manifest.acceptance.commands 白名单命令。',
+            ]);
+          }
+          acceptance = verdict.acceptance;
           const inserted = insertTodo(tasksRaw, title, acceptance, `来源:relay_rescue ${state.id};接力者 ${model}`);
           // #5(审计):TASKS.md 只能经 writeProtocolFile 落盘——它内置 scanSecrets 密钥闸 + 内容 CAS
           // (expectedHash)+ fencing。裸 writeFileAtomic 会让密钥样式串直接进 git 历史,并让此后
@@ -2416,21 +2414,21 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
       ...(dispatchNote ? [dispatchNote] : []),
       '',
       '## 现场',
-      ...(p && p.edits.length ? ['已改文件:', ...p.edits.slice(0, EDIT_CAP).map((e) => `- ${e.tool} \`${redactSecrets(e.path).text}\``)] : ['- 已改文件:(未观察到写操作)']),
-      ...(p && p.todos.length ? ['', '它自己写的待办:', ...p.todos.map((x) => `- ${codePointClip(redactSecrets(x).text, 200)}`)] : []),
+      ...(p && p.edits.length ? ['已改文件:', ...p.edits.slice(0, EDIT_CAP).map((e) => `- ${e.tool} \`${redactCardSecrets(e.path)}\``)] : ['- 已改文件:(未观察到写操作)']),
+      ...(p && p.todos.length ? ['', '它自己写的待办:', ...p.todos.map((x) => `- ${codePointClip(redactCardSecrets(x), 200)}`)] : []),
       ...(state.snapshotRef ? ['', `- 现场快照:\`${state.snapshotRef}\`(用 \`git diff HEAD..${state.snapshotRef}\` 看完整改动)`] : []),
       '',
       '## 可直接派发的接力提示词',
       fence([
         `你接手一张抢救单 \`${id}\`(${derivedClass.label || '未知'})。原任务:`,
         '',
-        codePointClip(redactSecrets((p && p.prompt) || '(该来源只有元数据)').text, 1800),
+        codePointClip(redactCardSecrets((p && p.prompt) || '(该来源只有元数据)'), 1800),
         '',
         '原执行者已经做了下面这些,不要从零重来:',
-        ...(p && p.edits.length ? p.edits.slice(0, EDIT_CAP).map((e) => `- ${e.tool} ${redactSecrets(e.path).text}`) : ['- (未观察到写操作;先自己确认现状)']),
+        ...(p && p.edits.length ? p.edits.slice(0, EDIT_CAP).map((e) => `- ${e.tool} ${redactCardSecrets(e.path)}`) : ['- (未观察到写操作;先自己确认现状)']),
         ...(state.snapshotRef ? ['', `未提交改动的快照在 git ref ${state.snapshotRef};用 git diff HEAD..${state.snapshotRef} 查看。`] : []),
-        ...(p && p.commands.length ? ['', `它跑过的命令:\n${p.commands.slice(0, 10).map((c) => redactSecrets(c).text).join('\n')}`] : []),
-        ...(p && p.narrative ? ['', '它最后说的话:', codePointClip(redactSecrets(p.narrative).text, 1200)] : []),
+        ...(p && p.commands.length ? ['', `它跑过的命令:\n${p.commands.slice(0, 10).map((c) => redactCardSecrets(c)).join('\n')}`] : []),
+        ...(p && p.narrative ? ['', '它最后说的话:', codePointClip(redactCardSecrets(p.narrative), 1200)] : []),
         '',
         `RELATED_TASK=${newTask || '(无)'}:完成后用 relay_claim 认领它并 relay_session_end 出场;`,
         `交回结果:` + JSON.stringify({ action: 'report', id, model, summary: '<做了什么、还剩什么>' }),

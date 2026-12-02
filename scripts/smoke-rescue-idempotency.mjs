@@ -22,6 +22,8 @@ import { fileURLToPath } from 'node:url';
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
 const PROMPT_MARKER = 'PROMPT-MARKER-ONLY-IN-TRANSCRIPT-7f3c';
+// T077:新任务必须带可执行验收(Task 7 把缺省验收从警告翻转为硬拒绝)。
+const TAKEOVER_ACCEPTANCE = 'test:scripts/idempotency-acceptance.test.mjs';
 
 let pass = 0;
 let fail = 0;
@@ -254,7 +256,7 @@ try {
     const marker = path.join(mkTmp('fresh-marker'), 'executed.txt');
     const receiver = makeReceiver('fixture-fresh', { env: { RELAY_FIXTURE_MARKER: marker } });
     const tk = await engine({
-      root: repo, action: 'takeover', id, model: 'taker-fresh', confirm: true,
+      root: repo, action: 'takeover', id, model: 'taker-fresh', confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-fresh', receiverVersion: '1.0.0', account: 'acct-1',
       _receivers: [{ ...receiver, buildInvocation: (card, ctx) => receiver.buildInvocation(card, { ...ctx, recordPath }) }],
     });
@@ -291,7 +293,7 @@ try {
     await engine({ root: repo, action: 'capture', id: 'native-agent', confirm: true });
     const id = rescueIds(repo)[0] || '';
     const mismatch = await engine({
-      root: repo, action: 'takeover', id, model: 'taker-native', confirm: true,
+      root: repo, action: 'takeover', id, model: 'taker-native', confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-native', receiverVersion: '9.9.9', mode: 'native',
       _receivers: [makeReceiver('fixture-native', { versions: ['1.0.0'], nativeResume: true, mode: 'native' })],
     });
@@ -303,7 +305,7 @@ try {
     ok((readState(repo, id) || {}).takeover === null, '拒绝时未写 takeover 状态');
 
     const noNative = await engine({
-      root: repo, action: 'takeover', id, model: 'taker-native2', confirm: true,
+      root: repo, action: 'takeover', id, model: 'taker-native2', confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-no-native', receiverVersion: '1.0.0', mode: 'native',
       _receivers: [makeReceiver('fixture-no-native', { versions: ['1.0.0'], nativeResume: false })],
     });
@@ -327,17 +329,17 @@ try {
       'show 对 alive 来源不推荐直接 takeover', show.text.slice(-700));
     ok(/alive/.test(show.text) && /force/.test(show.text), 'show 说明 alive 与 force 条件', show.text.slice(-700));
 
-    const blocked = await engine({ root: repo, action: 'takeover', id, model: 'taker-alive', confirm: true, _profiles: [profile] });
+    const blocked = await engine({ root: repo, action: 'takeover', id, model: 'taker-alive', confirm: true, acceptance: TAKEOVER_ACCEPTANCE, _profiles: [profile] });
     ok(blocked.status === 1, 'alive 默认拒绝 takeover', blocked.text.slice(0, 600));
     ok(/alive|liveness/.test(blocked.text) && /force/.test(blocked.text),
       '拒绝信息说明 alive 与 force 条件', blocked.text.slice(0, 600));
     ok((readState(repo, id) || {}).takeover === null, '拒绝时未写 takeover 状态');
 
-    const forceOnlyConfirmMissing = await engine({ root: repo, action: 'takeover', id, model: 'taker-alive', force: true, _profiles: [profile] });
+    const forceOnlyConfirmMissing = await engine({ root: repo, action: 'takeover', id, model: 'taker-alive', force: true, acceptance: TAKEOVER_ACCEPTANCE, _profiles: [profile] });
     ok(forceOnlyConfirmMissing.status === 1 && /confirm/.test(forceOnlyConfirmMissing.text),
       '仅 force 无 confirm 仍不写盘', forceOnlyConfirmMissing.text.slice(0, 400));
 
-    const forced = await engine({ root: repo, action: 'takeover', id, model: 'taker-alive', confirm: true, force: true, _profiles: [profile] });
+    const forced = await engine({ root: repo, action: 'takeover', id, model: 'taker-alive', confirm: true, force: true, acceptance: TAKEOVER_ACCEPTANCE, _profiles: [profile] });
     ok(forced.status === 0, 'force:true + confirm:true 允许 takeover', forced.text.slice(0, 400));
     ok((readState(repo, id) || {}).takeover?.model === 'taker-alive', '强制接管已写 takeover 状态');
   }
@@ -360,7 +362,7 @@ try {
     ok(/unknown/.test(show.text) && /force/.test(show.text), 'show 说明 unknown 与 force 条件', show.text.slice(-700));
 
     const tk = await engine({
-      root: repo, action: 'takeover', id, model: 'taker-unknown', confirm: true,
+      root: repo, action: 'takeover', id, model: 'taker-unknown', confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-unknown', _profiles: [profile], _receivers: [receiver],
     });
     ok(tk.status === 0, 'unknown 来源允许手动 takeover(不当作 dead 拒绝)', tk.text.slice(0, 600));
@@ -368,7 +370,7 @@ try {
     ok(/unknown/.test(tk.text) && /force/.test(tk.text), '输出说明自动派发需要 force', tk.text.slice(0, 800));
 
     const forced = await engine({
-      root: repo, action: 'takeover', id, model: 'taker-unknown', confirm: true, force: true,
+      root: repo, action: 'takeover', id, model: 'taker-unknown', confirm: true, force: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-unknown', _profiles: [profile], _receivers: [receiver],
     });
     ok(forced.status === 0, 'unknown + force 允许自动派发', forced.text.slice(0, 600));
@@ -389,7 +391,7 @@ try {
     const marker = path.join(mkTmp('idem-marker'), 'executed.txt');
     const receiver = makeReceiver('fixture-idem', { env: { RELAY_FIXTURE_MARKER: marker } });
     const first = await engine({
-      root: repo, action: 'takeover', id, model: 'taker-idem', confirm: true,
+      root: repo, action: 'takeover', id, model: 'taker-idem', confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-idem', _receivers: [receiver],
     });
     ok(first.status === 0, '首次 takeover 成功', first.text.slice(0, 500));
@@ -400,7 +402,7 @@ try {
     const beforeMtime = statSync(path.join(cardDir(repo, id), 'dispatch.json')).mtimeMs;
 
     const again = await engine({
-      root: repo, action: 'takeover', id, model: 'taker-idem', confirm: true,
+      root: repo, action: 'takeover', id, model: 'taker-idem', confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-idem', _receivers: [receiver],
     });
     await new Promise((r) => setTimeout(r, 300));
@@ -437,7 +439,7 @@ try {
     const receiver = makeReceiver('fixture-action', { env: { RELAY_FIXTURE_MARKER: marker } });
 
     const blocked = await engine({
-      root: repo, action: 'takeover', id, model: 'taker-action', confirm: true,
+      root: repo, action: 'takeover', id, model: 'taker-action', confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-action', _receivers: [receiver],
     });
     ok(blocked.status === 0, '未知动作不阻止 takeover 本身', blocked.text.slice(0, 500));
@@ -446,7 +448,7 @@ try {
       '输出说明未知副作用与确认条件', blocked.text.slice(0, 900));
 
     const forced = await engine({
-      root: repo, action: 'takeover', id, model: 'taker-action', confirm: true, force: true,
+      root: repo, action: 'takeover', id, model: 'taker-action', confirm: true, force: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-action', _receivers: [receiver],
     });
     ok(forced.status === 0, '用户显式 force 后允许派发', forced.text.slice(0, 500));
@@ -466,7 +468,7 @@ try {
       env: { RELAY_FIXTURE_MARKER: marker }, idempotentActions: ['act-1'],
     });
     const tk = await engine({
-      root: repo, action: 'takeover', id, model: 'taker-idem-action', confirm: true,
+      root: repo, action: 'takeover', id, model: 'taker-idem-action', confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-idem-action', _receivers: [receiver],
     });
     ok(tk.status === 0, 'receiver 声明动作幂等 → takeover 成功', tk.text.slice(0, 500));
@@ -484,7 +486,7 @@ try {
     const marker = path.join(mkTmp('replay-marker'), 'executed.txt');
     const receiver = makeReceiver('fixture-replay', { env: { RELAY_FIXTURE_MARKER: marker } });
     const tk = await engine({
-      root: repo, action: 'takeover', id, model: 'taker-replay', confirm: true,
+      root: repo, action: 'takeover', id, model: 'taker-replay', confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-replay', _receivers: [receiver],
     });
     ok(tk.status === 0, 'handoff.replayPolicy=allowed → takeover 成功', tk.text.slice(0, 500));
@@ -502,7 +504,7 @@ try {
     const marker = path.join(mkTmp('self-idem-marker'), 'executed.txt');
     const receiver = makeReceiver('fixture-self-idem', { env: { RELAY_FIXTURE_MARKER: marker } });
     const tk = await engine({
-      root: repo, action: 'takeover', id, model: 'taker-self-idem', confirm: true,
+      root: repo, action: 'takeover', id, model: 'taker-self-idem', confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
       receiver: 'fixture-self-idem', _receivers: [receiver],
     });
     const done = await waitDispatch(repo, id, 'completed');
@@ -542,7 +544,7 @@ try {
     autoLaunchFor(repo, marker);
     const cardPath = path.join(cardDir(repo, id), 'card.json');
     writeFileSync(cardPath, `${read(cardPath)} `);
-    const tk = await engine({ root: repo, action: 'takeover', id, model: 'taker-tamper', confirm: true });
+    const tk = await engine({ root: repo, action: 'takeover', id, model: 'taker-tamper', confirm: true, acceptance: TAKEOVER_ACCEPTANCE });
     ok(tk.status === 0, '卡片损坏不阻止 takeover 本身', tk.text.slice(0, 500));
     ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')), 'v2 卡 hash 不一致 + autoLaunch:不派发');
     ok(!existsSync(marker), 'v2 卡 hash 不一致:副作用未执行');
@@ -565,7 +567,7 @@ try {
     const state = JSON.parse(read(statePath));
     state.cardSha256 = sha256(Buffer.from(badRaw, 'utf8'));
     writeJson(statePath, state);
-    const tk = await engine({ root: repo, action: 'takeover', id, model: 'taker-malformed', confirm: true });
+    const tk = await engine({ root: repo, action: 'takeover', id, model: 'taker-malformed', confirm: true, acceptance: TAKEOVER_ACCEPTANCE });
     ok(tk.status === 0, '非法卡片不阻止 takeover 本身', tk.text.slice(0, 500));
     ok(!existsSync(path.join(cardDir(repo, id), 'dispatch.json')), 'v2 卡非法 JSON + autoLaunch:不派发');
     ok(!existsSync(marker), 'v2 卡非法 JSON:副作用未执行');
@@ -587,7 +589,7 @@ try {
     delete state.cardFile;
     delete state.cardSha256;
     writeJson(statePath, state);
-    const tk = await engine({ root: repo, action: 'takeover', id, model: 'taker-v1', confirm: true });
+    const tk = await engine({ root: repo, action: 'takeover', id, model: 'taker-v1', confirm: true, acceptance: TAKEOVER_ACCEPTANCE });
     ok(tk.status === 0, 'v1 无卡片锚点:takeover 成功', tk.text.slice(0, 500));
     const done = await waitDispatch(repo, id, 'completed');
     ok(done && done.status === 'completed', 'v1 无卡片锚点:legacy autoLaunch 保持可用', JSON.stringify(done));
