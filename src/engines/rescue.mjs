@@ -23,7 +23,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
   acquireFileLock, acquireRepoLock, assertNoSymlinkComponents, ensureDir, findSensitivePaths, gitRun,
-  claimLockExpiry, gitIdentityArgs, isGitRepoAsync, nowIso, parseLockContent, readFileSafe, redactSecrets, releaseFileLock, scanSecrets,
+  claimLockExpiry, gitIdentityArgs, isGitRepoAsync, nowIso, parseLockContent, readFileSafe, releaseFileLock, scanSecrets,
   sha256Hex, stamp, toolText as textResult, writeFileAtomic, writeProtocolFile, DEFAULT_CLAIM_TTL_MINUTES,
 } from '../util.mjs';
 import { ensureGitignoreBaseline, readManifestConfig } from '../config.mjs';
@@ -194,14 +194,28 @@ const validateAutoLaunch = async (cfg, controlRoot, vars = {}) => {
   }
   // argv 会出现在 ps / 进程审计里(比 .relay/rescue 更难清理),所以注入前的每个变量都必须脱敏:
   // prompt 来自 transcript(不可信),密钥样式串绝不能原样进 argv。回到终端的是 [REDACTED:...]。
+  // 必须复用卡片级规则(redactCardSecrets):util 的 SECRET_CONTENT_RULES 匹配不到
+  // OpenRouter 的 sk-or-v1-* 形态,只做 util 层脱敏会让该形态的密钥进入 worker argv。
   let redacted = 0;
   const cleanVars = {};
   for (const [k, v] of Object.entries({ prompt: '', root: controlRoot, task: '', rescueId: '', model: '', ...vars })) {
-    const r = redactSecrets(String(v ?? ''));
-    redacted += r.hits.length;
-    cleanVars[k] = r.text;
+    const text = redactCardSecrets(String(v ?? ''));
+    // 计数只用于「已脱敏 N 处」的可见提示;两条规则族的标记前缀相同,按标记数计即可。
+    redacted += (text.match(/\[REDACTED:/g) || []).length;
+    cleanVars[k] = text;
   }
-  const command = a.command.map((arg) => String(arg).replace(/\{\{(\w+)\}\}/g, (_, k) => cleanVars[k] ?? ''));
+  // 未知/畸形占位符必须 fail-closed:旧实现把 {{bogus}} 静默替换为空串,拼错的模板会
+  // 生成语义错误的 argv 而没有任何诊断。可用集合与替换使用同一份键表。
+  const available = Object.keys(cleanVars).sort().map((k) => `{{${k}}}`).join(' ');
+  for (const arg of a.command) {
+    for (const m of String(arg).matchAll(/\{\{([\s\S]*?)\}\}/g)) {
+      const name = m[1].trim();
+      if (!/^[A-Za-z0-9_]+$/.test(name) || !Object.prototype.hasOwnProperty.call(cleanVars, name)) {
+        return { ok: false, error: `rescue.autoLaunch.command 含未知占位符 ${m[0]};可用:${available}` };
+      }
+    }
+  }
+  const command = a.command.map((arg) => String(arg).replace(/\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g, (_, k) => cleanVars[k]));
   for (const arg of command) {
     // 替换后的值仍可能是不可信来源:含 NUL 会让 spawn 直接抛错,提前 fail-closed 并说清原因。
     if (arg.includes('\u0000')) {
@@ -1026,9 +1040,9 @@ const loadTranscript = async (controlRoot, state, profiles) => {
 
 // #1(审计):分类不再存于 state.json,摘要行只陈述锚点事实;需要分类时由调用方从 transcript 派生。
 const stateSummaryLine = (st, cls = null) => {
-  if (st.corrupt) return `- \`${st.id}\` **状态损坏** — ${st.error}(scan/show/brief 都会显式报告;修复:人工检查或删除该目录后重新 capture)`;
+  if (st.corrupt) return `- \`${redactCardSecrets(String(st.id || ''))}\` **状态损坏** — ${st.error}(scan/show/brief 都会显式报告;修复:人工检查或删除该目录后重新 capture)`;
   const label = cls ? (cls.label || cls.kind || '未知') : (st.sourceStatus ? `status=${st.sourceStatus}` : '待查');
-  return `- \`${st.id}\` ${label} | task=${st.task || '无'} | ${st.takeover ? `已移交 ${st.takeover.model}` : '待接力'} | ${st.createdAt || ''}`;
+  return `- \`${redactCardSecrets(String(st.id || ''))}\` ${label} | task=${redactCardSecrets(String(st.task || '无'))} | ${st.takeover ? `已移交 ${redactCardSecrets(String(st.takeover.model || ''))}` : '待接力'} | ${st.createdAt || ''}`;
 };
 
 /* ---------------------------- 扫描(只读) ---------------------------- */
@@ -1156,22 +1170,23 @@ const renderScan = (controlRoot, described, states, notes, skipped) => {
   ];
   if (!rescuable.length) lines.push('- 无:来源目录下没有属于本项目的失败/中断子代理。');
   for (const d of rescuable) {
-    lines.push(`- \`${d.agentId}\` | ${d.profile || '-'} | ${d.classification.label} | ${d.profile || '-'} | ${d.bytes ? `${d.bytes}B` : '仅元数据'} | ${d.updatedAt || ''}`);
+    // agentId / notes / 跳过原因都可能来自 transcript 或 metadata(不可信):scan 输出统一脱敏。
+    lines.push(`- \`${redactCardSecrets(String(d.agentId || ''))}\` | ${d.profile || '-'} | ${d.classification.label} | ${d.profile || '-'} | ${d.bytes ? `${d.bytes}B` : '仅元数据'} | ${redactCardSecrets(String(d.updatedAt || ''))}`);
     const why = codePointClip(redactCardSecrets(d.description || d.prompt || '(无任务描述)'), 160);
     if (why) lines.push(`  - 任务:${why}`);
     for (const e of d.classification.evidence.slice(0, 1)) {
       lines.push(`  - 停因:${codePointClip(redactCardSecrets(e), 200)}`);
     }
-    for (const n of d.notes) lines.push(`  - 注:${n}`);
+    for (const n of d.notes) lines.push(`  - 注:${codePointClip(redactCardSecrets(n), 240)}`);
   }
   if (done.length) {
     lines.push('', `## 已正常完成(${done.length},不列为可抢救)`);
-    for (const d of done.slice(0, 5)) lines.push(`- \`${d.agentId}\` | ${d.profile || '-'} | ${d.updatedAt || ''}`);
+    for (const d of done.slice(0, 5)) lines.push(`- \`${redactCardSecrets(String(d.agentId || ''))}\` | ${d.profile || '-'} | ${redactCardSecrets(String(d.updatedAt || ''))}`);
   }
   if (alive.length) {
     lines.push('', `## 仍在运行(${alive.length},liveness=alive,不列为可抢救)`);
     for (const d of alive.slice(0, 5)) {
-      lines.push(`- \`${d.agentId}\` | ${d.profile || '-'} | ${d.classification.label} | ${d.updatedAt || ''}`);
+      lines.push(`- \`${redactCardSecrets(String(d.agentId || ''))}\` | ${d.profile || '-'} | ${d.classification.label} | ${redactCardSecrets(String(d.updatedAt || ''))}`);
       for (const e of (d.liveness && d.liveness.evidence ? d.liveness.evidence : []).slice(0, 1)) {
         lines.push(`  - 探针:${codePointClip(redactCardSecrets(e), 200)}`);
       }
@@ -1179,18 +1194,20 @@ const renderScan = (controlRoot, described, states, notes, skipped) => {
   }
   if (skipped.length) {
     lines.push('', `## 已跳过(${skipped.length})`);
-    for (const s of skipped.slice(0, 5)) lines.push(`- \`${s.cand.agentId || '?'}\` — ${s.why}`);
+    for (const s of skipped.slice(0, 5)) {
+      lines.push(`- \`${redactCardSecrets(String(s.cand.agentId || '?'))}\` — ${codePointClip(redactCardSecrets(s.why), 240)}`);
+    }
   }
   if (oversize.length) {
     lines.push('', `## 超过 maxBytes,未解析(${oversize.length})`);
     for (const d of oversize.slice(0, 5)) {
-      lines.push(`- \`${d.agentId}\` | ${d.profile || '-'} | ${d.notes[0] || '超过大小上限'} — 提高 manifest.rescue.maxBytes 后可抢救`);
+      lines.push(`- \`${redactCardSecrets(String(d.agentId || ''))}\` | ${d.profile || '-'} | ${codePointClip(redactCardSecrets(d.notes[0] || '超过大小上限'), 240)} — 提高 manifest.rescue.maxBytes 后可抢救`);
     }
   }
   lines.push('', `## 已落盘接力单(${states.length})`);
   if (!states.length) lines.push('- 无');
   for (const st of states) lines.push(stateSummaryLine(st));
-  if (notes.length) lines.push('', '## 说明', ...notes.map((n) => `- ${n}`));
+  if (notes.length) lines.push('', '## 说明', ...notes.map((n) => `- ${redactCardSecrets(n)}`));
   lines.push(
     '',
     '下一步:',
@@ -1212,16 +1229,16 @@ const renderCard = (controlRoot, state, parsed, view, derived = {}, dispatch = n
     '',
     DATA_BANNER,
     '',
-    `- 来源:${state.profile}${state.agentId ? ` / \`${state.agentId}\`` : ''}`,
+    `- 来源:${redactCardSecrets(state.profile)}${state.agentId ? ` / \`${redactCardSecrets(String(state.agentId))}\`` : ''}`,
     `- 中断:${c.label || c.kind || '未知'}${c.kind ? `(${c.kind})` : ''}`,
     `- 捕获于:${state.createdAt || ''}${state.updatedAt ? ` / 更新于 ${state.updatedAt}` : ''}`,
-    `- 工作区:${state.executionRoot || controlRoot}`,
-    `- 关联任务:${state.task || '未关联'}`,
-    `- 状态:${state.takeover ? `已移交 ${state.takeover.model} @ ${state.takeover.at}` : '待接力'}`,
+    `- 工作区:${redactCardSecrets(String(state.executionRoot || controlRoot))}`,
+    `- 关联任务:${redactCardSecrets(String(state.task || '未关联'))}`,
+    `- 状态:${state.takeover ? `已移交 ${redactCardSecrets(String(state.takeover.model))} @ ${state.takeover.at}` : '待接力'}`,
     ...(dispatch ? [`- 自动拉起:${dispatch.status}${dispatch.pid ? `(pid ${dispatch.pid})` : ''}${dispatch.error ? ` — ${codePointClip(redactCardSecrets(dispatch.error), 160)}` : ''}`] : []),
-    `- 快照:${state.snapshotRef || (state.snapshotNote && !/无未提交改动/.test(state.snapshotNote) ? `**未生成**(${state.snapshotNote})` : '(已确认无未提交改动)')}`,
+    `- 快照:${state.snapshotRef || (state.snapshotNote && !/无未提交改动/.test(state.snapshotNote) ? `**未生成**(${redactCardSecrets(state.snapshotNote)})` : '(已确认无未提交改动)')}`,
     `- transcript:${state.transcriptFile ? `${state.transcriptFile}(${state.bytes} 字节,sha256 ${String(state.sha256).slice(0, 12)}…)` : '未捕获(该来源只有元数据)'}`,
-    ...(state.previousId ? [`- 上一棒:\`${state.previousId}\``] : []),
+    ...(state.previousId ? [`- 上一棒:${redactCardSecrets(String(state.previousId))}`] : []),
   ];
   if (state.note) lines.push(`- 备注:${redactCardSecrets(state.note)}`);
   for (const e of (c.evidence || []).slice(0, 3)) lines.push(`- 停因证据:${codePointClip(redactCardSecrets(e), 300)}`);
@@ -1828,7 +1845,7 @@ const actExport = async ({ controlRoot, args }) => {
   const cardRaw = await readFileSafe(path.join(dir, CARD_NAME), null);
   if (cardRaw == null) {
     return fail('relay rescue — export', `接力单 \`${id}\` 没有 v2 卡片(${CARD_NAME}),无法导出 handoff.json。`, [
-      '', '修复:重新 capture/checkpoint 生成 v2 卡片;旧 state v1 卡片的兼容由后续任务处理。',
+      '', '修复:重新 capture/checkpoint 生成 v2 卡片后再导出;旧 state v1 没有卡片锚点,不做降级导出。',
     ]);
   }
   if (!state.cardSha256) {
@@ -2261,7 +2278,11 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
       ...state,
       takeover: {
         // 幂等重取时保留上一次派发身份(receiver/dispatchId),避免第二次 takeover 把证据抹掉。
-        ...(state.takeover && typeof state.takeover === 'object' ? state.takeover : {}),
+        // 但换了 model 的新接管不能继承旧身份:否则 B 手动接管后,state.takeover 会把 A 的
+        // receiver/dispatchId/mode/sourceLiveness 误记到 B 名下(误归属)。
+        ...(state.takeover && typeof state.takeover === 'object' && state.takeover.model === model
+          ? state.takeover
+          : {}),
         model,
         at: nowIso(),
         task: newTask,
@@ -2464,7 +2485,7 @@ const actReport = async ({ controlRoot, args }) => {
   // 幂等比较必须用「实际会落盘的规范化 summary」:旧实现拿原始 summary 与已脱敏/截断的
   // state.report.summary 比较,超长或含密钥的 summary 重试永远不相等,被误判成越权。
   const summary = String(args.summary ?? '').trim();
-  const summaryStored = redactSecrets(summary).text.slice(0, 2000);
+  const summaryStored = redactCardSecrets(summary).slice(0, 2000);
   if (!state.takeover || state.takeover.model !== model) {
     if (state.report && state.report.model === model
       && summaryStored === String(state.report.summary ?? '')) {

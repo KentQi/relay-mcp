@@ -321,8 +321,9 @@ try {
     setRescueSources(liveRepo, [
       { profile: 'probe-alive', root: srcDir },
       { profile: 'probe-unknown', root: srcDir },
+      { profile: 'probe-stale-failed', root: srcDir },
     ]);
-    const mkProbe = (id, state) => ({
+    const mkProbe = (id, state, { status = 'running' } = {}) => ({
       id,
       title: id,
       roots: () => [],
@@ -335,13 +336,18 @@ try {
           transcriptPath: path.join(root, `${id}.jsonl`),
           agentId: id,
           cwd: liveRepo,
-          status: 'running',
+          status,
         }];
       },
       parse: (text) => parseWithFieldMap(text, {}),
       async probeLiveness() { return { state, evidence: [`fixture probe=${state}`] }; },
     });
-    const probes = [mkProbe('probe-alive', 'alive'), mkProbe('probe-unknown', 'unknown')];
+    mkJsonl('probe-stale-failed');
+    const probes = [
+      mkProbe('probe-alive', 'alive'),
+      mkProbe('probe-unknown', 'unknown'),
+      mkProbe('probe-stale-failed', 'alive', { status: 'failed' }),
+    ];
     const prev = process.env.RELAY_RESCUE_TEST_PROFILES;
     process.env.RELAY_RESCUE_TEST_PROFILES = '1';
     try {
@@ -351,6 +357,12 @@ try {
       ok(/仍在运行/.test(scan.text), 'scan 单独报告仍在运行的来源');
       ok(/probe-unknown/.test(rescuable), 'liveness=unknown 仍被报告(可抢救小节)', rescuable.slice(0, 500));
       ok(/不自动派发/.test(scan.text), 'unknown 标注不自动派发');
+      // 过期元数据(status=failed)不能掩盖探针的 alive:探针优先,scan 与 capture 都不信任元数据。
+      ok(!/probe-stale-failed/.test(rescuable), '元数据 failed 但探针 alive:仍不列为可抢救', rescuable.slice(0, 500));
+      ok(/probe-stale-failed/.test(scan.text), '过期元数据 + alive 的来源在「仍在运行」小节可见', scan.text.slice(0, 800));
+      const staleCap = await engine({ root: liveRepo, action: 'capture', id: 'probe-stale-failed', confirm: true, _profiles: probes });
+      ok(staleCap.status === 1 && /仍在运行|alive/.test(staleCap.text),
+        '元数据 failed 但探针 alive:capture 拒绝(不信任过期元数据)', staleCap.text.slice(0, 400));
 
       const liveCk = await engine({ root: liveRepo, action: 'checkpoint', id: 'probe-alive', confirm: true, _profiles: probes });
       ok(liveCk.status === 0, 'checkpoint 接受 live 来源', liveCk.text.slice(0, 400));

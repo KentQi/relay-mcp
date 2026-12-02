@@ -443,6 +443,27 @@ const main = async () => {
       const nativeInv = await buildReceiverInvocation({ receiver: nativeRx, card, ctx });
       ok(nativeInv.mode === 'native' && nativeInv.nativeResumeRef === 'native-session-42',
         'native 模式携带 nativeResumeRef', JSON.stringify({ mode: nativeInv.mode, ref: nativeInv.nativeResumeRef }));
+      // native 必须锁定可验证版本:显式 receiverVersion 或 card.receiver.version 至少一个。
+      const cardNoReceiver = { ...card, receiver: null };
+      const nativeNoLock = await tryCall(() => buildReceiverInvocation({ receiver: nativeRx, card: cardNoReceiver, ctx }));
+      ok(nativeNoLock.threw && /版本锁|receiverVersion/.test(nativeNoLock.message) && /fresh/i.test(nativeNoLock.message),
+        'native 无任何可验证版本锁 → 拒绝并建议 fresh', nativeNoLock.message);
+      const nativeExplicit = await buildReceiverInvocation({
+        receiver: nativeRx, card: cardNoReceiver, ctx: { ...ctx, receiverVersion: '1.0.0' },
+      });
+      ok(nativeExplicit.mode === 'native', 'native 显式 receiverVersion 锁定后可调用', JSON.stringify({ mode: nativeExplicit.mode }));
+      // 未请求 mode、由适配器返回 native 时同样必须能验证版本锁。
+      const nativeAuto = {
+        id: 'fixture-native-auto', harness: 'fixture-native-auto', versions: ['1.0.0'],
+        capabilities: { validateCard: false, buildInvocation: true, nativeResume: true },
+        buildInvocation: () => ({
+          argv: ['fixture', 'native-auto', 'RELAY_RESCUE_CARD'], env: {}, mode: 'native', nativeResumeRef: 'native-auto-1',
+        }),
+      };
+      const [nativeAutoRx] = await resolveReceiverProfiles({ fns: [nativeAuto] });
+      const nativeAutoRes = await tryCall(() => buildReceiverInvocation({ receiver: nativeAutoRx, card: cardNoReceiver, ctx }));
+      ok(nativeAutoRes.threw && /版本锁|receiverVersion/.test(nativeAutoRes.message) && /fresh/i.test(nativeAutoRes.message),
+        '适配器自行返回 native 且无版本锁 → 拒绝并建议 fresh', nativeAutoRes.message);
       const nativeNoRef = {
         id: 'fixture-native-no-ref', harness: 'fixture-native-no-ref', versions: ['1.0.0'],
         capabilities: { validateCard: false, buildInvocation: true, nativeResume: true },
