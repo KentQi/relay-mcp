@@ -1,6 +1,16 @@
 # DECISIONS — 追加式决策日志(最新在上)
 
 
+## 2026-12-02 — CI 回退到 GitHub 托管 runner(自托管 checkout 链路不稳)
+
+- 背景: 2026-11-30 起设仓库变量 `CI_RUNNER=ci-local`,CI 切到自托管 runner(`local-ci-relay-mcp`,Linux X64,label `ci-local`)。v2.1.3 发布窗口内,该 runner 的 `actions/checkout` 连续三次死于拉仓库阶段:`GnuTLS recv error (-110): The TLS connection was non-properly terminated`、`SSL connection timeout`、`RPC failed; curl 16 Error in the HTTP2 framing layer`;每次重试三次同样报错,**零测试输出**——失败发生在 checkout 之前,不是代码缺陷。
+- 事实: 故障只在 checkout 的「Fetching the repository」;同期本机(macOS)的 `git push` 与 `git ls-remote` 均正常;托管 runner 时代(2026-11-30 之前)连续 5 个 run 全绿,从无此现象。唯一自托管 runner 一度显示 offline;矩阵 3 个 job 在单台 runner 上串行执行,等于每次推送有 3 次机会撞上这条链路。
+- 决定: 删除仓库变量 `CI_RUNNER`,CI 回落到 GitHub 托管 runner(走 `runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}` 的默认分支)。**工作流文件不改**——回退路径本就写在 `.github/workflows/ci.yml` 的注释里。
+- 理由: 发布门禁依赖 CI 绿灯。一个约 2/3 概率在 checkout 崩掉的 runner,会把基础设施缺陷变成每次发布的例行开销;托管分钟的成本低于这个摩擦。用户已明确选择回退。
+- 否决: 继续用自托管并靠 `gh run rerun --failed` 救场(把基建缺陷常态化);先修 runner 链路再谈发布(修链路仍可另起任务,但在修好前不该让发布门禁挂在它上面)。
+- 保留: `${{ vars.CI_RUNNER || 'ubuntu-latest' }}` 表达式原样保留——修好 runner 的出网链路后,重新设上 `CI_RUNNER=ci-local` 即可切回,无需改代码。
+- 状态: 现行
+
 ## 2026-11-29 — 人工批准 T055–T057 历史校正证据(T075)
 
 - 历史校正批准: T055,T056,T057 | 依据: 0e7a544f1ae0ec1ccb6de47e1b8089a9c463e734;TASKS 完成戳(2026-11-26);T054 批量完成条目 | 决定: 承认为历史校正证据

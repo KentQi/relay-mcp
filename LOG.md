@@ -1,5 +1,11 @@
 # 会话日志(最新在上)
 
+## 2026-12-02 11:40 | model=claude-fable-release-v2.1.3 | task=维护
+- 摘要: 维护出场:CI 回退到 GitHub 托管 runner 已生效并验证。处置:gh variable delete CI_RUNNER -R KentQi/relay-mcp(工作流文件未改,runs-on 表达式原样保留),随后 gh run rerun --failed 46798386067——重跑会重新求值 runs-on,于是该 job 派发到 GitHub 托管 runner(Image: ubuntu-26.04,Version: 20261122.9.1),attempt 3 三个 job(test 22/24/26)全绿,main 恢复绿。决定与依据已写入 DECISIONS.md(2026-12-02 条目)。v2.1.3 发布本身不受影响:tag v2.1.3 → 941ece1(CI 全绿提交),GitHub Release 已为 Latest。
+- 事实(v2): mode=single | 文件 1 | ± +10/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 12·WARN 0·ERROR 0 | 耗时: 102s
+- 负结果: 删掉 CI_RUNNER 变量后重跑同一个 run 就能换到托管 runner:重跑会重新求值 runs-on 表达式,不必改文件、不必推新提交——这是验证回退路径最省事的手法。
+- 负结果: 托管 runner 上 checkout 不再复现 TLS 断连(attempt 3 全绿);自托管 runner 那台机器的出网链路问题并未修复,切回 ci-local 前需要单独诊断,别把这次回退当成问题已解决。
+
 ## 2026-12-02 10:52 | model=claude-fable-release-v2.1.3 | task=维护
 - 摘要: 维护出场:v2.1.3 已发布。T076 完成提交 941ece1 已推 origin/main;CI run 46794996623 第 1 次尝试中 test(22)/test(24) 死在 actions/checkout 的拉仓库阶段(GnuTLS recv error -110 / SSL connection timeout / curl 16 HTTP2 framing error,零测试输出),判定为自托管 runner 到 github.com 的网络抖动而非代码缺陷,gh run rerun --failed 后 attempt 2 三个 job 全绿(Node 22/24/26)。tag v2.1.3 打在 941ece1(= CI 绿提交),GitHub Release「v2.1.3 — 历史校正证据机制与 CI runner 开关」已发布(非草稿、非预发布,publishedAt 2026-12-02T02:50:22Z,无附件)。发布后复核:远端 tag 剥离后指向 941ece1,sh ./verify 在该提交 PASS 10/WARN 0/ERROR 0。
 - 事实(v2): mode=single | 文件 0 | ± +0/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 12·WARN 0·ERROR 0 | 耗时: 98s
