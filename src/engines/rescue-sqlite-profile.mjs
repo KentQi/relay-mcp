@@ -53,6 +53,36 @@ const jsonParse = (text, fallback = null) => {
   catch { return { value: fallback, ok: false }; }
 };
 
+// 物化时间戳必须确定性:缺失 time 时旧实现用 Date.now() 兜底,同一会话每次 capture
+// 都会物化出不同文本 → 哈希变化 → 生成新接力单(幂等重试失效)。固定回退到 epoch。
+const isoFromTime = (value) => {
+  if (typeof value === 'number' && Number.isFinite(value)) return new Date(value).toISOString();
+  if (typeof value === 'string' && value) {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+  return new Date(0).toISOString();
+};
+
+// 从 message.data 的 time.created/completed 里取会话最近时间;取不到返回 null。
+// 只用于 discover 的时间窗过滤,不改变物化文本。
+const sessionLatestTime = (db, cfg, sessionId) => {
+  const rows = db.prepare(
+    `SELECT ${qident(cfg.messageData)} AS d FROM ${qident(cfg.messageTable)} WHERE ${qident(cfg.messageSessionId)} = ? ORDER BY ${qident(cfg.messageSequence)}, ${qident(cfg.messageId)} LIMIT ${cfg.maxRows + 1}`,
+  ).all(sessionId);
+  let latest = null;
+  for (const row of rows) {
+    const parsed = jsonParse(row.d, {});
+    const time = parsed.ok && parsed.value && typeof parsed.value === 'object' ? parsed.value.time : null;
+    for (const v of [time && time.created, time && time.completed, time && time.updated]) {
+      const ms = typeof v === 'number' && Number.isFinite(v) ? v
+        : (typeof v === 'string' && v ? Date.parse(v) : NaN);
+      if (Number.isFinite(ms) && (latest == null || ms > latest)) latest = ms;
+    }
+  }
+  return latest;
+};
+
 // node:sqlite 是 Node >=22.13 的实验性模块:动态导入 + 明确的不可用诊断。
 let DatabaseSyncClass = null;
 const openReadOnly = async (dbPath) => {
@@ -142,6 +172,7 @@ const materializeSession = (db, cfg, sessionId) => {
     const parsedData = jsonParse(m[s.messageData], {});
     if (!parsedData.ok) corrupt.push(`message ${mid} 的 data 不是合法 JSON`);
     const data = parsedData.value && typeof parsedData.value === 'object' ? parsedData.value : {};
+    const ts = isoFromTime(data.time ? (data.time.created ?? data.time.completed) : null);
     // error 可能是 JSON 字符串(这是首个用户的实际 schema,但描述符层只描述形状,不绑定名字)
     let error = data && data.error;
     if (typeof error === 'string') {
@@ -178,7 +209,7 @@ const materializeSession = (db, cfg, sessionId) => {
             parentUuid: mid,
             sessionId,
             cwd,
-            timestamp: new Date((data && data.time && data.time.created) || Date.now()).toISOString(),
+            timestamp: ts,
             message: {
               role: 'user',
               content: [{
@@ -199,7 +230,7 @@ const materializeSession = (db, cfg, sessionId) => {
       uuid: mid,
       sessionId,
       cwd,
-      timestamp: new Date((data && data.time && data.time.created) || Date.now()).toISOString(),
+      timestamp: ts,
       message: { role, content },
     };
     if (error && typeof error === 'object') {
@@ -239,19 +270,29 @@ const sqliteConversationProfile = (spec) => {
     kind: 'sqlite-conversation',
     transcriptless: false,
     async discover(root, {
+      maxAgeMs = 7 * 86400000,
       limit = MAX_RESCUE_DISCOVERY_CANDIDATES,
       match = null,
     } = {}) {
       const dbPath = await resolveDbPath(root);
+      const cutoff = Number.isFinite(maxAgeMs) && maxAgeMs > 0 ? Date.now() - maxAgeMs : null;
       let db;
       try {
         db = await openReadOnly(dbPath);
+        const dbStat = await fsStat(dbPath).catch(() => null);
+        const dbMtime = dbStat ? dbStat.mtimeMs : 0;
         const rows = db.prepare(
           `SELECT ${qident(cfg.sessionId)}, ${qident(cfg.directory)}, ${qident(cfg.parentId)}, ${qident(cfg.title)} FROM ${qident(cfg.sessionTable)} ORDER BY ${qident(cfg.sessionId)}`,
         ).all();
         const out = [];
         for (const r of rows) {
           const sid = String(r[cfg.sessionId]);
+          // 会话时间优先取 message.data.time.*;没有时间字段时退回库文件 mtime
+          // (仍可证明「这个库最近被写过」,且不会让无时间字段的会话凭空消失)。
+          const explicitTime = sessionLatestTime(db, cfg, sid);
+          const latest = explicitTime == null ? dbMtime : explicitTime;
+          if (cutoff != null && latest < cutoff) continue;
+          const iso = latest ? new Date(latest).toISOString() : '';
           const candidate = {
             profile: spec.id,
             sourcePath: dbPath,
@@ -262,9 +303,9 @@ const sqliteConversationProfile = (spec) => {
             cwd: String(r[cfg.directory] || ''),
             description: String(r[cfg.title] || ''),
             status: '',
-            createdAt: '',
-            updatedAt: '',
-            mtimeMs: (await fsStat(dbPath)).mtimeMs,
+            createdAt: iso,
+            updatedAt: iso,
+            mtimeMs: latest,
           };
           if (match && !match(candidate)) continue;
           out.push(candidate);

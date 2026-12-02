@@ -123,7 +123,7 @@ const parseWithFieldMap = (text, map = {}) => {
     timestampField: 'timestamp', cwdField: 'cwd', sessionField: 'sessionId', agentField: 'agentId', branchField: 'gitBranch',
     ...map,
   };
-  const { records } = readJsonl(text);
+  const { records, total, badLines } = readJsonl(text);
   const first = records[0] || {};
   const sig = {
     pendingToolUse: new Set(),
@@ -134,6 +134,10 @@ const parseWithFieldMap = (text, map = {}) => {
     apiError: null,
     parseIssues: [],
   };
+  // 行级损坏必须进入 parseIssues:分类器看到非空 parseIssues 就降级为 error。
+  // 旧实现把坏行只计入 badLines 后丢弃,全 malformed 的 transcript 会以「无悬空调用」被判正常完成。
+  if (badLines > 0) sig.parseIssues.push(`${badLines}/${total} 行 JSON 无法解析(数据不完整)`);
+  if (total === 0) sig.parseIssues.push('transcript 为空(0 行,无法判定状态)');
   const edits = [];
   const commands = [];
   const toolCalls = [];

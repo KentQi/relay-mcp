@@ -69,19 +69,37 @@ const readDispatch = async (dir) => {
 // running 但没有 pid 也没有年龄信息 = 占位没收尾(进程在写 pid 前就死了,或旧版本遗留)。
 // 给一个有界宽限:超过它仍无 pid 就按「已失效」处理,不让一张卡被永久锁死。
 const DISPATCH_PLACEHOLDER_GRACE_MS = 120_000;
-const dispatchStale = (d, mtimeMs) => d
-  && d.status === 'running'
-  && d.pid == null
-  && Number.isFinite(mtimeMs)
-  && (Date.now() - mtimeMs) > DISPATCH_PLACEHOLDER_GRACE_MS;
+// worker 在发布子进程 pid 后死亡(或整组进程消失)时,dispatch.json 会永久停在 running。
+// 用 signal 0 探活:pid 不存在 → stale;活 pid 仍按 busy 处理,避免重复派发。
+const processAlive = (pid) => {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try { process.kill(n, 0); return true; }
+  catch (e) { return !!(e && e.code === 'EPERM'); }
+};
+const dispatchStaleReason = (d, mtimeMs) => {
+  if (!d || d.status !== 'running') return '';
+  if (d.pid == null) {
+    return Number.isFinite(mtimeMs) && (Date.now() - mtimeMs) > DISPATCH_PLACEHOLDER_GRACE_MS
+      ? 'running 占位超过宽限期仍未发布 pid'
+      : '';
+  }
+  if (!processAlive(d.pid)) return `worker 发布的 pid ${d.pid} 已不存在`;
+  // worker 自己已死但子进程仍活:不判 stale(副作用可能仍在执行);子进程退出后由上面的 pid 探活接管。
+  return '';
+};
+const dispatchStale = (d, mtimeMs) => !!dispatchStaleReason(d, mtimeMs);
 const dispatchBusy = (d) => !!d && (d.status === 'running' || d.status === 'invalid');
-// 带 mtime 的版本:占位超龄后不再算 busy(调用方据此允许新启动或 report/drop)。
+// 带 mtime 的版本:占位超龄/pid 已死不再算 busy(调用方据此允许新启动或 report/drop)。
 const readDispatchWithAge = async (dir) => {
   const d = await readDispatch(dir);
   if (!d) return null;
   const st = await fsStat(path.join(dir, DISPATCH_STATE)).catch(() => null);
   const mtimeMs = st ? st.mtimeMs : NaN;
-  return { state: d, mtimeMs, busy: dispatchBusy(d) && !dispatchStale(d, mtimeMs), stale: dispatchStale(d, mtimeMs) };
+  const staleReason = dispatchStaleReason(d, mtimeMs);
+  return {
+    state: d, mtimeMs, busy: dispatchBusy(d) && !staleReason, stale: !!staleReason, staleReason,
+  };
 };
 const validateAutoLaunch = async (cfg, controlRoot, vars = {}) => {
   const a = cfg.rescue && cfg.rescue.autoLaunch;
@@ -95,6 +113,12 @@ const validateAutoLaunch = async (cfg, controlRoot, vars = {}) => {
     }
   }
   const cwd = a.cwd ? path.resolve(controlRoot, a.cwd) : controlRoot;
+  // 不存在的 cwd 必须在写 TASKS / 启动 worker 之前拒绝:旧实现 realpath 失败时回退 resolve,
+  // 只要路径字符串在仓库内就放行,结果 TASKS 已登记、worker spawn 才失败,留下孤儿任务。
+  const cwdStat = await fsStat(cwd).catch(() => null);
+  if (!cwdStat || !cwdStat.isDirectory()) {
+    return { ok: false, error: `rescue.autoLaunch.cwd 不存在或不是目录:${cwd}` };
+  }
   const cwdReal = await realPathOf(cwd);
   const rootReal = await realPathOf(controlRoot);
   if (!cwdReal || !isInside(rootReal, cwdReal)) {
@@ -150,7 +174,7 @@ const startAutoLaunch = async ({ controlRoot, id, task, model, launch }) => {
   // 占位已超龄(无 pid 且久未更新)→ 允许覆盖,新占位由本次启动收尾。
   const startedAt = nowIso();
   const placeholder = (status, error) => JSON.stringify({
-    status, pid: null, cwd: launch.cwd, startedAt,
+    status, pid: null, workerPid: null, cwd: launch.cwd, startedAt,
     finishedAt: status === 'running' ? '' : nowIso(),
     exitCode: null, signal: null, error, outputBytes: 0,
   }, null, 2) + '\n';
@@ -170,7 +194,7 @@ const startAutoLaunch = async ({ controlRoot, id, task, model, launch }) => {
   };
   let child;
   try {
-    await writeFileAtomic(cfgPath, JSON.stringify(cfg), { label: 'dispatch config' });
+    await writeFileAtomic(cfgPath, JSON.stringify(cfg), { label: 'dispatch config', mode: 0o600 });
     child = spawn(process.execPath, [launchWorkerPath(), cfgPath], {
       cwd: controlRoot,
       env: process.env,
@@ -645,6 +669,43 @@ const snapshotWorktree = async (executionRoot, controlRoot, id, { sensitiveSkipp
   }
 };
 
+/* ---------------------------- 工作树内容指纹(capture 身份) ---------------------------- */
+
+// capture 的幂等身份必须包含「现场」本身,而不只是 transcript:同一 transcript、同一 task/note,
+// 但工作区内容已经变化时,旧实现会返回旧卡 + 旧快照,接手者看到的不是当前现场。
+// 这里用 HEAD + git status(-z)+ 每个变更文件内容的 sha256 组合成指纹;只读、不写 git 对象,
+// 因此不会像 snapshotWorktree 那样把密钥 blob 带进对象库(敏感文件也仅以哈希参与身份)。
+const worktreeFingerprint = async (root, { maxBytes = 8 * 1024 * 1024 } = {}) => {
+  if (!(await isGitRepoAsync(root))) return 'non-git';
+  const head = await gitRun(root, 'rev-parse', '--verify', 'HEAD');
+  if (!head.ok || !head.stdout.trim()) return 'no-head';
+  const status = await gitRun(root, 'status', '--porcelain', '-uall', '-z');
+  if (!status.ok) return `status-error:${sha256Hex(status.stderr)}`;
+  const rootAbs = path.resolve(root);
+  const parts = [`head:${head.stdout.trim()}`];
+  const records = status.stdout.split('\u0000');
+  let total = 0;
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (!rec || rec.length < 4) continue;
+    const xy = rec.slice(0, 2);
+    const rel = rec.slice(3);
+    parts.push(`${xy}:${rel}`);
+    // 重命名/复制在 -z 下是「新路径\0旧路径」两条记录:旧路径也参与身份。
+    if (/[RC]/.test(xy) && records[i + 1]) { parts.push(`old:${records[i + 1]}`); i += 1; }
+    if (/D/.test(xy)) continue;
+    const abs = path.resolve(rootAbs, rel);
+    if (!isInside(rootAbs, abs)) { parts.push('outside-root'); continue; }
+    const st = await fsStat(abs).catch(() => null);
+    if (!st || !st.isFile()) { parts.push('non-file'); continue; }
+    total += st.size;
+    if (st.size > maxBytes || total > maxBytes) { parts.push('oversize'); continue; }
+    try { parts.push(`content:${sha256Hex(readFileSync(abs).toString('base64'))}`); }
+    catch { parts.push('unreadable'); }
+  }
+  return sha256Hex(parts.join('\n'));
+};
+
 /* ---------------------------- 接力单读写 ---------------------------- */
 
 // T058 之前的旧接力单用 `state.harness` 记来源格式。**核心不知道也不该知道**那个字符串是什么,
@@ -660,12 +721,24 @@ const applyLegacyStateCompat = (state) => {
   }
   return state;
 };
-const readState = async (controlRoot, id) => {
+// 损坏的 state.json 不能静默返回 null(那会让 scan/brief 里整张卡凭空消失,show 谎称「不存在」)。
+// 返回一个带 corrupt 标记的合成 state:所有读取方都必须显式处理,而不是当成「没有这张卡」。
+const readStateWithRaw = async (controlRoot, id) => {
   const raw = await readFileSafe(path.join(rescueDir(controlRoot, id), STATE_NAME), null);
-  if (raw == null) return null;
-  try { return applyLegacyStateCompat(JSON.parse(raw)); }
-  catch { return null; }
+  if (raw == null) return { state: null, raw: null };
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { state: { id, corrupt: true, error: 'state.json 不是 JSON 对象' }, raw };
+    }
+    return { state: applyLegacyStateCompat(parsed), raw };
+  } catch {
+    // 不拼接 JSON.parse 的原文报错:Node 的错误信息会带一段输入片段,可能把 state.json
+    // 里的敏感内容回显到 scan/brief。损坏事实已足够,细节留给人工检查文件。
+    return { state: { id, corrupt: true, error: 'state.json 无法解析(JSON 语法错误)' }, raw };
+  }
 };
+const readState = async (controlRoot, id) => (await readStateWithRaw(controlRoot, id)).state;
 const listStates = async (controlRoot) => {
   let ids = [];
   try { ids = await readdir(rescueRoot(controlRoot)); } catch { return []; }
@@ -709,6 +782,7 @@ const loadTranscript = async (controlRoot, state, profiles) => {
 
 // #1(审计):分类不再存于 state.json,摘要行只陈述锚点事实;需要分类时由调用方从 transcript 派生。
 const stateSummaryLine = (st, cls = null) => {
+  if (st.corrupt) return `- \`${st.id}\` **状态损坏** — ${st.error}(scan/show/brief 都会显式报告;修复:人工检查或删除该目录后重新 capture)`;
   const label = cls ? (cls.label || cls.kind || '未知') : (st.sourceStatus ? `status=${st.sourceStatus}` : '待查');
   return `- \`${st.id}\` ${label} | task=${st.task || '无'} | ${st.takeover ? `已移交 ${st.takeover.model}` : '待接力'} | ${st.createdAt || ''}`;
 };
@@ -754,9 +828,18 @@ const scanSources = async (
         return p ? [p] : [];
       })()
       : profiles;
+    if (spec.profile && sourceProfiles.length === 0) {
+      notes.push(`来源 ${rootAbs}: 指定的描述符 \`${spec.profile}\` 未注册(manifest.rescue.profiles 中不存在)`);
+    }
     let discovered = 0;
     for (const profile of sourceProfiles) {
       if (!profile || typeof profile.discover !== 'function') continue;
+      // 未知 kind 的占位描述符不会发现任何候选;必须把「为什么没有」说清楚,
+      // 而不是让用户看到一条含糊的「未发现候选」。
+      if (profile._unsupportedKind) {
+        notes.push(`描述符 \`${profile.id}\` 的 kind \`${profile._unsupportedKind}\` 不受支持,已跳过发现(来源 ${rootAbs})`);
+        continue;
+      }
       const result = await discoverWithProfile(profile, rootAbs, {
         maxAgeMs, limit: discoveryLimit, match,
       });
@@ -947,6 +1030,52 @@ const renderCard = (controlRoot, state, parsed, view, derived = {}, dispatch = n
 
 /* ---------------------------- 任务登记(controlRoot) ---------------------------- */
 
+// 旧版本 takeover 无条件写入的自由文本验收。Task 0 起,新调用应传 acceptance;
+// 缺失时保留这个默认值只为兼容现有调用(由 Task 7 统一升级),并在输出里显式告警。
+const LEGACY_ACCEPTANCE = '在接力单现场继续完成任务;通过后由本人 relay_session_end';
+
+// 校验 takeover 的验收必须可执行:test:<js/ts 路径>(路径在仓库内且不是 CLI 选项)或
+// manifest.acceptance.commands 白名单命令。拒绝换行/控制字符,防止伪造 TASKS 行。
+const validateAcceptance = (raw, cfg, root) => {
+  const text = String(raw ?? '').trim();
+  if (!text) return { ok: false, error: 'acceptance 为空' };
+  if (/[\u0000-\u001f\u007f]/.test(text)) return { ok: false, error: 'acceptance 含换行/控制字符,已拒绝' };
+  if (text.startsWith('-')) return { ok: false, error: `acceptance 不得以 '-' 开头(防 CLI 选项注入):${text}` };
+  const cmds = (cfg && cfg.acceptanceCommands) || [];
+  const m = text.match(/^test:(.*)$/);
+  if (m) {
+    const p = m[1].trim();
+    if (!p) return { ok: false, error: 'test: 路径为空' };
+    if (p.startsWith('-')) return { ok: false, error: `test: 路径不得以 '-' 开头:${p}` };
+    const rootAbs = path.resolve(root);
+    const abs = path.resolve(rootAbs, p);
+    if (abs !== rootAbs && !isInside(rootAbs, abs)) {
+      return { ok: false, error: `test: 路径必须位于项目目录内:${p}` };
+    }
+    if (/\.(m|c)?[jt]sx?$/i.test(p)) return { ok: true, acceptance: text };
+    if (cmds.includes(p)) return { ok: true, acceptance: text };
+    return { ok: false, error: `test: 路径不是 js/ts 测试文件,也不在 manifest.acceptance.commands 白名单内:${p}` };
+  }
+  if (cmds.includes(text)) return { ok: true, acceptance: text };
+  return { ok: false, error: `acceptance 必须是 test:<js/ts 路径> 或 manifest.acceptance.commands 白名单命令:${text}` };
+};
+
+// 从 TASKS 的任务块里取「验收:」行(任务行 + 紧随的缩进续行;遇到下一个任务/标题即停)。
+const findTaskAcceptance = (tasksText, taskId) => {
+  const lines = String(tasksText ?? '').replace(/\r\n/g, '\n').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(TASK_LINE_RE);
+    if (!m || m[2] !== taskId) continue;
+    for (let j = i + 1; j < lines.length; j++) {
+      if (TASK_LINE_RE.test(lines[j]) || /^##\s/.test(lines[j])) break;
+      const am = lines[j].match(/^ {2}验收:\s*(.*)$/);
+      if (am) return am[1].trim();
+    }
+    return '';
+  }
+  return '';
+};
+
 // 只做「在待办区插入一行」这一件事;写 TASKS 的 CAS/fencing 由调用方(仓库写锁内)负责。
 const insertTodo = (tasksText, title, acceptance, notes) => {
   const lines = String(tasksText ?? '').replace(/\r\n/g, '\n').split('\n');
@@ -971,8 +1100,12 @@ const insertTodo = (tasksText, title, acceptance, notes) => {
 
 /* ---------------------------- 动作实现 ---------------------------- */
 
-const actScan = async ({ controlRoot, executionRoot, cfg }) => {
-  const { candidates, skipped, notes } = await scanSources(controlRoot, executionRoot, cfg, {});
+const actScan = async ({ controlRoot, executionRoot, cfg, args }) => {
+  // 显式 source 与 capture 同口径:scan 也必须尊重调用者指定的来源,
+  // 否则「scan 看不到、capture 却能找到」会让来源配置看起来没生效。
+  const { candidates, skipped, notes } = await scanSources(controlRoot, executionRoot, cfg, {
+    sourcePath: String(args.source || ''),
+  });
   const described = [];
   for (const c of candidates) {
     described.push(await describeCandidate(c, { controlRoot, maxBytes: cfg.rescue.maxBytes, cfgProfiles: cfg.profiles }));
@@ -1035,15 +1168,25 @@ const actCapture = async ({ controlRoot, executionRoot, cfg, args }) => {
     : (target.transcriptPath ? path.resolve(target.transcriptPath) : '');
   const transcriptBuf = described.transcriptBuffer
     || (srcTranscriptPath ? readFileSync(srcTranscriptPath) : null);
+  // #13(审计):快照根必须是**被救子代理自己的 cwd**,不是发起抢救的会话的 executionRoot——
+  // 受管 worktree 下两者不同,拍错树会把无关会话的脏改动当成现场(或被救现场根本没进快照)。
+  const snapRootRaw = described.cwd || executionRoot;
+  const snapRoot = isInside(controlRoot, await realPathOf(snapRootRaw)) || isInside(await realPathOf(executionRoot), await realPathOf(snapRootRaw))
+    ? snapRootRaw
+    : executionRoot;
+  // 身份必须覆盖「现场」:同一 transcript 但工作树内容已变化时,不能返回旧卡 + 旧快照。
+  const wsFingerprint = await worktreeFingerprint(snapRoot, { maxBytes: cfg.rescue.maxBytes });
   // capture 必须是可重试的:客户端超时后原样重跑,不能多出两张都可接手的卡。
-  // 身份锚定来源 + transcript 内容 + task + note;任何一项有意变化(例如开启下一棒)
-  // 都会得到新 id,原有 previousId 接续链语义保持不变。
+  // 身份锚定来源 + transcript 内容 + task + note + 工作树内容指纹;任何一项有意变化
+  // (例如开启下一棒或现场被继续修改)都会得到新 id,原有 previousId 接续链语义保持不变。
   const identity = JSON.stringify([
     String(target.sourcePath || ''),
     String(described.agentId || wanted),
     transcriptBuf ? sha256Hex(transcriptBuf.toString('utf8')) : '',
     String(args.task || ''),
     String(args.note || ''),
+    String(snapRoot),
+    wsFingerprint,
   ]);
   const id = `rs-${sha256Hex(identity).slice(0, 20)}`;
   // 确定 id 只解决「顺序重试」;并发请求仍会同时通过 exists 检查。用短生命周期、
@@ -1054,6 +1197,7 @@ const actCapture = async ({ controlRoot, executionRoot, cfg, args }) => {
     captureLock = await acquireFileLock(controlRoot, path.join(RESCUE_REL, `.capture-${id}.lock`), `capture:${id}`, {
       waitMs: 60_000,
       label: `capture ${id} 幂等锁`,
+      mode: 0o600,
     });
   } catch (e) {
     return fail('relay rescue — capture', `获取 capture 幂等锁失败:${e?.message || String(e)}`, [
@@ -1067,6 +1211,12 @@ const actCapture = async ({ controlRoot, executionRoot, cfg, args }) => {
   }
   try {
     const existing = await readState(controlRoot, id);
+    if (existing && existing.corrupt) {
+      return fail('relay rescue — capture', `同 ID 接力单的 state.json 已损坏:${existing.error}`, [
+        '',
+        '修复:保留现有目录做取证,人工修复或删除该损坏卡片后重新 capture;引擎不会覆盖无法校验的现场。',
+      ]);
+    }
     if (existing) {
       let repairedTranscript = false;
       let existingCheck = await loadTranscript(controlRoot, existing, cfg.profiles);
@@ -1076,6 +1226,7 @@ const actCapture = async ({ controlRoot, executionRoot, cfg, args }) => {
           await writeFileAtomic(path.join(rescueDir(controlRoot, id), TRANSCRIPT_NAME), transcriptBuf, {
             fencing: () => captureLock.check(),
             label: '接力单 transcript.json(capture 幂等修复)',
+            mode: 0o600,
           });
           existingCheck = await loadTranscript(controlRoot, existing, cfg.profiles);
           repairedTranscript = existingCheck.ok;
@@ -1097,21 +1248,24 @@ const actCapture = async ({ controlRoot, executionRoot, cfg, args }) => {
         ].join('\n') }],
       };
     }
-    const previous = await listStates(controlRoot);
+    const previous = (await listStates(controlRoot)).filter((s) => !s.corrupt);
+    // previousId 必须按作用域链接,而不是「全局最近一张」:否则 A 任务的卡会把 B 任务的卡
+    // 当上一棒,接续链告警与提示词会张冠李戴。作用域优先级:显式 task > parentSessionId > agentId。
+    const taskScope = String(args.task || '').trim();
+    const scopeKey = taskScope ? 'task' : (described.parentSessionId ? 'parent' : 'agent');
+    const scopeValue = taskScope || (scopeKey === 'parent' ? String(described.parentSessionId || '') : String(described.agentId || ''));
     // createdAt 是毫秒级:同一毫秒内的两张卡排序不稳定(会让 previousId 随机为空/错指)。
     // 用 (createdAt, id) 复合键决胜,保证确定性。
-    const chainPrev = previous.length
-      ? previous.slice().sort((a, b) => {
+    const chainPrev = scopeValue
+      ? previous.filter((s) => {
+        if (scopeKey === 'task') return String(s.task || '') === scopeValue;
+        if (scopeKey === 'parent') return String(s.parentSessionId || '') === scopeValue;
+        return String(s.agentId || '') === scopeValue;
+      }).sort((a, b) => {
         const byTime = String(a.createdAt).localeCompare(String(b.createdAt));
         return byTime !== 0 ? byTime : String(a.id).localeCompare(String(b.id));
-      }).pop()
+      }).pop() || null
       : null;
-    // #13(审计):快照根必须是**被救子代理自己的 cwd**,不是发起抢救的会话的 executionRoot——
-    // 受管 worktree 下两者不同,拍错树会把无关会话的脏改动当成现场(或被救现场根本没进快照)。
-    const snapRootRaw = described.cwd || executionRoot;
-    const snapRoot = isInside(controlRoot, await realPathOf(snapRootRaw)) || isInside(await realPathOf(executionRoot), await realPathOf(snapRootRaw))
-      ? snapRootRaw
-      : executionRoot;
     const snap = await snapshotWorktree(snapRoot, controlRoot, id, { maxSnapshotBytes: cfg.rescue.maxBytes });
     const snapRootNote = snapRootRaw !== executionRoot
       ? `快照根=${snapRoot}(被救子代理的 cwd;调用者的 executionRoot=${executionRoot})`
@@ -1155,11 +1309,11 @@ const actCapture = async ({ controlRoot, executionRoot, cfg, args }) => {
     const fence = () => captureLock.check();
     if (transcriptBuf) {
       await writeFileAtomic(path.join(dir, TRANSCRIPT_NAME), transcriptBuf, {
-        fencing: fence, label: '接力单 transcript.json',
+        fencing: fence, label: '接力单 transcript.json', mode: 0o600,
       });
     }
     await writeFileAtomic(path.join(dir, STATE_NAME), `${JSON.stringify(state, null, 2)}\n`, {
-      fencing: fence, label: '接力单 state.json',
+      fencing: fence, label: '接力单 state.json', mode: 0o600,
     });
 
     const lines = [
@@ -1199,6 +1353,11 @@ const actShow = async ({ controlRoot, args, ctxProfiles }) => {
   if (!isSafeId(id)) return fail('relay rescue — show', `非法接力单 id:${JSON.stringify(id)}`, ['', '修复:用 scan 输出里的 `\`rs-...\`` 编号。']);
   const state = await readState(controlRoot, id);
   if (!state) return fail('relay rescue — show', `接力单 \`${id}\` 不存在。`, ['', '修复:先跑 scan 列出已落盘接力单。']);
+  if (state.corrupt) {
+    return fail('relay rescue — show', `接力单 \`${id}\` 的 state.json 损坏:${state.error}`, [
+      '', '修复:保留该目录做取证;人工检查或删除损坏卡片后重新 capture。scan 与 session_start 简报也会列出该损坏状态。',
+    ]);
+  }
   const dispatch = await readDispatch(rescueDir(controlRoot, id));
   const t = await loadTranscript(controlRoot, state, ctxProfiles);
   if (!t.ok) return fail('relay rescue — show', t.why, ['', '修复:重新 capture 一份干净副本;不要基于被改过的接力单继续。']);
@@ -1231,8 +1390,13 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg }) => {
   if (args.confirm !== true) {
     return fail('relay rescue — takeover(dry-run)', `将把接力单 \`${id}\` 移交给 \`${model}\`,但未写盘:需要 \`confirm: true\`。`);
   }
-  const state = await readState(controlRoot, id);
+  let state = await readState(controlRoot, id);
   if (!state) return fail('relay rescue — takeover', `接力单 \`${id}\` 不存在。`);
+  if (state.corrupt) {
+    return fail('relay rescue — takeover', `接力单 \`${id}\` 的 state.json 损坏:${state.error}`, [
+      '', '修复:保留该目录做取证;人工修复或删除损坏卡片后重新 capture。',
+    ]);
+  }
   const t = await loadTranscript(controlRoot, state, ctxProfiles);
   if (!t.ok) return fail('relay rescue — takeover', t.why, ['', '修复:重新 capture;不要基于被改过的接力单接力。']);
 
@@ -1247,11 +1411,14 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg }) => {
       '', '修复:确认没有 worker 在跑后删除该文件,或等它被重写为终态后重试。',
     ]);
   }
-  // 占位超龄视为「已失效」:不再阻挡新的自动拉起。
+  // 占位超龄/pid 已死视为「已失效」;failed/timed_out 终态允许同 model 显式重试(见下)。
   const existingDispatch = existingDispatchRaw && !existingDispatchRaw.stale ? existingDispatchRaw.state : null;
-  if (launchCfg && launchCfg.enabled === true && !existingDispatch) {
+  const terminalRetryable = !!existingDispatch && ['failed', 'timed_out'].includes(existingDispatch.status);
+  if (launchCfg && launchCfg.enabled === true && (!existingDispatch || terminalRetryable)) {
+    // 预校验只验证 argv/cwd/大小,{{task}} 先按空串渲染;真正的命令在 newTask 确定后重新渲染,
+    // 保证新登记的 T### 能进入 argv,而不是旧 state.task(通常为空)。
     launch = await validateAutoLaunch(cfg, controlRoot, {
-      prompt: originalPrompt, task: state.task || '', rescueId: id, model,
+      prompt: originalPrompt, task: '', rescueId: id, model,
     });
     if (!launch.ok) {
       return fail('relay rescue — takeover', `自动拉起配置非法,未写入 TASKS 或接力状态:${launch.error}`, ['', '修复:按 manifest.rescue.autoLaunch 契约修正后重试。']);
@@ -1268,6 +1435,7 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg }) => {
       label: `接力单 ${id} 派发权`,
       heartbeat: false,
       ttlMinutes: TAKEOVER_TTL_MIN,
+      mode: 0o600,
     });
   } catch (e) {
     return fail('relay rescue — takeover', `获取接力锁失败:${e?.message || String(e)}`, ['', '修复:确认 .relay/rescue 是仓库内普通目录。']);
@@ -1281,13 +1449,27 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg }) => {
     ]);
   }
   let keepTakeoverLock = false;
+  // CAS 失败可能发生在 TASKS 已登记之后;把任务号带到错误信息里,避免留下无法解释的孤儿任务。
+  let attemptedTask = '';
   try {
+    // 取得派发权后重读 state:锁内看到的才是本次写入的基线,CAS 也以它为期望值。
+    const locked = await readStateWithRaw(controlRoot, id);
+    if (!locked.state) return fail('relay rescue — takeover', `接力单 \`${id}\` 在取得派发权后消失。`);
+    if (locked.state.corrupt) {
+      return fail('relay rescue — takeover', `接力单 \`${id}\` 的 state.json 在取得派发权后损坏:${locked.state.error}`);
+    }
+    state = locked.state;
+    const stateRaw = locked.raw || '';
+
     // #1(审计):分类从**已校验**的 transcript 重新派生(纯元数据卡退化为按 sourceStatus/Error 判)。
     const derivedClass = (t.parsed && !state.transcriptless)
       ? classifyFromSignals({ signals: t.parsed.toolSignals, hasTranscript: true })
       : classifyFromSignals({ metaStatus: state.sourceStatus, metaError: state.sourceError, hasTranscript: false });
 
-    // 写 TASKS(仓库写锁 + CAS):重建一条可认领的任务,派发权与 relay 认领权解耦。
+    // 验收:新任务必须可执行(test:<js/ts 路径> 或 manifest 白名单命令);
+    // 旧卡已有 task 时从 TASKS 继承该任务的验收,不重复登记任务。
+    let acceptance = '';
+    let acceptanceNote = '';
     let newTask = state.task || '';
     let tasksNote = '';
     if (!state.takeover) {
@@ -1308,31 +1490,69 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg }) => {
         // 与 session.mjs 对 model/task 的口径一致:控制字符→空格 + 折叠空白 + 截断。
         const safeAgent = String(state.agentId || state.id).replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
         const title = `接手抢救单 ${safeAgent}(${derivedClass.label || '未知'})`.slice(0, 120);
-        const inserted = insertTodo(tasksRaw, title, '在接力单现场继续完成任务;通过后由本人 relay_session_end', `来源:relay_rescue ${state.id};接力者 ${model}`);
-        // #5(审计):TASKS.md 只能经 writeProtocolFile 落盘——它内置 scanSecrets 密钥闸 + 内容 CAS
-        // (expectedHash)+ fencing。裸 writeFileAtomic 会让密钥样式串直接进 git 历史,并让此后
-        // 每次 relay_claim/session_end 被 ProtocolSecretError 锁死;同时丢掉「读改写之间被外部修改」的检测。
-        // 测试钩子(仅当环境变量存在时生效,生产路径无此变量):模拟「读 TASKS 之后、写之前」
-        // 有非协作写入者改动文件,用于验证内容 CAS 会拦下而不是静默覆盖。
-        if (process.env.RELAY_TEST_EXTERNAL_TASKS_WRITE) {
-          await writeFile(path.join(controlRoot, 'TASKS.md'), String(process.env.RELAY_TEST_EXTERNAL_TASKS_WRITE), 'utf8');
-        }
-        try {
-          await writeProtocolFile(controlRoot, 'TASKS.md', inserted.text, {
-            token: repoLock.token,
-            lockLabel: '仓库写锁',
-            expectedHash: sha256Hex(tasksRaw),
-          });
-        } catch (e) {
-          if (e && e.code === 'RELAY_SECRET') {
-            const hits = (e.hits || []).map((h) => `第 ${h.line} 行 命中 ${h.rule} ${h.preview}`);
-            throw new Error(`接力任务内容含疑似密钥,已阻断写入 TASKS.md(${hits.length} 处):${hits.slice(0, 3).join(';')}。修复:清理来源 metadata 中的密钥样式串后重新 capture`);
+        if (state.task) {
+          const inherited = findTaskAcceptance(tasksRaw, state.task);
+          if (inherited) {
+            acceptance = inherited;
+            acceptanceNote = `继承旧任务 \`${state.task}\` 的验收`;
+            tasksNote = `该接力单已关联任务 \`${state.task}\`;沿用其验收,不重复登记任务。用 \`relay_claim { task: "${state.task}", model: "${model}" }\` 认领后接管。`;
+          } else if (args.acceptance != null) {
+            const verdict = validateAcceptance(args.acceptance, cfg, controlRoot);
+            if (!verdict.ok) {
+              return fail('relay rescue — takeover', `acceptance 非法:${verdict.error}`, [
+                '', '修复:传 test:<js/ts 测试路径>(位于项目内)或 manifest.acceptance.commands 白名单命令。',
+              ]);
+            }
+            acceptance = verdict.acceptance;
+            acceptanceNote = `旧任务 \`${state.task}\` 在 TASKS.md 中缺少验收,使用本次传入的验收`;
+            tasksNote = `该接力单已关联任务 \`${state.task}\`;未重复登记任务(验收由本次参数补齐)。`;
+          } else {
+            return fail('relay rescue — takeover', `接力单关联任务 \`${state.task}\`,但 TASKS.md 中找不到该任务的「验收:」行;无法继承可执行验收。`, [
+              '', '修复:传入 acceptance(test:<js/ts 路径> 或 manifest.acceptance.commands 白名单命令)后重试。',
+            ]);
           }
-          throw e;
+        } else {
+          if (args.acceptance != null) {
+            const verdict = validateAcceptance(args.acceptance, cfg, controlRoot);
+            if (!verdict.ok) {
+              return fail('relay rescue — takeover', `acceptance 非法:${verdict.error}`, [
+                '', '修复:传 test:<js/ts 测试路径>(位于项目内)或 manifest.acceptance.commands 白名单命令。',
+              ]);
+            }
+            acceptance = verdict.acceptance;
+          } else {
+            // 旧调用兼容:Task 7 会把现有 smoke 全部升级为显式 acceptance;在那之前保留旧默认值,
+            // 但必须在输出里可见,不能静默把不可执行验收写进 TASKS。
+            acceptance = LEGACY_ACCEPTANCE;
+            acceptanceNote = '未提供可执行验收(acceptance),使用旧调用兼容默认值;建议传 test:<js/ts 路径> 或 manifest 白名单命令';
+          }
+          const inserted = insertTodo(tasksRaw, title, acceptance, `来源:relay_rescue ${state.id};接力者 ${model}`);
+          // #5(审计):TASKS.md 只能经 writeProtocolFile 落盘——它内置 scanSecrets 密钥闸 + 内容 CAS
+          // (expectedHash)+ fencing。裸 writeFileAtomic 会让密钥样式串直接进 git 历史,并让此后
+          // 每次 relay_claim/session_end 被 ProtocolSecretError 锁死;同时丢掉「读改写之间被外部修改」的检测。
+          // 测试钩子(仅当环境变量存在时生效,生产路径无此变量):模拟「读 TASKS 之后、写之前」
+          // 有非协作写入者改动文件,用于验证内容 CAS 会拦下而不是静默覆盖。
+          if (process.env.RELAY_TEST_EXTERNAL_TASKS_WRITE) {
+            await writeFile(path.join(controlRoot, 'TASKS.md'), String(process.env.RELAY_TEST_EXTERNAL_TASKS_WRITE), 'utf8');
+          }
+          try {
+            await writeProtocolFile(controlRoot, 'TASKS.md', inserted.text, {
+              token: repoLock.token,
+              lockLabel: '仓库写锁',
+              expectedHash: sha256Hex(tasksRaw),
+            });
+          } catch (e) {
+            if (e && e.code === 'RELAY_SECRET') {
+              const hits = (e.hits || []).map((h) => `第 ${h.line} 行 命中 ${h.rule} ${h.preview}`);
+              throw new Error(`接力任务内容含疑似密钥,已阻断写入 TASKS.md(${hits.length} 处):${hits.slice(0, 3).join(';')}。修复:清理来源 metadata 中的密钥样式串后重新 capture`);
+            }
+            throw e;
+          }
+          newTask = inserted.id;
+          attemptedTask = newTask;
+          tasksNote = `TASKS.md: 已登记 \`${inserted.id}\`(待办区顶部);用 \`relay_claim { task: "${inserted.id}", model: "${model}" }\` 认领后正式接管。`;
+          state.task = newTask;
         }
-        newTask = inserted.id;
-        tasksNote = `TASKS.md: 已登记 \`${inserted.id}\`(待办区顶部);用 \`relay_claim { task: "${inserted.id}", model: "${model}" }\` 认领后正式接管。`;
-        state.task = newTask;
       } catch (e) {
         return fail('relay rescue — takeover', `写入 TASKS.md 失败:${e?.message || String(e)}`);
       } finally {
@@ -1340,17 +1560,46 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg }) => {
       }
     } else {
       tasksNote = `该接力单此前已移交 \`${state.takeover.model}\`;同标识再次 takeover 为幂等重取(不改任务)。`;
+      // 幂等重取只读继承验收用于输出;失败不影响移交本身。
+      const tasksRaw = await readFileSafe(path.join(controlRoot, 'TASKS.md'), null);
+      const inherited = state.task && tasksRaw ? findTaskAcceptance(tasksRaw, state.task) : '';
+      if (inherited) {
+        acceptance = inherited;
+        acceptanceNote = `继承旧任务 \`${state.task}\` 的验收`;
+      }
     }
 
-    state.takeover = { model, at: nowIso(), task: newTask, token: lock.token };
-    state.updatedAt = nowIso();
-    await writeFileAtomic(path.join(rescueDir(controlRoot, id), STATE_NAME), `${JSON.stringify(state, null, 2)}\n`, { label: '接力单 state.json' });
+    const nextState = {
+      ...state,
+      takeover: { model, at: nowIso(), task: newTask, token: lock.token },
+      updatedAt: nowIso(),
+    };
+    // 测试钩子:模拟「读 state 之后、写之前」的外部写入,验证 state 写盘 CAS 会拒绝覆盖。
+    if (process.env.RELAY_TEST_EXTERNAL_STATE_WRITE) {
+      await writeFile(path.join(rescueDir(controlRoot, id), STATE_NAME), String(process.env.RELAY_TEST_EXTERNAL_STATE_WRITE), 'utf8');
+    }
+    await writeFileAtomic(path.join(rescueDir(controlRoot, id), STATE_NAME), `${JSON.stringify(nextState, null, 2)}\n`, {
+      label: '接力单 state.json',
+      mode: 0o600,
+      expectedHash: stateRaw ? sha256Hex(stateRaw) : null,
+      fencing: () => lock.check(),
+    });
+    state = nextState;
     keepTakeoverLock = true;
 
     // T051:通用自动拉起(默认关闭)。command 是 manifest 声明的 argv,不经 shell、不绑定 harness。
     let dispatchNote = '';
     if (launch) {
-      const started = await startAutoLaunch({ controlRoot, id, task: newTask, model, launch });
+      // newTask 已确定:重新渲染 {{task}},确保 worker 拿到本次新登记的 T###。
+      const finalLaunch = await validateAutoLaunch(cfg, controlRoot, {
+        prompt: originalPrompt, task: newTask || '', rescueId: id, model,
+      });
+      if (!finalLaunch.ok) {
+        return fail('relay rescue — takeover', `移交已生效(接力锁归 ${model},TASKS 已登记 ${newTask || '无'}),但 {{task}} 渲染后的自动拉起参数非法:${finalLaunch.error}`, [
+          '', '修复:缩短任务号/命令或修正 manifest.rescue.autoLaunch 后,用同 model 重跑 takeover(幂等重取)。',
+        ]);
+      }
+      const started = await startAutoLaunch({ controlRoot, id, task: newTask, model, launch: finalLaunch });
       if (!started.ok) {
         // 移交本身已落盘(TASKS + state + 锁),只有自动拉起失败:不要谎称整体失败,
         // 也不能撤销移交(撤销会让 TASKS 里刚登记的任务悬空)。
@@ -1359,19 +1608,21 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg }) => {
         ]);
       }
       dispatchNote = `- 自动拉起:已启动后台 worker(pid ${started.pid});状态 \`.relay/rescue/${id}/dispatch.json\``;
-      if (launch.redacted > 0) {
+      if (finalLaunch.redacted > 0) {
         // 脱敏必须可见:argv 在 ps 里可见,悄悄改写注入内容会让接手方以为拿到的是原文。
-        dispatchNote += `\n- 注入 argv 前已脱敏 ${launch.redacted} 处疑似密钥(transcript 派生的 prompt 不可信)`;
+        dispatchNote += `\n- 注入 argv 前已脱敏 ${finalLaunch.redacted} 处疑似密钥(transcript 派生的 prompt 不可信)`;
       }
     } else if (existingDispatch) {
-      dispatchNote = `- 自动拉起:已有任务(${existingDispatch.status}),不重复启动`;
+      dispatchNote = terminalRetryable
+        ? `- 自动拉起:已有终态(${existingDispatch.status});本次未配置自动拉起,未启动新 worker`
+        : `- 自动拉起:已有任务(${existingDispatch.status}),不重复启动`;
     }
 
     // 同失败签名在接续链上重复出现 → 明确告警(零 LLM 的「别原样重跑」提醒)
     const chainWarn = [];
     if (state.previousId) {
       const prevState = await readState(controlRoot, state.previousId);
-      const prevT = prevState ? await loadTranscript(controlRoot, prevState, ctxProfiles) : null;
+      const prevT = prevState && !prevState.corrupt ? await loadTranscript(controlRoot, prevState, ctxProfiles) : null;
       const prevClass = (prevT && prevT.parsed && !prevState.transcriptless)
         ? classifyFromSignals({ signals: prevT.parsed.toolSignals, hasTranscript: true })
         : (prevState ? classifyFromSignals({ metaStatus: prevState.sourceStatus, metaError: prevState.sourceError, hasTranscript: false }) : null);
@@ -1389,6 +1640,7 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg }) => {
       `- 中断:${derivedClass.label || '未知'}(${derivedClass.kind || '?'})`,
       ...(chainWarn.map((w) => `- ${w}`)),
       `- ${tasksNote}`,
+      ...(acceptance ? [`- 验收:${acceptance}${acceptanceNote ? `(${acceptanceNote})` : ''}`] : []),
       ...(dispatchNote ? [dispatchNote] : []),
       '',
       '## 现场',
@@ -1417,7 +1669,10 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg }) => {
     if (chainWarn.length) lines.push('', '> 接续链上同一停因重复出现:先解决额度/并发这个前提,再谈实现。');
     return textResult(lines.join('\n'));
   } catch (e) {
-    return fail('relay rescue — takeover', `移交失败:${e?.message || String(e)}`);
+    const conflictNote = e && e.code === 'RELAY_CONFLICT' && attemptedTask
+      ? [`TASKS.md 已登记 \`${attemptedTask}\`,但 state.json 在写入前被外部修改;请人工核对任务行与接力单状态后再重试。`]
+      : [];
+    return fail('relay rescue — takeover', `移交失败:${e?.message || String(e)}`, conflictNote);
   } finally {
     if (!keepTakeoverLock) await lock.release().catch(() => {});
   }
@@ -1428,18 +1683,27 @@ const actReport = async ({ controlRoot, args }) => {
   const model = String(args.model ?? '').trim();
   if (!isSafeId(id)) return fail('relay rescue — report', `非法接力单 id:${JSON.stringify(id)}`);
   if (!model) return fail('relay rescue — report', 'report 需要 `model`(必须与 takeover 时的标识一致)。');
-  const state = await readState(controlRoot, id);
+  const loaded = await readStateWithRaw(controlRoot, id);
+  const state = loaded.state;
   if (!state) return fail('relay rescue — report', `接力单 \`${id}\` 不存在。`);
+  if (state.corrupt) {
+    return fail('relay rescue — report', `接力单 \`${id}\` 的 state.json 损坏:${state.error}`, [
+      '', '修复:保留该目录做取证;人工修复或删除损坏卡片后重新 capture。',
+    ]);
+  }
+  // 幂等比较必须用「实际会落盘的规范化 summary」:旧实现拿原始 summary 与已脱敏/截断的
+  // state.report.summary 比较,超长或含密钥的 summary 重试永远不相等,被误判成越权。
+  const summary = String(args.summary ?? '').trim();
+  const summaryStored = redactSecrets(summary).text.slice(0, 2000);
   if (!state.takeover || state.takeover.model !== model) {
     if (state.report && state.report.model === model
-      && String(args.summary ?? '').trim() === String(state.report.summary ?? '').trim()) {
+      && summaryStored === String(state.report.summary ?? '')) {
       return textResult(`# 接力单 \`${id}\` 已回写结果(幂等重试)\n\n- model 与 summary 均未变化;未重复写入或释放派发权。`);
     }
     return fail('relay rescue — report', `\`${model}\` 不持有接力单 \`${id}\` 的派发权${state.takeover ? `(当前 ${state.takeover.model})` : '(尚未 takeover)'}。`, [
       '', '修复:派遣者先 takeover;或让当前持有者 report。',
     ]);
   }
-  const summary = String(args.summary ?? '').trim();
   if (!summary) return fail('relay rescue — report', 'report 需要 `summary`(做了什么、还剩什么)。');
   if (args.confirm !== true) {
     return fail('relay rescue — report(dry-run)', `将回写结果并释放派发权,但未写盘:需要 \`confirm: true\`。`);
@@ -1457,22 +1721,39 @@ const actReport = async ({ controlRoot, args }) => {
   // 顺序:先**持久化**回写结果,再释放锁。两个失败方向必须分清:
   //   · 先写 state 失败 → 锁仍在、takeover 仍在,状态与锁一致,重试即可(可恢复);
   //   · 先释放锁失败 → 若已写 state,就会出现「锁还在、state 说已交回」的分裂。
-  // 所以写盘必须在前;写盘成功而释放失败时,state 仍保留 takeover(见下),并明确报错。
+  // 所以写盘必须在前;写盘成功而释放失败时,把 takeover 写回磁盘,并明确报错。
   const heldToken = state.takeover.token || '';
   const lockPath = path.join(controlRoot, RESCUE_REL, id, LOCK_NAME);
-  const prevReport = state.report;
-  const prevTakeover = state.takeover;
-  const prevUpdatedAt = state.updatedAt;
-  state.report = { model, summary: redactSecrets(summary).text.slice(0, 2000), at: nowIso(), task: state.task || '' };
-  state.updatedAt = nowIso();
-  state.takeover = null;
+  const statePath = path.join(rescueDir(controlRoot, id), STATE_NAME);
+  const prevState = state;
+  const writtenState = {
+    ...state,
+    report: { model, summary: summaryStored, at: nowIso(), task: state.task || '' },
+    updatedAt: nowIso(),
+    takeover: null,
+  };
+  const writtenRaw = `${JSON.stringify(writtenState, null, 2)}\n`;
   try {
-    await writeFileAtomic(path.join(rescueDir(controlRoot, id), STATE_NAME), `${JSON.stringify(state, null, 2)}\n`, { label: '接力单 state.json' });
+    // 测试钩子:模拟「读 state 之后、写之前」的外部写入,验证内容 CAS 会拦下而不是静默覆盖。
+    if (process.env.RELAY_TEST_EXTERNAL_STATE_WRITE) {
+      await writeFile(statePath, String(process.env.RELAY_TEST_EXTERNAL_STATE_WRITE), 'utf8');
+    }
+    await writeFileAtomic(statePath, writtenRaw, {
+      label: '接力单 state.json',
+      mode: 0o600,
+      expectedHash: loaded.raw == null ? null : sha256Hex(loaded.raw),
+      fencing: async () => {
+        if (!heldToken) return { ok: true };
+        const raw = await readFileSafe(lockPath, null);
+        if (raw == null) return { ok: false, warning: '接力锁文件已不存在(可能已被接管或释放)' };
+        const info = parseLockContent(raw);
+        return info && info.token === heldToken
+          ? { ok: true }
+          : { ok: false, warning: '接力锁 token 不匹配(可能已被接管)' };
+      },
+    });
   } catch (e) {
-    // 回滚内存态(不影响磁盘:磁盘若已失败则原本就没写成功)。锁与 takeover 都还在,重试安全。
-    state.report = prevReport;
-    state.takeover = prevTakeover;
-    state.updatedAt = prevUpdatedAt;
+    // 磁盘未写入(CAS/fencing 失败)或写入失败:锁与 takeover 都还在,重试安全。
     return fail('relay rescue — report', `回写结果写盘失败,未释放接力锁:${e?.message || String(e)}`, [
       '', '修复:检查 .relay/rescue 的磁盘状态/权限后重试;锁与移交状态都还在,重试安全。',
     ]);
@@ -1492,11 +1773,13 @@ const actReport = async ({ controlRoot, args }) => {
   }
   if (!released) {
     // state 已写(report 已落账),但锁仍在:把 takeover 写回去,让磁盘状态与锁一致。
-    state.report = prevReport;
-    state.takeover = prevTakeover;
-    state.updatedAt = prevUpdatedAt;
-    await writeFileAtomic(path.join(rescueDir(controlRoot, id), STATE_NAME), `${JSON.stringify(state, null, 2)}\n`, { label: '接力单 state.json' })
-      .catch(() => { /* 回滚失败时下面的报错已足够:锁仍在,不会出现「锁没了但说已交回」 */ });
+    // 回滚同样走 CAS:若期间又有写入者改了 state,不覆盖它的内容。
+    const rollbackRaw = `${JSON.stringify(prevState, null, 2)}\n`;
+    await writeFileAtomic(statePath, rollbackRaw, {
+      label: '接力单 state.json(回滚)',
+      mode: 0o600,
+      expectedHash: sha256Hex(writtenRaw),
+    }).catch(() => { /* 回滚失败时下面的报错已足够:锁仍在,不会出现「锁没了但说已交回」 */ });
     return fail('relay rescue — report', `接力锁释放失败,已回滚回写结果:${releaseWarning || '锁可能已被接管'}`, [
       '', `修复:检查 .relay/rescue/${id}/takeover.lock;不要按 holder 名手工删除活锁。`,
     ]);
@@ -1506,7 +1789,7 @@ const actReport = async ({ controlRoot, args }) => {
     '',
     `- 接力者:${model}`,
     `- 关联任务:${state.task || '未关联'}`,
-    `- 结果:${codePointClip(redactSecrets(summary).text, 800)}`,
+    `- 结果:${codePointClip(summaryStored, 800)}`,
     `- 派发权:已释放`,
     '',
     '下一步:若任务已完成,用 relay_claim 认领并 relay_session_end 出场;接力单可用 `action: "drop"` 清理。',
@@ -1519,6 +1802,11 @@ const actDrop = async ({ controlRoot, args }) => {
   if (!isSafeId(id)) return fail('relay rescue — drop', `非法接力单 id:${JSON.stringify(id)}`);
   const state = await readState(controlRoot, id);
   if (!state) return fail('relay rescue — drop', `接力单 \`${id}\` 不存在。`);
+  if (state.corrupt) {
+    return fail('relay rescue — drop', `接力单 \`${id}\` 的 state.json 损坏:${state.error}`, [
+      '', '修复:确认没有 worker 在跑后人工检查该目录;drop 不会删除无法校验的卡(避免误删唯一现场)。',
+    ]);
+  }
 
   // #14(审计):drop 会递归删除目录 + 删掉**唯一**指向现场的快照 ref,因此必须有持有者守卫与
   // 符号链接防线。旧实现两条都没有:正在接力中的卡会被删掉,接手者 report 时报「不存在」。
@@ -1568,6 +1856,7 @@ const actDrop = async ({ controlRoot, args }) => {
       label: `接力单 ${id} 删除互斥`,
       heartbeat: false,
       ttlMinutes: TAKEOVER_TTL_MIN,
+      mode: 0o600,
     });
     if (!dropLock.ok) {
       return fail('relay rescue — drop', `接力单 \`${id}\` 无法取得删除互斥锁:${dropLock.warning || `持有者 ${dropLock.holder || '(未知)'}`}`, [
@@ -1646,10 +1935,47 @@ export const relayRescue = async (args = {}) => {
 };
 
 // 供 relay_session_start 的简报使用(只读、有界、绝不抛错)。
-export const listRescueBrief = async (controlRoot) => {
+// 来源与分类必须从**当前 state + 已校验 transcript** 派生:旧实现读不存在的
+// state.classification / state.harness,简报因此永远显示「未知 | undefined」。
+// 只对前 4 张待接力卡解析 transcript(简报正好展示 4 行),避免 session_start 被大文件拖慢。
+export const listRescueBrief = async (controlRoot, { profiles = null } = {}) => {
   try {
     const states = await listStates(controlRoot);
-    const pending = states.filter((s) => !s.takeover && !s.report);
+    const pendingAll = states.filter((s) => s.corrupt || (!s.takeover && !s.report));
+    if (!pendingAll.length) return { total: states.length, pending: [] };
+    let profileList = Array.isArray(profiles) ? profiles : null;
+    if (!profileList) {
+      try {
+        const cfg = await readManifestConfig(controlRoot);
+        profileList = await resolveAllProfiles({ specs: (cfg.rescue && cfg.rescue.profiles) || [] });
+      } catch {
+        profileList = await resolveAllProfiles({}).catch(() => []);
+      }
+    }
+    const pending = [];
+    let derived = 0;
+    for (const st of pendingAll) {
+      const source = st.corrupt ? '(损坏)' : (st.profile || st.harness || '未知');
+      let classification;
+      if (st.corrupt) {
+        classification = { kind: 'error', label: '状态损坏', evidence: [st.error] };
+      } else if (st.transcriptless) {
+        classification = classifyFromSignals({ metaStatus: st.sourceStatus, metaError: st.sourceError, hasTranscript: false });
+      } else if (derived < 4) {
+        derived += 1;
+        try {
+          const t = await loadTranscript(controlRoot, st, profileList);
+          classification = t.ok && t.parsed
+            ? classifyFromSignals({ signals: t.parsed.toolSignals, hasTranscript: true })
+            : { kind: 'error', label: 'transcript 不可校验', evidence: [t.why || 'transcript 不可解析'] };
+        } catch (e) {
+          classification = { kind: 'error', label: 'transcript 不可校验', evidence: [e?.message || String(e)] };
+        }
+      } else {
+        classification = { kind: 'unknown', label: '待查看(简报未展开)' };
+      }
+      pending.push({ ...st, source, classification });
+    }
     return { total: states.length, pending };
   } catch {
     return { total: 0, pending: [] };

@@ -380,10 +380,11 @@ export const assertNotSymlinkFile = async (p, label = '') => {
 };
 
 // 原子写:同目录临时文件 + rename,失败清理;可选 fencing 回调在 rename 之前复核锁仍属于本会话。
+// mode 只对新建的临时文件生效(rename 后成为目标文件的权限);传 0o600 用于本机敏感运行时文件。
 export const writeFileAtomic = async (
   target,
   content,
-  { fencing = null, label = '', createOnly = false, expectedHash = null } = {},
+  { fencing = null, label = '', createOnly = false, expectedHash = null, mode = null } = {},
 ) => {
   await assertNotSymlinkFile(target, label);
   const dir = path.dirname(target);
@@ -405,7 +406,7 @@ export const writeFileAtomic = async (
   }
   const tmp = path.join(dir, `.${path.basename(target)}.relay-tmp-${process.pid}-${randomUUID()}`);
   try {
-    await writeFile(tmp, content, { encoding: 'utf8' });
+    await writeFile(tmp, content, { encoding: 'utf8', ...(mode == null ? {} : { mode }) });
     if (fencing) {
       const verdict = await fencing();
       if (!verdict || verdict.ok !== true) {
@@ -664,6 +665,7 @@ export const acquireFileLock = async (root, relPath, holder, {
   onTakeover = null,
   heartbeat = true,
   ttlMinutes = null,
+  mode = null,
 } = {}) => {
   const rootAbs = path.resolve(root);
   const file = path.join(rootAbs, relPath);
@@ -681,7 +683,7 @@ export const acquireFileLock = async (root, relPath, holder, {
     let handle = null;
     let opened = false;
     try {
-      handle = await fsOpen2(file, 'wx');
+      handle = await fsOpen2(file, 'wx', mode == null ? undefined : mode);
       opened = true;
       await handle.writeFile(serializeLock({ holder, token, acquiredAt, ttlMinutes: newLockTtl }), 'utf8');
       await handle.close();
@@ -728,7 +730,7 @@ export const acquireFileLock = async (root, relPath, holder, {
         adoptToken = token;
         await writeFileAtomic(file, serializeLock({
           holder: lockHolder, token: adoptToken, acquiredAt: snap.info.acquiredAt || acquiredAt, ttlMinutes: newLockTtl,
-        }), { label, expectedHash: sha256Hex(snap.raw) });
+        }), { label, expectedHash: sha256Hex(snap.raw), mode });
       }
       return makeLockHandle({ root: rootAbs, relPath, file, token: adoptToken, holder: lockHolder, created: false, tookOver: '', label, heartbeat });
     }
