@@ -1,50 +1,55 @@
 ---
 title: 跨 Harness 子代理接力能力矩阵 v1.0
-status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；机器校验通过）
+status: 能力基线（2026-12-02；relay 侧合成实测；真实 harness 待验证；机器校验通过）
 ---
 
 # 跨 Harness 子代理接力能力矩阵 v1.0
 
 调研日期：2026-12-02  
-状态：外部一手证据已补齐；relay 侧只有 Claude Code 与 ZCode 的来源解析/捕获冒烟，所有 receiver/native-resume 组合仍需实现与实测。  
+状态：外部一手证据已补齐；relay 侧已完成 Card v2、来源/接手适配器契约与合成跨 harness 实验室。七个基线产品的真实接手仍全部待验证；本矩阵只声明有证据的能力。
+
 机器校验：`node scripts/smoke-rescue-matrix.mjs`（字段契约见 §3.3；缺字段即失败）。
 
 ## 1. 证据口径
 
-- **仓库实测**：本仓库有可重跑脱敏样例或自动化断言。
-- **D（Documented）**：官方文档明确记载。
-- **S（Source-verified）**：在官方仓库 cited tag/version 的源码或发布产物中核对；不等于真实产品运行测试。
-- **U（Unverified）**：缺少一手证据，或只有营销/第三方资料。
+能力状态只使用四档：
+
+- **实测**：本仓库有可重跑脱敏样例或自动化断言。本矩阵中的「实测」只指 relay 侧集成冒烟（通用描述符 + fixture），**不代表真实产品已运行验证**。
+- **文档**：官方文档明确记载产品原生能力。
+- **待验证**：缺少一手证据，或只有营销/第三方资料；不得据此声称 relay 已支持。
 - **受限**：只能人工导出/粘贴、跳过子代理、依赖私有格式、版本敏感或仅限同产品。
 
-机器可读字段名：`evidenceGrade`，取值 `D` / `S` / `U`；仓库实测单独记为 `仓库实测`，不与 D/S/U 混用。
+证据等级（`evidenceGrade`）与能力状态分开，只描述**产品原生证据来源**：`D` = 官方文档，`S` = 版本化源码/发布产物核对，`U` = 缺失一手证据。relay 侧实测不再混入 `evidenceGrade`；relay 侧实测写在能力列与 §3.2 的「relay 来源发现/导出」列。
 
-**模式（`mode`）**：`手动` = relay 当前只能人工/编排器派发；`自动` = 真实 harness 的 `manifest.rescue.autoLaunch` 已实测；`手动+自动` = 两者都可用。七个基线产品当前均为手动；自动拉起目前只有合成 Node worker 冒烟。
+**模式（`mode`）**：`手动` = relay 当前只能人工/编排器派发；`自动` = 真实 harness 的 `manifest.rescue.receivers` 或 `autoLaunch` 已实测；`手动+自动` = 两者都可用。七个基线产品当前均为手动；自动派发目前只在合成 Node worker / 合成 receiver 夹具上实测。
 
-本矩阵把“产品原生能力”和“relay 当前集成度”分开，避免把官方 resume 文档误写成 relay 已支持。
+本矩阵把“产品原生能力”和“relay 当前集成度”分开，避免把官方 resume 文档误写成 relay 已支持。七个基线产品是证据/适配器样例，不是 relay 的支持边界。
 
 ## 2. 现有 relay 链路基线
 
-| 环节 | 手工接管 | 自动拉起 |
+| 环节 | 手动接管 | 自动拉起（receiver / autoLaunch） |
 |---|---|---|
-| 触发 | `relay_rescue takeover` 返回 Markdown 提示，由人/编排器派发 | `manifest.rescue.autoLaunch.command` 启动 detached worker |
-| 接手方拿到的提示 | 原始 prompt + edits + commands + narrative + snapshot ref | 仅原始 prompt（以及 root/task/rescueId/model 占位符）经 argv 注入 |
-| 接力单 | 面向人文本；state/transcript 在本机 | 无结构化卡片路径；仅 `RELAY_RESCUE_ID/TASK/MODEL` |
-| 快照 | 文本告知 `git diff HEAD..ref`，不自动恢复 | 不传快照，不恢复 |
-| cwd | 由接手方选择 | 配置 cwd，默认 controlRoot，不自动等于 executionRoot |
-| 身份 | 任意 `model` 字符串 | 任意 `model` + 继承环境，未记录真实 harness/account |
-| 原生恢复 | 无 | 无 |
+| 触发 | `relay_rescue takeover` 输出 Card v2 渲染视图与交接说明，由人/编排器派发 | `manifest.rescue.receivers` 声明式适配器或 `manifest.rescue.autoLaunch.command` 启动 detached worker |
+| 接手方拿到的提示 | Card v2（source/receiver 身份、任务、workspace、transcript 摘要、receipts、actions、handoff） | argv 引用卡片路径或 `RELAY_RESCUE_CARD`；卡片路径与快照 ref 经 env 注入，不内联完整 prompt |
+| 接力单 | `.relay/rescue/<id>/card.json` + `state.json`（本机锚点）；`export` 可生成 `handoff.json` | 同一张卡片，自动拉起不另生成第二份真相 |
+| 快照 | 卡片记录快照 ref + 内容 sha256；输出 `git diff HEAD..<ref>` 命令，不自动恢复 | `RELAY_RESCUE_SNAPSHOT_REF` 传给接手方，不自动恢复 |
+| cwd | 由接手方选择 | 缺省取 `card.workspace.executionRoot`（被救子代理自己的 cwd） |
+| 身份 | 来源/接手 harness/version/model/accountAlias 分别记录（`source.harness` 当前是描述符 kind/id 占位） | `dispatch.json` 记录 dispatchId/receiver/receiverVersion/model/accountAlias/mode/idempotencyKey/sourceLiveness |
+| 原生恢复 | 无内置 native receiver | 只能由宿主注入的函数式 receiver 提供；声明式只支持 fresh，且 native 要求精确版本匹配 |
 
-当前核心是 descriptor-driven，但内置只有通用 `jsonl-agent` / `json-meta`；具体来源由 manifest 声明。当前没有 receiver/native-resume 适配器。当前所有真实 harness 的 relay 接管都只能手工完成；autoLaunch 只用合成 Node worker 验证，未验证真实产品。
+当前核心是 descriptor-driven：内置只有通用 `jsonl-agent` / `json-meta`；来源与接手方都由 manifest 声明，没有内置的具体产品 adapter。合成实验室（harness-a / harness-b / eighth-harness）已通过；真实 harness 的 relay 接管仍只能手工完成，autoLaunch 只用合成 Node worker 验证，未验证真实产品。
 
-### 2.1 T078 链路复核（源码核对，2026-12-02）
+### 2.1 T078–T087 链路复核（源码核对，2026-12-02）
 
-沿 `scan → capture → takeover → report` 核对的当前事实（源码位置：`src/engines/rescue.mjs`、`src/engines/rescue-launch-worker.mjs`）：
+沿 `scan → capture/checkpoint → export/show → takeover → report` 核对当前事实（源码位置：`src/engines/rescue.mjs`、`src/engines/rescue-card.mjs`、`src/engines/rescue-receiver.mjs`、`src/engines/rescue-launch-worker.mjs`）：
 
-- **scan**：只读；候选来自 `manifest.rescue.sources` 声明的描述符或显式 `source`，核心不扫描任何默认 home 路径；`cwd` 不在 controlRoot/executionRoot 内的候选被跳过。
-- **capture**：`state.json` 持久化 `profile/agentId/parentSessionId/sourcePath/transcriptFile/bytes/sha256/cwd/controlRoot/executionRoot/task/branch/sourceStatus/sourceError/snapshotRef/snapshotSha/snapshotNote/snapshotRoot/snapshotExcluded/previousId/note/takeover/report`；`prompt/narrative/classification` 每次读取时从已校验 transcript 派生，不落盘。快照根取被救子代理自己的 `cwd`，不是调用者的 `executionRoot`。
-- **takeover（手工）**：输出包含原始 prompt、已改文件、跑过的命令、最后叙述、快照 ref 与 `git diff HEAD..<ref>` 命令；不自动 checkout/reset。
-- **takeover（自动拉起）**：`validateAutoLaunch` 只替换 `{{prompt}}/{{root}}/{{task}}/{{rescueId}}/{{model}}` 占位符；`prompt` 仅为原始任务提示，不含 edits/commands/narrative/快照。`cwd` 默认 controlRoot，不会自动等于 executionRoot；worker 注入 `RELAY_RESCUE_ID/TASK/MODEL` 并继承环境，不记录真实 harness/version/account。
+- **scan**：只读；候选来自 `manifest.rescue.sources` 声明的描述符或显式 `source`，核心不扫描任何默认 home 路径；`cwd` 不在 controlRoot/executionRoot 内的候选被跳过。描述符可提供 `probeLiveness`；`alive` 归入「仍在运行」、不列为可抢救，`unknown` 只报告且禁止自动派发。
+- **capture / checkpoint**：`state.json` 持久化 `profile/agentId/parentSessionId/sourcePath/transcriptFile/bytes/sha256/cwd/controlRoot/executionRoot/task/branch/sourceStatus/sourceError/snapshotRef/snapshotSha/snapshotNote/snapshotRoot/snapshotExcluded/previousId/note/takeover/report/cardFile/cardSha256/export`；`prompt/narrative/classification` 每次读取时从已校验 transcript 派生，不落盘。Card v2 落 `card.json`，`evidence.receipts` 最多 200 条，工作区归属 `dedicated/shared/unknown`。`checkpoint` 接受 live/complete，`capture` 拒绝 complete/alive。
+- **export / show**：`export` 复核 `state.cardSha256` 后写 `handoff.json`，写后读回校验并记录导出 hash；原样重跑为幂等复核，篡改 fail-closed。`show` 对 alive 或 running+unknown 来源不再推荐直接 takeover。
+- **takeover（手动）**：输出 Card v2 渲染视图、原始 prompt、已改文件、跑过的命令、最后叙述、快照 ref 与 `git diff HEAD..<ref>` 命令；不自动 checkout/reset。新任务缺 `acceptance` 硬拒绝；已有任务从 TASKS 继承。
+- **takeover（receiver）**：声明式 receiver 只支持 fresh；argv 必须引用卡片路径/`RELAY_RESCUE_CARD`，env 强制六个 `RELAY_RESCUE_*` 键；native 要求函数式 receiver 且版本精确匹配。派发身份由 `handoff.idempotencyKey` 派生，同一卡片只启动一个 worker。
+- **takeover（自动拉起）**：`validateAutoLaunch` 只替换 `{{prompt}}/{{root}}/{{task}}/{{rescueId}}/{{model}}`；`cwd` 默认 controlRoot，不会自动等于 executionRoot；worker 注入 `RELAY_RESCUE_ID/TASK/MODEL` 并继承环境。argv 注入只使用 util 层脱敏规则（`sk-or-v1-*` 形态未覆盖，follow-up）。
+- **liveness**：`alive` 默认拒绝 takeover，`force:true` + `confirm:true` 同时具备才放行；`unknown` 绝不当 dead；running/active + 未知时自动派发需 `force:true`；元数据 failed/429 终态本身不要求 force。
 - **report**：要求与 takeover 相同的 `model`；写入 `report` 后释放接力锁；同 model + 同 summary 为幂等重试；自动拉起仍在 running 时拒绝回写。
 
 ## 3. 七 harness 总表
@@ -53,31 +58,33 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 
 | 产品 ID | 产品 | 发现中断 | 导出现场 | 接收卡片 | 启动接手 | 继续任务 |
 |---|---|---|---|---|---|---|
-| claude-code | Claude Code | 仓库实测 | 仓库实测 | 待验证 | 文档 | 文档 |
-| codex | Codex | 文档 | 文档/源码 | 待验证 | 文档 | 文档 |
+| claude-code | Claude Code | 实测 | 实测 | 待验证 | 文档 | 文档 |
+| codex | Codex | 文档 | 文档 | 待验证 | 文档 | 文档 |
 | antigravity | Antigravity | 文档 | 文档 | 待验证 | 文档 | 文档 |
-| zcode | ZCode | 仓库实测 | 仓库实测 | 待验证 | 文档 | 文档 |
-| kimi-code | Kimi Code | 文档 | 文档 | 受限 | 文档 | 文档 |
-| minimax-code | MiniMax Code | 文档/源码 | 文档/源码 | 待验证 | 文档 | 待验证 |
-| dsh | dsh | 文档/源码 | 文档/源码 | 待验证 | 文档 | 文档 |
+| zcode | ZCode | 实测 | 实测 | 待验证 | 文档 | 文档 |
+| kimi-code | Kimi Code | 文档 | 文档 | 待验证 | 文档 | 受限 |
+| minimax-code | MiniMax Code | 文档 | 文档 | 待验证 | 文档 | 待验证 |
+| dsh | dsh | 文档 | 文档 | 待验证 | 文档 | 文档 |
 
 > 产品 ID 是机器校验键；七个基线产品必须齐全，额外产品行允许，但必须同时登记到 §3.1、§3.2 和 §4.x 且字段完整。
 
-> “文档/源码”表示产品原生能力已有一手证据，但 relay 侧尚未实现对应 descriptor/receiver；“受限”表示 Kimi foreign import 跳过 subagent。
+> 能力状态只取四档（§1）。「实测」仅指 relay 侧通用描述符 + fixture 冒烟（当前只有 Claude Code / ZCode），不是真实产品运行验证；「接收卡片」当前均为手动（Card v2 的 Markdown/JSON 可人工转交），真实接手方读取尚未验证，故统一为「待验证」。Kimi 的「受限」来自 `kimi import-sessions` 跳过 subagent，影响跨工具**继续任务**，不影响接收 relay 卡片。
 
 ### 3.2 版本、入口与跨工具结论
 
 | 产品 ID | 产品与调研版本 | 入口 | relay 来源发现/导出 | 原生恢复/导入 | 跨工具接手结论 | 证据等级 | 模式 |
 |---|---|---|---|---|---|---|---|
-| claude-code | Claude Code 2.1.334 | `claude` | **仓库实测**：通用 JSONL descriptor + fixture | `--continue`、`--resume`、`/resume`、`/branch`、`--fork-session`、`/rewind`；子代理 transcript 独立保留 | 无原生 foreign importer；JSONL 官方明确为内部不稳定格式，外部解析只能受限 | D / 仓库实测 | 手动 |
+| claude-code | Claude Code 2.1.334 | `claude` | **实测**：通用 JSONL descriptor + fixture | `--continue`、`--resume`、`/resume`、`/branch`、`--fork-session`、`/rewind`；子代理 transcript 独立保留 | 无原生 foreign importer；JSONL 官方明确为内部不稳定格式，外部解析只能受限 | D | 手动 |
 | codex | OpenAI Codex CLI rust-v0.173.0 | `codex`、`codex exec`、`codex app-server` | 待验证：无仓库 fixture | `codex resume`、`codex fork`、`codex exec resume`、`/resume`、`/fork`、`/worktree`；rollout JSONL 源码可核对 | app-server 可编程控制，但不是 foreign-session importer；fresh + card 是基线 | D / S | 手动 |
 | antigravity | Google Antigravity CLI 1.5.21（App 文档引用 v2.30.0+） | `agy` | 待验证：仓库无证据 | `agy -c`、`agy --conversation`、`/resume`、`/fork`、`/rewind`；App ↔ CLI 可迁移 | 仅 first-party App/CLI 可移植；无 Claude/Codex/ZCode 原生导入 | D / S / U | 手动 |
-| zcode | ZCode 4.1.2（源码 tag v4.0.0） | `zcode`、`zcode --web`、Desktop | **仓库实测**：metadata + SQLite descriptor | `zcode --resume <id> --cwd ... --json`、`--continue`、`/resume`；share-link 可 import 到 ZCode | share-link 仅 ZCode→ZCode；无 foreign session importer | D / S / 仓库实测 | 手动 |
+| zcode | ZCode 4.1.2（源码 tag v4.0.0） | `zcode`、`zcode --web`、Desktop | **实测**：metadata + SQLite descriptor | `zcode --resume <id> --cwd ... --json`、`--continue`、`/resume`；share-link 可 import 到 ZCode | share-link 仅 ZCode→ZCode；无 foreign session importer | D / S | 手动 |
 | kimi-code | Kimi Code 2.8.1（Desktop 1.5.1；2.9.0 canary） | `kimi`、`kimi web`、`kimi acp` | 待验证：无仓库 fixture | `--continue`、`--session`、`/sessions`、`/fork`、`kimi export` ZIP、`/export-md` | **唯一明确文档化 foreign import**：`kimi import-sessions` 导入 Claude Code/Codex **父会话**；跳过子代理 | D | 手动 |
 | minimax-code | MiniMax Code v0.7.2 | `mcode`、`mcode exec`、`mcode acp` | 待验证：无仓库 fixture | `--continue`、`--session`、`--resume`、`/sessions`、`/fork`、`/rewind`、`/export`、`/transcript` | SDK/ACP 可驱动同一 runtime；无 native foreign importer | D / S / U | 手动 |
 | dsh | DeepSeek Harness（dsh）dsh-v0.2.3-alpha.3 | `dsh tui/web/headless/acp/sdk` | 待验证：无仓库 fixture | `dsh tui --resume`、`dsh headless --session-id`、Python `resume_session()`；Web ZIP 含子代理 | SDK/ACP 可驱动同一 runtime；无 native foreign importer；pre-release | D / S / U | 手动 |
 
-> 模式口径见 §1。七个基线产品当前均为手动；自动拉起目前只有合成 Node worker 冒烟（`scripts/smoke-rescue-autolaunch.mjs`），真实产品自动拉起待后续任务实测。
+> 模式口径见 §1。七个基线产品当前均为手动；relay 侧没有内置 receiver，真实产品的自动接手待验证。自动派发只在合成 Node worker / 合成 receiver 夹具上实测（`scripts/smoke-rescue-autolaunch.mjs`、`scripts/smoke-rescue-idempotency.mjs`）。
+>
+> 证据等级只含 D/S/U，与能力状态分列：Claude Code/ZCode 的「实测」是 relay 侧通用描述符冒烟，不是产品原生运行证据。
 
 ### 3.3 机器可读字段契约
 
@@ -98,7 +105,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 | evidenceGrade | 3.2「证据等级」列（D/S/U） |
 | mode | 3.2「模式」列（手动/自动/手动+自动） |
 
-七个基线产品是 `claude-code`、`codex`、`antigravity`、`zcode`、`kimi-code`、`minimax-code`、`dsh`；它们必须齐全。额外产品行允许，但必须同样字段完整。七个产品是证据/适配器样例，不是 relay 的支持边界。
+七个基线产品是 `claude-code`、`codex`、`antigravity`、`zcode`、`kimi-code`、`minimax-code`、`dsh`；它们必须齐全。额外产品行允许，但必须同样字段完整。七个产品是证据/适配器样例，不是 relay 的支持边界。`capabilities` 只取四档 `实测|文档|待验证|受限`；`evidenceGrade` 只取 `D|S|U`，两者不混用。
 
 ## 4. 逐产品证据
 
@@ -111,7 +118,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 - **故障后残留**：JSONL 对话/工具历史；恢复消息、工具调用/结果、模型、权限模式、active goal、scheduled tasks；中断工具调用不会自动重跑；checkpoint 保留最近 100 个、通常约 30 天，子代理 transcript 独立保留。
 - **导出方式**：`/export` 导出对话；子代理 transcript 为上述 JSONL 文件。
 - **接手入口**：`claude --continue`、`claude --resume <id|name|path>`、`/resume`、`/branch`、`--fork-session`、`/rewind`；无 native foreign importer。
-- **relay 现状**：仓库内用通用 `jsonl-agent`（kind `jsonl-message`）描述符实测发现、分类、捕获；无内置 Claude adapter、receiver 或真实 CLI 自动拉起测试。
+- **relay 现状**：仓库内用通用 `jsonl-agent`（kind `jsonl-message`）描述符实测发现、分类、捕获、checkpoint 与 Card v2 导出；无内置 Claude adapter/receiver，真实 CLI 接手与自动拉起待验证。
 - **限制**：JSONL 是内部不稳定格式；跨 harness 解析/接手只能标为受限，不能承诺版本兼容。
 - **证据**：D；[sessions](https://code.claude.com/docs/en/sessions)、[sub-agents](https://code.claude.com/docs/en/sub-agents)、[checkpointing](https://code.claude.com/docs/en/checkpointing)、[CLI](https://code.claude.com/docs/en/cli-reference)、[changelog](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md)。
 
@@ -124,7 +131,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 - **故障后残留**：源码确认 append-only rollout：`~/.codex/sessions/rollout-<timestamp>-<thread-id>.jsonl`，另有 `archived_sessions`；recorder 有 flush/persist，记录 parent/fork metadata；`codex exec --ephemeral` 不持久化 rollout。
 - **导出方式**：`/export` Markdown；rollout JSONL 为 append-only 文件。
 - **接手入口**：`codex resume [SESSION_ID]`、`--last`、`--all`；`codex fork`；`codex exec resume`；`/resume`；`/fork`；`/worktree`；app-server 可编程控制但不是 foreign-session importer。
-- **relay 现状**：无 Codex rescue descriptor/fixture/receiver；只有 MCP 注册路径证据。
+- **relay 现状**：无 Codex rescue descriptor/fixture/receiver；可用通用 `jsonl-message` 描述符声明来源，真实接手待验证。
 - **限制**：app-server 是控制面，不是 foreign-session importer；Markdown export 不是文档化 re-import 格式。
 - **证据**：D/S；[CLI](https://learn.chatgpt.com/docs/developer-commands?surface=cli)、[subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents?surface=cli)、[rollout recorder](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/rollout/src/recorder.rs)、[cold-resume test](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/tests/suite/multi_agent_resume.rs)、[release](https://github.com/openai/codex/releases/tag/rust-v0.173.0)。
 
@@ -137,7 +144,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 - **故障后残留**：CLI persistent history + SQLite conversation DB；`last_conversations.json` 映射 workspace→最新 conversation；Remote Agents 在 Google managed isolated environment 继续运行并保存 conversation。
 - **导出方式**：CLI persistent history/SQLite conversation DB；App thread 可导入 CLI；CLI→App Session Export 有文档但确切命令未找到。
 - **接手入口**：`agy -c`、`agy --conversation <id>`、`/resume`、`/fork`、`/rewind`、`agy conversations list|clean|compact`；仅 first-party App/CLI 可移植，无 Claude/Codex/ZCode 原生导入。
-- **relay 现状**：仓库无 Antigravity rescue 证据。
+- **relay 现状**：仓库无 Antigravity rescue 证据；可用通用描述符声明来源，无内置 adapter/receiver，真实接手待验证。
 - **限制**：App↔CLI 是 first-party portability；无 Claude/Codex/ZCode 原生导入。
 - **证据**：D/S/U；[resume](https://antigravity.google/docs/cli/commands/resume)、[conversations](https://antigravity.google/docs/cli/conversations)、[subagents](https://antigravity.google/docs/subagents?tab=cli)、[projects](https://antigravity.google/docs/projects)、[remote agents](https://antigravity.google/docs/remote-agents)、[tagged README](https://github.com/google-antigravity/antigravity-cli/blob/1.5.21/README.md)、[release](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.21)。
 
@@ -150,9 +157,9 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 - **故障后残留**：`~/.zcode/cli/db/db.sqlite` 的 `session/message/part`、todos、projections；runtime-only busy/cancel/shell state 不持久化；restart 从 persisted messages/parts 检测半完成 turn；child sessions 与 recovery records 保留；archive retention 可配 3/7/14/30 天。
 - **导出方式**：SQLite `session/message/part` 可只读描述；无文档化 Markdown/JSON session export；DB backup 必须 SQLite backup API 或带 WAL。
 - **接手入口**：`zcode --resume <sessionId> --cwd ... --json`、`--continue`、`/resume`；share-link 可“import and continue”到接收方 ZCode workspace（仅 ZCode→ZCode）。
-- **relay 现状**：仓库实测 metadata 与 SQLite 描述符；无 receiver/native resume/真实 CLI autoLaunch。
+- **relay 现状**：实测（relay 侧）metadata 与 SQLite 描述符（发现、分类、捕获、checkpoint）；无内置 adapter/receiver/native resume，真实 CLI autoLaunch 待验证。
 - **限制**：share-link 仅 ZCode→ZCode；未找到文档化 Markdown/JSON session export；SQLite descriptor 的 part 语义仍是 ZCode-shaped，不是任意 SQLite 通用解析器。
-- **证据**：D/S/仓库实测；[Agent](https://zcode.z.ai/en/docs/agents)、[subagents](https://zcode.z.ai/en/docs/subagents)、[task management](https://zcode.z.ai/en/docs/task-management)、[persistence design](https://github.com/zai-org/ZCode/blob/v4.0.0/apps/zcode-cli/docs/design/v2/session-persistence.md)、[subagent design](https://github.com/zai-org/ZCode/blob/v4.0.0/apps/zcode-cli/docs/design/v2/tool/07-subagent.md)、[changelog](https://zcode.z.ai/en/changelog)、[release](https://github.com/zai-org/ZCode/releases/tag/v4.0.0)。
+- **证据**：D/S；[Agent](https://zcode.z.ai/en/docs/agents)、[subagents](https://zcode.z.ai/en/docs/subagents)、[task management](https://zcode.z.ai/en/docs/task-management)、[persistence design](https://github.com/zai-org/ZCode/blob/v4.0.0/apps/zcode-cli/docs/design/v2/session-persistence.md)、[subagent design](https://github.com/zai-org/ZCode/blob/v4.0.0/apps/zcode-cli/docs/design/v2/tool/07-subagent.md)、[changelog](https://zcode.z.ai/en/changelog)、[release](https://github.com/zai-org/ZCode/releases/tag/v4.0.0)。
 
 ### 4.5 Kimi Code
 
@@ -164,7 +171,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 - **导出方式**：`kimi export <id>` ZIP、`/export-md`。
 - **接手入口**：`--continue`、`--session`、`/sessions`、`/resume`、`/fork`；`kimi import-sessions` 可导入 Claude Code/Codex **父会话**（跳过 subagent，不能作为子代理接力）。
 - **跨工具能力**：`kimi import-sessions` 本地导入最近 Claude Code/Codex **父会话**，保留近期轮次与完整原始 history/files；跳过 subagent、non-interactive、active/missing-project 与部分 Codex fork。KAP 文档化与 Claude Code/Codex/Cursor 双向 handoff；ACP 可用。
-- **relay 现状**：无 Kimi rescue descriptor/fixture/receiver。
+- **relay 现状**：无 Kimi rescue descriptor/fixture/receiver；可用通用描述符声明来源，真实接手待验证。
 - **限制**：foreign import 不覆盖 subagent，不能直接作为本项目的子代理接力方案。
 - **证据**：D；[sessions](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/sessions.html)、[commands](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html)、[agents](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/agents.html)、[other agents/KAP](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/other-agents.html)、[Tower](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/tower.html)、[releases](https://github.com/MoonshotAI/kimi-code/releases)。
 
@@ -177,7 +184,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 - **故障后残留**：SQLite session/message/agent state；canonical history 另存 JSONL；recovery 处理 `interrupted-tool-round` 与 `pending-tool-call-tail`；数据根 `~/.minimax` 或 `MINIMAX_DATA_DIR`。
 - **导出方式**：SQLite session/message/agent state + canonical history JSONL；`/export [path.md]`、`/transcript`。
 - **接手入口**：`mcode --continue`、`mcode --session [id]`、兼容 `--resume <id>`、`/sessions`、`/fork`、`/rewind`；SDK/ACP 可驱动同一 runtime，但无 native foreign importer。
-- **relay 现状**：无 MiniMax rescue descriptor/fixture/receiver。
+- **relay 现状**：无 MiniMax rescue descriptor/fixture/receiver；可用通用描述符声明来源，真实接手待验证。
 - **限制**：SDK/ACP 可驱动同一 runtime，但无 native foreign importer；subagent recovery 语义待验证。
 - **证据**：D/S/U；[features](https://agent.minimaxi.com/docs/cli/features)、[workflows](https://agent.minimaxi.com/docs/cli/workflows)、[SDK](https://agent.minimaxi.com/docs/cli/sdk)、[SQLite schema](https://github.com/MiniMax-AI/minimax-code/blob/v0.7.2/packages/local-runtime-v2/src/infra/db/migrations/session/migration-0006-session-storage-ddl.ts)、[history recovery](https://github.com/MiniMax-AI/minimax-code/blob/v0.7.2/packages/local-runtime-v2/src/service/session-system/messages/history/canonical-history-recovery.ts)、[release](https://github.com/MiniMax-AI/minimax-code/releases/tag/v0.7.2)。
 
@@ -190,7 +197,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 - **故障后残留**：`<root>/--<normalized-cwd>--/<encoded-id>/session.vN.jsonl[.zstd]`；append fsync；torn tail 可恢复；interrupted final turn 保留并在 resume 时补 synthetic closer；shell/browser/external process 不恢复。
 - **导出方式**：session JSONL 文件；Web `/export` ZIP 含 session/subagents/attachments；Copy Session as Markdown。
 - **接手入口**：`dsh tui --resume <session>`、`dsh headless --session-id <id>`、Python `resume_session()`、`ctx.agents.resume()`；SDK/ACP 可驱动同一 runtime，但无 native foreign importer；pre-release 版本敏感。
-- **relay 现状**：无 dsh rescue descriptor/fixture/receiver。
+- **relay 现状**：无 dsh rescue descriptor/fixture/receiver；可用通用描述符声明来源，真实接手待验证。
 - **限制**：SDK/ACP 可驱动同一 runtime，但无 native foreign importer；pre-release 版本敏感。
 - **证据**：D/S/U；[CLI help](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.3/docs/cli-help.md)、[persistence](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.3/docs/subsystems/persistence.md)、[JSONL provider](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.3/packages/session/session-persistence-jsonl/README.md)、[export](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.3/packages/session-query/session-log-export/README.md)、[Python SDK](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.3/python/sdk/README.md)、[release](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.3)。
 
@@ -200,7 +207,7 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 2. **First-party portability**：Antigravity App↔CLI；ZCode share-link import 到 ZCode；dsh ZIP 含 subagent logs。
 3. **Protocol-level control**：Codex app-server、Kimi KAP/ACP、MiniMax SDK/ACP、dsh SDK/ACP 可编程驱动同一 runtime，但不是 foreign-session format importer。
 4. **Subagent recovery 是产品特定能力**：Claude Code、Codex、ZCode、dsh 持久化 child/subagent 记录；Kimi 持久化 subagent wire logs 但排除在 Claude/Codex importer 外；MiniMax 用户态 subagent recovery 待验证。
-5. **relay 基线 therefore**：通用 Card v2 + fresh launch 是跨 harness 子代理接力的可交付基线；native resume/import 只能作为版本受限的可选优化。
+5. **relay 基线 therefore**：通用 Card v2 + fresh launch 是跨 harness 子代理接力的可交付基线，已在合成 A/B/第八 harness 实验室通过；真实 harness 接手全部待验证。native resume/import 只能作为版本受限的可选优化，relay 不内置 native adapter。
 
 ## 6. 首批组合建议
 
@@ -208,20 +215,17 @@ status: 证据基线（文档/源码已核；relay 实测仅限仓库冒烟；�
 |---|---|---|---|
 | Claude Code → Claude Code | 同 harness 基线，验证 receipt/快照/正确工作树 | 仓库 fixture + 官方 `claude --resume`/fresh 入口 | 原生 resume 可选，不能替代 card 回归 |
 | Claude Code → Codex | 跨 harness fresh 基线 | Claude 来源实测 + Codex 官方 `codex resume`/`codex exec`/app-server 入口 | Codex 无 foreign importer，必须 fresh + card |
-| ZCode → Claude Code | 第二来源族验证 | ZCode metadata/SQLite 仓库实测 + Claude fresh 入口 | ZCode share-link 不能跨产品 |
+| ZCode → Claude Code | 第二来源族验证 | ZCode metadata/SQLite 实测（relay 侧）+ Claude fresh 入口 | ZCode share-link 不能跨产品 |
 | Claude Code 父会话 → Kimi Code | native import 受限 follow-up | `kimi import-sessions` 官方文档 | **跳过 subagent**，不是子代理接力 |
+
+> 截至 2026-12-02，上述组合只在合成实验室（`scripts/smoke-rescue-cross-harness.mjs`）通过；真实产品接手全部待验证（验证环境只探测到 Claude Code 2.1.325，Codex/ZCode 未安装）。合成通过不等于真实产品通过。
 
 ## 7. 仓库内已知缺口
 
-1. 没有 receiver/native-resume 适配器；autoLaunch 只测试合成 Node worker。
-2. 没有来源/接手 harness、version、model、account 的四元组身份。
-3. 没有 receipt 级结构化证据；工具结果内容不进入生成提示。
-4. `running` 元数据直接视为 interrupted，没有 liveness/stagnation probe。
-5. SQLite discover 未应用 `maxAgeMs`，缺失时间戳会用当前时间，破坏确定性。
-6. malformed JSONL 可能被误判 complete；损坏 state 会从 scan/brief 静默消失。
-7. capture 幂等身份不含工作树状态；`previousId` 是全局链，可能跨任务误联。
-8. autoLaunch `{{task}}` 使用插入新 T### 之前的旧值；cwd 不自动指向 executionRoot；快照不传递。
-9. worker 发布 pid 后死亡会永久 busy；终态失败不能同 model 重试。
-10. report 对脱敏/截断后的 summary 不能精确幂等重试。
-11. 显式 `source` 绕过自动归属检查，必须显式记录 `ownership:'explicit'`。
-12. 旧文档仍有“Claude Code/ZCode 内置”残留，与 T058 后的通用描述符现状不一致。
+1. 真实 harness 接手全部待验证；本环境只探测到 Claude Code 2.1.325，合成夹具通过不代表真实产品通过。
+2. 没有针对具体产品的来源/接手 adapter（设计上由 `rescue.profiles` / `rescue.receivers` 声明）；真实产品字段映射与版本证据仍待补齐。
+3. `source.harness` 当前记录来源描述符的 kind/id 占位，真实产品身份映射待后续任务；`source.version`/`entrypoint` 取决于描述符声明。
+4. `validateAutoLaunch` 的 argv 注入只使用 util 层脱敏规则，`sk-or-v1-*` 形态尚未覆盖、可能进入 worker argv（follow-up）。
+5. MCP 传输不做未知键校验（CLI 按 `inputSchema` 拒绝），为预存缺口。
+6. native 恢复没有内置 adapter：声明式 receiver 只支持 fresh，native 只能由宿主注入函数式 receiver 且要求精确版本匹配。
+7. liveness 探针由描述符可选提供；没有探针时一律 `unknown`（不视为 dead），running/active 来源的自动派发需要显式 `force:true`。

@@ -3,6 +3,48 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式;
 版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added（跨 harness 子代理接力 T079–T087）
+
+- **Rescue Card v2**：`capture`/`checkpoint` 在 `.relay/rescue/<id>/card.json` 落固定字段卡片（`source` / `receiver` / `task` / `workspace` / `interruption` / `evidence` / `actions` / `handoff` / `provenance`）；`state.cardSha256` 以文件字节 sha256 锚定卡片，读取与导出都复核。
+- **新 action**：`checkpoint`（事前保存：接受 live/complete 来源、不要求中断分类、不写 takeover）与 `export`（从已校验卡片写 `handoff.json`，state 记录导出 hash；原样重跑为幂等复核，被篡改 fail-closed）。
+- **takeover 新参数**：`receiver`、`receiverVersion`、`account`、`mode`（`fresh|native`）、`force`、`acceptance`。
+- **来源/接手适配器契约**：来源描述符可选 `version` / `entrypoint` / `capabilities` / `probeLiveness`；接手适配器支持 `manifest.rescue.receivers` 声明式 spec（纯 JSON，仅 fresh）与宿主函数注入（native）。`BUILTIN_RECEIVERS` 为空，核心与注册表不认识任何具体产品。
+- **liveness 闸门**：`alive` 默认拒绝 takeover，仅 `force:true` + `confirm:true` 同时具备才放行；`unknown` 绝不当成 dead；元数据为 `running/active` 且探针未证明 dead 时自动派发需显式 `force:true`；元数据 `failed`/429 等终态本身不要求 force。
+- **幂等派发**：按 `handoff.idempotencyKey` 派生 `dispatchId`；同一卡片重复 takeover 只启动一个 worker；副作用夹具按 `RELAY_RESCUE_DISPATCH_ID` 拒绝第二次执行。`dispatch.json` 记录 `dispatchId / receiver / receiverVersion / model / accountAlias / mode / idempotencyKey / sourceLiveness`。
+- **receipt 级证据与工作树归属**：`evidence.receipts` 保存 callId、工具、状态、transcript 行范围、有界脱敏摘要与 sha256（最多 200 条）；`workspace.attribution` 为 `dedicated|shared|unknown`，无法证明时显式 `unknown`；显式 `source` 记录 `ownership:"explicit"`。
+- **能力矩阵与跨 harness 实验室**：矩阵机器校验（四档能力 + D/S/U 证据等级）、合成 A/B/第八 harness 实验室、公共契约与旧卡兼容套件接入 `npm test`（40 套）。
+
+### Changed
+
+- `relay_rescue` 主流程改为落 Card v2；`show`/`takeover` 对 `alive` 或 running+unknown 来源不再推荐直接 takeover。
+- `manifest.rescue.profiles` 接受 `version` / `entrypoint` / `capabilities`；新增 `manifest.rescue.receivers` 配置键。
+- 内置来源格式仍只有通用 `jsonl-agent` / `json-meta`；具体产品来源一律由 `rescue.sources` + `rescue.profiles` 声明。`profiles[].roots` 不参与扫描，不能绕过 `rescue.sources`；文档同步清除“Claude Code/ZCode 内置适配器”旧表述。
+
+### Breaking
+
+- **takeover 登记新任务缺少 `acceptance` 改为硬拒绝**：此前只给可见警告并回退到自由文本默认验收；现在必须提供可执行验收（`test:<js/ts 路径>` 或 `manifest.acceptance.commands` 白名单命令）。卡片已关联任务时从 TASKS 继承该任务的验收，不受此变更影响。
+
+### Fixed（接力基线 T080/T082）
+
+- malformed JSONL 分类为 `error` 而不是 `complete`；损坏 `state.json` 在 scan 与进场简报中可见；显式 `source` 在 scan 中也生效。
+- SQLite discover 应用 `maxAgeMs`；capture 幂等身份包含工作树内容指纹（同一 transcript 但现场已变化不会返回旧卡）；`previousId` 按 task/agent/parent 作用域链接。
+- worker 发布 pid 后死亡可判 stale；`failed|timed_out` 终态允许同 model 显式重试；不存在的 cwd 在 takeover 前拒绝；`{{task}}` 使用本次新登记的 T###。
+- `report` 对脱敏/截断后的 summary 做幂等比较；state/卡片写入走 CAS + fencing，敏感文件 `0600`。
+
+### Compatibility
+
+- 旧 `state.json` v1（`state.harness=claude|zcode`、无 `card.json`）仍支持 show/takeover/report；v1 的 `export` 显式失败并提示重新 capture/checkpoint（没有卡片锚点，不伪造可复核导出）。
+- 不含新字段的旧 `relay_rescue` 调用行为不变；MCP 工具数仍为 15。
+
+### Known limitations
+
+- 真实 harness 接手全部**待验证**（验证环境只探测到 Claude Code 2.1.325）；合成实验室通过 ≠ 真实产品通过。
+- Card 的 `source.harness` 仍是来源描述符 kind/id 占位，真实产品身份映射待后续任务。
+- `validateAutoLaunch` 的 argv 注入只使用 util 层脱敏规则，`sk-or-v1-*` 形态尚未覆盖、可能进入 worker argv，属 follow-up；不要宣称 argv 已完全脱敏。
+- MCP 传输不做未知键校验（CLI 按 `inputSchema` 拒绝），为预存缺口。
+
 ## [2.1.3] - 2026-12-02
 
 ### Added

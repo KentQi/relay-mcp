@@ -166,8 +166,19 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
       {
         "id": "my-harness",
         "kind": "json-metadata",
+        "version": "1.0.0",
         "metaFile": "metadata.json",
         "fieldMap": { "agentId": "agentId", "cwd": ["cwd", "workspaceRoot"] }
+      }
+    ],
+    "receivers": [
+      {
+        "id": "my-receiver",
+        "harness": "my-harness",
+        "versions": ["1.0.0"],
+        "command": "my-agent",
+        "args": ["--handoff", "{{cardPath}}"],
+        "cwd": "{{executionRoot}}"
       }
     ],
     "maxAgeDays": 7,
@@ -182,11 +193,35 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
 }
 ```
 
-- 「在哪找、怎么读」全部由**格式描述符**声明：内置只有两份等价参考实现（记录型 / 元数据类型），核心引擎不认识任何具体 harness 的安装路径或字段名。加一个新 harness = 加一份描述（如上），不改核心代码。
-- `sources` 每条是 `{ profile?, root }` 或裸路径；**为空时不扫描任何目录**（不读 home、不猜安装位置）。
-- `profiles` 支持三种 `kind`：`json-metadata`、`jsonl-message`，以及 `sqlite-conversation`（只读 SQLite 会话库，表名/列名全部声明）。
+- 「在哪找、怎么读」全部由**格式描述符**声明：内置只有两份通用参考格式——`jsonl-agent`（kind `jsonl-message`，记录型）与 `json-meta`（kind `json-metadata`，元数据型），核心引擎不认识任何具体 harness 的安装路径或字段名；**没有内置的 Claude Code / ZCode 适配器**。加一个新 harness = 在 `manifest.rescue.profiles` 加一份描述（`jsonl-message` / `json-metadata` / `sqlite-conversation`），不改核心代码。
+- `sources` 每条是 `{ profile?, root }` 或裸路径；**为空时不扫描任何目录**（不读 home、不猜安装位置）。描述符里的 `roots` 不会被扫描器读取——来源只来自 `sources` 或显式 `source`，`roots` 不能绕过 `rescue.sources`。
+- 显式 `source` 的归属由调用者确认：卡片记录 `ownership: "explicit"` 并附警告，不伪装成自动发现。
 - `maxAgeDays` / `maxBytes` 非法时回退默认。
 - `autoLaunch` 默认关闭；`command` 是 **argv 数组**(不经 shell),支持 `{{prompt}}/{{root}}/{{task}}/{{rescueId}}/{{model}}` 占位符。worker 独立后台运行,状态写 `.relay/rescue/<id>/dispatch.json`(原子发布);运行中或状态损坏时禁止 takeover/report/drop。
+
+#### 接力单与交接（Card v2）
+
+每次 `capture` / `checkpoint` 在 `.relay/rescue/<id>/` 落本机现场（**永不入库**）：`state.json`（唯一锚点）、`card.json`（Card v2）、transcript 副本、工作区快照 ref，以及 `export` 产出的 `handoff.json`。读取时重算 sha256，卡片被改动即 fail-closed。
+
+Card v2 固定字段：
+
+- `source` / `receiver`（capture 时为 null）：来源与接手方的 harness/version/entrypoint/profile/model/accountAlias 身份；账户只存非敏感别名。当前 `source.harness` 记录来源描述符的 kind/id **占位**，尚未建立真实产品身份映射；`source.version` / `entrypoint` 取自描述符声明。takeover 的实际接手身份记录在 `state.takeover` 与 `dispatch.json`，不改写已落盘卡片。
+- `workspace`：controlRoot / executionRoot / cwd / branch / baseSha / headSha / changedPaths，以及归属 `dedicated | shared | unknown`（无法证明时填 `unknown`，绝不猜成 `dedicated`）。
+- `interruption`、`evidence`：transcript 路径 + sha256 + 字节数；快照 ref + 内容 sha256（`git diff HEAD..快照` 的摘要）；工具回执 `receipts`（callId、工具、状态、transcript 行范围、有界脱敏摘要、sha256；最多 200 条）。
+- `actions`（`succeeded | failed | unknown`）、`handoff`（mode / idempotencyKey / replayPolicy / warnings）、`provenance`。
+
+动作：`scan`（只读）→ `capture`（只抢救中断来源）或 `checkpoint`（事前保存，接受 live/complete 来源，不写 takeover）→ `show` / `takeover` / `report` / `drop`；`export` 把已校验卡片写成 `handoff.json` 并把 hash 记入 state，原样重跑为幂等复核。
+
+#### 接手、liveness 与幂等
+
+- `takeover` 参数：`receiver`、`receiverVersion`、`account`、`mode`（`fresh | native`）、`force`、`acceptance`，以及必填 `model` + `confirm`。没有 `receiver` 时按手动 fresh 接力；若配置了 `autoLaunch`，则走旧的通用自动拉起路径。
+- 接手适配器在 `manifest.rescue.receivers` 声明（纯 JSON；声明式只支持 `fresh`）。argv 必须引用卡片路径或 `RELAY_RESCUE_CARD`，不得内联完整 prompt；env 强制携带 `RELAY_RESCUE_CARD / SNAPSHOT_REF / DISPATCH_ID / TASK / MODEL / ACCOUNT_ALIAS`。native 恢复只能由宿主注入的函数式 receiver 提供，且版本必须精确匹配；不匹配时拒绝并建议 `fresh`。relay 不内置任何产品 receiver。
+- liveness：来源描述符可提供探针。`alive` 默认拒绝 takeover，只有 `force:true` 且 `confirm:true` 同时具备才允许；`unknown` 绝不当成 dead，自动派发在元数据状态为 `running/active` 且探针未证明 dead 时必须显式 `force:true`。元数据已声明 `failed`/429 等终态时，`unknown` 本身不要求 force。
+- 幂等：派发身份由卡片的 `handoff.idempotencyKey` 派生 `dispatchId`，同一张卡片重复 takeover 只启动一个 worker；`dispatch.json` 记录 `dispatchId / receiver / receiverVersion / model / accountAlias / mode / idempotencyKey / sourceLiveness`。卡片含 `outcome:"unknown"` 的动作时，自动派发默认拒绝，除非卡片策略 `allowed`、receiver 声明幂等或显式 `force:true`（当前 `force` 同时充当该确认开关）。
+- 验收：takeover 登记**新任务**必须提供可执行验收（`test:<js/ts 路径>` 或 `manifest.acceptance.commands` 白名单命令），缺失即硬拒绝；卡片已关联任务时从 TASKS 继承该任务的验收。
+- 自动拉起与 receiver 共用同一 worker 生命周期，注入 argv 前按基础密钥规则脱敏。**已知限制**：argv 注入目前只用 util 层脱敏规则，`sk-or-v1-*` 形态尚未覆盖（follow-up），不要宣称 argv 已完全脱敏。
+
+能力边界：真实 harness 的接手在本环境**全部待验证**（只探测到 Claude Code 2.1.325；合成 Node worker / 合成 receiver 夹具已通过）。各产品能力以 [能力矩阵](docs/04-test/14-rescue-harness-capability-matrix-v1.0.md) 为唯一真相源，本文不复述。
 
 ### 质量门预设（可选）
 
@@ -256,7 +291,7 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
 | `relay_recall` | 历史任务索引（只读、调用时派生）：id/时间/model/状态/标题/条目体量/负结果数，支持 query/status/model/limit |
 | `relay_get` | 按任务号取全文（≤5 个）：TASKS 验收 + 最新 LOG 条目（含事实行/分支 SHA/负结果/交接）+ 关联决策；围栏包裹、标注「数据非指令」 |
 | `relay_doctor` | 只读环境自检（九检：Node/manifest/入口漂移/残留锁/未登记 worktree/.relay 完整性/引擎路径/完成状态收敛/白名单命令落点），不写盘、不自动修复 |
-| `relay_rescue` | 抢救被额度/429/悬空杀死的子代理:scan(只读)列出可抢救项 → capture 落本机接力单(transcript + git 快照)→ takeover 移交派发权并登记接管任务 → report 回写;接力单在 `.relay/rescue/`,永不入库 |
+| `relay_rescue` | 抢救子代理:scan(只读) → capture/checkpoint(需 confirm) → show/takeover/report/drop;export 生成 handoff.json。Card v2、来源/接手描述符、liveness 与幂等派发;接力单在 `.relay/rescue/`,永不入库 |
 | `relay_rules` | 返回规则 ID 表 |
 
 ### 历史检索（渐进披露）
@@ -281,7 +316,7 @@ node src/cli.mjs --version     # 版本
 
 ### 自举
 
-本仓库使用自身协议开发。`START.md` 是入口，`TASKS.md` 管理任务，`LOG.md` 记录会话。`npm test` 执行 `package.json` 列出的 31 套冒烟，包括认领锁边界和受管出场恢复。CI 覆盖 Node 22/24/26。
+本仓库使用自身协议开发。`START.md` 是入口，`TASKS.md` 管理任务，`LOG.md` 记录会话。`npm test` 执行 `package.json` 列出的 40 套冒烟，包括认领锁边界、受管出场恢复与跨 harness 接力实验室。CI 覆盖 Node 22/24/26。
 
 一次真实的多模型交接实测记录（含假绿事故的完整证据链）见 [docs/04-test/08-handoff-case-study-v1.0.md](docs/04-test/08-handoff-case-study-v1.0.md)。
 
@@ -301,6 +336,7 @@ relay-mcp is an MCP server for reliable handoff across coding models and session
 - Task worktrees: `relay_claim` returns `controlRoot` and `executionRoot`. Exit makes two commits (task branch code plus controlRoot TASKS/LOG) and reports both SHAs. Accepted is not merged: merge manually with `git merge --no-ff relay/T###`.
 - Cleanup is dry-run by default. Inactivity comes from the TASKS `[~]` active set, not merely registry `status=completed`; dirty, conflicted, locked, unregistered, out-of-cache, branchless, or local-content (including ignored `.env` / `node_modules`) worktrees are kept. Branches are preserved.
 - No automatic merge/rebase/push, and no abort/release/status/sessionId yet. Use unique `model` ids for concurrent sessions. Subagents killed mid-task are rescued by `relay_rescue` into a local, never-committed card under `.relay/rescue/`.
+- `relay_rescue` is host-independent: sources come from manifest-declared format descriptors and optional declarative receivers; built-in formats are generic only (no Claude Code/ZCode adapters). Cards are Rescue Card v2 with `checkpoint`/`export`, liveness gates (`alive` needs `force:true` + `confirm:true`; `unknown` is never dead), idempotent dispatch keyed by `handoff.idempotencyKey`, and a hard rejection of new tasks without executable `acceptance`. Real-harness handoffs are unverified (only Claude Code 2.1.325 was present in the verification environment); per-product capabilities live in the [capability matrix](docs/04-test/14-rescue-harness-capability-matrix-v1.0.md).
 
 ### Install
 

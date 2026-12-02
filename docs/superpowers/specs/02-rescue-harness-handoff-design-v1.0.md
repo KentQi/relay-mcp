@@ -1,12 +1,12 @@
 ---
 title: 跨 Harness 子代理接力设计基线 v1.0
-status: 已批准
+status: 已实现（合成实验室通过；真实 harness 待验证）
 ---
 
 # 跨 Harness 子代理接力设计基线 v1.0
 
 日期：2026-12-02  
-状态：已批准（2026-12-02，T078）；本文件把用户简报固化为可实现、可验收的设计基线。具体 harness 的版本与能力必须以 `docs/04-test/14-rescue-harness-capability-matrix-v1.0.md` 的一手证据为准。首批组合与否决项见 `DECISIONS.md` 2026-12-02 条目。
+状态：已实现（2026-12-02，T079–T087）；受控合成实验室通过，真实 harness 接手全部待验证。本文件把用户简报固化为已实现的设计基线。具体 harness 的版本与能力必须以 `docs/04-test/14-rescue-harness-capability-matrix-v1.0.md` 的一手证据为准。首批组合与否决项见 `DECISIONS.md` 2026-12-02 条目。
 
 ## 1. 问题
 
@@ -41,6 +41,8 @@ status: 已批准
 - **接手 harness**：产品、版本、入口、receiver profile、启动模式。
 - **模型**：来源模型与接手模型分别记录，不再用一个 `model` 字段掩盖两者。
 - **额度账户**：只记录用户提供的非敏感别名，分别记录来源账户与接手账户；绝不记录 token、cookie 或密钥。
+
+实现注记（2026-12-02）：Card v2 的 `source.harness` 目前记录来源描述符的 `kind`/`id`（占位），`source.version`/`entrypoint` 取自描述符声明；尚未建立真实产品身份映射。`source.model`/`accountAlias` 在 capture 时为 null；接手侧 model/account 记录在 `state.takeover` 与 `dispatch.json`，不改写已落盘卡片。
 
 ### 4.2 三层适配
 
@@ -104,12 +106,22 @@ status: 已批准
 - 每次派发生成 `dispatchId` 与幂等键；重复 takeover 不重复启动 worker。
 - 原代理恢复时，可通过 liveness probe 与派发锁避免第二次副作用。
 
+实现口径（2026-12-02）：
+
+- 探针缺失/抛错/返回非法值一律 `unknown`，绝不折算为 `dead`。
+- takeover 的硬闸门只针对 `alive`：仅 `force:true` 且 `confirm:true` 同时具备才放行。
+- `unknown` 不阻止人工 takeover；自动派发在元数据 status 为 `running/active` 且 liveness 不为 `dead` 时要求显式 `force:true`。元数据已声明 `failed`/429 等终态时，`unknown` 本身不要求 force（控制器裁决）。
+- `force:true` 当前同时充当「结果未知动作」的显式确认；专用开关列入 follow-up。
+- 派发身份由 `handoff.idempotencyKey` 派生 `dispatchId`；同一卡片重复 takeover 只启动一个 worker，副作用夹具按 `RELAY_RESCUE_DISPATCH_ID` 拒绝第二次执行。
+
 ## 8. Checkpoint 与原生恢复
 
 - **通用接力单**是基线，适用于所有能导出 transcript/元数据的来源。
 - **原生恢复**只在官方文档或版本化源码证明能恢复同一任务与工作树时启用，并且必须锁定版本。
 - **事前 checkpoint**适用于宿主提供退出钩子或用户能显式触发保存的场景；否则只做事后 capture，并明确记录已消失状态。
 - fresh 启动是默认降级：接收方读取卡片，在正确工作树继续，不伪装成原生会话恢复。
+
+实现状态（2026-12-02）：没有内置 native receiver。声明式 `manifest.rescue.receivers` 只支持 fresh；native 只能由宿主注入的函数式 receiver 提供，且 `receiverVersion` 必须精确匹配 `versions`，不匹配时拒绝并建议 fresh。
 
 ## 9. 验收场景
 
@@ -141,3 +153,28 @@ Task 1 完成后，按以下门槛选择首批实现组合：
 - 因此首批实现仍以“通用 Card v2 + fresh launch”为准；native resume/import 作为版本受限 follow-up。
 
 2026-12-02 批准（T078）：按上述证据门，首批组合定为 Claude Code → Claude Code（同 harness）、Claude Code → Codex（跨 harness fresh）、ZCode → Claude Code（第二来源族候选）；Claude Code 父会话 → Kimi Code 仅作为 native import 受限 follow-up（跳过 subagent）。矩阵校验要求七个基线产品齐全，同时允许额外产品行（字段完整即可）；七个产品是基线证据样本，不是 relay 的支持边界。完整理由与否决项见 `DECISIONS.md` 同日条目；本设计基线状态改为“已批准”。
+
+## 11. 实现状态与已知限制（2026-12-02）
+
+已实现（T079–T087）：
+
+- **Card v2**：`src/engines/rescue-card.mjs` 纯函数校验/哈希/渲染；capture/checkpoint 落 `.relay/rescue/<id>/card.json`，`state.cardSha256` 锚定文件字节。
+- **动作与参数**：`checkpoint`、`export` 两个新 action；takeover 新增 `receiver` / `receiverVersion` / `account` / `mode` / `force` / `acceptance`。
+- **来源适配器**：描述符可选 `version` / `entrypoint` / `capabilities` / `probeLiveness`；内置仅 `jsonl-agent` / `json-meta` 两份通用格式，具体产品来源由 `manifest.rescue.sources` + `profiles` 声明。
+- **接手适配器**：`manifest.rescue.receivers` 声明式 spec（fresh）+ 宿主函数注入（native）；`BUILTIN_RECEIVERS` 为空。
+- **liveness / 幂等 / 验收**：按 §7 实现口径；新任务缺 `acceptance` 硬拒绝，已有任务从 TASKS 继承。
+- **证据**：`evidence.receipts` 最多 200 条（callId、工具、状态、行范围、有界摘要、sha256）；快照 sha256 绑定 `git diff HEAD..快照` 内容。
+- **兼容**：旧 state v1 / `state.harness=claude|zcode` 仍支持 show/takeover/report；v1 `export` fail-closed。
+
+验证：
+
+- `scripts/smoke-rescue-card.mjs`、`smoke-rescue-profile-contract.mjs`、`smoke-rescue-checkpoint.mjs`、`smoke-rescue-idempotency.mjs`、`smoke-rescue-cross-harness.mjs`、`smoke-rescue-compat.mjs`、`smoke-rescue-matrix.mjs` 已接入 `npm test`。
+- 合成实验室覆盖正常完成、自行恢复、进程被杀、worktree cleanup、同/跨 harness、原代理恢复与副作用一次；真实产品接手全部标“待验证”。
+
+已知限制（不隐藏）：
+
+- 真实 harness 接手全部待验证；验证环境只探测到 Claude Code 2.1.325，Codex/ZCode 未安装。
+- `source.harness` 是描述符 kind/id 占位，真实产品身份映射待后续任务。
+- `validateAutoLaunch` 的 argv 注入只使用 util 层脱敏规则；`sk-or-v1-*` 形态可能进入 worker argv，属 follow-up，不能宣称 argv 已完全脱敏。
+- MCP 传输不做未知键校验（CLI 按 `inputSchema` 拒绝），为预存缺口。
+- 各产品能力以能力矩阵为唯一真相源；本文件不复述逐产品状态。
