@@ -1,6 +1,18 @@
 # DECISIONS — 追加式决策日志(最新在上)
 
 
+## 2026-12-02 — T078 首批跨 harness 接力组合:同族与跨族 fresh 各一条,ZCode 为第二来源族候选
+
+- 背景: Task 1 完成七 harness 能力矩阵(`docs/04-test/14-rescue-harness-capability-matrix-v1.0.md`)与机器校验(`scripts/smoke-rescue-matrix.mjs`)。矩阵显示:七项 relay 接管当前都只能手动;autoLaunch 仅有合成 Node worker 冒烟;除 Kimi Code 的 `kimi import-sessions` 外,没有产品文档化 foreign-session import,而它只导入 Claude Code/Codex **父会话**并跳过 subagent。Codex app-server、Kimi KAP/ACP、MiniMax/dsh SDK/ACP 是控制面,不是 foreign-session 格式导入器。
+- 决定(首批组合,按 Spec §10 证据门):
+  1. **Claude Code → Claude Code**(同 harness fresh):仓库有 JSONL fixture 与 capture/takeover 冒烟,Claude 有官方 fresh/`--resume` 入口;用于验证 receipt、快照、正确工作树与 card 回归。
+  2. **Claude Code → Codex**(跨 harness fresh):Claude 来源已仓库实测,Codex 有官方 `codex exec`/`codex resume`/app-server 入口;Codex 无 foreign importer,必须 fresh + Card v2。
+  3. **ZCode → Claude Code**(第二来源族候选):ZCode metadata + SQLite 已有仓库实测 fixture(`scripts/smoke-rescue.mjs`、`scripts/smoke-rescue-zcode-db.mjs`),Claude 有 fresh 入口;只在 ZCode 样例保持可重跑时纳入。
+- 决定(受限 follow-up): **Claude Code 父会话 → Kimi Code** 只作为 `kimi import-sessions` 的 native import 受限 follow-up,不纳入子代理接力基线,因为该 importer 跳过 subagent。
+- 理由: 三条首批组合都满足「来源有可重跑脱敏样例 + 接手方有官方/源码验证的 fresh 入口 + 不依赖私有未文档化字段」;同 harness 与跨 harness 各至少一条。Antigravity、MiniMax Code、dsh 只有 D/S/U 文档/源码证据,没有 relay fixture,也没有 foreign importer,不进入首批。
+- 否决: 把 native resume/import 当基线(版本锁定且无跨产品 importer);把 Kimi 作为子代理接力方案(跳过 subagent);把 app-server/SDK/ACP 当 session importer(控制面,不是格式导入器);首批同时接七个产品(除 Claude/ZCode 外没有 relay 侧 fixture,会把「文档能力」误当「已支持」);为具体 harness 写死核心分支(违背 T058 的通用描述符原则)。
+- 状态: 现行
+
 ## 2026-12-02 — CI 回退到 GitHub 托管 runner(自托管 checkout 链路不稳)
 
 - 背景: 2026-11-30 起设仓库变量 `CI_RUNNER=ci-local`,CI 切到自托管 runner(`local-ci-relay-mcp`,Linux X64,label `ci-local`)。v2.1.3 发布窗口内,该 runner 的 `actions/checkout` 连续三次死于拉仓库阶段:`GnuTLS recv error (-110): The TLS connection was non-properly terminated`、`SSL connection timeout`、`RPC failed; curl 16 Error in the HTTP2 framing layer`;每次重试三次同样报错,**零测试输出**——失败发生在 checkout 之前,不是代码缺陷。
