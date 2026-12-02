@@ -27,15 +27,15 @@ status: 能力基线（2026-12-02；relay 侧合成实测；真实 harness 待�
 
 ## 2. 现有 relay 链路基线
 
-| 环节 | 手动接管 | 自动拉起（receiver / autoLaunch） |
-|---|---|---|
-| 触发 | `relay_rescue takeover` 输出 Card v2 渲染视图与交接说明，由人/编排器派发 | `manifest.rescue.receivers` 声明式适配器或 `manifest.rescue.autoLaunch.command` 启动 detached worker |
-| 接手方拿到的提示 | Card v2（source/receiver 身份、任务、workspace、transcript 摘要、receipts、actions、handoff） | argv 引用卡片路径或 `RELAY_RESCUE_CARD`；卡片路径与快照 ref 经 env 注入，不内联完整 prompt |
-| 接力单 | `.relay/rescue/<id>/card.json` + `state.json`（本机锚点）；`export` 可生成 `handoff.json` | 同一张卡片，自动拉起不另生成第二份真相 |
-| 快照 | 卡片记录快照 ref + 内容 sha256；输出 `git diff HEAD..<ref>` 命令，不自动恢复 | `RELAY_RESCUE_SNAPSHOT_REF` 传给接手方，不自动恢复 |
-| cwd | 由接手方选择 | 缺省取 `card.workspace.executionRoot`（被救子代理自己的 cwd） |
-| 身份 | 来源/接手 harness/version/model/accountAlias 分别记录（`source.harness` 当前是描述符 kind/id 占位） | `dispatch.json` 记录 dispatchId/receiver/receiverVersion/model/accountAlias/mode/idempotencyKey/sourceLiveness |
-| 原生恢复 | 无内置 native receiver | 只能由宿主注入的函数式 receiver 提供；声明式只支持 fresh，且 native 要求精确版本匹配 |
+| 环节 | 手动接管 | receiver 派发（声明式） | legacy autoLaunch |
+|---|---|---|---|
+| 触发 | `relay_rescue takeover` 输出 Card v2 渲染视图与交接说明，由人/编排器派发 | `takeover { receiver }` 解析 `manifest.rescue.receivers`、校验卡片/版本后启动 detached worker | `manifest.rescue.autoLaunch.command` 启动 detached worker |
+| 接手方拿到的提示 | Card v2（source/receiver 身份、任务、workspace、transcript 摘要、receipts、actions、handoff） | argv 必须引用卡片路径或 `RELAY_RESCUE_CARD`；卡片路径与快照 ref 等六个 `RELAY_RESCUE_*` env 注入，不内联完整 prompt | argv 内联 util 脱敏后的 `{{prompt}}` 与 root/task/rescueId/model 占位符；worker env 只加 `RELAY_RESCUE_ID/TASK/MODEL`，不传卡片路径或快照，继承环境 |
+| 接力单 | `.relay/rescue/<id>/card.json` + `state.json`（本机锚点）；`export` 可生成 `handoff.json` | 同一张卡片，argv/env 拿到卡片路径 | 不传卡片路径；只有内联 prompt 与 env ID，没有结构化卡片交接 |
+| 快照 | 卡片记录快照 ref + 内容 sha256；输出 `git diff HEAD..<ref>` 命令，不自动恢复 | `RELAY_RESCUE_SNAPSHOT_REF` 传给接手方，不自动恢复 | 不传快照，不恢复 |
+| cwd | 由接手方选择 | 缺省取 `card.workspace.executionRoot`（被救子代理自己的 cwd） | `manifest.rescue.autoLaunch.cwd` 或 `controlRoot`；不会自动等于 executionRoot |
+| 身份 | 来源/接手 harness/version/model/accountAlias 分别记录（`source.harness` 当前是描述符 kind/id 占位） | `dispatch.json` 记录 dispatchId/receiver/receiverVersion/model/accountAlias/mode/idempotencyKey/sourceLiveness | `dispatch.json` 记录 dispatchId/model/accountAlias/mode/sourceLiveness（receiver=null）；worker env 仅 ID/TASK/MODEL，不记录真实 harness/version/account |
+| 原生恢复 | 无内置 native receiver | 只能由宿主注入的函数式 receiver 提供；声明式只支持 fresh，且 native 要求精确版本匹配 | 无 |
 
 当前核心是 descriptor-driven：内置只有通用 `jsonl-agent` / `json-meta`；来源与接手方都由 manifest 声明，没有内置的具体产品 adapter。合成实验室（harness-a / harness-b / eighth-harness）已通过；真实 harness 的 relay 接管仍只能手工完成，autoLaunch 只用合成 Node worker 验证，未验证真实产品。
 
@@ -43,7 +43,7 @@ status: 能力基线（2026-12-02；relay 侧合成实测；真实 harness 待�
 
 沿 `scan → capture/checkpoint → export/show → takeover → report` 核对当前事实（源码位置：`src/engines/rescue.mjs`、`src/engines/rescue-card.mjs`、`src/engines/rescue-receiver.mjs`、`src/engines/rescue-launch-worker.mjs`）：
 
-- **scan**：只读；候选来自 `manifest.rescue.sources` 声明的描述符或显式 `source`，核心不扫描任何默认 home 路径；`cwd` 不在 controlRoot/executionRoot 内的候选被跳过。描述符可提供 `probeLiveness`；`alive` 归入「仍在运行」、不列为可抢救，`unknown` 只报告且禁止自动派发。
+- **scan**：只读；候选来自 `manifest.rescue.sources` 声明的描述符或显式 `source`，核心不扫描任何默认 home 路径；`cwd` 不在 controlRoot/executionRoot 内的候选被跳过。描述符可提供 `probeLiveness`；`alive` 归入「仍在运行」、不列为可抢救；`unknown` 只报告，且仅当元数据为 running/active 时禁止自动派发（failed/429 等终态不要求 force）。
 - **capture / checkpoint**：`state.json` 持久化 `profile/agentId/parentSessionId/sourcePath/transcriptFile/bytes/sha256/cwd/controlRoot/executionRoot/task/branch/sourceStatus/sourceError/snapshotRef/snapshotSha/snapshotNote/snapshotRoot/snapshotExcluded/previousId/note/takeover/report/cardFile/cardSha256/export`；`prompt/narrative/classification` 每次读取时从已校验 transcript 派生，不落盘。Card v2 落 `card.json`，`evidence.receipts` 最多 200 条，工作区归属 `dedicated/shared/unknown`。`checkpoint` 接受 live/complete，`capture` 拒绝 complete/alive。
 - **export / show**：`export` 复核 `state.cardSha256` 后写 `handoff.json`，写后读回校验并记录导出 hash；原样重跑为幂等复核，篡改 fail-closed。`show` 对 alive 或 running+unknown 来源不再推荐直接 takeover。
 - **takeover（手动）**：输出 Card v2 渲染视图、原始 prompt、已改文件、跑过的命令、最后叙述、快照 ref 与 `git diff HEAD..<ref>` 命令；不自动 checkout/reset。新任务缺 `acceptance` 硬拒绝；已有任务从 TASKS 继承。
