@@ -18,6 +18,11 @@ if (!configPath) process.exit(2);
 const cfg = JSON.parse(readFileSync(configPath, 'utf8'));
 const outPath = path.join(cfg.cardDir, 'dispatch.log');
 const statePath = path.join(cfg.cardDir, 'dispatch.json');
+// 派发元数据(dispatchId/receiver/receiverVersion/model/accountAlias/mode/idempotencyKey/sourceLiveness)
+// 由 takeover 决定并由第一个 running 占位开始持久化;worker 只原样携带,不解释。
+const dispatchMeta = cfg.dispatch && typeof cfg.dispatch === 'object' && !Array.isArray(cfg.dispatch)
+  ? cfg.dispatch
+  : {};
 
 const atomicWriteState = () => {
   const tmp = path.join(cfg.cardDir, `.dispatch-write-${process.pid}-${Date.now()}`);
@@ -33,6 +38,7 @@ const atomicWriteState = () => {
 };
 
 const state = {
+  ...dispatchMeta,
   status: 'running',
   pid: null,
   // worker 自己的 pid:worker 在发布子进程 pid 后死亡时,读者据此判断 running 已无收尾人。
@@ -62,9 +68,23 @@ const writeOutput = (buf) => {
 
 let child;
 try {
+  // 接收方的 RELAY_RESCUE_* 契约 env 由 buildReceiverInvocation 生成,放在最后覆盖:
+  // 它们是从卡片/ctx 权威派生的,不能被宿主环境或 worker 默认值改写。
+  const dispatchEnv = cfg.dispatchEnv && typeof cfg.dispatchEnv === 'object' && !Array.isArray(cfg.dispatchEnv)
+    ? cfg.dispatchEnv
+    : {};
+  const childEnv = {
+    ...process.env,
+    RELAY_RESCUE_ID: cfg.rescueId,
+    RELAY_RESCUE_TASK: cfg.task || '',
+    RELAY_RESCUE_MODEL: cfg.model,
+  };
+  for (const [k, v] of Object.entries(dispatchEnv)) {
+    if (typeof v === 'string') childEnv[k] = v;
+  }
   child = spawn(cfg.command[0], cfg.command.slice(1), {
     cwd: cfg.cwd,
-    env: { ...process.env, RELAY_RESCUE_ID: cfg.rescueId, RELAY_RESCUE_TASK: cfg.task || '', RELAY_RESCUE_MODEL: cfg.model },
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
     shell: false,
     // POSIX:独立进程组,超时时能整组终止(含孙进程)
