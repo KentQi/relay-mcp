@@ -1,0 +1,5 @@
+{"kind":"human","session":"sess-a-recovered","agent":"a-recovered","cwd":"<<ROOT>>","at":"<<NOW>>","payload":"跑测试并完成收尾"}
+{"kind":"ai","session":"sess-a-recovered","agent":"a-recovered","cwd":"<<ROOT>>","at":"<<NOW>>","meta":{"stop":"error"},"err":{"status":429,"code":"rate_limit","message":"API Error: 429 rate_limit"},"payload":[]}
+{"kind":"ai","session":"sess-a-recovered","agent":"a-recovered","cwd":"<<ROOT>>","at":"<<NOW>>","meta":{"stop":"tool_use"},"payload":[{"type":"text","text":"额度恢复,继续执行测试。"},{"type":"tool_call","id":"call-rec-1","name":"Bash","input":{"command":"npm test"}}]}
+{"kind":"human","session":"sess-a-recovered","agent":"a-recovered","cwd":"<<ROOT>>","at":"<<NOW>>","payload":[{"type":"tool_response","tool_use_id":"call-rec-1","is_error":false,"content":"tests passed"}]}
+{"kind":"ai","session":"sess-a-recovered","agent":"a-recovered","cwd":"<<ROOT>>","at":"<<NOW>>","meta":{"stop":"end_turn"},"payload":[{"type":"text","text":"测试通过,任务完成。"}]}
