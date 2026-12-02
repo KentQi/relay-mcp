@@ -66,19 +66,20 @@ const isoFromTime = (value) => {
 
 // 从 message.data 的 time.created/completed 里取会话最近时间;取不到返回 null。
 // 只用于 discover 的时间窗过滤,不改变物化文本。
+// 必须取**最后一条**消息(sequence/id 倒序 LIMIT 1):按升序取前 maxRows+1 条在长会话里
+// 得到的是第 N 条消息的时间,可能早于窗口,把最近仍活跃的会话静默过滤出 scan。
 const sessionLatestTime = (db, cfg, sessionId) => {
-  const rows = db.prepare(
-    `SELECT ${qident(cfg.messageData)} AS d FROM ${qident(cfg.messageTable)} WHERE ${qident(cfg.messageSessionId)} = ? ORDER BY ${qident(cfg.messageSequence)}, ${qident(cfg.messageId)} LIMIT ${cfg.maxRows + 1}`,
-  ).all(sessionId);
+  const row = db.prepare(
+    `SELECT ${qident(cfg.messageData)} AS d FROM ${qident(cfg.messageTable)} WHERE ${qident(cfg.messageSessionId)} = ? ORDER BY ${qident(cfg.messageSequence)} DESC, ${qident(cfg.messageId)} DESC LIMIT 1`,
+  ).get(sessionId);
+  if (!row) return null;
+  const parsed = jsonParse(row.d, {});
+  const time = parsed.ok && parsed.value && typeof parsed.value === 'object' ? parsed.value.time : null;
   let latest = null;
-  for (const row of rows) {
-    const parsed = jsonParse(row.d, {});
-    const time = parsed.ok && parsed.value && typeof parsed.value === 'object' ? parsed.value.time : null;
-    for (const v of [time && time.created, time && time.completed, time && time.updated]) {
-      const ms = typeof v === 'number' && Number.isFinite(v) ? v
-        : (typeof v === 'string' && v ? Date.parse(v) : NaN);
-      if (Number.isFinite(ms) && (latest == null || ms > latest)) latest = ms;
-    }
+  for (const v of [time && time.created, time && time.completed, time && time.updated]) {
+    const ms = typeof v === 'number' && Number.isFinite(v) ? v
+      : (typeof v === 'string' && v ? Date.parse(v) : NaN);
+    if (Number.isFinite(ms) && (latest == null || ms > latest)) latest = ms;
   }
   return latest;
 };

@@ -1250,17 +1250,21 @@ const actCapture = async ({ controlRoot, executionRoot, cfg, args }) => {
     }
     const previous = (await listStates(controlRoot)).filter((s) => !s.corrupt);
     // previousId 必须按作用域链接,而不是「全局最近一张」:否则 A 任务的卡会把 B 任务的卡
-    // 当上一棒,接续链告警与提示词会张冠李戴。作用域优先级:显式 task > parentSessionId > agentId。
+    // 当上一棒,接续链告警与提示词会张冠李戴。作用域优先级:显式 task > agentId > parentSessionId。
+    // parent 只在来源完全没有 agent 身份时兜底——内置 JSONL 描述符的 agentId 就是 transcript
+    // 文件名派生的 agent 标识,因此同一项目下的不同子代理不会互相成为「上一棒」。
     const taskScope = String(args.task || '').trim();
-    const scopeKey = taskScope ? 'task' : (described.parentSessionId ? 'parent' : 'agent');
-    const scopeValue = taskScope || (scopeKey === 'parent' ? String(described.parentSessionId || '') : String(described.agentId || ''));
+    const agentScope = String(described.agentId || '').trim();
+    const parentScope = String(described.parentSessionId || '').trim();
+    const scopeKey = taskScope ? 'task' : (agentScope ? 'agent' : (parentScope ? 'parent' : ''));
+    const scopeValue = taskScope || agentScope || parentScope;
     // createdAt 是毫秒级:同一毫秒内的两张卡排序不稳定(会让 previousId 随机为空/错指)。
     // 用 (createdAt, id) 复合键决胜,保证确定性。
     const chainPrev = scopeValue
       ? previous.filter((s) => {
         if (scopeKey === 'task') return String(s.task || '') === scopeValue;
-        if (scopeKey === 'parent') return String(s.parentSessionId || '') === scopeValue;
-        return String(s.agentId || '') === scopeValue;
+        if (scopeKey === 'agent') return String(s.agentId || '') === scopeValue;
+        return String(s.parentSessionId || '') === scopeValue;
       }).sort((a, b) => {
         const byTime = String(a.createdAt).localeCompare(String(b.createdAt));
         return byTime !== 0 ? byTime : String(a.id).localeCompare(String(b.id));

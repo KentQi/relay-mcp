@@ -337,7 +337,8 @@ try {
     ok(rescueIds(repo).includes(newestState.previousId),
       '前棒 id 真实存在(链未悬空)', newestState.previousId);
     // 同签名告警用**独立夹具**验证(不依赖前面测试留下的锁状态):
-    // 两张同分类(quota)卡,第二张 capture 时记下 previousId,再 takeover 必触发告警。
+    // previousId 按 agentId 作用域——同一 agent 的两次抢救(同分类 quota)才构成接续链;
+    // 第二张 capture 记下 previousId,再 takeover 必触发告警。
     const chainRepo = freshRepo('chainwarn', '链告警夹具');
     const H9 = mkTmp('home9chain');
     const sub9 = path.join(H9, '.claude', 'projects', '-cw', 'sess-cw', 'subagents');
@@ -353,8 +354,8 @@ try {
     setRescueSources(chainRepo, [{ profile: 'cc-ref', root: path.join(H9, '.claude', 'projects') }], PROFILE_SPECS);
     const e9 = {};
     ok(cli(chainRepo, 'relay_rescue', { action: 'capture', id: 'cw1', confirm: true }, e9).status === 0, '链夹具第 1 棒 capture', '');
-    writeFileSync(path.join(sub9, 'agent-cw2.jsonl'), mkQuota('cw2').map((r) => JSON.stringify(r)).join('\n') + '\n');
-    ok(cli(chainRepo, 'relay_rescue', { action: 'capture', id: 'cw2', confirm: true }, e9).status === 0, '链夹具第 2 棒 capture', '');
+    ok(cli(chainRepo, 'relay_rescue', { action: 'capture', id: 'cw1', confirm: true, note: '第二棒' }, e9).status === 0,
+      '链夹具第 2 棒 capture(同 agent)', '');
     const cwIds = rescueIds(chainRepo);
     ok(cwIds.length === 2, '链夹具恰好两张卡', cwIds.join(','));
     const second = cwIds.map((x) => JSON.parse(read(path.join(rescueRootOf(chainRepo), x, 'state.json'))))

@@ -160,12 +160,13 @@ const buildSqlite = (dbPath, sessions) => {
   }
   db.close();
 };
-const useSqliteSource = (repo, dbPath, maxAgeDays = 7) => mutateManifest(repo, (m) => {
+const useSqliteSource = (repo, dbPath, maxAgeDays = 7, maxRows = null) => mutateManifest(repo, (m) => {
+  const spec = maxRows == null ? SQLITE_SPEC : { ...SQLITE_SPEC, maxRows };
   m.rescue = {
     ...(m.rescue || {}),
     maxAgeDays,
     sources: [{ profile: SQLITE_SPEC.id, root: dbPath }],
-    profiles: [SQLITE_SPEC],
+    profiles: [spec],
   };
 });
 const sqliteSession = (id, cwd, timeMs, extra = {}) => ({
@@ -315,7 +316,7 @@ try {
   }
 
   // ==========================================================================
-  console.log('\n== 6. previousId 按 task/parent/agent 作用域 ==');
+  console.log('\n== 6. previousId 按 task/agent/parent 作用域 ==');
   // ==========================================================================
   {
     const repo = freshRepo('prev-scope');
@@ -330,14 +331,19 @@ try {
     ok(a.status === 0, '作用域夹具 capture A', out(a).slice(0, 400));
     const idA = idsOf(repo)[0];
     const b = cli(repo, 'relay_rescue', { action: 'capture', id: 'prev-b', confirm: true });
-    ok(b.status === 0, '作用域夹具 capture B', out(b).slice(0, 400));
+    ok(b.status === 0, '作用域夹具 capture B(不同 agent/parent)', out(b).slice(0, 400));
     const idB = idsOf(repo).find((x) => x !== idA);
-    ok(stateOf(repo, idB).previousId === '', '不同 parent 的 B 不把 A 当上一棒(旧实现全局链接)', JSON.stringify(stateOf(repo, idB).previousId));
+    ok(stateOf(repo, idB).previousId === '', '不同 agent 的 B 不把 A 当上一棒(旧实现全局链接)', JSON.stringify(stateOf(repo, idB).previousId));
     writeJsonl(path.join(root, 'p1', 'sess-3', 'subagents', 'agent-prev-c.jsonl'), pendingRecords(repo, 'prev-c', 'sess-3'));
     const c = cli(repo, 'relay_rescue', { action: 'capture', id: 'prev-c', confirm: true });
-    ok(c.status === 0, '作用域夹具 capture C(同 parent)', out(c).slice(0, 400));
+    ok(c.status === 0, '作用域夹具 capture C(同 parent、不同 agent)', out(c).slice(0, 400));
     const idC = idsOf(repo).find((x) => x !== idA && x !== idB);
-    ok(stateOf(repo, idC).previousId === idA, '同 parent 的 C 继承 A 为上一棒', `${stateOf(repo, idC).previousId} vs ${idA}`);
+    ok(stateOf(repo, idC).previousId === '', '同 parent 但不同 agent 的 C 不与 A 互链', `${stateOf(repo, idC).previousId} vs ${idA}`);
+    // 同一 agent 的重复抢救才构成接续链(agentId 是 JSONL transcript 文件名派生的标识)。
+    const d = cli(repo, 'relay_rescue', { action: 'capture', id: 'prev-a', confirm: true, note: '第二棒' });
+    ok(d.status === 0, '同 agent 的第二次抢救 capture', out(d).slice(0, 400));
+    const idD = idsOf(repo).find((x) => ![idA, idB, idC].includes(x));
+    ok(stateOf(repo, idD).previousId === idA, '同 agent 的重复抢救链接到上一棒', `${stateOf(repo, idD).previousId} vs ${idA}`);
   }
 
   // ==========================================================================
@@ -374,6 +380,26 @@ try {
     const c2 = cli(repo, 'relay_rescue', { action: 'capture', id: 'sess-det', confirm: true });
     ok(c2.status === 0 && /幂等重试/.test(out(c2)), '重复 capture 幂等(物化时间戳确定性)', out(c2).slice(0, 700));
     ok(idsOf(repo).length === 1 && idsOf(repo)[0] === firstId, '重复 capture 不新增接力单', idsOf(repo).join(','));
+  }
+  {
+    // 长会话:消息数 > maxRows,最早的 maxRows+1 条都在窗口外,最后一条在窗口内。
+    // 旧实现按 sequence 升序 LIMIT maxRows+1 取时间 → 得到旧时间 → 把活跃会话静默过滤。
+    const repo = freshRepo('sqlite-long');
+    const dbPath = path.join(mkTmp('sqlite-long-db'), 'conversations.sqlite');
+    const now = Date.now();
+    const old = now - 30 * 86400000;
+    const messages = [];
+    for (let i = 0; i < 5; i += 1) {
+      messages.push({ data: { role: 'user', time: { created: old } }, parts: [{ type: 'text', text: `old ${i}` }] });
+    }
+    messages.push({
+      data: { role: 'assistant', time: { created: now } },
+      parts: [{ type: 'tool', callID: 'call-long', tool: 'Read', state: { status: 'running', input: {} } }],
+    });
+    buildSqlite(dbPath, [{ id: 'sess-long', cwd: repo, messages }]);
+    useSqliteSource(repo, dbPath, 7, 3);
+    const scan = out(cli(repo, 'relay_rescue', { action: 'scan' }));
+    ok(/sess-long/.test(scan), '长会话(>maxRows)按最后一条消息时间判定窗口,不被静默过滤', scan.slice(0, 700));
   }
 
   // ==========================================================================
