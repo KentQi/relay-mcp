@@ -43,14 +43,15 @@ export const KNOWN_NESTED_KEYS = Object.freeze({
   logBoundary: ['strict'],
   structure: ['strict'],
   acceptance: ['commands', 'timeoutMs'],
-  rescue: ['sources', 'maxAgeDays', 'maxBytes', 'profiles', 'autoLaunch'],
+  rescue: ['sources', 'maxAgeDays', 'maxBytes', 'profiles', 'receivers', 'autoLaunch'],
 });
 export const KNOWN_DEEP_KEYS = Object.freeze({
   'rescue.autoLaunch': ['enabled', 'command', 'cwd', 'timeoutMs', 'maxOutputBytes'],
 });
 export const KNOWN_ARRAY_OBJECT_KEYS = Object.freeze({
   'rescue.sources': ['profile', 'root'],
-  'rescue.profiles': ['id', 'title', 'kind', 'roots', 'filePattern', 'metaFile', 'fieldMap', 'tables', 'session', 'message', 'part', 'maxRows'],
+  'rescue.profiles': ['id', 'title', 'kind', 'roots', 'filePattern', 'metaFile', 'fieldMap', 'tables', 'session', 'message', 'part', 'maxRows', 'version', 'entrypoint', 'capabilities'],
+  'rescue.receivers': ['id', 'kind', 'title', 'harness', 'versions', 'capabilities', 'idempotentActions', 'command', 'args', 'env', 'cwd'],
   'rescue.profiles.tables': ['session', 'message', 'part'],
   'rescue.profiles.session': ['id', 'directory', 'parentId', 'title'],
   'rescue.profiles.message': ['sessionId', 'data', 'sequence', 'id'],
@@ -86,6 +87,7 @@ export const collectUnknownManifestKeys = (m) => {
   };
   const rescue = m.rescue && typeof m.rescue === 'object' && !Array.isArray(m.rescue) ? m.rescue : null;
   collectArrayObjects(rescue?.sources, 'rescue.sources', KNOWN_ARRAY_OBJECT_KEYS['rescue.sources']);
+  collectArrayObjects(rescue?.receivers, 'rescue.receivers', KNOWN_ARRAY_OBJECT_KEYS['rescue.receivers']);
   if (Array.isArray(rescue?.profiles)) {
     collectArrayObjects(rescue.profiles, 'rescue.profiles', KNOWN_ARRAY_OBJECT_KEYS['rescue.profiles']);
     for (let i = 0; i < rescue.profiles.length; i += 1) {
@@ -255,6 +257,10 @@ export const readManifestConfig = async (root, { manifest: preloaded } = {}) => 
       // 自定义格式描述符(声明式;核心只依赖描述符接口,见 rescue-profiles.mjs)。
       profiles: Array.isArray(m && m.rescue && m.rescue.profiles)
         ? m.rescue.profiles.filter((x) => x && typeof x === 'object')
+        : [],
+      // 接手适配器(声明式;核心不内置任何具体 harness,见 rescue-receiver.mjs)。
+      receivers: Array.isArray(m && m.rescue && m.rescue.receivers)
+        ? m.rescue.receivers.filter((x) => x && typeof x === 'object')
         : [],
       maxAgeDays: m && m.rescue && Number.isFinite(m.rescue.maxAgeDays) && m.rescue.maxAgeDays > 0
         ? Math.floor(m.rescue.maxAgeDays) : DEFAULT_RESCUE_MAX_AGE_DAYS,

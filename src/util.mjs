@@ -173,7 +173,8 @@ export const gitRun = async (root, ...rest) => {
       ['-C', root, ...args],
       {
         timeout: 8000,
-        maxBuffer: 10 * 1024 * 1024,
+        // 调用方可以按内容预算放宽采集上限(抢救快照的完整 diff 可远大于默认 10MB,审计 I-7)。
+        maxBuffer: (opts && Number.isFinite(opts.maxBuffer) && opts.maxBuffer > 0) ? opts.maxBuffer : 10 * 1024 * 1024,
         encoding: 'utf8',
         ...(opts && opts.env ? { env: { ...process.env, ...opts.env } } : {}),
       },
@@ -263,13 +264,15 @@ export const findSensitivePaths = (paths) => {
 // 一行只报一条,preview 只保留前 4 字符——扫描结果会进简报/LOG,绝不能回显完整密钥。
 export const SECRET_OK_MARKER = 'relay:secret-ok';
 // 规则集覆盖主流 provider 的**带连字符前缀**(旧规则 sk-[A-Za-z0-9]{20,} 会漏掉 sk-ant-/sk-proj-,
-// 而 sk-ant-* 恰是 Claude/Anthropic 生态最常被写进日志的形态)。
+// 而 sk-ant-* 恰是 Claude/Anthropic 生态最常被写进日志的形态)。OpenRouter 的 sk-or-v1-*
+// 同样是真实密钥形态;把它放进单一规则表,rescue 卡片/输出/协议文件闸门才能共用同一条规则。
 export const SECRET_CONTENT_RULES = [
   ['AWS access key', /AKIA[0-9A-Z]{16}/],
   ['GitHub classic token', /gh[pous]_[A-Za-z0-9]{36}/],
   ['GitHub fine-grained token', /github_pat_[A-Za-z0-9_]{20,}/],
   ['Slack token', /xox[baprs]-[A-Za-z0-9-]{10,}/],
   ['Anthropic key', /sk-ant-[A-Za-z0-9_-]{20,}/],
+  ['OpenRouter key', /sk-or-v1-[A-Za-z0-9]{16,}/],
   ['OpenAI project key', /sk-proj-[A-Za-z0-9_-]{20,}/],
   ['OpenAI legacy key', /sk-[A-Za-z0-9]{20,}/],
   ['Google API key', /AIza[0-9A-Za-z_-]{35}/],
@@ -380,10 +383,11 @@ export const assertNotSymlinkFile = async (p, label = '') => {
 };
 
 // 原子写:同目录临时文件 + rename,失败清理;可选 fencing 回调在 rename 之前复核锁仍属于本会话。
+// mode 只对新建的临时文件生效(rename 后成为目标文件的权限);传 0o600 用于本机敏感运行时文件。
 export const writeFileAtomic = async (
   target,
   content,
-  { fencing = null, label = '', createOnly = false, expectedHash = null } = {},
+  { fencing = null, label = '', createOnly = false, expectedHash = null, mode = null } = {},
 ) => {
   await assertNotSymlinkFile(target, label);
   const dir = path.dirname(target);
@@ -405,7 +409,7 @@ export const writeFileAtomic = async (
   }
   const tmp = path.join(dir, `.${path.basename(target)}.relay-tmp-${process.pid}-${randomUUID()}`);
   try {
-    await writeFile(tmp, content, { encoding: 'utf8' });
+    await writeFile(tmp, content, { encoding: 'utf8', ...(mode == null ? {} : { mode }) });
     if (fencing) {
       const verdict = await fencing();
       if (!verdict || verdict.ok !== true) {
@@ -664,6 +668,7 @@ export const acquireFileLock = async (root, relPath, holder, {
   onTakeover = null,
   heartbeat = true,
   ttlMinutes = null,
+  mode = null,
 } = {}) => {
   const rootAbs = path.resolve(root);
   const file = path.join(rootAbs, relPath);
@@ -681,7 +686,7 @@ export const acquireFileLock = async (root, relPath, holder, {
     let handle = null;
     let opened = false;
     try {
-      handle = await fsOpen2(file, 'wx');
+      handle = await fsOpen2(file, 'wx', mode == null ? undefined : mode);
       opened = true;
       await handle.writeFile(serializeLock({ holder, token, acquiredAt, ttlMinutes: newLockTtl }), 'utf8');
       await handle.close();
@@ -728,7 +733,7 @@ export const acquireFileLock = async (root, relPath, holder, {
         adoptToken = token;
         await writeFileAtomic(file, serializeLock({
           holder: lockHolder, token: adoptToken, acquiredAt: snap.info.acquiredAt || acquiredAt, ttlMinutes: newLockTtl,
-        }), { label, expectedHash: sha256Hex(snap.raw) });
+        }), { label, expectedHash: sha256Hex(snap.raw), mode });
       }
       return makeLockHandle({ root: rootAbs, relPath, file, token: adoptToken, holder: lockHolder, created: false, tookOver: '', label, heartbeat });
     }

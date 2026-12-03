@@ -9,7 +9,7 @@
 //   - 有界收尾:超时后 SIGTERM → SIGKILL → 最终强制 close 结算,不无限等待。
 import { spawn } from 'node:child_process';
 import {
-  closeSync, existsSync, fdatasyncSync, openSync, readFileSync, renameSync, unlinkSync, writeSync,
+  closeSync, existsSync, fchmodSync, fdatasyncSync, openSync, readFileSync, renameSync, unlinkSync, writeSync,
 } from 'node:fs';
 import path from 'node:path';
 
@@ -18,8 +18,24 @@ if (!configPath) process.exit(2);
 const cfg = JSON.parse(readFileSync(configPath, 'utf8'));
 const outPath = path.join(cfg.cardDir, 'dispatch.log');
 const statePath = path.join(cfg.cardDir, 'dispatch.json');
+// 派发元数据(dispatchId/receiver/receiverVersion/model/accountAlias/mode/idempotencyKey/sourceLiveness)
+// 由 takeover 决定并由第一个 running 占位开始持久化;worker 只原样携带,不解释。
+const dispatchMeta = cfg.dispatch && typeof cfg.dispatch === 'object' && !Array.isArray(cfg.dispatch)
+  ? cfg.dispatch
+  : {};
+
+// 审计 I-4:终态/running 落盘前确认 dispatch.json 仍属于本次派发。同卡重派发会在占位里
+// 写入新的 startedAt;旧 worker 晚到的写入不得覆盖新派发的身份。
+const ownedByThisRun = () => {
+  let cur;
+  try { cur = JSON.parse(readFileSync(statePath, 'utf8')); } catch { return true; }
+  if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return true;
+  if (cur.startedAt && state.startedAt && cur.startedAt !== state.startedAt) return false;
+  return true;
+};
 
 const atomicWriteState = () => {
+  if (!ownedByThisRun()) return;
   const tmp = path.join(cfg.cardDir, `.dispatch-write-${process.pid}-${Date.now()}`);
   const fd = openSync(tmp, 'wx', 0o600);
   try {
@@ -33,8 +49,11 @@ const atomicWriteState = () => {
 };
 
 const state = {
+  ...dispatchMeta,
   status: 'running',
   pid: null,
+  // worker 自己的 pid:worker 在发布子进程 pid 后死亡时,读者据此判断 running 已无收尾人。
+  workerPid: process.pid,
   cwd: cfg.cwd,
   startedAt: cfg.startedAt || new Date().toISOString(),
   finishedAt: '',
@@ -45,7 +64,9 @@ const state = {
 };
 atomicWriteState();
 
-const fd = openSync(outPath, 'a');
+const fd = openSync(outPath, 'a', 0o600);
+// 已存在的 dispatch.log 可能是旧版本以 0644 创建的;显式收紧,避免子进程输出里的敏感内容被同机其他用户读取。
+try { fchmodSync(fd, 0o600); } catch { /* 非 POSIX/权限不足时保持原状,不阻断执行 */ }
 let outputBytes = 0;
 const writeOutput = (buf) => {
   if (outputBytes >= cfg.maxOutputBytes) return;
@@ -58,9 +79,23 @@ const writeOutput = (buf) => {
 
 let child;
 try {
+  // 接收方的 RELAY_RESCUE_* 契约 env 由 buildReceiverInvocation 生成,放在最后覆盖:
+  // 它们是从卡片/ctx 权威派生的,不能被宿主环境或 worker 默认值改写。
+  const dispatchEnv = cfg.dispatchEnv && typeof cfg.dispatchEnv === 'object' && !Array.isArray(cfg.dispatchEnv)
+    ? cfg.dispatchEnv
+    : {};
+  const childEnv = {
+    ...process.env,
+    RELAY_RESCUE_ID: cfg.rescueId,
+    RELAY_RESCUE_TASK: cfg.task || '',
+    RELAY_RESCUE_MODEL: cfg.model,
+  };
+  for (const [k, v] of Object.entries(dispatchEnv)) {
+    if (typeof v === 'string') childEnv[k] = v;
+  }
   child = spawn(cfg.command[0], cfg.command.slice(1), {
     cwd: cfg.cwd,
-    env: { ...process.env, RELAY_RESCUE_ID: cfg.rescueId, RELAY_RESCUE_TASK: cfg.task || '', RELAY_RESCUE_MODEL: cfg.model },
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
     shell: false,
     // POSIX:独立进程组,超时时能整组终止(含孙进程)

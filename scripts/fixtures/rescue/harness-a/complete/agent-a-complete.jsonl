@@ -1,0 +1,4 @@
+{"kind":"human","session":"sess-a-complete","agent":"a-complete","cwd":"<<ROOT>>","at":"<<NOW>>","payload":"实现正常完成收尾"}
+{"kind":"ai","session":"sess-a-complete","agent":"a-complete","cwd":"<<ROOT>>","at":"<<NOW>>","meta":{"stop":"tool_use"},"payload":[{"type":"text","text":"先读取现场文件。"},{"type":"tool_call","id":"call-complete-1","name":"Read","input":{"file_path":"src/base.txt"}}]}
+{"kind":"human","session":"sess-a-complete","agent":"a-complete","cwd":"<<ROOT>>","at":"<<NOW>>","payload":[{"type":"tool_response","tool_use_id":"call-complete-1","is_error":false,"content":"base file contents"}]}
+{"kind":"ai","session":"sess-a-complete","agent":"a-complete","cwd":"<<ROOT>>","at":"<<NOW>>","meta":{"stop":"end_turn"},"payload":[{"type":"text","text":"任务完成,正常收尾。"}]}

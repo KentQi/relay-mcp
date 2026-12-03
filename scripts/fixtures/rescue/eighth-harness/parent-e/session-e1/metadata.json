@@ -1,0 +1,12 @@
+{
+  "agentId": "eighth-quota",
+  "cwd": "<<ROOT>>",
+  "workspaceRoot": "<<ROOT>>",
+  "prompt": "第八个合成 harness 的额度中断任务",
+  "status": "failed",
+  "error": "[1308][已达到 5 小时的使用上限。]",
+  "parentSessionId": "parent-e",
+  "profileId": "general-purpose",
+  "createdAt": "<<NOW>>",
+  "updatedAt": "<<NOW>>"
+}

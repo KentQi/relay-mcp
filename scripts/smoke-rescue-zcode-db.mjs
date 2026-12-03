@@ -19,6 +19,8 @@ import { DatabaseSync } from 'node:sqlite';
 
 const RELAY = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
+// T077:新任务必须带可执行验收。
+const TAKEOVER_ACCEPTANCE = 'test:scripts/sqlite-acceptance.test.mjs';
 let pass = 0, fail = 0;
 const ok = (cond, label, extra = '') => {
   if (cond) { pass += 1; console.log(`  ✓ ${label}`); }
@@ -153,7 +155,7 @@ try {
       const shown = out(cli(repo, 'relay_rescue', { id: ids[0] }, {}));
       ok(/重构导出为流式并补测试/.test(shown), 'show 能展示原始任务', shown.slice(0, 500));
       ok(/半途被杀|工具调用/.test(shown), 'show 展示工具调用/中断证据', shown.slice(0, 500));
-      const tk = cli(repo, 'relay_rescue', { action: 'takeover', id: ids[0], model: 'db-taker', confirm: true }, {});
+      const tk = cli(repo, 'relay_rescue', { action: 'takeover', id: ids[0], model: 'db-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }, {});
       ok(tk.status === 0 && /重构导出为流式并补测试/.test(out(tk)), 'takeover 生成的接力提示词含完整任务', out(tk).slice(0, 600));
     }
     const afterCap = statSync(dbPath);

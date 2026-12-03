@@ -53,6 +53,38 @@ const jsonParse = (text, fallback = null) => {
   catch { return { value: fallback, ok: false }; }
 };
 
+// 物化时间戳必须确定性:缺失 time 时旧实现用 Date.now() 兜底,同一会话每次 capture
+// 都会物化出不同文本 → 哈希变化 → 生成新接力单(幂等重试失效)。固定回退到 epoch。
+// 时间戳量纲必须显式归一(审计 I-9):宿主库可能存 epoch 秒(10 位)或毫秒(13 位)。
+// 数值小于 1e12 一律按秒解释(1e12 ms ≈ 2001-09,代理会话不会早于它)。
+const toEpochMs = (value) => {
+  if (typeof value === 'number' && Number.isFinite(value)) return value < 1e12 ? value * 1000 : value;
+  if (typeof value === 'string' && value) {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return NaN;
+};
+const isoFromTime = (value) => {
+  const ms = toEpochMs(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : new Date(0).toISOString();
+};
+
+// 从 message.data 的 time.created/completed 里取会话最近时间;取不到返回 null。
+// 只用于 discover 的时间窗过滤,不改变物化文本。
+// 必须取**最后一条**消息(sequence/id 倒序 LIMIT 1):按升序取前 maxRows+1 条在长会话里
+// 得到的是第 N 条消息的时间,可能早于窗口,把最近仍活跃的会话静默过滤出 scan。
+const sessionLatestTime = (data) => {
+  const parsed = jsonParse(data, {});
+  const time = parsed.ok && parsed.value && typeof parsed.value === 'object' ? parsed.value.time : null;
+  let latest = null;
+  for (const v of [time && time.created, time && time.completed, time && time.updated]) {
+    const ms = toEpochMs(v);
+    if (Number.isFinite(ms) && (latest == null || ms > latest)) latest = ms;
+  }
+  return latest;
+};
+
 // node:sqlite 是 Node >=22.13 的实验性模块:动态导入 + 明确的不可用诊断。
 let DatabaseSyncClass = null;
 const openReadOnly = async (dbPath) => {
@@ -142,6 +174,7 @@ const materializeSession = (db, cfg, sessionId) => {
     const parsedData = jsonParse(m[s.messageData], {});
     if (!parsedData.ok) corrupt.push(`message ${mid} 的 data 不是合法 JSON`);
     const data = parsedData.value && typeof parsedData.value === 'object' ? parsedData.value : {};
+    const ts = isoFromTime(data.time ? (data.time.created ?? data.time.completed) : null);
     // error 可能是 JSON 字符串(这是首个用户的实际 schema,但描述符层只描述形状,不绑定名字)
     let error = data && data.error;
     if (typeof error === 'string') {
@@ -178,7 +211,7 @@ const materializeSession = (db, cfg, sessionId) => {
             parentUuid: mid,
             sessionId,
             cwd,
-            timestamp: new Date((data && data.time && data.time.created) || Date.now()).toISOString(),
+            timestamp: ts,
             message: {
               role: 'user',
               content: [{
@@ -199,7 +232,7 @@ const materializeSession = (db, cfg, sessionId) => {
       uuid: mid,
       sessionId,
       cwd,
-      timestamp: new Date((data && data.time && data.time.created) || Date.now()).toISOString(),
+      timestamp: ts,
       message: { role, content },
     };
     if (error && typeof error === 'object') {
@@ -239,35 +272,71 @@ const sqliteConversationProfile = (spec) => {
     kind: 'sqlite-conversation',
     transcriptless: false,
     async discover(root, {
+      maxAgeMs = 7 * 86400000,
       limit = MAX_RESCUE_DISCOVERY_CANDIDATES,
       match = null,
     } = {}) {
       const dbPath = await resolveDbPath(root);
+      const cutoff = Number.isFinite(maxAgeMs) && maxAgeMs > 0 ? Date.now() - maxAgeMs : null;
       let db;
       try {
         db = await openReadOnly(dbPath);
-        const rows = db.prepare(
-          `SELECT ${qident(cfg.sessionId)}, ${qident(cfg.directory)}, ${qident(cfg.parentId)}, ${qident(cfg.title)} FROM ${qident(cfg.sessionTable)} ORDER BY ${qident(cfg.sessionId)}`,
-        ).all();
+        const dbStat = await fsStat(dbPath).catch(() => null);
+        const dbMtime = dbStat ? dbStat.mtimeMs : 0;
+        const sessionCols = `s.${qident(cfg.sessionId)} AS sid, s.${qident(cfg.directory)} AS cwd, s.${qident(cfg.parentId)} AS parent, s.${qident(cfg.title)} AS title`;
+        const fromSessions = `FROM ${qident(cfg.sessionTable)} AS s`;
+        const orderSessions = `ORDER BY s.${qident(cfg.sessionId)}`;
+        const messageTable = qident(cfg.messageTable);
+        const messageSession = qident(cfg.messageSessionId);
+        const messageData = qident(cfg.messageData);
+        const orderMessages = `${qident(cfg.messageSequence)} DESC, ${qident(cfg.messageId)} DESC`;
+        let bulk;
+        if (!match) {
+          // 全量发现只扫描一次消息表,按原有顺序选每个会话的最后一条消息。
+          // 用与定向查询绑定参数相同的 String 转换,保留消息列自身的比较规则。
+          db.function('relay_session_id_text', { deterministic: true }, (value) => String(value));
+          try {
+            bulk = db.prepare(`SELECT ${sessionCols}, m.d ${fromSessions}
+              LEFT JOIN (
+                SELECT ${messageSession} AS sid, ${messageData} AS d,
+                  ROW_NUMBER() OVER (PARTITION BY ${messageSession} ORDER BY ${orderMessages}) AS rn
+                FROM ${messageTable}
+              ) AS m ON m.sid = relay_session_id_text(s.${qident(cfg.sessionId)}) AND m.rn = 1
+              ${orderSessions}`);
+          } catch (e) {
+            if (!/near "(?:\(|OVER)": syntax error|no such function: row_number/i.test(e?.message || '')) throw e;
+          }
+        }
+        // 定向发现先做 match,只查选中的会话;不支持窗口函数时沿用同一查询。
+        const latestStmt = bulk ? null : db.prepare(
+          `SELECT ${messageData} AS d FROM ${messageTable} WHERE ${messageSession} = ? ORDER BY ${orderMessages} LIMIT 1`,
+        );
+        const rows = (bulk || db.prepare(`SELECT ${sessionCols} ${fromSessions} ${orderSessions}`)).iterate();
         const out = [];
         for (const r of rows) {
-          const sid = String(r[cfg.sessionId]);
-          const candidate = {
+          const sid = String(r.sid);
+          // 会话时间优先取 message.data.time.*;没有时间字段时退回库文件 mtime
+          // (仍可证明「这个库最近被写过」,且不会让无时间字段的会话凭空消失)。
+          const preCandidate = {
             profile: spec.id,
             sourcePath: dbPath,
             source: sid,
             transcriptPath: '',
             agentId: sid,
-            parentSessionId: r[cfg.parentId] ? String(r[cfg.parentId]) : '',
-            cwd: String(r[cfg.directory] || ''),
-            description: String(r[cfg.title] || ''),
+            parentSessionId: r.parent ? String(r.parent) : '',
+            cwd: String(r.cwd || ''),
+            description: String(r.title || ''),
             status: '',
-            createdAt: '',
-            updatedAt: '',
-            mtimeMs: (await fsStat(dbPath)).mtimeMs,
+            createdAt: dbMtime ? new Date(dbMtime).toISOString() : '',
+            updatedAt: dbMtime ? new Date(dbMtime).toISOString() : '',
+            mtimeMs: dbMtime,
           };
-          if (match && !match(candidate)) continue;
-          out.push(candidate);
+          if (match && !match(preCandidate)) continue;
+          const explicitTime = sessionLatestTime(bulk ? r.d : latestStmt.get(sid)?.d);
+          const latest = explicitTime == null ? dbMtime : explicitTime;
+          if (cutoff != null && latest < cutoff) continue;
+          const iso = latest ? new Date(latest).toISOString() : '';
+          out.push({ ...preCandidate, createdAt: iso, updatedAt: iso, mtimeMs: latest });
           if (out.length >= limit) break;
         }
         return out;

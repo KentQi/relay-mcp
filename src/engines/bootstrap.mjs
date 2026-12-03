@@ -222,7 +222,10 @@ export const relayInit = async (args = {}) => {
   const force = a.force === true;
   try {
     // 0) 裸仓库没有工作区:init 会建出嵌套 .git 与一堆文件却无法正常提交(审计 P2)——直接拒绝。
-    const bareProbe = await gitRun(root, 'rev-parse', '--is-bare-repository');
+    // 探测必须不受用户 git 安全配置影响:新版 git 的 safe.bareRepository=explicit 会让
+    // `-C <bare>` 下的命令直接 128 退出,探测失败会被误当成「不是 bare」而继续写骨架。
+    // `-c` 只作用于这一条只读询问,不改变仓库或全局配置。
+    const bareProbe = await gitRun(root, '-c', 'safe.bareRepository=all', 'rev-parse', '--is-bare-repository');
     if (bareProbe.ok && bareProbe.stdout.trim() === 'true') {
       return err('root 是 bare 仓库(无工作区),不能作为项目根初始化。修复:`git clone <bare> <dir>` 落到工作区,或换一个普通目录。');
     }

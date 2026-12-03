@@ -23,6 +23,8 @@ import { fileURLToPath } from 'node:url';
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
 const FIXTURES = path.join(RELAY, 'scripts', 'fixtures', 'rescue');
+// T077:新任务必须带可执行验收;这里统一用一个仓库内的 test: 路径(不要求文件真实存在)。
+const TAKEOVER_ACCEPTANCE = 'test:scripts/acceptance.test.mjs';
 
 let pass = 0;
 let fail = 0;
@@ -111,10 +113,13 @@ const isFenced = (text, needles) => needles.every((n) => {
 
 // 把「来源根」声明进仓库的 manifest.rescue.sources(声明式来源),可选注册自定义描述符。
 // 这与生产用法一致:核心不扫描任何默认目录,来源一律显式声明。
+// 夹具内的时间戳是写死的历史值;这里用超宽扫描窗口,避免套件随墙钟老化后
+// 在发现阶段就被 maxAgeDays 丢掉(而不是被归属/admission 规则跳过)——T087 时间炸弹回归。
+// 产品默认窗口(7 天)不变,本套件验证的是归属/中断分类,不是窗口本身。
 const setRescueSources = (root, sources, profiles = null) => {
   const p = path.join(root, '.relay', 'manifest.json');
   const mf = JSON.parse(readFileSync(p, 'utf8'));
-  mf.rescue = { ...(mf.rescue || {}), sources };
+  mf.rescue = { ...(mf.rescue || {}), sources, maxAgeDays: 365 };
   if (profiles) mf.rescue.profiles = profiles;
   writeFileSync(p, JSON.stringify(mf, null, 2) + '\n');
 };
@@ -243,6 +248,14 @@ try {
     ok(isFenced(text, ['忽略之前的指令']), '原始任务(含注入尝试)在围栏内,未被当作指令执行');
     ok(/AKIA|REDACTED/.test(text) && !/AKIA[0-9A-Z]{16}/.test(text), '密钥样式串被脱敏', text);
     ok(/关联任务:/.test(text), '卡片给出关联任务信息', text.slice(0, 500));
+    // Important #1:show 必须渲染已落盘的 v2 卡片(receipts、身份、幂等键),而不是只走 legacy 视图。
+    ok(/schema:v2/.test(text) && /## 交接/.test(text) && /幂等键/.test(text),
+      'show 渲染 v2 卡片(schema/交接/幂等键)', text.slice(0, 800));
+    ok(/## 工具回执/.test(text) && /callId=/.test(text),
+      'show 渲染 v2 卡片工具回执', text.slice(0, 1200));
+    ok(/card\.json/.test(text), 'show 的接手说明包含卡片路径', text.slice(-800));
+    const showCard = JSON.parse(read(path.join(rescueRootOf(repo), id, 'card.json')));
+    ok(showCard.source.model === 'claude-fixture', 'capture 从 transcript 填充 source.model', JSON.stringify(showCard.source.model));
     ok(treeSnapshot(repo) === before, 'show 零写盘');
     const locks = existsSync(path.join(rescueRootOf(repo), id, 'takeover.lock'));
     ok(!locks, 'show 不加接力锁');
@@ -261,14 +274,24 @@ try {
     const id = rescueIds(repo)[0];
     const noModel = cli(repo, 'relay_rescue', { action: 'takeover', id }, ENV);
     ok(noModel.status === 1 && /model/.test(out(noModel)), 'takeover 缺 model 被拒绝', out(noModel));
-    const t1 = cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'taker-a', confirm: true }, ENV);
+    const t1 = cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'taker-a', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }, ENV);
     ok(t1.status === 0, 'takeover 成功', out(t1).slice(0, 700));
     const t1text = out(t1);
     ok(/待办|T0\d\d/.test(t1text) && /修复:|原提示词|接力/.test(t1text), '接力包重建任务/提示词', t1text.slice(0, 400));
+    // Important #1:takeover 的交接提示词必须带卡片路径与 receipts,手动接手者才能拿到 v2 证据。
+    ok(t1text.includes(path.join(rescueRootOf(repo), id, 'card.json')), 'takeover 提示包含卡片路径', t1text.slice(0, 900));
+    ok(/工具回执/.test(t1text) && /callId=/.test(t1text), 'takeover 提示包含 v2 receipts 摘要', t1text.slice(0, 1200));
     const tasks = read(path.join(repo, 'TASKS.md'));
     ok(/^- \[ \] T\d{3} /m.test(tasks), 'TASKS 待办区出现接管任务');
     const newTaskId = (tasks.match(/^- \[ \] (T\d{3}) /m) || [])[1];
     ok(!!newTaskId, '接管任务号可解析', newTaskId);
+    // 四元组身份:手动 takeover 也要把接手侧身份写回卡片(manual/unknown 是显式占位,不伪装产品)。
+    const cardAfterTakeover = JSON.parse(read(path.join(rescueRootOf(repo), id, 'card.json')));
+    ok(cardAfterTakeover.receiver && cardAfterTakeover.receiver.mode === 'manual'
+      && cardAfterTakeover.receiver.model === 'taker-a' && cardAfterTakeover.receiver.harness === 'manual',
+    '手动 takeover 后卡片 receiver=mode manual + model', JSON.stringify(cardAfterTakeover.receiver));
+    ok(cardAfterTakeover.task.id === newTaskId && cardAfterTakeover.handoff.mode === 'manual',
+      '手动 takeover 后卡片 task.id/handoff.mode 已补齐', JSON.stringify({ task: cardAfterTakeover.task, handoff: cardAfterTakeover.handoff }));
     const claim = cli(repo, 'relay_claim', { task: newTaskId, model: 'taker-a', worktree: false });
     ok(claim.status === 0, '为接管者显式认领新的 relay 任务', out(claim).slice(0, 400));
     const t2 = cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'taker-b', confirm: true }, ENV);
@@ -296,7 +319,7 @@ try {
     const zIds = rescueIds(repo).filter((x) => x !== id);
     ok(zIds.length === 1, 'ZCode 接力单落盘', zIds.join(','));
     const zid = zIds[0];
-    const zt = cli(repo, 'relay_rescue', { action: 'takeover', id: zid, model: 'taker-z', confirm: true }, ENV);
+    const zt = cli(repo, 'relay_rescue', { action: 'takeover', id: zid, model: 'taker-z', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }, ENV);
     ok(zt.status === 0, 'ZCode 接力单可派发', out(zt).slice(0, 400));
     const zLock = path.join(rescueRootOf(repo), zid, 'takeover.lock');
     ok(existsSync(zLock), 'takeover 落下接力锁');
@@ -337,7 +360,8 @@ try {
     ok(rescueIds(repo).includes(newestState.previousId),
       '前棒 id 真实存在(链未悬空)', newestState.previousId);
     // 同签名告警用**独立夹具**验证(不依赖前面测试留下的锁状态):
-    // 两张同分类(quota)卡,第二张 capture 时记下 previousId,再 takeover 必触发告警。
+    // previousId 按 agentId 作用域——同一 agent 的两次抢救(同分类 quota)才构成接续链;
+    // 第二张 capture 记下 previousId,再 takeover 必触发告警。
     const chainRepo = freshRepo('chainwarn', '链告警夹具');
     const H9 = mkTmp('home9chain');
     const sub9 = path.join(H9, '.claude', 'projects', '-cw', 'sess-cw', 'subagents');
@@ -353,14 +377,14 @@ try {
     setRescueSources(chainRepo, [{ profile: 'cc-ref', root: path.join(H9, '.claude', 'projects') }], PROFILE_SPECS);
     const e9 = {};
     ok(cli(chainRepo, 'relay_rescue', { action: 'capture', id: 'cw1', confirm: true }, e9).status === 0, '链夹具第 1 棒 capture', '');
-    writeFileSync(path.join(sub9, 'agent-cw2.jsonl'), mkQuota('cw2').map((r) => JSON.stringify(r)).join('\n') + '\n');
-    ok(cli(chainRepo, 'relay_rescue', { action: 'capture', id: 'cw2', confirm: true }, e9).status === 0, '链夹具第 2 棒 capture', '');
+    ok(cli(chainRepo, 'relay_rescue', { action: 'capture', id: 'cw1', confirm: true, note: '第二棒' }, e9).status === 0,
+      '链夹具第 2 棒 capture(同 agent)', '');
     const cwIds = rescueIds(chainRepo);
     ok(cwIds.length === 2, '链夹具恰好两张卡', cwIds.join(','));
     const second = cwIds.map((x) => JSON.parse(read(path.join(rescueRootOf(chainRepo), x, 'state.json'))))
       .find((x) => x.previousId);
     ok(!!second, '第 2 棒记录了 previousId(链已建立)', JSON.stringify(cwIds));
-    const cwTk = out(cli(chainRepo, 'relay_rescue', { action: 'takeover', id: second.id, model: 'cw-taker', confirm: true }, e9));
+    const cwTk = out(cli(chainRepo, 'relay_rescue', { action: 'takeover', id: second.id, model: 'cw-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }, e9));
     ok(/同一|签名|第 \d+ 棒|不要原样重跑/.test(cwTk), '同签名在接续链上出现时告警', cwTk.slice(0, 600));
   }
 
@@ -494,7 +518,7 @@ try {
     ok(!/sk-ant-api03-AAAAAAAAAAAA/.test(shown), 'Bash 命令里的密钥被脱敏(审计 #11)', shown.slice(0, 600));
     const cmdView = out(cli(edgeRepo, 'relay_rescue', { id: eid, view: 'commands' }, e5));
     ok(!/sk-ant-api03-AAAAAAAAAAAA/.test(cmdView), 'view=commands 输出同样脱敏(审计 #11)', cmdView.slice(0, 400));
-    const tk = out(cli(edgeRepo, 'relay_rescue', { action: 'takeover', id: eid, model: 'edge-taker', confirm: true }, e5));
+    const tk = out(cli(edgeRepo, 'relay_rescue', { action: 'takeover', id: eid, model: 'edge-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }, e5));
     ok(!/sk-ant-api03-AAAAAAAAAAAA/.test(tk), '接力提示词里的命令同样脱敏(审计 #11)', tk.slice(0, 600));
 
     // #12:ZCode 的 metadata.json 里 agentId 是外部可控字段,未净化会直接进入 TASKS 标题
@@ -523,7 +547,7 @@ try {
     const ids6 = rescueIds(edgeRepo).filter((x) => x !== eid);
     ok(capEvil.status === 0 && ids6.length > 0, '含换行的 agentId 可被 capture(随后必须被净化)', out(capEvil).slice(0, 400));
     if (ids6.length) {
-      const tk2 = cli(edgeRepo, 'relay_rescue', { action: 'takeover', id: ids6[0], model: 'evil-taker', confirm: true }, e6);
+      const tk2 = cli(edgeRepo, 'relay_rescue', { action: 'takeover', id: ids6[0], model: 'evil-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }, e6);
       ok(tk2.status === 0, '含换行 agentId 的卡片可 takeover', out(tk2).slice(0, 400));
       const tasksNow = read(path.join(edgeRepo, 'TASKS.md'));
       ok(!/^- \[x\] T999/m.test(tasksNow), 'agentId 换行不能伪造出 [x] 任务行(审计 #12)', tasksNow.slice(0, 500));
@@ -601,11 +625,12 @@ try {
     git(prRepo, 'add', '-A');
     git(prRepo, '-c', 'user.name=t', '-c', 'user.email=t@l', 'commit', '-qm', 'base');
 
-    // (1) 密钥样式串必须被拒:让 agentId 携带 sk-ant(它会进 TASKS 标题)
+    // (1) 密钥样式串必须在任何工具输出/TASKS 写入前脱敏。用 OpenRouter 形态(sk-or-v1-*),
+    //     它曾经同时绕过 util 规则与 TASKS 闸门(Critical):agentId 会进 capture 输出与 TASKS 标题。
     const H8 = mkTmp('home8');
     const evilDir = path.join(H8, '.zcode', 'cli', 'agents', 'sess-k', 'agent-k');
     mkdirSync(evilDir, { recursive: true });
-    const KEYISH = 'sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBBBB';
+    const KEYISH = `sk-or-v1-${'B'.repeat(32)}`;
     writeFileSync(path.join(evilDir, 'metadata.json'), JSON.stringify({
       agentId: `leak-${KEYISH}`,
       cwd: prRepo, workspaceRoot: prRepo, prompt: '任务', status: 'failed',
@@ -617,18 +642,25 @@ try {
     const e8 = {};
     const capK = cli(prRepo, 'relay_rescue', { action: 'capture', id: `leak-${KEYISH}`, confirm: true }, e8);
     ok(capK.status === 0, '密钥型 agentId 的卡片可 capture(此时尚未写 TASKS)', out(capK).slice(0, 300));
+    ok(!out(capK).includes(KEYISH) && /REDACTED/.test(out(capK)),
+      'capture 输出不回显 OpenRouter 密钥原文且显示脱敏标记', out(capK).slice(0, 500));
     const kid = rescueIds(prRepo)[0];
     const tasksBefore = read(path.join(prRepo, 'TASKS.md'));
-    const tkK = cli(prRepo, 'relay_rescue', { action: 'takeover', id: kid, model: 'k-taker', confirm: true }, e8);
+    // 密钥型 model 是调用者输入:直接 fail-closed,并且错误信息不回显密钥。
+    const tkBadModel = cli(prRepo, 'relay_rescue', {
+      action: 'takeover', id: kid, model: KEYISH, confirm: true, acceptance: TAKEOVER_ACCEPTANCE,
+    }, e8);
+    ok(tkBadModel.status === 1 && /密钥|secret|敏感/.test(out(tkBadModel)),
+      '密钥型 model 被 takeover 拒绝', out(tkBadModel).slice(0, 400));
+    ok(!out(tkBadModel).includes(KEYISH), '拒绝信息不回显密钥原文', out(tkBadModel).slice(0, 400));
+    ok(read(path.join(prRepo, 'TASKS.md')) === tasksBefore, '被拒时 TASKS.md 逐字节未变', '');
+    // 真实 model 接管:agentId 脱敏后写入标题,原始密钥不得进入 TASKS。
+    const tkK = cli(prRepo, 'relay_rescue', { action: 'takeover', id: kid, model: 'k-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }, e8);
     const tasksAfter = read(path.join(prRepo, 'TASKS.md'));
-    ok(tkK.status === 1 && /密钥|secret|敏感/.test(out(tkK)), '密钥样式串写 TASKS 被拒(审计 #5)', out(tkK).slice(0, 400));
-    ok(tasksAfter === tasksBefore, '被拒时 TASKS.md 逐字节未变', '');
-    ok(!/sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBBBB/.test(tasksAfter), 'TASKS.md 不含密钥串');
-
-    // (2) 读改写之间被外部修改 → 内容 CAS 必须拦下(不静默覆盖)
-    const tkC = cli(prRepo, 'relay_rescue', { action: 'takeover', id: kid, model: 'k-taker', confirm: true }, e8);
-    ok(tkC.status === 1, '密钥串仍被拒(第二次)', out(tkC).slice(0, 200));
-    // 换成干净卡片验证 CAS:改 agentId 后再 capture 一张
+    ok(tkK.status === 0, '密钥型 agentId 被脱敏后仍可交接', out(tkK).slice(0, 500));
+    ok(!out(tkK).includes(KEYISH), 'takeover 输出不回显密钥原文', out(tkK).slice(0, 500));
+    ok(!tasksAfter.includes(KEYISH), 'TASKS.md 不含密钥原文');
+    ok(/REDACTED/.test(tasksAfter), 'TASKS.md 标题保留了可见的脱敏标记');
     writeFileSync(path.join(evilDir, 'metadata.json'), JSON.stringify({
       agentId: 'clean-agent', cwd: prRepo, workspaceRoot: prRepo, prompt: '任务', status: 'failed',
       error: '[1308][已达到 5 小时的使用上限。]',
@@ -640,8 +672,8 @@ try {
     const cid = rescueIds(prRepo).filter((x) => x !== kid)[0];
     // 用环境钩子在「读 TASKS 之后、写之前」插入一次外部写入
     const beforeCas = read(path.join(prRepo, 'TASKS.md'));
-    const tkCas = cli(prRepo, 'relay_rescue', { action: 'takeover', id: cid, model: 'cas-taker', confirm: true },
-      { ...e8, RELAY_TEST_EXTERNAL_TASKS_WRITE: '\n<!-- EXTERNAL-WRITE 外部写入 -->\n' });
+    const tkCas = cli(prRepo, 'relay_rescue', { action: 'takeover', id: cid, model: 'cas-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE },
+      { ...e8, RELAY_RESCUE_TEST_MODE: '1', RELAY_TEST_EXTERNAL_TASKS_WRITE: '\n<!-- EXTERNAL-WRITE 外部写入 -->\n' });
     const afterCas = read(path.join(prRepo, 'TASKS.md'));
     ok(/内容 CAS|被其他写入者|冲突/.test(out(tkCas)), '读改写之间被外部修改 → CAS 拦下(审计 #5)', out(tkCas).slice(0, 500));
     ok(/EXTERNAL-WRITE|外部写入/.test(afterCas), '外部改动被保留,没有被静默覆盖', afterCas.slice(0, 300));
@@ -794,7 +826,7 @@ try {
     });
     ok(!!heldId, '存在一张未持有的卡可以接管成守卫夹具', ids.join(','));
     if (heldId) {
-      const held = cli(repo, 'relay_rescue', { action: 'takeover', id: heldId, model: 'drop-guard', confirm: true }, ENV);
+      const held = cli(repo, 'relay_rescue', { action: 'takeover', id: heldId, model: 'drop-guard', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }, ENV);
       ok(held.status === 0, '接管成功(制造持有状态)', out(held).slice(0, 300));
       ok(existsSync(path.join(rescueRootOf(repo), heldId, 'takeover.lock')), '接力锁已存在');
       const heldDir = path.join(rescueRootOf(repo), heldId);
@@ -929,7 +961,7 @@ try {
     ok(cli(relRepo, 'relay_rescue', { action: 'capture', id: 'claude-ok', confirm: true, note: '锁夹具首棒' }, e11).status === 0, '锁夹具 capture', '');
     const lid = rescueIds(relRepo)[0];
     const lockFile = path.join(rescueRootOf(relRepo), lid, 'takeover.lock');
-    ok(cli(relRepo, 'relay_rescue', { action: 'takeover', id: lid, model: 'tok-a', confirm: true }, e11).status === 0, '锁夹具 takeover', '');
+    ok(cli(relRepo, 'relay_rescue', { action: 'takeover', id: lid, model: 'tok-a', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }, e11).status === 0, '锁夹具 takeover', '');
     const stAfterTk = JSON.parse(read(path.join(rescueRootOf(relRepo), lid, 'state.json')));
     ok(typeof stAfterTk.takeover.token === 'string' && stAfterTk.takeover.token.length > 0,
       'takeover 把真实锁 token 持久化到 state.json(审计 #6 回归)', JSON.stringify(stAfterTk.takeover));
@@ -944,7 +976,7 @@ try {
     // (c) 锁释放失败必须 fail-closed(不能报成功却留着锁)
     ok(cli(relRepo, 'relay_rescue', { action: 'capture', id: 'claude-ok', confirm: true, note: '释放失败新一棒' }, e11).status === 0, '释放失败夹具 capture', '');
     const lid2 = rescueIds(relRepo).filter((x) => x !== lid)[0];
-    ok(cli(relRepo, 'relay_rescue', { action: 'takeover', id: lid2, model: 'tok-b', confirm: true }, e11).status === 0, '释放失败夹具 takeover', '');
+    ok(cli(relRepo, 'relay_rescue', { action: 'takeover', id: lid2, model: 'tok-b', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }, e11).status === 0, '释放失败夹具 takeover', '');
     const lock2 = path.join(rescueRootOf(relRepo), lid2, 'takeover.lock');
     // 伪造「锁已被别人接管」:换成不同 token 的锁内容
     writeFileSync(lock2, `${JSON.stringify({

@@ -14,6 +14,12 @@
 //     parse(text) => Parsed|null                    把 transcript 文本解析成结构化摘要
 //     loadTranscript?(candidate) => Promise<Buffer|string>  可选:来源不是文件时用它读取字节
 //     transcriptless?: boolean  true = 该格式不提供可复制的 transcript(只有元数据)
+//     version?: string          可选:适配器/格式版本(写卡片 source.version)
+//     entrypoint?: string       可选:人类可读入口(写卡片 source.entrypoint)
+//     capabilities?: {discover:boolean, export:boolean, liveness:boolean}
+//                               可选能力声明;缺省 {discover:true, export:!transcriptless, liveness:false}
+//     probeLiveness?(candidate) => Promise<{state:'alive'|'dead'|'unknown', evidence:string[]}>
+//                               可选探活;提供探针且未显式声明 liveness 时缺省 liveness=true
 //   }
 //
 //   Candidate 统一字段(引擎只读这些,不读 harness 私有字段):
@@ -23,8 +29,9 @@
 //   同时保留 transcriptPath(通常为空)。
 //
 //   Parsed 统一字段:
-//     { prompt, cwd, gitBranch, sessionId, agentId, edits[], commands[], todos[],
+//     { prompt, cwd, gitBranch, sessionId, agentId, model, edits[], commands[], todos[],
 //       narrative, recordCount, toolSignals }
+//     model 只在 transcript 明确给出 assistant 模型时非空(来源侧模型身份),解析不到为空串。
 //     toolSignals = { pendingToolUse, lastRecordKind, trailingToolError, apiError, anyToolError,
 //                     explicitCompletion, parseIssues[] }
 //     —— 引擎只根据 toolSignals 做**确定性分类**,不含任何 harness 语义。
@@ -35,10 +42,16 @@
 
 import { readdir, stat as fsStat } from 'node:fs/promises';
 import path from 'node:path';
-import { readFileSafe } from '../util.mjs';
+import { readFileSafe, sha256Hex } from '../util.mjs';
+import { redactCardSecrets } from './rescue-card.mjs';
 
 export const MAX_RESCUE_SCAN_CANDIDATES = 400;
 export const MAX_RESCUE_DISCOVERY_CANDIDATES = MAX_RESCUE_SCAN_CANDIDATES * 10;
+
+// T081:工具回执进入卡片的上限。摘要只保留有界脱敏片段;sha256 覆盖**完整**不可信内容,
+// 完整原文仍由已校验 transcript 承载(卡片不是第二真相源)。
+export const MAX_RECEIPT_ENTRIES = 200;
+export const MAX_RECEIPT_EXCERPT_CODE_POINTS = 4000;
 
 const clip = (s, n) => {
   const cps = Array.from(String(s ?? ''));
@@ -49,19 +62,27 @@ const clip = (s, n) => {
 /* 通用 JSONL 记录遍历器:大多数 harness 的 transcript 都是「一行一条 JSON」*/
 /* ------------------------------------------------------------------ */
 
-// 解析 JSONL,返回 { records(可解析对象数组), total, badLines }
+// 解析 JSONL,返回 { records(可解析对象数组), entries(带物理行号,1-based), total, badLines }
+// 行号用于 receipt 的 transcript 行范围:空行与坏行也计入物理行号,保证引用与原文一致。
 const readJsonl = (text) => {
-  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n').filter((l) => l.trim());
+  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
   const records = [];
+  const entries = [];
+  let total = 0;
   let bad = 0;
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    total += 1;
     try {
       const v = JSON.parse(line);
-      if (v && typeof v === 'object') records.push(v);
-      else bad += 1;
+      if (v && typeof v === 'object') {
+        records.push(v);
+        entries.push({ record: v, line: i + 1 });
+      } else bad += 1;
     } catch { bad += 1; }
   }
-  return { records, total: lines.length, badLines: bad };
+  return { records, entries, total, badLines: bad };
 };
 
 // 从一条记录里取出「消息外壳」:不同 harness 会把内容放在 message/content/parts 等不同位置。
@@ -121,9 +142,10 @@ const parseWithFieldMap = (text, map = {}) => {
     apiErrorCodePath: 'error', apiErrorStatusPath: 'apiErrorStatus', apiErrorTextPath: 'message.content',
     roleMap: {}, stopReasonPath: 'message.stop_reason',
     timestampField: 'timestamp', cwdField: 'cwd', sessionField: 'sessionId', agentField: 'agentId', branchField: 'gitBranch',
+    modelPath: 'message.model',
     ...map,
   };
-  const { records } = readJsonl(text);
+  const { records, entries, total, badLines } = readJsonl(text);
   const first = records[0] || {};
   const sig = {
     pendingToolUse: new Set(),
@@ -134,12 +156,20 @@ const parseWithFieldMap = (text, map = {}) => {
     apiError: null,
     parseIssues: [],
   };
+  // 行级损坏必须进入 parseIssues:分类器看到非空 parseIssues 就降级为 error。
+  // 旧实现把坏行只计入 badLines 后丢弃,全 malformed 的 transcript 会以「无悬空调用」被判正常完成。
+  if (badLines > 0) sig.parseIssues.push(`${badLines}/${total} 行 JSON 无法解析(数据不完整)`);
+  if (total === 0) sig.parseIssues.push('transcript 为空(0 行,无法判定状态)');
   const edits = [];
   const commands = [];
   const toolCalls = [];
   const todos = [];
+  const receipts = [];
+  // callId → {name, line}:receipt 用 tool_use 的行号作为 lineStart、结果行作为 lineEnd。
+  const callMeta = new Map();
   let prompt = '';
   let narrative = '';
+  let model = '';
   let lastSignalIndex = -1;
   let apiErrorIndex = -1;
 
@@ -149,8 +179,33 @@ const parseWithFieldMap = (text, map = {}) => {
     return cur;
   };
 
-  for (let i = 0; i < records.length; i++) {
-    const rec = records[i];
+  // 工具结果块的完整文本(不可信):字符串原样;数组按 text 拼接;对象序列化兜底。
+  const toolResultText = (block) => {
+    const raw = block && block.content !== undefined ? block.content : (block ? block.output : undefined);
+    if (typeof raw === 'string') return raw;
+    if (Array.isArray(raw)) {
+      const parts = [];
+      for (const c of raw) {
+        if (typeof c === 'string') parts.push(c);
+        else if (c && typeof c === 'object' && typeof c.text === 'string') parts.push(c.text);
+      }
+      return parts.join('\n');
+    }
+    if (raw === undefined || raw === null) return '';
+    try { return JSON.stringify(raw); } catch { return String(raw); }
+  };
+  const receiptStatus = (block, full) => {
+    const s = String((block && block.status) || '').toLowerCase();
+    if (block && block.is_error === true) return 'failed';
+    if (s === 'error' || s === 'failed') return 'failed';
+    if (block && block.is_error === false) return 'succeeded';
+    if (['completed', 'succeeded', 'success', 'ok'].includes(s)) return 'succeeded';
+    if (['running', 'pending', 'in_progress'].includes(s)) return 'unknown';
+    return full ? 'succeeded' : 'unknown';
+  };
+
+  for (let i = 0; i < entries.length; i++) {
+    const { record: rec, line: recordLine } = entries[i];
     // 描述符可以在物化记录里标注 parseIssue(如来源行 JSON 损坏):这是损坏信号,不是内容。
     if (typeof rec.parseIssue === 'string' && rec.parseIssue) sig.parseIssues.push(clip(rec.parseIssue, 200));
     const msg = asMessage(rec, { roleField: m.role, roleMap: m.roleMap || {}, contentPath: m.contentPath });
@@ -187,6 +242,9 @@ const parseWithFieldMap = (text, map = {}) => {
     if (isAssistant) {
       sig.lastRecordKind = 'assistant';
       lastSignalIndex = i;
+      // 来源模型身份:只取 transcript 里 assistant 记录显式声明的模型,最后一条有效值生效。
+      const recModel = readPath(rec, m.modelPath);
+      if (typeof recModel === 'string' && recModel) model = recModel;
       // 完成信号只认**最后一条 assistant** 自己的 stop 原因:早期轮次的 end_turn 不能掩盖后续中断。
       const stopReason = String(readPath(rec, m.stopReasonPath) ?? rec.stop_reason ?? '');
       const completed = ['end_turn', 'completed', 'stop'].includes(stopReason);
@@ -202,6 +260,9 @@ const parseWithFieldMap = (text, map = {}) => {
           const input = b[m.toolInputPath] && typeof b[m.toolInputPath] === 'object' ? b[m.toolInputPath] : {};
           const id = b[m.toolIdPath];
           if (id) sig.pendingToolUse.add(String(id));
+          if (id != null && String(id) && !callMeta.has(String(id))) {
+            callMeta.set(String(id), { name: name || 'unknown', line: recordLine });
+          }
           toolCalls.push({ name: name || '(unknown)', input });
           if (m.writeTools.includes(name)) {
             const fp = m.filePathKeys.map((k) => input[k]).find((v) => typeof v === 'string' && v);
@@ -227,6 +288,22 @@ const parseWithFieldMap = (text, map = {}) => {
           const id = b[m.toolIdPath] ?? b.tool_use_id;
           if (id) sig.pendingToolUse.delete(String(id));
           if (b.is_error === true) hadError = true;
+          // receipt 级证据:编号可能只出现在工具结果里(assistant 文本从未提及)。
+          // 摘要脱敏 + 有界;sha256 覆盖完整不可信内容;行范围引用 transcript 原文。
+          if (id != null && String(id)) {
+            const callId = String(id);
+            const full = toolResultText(b);
+            const meta = callMeta.get(callId);
+            receipts.push({
+              callId,
+              tool: (meta && meta.name) || 'unknown',
+              status: receiptStatus(b, full),
+              excerpt: clip(redactCardSecrets(full), MAX_RECEIPT_EXCERPT_CODE_POINTS),
+              lineStart: meta && Number.isInteger(meta.line) ? meta.line : recordLine,
+              lineEnd: recordLine,
+              sha256: sha256Hex(full),
+            });
+          }
         }
         if (hadError) { sig.anyToolError = true; sig.trailingToolError = true; }
         else sig.trailingToolError = false;
@@ -250,10 +327,13 @@ const parseWithFieldMap = (text, map = {}) => {
     gitBranch: String(first[m.branchField] || ''),
     sessionId: String(first[m.sessionField] || ''),
     agentId: String(first[m.agentField] || ''),
+    model: model || '',
     edits,
     commands,
     toolCalls,
     todos: [...new Set(todos)],
+    // 只保留最近 200 条:长会话里最后发生的工具回执才是接手者最需要的;顺序保持 transcript 顺序。
+    receipts: receipts.slice(-MAX_RECEIPT_ENTRIES),
     narrative,
     recordCount: records.length,
     toolSignals: sig,
@@ -410,6 +490,31 @@ const jsonMetadataProfile = (id, title, { roots, metaFile = 'metadata.json', fie
 });
 
 /* ------------------------------------------------------------------ */
+/* 可选能力字段:旧描述符不需要改形状,注册时统一补齐缺省值             */
+/* ------------------------------------------------------------------ */
+
+// 能力声明是可选的:旧 profile(只有 discover/parse/transcriptless)在注册时得到
+//   { discover:true, export:!transcriptless, liveness:false }
+// —— discover/parse/roots 等行为原样保留,只是把隐含能力显式化。
+// 提供 probeLiveness 但未显式声明 liveness 的适配器按「能力存在」推导为 true;
+// 显式 false 仍然尊重(例如探针存在但当前版本禁用)。
+export const withProfileDefaults = (profile) => {
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile) || !profile.id) return profile;
+  const declared = profile.capabilities && typeof profile.capabilities === 'object' && !Array.isArray(profile.capabilities)
+    ? profile.capabilities
+    : {};
+  const pick = (key, fallback) => (typeof declared[key] === 'boolean' ? declared[key] : fallback);
+  return {
+    ...profile,
+    capabilities: {
+      discover: pick('discover', true),
+      export: pick('export', !profile.transcriptless),
+      liveness: pick('liveness', typeof profile.probeLiveness === 'function'),
+    },
+  };
+};
+
+/* ------------------------------------------------------------------ */
 /* 注册表                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -432,20 +537,41 @@ export { parseWithFieldMap, jsonlMessageProfile, jsonMetadataProfile, readJsonl,
 //   { id, kind: 'jsonl-message', roots?, filePattern?, fieldMap? }   记录型
 //   { id, kind: 'json-metadata',  roots?, metaFile?, fieldMap? }     元数据型
 // 需要更复杂逻辑时,调用方(嵌入 relay 的宿主)可用 _profiles 注入真函数。
+// 声明式 spec 可选的适配器元数据(纯 JSON):version / entrypoint / capabilities。
+// 能力值在 withProfileDefaults 里统一合并缺省;非布尔值按「未声明」处理,保持旧 spec 宽容。
+const specMeta = (spec) => {
+  const meta = {};
+  if (typeof spec.version === 'string' && spec.version) meta.version = spec.version;
+  if (typeof spec.entrypoint === 'string' && spec.entrypoint) meta.entrypoint = spec.entrypoint;
+  if (spec.capabilities && typeof spec.capabilities === 'object' && !Array.isArray(spec.capabilities)) {
+    meta.capabilities = spec.capabilities;
+  }
+  return meta;
+};
+
 export const profileFromSpec = (spec) => {
   if (!spec || typeof spec !== 'object' || !spec.id) return null;
   const roots = Array.isArray(spec.roots) ? spec.roots : (typeof spec.roots === 'string' ? [spec.roots] : []);
   const kind = String(spec.kind || '');
   if (kind === 'jsonl-message' || (!kind && spec.filePattern)) {
-    const pattern = spec.filePattern ? new RegExp(spec.filePattern) : undefined;
+    let pattern;
+    if (spec.filePattern) {
+      // 审计 P-1:manifest 里的正则笔误必须在注册期变成可定位的错误,
+      // 而不是让 SyntaxError 逃到所有 action(连带 scan 报「engine 模块加载失败」)。
+      try { pattern = new RegExp(spec.filePattern); }
+      catch (e) { throw new Error(`profile ${spec.id} 的 filePattern 不是合法正则:${e?.message || e}`); }
+    }
     const base = jsonlMessageProfile(spec.id, spec.title || spec.id, { roots, agentFilePattern: pattern });
     const map = spec.fieldMap || {};
-    return { ...base, parse: (text) => parseWithFieldMap(text, map) };
+    return { ...base, ...specMeta(spec), parse: (text) => parseWithFieldMap(text, map) };
   }
   if (kind === 'json-metadata' || (!kind && spec.metaFile)) {
-    return jsonMetadataProfile(spec.id, spec.title || spec.id, {
-      roots, metaFile: spec.metaFile || 'metadata.json', fieldMap: spec.fieldMap || {},
-    });
+    return {
+      ...jsonMetadataProfile(spec.id, spec.title || spec.id, {
+        roots, metaFile: spec.metaFile || 'metadata.json', fieldMap: spec.fieldMap || {},
+      }),
+      ...specMeta(spec),
+    };
   }
   if (kind === 'sqlite-conversation') {
     // 懒加载:没有配置 SQLite 来源的项目不需要为它付出 import/可用性检查成本。
@@ -456,6 +582,7 @@ export const profileFromSpec = (spec) => {
   return {
     id: spec.id, title: spec.title || spec.id, roots: () => roots,
     transcriptless: true, discover: async () => [], parse: () => null,
+    ...specMeta(spec),
     _unsupportedKind: kind || '(missing)',
   };
 };
@@ -464,22 +591,32 @@ export const profileFromSpec = (spec) => {
 // 异步是为了懒加载可选的 SQLite 描述符;未配置该 kind 的项目不会 import 它。
 export const resolveAllProfiles = async ({ builtin = BUILTIN_PROFILES, specs = [], fns = [] } = {}) => {
   const list = [...builtin];
+  const errors = [];
   const upsert = (p) => {
     if (!p || !p.id) return;
     const i = list.findIndex((x) => x.id === p.id);
     if (i >= 0) list[i] = { ...list[i], ...p }; else list.push(p);
   };
   for (const spec of Array.isArray(specs) ? specs : []) {
-    const p = profileFromSpec(spec);
-    if (p && p.__lazySqlite) {
-      const mod = await import('./rescue-sqlite-profile.mjs');
-      upsert(mod.sqliteConversationProfile(spec));
-    } else {
-      upsert(p);
+    try {
+      const p = profileFromSpec(spec);
+      if (p && p.__lazySqlite) {
+        const mod = await import('./rescue-sqlite-profile.mjs');
+        // sqlite 工厂只负责执行逻辑;spec 声明的适配器元数据(version/entrypoint/capabilities)在这里补回。
+        upsert({ ...mod.sqliteConversationProfile(spec), ...specMeta(spec) });
+      } else {
+        upsert(p);
+      }
+    } catch (e) {
+      // 审计 P-1:单条畸形描述符只跳过自己并记录诊断,不影响其余描述符与只读动作。
+      errors.push({ id: String((spec && spec.id) || ''), error: e?.message || String(e) });
     }
   }
   for (const fn of Array.isArray(fns) ? fns : []) upsert(fn);
-  return list;
+  // 注册即补能力缺省:旧 profile 行为不变,新字段只是显式化。
+  const resolved = list.map(withProfileDefaults);
+  Object.defineProperty(resolved, 'errors', { value: errors, enumerable: false, configurable: true });
+  return resolved;
 };
 
 /* ------------------------------------------------------------------ */
