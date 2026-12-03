@@ -74,11 +74,8 @@ const isoFromTime = (value) => {
 // 只用于 discover 的时间窗过滤,不改变物化文本。
 // 必须取**最后一条**消息(sequence/id 倒序 LIMIT 1):按升序取前 maxRows+1 条在长会话里
 // 得到的是第 N 条消息的时间,可能早于窗口,把最近仍活跃的会话静默过滤出 scan。
-// 审计 I-10:语句由调用方预编译一次并传入,避免每个会话重复 prepare(N+1)。
-const sessionLatestTime = (stmt, cfg, sessionId) => {
-  const row = stmt.get(sessionId);
-  if (!row) return null;
-  const parsed = jsonParse(row.d, {});
+const sessionLatestTime = (data) => {
+  const parsed = jsonParse(data, {});
   const time = parsed.ok && parsed.value && typeof parsed.value === 'object' ? parsed.value.time : null;
   let latest = null;
   for (const v of [time && time.created, time && time.completed, time && time.updated]) {
@@ -286,17 +283,38 @@ const sqliteConversationProfile = (spec) => {
         db = await openReadOnly(dbPath);
         const dbStat = await fsStat(dbPath).catch(() => null);
         const dbMtime = dbStat ? dbStat.mtimeMs : 0;
-        const rows = db.prepare(
-          `SELECT ${qident(cfg.sessionId)}, ${qident(cfg.directory)}, ${qident(cfg.parentId)}, ${qident(cfg.title)} FROM ${qident(cfg.sessionTable)} ORDER BY ${qident(cfg.sessionId)}`,
-        ).all();
-        // 审计 I-10:时间查询预编译一次,且只对 match 通过的会话执行,
-        // 把 N+1 查询限制在真正要返回的候选上。
-        const latestStmt = db.prepare(
-          `SELECT ${qident(cfg.messageData)} AS d FROM ${qident(cfg.messageTable)} WHERE ${qident(cfg.messageSessionId)} = ? ORDER BY ${qident(cfg.messageSequence)} DESC, ${qident(cfg.messageId)} DESC LIMIT 1`,
+        const sessionCols = `s.${qident(cfg.sessionId)} AS sid, s.${qident(cfg.directory)} AS cwd, s.${qident(cfg.parentId)} AS parent, s.${qident(cfg.title)} AS title`;
+        const fromSessions = `FROM ${qident(cfg.sessionTable)} AS s`;
+        const orderSessions = `ORDER BY s.${qident(cfg.sessionId)}`;
+        const messageTable = qident(cfg.messageTable);
+        const messageSession = qident(cfg.messageSessionId);
+        const messageData = qident(cfg.messageData);
+        const orderMessages = `${qident(cfg.messageSequence)} DESC, ${qident(cfg.messageId)} DESC`;
+        let bulk;
+        if (!match) {
+          // 全量发现只扫描一次消息表,按原有顺序选每个会话的最后一条消息。
+          // 用与定向查询绑定参数相同的 String 转换,保留消息列自身的比较规则。
+          db.function('relay_session_id_text', { deterministic: true }, (value) => String(value));
+          try {
+            bulk = db.prepare(`SELECT ${sessionCols}, m.d ${fromSessions}
+              LEFT JOIN (
+                SELECT ${messageSession} AS sid, ${messageData} AS d,
+                  ROW_NUMBER() OVER (PARTITION BY ${messageSession} ORDER BY ${orderMessages}) AS rn
+                FROM ${messageTable}
+              ) AS m ON m.sid = relay_session_id_text(s.${qident(cfg.sessionId)}) AND m.rn = 1
+              ${orderSessions}`);
+          } catch (e) {
+            if (!/near "(?:\(|OVER)": syntax error|no such function: row_number/i.test(e?.message || '')) throw e;
+          }
+        }
+        // 定向发现先做 match,只查选中的会话;不支持窗口函数时沿用同一查询。
+        const latestStmt = bulk ? null : db.prepare(
+          `SELECT ${messageData} AS d FROM ${messageTable} WHERE ${messageSession} = ? ORDER BY ${orderMessages} LIMIT 1`,
         );
+        const rows = (bulk || db.prepare(`SELECT ${sessionCols} ${fromSessions} ${orderSessions}`)).iterate();
         const out = [];
         for (const r of rows) {
-          const sid = String(r[cfg.sessionId]);
+          const sid = String(r.sid);
           // 会话时间优先取 message.data.time.*;没有时间字段时退回库文件 mtime
           // (仍可证明「这个库最近被写过」,且不会让无时间字段的会话凭空消失)。
           const preCandidate = {
@@ -305,16 +323,16 @@ const sqliteConversationProfile = (spec) => {
             source: sid,
             transcriptPath: '',
             agentId: sid,
-            parentSessionId: r[cfg.parentId] ? String(r[cfg.parentId]) : '',
-            cwd: String(r[cfg.directory] || ''),
-            description: String(r[cfg.title] || ''),
+            parentSessionId: r.parent ? String(r.parent) : '',
+            cwd: String(r.cwd || ''),
+            description: String(r.title || ''),
             status: '',
             createdAt: dbMtime ? new Date(dbMtime).toISOString() : '',
             updatedAt: dbMtime ? new Date(dbMtime).toISOString() : '',
             mtimeMs: dbMtime,
           };
           if (match && !match(preCandidate)) continue;
-          const explicitTime = sessionLatestTime(latestStmt, cfg, sid);
+          const explicitTime = sessionLatestTime(bulk ? r.d : latestStmt.get(sid)?.d);
           const latest = explicitTime == null ? dbMtime : explicitTime;
           if (cutoff != null && latest < cutoff) continue;
           const iso = latest ? new Date(latest).toISOString() : '';

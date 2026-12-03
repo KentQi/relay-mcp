@@ -78,6 +78,7 @@ const isLivenessUnsafe = (liveness, sourceStatus) => !!liveness
 // 铁律:失败一律朝 unknown 收口,绝不朝 dead —— 探针缺失/抛错/返回垃圾都不能被当成「已死」。
 // dead 只能来自探针的显式声明。
 export const probeSourceLiveness = async (profile, candidate) => {
+  if (profile?.capabilities?.liveness === false) return { state: 'unknown', evidence: [] };
   if (!profile || typeof profile.probeLiveness !== 'function') {
     return { state: 'unknown', evidence: ['该来源格式没有 liveness 探针'] };
   }
@@ -151,18 +152,14 @@ const processAlive = (pid) => {
 };
 const dispatchStaleReason = (d, mtimeMs) => {
   if (!d || d.status !== 'running') return '';
+  // worker 在发布子进程 PID 前和子进程退出后都可能仍在写派发状态。
+  if (processAlive(d.workerPid)) return '';
   if (d.pid == null) {
     return Number.isFinite(mtimeMs) && (Date.now() - mtimeMs) > DISPATCH_PLACEHOLDER_GRACE_MS
       ? 'running 占位超过宽限期仍未发布 pid'
       : '';
   }
-  if (!processAlive(d.pid)) {
-    // 子进程已退出,但 worker 可能仍在收尾窗口(或被孙进程拖住的 settle 期):它还会写终态。
-    // 此时判 stale 会放行第二个 worker,与旧 worker 竞争同一个 dispatch.json(审计 I-4)。
-    // 只有 worker 也已消失才判 stale;旧格式没有 workerPid,维持原判定。
-    if (d.workerPid != null && processAlive(d.workerPid)) return '';
-    return `worker 发布的 pid ${d.pid} 已不存在`;
-  }
+  if (!processAlive(d.pid)) return `worker 发布的 pid ${d.pid} 已不存在`;
   // worker 自己已死但子进程仍活:不判 stale(副作用可能仍在执行);子进程退出后由上面的 pid 探活接管。
   return '';
 };
@@ -753,14 +750,8 @@ const describeCandidate = async (cand, { controlRoot, maxBytes, cfgProfiles }) =
   //   unknown → 只报告并禁止自动派发(不得当成 dead);
   //   dead    → 保留原有分类,探针证据作为附注。
   // 探针存在时一律询问(不按 status 预筛):过期的 failed 元数据可能掩盖仍在运行的来源。
-  // 但描述符显式声明 capabilities.liveness=false(例如探针在该版本已知误报)时必须尊重,
-  // 否则一个被禁用/误报的探针会永久阻止 capture(审计 I-6)。
-  const livenessEnabled = profile
-    ? (profile.capabilities && typeof profile.capabilities.liveness === 'boolean'
-      ? profile.capabilities.liveness
-      : typeof profile.probeLiveness === 'function')
-    : false;
-  base.liveness = livenessEnabled && typeof profile.probeLiveness === 'function'
+  // 共享入口统一执行 capabilities.liveness=false 门禁。
+  base.liveness = typeof profile?.probeLiveness === 'function'
     ? await probeSourceLiveness(profile, cand)
     : { state: 'unknown', evidence: [] };
   base.autoDispatch = true;
@@ -864,11 +855,11 @@ const snapshotWorktree = async (executionRoot, controlRoot, id, { sensitiveSkipp
   for (const raw of changedFiles) {
     const abs = path.resolve(executionRoot, raw);
     if (!isInside(path.resolve(executionRoot), abs)) continue;
-    const st = await fsStat(abs).catch(() => null);
-    if (!st) {
-      // 已删除/重命名旧路径没有待写入内容:git add -A 不会把不存在的内容带进对象库,
-      // 跳过它是安全的;其余无法证明「不存在所以无内容」的 stat 失败仍 fail-closed(审计 I-5)。
-      if (expectedMissing.has(raw)) continue;
+    let st;
+    try { st = await fsStat(abs); }
+    catch (e) {
+      // 只跳过确实不存在的删除/重命名旧路径;其他读取错误保持 fail-closed。
+      if (expectedMissing.has(raw) && (e?.code === 'ENOENT' || e?.code === 'ENOTDIR')) continue;
       return { ref: '', excluded, note: `拒绝生成快照:无法读取变更文件 ${JSON.stringify(raw)} 的状态(可能含未扫描内容)` };
     }
     if (!st.isFile()) {
@@ -908,6 +899,16 @@ const snapshotWorktree = async (executionRoot, controlRoot, id, { sensitiveSkipp
     const tree = wt.stdout.trim();
     const baseTree = (await gitRun(executionRoot, 'rev-parse', `${headSha}^{tree}`)).stdout.trim();
     if (tree === baseTree) return { ref: '', note: '工作区无未提交改动,无需快照', excluded };
+    // 扫描预算只统计工作区内容。完整 diff 也含 HEAD 中删除/替换的旧内容,单独估算。
+    let baseBytes = 0;
+    if (changedFiles.length) {
+      const baseSizes = await gitRun(executionRoot, '--literal-pathspecs', 'ls-tree', '-rlz', headSha, '--', ...new Set(changedFiles));
+      if (!baseSizes.ok) return { ref: '', excluded, note: `快照 diff 无法读取基线文件大小:${baseSizes.stderr.slice(0, 200)}` };
+      for (const entry of baseSizes.stdout.split('\u0000')) {
+        const size = entry.match(/^\d+ blob [0-9a-f]+ +([0-9]+)\t/)?.[1];
+        if (size) baseBytes += Number(size);
+      }
+    }
     const msg = `relay rescue snapshot ${id} @ ${stamp()}`;
     // #8(审计):CI/容器常无 user.name/email,commit-tree 会 fatal;复用仓库统一的身份兜底。
     const idArgs = await gitIdentityArgs(executionRoot);
@@ -922,9 +923,8 @@ const snapshotWorktree = async (executionRoot, controlRoot, id, { sensitiveSkipp
     // 快照 commit 本身已不可变,但 diff 摘要让接手者在不解包 git 对象的前提下核对现场。
     const diffRes = await gitRun(executionRoot, 'diff', '--no-color', headSha, commit, {
       __gitOpts: true,
-      // diff 文本(删除+新增双份)可以远大于内容本身;按内容预算×4 放宽采集上限,
-      // 否则 8MiB 预算内的全量重写会因默认 10MB maxBuffer 被误杀(审计 I-7)。
-      maxBuffer: Math.max(10 * 1024 * 1024, Math.floor(maxSnapshotBytes * 4) + 1024 * 1024),
+      // diff 文本含行前缀和文件头,为旧文件及工作区扫描预算预留输出空间。
+      maxBuffer: Math.max(10 * 1024 * 1024, Math.floor((baseBytes + maxSnapshotBytes) * 4) + 1024 * 1024),
     });
     if (!diffRes.ok) {
       // 没有内容摘要的快照不能登记;已创建的对象/ref 一并清理,避免留下无法核对的孤儿 ref。
@@ -2535,10 +2535,19 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
     let pendingStateRaw = '';
     let staleExportInvalidated = false;
     let rollbackCard = null;
+    const priorTakeover = state.takeover?.model === model ? state.takeover : null;
+    const priorReceiver = loadedCard?.card.receiver;
+    let persistedReceiverVersion = receiverVersion || null;
+    if (!persistedReceiverVersion && receiver && priorTakeover?.receiver === receiver.id) {
+      persistedReceiverVersion = priorTakeover.receiverVersion || null;
+      // 旧版重试可能已经清掉 state 中的版本。只从同一接手身份的已校验卡片恢复。
+      if (!persistedReceiverVersion && priorReceiver?.profile === receiver.id && priorReceiver.model === model
+        && priorReceiver.version !== 'unknown') persistedReceiverVersion = priorReceiver.version || null;
+    }
+    dispatchMeta.receiverVersion = persistedReceiverVersion;
     if (loadedCard) {
       const oldCardRaw = loadedCard.raw;
       const oldCardPath = loadedCard.cardPath;
-      const priorReceiver = loadedCard.card.receiver;
       // 幂等重取(同 model)且本次未指定 receiver:保留上一次的接手身份,不降级成 manual。
       // 否则卡片与 state.takeover 会关于「谁接的手」永久不一致,重导出的 handoff.json 也会
       // 把一次 receiver 派发写成 manual(审计 I-1)。
@@ -2549,7 +2558,7 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
       const handoffMode = receiver
         ? (receiverMode || requestedMode || 'fresh')
         : (keepPriorIdentity ? String(priorReceiver.mode || 'fresh') : 'manual');
-      let receiverVersionOnCard = receiverVersion || '';
+      let receiverVersionOnCard = persistedReceiverVersion || '';
       if (!receiverVersionOnCard && receiver && sameHarnessPrior) {
         receiverVersionOnCard = String(priorReceiver.version || '');
       }
@@ -2599,11 +2608,10 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
       // 明确失效而不是留下一个指向旧 model/receiver 的 stale handoff(需要时重跑 export)。
       staleExportInvalidated = !!state.export
         || existsSync(path.join(rescueDir(controlRoot, id), HANDOFF_NAME));
-      // 两阶段锚点(审计 I-2):先写「待提交锚点」(保留旧 cardSha256),再写卡片,
-      // 最后在 state 里提交新 cardSha256。任何一步崩溃,读方都能用旧锚点或 pending 锚点
-      // 复核卡片字节,不会留下「卡片新字节 / 锚点旧哈希」的永久失配。
+      // 锁内刚复核的磁盘字节可能只匹配上次中断留下的 pending。把它提升为正式锚点,
+      // 再记录下一份卡片的 pending,保证重试在换卡前再次中断时仍能读取旧字节。
       const statePath = path.join(rescueDir(controlRoot, id), STATE_NAME);
-      pendingStateRaw = `${JSON.stringify({ ...state, cardPendingSha256: updatedCardSha }, null, 2)}\n`;
+      pendingStateRaw = `${JSON.stringify({ ...state, cardSha256: sha256Hex(oldCardRaw), cardPendingSha256: updatedCardSha }, null, 2)}\n`;
       try {
         await writeFileAtomic(statePath, pendingStateRaw, {
           label: '接力单 state.json(卡片锚点预写)',
@@ -2649,14 +2657,12 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
         // 幂等重取时保留上一次派发身份(receiver/dispatchId),避免第二次 takeover 把证据抹掉。
         // 但换了 model 的新接管不能继承旧身份:否则 B 手动接管后,state.takeover 会把 A 的
         // receiver/dispatchId/mode/sourceLiveness 误记到 B 名下(误归属)。
-        ...(state.takeover && typeof state.takeover === 'object' && state.takeover.model === model
-          ? state.takeover
-          : {}),
+        ...priorTakeover,
         model,
         at: nowIso(),
         task: newTask,
         token: lock.token,
-        ...(receiver ? { receiver: receiver.id, receiverVersion: receiverVersion || null } : {}),
+        ...(receiver ? { receiver: receiver.id, receiverVersion: persistedReceiverVersion } : {}),
         ...(willDispatch
           ? { dispatchId: dispatchMeta.dispatchId, mode: dispatchMeta.mode, sourceLiveness: dispatchMeta.sourceLiveness }
           : {}),
@@ -3171,6 +3177,7 @@ export const relayRescue = async (args = {}) => {
     cfg: { ...cfg, rescue: { ...cfg.rescue }, profiles: cfg.profiles },
     args,
     ctxProfiles: cfg.profiles,
+    profileErrors: cfg.profiles.errors,
     ctxReceivers: receivers,
   };
   switch (action) {
