@@ -2537,12 +2537,21 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
     let rollbackCard = null;
     const priorTakeover = state.takeover?.model === model ? state.takeover : null;
     const priorReceiver = loadedCard?.card.receiver;
+    // 与卡片继承同口径(同 harness 即可,不要求同一 receiver id):卡片会从同一接手方的
+    // 已校验卡片继承版本;state 若只在 receiver id 完全相同时才继承,换 receiver(同 harness)
+    // 重试就会出现「卡片记 1.0、state 记 null」的分歧。
+    const sameHarnessPrior = !!(receiver && priorReceiver && priorReceiver.harness === receiver.harness);
     let persistedReceiverVersion = receiverVersion || null;
-    if (!persistedReceiverVersion && receiver && priorTakeover?.receiver === receiver.id) {
-      persistedReceiverVersion = priorTakeover.receiverVersion || null;
-      // 旧版重试可能已经清掉 state 中的版本。只从同一接手身份的已校验卡片恢复。
-      if (!persistedReceiverVersion && priorReceiver?.profile === receiver.id && priorReceiver.model === model
-        && priorReceiver.version !== 'unknown') persistedReceiverVersion = priorReceiver.version || null;
+    if (!persistedReceiverVersion && receiver) {
+      if (priorTakeover?.receiver === receiver.id) {
+        persistedReceiverVersion = priorTakeover.receiverVersion || null;
+      }
+      // 旧版重试可能已经清掉 state 中的版本:从同一接手方(同 model/同 harness)的
+      // 已校验卡片恢复,跳过占位值 unknown。
+      if (!persistedReceiverVersion && sameHarnessPrior && priorReceiver.model === model) {
+        const cardVersion = String(priorReceiver.version || '');
+        if (cardVersion && cardVersion !== 'unknown') persistedReceiverVersion = cardVersion;
+      }
     }
     dispatchMeta.receiverVersion = persistedReceiverVersion;
     if (loadedCard) {
@@ -2554,15 +2563,11 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
       const keepPriorIdentity = !receiver
         && !!(state.takeover && state.takeover.model === model)
         && !!(priorReceiver && priorReceiver.harness && priorReceiver.harness !== 'manual');
-      const sameHarnessPrior = !!(receiver && priorReceiver && priorReceiver.harness === receiver.harness);
       const handoffMode = receiver
         ? (receiverMode || requestedMode || 'fresh')
         : (keepPriorIdentity ? String(priorReceiver.mode || 'fresh') : 'manual');
-      let receiverVersionOnCard = persistedReceiverVersion || '';
-      if (!receiverVersionOnCard && receiver && sameHarnessPrior) {
-        receiverVersionOnCard = String(priorReceiver.version || '');
-      }
-      if (!receiverVersionOnCard) receiverVersionOnCard = 'unknown';
+      // 卡片与 state 使用同一个已解析版本,保证两者永不漂移。
+      const receiverVersionOnCard = persistedReceiverVersion || 'unknown';
       // 账户别名遵循「known/supplied 才记录」,但不能因为本次没传就抹掉已记录值:
       // 同一接手方(未换 harness)或幂等重取时继承卡片上的别名(审计 I-1)。
       const priorAlias = (sameHarnessPrior || keepPriorIdentity) ? String(priorReceiver.accountAlias || '') : '';
