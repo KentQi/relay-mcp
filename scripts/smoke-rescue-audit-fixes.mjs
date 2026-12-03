@@ -208,6 +208,12 @@ await fixture('dispatch', async ({ rescue, configure, capture }) => {
   const repaired = await rescue({ ...args, receiver: receiver.id });
   ok(!repaired.isError && json(statePath).takeover.receiverVersion === '1.0',
     'I-1:同接手方从已校验卡片补回旧状态缺失的版本');
+  // 换 receiver id、同 harness、省略版本:卡片与 state 必须继承同一版本(复验残留口径)。
+  configure({ receivers: [receiver, { ...receiver, id: 'fixture-b', harness: 'fixture' }] });
+  const switched = await rescue({ ...args, receiver: 'fixture-b' });
+  ok(!switched.isError && json(statePath).takeover.receiverVersion === '1.0'
+    && json(path.join(dir, 'card.json')).receiver.version === '1.0',
+    'I-1:换 receiver(同 harness)省略版本时卡片与 state 继承同一版本');
   const aged = new Date(Date.now() - 180000);
   writeJson(dispatchPath, { status: 'running', pid: null, workerPid: process.pid, startedAt: aged.toISOString() });
   utimesSync(dispatchPath, aged, aged);
