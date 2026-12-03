@@ -1,5 +1,7 @@
 ---
 title: 跨 Harness 子代理接力能力矩阵 v1.0
+version: "1.0"
+created: 2026-12-02
 status: 能力基线（2026-12-02；relay 侧合成实测；真实 harness 待验证；机器校验通过）
 ---
 

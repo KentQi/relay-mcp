@@ -156,3 +156,31 @@ status: 已完成(15 项发现待人工裁决)
 ## 6. 变更记录
 
 - 2026-12-03 v1.0:首版;审计范围 `main...relay/T087`(PR #13),15 项入选 + 38 项全候选裁决落盘。
+
+## 7. 修复记录(2026-12-03,15 项全部修复)
+
+| 发现 | 修复方式 | 位置 |
+|---|---|---|
+| I-1 身份降级 | 同 model 幂等重取且未指定 receiver 时保留上一次身份;accountAlias/entrypoint 按 priorReceiver 继承;空串视为未提供,回退卡片已记录别名 | `src/engines/rescue.mjs`、`src/engines/rescue-receiver.mjs` |
+| I-2 锚点非原子 | 两阶段锚点:先写 `cardPendingSha256` → 写卡片 → 提交 `cardSha256`;读方接受任一锚点;卡片写失败回滚预写锚点 | `src/engines/rescue.mjs` |
+| I-3 注册表全灭 | 注册表逐条隔离(错误收集到非枚举 `errors`);目标 receiver 非法时回传该条目诊断,其余条目不影响接管 | `src/engines/rescue-receiver.mjs`、`src/engines/rescue.mjs` |
+| I-4 派发竞态 | 判活纳入 `workerPid`(子进程死、worker 活 → 不判 stale);worker 终态写入按 `startedAt` 所有权围栏;新增混合 pid 回归用例 | `src/engines/rescue.mjs`、`src/engines/rescue-launch-worker.mjs`、`scripts/smoke-rescue-baseline.mjs` |
+| I-5 删除文件阻断快照 | 按 porcelain XY 识别删除/重命名旧路径,`expectedMissing` 跳过内容扫描;其余 stat 失败保持 fail-closed | `src/engines/rescue.mjs` |
+| I-6 能力声明失效 | `capabilities.liveness=false` 不探针;`discover=false` 不扫描且 scan 输出说明;`export=false`(仅非 transcriptless)不落副本并写入卡片警告 | `src/engines/rescue.mjs` |
+| I-7 diff 预算 | `gitRun` 支持 `opts.maxBuffer`;快照 diff 按内容预算×4 放宽 | `src/util.mjs`、`src/engines/rescue.mjs` |
+| I-8 CONTRACT 失真 | 改写 :503 为「改写卡片 + 重锚 + 两阶段提交 + handoff.json 失效」 | `docs-design/CONTRACT.md` |
+| I-9 SQLite 量纲 | `toEpochMs`:数值 <1e12 视为秒,统一按毫秒解释 | `src/engines/rescue-sqlite-profile.mjs` |
+| I-10 N+1 查询 | 语句只 prepare 一次;`match` 过滤前移到逐会话时间查询之前 | `src/engines/rescue-sqlite-profile.mjs` |
+| I-11 分类顺序 | `pendingToolUse` 先于 `parseIssues`;坏行作为附加证据保留 | `src/engines/rescue.mjs` |
+| P-1 正则笔误 | `filePattern` 注册期 try/catch;描述符逐条隔离,scan 输出被跳过的声明 | `src/engines/rescue-profiles.mjs`、`src/engines/rescue.mjs` |
+| P-2 时间兜底 | 元数据物化缺时间字段回退固定 `EPOCH_ISO`(同 SQLite 孪生口径) | `src/engines/rescue.mjs` |
+| N-1 读侧路径 | `state.id`/`previousId` 拼路径前过 `isSafeId`;`state.id` 与目录名不一致判 corrupt | `src/engines/rescue.mjs` |
+| N-2 文档头 | 三份文档补 `version`/`created`;plan 状态改为已实现 | `docs/04-test/14-*`、`docs/superpowers/specs/02-*`、`docs/superpowers/plans/2026-12-02-*` |
+
+附带环境性修复:`relay_init` 的 bare 探测改为 `-c safe.bareRepository=all` 的只读询问——新版 git 的 `safe.bareRepository=explicit` 会让探测 128 退出,原实现会把 bare 仓库误判为普通目录并继续写骨架(`src/engines/bootstrap.mjs`)。
+
+验证:`npm test` 41 套全绿(EXIT 0,含新增 `scripts/smoke-rescue-audit-fixes.mjs` 9 条断言、baseline 混合 pid 用例、profile-contract 同步异步/隔离语义);修复期间每项均先读码定位再改,无回退既有行为(元数据来源的物化副本保留,由 transcriptless 分支显式保证)。
+
+## 8. 变更记录(修订)
+
+- 2026-12-03 v1.1:追加 §7 修复记录;15 项发现全部修复并经全量测试验证。

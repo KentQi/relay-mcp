@@ -173,7 +173,8 @@ export const gitRun = async (root, ...rest) => {
       ['-C', root, ...args],
       {
         timeout: 8000,
-        maxBuffer: 10 * 1024 * 1024,
+        // 调用方可以按内容预算放宽采集上限(抢救快照的完整 diff 可远大于默认 10MB,审计 I-7)。
+        maxBuffer: (opts && Number.isFinite(opts.maxBuffer) && opts.maxBuffer > 0) ? opts.maxBuffer : 10 * 1024 * 1024,
         encoding: 'utf8',
         ...(opts && opts.env ? { env: { ...process.env, ...opts.env } } : {}),
       },

@@ -554,7 +554,13 @@ export const profileFromSpec = (spec) => {
   const roots = Array.isArray(spec.roots) ? spec.roots : (typeof spec.roots === 'string' ? [spec.roots] : []);
   const kind = String(spec.kind || '');
   if (kind === 'jsonl-message' || (!kind && spec.filePattern)) {
-    const pattern = spec.filePattern ? new RegExp(spec.filePattern) : undefined;
+    let pattern;
+    if (spec.filePattern) {
+      // 审计 P-1:manifest 里的正则笔误必须在注册期变成可定位的错误,
+      // 而不是让 SyntaxError 逃到所有 action(连带 scan 报「engine 模块加载失败」)。
+      try { pattern = new RegExp(spec.filePattern); }
+      catch (e) { throw new Error(`profile ${spec.id} 的 filePattern 不是合法正则:${e?.message || e}`); }
+    }
     const base = jsonlMessageProfile(spec.id, spec.title || spec.id, { roots, agentFilePattern: pattern });
     const map = spec.fieldMap || {};
     return { ...base, ...specMeta(spec), parse: (text) => parseWithFieldMap(text, map) };
@@ -585,24 +591,32 @@ export const profileFromSpec = (spec) => {
 // 异步是为了懒加载可选的 SQLite 描述符;未配置该 kind 的项目不会 import 它。
 export const resolveAllProfiles = async ({ builtin = BUILTIN_PROFILES, specs = [], fns = [] } = {}) => {
   const list = [...builtin];
+  const errors = [];
   const upsert = (p) => {
     if (!p || !p.id) return;
     const i = list.findIndex((x) => x.id === p.id);
     if (i >= 0) list[i] = { ...list[i], ...p }; else list.push(p);
   };
   for (const spec of Array.isArray(specs) ? specs : []) {
-    const p = profileFromSpec(spec);
-    if (p && p.__lazySqlite) {
-      const mod = await import('./rescue-sqlite-profile.mjs');
-      // sqlite 工厂只负责执行逻辑;spec 声明的适配器元数据(version/entrypoint/capabilities)在这里补回。
-      upsert({ ...mod.sqliteConversationProfile(spec), ...specMeta(spec) });
-    } else {
-      upsert(p);
+    try {
+      const p = profileFromSpec(spec);
+      if (p && p.__lazySqlite) {
+        const mod = await import('./rescue-sqlite-profile.mjs');
+        // sqlite 工厂只负责执行逻辑;spec 声明的适配器元数据(version/entrypoint/capabilities)在这里补回。
+        upsert({ ...mod.sqliteConversationProfile(spec), ...specMeta(spec) });
+      } else {
+        upsert(p);
+      }
+    } catch (e) {
+      // 审计 P-1:单条畸形描述符只跳过自己并记录诊断,不影响其余描述符与只读动作。
+      errors.push({ id: String((spec && spec.id) || ''), error: e?.message || String(e) });
     }
   }
   for (const fn of Array.isArray(fns) ? fns : []) upsert(fn);
   // 注册即补能力缺省:旧 profile 行为不变,新字段只是显式化。
-  return list.map(withProfileDefaults);
+  const resolved = list.map(withProfileDefaults);
+  Object.defineProperty(resolved, 'errors', { value: errors, enumerable: false, configurable: true });
+  return resolved;
 };
 
 /* ------------------------------------------------------------------ */

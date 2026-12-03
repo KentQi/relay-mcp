@@ -297,8 +297,8 @@ const main = async () => {
       ok(decl.capabilities.validateCard === true && decl.capabilities.buildInvocation === true && decl.capabilities.nativeResume === false,
         '声明式 receiver 缺省 capabilities={validateCard:true, buildInvocation:true, nativeResume:false}',
         JSON.stringify(decl.capabilities));
-      ok(validateCardWithReceiver(decl, card).ok === true, '声明式 receiver 的通用校验接受合法卡片');
-      ok(validateCardWithReceiver(decl, { ...card, schemaVersion: 1 }).ok === false,
+      ok((await validateCardWithReceiver(decl, card)).ok === true, '声明式 receiver 的通用校验接受合法卡片');
+      ok((await validateCardWithReceiver(decl, { ...card, schemaVersion: 1 })).ok === false,
         '声明式 receiver 的通用校验拒绝非法卡片');
       const declInv = await buildReceiverInvocation({
         receiver: decl,
@@ -321,8 +321,10 @@ const main = async () => {
         ['孤立右花括号', [{ id: 'bad-brace-r', versions: ['1.0'], command: 'echo', args: ['cardPath}}'] }], /花括号/],
       ];
       for (const [label, specs, pattern] of rejectCases) {
-        const r = await tryCall(() => resolveReceiverProfiles({ specs }));
-        ok(r.threw && pattern.test(r.message), `spec 拒绝:${label}`, r.message);
+        // 审计 I-3:注册表逐条隔离——畸形 spec 不再抛错,而是跳过并记入 errors。
+        const list = await resolveReceiverProfiles({ specs });
+        const errs = list.errors || [];
+        ok(errs.length === 1 && pattern.test(errs[0].error), `spec 拒绝:${label}`, JSON.stringify(errs));
       }
       const fnRejectCases = [
         ['fns 含 null', [null], /对象|object/],
@@ -330,8 +332,9 @@ const main = async () => {
         ['注入 receiver 声明能力但无实现', [{ id: 'bad-fn2', versions: ['1.0'], capabilities: { buildInvocation: true } }], /buildInvocation/],
       ];
       for (const [label, fns, pattern] of fnRejectCases) {
-        const r = await tryCall(() => resolveReceiverProfiles({ fns }));
-        ok(r.threw && pattern.test(r.message), `注入拒绝:${label}`, r.message);
+        const list = await resolveReceiverProfiles({ fns });
+        const errs = list.errors || [];
+        ok(errs.length === 1 && pattern.test(errs[0].error), `注入拒绝:${label}`, JSON.stringify(errs));
       }
     }
 
@@ -340,12 +343,12 @@ const main = async () => {
     /* ------------------------------------------------------------------ */
     {
       const [rx] = await resolveReceiverProfiles({ fns: [fixtureReceiver] });
-      const good = validateCardWithReceiver(rx, card);
+      const good = await validateCardWithReceiver(rx, card);
       ok(good.ok === true && good.errors.length === 0, 'fixture receiver 接受合法卡片', JSON.stringify(good.errors));
-      const badSource = validateCardWithReceiver(rx, { ...card, source: { ...card.source, harness: 'other-harness' } });
+      const badSource = await validateCardWithReceiver(rx, { ...card, source: { ...card.source, harness: 'other-harness' } });
       ok(badSource.ok === false && badSource.errors.some((e) => e.includes('source.harness')),
         'fixture receiver 拒绝来源不匹配的卡片', JSON.stringify(badSource.errors));
-      const badSchema = validateCardWithReceiver(rx, { ...card, schemaVersion: 1 });
+      const badSchema = await validateCardWithReceiver(rx, { ...card, schemaVersion: 1 });
       ok(badSchema.ok === false, 'fixture receiver 拒绝 schemaVersion 1');
 
       const observeOnly = {
@@ -353,7 +356,7 @@ const main = async () => {
         capabilities: { validateCard: false, buildInvocation: false, nativeResume: false },
       };
       const [oo] = await resolveReceiverProfiles({ fns: [observeOnly] });
-      const noValidate = validateCardWithReceiver(oo, card);
+      const noValidate = await validateCardWithReceiver(oo, card);
       ok(noValidate.ok === false && noValidate.errors[0].includes('cannot validate cards'),
         '缺少 validateCard 能力 → 明确诊断', JSON.stringify(noValidate.errors));
     }

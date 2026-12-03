@@ -55,30 +55,34 @@ const jsonParse = (text, fallback = null) => {
 
 // 物化时间戳必须确定性:缺失 time 时旧实现用 Date.now() 兜底,同一会话每次 capture
 // 都会物化出不同文本 → 哈希变化 → 生成新接力单(幂等重试失效)。固定回退到 epoch。
-const isoFromTime = (value) => {
-  if (typeof value === 'number' && Number.isFinite(value)) return new Date(value).toISOString();
+// 时间戳量纲必须显式归一(审计 I-9):宿主库可能存 epoch 秒(10 位)或毫秒(13 位)。
+// 数值小于 1e12 一律按秒解释(1e12 ms ≈ 2001-09,代理会话不会早于它)。
+const toEpochMs = (value) => {
+  if (typeof value === 'number' && Number.isFinite(value)) return value < 1e12 ? value * 1000 : value;
   if (typeof value === 'string' && value) {
     const ms = Date.parse(value);
-    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+    if (Number.isFinite(ms)) return ms;
   }
-  return new Date(0).toISOString();
+  return NaN;
+};
+const isoFromTime = (value) => {
+  const ms = toEpochMs(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : new Date(0).toISOString();
 };
 
 // 从 message.data 的 time.created/completed 里取会话最近时间;取不到返回 null。
 // 只用于 discover 的时间窗过滤,不改变物化文本。
 // 必须取**最后一条**消息(sequence/id 倒序 LIMIT 1):按升序取前 maxRows+1 条在长会话里
 // 得到的是第 N 条消息的时间,可能早于窗口,把最近仍活跃的会话静默过滤出 scan。
-const sessionLatestTime = (db, cfg, sessionId) => {
-  const row = db.prepare(
-    `SELECT ${qident(cfg.messageData)} AS d FROM ${qident(cfg.messageTable)} WHERE ${qident(cfg.messageSessionId)} = ? ORDER BY ${qident(cfg.messageSequence)} DESC, ${qident(cfg.messageId)} DESC LIMIT 1`,
-  ).get(sessionId);
+// 审计 I-10:语句由调用方预编译一次并传入,避免每个会话重复 prepare(N+1)。
+const sessionLatestTime = (stmt, cfg, sessionId) => {
+  const row = stmt.get(sessionId);
   if (!row) return null;
   const parsed = jsonParse(row.d, {});
   const time = parsed.ok && parsed.value && typeof parsed.value === 'object' ? parsed.value.time : null;
   let latest = null;
   for (const v of [time && time.created, time && time.completed, time && time.updated]) {
-    const ms = typeof v === 'number' && Number.isFinite(v) ? v
-      : (typeof v === 'string' && v ? Date.parse(v) : NaN);
+    const ms = toEpochMs(v);
     if (Number.isFinite(ms) && (latest == null || ms > latest)) latest = ms;
   }
   return latest;
@@ -285,16 +289,17 @@ const sqliteConversationProfile = (spec) => {
         const rows = db.prepare(
           `SELECT ${qident(cfg.sessionId)}, ${qident(cfg.directory)}, ${qident(cfg.parentId)}, ${qident(cfg.title)} FROM ${qident(cfg.sessionTable)} ORDER BY ${qident(cfg.sessionId)}`,
         ).all();
+        // 审计 I-10:时间查询预编译一次,且只对 match 通过的会话执行,
+        // 把 N+1 查询限制在真正要返回的候选上。
+        const latestStmt = db.prepare(
+          `SELECT ${qident(cfg.messageData)} AS d FROM ${qident(cfg.messageTable)} WHERE ${qident(cfg.messageSessionId)} = ? ORDER BY ${qident(cfg.messageSequence)} DESC, ${qident(cfg.messageId)} DESC LIMIT 1`,
+        );
         const out = [];
         for (const r of rows) {
           const sid = String(r[cfg.sessionId]);
           // 会话时间优先取 message.data.time.*;没有时间字段时退回库文件 mtime
           // (仍可证明「这个库最近被写过」,且不会让无时间字段的会话凭空消失)。
-          const explicitTime = sessionLatestTime(db, cfg, sid);
-          const latest = explicitTime == null ? dbMtime : explicitTime;
-          if (cutoff != null && latest < cutoff) continue;
-          const iso = latest ? new Date(latest).toISOString() : '';
-          const candidate = {
+          const preCandidate = {
             profile: spec.id,
             sourcePath: dbPath,
             source: sid,
@@ -304,12 +309,16 @@ const sqliteConversationProfile = (spec) => {
             cwd: String(r[cfg.directory] || ''),
             description: String(r[cfg.title] || ''),
             status: '',
-            createdAt: iso,
-            updatedAt: iso,
-            mtimeMs: latest,
+            createdAt: dbMtime ? new Date(dbMtime).toISOString() : '',
+            updatedAt: dbMtime ? new Date(dbMtime).toISOString() : '',
+            mtimeMs: dbMtime,
           };
-          if (match && !match(candidate)) continue;
-          out.push(candidate);
+          if (match && !match(preCandidate)) continue;
+          const explicitTime = sessionLatestTime(latestStmt, cfg, sid);
+          const latest = explicitTime == null ? dbMtime : explicitTime;
+          if (cutoff != null && latest < cutoff) continue;
+          const iso = latest ? new Date(latest).toISOString() : '';
+          out.push({ ...preCandidate, createdAt: iso, updatedAt: iso, mtimeMs: latest });
           if (out.length >= limit) break;
         }
         return out;

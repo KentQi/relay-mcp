@@ -24,7 +24,18 @@ const dispatchMeta = cfg.dispatch && typeof cfg.dispatch === 'object' && !Array.
   ? cfg.dispatch
   : {};
 
+// 审计 I-4:终态/running 落盘前确认 dispatch.json 仍属于本次派发。同卡重派发会在占位里
+// 写入新的 startedAt;旧 worker 晚到的写入不得覆盖新派发的身份。
+const ownedByThisRun = () => {
+  let cur;
+  try { cur = JSON.parse(readFileSync(statePath, 'utf8')); } catch { return true; }
+  if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return true;
+  if (cur.startedAt && state.startedAt && cur.startedAt !== state.startedAt) return false;
+  return true;
+};
+
 const atomicWriteState = () => {
+  if (!ownedByThisRun()) return;
   const tmp = path.join(cfg.cardDir, `.dispatch-write-${process.pid}-${Date.now()}`);
   const fd = openSync(tmp, 'wx', 0o600);
   try {

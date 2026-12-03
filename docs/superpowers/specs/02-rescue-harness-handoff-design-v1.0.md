@@ -1,5 +1,7 @@
 ---
 title: 跨 Harness 子代理接力设计基线 v1.0
+version: "1.0"
+created: 2026-12-02
 status: 已实现（合成实验室通过；真实 harness 待验证）
 ---
 

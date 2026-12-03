@@ -433,6 +433,22 @@ try {
     const rep = cli(repo, 'relay_rescue', { action: 'report', id, model: 'dl-taker', summary: '活 pid 仍在跑', confirm: true });
     ok(rep.status === 1 && /运行|running|完成/.test(out(rep)), '活 pid 的 running 仍阻塞 report', out(rep).slice(0, 600));
   }
+  {
+    // 审计 I-4:子进程已退出、但 worker 仍活着(收尾窗口)→ 不得判 stale,report 必须继续阻塞,
+    // 否则会放行第二次派发并与旧 worker 竞争同一个 dispatch.json。
+    const repo = freshRepo('dispatch-worker-live');
+    const src = jsonlSource('dispatch-worker-live', 'p1', 'sess-dw', 'dw-a', pendingRecords(repo, 'dw-a', 'sess-dw'));
+    ok(capturePending(repo, src.root, 'dw-a').status === 0, 'worker 存活夹具 capture', '');
+    const id = idsOf(repo)[0];
+    ok(cli(repo, 'relay_rescue', { action: 'takeover', id, model: 'dw-taker', confirm: true, acceptance: TAKEOVER_ACCEPTANCE }).status === 0,
+      'worker 存活夹具 takeover', '');
+    writeJson(path.join(cardDir(repo, id), 'dispatch.json'), {
+      status: 'running', pid: 999999, workerPid: process.pid, cwd: repo,
+      startedAt: new Date().toISOString(), finishedAt: '', exitCode: null, signal: null, error: '', outputBytes: 0,
+    });
+    const rep = cli(repo, 'relay_rescue', { action: 'report', id, model: 'dw-taker', summary: 'worker 仍活', confirm: true });
+    ok(rep.status === 1 && /运行|running|完成/.test(out(rep)), '子进程已死但 worker 尚活 → report 仍阻塞(不判 stale)', out(rep).slice(0, 600));
+  }
 
   // ==========================================================================
   console.log('\n== 9. 终态 failed 允许同 model 显式重试 ==');

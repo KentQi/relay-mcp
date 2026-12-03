@@ -1,6 +1,8 @@
 ---
 title: 跨 Harness 子代理接力实施计划 v1.0
-status: 草案
+version: "1.0"
+created: 2026-12-02
+status: 已实现（T079–T087，2026-12-02；实现与限制见 docs/superpowers/specs/02-rescue-harness-handoff-design-v1.0.md）
 ---
 
 # 跨 Harness 子代理接力 Implementation Plan

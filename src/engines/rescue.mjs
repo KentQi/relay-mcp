@@ -156,7 +156,13 @@ const dispatchStaleReason = (d, mtimeMs) => {
       ? 'running 占位超过宽限期仍未发布 pid'
       : '';
   }
-  if (!processAlive(d.pid)) return `worker 发布的 pid ${d.pid} 已不存在`;
+  if (!processAlive(d.pid)) {
+    // 子进程已退出,但 worker 可能仍在收尾窗口(或被孙进程拖住的 settle 期):它还会写终态。
+    // 此时判 stale 会放行第二个 worker,与旧 worker 竞争同一个 dispatch.json(审计 I-4)。
+    // 只有 worker 也已消失才判 stale;旧格式没有 workerPid,维持原判定。
+    if (d.workerPid != null && processAlive(d.workerPid)) return '';
+    return `worker 发布的 pid ${d.pid} 已不存在`;
+  }
   // worker 自己已死但子进程仍活:不判 stale(副作用可能仍在执行);子进程退出后由上面的 pid 探活接管。
   return '';
 };
@@ -250,6 +256,11 @@ const SAFE_CARD_FILE = /^[a-z0-9][a-z0-9._-]{0,80}$/i;
 // v2 状态(含 version:2 或任一锚点字段)即使锚点被删除也必须拒绝:否则删两个字段就能
 // 绕过卡片 hash 校验与 unknown-action 闸门。未经锚定的卡片文件一律不信任。
 const loadCardForState = async (controlRoot, state) => {
+  // state.id 来自 state.json 文件内容,不能信任:与请求侧同口径校验后再拼路径,
+  // 否则被篡改的 state 可把读取外引到 .relay/rescue/ 之外(审计 N-1)。
+  if (typeof state.id !== 'string' || !isSafeId(state.id)) {
+    return { ok: false, error: `state.id 非法:${JSON.stringify(String(state.id || '').slice(0, 80))}` };
+  }
   const cardFile = state.cardFile || CARD_NAME;
   if (typeof cardFile !== 'string' || !SAFE_CARD_FILE.test(cardFile)) {
     return { ok: false, error: `state.cardFile 不是安全的文件名:${JSON.stringify(cardFile)}` };
@@ -264,15 +275,20 @@ const loadCardForState = async (controlRoot, state) => {
         : `没有 v2 卡片(${cardFile})`,
     };
   }
-  if (!state.cardSha256) {
-    return {
-      ok: false,
-      error: requiresCardAnchor(state)
-        ? `state 缺少 cardSha256(v2 接力单的卡片锚点缺失),拒绝使用可能被改动的卡片(${cardFile})`
-        : `state 未锚定卡片 sha256(${cardFile}),拒绝信任未校验的卡片`,
-    };
-  }
-  if (sha256Hex(raw) !== state.cardSha256) {
+  const actualSha = sha256Hex(raw);
+  const matchesAnchor = (v) => typeof v === 'string' && v !== '' && actualSha === v;
+  // cardPendingSha256 是两阶段提交的「待提交锚点」(审计 I-2):takeover 先写它、再写卡片、
+  // 最后提交 cardSha256。两步之间崩溃时,新卡片字节只能靠 pending 锚点复核;接受它不会
+  // 放宽安全边界——pending 与正式锚点一样是引擎写入的完整 sha256,任意改动仍然 fail-closed。
+  if (!matchesAnchor(state.cardSha256) && !matchesAnchor(state.cardPendingSha256)) {
+    if (!state.cardSha256 && !state.cardPendingSha256) {
+      return {
+        ok: false,
+        error: requiresCardAnchor(state)
+          ? `state 缺少 cardSha256(v2 接力单的卡片锚点缺失),拒绝使用可能被改动的卡片(${cardFile})`
+          : `state 未锚定卡片 sha256(${cardFile}),拒绝信任未校验的卡片`,
+      };
+    }
     return { ok: false, error: `卡片 sha256 与 state 记录不一致(${cardFile} 被改动?)` };
   }
   let card;
@@ -407,6 +423,9 @@ const codePointClip = (s, n) => {
   const cps = Array.from(String(s ?? ''));
   return cps.length > n ? `${cps.slice(0, n).join('')}…[截断 ${cps.length - n} 字]` : cps.join('');
 };
+// 物化时间戳的确定性兜底(审计 P-2):缺时间字段时必须回退到固定值,不能用 nowIso()——
+// 否则同一来源每次 capture 的物化文本/哈希/接力单 id 都不同,幂等重试永远失效。
+const EPOCH_ISO = new Date(0).toISOString();
 const FENCE_TICKS = '`'.repeat(3);
 // #2(审计):不可信文本逐行加前缀,保证它不可能以围栏标记开头。比“动态选更长围栏”
 // 更简单且可判定:无论 payload 含几个反引号,都只是普通数据行。
@@ -549,7 +568,7 @@ const resolveExplicitSource = async (abs, cfg) => {
 //   或者纯元数据: { metaStatus, metaError }
 // 输出 { kind: quota|error|interrupted|complete, label, evidence[] }
 const QUOTA_HINTS = /rate.?limit|429|quota|usage limit|额度|上限|1302|1308|2056|2067|insufficient/i;
-const classifyFromSignals = ({ signals, metaStatus, metaError, transcriptOk, hasTranscript } = {}) => {
+export const classifyFromSignals = ({ signals, metaStatus, metaError, transcriptOk, hasTranscript } = {}) => {
   const evidence = [];
   const apiError = signals && signals.apiError ? signals.apiError : null;
   const status = apiError && Number.isFinite(apiError.status) ? apiError.status : null;
@@ -581,22 +600,26 @@ const classifyFromSignals = ({ signals, metaStatus, metaError, transcriptOk, has
     return { kind: 'error', label: '状态未知(无 transcript 可判)', evidence: metaStatus ? [`status=${metaStatus}`] : [] };
   }
 
-  // 4) 描述符自报的行级损坏:数据不完整时不能声称「正常完成」,按 error 抢救。
+  // 4) transcript 信号:悬空工具调用 = 半途被杀(含「tool_result 已落盘但下一轮未开口」)。
+  //    必须先于 completion 和 parseIssues:被杀于 transcript 追加中途的现场尾行半写,
+  //    坏行只是症状,真正停因是未配对的工具调用(审计 I-11);先报损坏会把接手方指向错误病因。
   const parseIssues = (signals && Array.isArray(signals.parseIssues)) ? signals.parseIssues : [];
+  if (signals.pendingToolUse && signals.pendingToolUse.size > 0) {
+    return {
+      kind: 'interrupted',
+      label: '半途被杀(存在未配对的工具调用)',
+      evidence: [
+        `有 ${signals.pendingToolUse.size} 个 tool_use 未收到 tool_result(末条记录类型 ${signals.lastRecordKind || '未知'})`,
+        ...(parseIssues.length ? [`另有 ${parseIssues.length} 处行级解析问题(疑似尾部半写)`] : []),
+      ],
+    };
+  }
+  // 5) 描述符自报的行级损坏:数据不完整时不能声称「正常完成」,按 error 抢救。
   if (parseIssues.length) {
     return {
       kind: 'error',
       label: '来源数据损坏(不可完整判定)',
       evidence: parseIssues.slice(0, 3),
-    };
-  }
-  // 5) transcript 信号:悬空工具调用 = 半途被杀(含「tool_result 已落盘但下一轮未开口」)。
-  //    必须先于 completion:来源只物化最终状态时,陈旧 completion 不能掩盖当前悬空调用。
-  if (signals.pendingToolUse && signals.pendingToolUse.size > 0) {
-    return {
-      kind: 'interrupted',
-      label: '半途被杀(存在未配对的工具调用)',
-      evidence: [`有 ${signals.pendingToolUse.size} 个 tool_use 未收到 tool_result(末条记录类型 ${signals.lastRecordKind || '未知'})`],
     };
   }
   if (transcriptOk === false) return { kind: 'error', label: 'transcript 无法解析', evidence };
@@ -656,13 +679,13 @@ const describeCandidate = async (cand, { controlRoot, maxBytes, cfgProfiles }) =
     const records = [{
       type: 'user', uuid: 'meta-user', sessionId: String(cand.parentSessionId || ''),
       agentId: String(cand.agentId || ''), cwd: String(cand.cwd || ''),
-      timestamp: cand.createdAt || nowIso(), message: { role: 'user', content: prompt },
+      timestamp: cand.createdAt || EPOCH_ISO, message: { role: 'user', content: prompt },
     }];
     if (cand.status || cand.error) {
       records.push({
         type: 'system', uuid: 'meta-status', sessionId: String(cand.parentSessionId || ''),
         agentId: String(cand.agentId || ''), cwd: String(cand.cwd || ''),
-        timestamp: cand.updatedAt || nowIso(), status: String(cand.status || ''),
+        timestamp: cand.updatedAt || EPOCH_ISO, status: String(cand.status || ''),
         error: String(cand.error || ''),
       });
     }
@@ -730,7 +753,14 @@ const describeCandidate = async (cand, { controlRoot, maxBytes, cfgProfiles }) =
   //   unknown → 只报告并禁止自动派发(不得当成 dead);
   //   dead    → 保留原有分类,探针证据作为附注。
   // 探针存在时一律询问(不按 status 预筛):过期的 failed 元数据可能掩盖仍在运行的来源。
-  base.liveness = profile && typeof profile.probeLiveness === 'function'
+  // 但描述符显式声明 capabilities.liveness=false(例如探针在该版本已知误报)时必须尊重,
+  // 否则一个被禁用/误报的探针会永久阻止 capture(审计 I-6)。
+  const livenessEnabled = profile
+    ? (profile.capabilities && typeof profile.capabilities.liveness === 'boolean'
+      ? profile.capabilities.liveness
+      : typeof profile.probeLiveness === 'function')
+    : false;
+  base.liveness = livenessEnabled && typeof profile.probeLiveness === 'function'
     ? await probeSourceLiveness(profile, cand)
     : { state: 'unknown', evidence: [] };
   base.autoDispatch = true;
@@ -797,13 +827,22 @@ const snapshotWorktree = async (executionRoot, controlRoot, id, { sensitiveSkipp
   }
   const records = statusRes.stdout.split('\u0000');
   const statusPaths = [];
+  // 审计 I-5:被删除的路径(工作区删除、暂存删除,或重命名的旧路径)本来就没有内容可扫描。
+  // 把它们记下来,fsStat ENOENT 时跳过而不是拒绝整张快照;其余 stat 失败保持 fail-closed。
+  const expectedMissing = new Set();
   for (let i = 0; i < records.length; i++) {
     const rec = records[i];
     if (!rec || rec.length < 4) continue;
     const xy = rec.slice(0, 2);
-    statusPaths.push(rec.slice(3));
+    const rel = rec.slice(3);
+    statusPaths.push(rel);
+    if (xy.includes('D')) expectedMissing.add(rel);
     // 重命名/复制在 -z 下是「新路径\0旧路径」两条记录:把旧路径也纳入(它可能仍被引用)。
-    if (/[RC]/.test(xy) && records[i + 1]) statusPaths.push(records[i + 1]), i += 1;
+    if (/[RC]/.test(xy) && records[i + 1]) {
+      statusPaths.push(records[i + 1]);
+      expectedMissing.add(records[i + 1]);
+      i += 1;
+    }
   }
   // 路径级密钥规则必须直接吃已经解好的 statusPaths。把 -z 记录重新拼成 porcelain
   // 文本会再次引入引号/` -> ` 歧义,让敏感文件漏出 git add 排除面。
@@ -827,8 +866,9 @@ const snapshotWorktree = async (executionRoot, controlRoot, id, { sensitiveSkipp
     if (!isInside(path.resolve(executionRoot), abs)) continue;
     const st = await fsStat(abs).catch(() => null);
     if (!st) {
-      // 已删除文件没有待写入内容;但「stat 失败 ≠ 一定已删除」——-z 已消除转义问题,
-      // 走到这里通常是真的不存在。仍然 fail-closed 更稳妥:无法证明它不含密钥就不拍快照。
+      // 已删除/重命名旧路径没有待写入内容:git add -A 不会把不存在的内容带进对象库,
+      // 跳过它是安全的;其余无法证明「不存在所以无内容」的 stat 失败仍 fail-closed(审计 I-5)。
+      if (expectedMissing.has(raw)) continue;
       return { ref: '', excluded, note: `拒绝生成快照:无法读取变更文件 ${JSON.stringify(raw)} 的状态(可能含未扫描内容)` };
     }
     if (!st.isFile()) {
@@ -880,7 +920,12 @@ const snapshotWorktree = async (executionRoot, controlRoot, id, { sensitiveSkipp
     // 卡片要求快照有可复核的 sha256。它绑定的是**内容证据**:
     // `git diff <HEAD> <snapshotCommit>` 的完整补丁(含 add -A 纳入的未跟踪文件)。
     // 快照 commit 本身已不可变,但 diff 摘要让接手者在不解包 git 对象的前提下核对现场。
-    const diffRes = await gitRun(executionRoot, 'diff', '--no-color', headSha, commit);
+    const diffRes = await gitRun(executionRoot, 'diff', '--no-color', headSha, commit, {
+      __gitOpts: true,
+      // diff 文本(删除+新增双份)可以远大于内容本身;按内容预算×4 放宽采集上限,
+      // 否则 8MiB 预算内的全量重写会因默认 10MB maxBuffer 被误杀(审计 I-7)。
+      maxBuffer: Math.max(10 * 1024 * 1024, Math.floor(maxSnapshotBytes * 4) + 1024 * 1024),
+    });
     if (!diffRes.ok) {
       // 没有内容摘要的快照不能登记;已创建的对象/ref 一并清理,避免留下无法核对的孤儿 ref。
       await gitRun(executionRoot, 'update-ref', '-d', ref).catch(() => {});
@@ -1022,6 +1067,10 @@ const readStateWithRaw = async (controlRoot, id) => {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return { state: { id, corrupt: true, error: 'state.json 不是 JSON 对象' }, raw };
     }
+    // 审计 N-1:state.id 必须与目录名一致,否则后续以 state.id 拼路径的读取会指向别的目录。
+    if (typeof parsed.id === 'string' && parsed.id && parsed.id !== id) {
+      return { state: { id, corrupt: true, error: 'state.id 与目录名不一致(可能被篡改)' }, raw };
+    }
     return { state: applyLegacyStateCompat(parsed), raw };
   } catch {
     // 不拼接 JSON.parse 的原文报错:Node 的错误信息会带一段输入片段,可能把 state.json
@@ -1044,6 +1093,10 @@ const listStates = async (controlRoot) => {
 // 读回 transcript 并复核 sha256:副本被改过就拒绝接力(fail-closed)。
 const loadTranscript = async (controlRoot, state, profiles) => {
   if (!state.transcriptFile) return { ok: true, parsed: null, raw: '' };
+  // 同 loadCardForState:state.id 来自文件内容,拼路径前必须校验(审计 N-1)。
+  if (typeof state.id !== 'string' || !isSafeId(state.id)) {
+    return { ok: false, why: `state.id 非法:${JSON.stringify(String(state.id || '').slice(0, 80))}` };
+  }
   const p = path.join(rescueDir(controlRoot, state.id), TRANSCRIPT_NAME);
   const raw = await readFileSafe(p, null);
   if (raw == null) return { ok: false, why: `接力单缺 transcript 副本:${p}` };
@@ -1125,6 +1178,12 @@ const scanSources = async (
     let discovered = 0;
     for (const profile of sourceProfiles) {
       if (!profile || typeof profile.discover !== 'function') continue;
+      // 声明式能力门禁(审计 I-6):capabilities.discover=false 的描述符不参与扫描,
+      // 并把「为什么没扫」写进 notes,而不是让声明静默失效。
+      if (profile.capabilities && profile.capabilities.discover === false) {
+        notes.push(`描述符 \`${profile.id}\` 声明不参与发现(capabilities.discover=false),已跳过(来源 ${rootAbs})`);
+        continue;
+      }
       // 未知 kind 的占位描述符不会发现任何候选;必须把「为什么没有」说清楚,
       // 而不是让用户看到一条含糊的「未发现候选」。
       if (profile._unsupportedKind) {
@@ -1429,12 +1488,16 @@ const insertTodo = (tasksText, title, acceptance, notes) => {
 
 /* ---------------------------- 动作实现 ---------------------------- */
 
-const actScan = async ({ controlRoot, executionRoot, cfg, args }) => {
+const actScan = async ({ controlRoot, executionRoot, cfg, args, profileErrors = [] }) => {
   // 显式 source 与 capture 同口径:scan 也必须尊重调用者指定的来源,
   // 否则「scan 看不到、capture 却能找到」会让来源配置看起来没生效。
   const { candidates, skipped, notes } = await scanSources(controlRoot, executionRoot, cfg, {
     sourcePath: String(args.source || ''),
   });
+  // 审计 P-1:被跳过的畸形描述符必须在 scan 输出里可见,而不是静默消失。
+  for (const e of profileErrors) {
+    notes.push(`描述符声明被跳过(${e.id || '缺少 id'}):${e.error}`);
+  }
   const described = [];
   for (const c of candidates) {
     described.push(await describeCandidate(c, { controlRoot, maxBytes: cfg.rescue.maxBytes, cfgProfiles: cfg.profiles }));
@@ -1647,6 +1710,13 @@ const runCapture = async ({ controlRoot, executionRoot, cfg, args }, mode) => {
     // 先脱敏再进入(卡片校验对密钥 fail-closed,但脱敏后的摘要不应让整次 capture 失败)。
     const profile = cfg.profiles.find((x) => x.id === described.profile) || {};
     const parsedForCard = described.parsed || null;
+    // 审计 I-6:capabilities.export=false 表示该来源版本不允许导出现场副本。
+    // 注意 withProfileDefaults 对 transcriptless(纯元数据)默认 export=false——那描述的是
+    // 「来源侧没有可导出对话」,不是「relay 不得物化最小记录」;后者是元数据来源唯一的证据载体,
+    // 因此门禁只对非 transcriptless 的描述符生效。
+    const exportCopyEnabled = profile.transcriptless
+      ? true
+      : !(profile.capabilities && profile.capabilities.export === false);
     const headRes = await gitRun(snapRoot, 'rev-parse', '--verify', 'HEAD').catch(() => ({ ok: false, stdout: '' }));
     const headSha = headRes.ok ? String(headRes.stdout || '').trim() : '';
     // 复用卡片层的脱敏规则(含 OpenRouter key):否则卡片校验会在预脱敏缺口处 fail-closed,
@@ -1655,6 +1725,7 @@ const runCapture = async ({ controlRoot, executionRoot, cfg, args }, mode) => {
     const transcriptText = transcriptBuf ? transcriptBuf.toString('utf8') : '';
     const transcriptLineCount = transcriptText ? transcriptText.replace(/\n$/, '').split('\n').length : 0;
     const handoffWarnings = [];
+    if (!exportCopyEnabled) handoffWarnings.push('描述符声明 capabilities.export=false:未保存 transcript 副本,接手方只能依赖卡片摘要与工作区快照');
     if (described.classification.kind === 'complete') handoffWarnings.push('来源已正常完成;这是一次事前 checkpoint,不是中断抢救');
     if (described.liveness && described.liveness.state === 'alive') handoffWarnings.push('来源 liveness=alive:可能仍在运行,接手前必须确认');
     if (described.liveness && described.liveness.state === 'unknown' && livenessRunning(described.sourceStatus)) {
@@ -1708,9 +1779,10 @@ const runCapture = async ({ controlRoot, executionRoot, cfg, args }, mode) => {
         },
         evidence: {
           transcript: {
-            path: transcriptBuf ? TRANSCRIPT_NAME : '',
-            sha256: transcriptBuf ? sha256Hex(transcriptText) : '',
-            bytes: transcriptBuf ? transcriptBuf.length : 0,
+            // 审计 I-6:export=false 时副本不落盘,卡片证据必须如实反映(否则接手方会去找不存在的文件)。
+            path: transcriptBuf && exportCopyEnabled ? TRANSCRIPT_NAME : '',
+            sha256: transcriptBuf && exportCopyEnabled ? sha256Hex(transcriptText) : '',
+            bytes: transcriptBuf && exportCopyEnabled ? transcriptBuf.length : 0,
             lineCount: transcriptLineCount,
             excerpt: codePointClip(cardSafe((parsedForCard && parsedForCard.narrative) || described.prompt || ''), 4000),
           },
@@ -1757,13 +1829,13 @@ const runCapture = async ({ controlRoot, executionRoot, cfg, args }, mode) => {
       createdAt: nowIso(),
       updatedAt: nowIso(),
       profile: described.profile,
-      transcriptless: !!(cfg.profiles.find((x) => x.id === described.profile) || {}).transcriptless,
+      transcriptless: !!profile.transcriptless,
       agentId: described.agentId,
       parentSessionId: described.parentSessionId,
       sourcePath: target.sourcePath,
-      transcriptFile: transcriptBuf ? `${TRANSCRIPT_NAME}` : '',
-      bytes: transcriptBuf ? transcriptBuf.length : 0,
-      sha256: transcriptBuf ? sha256Hex(transcriptBuf.toString('utf8')) : '',
+      transcriptFile: transcriptBuf && exportCopyEnabled ? `${TRANSCRIPT_NAME}` : '',
+      bytes: transcriptBuf && exportCopyEnabled ? transcriptBuf.length : 0,
+      sha256: transcriptBuf && exportCopyEnabled ? sha256Hex(transcriptBuf.toString('utf8')) : '',
       cwd: described.cwd,
       controlRoot,
       executionRoot,
@@ -1790,7 +1862,7 @@ const runCapture = async ({ controlRoot, executionRoot, cfg, args }, mode) => {
       report: null,
     };
     const fence = () => captureLock.check();
-    if (transcriptBuf) {
+    if (transcriptBuf && exportCopyEnabled) {
       await writeFileAtomic(path.join(dir, TRANSCRIPT_NAME), transcriptBuf, {
         fencing: fence, label: '接力单 transcript.json', mode: 0o600,
       });
@@ -2167,6 +2239,14 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
   if (receiverId) {
     receiver = (ctxReceivers || []).find((r) => r && r.id === receiverId) || null;
     if (!receiver) {
+      // 注册表逐条隔离(审计 I-3):目标 receiver 的声明非法时,回传该条目自己的诊断,
+      // 而不是笼统的「未找到」;其余非法条目不会挡住本次接管。
+      const specErr = ((ctxReceivers && ctxReceivers.errors) || []).find((e) => e && e.id === receiverId);
+      if (specErr) {
+        return fail('relay rescue — takeover', `receiver \`${receiverId}\` 的声明非法:${specErr.error}`, [
+          '', '修复:按错误修正 manifest.rescue.receivers 中该条目后重试(其余 receiver 不受影响)。',
+        ]);
+      }
       const available = (ctxReceivers || []).map((r) => r.id).join(', ') || '(无)';
       return fail('relay rescue — takeover', `未找到 receiver \`${receiverId}\`。已注册:${available}`, [
         '', '修复:在 manifest.rescue.receivers 声明该适配器(声明式 spec),或改用已注册的 receiver id。',
@@ -2190,7 +2270,7 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
         ]);
       }
     }
-    const cardCheck = validateCardWithReceiver(receiver, loadedCard.card);
+    const cardCheck = await validateCardWithReceiver(receiver, loadedCard.card);
     if (!cardCheck.ok) {
       return fail('relay rescue — takeover', `receiver \`${receiver.id}\` 拒绝该卡片:${cardCheck.errors.join('; ')}`, [
         '', '修复:确认来源与 receiver 的 harness 匹配;或去掉 receiver 手动接管。',
@@ -2452,40 +2532,56 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
     // 幂等键/handoff.warnings 保持不变:dispatchId 由幂等键派生,更新卡片不能改变派发身份。
     let updatedCardRaw = '';
     let updatedCardSha = '';
+    let pendingStateRaw = '';
     let staleExportInvalidated = false;
     let rollbackCard = null;
     if (loadedCard) {
       const oldCardRaw = loadedCard.raw;
       const oldCardPath = loadedCard.cardPath;
-      const handoffMode = receiver ? (receiverMode || requestedMode || 'fresh') : 'manual';
       const priorReceiver = loadedCard.card.receiver;
+      // 幂等重取(同 model)且本次未指定 receiver:保留上一次的接手身份,不降级成 manual。
+      // 否则卡片与 state.takeover 会关于「谁接的手」永久不一致,重导出的 handoff.json 也会
+      // 把一次 receiver 派发写成 manual(审计 I-1)。
+      const keepPriorIdentity = !receiver
+        && !!(state.takeover && state.takeover.model === model)
+        && !!(priorReceiver && priorReceiver.harness && priorReceiver.harness !== 'manual');
+      const sameHarnessPrior = !!(receiver && priorReceiver && priorReceiver.harness === receiver.harness);
+      const handoffMode = receiver
+        ? (receiverMode || requestedMode || 'fresh')
+        : (keepPriorIdentity ? String(priorReceiver.mode || 'fresh') : 'manual');
       let receiverVersionOnCard = receiverVersion || '';
-      if (!receiverVersionOnCard && receiver && priorReceiver && priorReceiver.harness === receiver.harness) {
+      if (!receiverVersionOnCard && receiver && sameHarnessPrior) {
         receiverVersionOnCard = String(priorReceiver.version || '');
       }
       if (!receiverVersionOnCard) receiverVersionOnCard = 'unknown';
+      // 账户别名遵循「known/supplied 才记录」,但不能因为本次没传就抹掉已记录值:
+      // 同一接手方(未换 harness)或幂等重取时继承卡片上的别名(审计 I-1)。
+      const priorAlias = (sameHarnessPrior || keepPriorIdentity) ? String(priorReceiver.accountAlias || '') : '';
+      const accountAliasOnCard = accountAlias || priorAlias || null;
       const updatedCard = {
         ...loadedCard.card,
         receiver: receiver
           ? {
             harness: receiver.harness,
             version: receiverVersionOnCard,
-            entrypoint: String(receiver.entrypoint || ''),
+            entrypoint: String(receiver.entrypoint || (sameHarnessPrior ? priorReceiver.entrypoint : '') || ''),
             profile: receiver.id,
             model,
-            accountAlias: accountAlias || null,
+            accountAlias: accountAliasOnCard,
             mode: handoffMode,
           }
-          : {
-            // 手动接管没有具体产品身份:显式填 manual/unknown,不伪装成某个 harness。
-            harness: 'manual',
-            version: 'unknown',
-            entrypoint: '',
-            profile: 'manual',
-            model,
-            accountAlias: accountAlias || null,
-            mode: 'manual',
-          },
+          : keepPriorIdentity
+            ? { ...priorReceiver, model, accountAlias: accountAliasOnCard, mode: handoffMode }
+            : {
+              // 手动接管没有具体产品身份:显式填 manual/unknown,不伪装成某个 harness。
+              harness: 'manual',
+              version: 'unknown',
+              entrypoint: '',
+              profile: 'manual',
+              model,
+              accountAlias: accountAliasOnCard,
+              mode: 'manual',
+            },
         task: { ...loadedCard.card.task, id: newTask || loadedCard.card.task.id },
         handoff: { ...loadedCard.card.handoff, mode: handoffMode },
         provenance: {
@@ -2503,11 +2599,35 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
       // 明确失效而不是留下一个指向旧 model/receiver 的 stale handoff(需要时重跑 export)。
       staleExportInvalidated = !!state.export
         || existsSync(path.join(rescueDir(controlRoot, id), HANDOFF_NAME));
+      // 两阶段锚点(审计 I-2):先写「待提交锚点」(保留旧 cardSha256),再写卡片,
+      // 最后在 state 里提交新 cardSha256。任何一步崩溃,读方都能用旧锚点或 pending 锚点
+      // 复核卡片字节,不会留下「卡片新字节 / 锚点旧哈希」的永久失配。
+      const statePath = path.join(rescueDir(controlRoot, id), STATE_NAME);
+      pendingStateRaw = `${JSON.stringify({ ...state, cardPendingSha256: updatedCardSha }, null, 2)}\n`;
+      try {
+        await writeFileAtomic(statePath, pendingStateRaw, {
+          label: '接力单 state.json(卡片锚点预写)',
+          mode: 0o600,
+          expectedHash: stateRaw ? sha256Hex(stateRaw) : null,
+          fencing: () => lock.check(),
+        });
+      } catch (e) {
+        return fail('relay rescue — takeover', `移交已生效(接力锁归 ${redactCardSecrets(model)},TASKS 已登记 ${newTask || '无'}),但预写卡片锚点失败:${e?.message || String(e)}`, [
+          '', '修复:检查 .relay/rescue 权限后,用同 model 重跑 takeover(幂等重取)。',
+        ]);
+      }
       try {
         await writeFileAtomic(oldCardPath, updatedCardRaw, {
           fencing: () => lock.check(), label: '接力单 card.json(takeover 身份更新)', mode: 0o600,
         });
       } catch (e) {
+        // 卡片没写成:把预写锚点回滚掉,state 保持原样(旧 cardSha256 仍与旧卡片匹配)。
+        if (pendingStateRaw && stateRaw) {
+          await writeFileAtomic(statePath, stateRaw, {
+            label: '接力单 state.json(锚点回滚)', mode: 0o600,
+            expectedHash: sha256Hex(pendingStateRaw), fencing: () => lock.check(),
+          }).catch(() => {});
+        }
         return fail('relay rescue — takeover', `移交已生效(接力锁归 ${redactCardSecrets(model)},TASKS 已登记 ${newTask || '无'}),但更新 v2 卡片失败:${e?.message || String(e)}`, [
           '', '修复:检查 .relay/rescue 权限后,用同 model 重跑 takeover(幂等重取)。',
         ]);
@@ -2548,11 +2668,13 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
       await writeFile(path.join(rescueDir(controlRoot, id), STATE_NAME), String(process.env.RELAY_TEST_EXTERNAL_STATE_WRITE), 'utf8');
     }
     let exportInvalidationNote = '';
+    // 提交锚点:成功后 pending 字段随之消失(明确删除,避免旧崩溃遗留的 pending 被继承)。
+    delete nextState.cardPendingSha256;
     try {
       await writeFileAtomic(path.join(rescueDir(controlRoot, id), STATE_NAME), `${JSON.stringify(nextState, null, 2)}\n`, {
         label: '接力单 state.json',
         mode: 0o600,
-        expectedHash: stateRaw ? sha256Hex(stateRaw) : null,
+        expectedHash: pendingStateRaw ? sha256Hex(pendingStateRaw) : (stateRaw ? sha256Hex(stateRaw) : null),
         fencing: () => lock.check(),
       });
     } catch (e) {
@@ -2581,7 +2703,7 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
       // 卡片已在 state 落盘前补齐 receiver/task.id/handoff.mode 并重锚;receiver 读取的就是
       // 这份已校验的卡片文件。派发前再按 receiver 契约复核一次,防止适配器拒绝新身份。
       const cardForReceiver = loadedCard.card;
-      const dispatchCardCheck = validateCardWithReceiver(receiver, cardForReceiver);
+      const dispatchCardCheck = await validateCardWithReceiver(receiver, cardForReceiver);
       if (!dispatchCardCheck.ok) {
         return fail('relay rescue — takeover', `移交已生效(接力锁归 ${redactCardSecrets(model)},TASKS 已登记 ${newTask || '无'}),但更新后的卡片被 receiver 拒绝:${dispatchCardCheck.errors.join('; ')}`, [
           '', '修复:修正 receiver 声明后,用同 model 重跑 takeover(幂等重取)。',
@@ -2682,7 +2804,7 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
 
     // 同失败签名在接续链上重复出现 → 明确告警(零 LLM 的「别原样重跑」提醒)
     const chainWarn = [];
-    if (state.previousId) {
+    if (state.previousId && isSafeId(state.previousId)) {
       const prevState = await readState(controlRoot, state.previousId);
       const prevT = prevState && !prevState.corrupt ? await loadTranscript(controlRoot, prevState, ctxProfiles) : null;
       const prevClass = (prevT && prevT.parsed && !prevState.transcriptless)

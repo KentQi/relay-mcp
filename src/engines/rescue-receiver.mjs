@@ -122,7 +122,11 @@ const PLACEHOLDERS = Object.freeze({
   task: (card) => String(card?.task?.id ?? ''),
   dispatchId: (card, ctx) => String(ctx.dispatchId ?? card?.provenance?.dispatchId ?? ''),
   model: (card, ctx) => String(ctx.model ?? card?.receiver?.model ?? ''),
-  accountAlias: (card, ctx) => String(ctx.accountAlias ?? card?.receiver?.accountAlias ?? ''),
+  // 空串按「未提供」处理(审计 I-1):调用方把未传的 account 规范成 '',而 ?? 只拦
+  // null/undefined;不显式判空会屏蔽卡片上已记录的账户别名。
+  accountAlias: (card, ctx) => String(
+    (typeof ctx.accountAlias === 'string' && ctx.accountAlias) ? ctx.accountAlias : (card?.receiver?.accountAlias ?? ''),
+  ),
   snapshotRef: (card) => String(card?.evidence?.snapshot?.ref ?? ''),
 });
 
@@ -236,22 +240,36 @@ export const receiverFromSpec = (spec) => {
 };
 
 // 注册表:内置(默认为空)+ 声明式 spec + 函数式注入;同 id 后者覆盖前者(与 resolveAllProfiles 同语义)。
+// 逐条隔离(审计 I-3):单条畸形声明只记入 errors,不再让整张注册表抛错——否则一条拼错的
+// manifest 条目会让所有 takeover(含不需要 receiver 的手动交接)在读卡之前全部失败。
+// 调用方按 id 取用;找不到目标时查 errors,把该条目的真实诊断回给用户。
 export const resolveReceiverProfiles = async ({ builtin = BUILTIN_RECEIVERS, specs = [], fns = [] } = {}) => {
-  const list = (Array.isArray(builtin) ? builtin : []).map(normalizeReceiverProfile);
+  const list = [];
+  const errors = [];
   const upsert = (p) => {
     if (!p || !p.id) return;
     const i = list.findIndex((x) => x.id === p.id);
     if (i >= 0) list[i] = normalizeReceiverProfile({ ...list[i], ...p }); else list.push(p);
   };
-  for (const spec of Array.isArray(specs) ? specs : []) upsert(receiverFromSpec(spec));
-  for (const fn of Array.isArray(fns) ? fns : []) upsert(normalizeReceiverProfile(fn));
+  const add = (item, build) => {
+    try { upsert(build(item)); }
+    catch (e) {
+      errors.push({ id: String((item && item.id) || ''), error: e?.message || String(e) });
+    }
+  };
+  for (const b of Array.isArray(builtin) ? builtin : []) add(b, normalizeReceiverProfile);
+  for (const spec of Array.isArray(specs) ? specs : []) add(spec, receiverFromSpec);
+  for (const fn of Array.isArray(fns) ? fns : []) add(fn, normalizeReceiverProfile);
+  Object.defineProperty(list, 'errors', { value: errors, enumerable: false, configurable: true });
   return list;
 };
 
 /* ---------------------------- 卡片校验 ---------------------------- */
 
 // 通过 receiver 校验卡片:能力缺失/实现缺失/抛错都变成可定位的 {ok:false, errors}。
-export const validateCardWithReceiver = (receiver, card) => {
+// 异步(审计 E1):适配器的 validateCard 可能是 async,必须等待其结果后再判断形状,
+// 否则 Promise 会被当成非法返回值;异步抛错也会被这里捕获而不是成为 unhandled rejection。
+export const validateCardWithReceiver = async (receiver, card) => {
   if (!isObj(receiver) || !nonEmptyStr(receiver.id)) {
     return { ok: false, errors: ['validateCardWithReceiver 需要 receiver 描述'] };
   }
@@ -261,7 +279,7 @@ export const validateCardWithReceiver = (receiver, card) => {
   }
   let result;
   try {
-    result = receiver.validateCard(card);
+    result = await receiver.validateCard(card);
   } catch (e) {
     return { ok: false, errors: [`receiver ${receiver.id} 校验卡片失败:${e?.message || e}`] };
   }
@@ -391,7 +409,10 @@ export const buildReceiverInvocation = async ({ receiver, card, ctx = {}, ...fla
   env.RELAY_RESCUE_DISPATCH_ID = String(context.dispatchId ?? card?.provenance?.dispatchId ?? '');
   env.RELAY_RESCUE_TASK = String(card?.task?.id ?? '');
   env.RELAY_RESCUE_MODEL = String(context.model ?? card?.receiver?.model ?? '');
-  env.RELAY_RESCUE_ACCOUNT_ALIAS = String(context.accountAlias ?? card?.receiver?.accountAlias ?? '');
+  // 同 PLACEHOLDERS.accountAlias:空串视为未提供,回退到卡片已记录的别名(审计 I-1)。
+  env.RELAY_RESCUE_ACCOUNT_ALIAS = String(
+    (typeof context.accountAlias === 'string' && context.accountAlias) ? context.accountAlias : (card?.receiver?.accountAlias ?? ''),
+  );
 
   const invocation = { argv: argv.slice(), cwd, env, mode };
   if (mode === 'native') invocation.nativeResumeRef = raw.nativeResumeRef;
