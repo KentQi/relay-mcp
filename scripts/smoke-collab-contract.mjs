@@ -580,6 +580,31 @@ test('plan_rejects_role_override', async () => {
   assert.match(receipt.error.message, /role|role/i);
 });
 
+test('the initiator can assign a role to an allowed harness when the user left the role open', async () => {
+  const { validateCollabRequest } = await loadCollab();
+  const context = runContext();
+  context.run.constraints = {
+    version: 1,
+    participants: [],
+    allowedParticipants: [
+      { participantId: 'kimi-frontend', adapterId: 'kimi-code', writeScope: ['src/frontend/**'] },
+      { participantId: 'claude-audit', adapterId: 'claude-code' },
+    ],
+  };
+  const args = planArgs();
+  args.participants = [args.participants[1]];
+  args.nodes = [{ ...args.nodes[2], dependsOn: [], inputRefs: [] }];
+  assert.equal(validateCollabRequest(args, context).status, 'validated');
+
+  const switched = structuredClone(args);
+  switched.participants[0].adapterId = 'claude-code';
+  assertRejected(validateCollabRequest(switched, context), 'user_constraint_violation');
+
+  const foreignSession = structuredClone(args);
+  foreignSession.participants[0].sessionRef = 'unapproved-native-session';
+  assertRejected(validateCollabRequest(foreignSession, context), 'user_constraint_violation');
+});
+
 test('plan_rejects_cycles', async () => {
   const { validateCollabRequest } = await loadCollab();
   const receipt = validateCollabRequest(planArgs({ cycle: true }), runContext());
