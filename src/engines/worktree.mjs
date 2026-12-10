@@ -10,6 +10,7 @@ import {
 } from '../util.mjs';
 import { DEFAULT_WORKTREE_CONFIG, ensureGitignoreBaseline, readManifestConfig } from '../config.mjs';
 import { TASK_LINE_RE } from './verify.mjs';
+import { checkLegacyWriter } from './collab/store.mjs';
 
 export const WORKTREE_REGISTRY_REL = '.relay/worktrees.json';
 
@@ -552,6 +553,18 @@ const activeTaskIds = async (controlRoot, preloadedText = null) => {
 export const cleanupWorktrees = async (controlRoot, options = {}) => {
   const confirm = options.confirm === true;
   const report = { removed: [], candidates: [], kept: [], errors: [], stale: [] };
+  const collabGuard = await checkLegacyWriter({
+    controlRoot,
+    operation: 'cleanup',
+  });
+  if (!collabGuard.allowed) {
+    report.errors.push({
+      task: '(collab-binding)',
+      path: '.relay/collab/bindings.json',
+      reason: collabGuard.message,
+    });
+    return report;
+  }
   let lock;
   try {
     lock = await acquireRepoLock(controlRoot, 'worktree-cleanup');
@@ -564,6 +577,18 @@ export const cleanupWorktrees = async (controlRoot, options = {}) => {
     return report;
   }
   try {
+    const collabGuardLocked = await checkLegacyWriter({
+      controlRoot,
+      operation: 'cleanup',
+    });
+    if (!collabGuardLocked.allowed) {
+      report.errors.push({
+        task: '(collab-binding)',
+        path: '.relay/collab/bindings.json',
+        reason: collabGuardLocked.message,
+      });
+      return report;
+    }
     const cfg = await readWorktreeConfig(controlRoot, { manifest: options.manifest });
     const ttlHours = Number.isFinite(Number(options.ttlHours)) && Number(options.ttlHours) >= 0
       ? Number(options.ttlHours) : cfg.ttlHours;

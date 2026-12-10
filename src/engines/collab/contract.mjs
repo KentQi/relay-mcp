@@ -1458,6 +1458,63 @@ export const relayCollab = async (args, trustedContext = null) => {
 
   const normalized = normalizeCollabRequest(args);
   if (!normalized.ok) return toToolResult(normalized.receipt);
+  const facadeJson = process.env.RELAY_COLLAB_FACADE_JSON;
+  if (facadeJson) {
+    let facade;
+    try {
+      facade = JSON.parse(facadeJson);
+    } catch {
+      return toToolResult(
+        rejectedReceipt(
+          normalized.action,
+          failure(
+            COLLAB_ERROR_CODES.INVALID_REQUEST,
+            'RELAY_COLLAB_FACADE_JSON must contain valid JSON',
+          ),
+          normalized.requestId,
+        ),
+      );
+    }
+    try {
+      const { invokeCoordinator } = await import('./coordinator.mjs');
+      const response = await invokeCoordinator(normalized.request.root, {
+        request: normalized.request,
+        identity: facade.identity,
+        startGrant: facade.startGrant || null,
+        capabilities: facade.capabilities || null,
+      }, {
+        timeoutMs: facade.timeoutMs,
+        runtimeBaseDir: facade.runtimeBaseDir || null,
+        autoStart: facade.autoStart !== false,
+      });
+      if (response?.receipt) return toToolResult(response.receipt);
+      return toToolResult(
+        makeCollabReceipt({
+          action: normalized.action,
+          status: COLLAB_STATUSES.UNAVAILABLE,
+          code: COLLAB_ERROR_CODES.COORDINATOR_UNAVAILABLE,
+          message: response?.message || 'local collaboration coordinator is unavailable',
+          requestId: normalized.requestId,
+          details: {
+            retryable: response?.code === COLLAB_ERROR_CODES.COORDINATOR_UNAVAILABLE,
+          },
+        }),
+      );
+    } catch (error) {
+      return toToolResult(
+        makeCollabReceipt({
+          action: normalized.action,
+          status: COLLAB_STATUSES.UNAVAILABLE,
+          code: COLLAB_ERROR_CODES.COORDINATOR_UNAVAILABLE,
+          message: error?.message || String(error),
+          requestId: normalized.requestId,
+          details: {
+            retryable: true,
+          },
+        }),
+      );
+    }
+  }
   return toToolResult(
     makeCollabReceipt({
       action: normalized.action,
