@@ -52,6 +52,15 @@ test('gate_real_plan_accepts_explicit_profile_input_without_reading_it', () => {
   assert.equal(plan.providerRunsStarted, false);
 });
 
+test('gate_real_without_profiles_fails_before_starting_suites', () => {
+  const result = run([GATE, '--real'], {
+    RELAY_COLLAB_SUITE_TIMEOUT_MS: '1',
+  });
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /--real requires --profiles/);
+  assert.doesNotMatch(result.stdout, /^== /m);
+});
+
 test('gate_self_test_rejects_missing_or_duplicate_suites_without_launching_children', () => {
   const result = run([GATE, '--self-test']);
   assert.equal(result.status, 0, result.stderr);

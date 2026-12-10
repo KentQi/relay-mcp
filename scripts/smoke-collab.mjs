@@ -33,13 +33,14 @@ const requiredSuites = [
 
 if (argv.includes('--help') || argv.includes('-h')) {
   console.log([
-    'Usage: node scripts/smoke-collab.mjs [--plan|--self-test|--real]',
+    'Usage: node scripts/smoke-collab.mjs [--plan|--self-test|--real [--profiles <file>]]',
     '',
     'Runs the mandatory P1-P7 collaboration suites sequentially.',
     'A missing suite, failed suite, timeout, signal, or nonzero exit fails the gate.',
     '--plan prints the strict suite manifest without starting child processes.',
     '--self-test checks the gate contract without starting child processes.',
     '--real runs scripts/e2e-collab.mjs only after every offline suite passes.',
+    '--profiles supplies the private provider profile required by --real.',
     '',
     'Environment:',
     '  RELAY_COLLAB_SUITE_TIMEOUT_MS  Per-suite timeout (default 30 minutes).',
@@ -49,7 +50,27 @@ if (argv.includes('--help') || argv.includes('-h')) {
 }
 
 const supported = new Set(['--plan', '--self-test', '--real']);
-const unsupported = argv.filter((arg) => !supported.has(arg));
+const unsupported = [];
+let profilesPath = null;
+for (let index = 0; index < argv.length; index += 1) {
+  const arg = argv[index];
+  if (supported.has(arg)) continue;
+  if (arg === '--profiles') {
+    const value = argv[index + 1];
+    if (value === undefined || value.startsWith('--')) {
+      console.error('--profiles requires a value');
+      process.exit(2);
+    }
+    if (profilesPath !== null) {
+      console.error('--profiles may only be specified once');
+      process.exit(2);
+    }
+    profilesPath = value;
+    index += 1;
+    continue;
+  }
+  unsupported.push(arg);
+}
 if (unsupported.length > 0) {
   console.error(`Unknown argument(s): ${unsupported.join(', ')}`);
   console.error('Run node scripts/smoke-collab.mjs --help for usage.');
@@ -67,6 +88,7 @@ const planOutput = () => ({
   providerRunsStarted: false,
   childProcessesStarted: false,
   realRequiresFlag: '--real',
+  profilesProvided: profilesPath !== null,
   requiredSuites: suiteManifest,
 });
 
@@ -77,6 +99,10 @@ if (argv.includes('--plan')) {
 
 if (argv.includes('--self-test') && argv.includes('--real')) {
   console.error('--self-test cannot be combined with --real');
+  process.exit(2);
+}
+if (argv.includes('--real') && profilesPath === null) {
+  console.error('--real requires --profiles <file>.');
   process.exit(2);
 }
 
@@ -374,6 +400,8 @@ if (!nodeTestMode) {
         acceptanceRoot,
         '--report',
         reportPath,
+        '--profiles',
+        profilesPath,
       ],
       { timeoutMs: realTimeoutMs },
     );

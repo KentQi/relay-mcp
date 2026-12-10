@@ -11,6 +11,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   realpath,
   rename,
@@ -52,6 +53,75 @@ const OFFICIAL_ADAPTER_FACTORY = Object.freeze({
   kimi: 'kimi-acp',
   claude: 'claude-permission-host',
 });
+const PROVIDER_PROFILE_FIELDS = Object.freeze([
+  'status',
+  'version',
+  'verified',
+  'evidenceRef',
+  'operations',
+  'models',
+  'supportsEffort',
+  'efforts',
+  'transport',
+  'authentication',
+  'catalogEvidenceRef',
+  'modelEfforts',
+  'defaultModel',
+  'defaultEffort',
+  'effectiveConfigurations',
+  'configurationEvidenceRef',
+]);
+const PROVIDER_PROFILE_RULES = Object.freeze({
+  codex: Object.freeze({
+    factory: OFFICIAL_ADAPTER_FACTORY.codex,
+    transport: 'app-server',
+    entryFields: Object.freeze(['binary', 'profile', 'permissionProfile']),
+    profileFields: Object.freeze([...PROVIDER_PROFILE_FIELDS, 'ok', 'permissionProfile']),
+  }),
+  kimi: Object.freeze({
+    factory: OFFICIAL_ADAPTER_FACTORY.kimi,
+    transport: 'kimi-acp-jsonl',
+    entryFields: Object.freeze(['binary', 'profile']),
+    profileFields: Object.freeze([...PROVIDER_PROFILE_FIELDS, 'ok']),
+  }),
+  claude: Object.freeze({
+    factory: OFFICIAL_ADAPTER_FACTORY.claude,
+    transport: 'permission-host-stream-json',
+    entryFields: Object.freeze(['binary', 'profile']),
+    profileFields: Object.freeze([...PROVIDER_PROFILE_FIELDS, 'allowedTools']),
+  }),
+});
+const REQUIRED_PROVIDER_OPERATIONS = Object.freeze([
+  'probe',
+  'openSession',
+  'startTurn',
+  'readEvents',
+  'closeSession',
+]);
+const PRIVATE_PROFILE_MODE = 0o600;
+const MAX_PROVIDER_PROFILE_BYTES = 1024 * 1024;
+const P8_PREREQUISITES = Object.freeze([
+  Object.freeze({
+    code: 'kimi_tool_isolation_unavailable',
+    kind: 'architecture',
+    requirement: 'route every Kimi reverse fs/terminal handler through the Relay execution fence with no local fallback',
+  }),
+  Object.freeze({
+    code: 'codex_external_provider_boundary_missing',
+    kind: 'architecture',
+    requirement: 'provide a sandbox-external credential broker and destination proxy for Codex provider egress',
+  }),
+  Object.freeze({
+    code: 'claude_official_egress_blocked',
+    kind: 'architecture',
+    requirement: 'permit only the official Claude provider destination while retaining the Relay permission-host fence',
+  }),
+  Object.freeze({
+    code: 'provider_profiles_required',
+    kind: 'user_input',
+    requirement: 'provide a 0600 private profile bound to installed binaries, measured versions, authentication evidence, models, and efforts',
+  }),
+]);
 const PARTICIPANTS = Object.freeze({
   codex: {
     participantId: 'codex-participant',
@@ -304,7 +374,7 @@ const HELP_TEXT = [
   'Usage:',
   '  node scripts/e2e-collab.mjs --help',
   '  node scripts/e2e-collab.mjs --plan',
-  '  node scripts/e2e-collab.mjs --real --acceptance-root <dir> --report <file>',
+  '  node scripts/e2e-collab.mjs --real --acceptance-root <dir> --report <file> --profiles <file>',
   '  node scripts/e2e-collab.mjs --self-test',
   '',
   'Without --real this command is read-only and starts no provider.',
@@ -315,6 +385,10 @@ const HELP_TEXT = [
   '  --codex-model <name>   --codex-effort <value>',
   '  --kimi-model <name>',
   '  --claude-model <name>  --claude-effort <value>',
+  '',
+  'Required real-acceptance input:',
+  '  --profiles <file>  Private 0600 JSON binding Codex, Kimi, and Claude',
+  '                     binaries to measured, authenticated adapter profiles.',
   '',
   'Environment timeouts:',
   '  RELAY_E2E_ACTION_TIMEOUT_MS',
@@ -329,6 +403,7 @@ const parseArgs = (argv) => {
     real: false,
     acceptanceRoot: null,
     report: null,
+    profiles: null,
     models: {
       codex: {
         model: 'gpt-6.2-sol',
@@ -376,6 +451,9 @@ const parseArgs = (argv) => {
       index += 1;
     } else if (flag === '--report') {
       parsed.report = path.resolve(valueAfter(index, flag));
+      index += 1;
+    } else if (flag === '--profiles') {
+      parsed.profiles = path.resolve(valueAfter(index, flag));
       index += 1;
     } else if (flag === '--codex-model') {
       parsed.models.codex.model = valueAfter(index, flag);
@@ -901,7 +979,345 @@ const inspectRequiredFiles = async (repoRoot) => {
   return missing;
 };
 
-const inspectControllerReadiness = async ({ repoRoot = ROOT } = {}) => {
+const providerProfileInspection = (status, code, message = null, details = {}) => ({
+  status,
+  code,
+  ...(message ? { message: safeMessage(message) } : {}),
+  ...details,
+});
+
+const assertExactFields = (value, expectedFields, label) => {
+  if (!isObject(value)) throw new Error(`${label} must be an object`);
+  const expected = new Set(expectedFields);
+  const unknown = Object.keys(value).filter((field) => !expected.has(field));
+  if (unknown.length > 0) {
+    throw new Error(`${label} contains unsupported field(s): ${unknown.join(', ')}`);
+  }
+};
+
+const assertOfficialEvidence = (value, label) => {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(`${label} must be a non-empty official HTTPS evidence URL`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`${label} must be a non-empty official HTTPS evidence URL`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`${label} must be a non-empty official HTTPS evidence URL`);
+  }
+};
+
+const assertNoProfileSecrets = (value, label = 'profiles') => {
+  const sensitiveParts = [
+    'apikey',
+    'accesskey',
+    'credential',
+    'password',
+    'passwd',
+    'privatekey',
+    'secret',
+    'token',
+  ];
+  walkJson(value, (item) => {
+    for (const key of Object.keys(item)) {
+      const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (sensitiveParts.some((part) => normalized.includes(part))) {
+        throw new Error(`${label} contains forbidden secret field ${key}`);
+      }
+    }
+  });
+};
+
+const assertStringArray = (value, label, { nonEmpty = false } = {}) => {
+  if (
+    !Array.isArray(value)
+    || (nonEmpty && value.length === 0)
+    || value.some((item) => typeof item !== 'string' || item.trim() === '')
+  ) {
+    throw new Error(`${label} must be ${nonEmpty ? 'a non-empty ' : 'an '}array of non-empty strings`);
+  }
+  return value.map((item) => item.trim());
+};
+
+const inspectProviderProfiles = async ({
+  profilesPath,
+  sourceRoots = [],
+  models,
+}) => {
+  if (!profilesPath) {
+    return {
+      stage: providerProfileInspection(
+        'blocked',
+        'provider_profiles_required',
+        'provide --profiles with a private measured provider profile',
+        { prerequisites: P8_PREREQUISITES },
+      ),
+      bindings: null,
+    };
+  }
+
+  try {
+    const requestedPath = path.resolve(profilesPath);
+    if (sourceRoots.some((sourceRoot) => isInside(sourceRoot, requestedPath))) {
+      throw new Error('provider profiles must live outside relay source repositories');
+    }
+    const requestedInfo = await lstat(requestedPath);
+    if (!requestedInfo.isFile() || requestedInfo.isSymbolicLink()) {
+      throw new Error('provider profiles must be a regular file, not a symlink');
+    }
+    if ((requestedInfo.mode & 0o777) !== PRIVATE_PROFILE_MODE) {
+      throw new Error('provider profiles must have mode 0600');
+    }
+    if (
+      typeof process.getuid === 'function'
+      && requestedInfo.uid !== process.getuid()
+    ) {
+      throw new Error('provider profiles must be owned by the current user');
+    }
+    if (requestedInfo.size < 2 || requestedInfo.size > MAX_PROVIDER_PROFILE_BYTES) {
+      throw new Error(`provider profiles must be between 2 and ${MAX_PROVIDER_PROFILE_BYTES} bytes`);
+    }
+    const canonicalPath = await realpath(requestedPath);
+    if (sourceRoots.some((sourceRoot) => isInside(sourceRoot, canonicalPath))) {
+      throw new Error('provider profiles must live outside relay source repositories');
+    }
+    const canonicalInfo = await lstat(canonicalPath);
+    if (
+      !canonicalInfo.isFile()
+      || canonicalInfo.isSymbolicLink()
+      || canonicalInfo.dev !== requestedInfo.dev
+      || canonicalInfo.ino !== requestedInfo.ino
+    ) {
+      throw new Error('provider profiles changed while being validated');
+    }
+
+    const handle = await open(canonicalPath, 'r');
+    let raw;
+    try {
+      const openedInfo = await handle.stat();
+      if (openedInfo.dev !== canonicalInfo.dev || openedInfo.ino !== canonicalInfo.ino) {
+        throw new Error('provider profiles changed while being opened');
+      }
+      raw = await handle.readFile('utf8');
+    } finally {
+      await handle.close();
+    }
+    if (Buffer.byteLength(raw) > MAX_PROVIDER_PROFILE_BYTES) {
+      throw new Error(`provider profiles exceed ${MAX_PROVIDER_PROFILE_BYTES} bytes`);
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error('provider profiles must contain valid JSON');
+    }
+    assertExactFields(parsed, ['codex', 'kimi', 'claude'], 'provider profiles');
+    assertNoProfileSecrets(parsed);
+
+    const bindings = {};
+    for (const harness of ['codex', 'kimi', 'claude']) {
+      const rule = PROVIDER_PROFILE_RULES[harness];
+      const entry = parsed[harness];
+      assertExactFields(entry, rule.entryFields, `provider profiles.${harness}`);
+      if (typeof entry.binary !== 'string' || !path.isAbsolute(entry.binary)) {
+        throw new Error(`provider profiles.${harness}.binary must be an absolute path`);
+      }
+      const binary = await realpath(entry.binary);
+      const binaryInfo = await stat(binary);
+      if (!binaryInfo.isFile() || (binaryInfo.mode & 0o111) === 0) {
+        throw new Error(`provider profiles.${harness}.binary must be an executable regular file`);
+      }
+      await access(binary, 1);
+
+      const profile = entry.profile;
+      assertExactFields(profile, rule.profileFields, `provider profiles.${harness}.profile`);
+      for (const field of [
+        'status',
+        'version',
+        'verified',
+        'evidenceRef',
+        'operations',
+        'models',
+        'supportsEffort',
+        'transport',
+        'authentication',
+      ]) {
+        if (!Object.hasOwn(profile, field)) {
+          throw new Error(`provider profiles.${harness}.profile.${field} is required`);
+        }
+      }
+      if (profile.status !== 'ready' || profile.verified !== true) {
+        throw new Error(`provider profiles.${harness}.profile must be ready and verified`);
+      }
+      if (
+        typeof profile.version !== 'string'
+        || profile.version.trim() === ''
+        || profile.version === 'unknown'
+      ) {
+        throw new Error(`provider profiles.${harness}.profile.version must identify the measured binary`);
+      }
+      if (profile.transport !== rule.transport) {
+        throw new Error(`provider profiles.${harness}.profile.transport must be ${rule.transport}`);
+      }
+      const authenticationStatus = typeof profile.authentication === 'string'
+        ? profile.authentication
+        : profile.authentication?.status;
+      if (authenticationStatus !== 'authenticated') {
+        throw new Error(`provider profiles.${harness}.profile.authentication must be authenticated`);
+      }
+      assertOfficialEvidence(profile.evidenceRef, `provider profiles.${harness}.profile.evidenceRef`);
+      assertOfficialEvidence(
+        profile.authentication?.evidenceRef,
+        `provider profiles.${harness}.profile.authentication.evidenceRef`,
+      );
+      for (const field of ['catalogEvidenceRef', 'configurationEvidenceRef']) {
+        if (profile[field] !== undefined) {
+          assertOfficialEvidence(
+            profile[field],
+            `provider profiles.${harness}.profile.${field}`,
+          );
+        }
+      }
+      const operations = assertStringArray(
+        profile.operations,
+        `provider profiles.${harness}.profile.operations`,
+        { nonEmpty: true },
+      );
+      const missingOperation = REQUIRED_PROVIDER_OPERATIONS.find(
+        (operation) => !operations.includes(operation),
+      );
+      if (missingOperation) {
+        throw new Error(
+          `provider profiles.${harness}.profile.operations is missing ${missingOperation}`,
+        );
+      }
+      const profileModels = assertStringArray(
+        profile.models,
+        `provider profiles.${harness}.profile.models`,
+        { nonEmpty: true },
+      );
+      const requested = models[harness];
+      if (!profileModels.includes(requested.model)) {
+        throw new Error(
+          `provider profiles.${harness}.profile.models does not include ${requested.model}`,
+        );
+      }
+      if (typeof profile.supportsEffort !== 'boolean') {
+        throw new Error(`provider profiles.${harness}.profile.supportsEffort must be a boolean`);
+      }
+      const efforts = profile.efforts === undefined
+        ? []
+        : assertStringArray(
+            profile.efforts,
+            `provider profiles.${harness}.profile.efforts`,
+            { nonEmpty: true },
+          );
+      if (requested.effort !== null) {
+        if (profile.supportsEffort !== true || !efforts.includes(requested.effort)) {
+          throw new Error(
+            `provider profiles.${harness}.profile does not support ${requested.model}/${requested.effort}`,
+          );
+        }
+      }
+      if (profile.modelEfforts !== undefined) {
+        if (!isObject(profile.modelEfforts)) {
+          throw new Error(`provider profiles.${harness}.profile.modelEfforts must be an object`);
+        }
+        for (const [model, supportedEfforts] of Object.entries(profile.modelEfforts)) {
+          assertStringArray(
+            supportedEfforts,
+            `provider profiles.${harness}.profile.modelEfforts.${model}`,
+          );
+        }
+      }
+      if (profile.effectiveConfigurations !== undefined) {
+        if (!Array.isArray(profile.effectiveConfigurations)) {
+          throw new Error(
+            `provider profiles.${harness}.profile.effectiveConfigurations must be an array`,
+          );
+        }
+        for (const [index, configuration] of profile.effectiveConfigurations.entries()) {
+          assertExactFields(
+            configuration,
+            ['model', 'effort', 'evidenceRef'],
+            `provider profiles.${harness}.profile.effectiveConfigurations[${index}]`,
+          );
+          assertOfficialEvidence(
+            configuration.evidenceRef,
+            `provider profiles.${harness}.profile.effectiveConfigurations[${index}].evidenceRef`,
+          );
+        }
+      }
+      if (harness === 'codex') {
+        if (
+          typeof entry.permissionProfile !== 'string'
+          || entry.permissionProfile.trim() === ''
+        ) {
+          throw new Error('provider profiles.codex.permissionProfile must be a non-empty string');
+        }
+        if (
+          profile.permissionProfile !== undefined
+          && profile.permissionProfile !== entry.permissionProfile
+        ) {
+          throw new Error(
+            'provider profiles.codex.profile.permissionProfile must match the entry permissionProfile',
+          );
+        }
+      }
+      bindings[harness] = {
+        binary,
+        profile: structuredClone(profile),
+        ...(entry.permissionProfile
+          ? { permissionProfile: entry.permissionProfile }
+          : {}),
+      };
+    }
+
+    return {
+      stage: providerProfileInspection(
+        'ready',
+        null,
+        null,
+        {
+          profileDigest: sha256(raw),
+          providers: Object.fromEntries(
+            Object.entries(bindings).map(([harness, binding]) => [
+              harness,
+              {
+                factory: PROVIDER_PROFILE_RULES[harness].factory,
+                transport: binding.profile.transport,
+                binary: path.basename(binding.binary),
+                version: binding.profile.version,
+                model: models[harness].model,
+                effort: models[harness].effort,
+              },
+            ]),
+          ),
+        },
+      ),
+      bindings,
+    };
+  } catch (error) {
+    return {
+      stage: providerProfileInspection(
+        'blocked',
+        'provider_profiles_invalid',
+        error?.message || String(error),
+        { prerequisites: P8_PREREQUISITES },
+      ),
+      bindings: null,
+    };
+  }
+};
+
+const inspectControllerReadiness = async ({
+  repoRoot = ROOT,
+  providerConfigStage = null,
+} = {}) => {
   const root = path.resolve(repoRoot);
   const inspectModule = async (relativePath, requiredExports) => {
     const modulePath = path.join(root, relativePath);
@@ -964,10 +1380,11 @@ const inspectControllerReadiness = async ({ repoRoot = ROOT } = {}) => {
     },
     managedInitiator: runtime.status === 'ready'
       ? {
-          status: 'unverified',
-          code: 'managed_initiator_execution_unobserved',
+          status: 'ready',
+          code: null,
           module: runtime.module,
           contract: CONTROLLER_DEPENDENCIES.managedInitiator.contract,
+          executionStatus: 'unverified',
         }
       : {
           status: 'blocked',
@@ -978,10 +1395,11 @@ const inspectControllerReadiness = async ({ repoRoot = ROOT } = {}) => {
         },
     managedFinalize: finalize.status === 'ready'
       ? {
-          status: 'unverified',
-          code: 'managed_finalize_execution_unobserved',
+          status: 'ready',
+          code: null,
           module: finalize.module,
           contract: CONTROLLER_DEPENDENCIES.managedFinalize.contract,
+          executionStatus: 'unverified',
         }
       : {
           status: 'blocked',
@@ -990,16 +1408,15 @@ const inspectControllerReadiness = async ({ repoRoot = ROOT } = {}) => {
           missingExports: finalize.missingExports,
           message: 'managed finalize dependency is unavailable',
         },
-    providerConfig: {
-      status: 'unverified',
-      code: 'measured_provider_profiles_required',
-      factoryAliases: OFFICIAL_ADAPTER_FACTORY,
-      requiredBindings: {
-        codex: ['binary', 'profile', 'permissionProfile', 'workspaceRoot'],
-        kimi: ['binary', 'profile', 'workspaceRoot'],
-        claude: ['binary', 'profile', 'workspaceRoot'],
+    providerConfig: providerConfigStage || providerProfileInspection(
+      'blocked',
+      'provider_profiles_required',
+      'provide --profiles with a private measured provider profile',
+      {
+        factoryAliases: OFFICIAL_ADAPTER_FACTORY,
+        prerequisites: P8_PREREQUISITES,
       },
-    },
+    ),
   };
   return {
     status: Object.values(stages).every((stage) => stage.status === 'ready')
@@ -1215,19 +1632,6 @@ const minimalHostEnvironment = () => {
   delete env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
   delete env.NODE_TEST_CONTEXT;
   return env;
-};
-
-const resolveBinary = async (configured, command, candidates = []) => {
-  if (configured) return configured;
-  for (const candidate of candidates) {
-    try {
-      await access(candidate);
-      return candidate;
-    } catch {
-      // Continue with PATH resolution by command name.
-    }
-  }
-  return command;
 };
 
 const callCollab = async (context, report, {
@@ -3840,6 +4244,8 @@ const planOutput = (args) => {
     mode: 'plan',
     providerRunsStarted: false,
     realRequiresFlag: '--real',
+    realRequiresProfiles: '--profiles',
+    p8Prerequisites: P8_PREREQUISITES,
     runs: Object.fromEntries(Object.entries(specs).map(([runKey, spec]) => [
       runKey,
       {
@@ -3954,11 +4360,21 @@ const selfTestPreflight = async (parsed) => {
       version: '1.2.3',
       evidenceRef: 'https://example.invalid/profile-fixture',
       authentication: { status: 'authenticated', evidenceRef: 'https://example.invalid/auth-fixture' },
+      catalogEvidenceRef: 'https://example.invalid/catalog-fixture',
+      configurationEvidenceRef: 'https://example.invalid/configuration-fixture',
       transport,
-      operations: ['openSession', 'startTurn'],
+      operations: [...REQUIRED_PROVIDER_OPERATIONS],
       models: [model],
       supportsEffort: Boolean(effort),
       ...(effort ? { efforts: [effort] } : {}),
+      modelEfforts: { [model]: effort ? [effort] : [] },
+      defaultModel: model,
+      ...(effort ? { defaultEffort: effort } : {}),
+      effectiveConfigurations: [{
+        model,
+        effort,
+        evidenceRef: 'https://example.invalid/effective-configuration-fixture',
+      }],
     });
     const fixture = {
       codex: { binary, permissionProfile: 'fixture-read-only', profile: profile('app-server', parsed.models.codex) },
@@ -4322,6 +4738,10 @@ const selfTest = async () => {
   assert.equal(plan.safety.importsAdapterModules, false);
   assert.equal(plan.safety.importsCoordinatorOnlyForShutdown, true);
   assert.deepEqual(plan.factoryAliases, OFFICIAL_ADAPTER_FACTORY);
+  assert.deepEqual(
+    plan.p8Prerequisites.map(({ code }) => code),
+    P8_PREREQUISITES.map(({ code }) => code),
+  );
   assert.deepEqual(plan.runnerPublicActions, [
     'start',
     'status',
@@ -4376,11 +4796,34 @@ const selfTest = async () => {
   const help = await runChildForSelfTest(['--help']);
   assert.equal(help.code, 0);
   assert.match(help.stdout, /--real/);
+  assert.match(help.stdout, /--profiles/);
   assert.match(help.stdout, /starts no provider/);
 
   const invalidReal = await runChildForSelfTest(['--real']);
   assert.equal(invalidReal.code, 2);
   assert.match(invalidReal.stderr, /requires --acceptance-root/);
+  const missingProfilesRoot = path.join(
+    os.tmpdir(),
+    `relay-e2e-missing-profiles-${randomUUID()}`,
+  );
+  const missingProfiles = await runChildForSelfTest([
+    '--real',
+    '--acceptance-root',
+    missingProfilesRoot,
+    '--report',
+    path.join(missingProfilesRoot, 'report.json'),
+  ]);
+  assert.equal(missingProfiles.code, 2);
+  assert.match(missingProfiles.stderr, /requires --acceptance-root, --report, and --profiles/);
+  await assert.rejects(access(missingProfilesRoot), { code: 'ENOENT' });
+
+  const invalidSelfTest = await runChildForSelfTest([
+    '--self-test',
+    '--profiles',
+    path.join(missingProfilesRoot, 'profiles.json'),
+  ]);
+  assert.equal(invalidSelfTest.code, 2);
+  assert.match(invalidSelfTest.stderr, /cannot be combined/);
 
   console.log(JSON.stringify({
     status: 'passed',
@@ -4391,14 +4834,22 @@ const selfTest = async () => {
   }, null, 2));
 };
 
-const realAcceptance = async (args, reportPath) => {
+const realAcceptance = async (args, reportPath, { repoRoot = ROOT } = {}) => {
   const report = createReport({
     models: args.models,
     offlineAccepted: false,
   });
   let context = null;
   try {
-    const readiness = await inspectControllerReadiness({ repoRoot: ROOT });
+    const profileInspection = await inspectProviderProfiles({
+      profilesPath: args.profiles,
+      sourceRoots: args.sourceRoots || [],
+      models: args.models,
+    });
+    const readiness = await inspectControllerReadiness({
+      repoRoot,
+      providerConfigStage: profileInspection.stage,
+    });
     report.readiness = readiness;
     for (const [stageName, stage] of Object.entries(readiness.stages)) {
       if (stage.status === 'ready') continue;
@@ -4409,7 +4860,7 @@ const realAcceptance = async (args, reportPath) => {
         message: `${stageName}: ${stage.message || stage.code || stage.status}`,
       });
     }
-    const missing = await inspectRequiredFiles(ROOT);
+    const missing = await inspectRequiredFiles(repoRoot);
     if (missing.length > 0) {
       for (const relativePath of missing) {
         addBlocker(report, {
@@ -4428,6 +4879,26 @@ const realAcceptance = async (args, reportPath) => {
       return report;
     }
     if (readiness.status !== 'ready') {
+      setCriterion(report, 'capabilities', 'blocked', []);
+      setCriterion(report, 'versions', 'unverified', []);
+      report.status = 'blocked';
+      return report;
+    }
+    if (args.preflight === true) {
+      setCriterion(report, 'readiness', 'verified', []);
+      report.status = 'ready';
+      return report;
+    }
+    if (!process.env.RELAY_COLLAB_OFFLINE_EVIDENCE) {
+      const message =
+        'RELAY_COLLAB_OFFLINE_EVIDENCE must point to strict P1-P7 suite evidence';
+      addBlocker(report, {
+        category: 'offline-gate',
+        code: 'offline_gate_evidence_required',
+        status: 'blocked',
+        message,
+      });
+      setCriterion(report, 'offlineGate', 'blocked', []);
       setCriterion(report, 'capabilities', 'blocked', []);
       setCriterion(report, 'versions', 'unverified', []);
       report.status = 'blocked';
@@ -4472,35 +4943,18 @@ const realAcceptance = async (args, reportPath) => {
       throw new Error('--acceptance-root must be outside the relay source repository');
     }
 
-    const home = os.homedir();
     context = {
       args,
       ...paths,
       specs: buildRunSpecs(args.models),
-      binaries: {
-        codex: await resolveBinary(
-          process.env.RELAY_CODEX_BIN,
-          'codex',
-          [
-            '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
-          ],
-        ),
-        kimi: await resolveBinary(
-          process.env.RELAY_KIMI_BIN,
-          'kimi',
-          [
-            path.join(home, '.kimi-code', 'bin', 'kimi'),
-            path.join(home, '.local', 'bin', 'kimi'),
-          ],
-        ),
-        claude: await resolveBinary(
-          process.env.RELAY_CLAUDE_BIN,
-          'claude',
-          [
-            path.join(home, '.local', 'bin', 'claude'),
-          ],
-        ),
-      },
+      binaries: Object.fromEntries(
+        Object.entries(profileInspection.bindings).map(([harness, binding]) => [
+          harness,
+          binding.binary,
+        ]),
+      ),
+      adapterProfiles: profileInspection.bindings,
+      providerProfileDigest: profileInspection.stage.profileDigest,
     };
     report.acceptanceRoot = paths.acceptanceRoot;
     report.sessionRoot = paths.sessionRoot;
@@ -4578,8 +5032,8 @@ const main = async () => {
     return;
   }
   if (args.selfTest) {
-    if (args.real || args.acceptanceRoot || args.report) {
-      console.error('--self-test cannot be combined with --real, --acceptance-root, or --report');
+    if (args.real || args.acceptanceRoot || args.report || args.profiles) {
+      console.error('--self-test cannot be combined with --real, --acceptance-root, --report, or --profiles');
       process.exitCode = 2;
       return;
     }
@@ -4594,8 +5048,8 @@ const main = async () => {
     console.log(JSON.stringify(planOutput(args), null, 2));
     return;
   }
-  if (!args.acceptanceRoot || !args.report) {
-    console.error('--real requires --acceptance-root and --report');
+  if (!args.acceptanceRoot || !args.report || !args.profiles) {
+    console.error('--real requires --acceptance-root, --report, and --profiles');
     process.exitCode = 2;
     return;
   }
