@@ -1363,18 +1363,13 @@ export const collabIdempotencyKey = ({ controlRoot, identity, request }) => {
     .digest('hex');
 };
 
-export const validateCollabRequest = (args, context = {}) => {
+export const validateCollabRequestAuthorization = (args, context = {}) => {
   const normalized = normalizeCollabRequest(args);
   if (!normalized.ok) return normalized.receipt;
 
   const authorizationError = authorizeRequest(normalized.request, context);
   if (authorizationError) {
     return rejectedReceipt(normalized.action, authorizationError, normalized.requestId);
-  }
-
-  const semanticError = validateSemantics(normalized.request, context);
-  if (semanticError) {
-    return rejectedReceipt(normalized.action, semanticError, normalized.requestId);
   }
 
   const run = isObject(context.run) ? context.run : null;
@@ -1392,6 +1387,18 @@ export const validateCollabRequest = (args, context = {}) => {
       idempotencyKey,
     },
   });
+};
+
+export const validateCollabRequest = (args, context = {}) => {
+  const authorized = validateCollabRequestAuthorization(args, context);
+  if (authorized.status !== COLLAB_STATUSES.VALIDATED) return authorized;
+
+  const request = authorized.details.request;
+  const semanticError = validateSemantics(request, context);
+  if (semanticError) {
+    return rejectedReceipt(request.action, semanticError, request.requestId);
+  }
+  return authorized;
 };
 
 export const normalizeAdapterCapability = (value) => {
