@@ -3,12 +3,14 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
   lstat,
+  mkdtemp,
   readFile,
   readdir,
   realpath,
   rm,
   stat,
 } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -27,6 +29,7 @@ import {
   createCollabExecutionFence,
   preflightCollabExecutionFence,
 } from './execution-fence.mjs';
+import { validateCollabWrite } from './permissions.mjs';
 
 const execFileAsync = promisify(execFile);
 const COLLAB_ROOT = '.relay/collab';
@@ -224,7 +227,9 @@ const artifactIdentity = (artifact) =>
       runId: artifact.runId,
       nodeId: artifact.nodeId,
       turnId: artifact.turnId,
-      ref: artifact.ref,
+      ref: Object.fromEntries(
+        Object.entries(artifact.ref || {}).filter(([key]) => key !== 'durableRef'),
+      ),
     }))
     .digest('hex')
     .slice(0, 24)}`;
@@ -233,6 +238,224 @@ const normalizeExpectedDigest = (value) => {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'string' || value.trim() === '') return '';
   return value.trim().startsWith('sha256:') ? value.trim() : `sha256:${value.trim()}`;
+};
+
+const treeManifest = async (root, tree) => {
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['-C', root, 'ls-tree', '-r', '-z', '--full-tree', tree],
+      {
+        encoding: 'buffer',
+        timeout: 8000,
+        maxBuffer: MAX_INPUT_BYTES,
+      },
+    );
+    const bytes = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+    return success('read', {
+      bytes,
+      sha256: sha256(bytes),
+    });
+  } catch (error) {
+    return failure(
+      'paused',
+      'git_tree_unreadable',
+      `Git tree manifest is unreadable: exit=${error?.code ?? 'unknown'} bytes=${
+        Buffer.byteLength(String(error?.stderr || error?.stdout || ''))
+      }`,
+    );
+  }
+};
+
+const captureWorkspaceTree = async ({ workspace, worktree }) => {
+  let tempRoot;
+  try {
+    tempRoot = await mkdtemp(path.join(tmpdir(), 'relay-collab-capture-'));
+    const gitOptions = {
+      __gitOpts: true,
+      maxBuffer: MAX_INPUT_BYTES,
+      env: {
+        GIT_INDEX_FILE: path.join(tempRoot, 'index'),
+        GIT_OPTIONAL_LOCKS: '0',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+      },
+    };
+    const readTree = await gitRun(workspace, 'read-tree', worktree.baseSha, gitOptions);
+    if (!readTree.ok) {
+      return failure(
+        'paused',
+        'git_tree_unreadable',
+        `registered baseline cannot be loaded into the capture index: ${readTree.stderr || readTree.stdout}`,
+      );
+    }
+    const staged = await gitRun(workspace, 'add', '-A', '--', '.', gitOptions);
+    if (!staged.ok) {
+      return failure(
+        'paused',
+        'git_tree_capture_failed',
+        `worktree changes cannot be staged in the isolated index: ${staged.stderr || staged.stdout}`,
+      );
+    }
+    const changed = await gitRun(
+      workspace,
+      'diff',
+      '--cached',
+      '--name-only',
+      '--no-renames',
+      '-z',
+      worktree.baseSha,
+      gitOptions,
+    );
+    if (!changed.ok) {
+      return failure(
+        'paused',
+        'git_tree_capture_failed',
+        `captured tree changes are unreadable: ${changed.stderr || changed.stdout}`,
+      );
+    }
+    const changedPaths = changed.stdout.split('\0').filter(Boolean).sort();
+    if (changedPaths.length === 0) {
+      return failure(
+        'paused',
+        'no_turn_output',
+        'completed writer turn has no captured file changes',
+      );
+    }
+    for (const changedPath of changedPaths) {
+      const normalized = relativePath(changedPath);
+      if (!normalized) {
+        return failure(
+          'paused',
+          'invalid_worktree_change',
+          'captured tree contains a path with unsupported control or traversal syntax',
+        );
+      }
+      const absolute = path.resolve(workspace, ...normalized.split('/'));
+      if (!contained(workspace, absolute)) {
+        return failure(
+          'paused',
+          'path_escape',
+          'captured tree change escapes the registered writer workspace',
+        );
+      }
+      const item = await lstat(absolute).catch((error) => {
+        if (error?.code === 'ENOENT') return null;
+        throw error;
+      });
+      if (item?.isSymbolicLink()) {
+        return failure(
+          'paused',
+          'symlink_escape',
+          `captured tree change is a symbolic link: ${normalized}`,
+        );
+      }
+      if (item && !item.isFile()) {
+        return failure(
+          'paused',
+          'invalid_worktree_change',
+          `captured tree change is not a regular file: ${normalized}`,
+        );
+      }
+      const allowed = await validateCollabWrite({
+        repositoryRoot: workspace,
+        adapterId: worktree.adapterId || 'relay-capture',
+        participantId: worktree.nodeId,
+        role: 'worker',
+        participantWriteScope: worktree.writeScope,
+        nodeWriteScope: worktree.writeScope,
+        path: normalized,
+      });
+      if (!allowed.ok) return allowed;
+    }
+    const written = await gitRun(workspace, 'write-tree', gitOptions);
+    if (!written.ok || !/^[0-9a-f]{40}$/.test(written.stdout.trim())) {
+      return failure(
+        'paused',
+        'git_tree_capture_failed',
+        `captured tree cannot be written: ${written.stderr || written.stdout}`,
+      );
+    }
+    return success('captured', {
+      resolvedTree: written.stdout.trim(),
+      changedPaths,
+    });
+  } catch (error) {
+    return failure(
+      'paused',
+      'git_tree_capture_failed',
+      error?.message || String(error),
+    );
+  } finally {
+    if (tempRoot) await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  }
+};
+
+const registerArtifactRecord = async ({
+  root,
+  readArtifacts,
+  artifact,
+  pinObject = null,
+}) => {
+  const artifactState = readArtifacts.state;
+  artifact.artifactId = artifactIdentity(artifact);
+  const previous = artifactState.artifacts.find(
+    (entry) => entry.artifactId === artifact.artifactId,
+  );
+  if (previous) {
+    if (previous.sha256 !== artifact.sha256) {
+      return failure('paused', 'artifact_hash_mismatch', 'registered artifact changed');
+    }
+    if (pinObject) {
+      const expectedRef = `refs/relay/collab/${previous.runId}/artifacts/${previous.artifactId}`;
+      if (previous.ref?.durableRef !== expectedRef) {
+        return failure(
+          'paused',
+          'runtime_state_corrupt',
+          'registered artifact durable ref metadata is invalid',
+        );
+      }
+      const existing = await gitRun(root, 'rev-parse', '--verify', '--quiet', expectedRef);
+      if (existing.ok && existing.stdout.trim() !== pinObject) {
+        return failure('paused', 'artifact_ref_conflict', 'durable artifact ref points to another object');
+      }
+      if (!existing.ok) {
+        const repinned = await gitRun(root, 'update-ref', expectedRef, pinObject);
+        if (!repinned.ok) {
+          return failure('error', 'git_ref_failed', repinned.stderr || repinned.stdout);
+        }
+      }
+    }
+    return success('registered', { artifact: structuredClone(previous), replayed: true });
+  }
+
+  let durableRef = null;
+  let createdDurableRef = false;
+  if (pinObject) {
+    durableRef = `refs/relay/collab/${artifact.runId}/artifacts/${artifact.artifactId}`;
+    const existing = await gitRun(root, 'rev-parse', '--verify', '--quiet', durableRef);
+    if (existing.ok && existing.stdout.trim() !== pinObject) {
+      return failure('paused', 'artifact_ref_conflict', 'durable artifact ref points to another object');
+    }
+    if (!existing.ok) {
+      const updated = await gitRun(root, 'update-ref', durableRef, pinObject);
+      if (!updated.ok) {
+        return failure('error', 'git_ref_failed', updated.stderr || updated.stdout);
+      }
+      createdDurableRef = true;
+    }
+    artifact.ref.durableRef = durableRef;
+  }
+  artifactState.artifacts.push(artifact);
+  try {
+    await writeJsonState(runtimePaths(root, artifact.runId).artifacts, artifactState, {
+      expectedHash: readArtifacts.hash,
+    });
+  } catch (error) {
+    if (createdDurableRef) await gitRun(root, 'update-ref', '-d', durableRef);
+    return failure('paused', 'registry_cas_failed', error?.message || String(error));
+  }
+  return success('registered', { artifact: structuredClone(artifact), replayed: false });
 };
 
 const publicWorktree = (record, executionFence = null) => ({
@@ -1715,6 +1938,158 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
     return failure('invalid_request', 'invalid_request', 'artifact ref.kind must be file or git');
   };
 
+  const captureTurnOutput = async ({
+    runId,
+    nodeId,
+    turnId,
+    grantVersion,
+    turnStatus,
+  } = {}) => {
+    if (!safeId(runId) || !safeId(nodeId) || !safeId(turnId)) {
+      return failure('invalid_request', 'invalid_request', 'runId, nodeId, and turnId are required');
+    }
+    if (!Number.isInteger(grantVersion) || grantVersion < 1) {
+      return failure('invalid_request', 'invalid_request', 'grantVersion must be a positive integer');
+    }
+    if (turnStatus !== 'completed') {
+      return failure(
+        'paused',
+        'turn_not_completed',
+        'only a completed writer turn may publish a Git tree',
+      );
+    }
+    const root = await resolveRoot();
+    return withRepoLock(root, `collab-capture:${runId}:${nodeId}:${turnId}`, async () => {
+      try {
+        await assertRuntimeRoot(root, runId);
+      } catch (error) {
+        return failure('paused', 'symlink_escape', error?.message || String(error));
+      }
+      const paths = runtimePaths(root, runId);
+      const readWorktrees = await readRuntimeState(paths.worktrees, emptyWorktreeState(runId));
+      if (!readWorktrees.ok) return readWorktrees;
+      const worktree = readWorktrees.state.worktrees.find(
+        (entry) => entry.nodeId === nodeId,
+      );
+      if (!worktree || worktree.status !== 'active') {
+        return failure('not_found', 'unknown_worktree', 'capture requires an active registered writer workspace');
+      }
+      if (worktree.mode !== 'worktree') {
+        return failure('paused', 'unsupported_mode', 'Git tree capture requires a writer worktree');
+      }
+      const workspace = await validateWorkspaceRecord({
+        root,
+        runId,
+        nodeId,
+        record: worktree,
+      });
+      if (!workspace.ok) return workspace;
+      if (worktree.executionFence.grantVersion !== grantVersion) {
+        return failure(
+          'paused',
+          'grant_version_changed',
+          'capture grantVersion does not match the registered writer authorization',
+        );
+      }
+
+      const captured = await captureWorkspaceTree({
+        workspace: workspace.absolute,
+        worktree,
+      });
+      if (!captured.ok) return captured;
+      const manifest = await treeManifest(root, captured.resolvedTree);
+      if (!manifest.ok) return manifest;
+      const readArtifacts = await readRuntimeState(paths.artifacts, emptyArtifactState(runId));
+      if (!readArtifacts.ok) return readArtifacts;
+      const priorTree = readArtifacts.state.artifacts.find(
+        (entry) =>
+          entry.nodeId === nodeId
+          && entry.ref?.kind === 'git_tree'
+          && entry.ref.resolvedTree === captured.resolvedTree,
+      );
+      if (priorTree && priorTree.turnId !== turnId) {
+        return failure(
+          'paused',
+          'turn_output_reused',
+          'a different completed turn already owns the same Git tree',
+        );
+      }
+      const priorTurn = readArtifacts.state.artifacts.find(
+        (entry) =>
+          entry.nodeId === nodeId
+          && entry.turnId === turnId
+          && entry.ref?.kind === 'git_tree',
+      );
+      if (priorTurn) {
+        if (priorTurn.ref.resolvedTree !== captured.resolvedTree) {
+          return failure(
+            'paused',
+            'turn_output_changed',
+            'completed turn output changed after its Git tree was captured',
+          );
+        }
+        if (
+          priorTurn.ref.baseSha !== worktree.baseSha
+          || priorTurn.ref.grantVersion !== grantVersion
+        ) {
+          return failure(
+            'paused',
+            'turn_binding_changed',
+            'captured turn tree belongs to another baseline or authorization version',
+          );
+        }
+        const registered = await registerArtifactRecord({
+          root,
+          readArtifacts,
+          artifact: structuredClone(priorTurn),
+          pinObject: captured.resolvedTree,
+        });
+        if (!registered.ok) return registered;
+        return success('captured', {
+          artifact: registered.artifact,
+          artifactId: registered.artifact.artifactId,
+          resolvedTree: registered.artifact.ref.resolvedTree,
+          baseSha: registered.artifact.ref.baseSha,
+          grantVersion: registered.artifact.ref.grantVersion,
+          changedPaths: captured.changedPaths,
+          replayed: true,
+        });
+      }
+
+      const artifact = {
+        runId,
+        nodeId,
+        turnId,
+        ref: {
+          kind: 'git_tree',
+          source: 'output',
+          baseSha: worktree.baseSha,
+          grantVersion,
+          resolvedTree: captured.resolvedTree,
+        },
+        sha256: manifest.sha256,
+        bytes: manifest.bytes.length,
+        registeredAt: new Date().toISOString(),
+      };
+      const registered = await registerArtifactRecord({
+        root,
+        readArtifacts,
+        artifact,
+        pinObject: captured.resolvedTree,
+      });
+      if (!registered.ok) return registered;
+      return success('captured', {
+        artifact: registered.artifact,
+        artifactId: registered.artifact.artifactId,
+        resolvedTree: registered.artifact.ref.resolvedTree,
+        baseSha: registered.artifact.ref.baseSha,
+        grantVersion: registered.artifact.ref.grantVersion,
+        changedPaths: captured.changedPaths,
+        replayed: registered.replayed,
+      });
+    });
+  };
+
   const recordArtifact = async ({
     runId,
     nodeId,
@@ -1745,7 +2120,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
       const paths = runtimePaths(root, runId);
       const readArtifacts = await readRuntimeState(paths.artifacts, emptyArtifactState(runId));
       if (!readArtifacts.ok) return readArtifacts;
-      const artifactState = readArtifacts.state;
       const artifact = {
         runId,
         nodeId,
@@ -1759,47 +2133,12 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
         bytes: owned.bytes.length,
         registeredAt: new Date().toISOString(),
       };
-      artifact.artifactId = artifactIdentity(artifact);
-      const previous = artifactState.artifacts.find(
-        (entry) => entry.artifactId === artifact.artifactId,
-      );
-      if (previous) {
-        if (previous.sha256 !== artifact.sha256) {
-          return failure('paused', 'artifact_hash_mismatch', 'registered artifact changed');
-        }
-        return success('registered', { artifact: structuredClone(previous), replayed: true });
-      }
-
-      let durableRef = null;
-      if (ref.kind === 'git') {
-        durableRef = `refs/relay/collab/${runId}/artifacts/${artifact.artifactId}`;
-        const existing = await gitRun(root, 'rev-parse', '--verify', '--quiet', durableRef);
-        if (existing.ok && existing.stdout.trim() !== owned.gitMeta.resolvedCommit) {
-          return failure('paused', 'artifact_ref_conflict', 'durable artifact ref points to another commit');
-        }
-        if (!existing.ok) {
-          const updated = await gitRun(
-            root,
-            'update-ref',
-            durableRef,
-            owned.gitMeta.resolvedCommit,
-          );
-          if (!updated.ok) {
-            return failure('error', 'git_ref_failed', updated.stderr || updated.stdout);
-          }
-        }
-        artifact.ref.durableRef = durableRef;
-      }
-      artifactState.artifacts.push(artifact);
-      try {
-        await writeJsonState(paths.artifacts, artifactState, {
-          expectedHash: readArtifacts.hash,
-        });
-      } catch (error) {
-        if (durableRef) await gitRun(root, 'update-ref', '-d', durableRef);
-        return failure('paused', 'registry_cas_failed', error?.message || String(error));
-      }
-      return success('registered', { artifact: structuredClone(artifact), replayed: false });
+      return registerArtifactRecord({
+        root,
+        readArtifacts,
+        artifact,
+        pinObject: ref.kind === 'git' ? owned.gitMeta.resolvedCommit : null,
+      });
     });
   };
 
@@ -1833,7 +2172,54 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
       );
     }
     let actual;
-    if (artifact.ref.kind === 'git') {
+    let resolvedTree = null;
+    if (artifact.ref.kind === 'git_tree') {
+      if (
+        artifact.ref.source !== 'output'
+        || !/^[0-9a-f]{40}$/.test(String(artifact.ref.baseSha || ''))
+        || !Number.isInteger(artifact.ref.grantVersion)
+        || artifact.ref.grantVersion < 1
+        || !/^[0-9a-f]{40}$/.test(String(artifact.ref.resolvedTree || ''))
+        || artifact.ref.durableRef
+          !== `refs/relay/collab/${runId}/artifacts/${artifact.artifactId}`
+        || artifact.ref.path !== undefined
+      ) {
+        return failure('paused', 'runtime_state_corrupt', 'registered Git tree artifact metadata is invalid');
+      }
+      const liveRef = await gitRun(
+        root,
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        artifact.ref.durableRef,
+      );
+      const liveTree = await gitRun(
+        root,
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        `${artifact.ref.durableRef}^{tree}`,
+      );
+      const liveType = await gitRun(root, 'cat-file', '-t', artifact.ref.durableRef);
+      if (
+        !liveRef.ok
+        || !liveTree.ok
+        || !liveType.ok
+        || liveRef.stdout.trim() !== artifact.ref.resolvedTree
+        || liveTree.stdout.trim() !== artifact.ref.resolvedTree
+        || liveType.stdout.trim() !== 'tree'
+      ) {
+        return failure(
+          'paused',
+          'artifact_tree_mismatch',
+          'durable Git tree ref no longer matches the registered tree',
+        );
+      }
+      const manifest = await treeManifest(root, liveTree.stdout.trim());
+      if (!manifest.ok) return manifest;
+      actual = manifest.sha256;
+      resolvedTree = liveTree.stdout.trim();
+    } else if (artifact.ref.kind === 'git') {
       const source = artifact.ref.source || 'input';
       if (
         !['input', 'output'].includes(source)
@@ -1886,7 +2272,11 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
         { expected: artifact.sha256, actual },
       );
     }
-    return success('verified', { artifact: structuredClone(artifact), actual });
+    return success('verified', {
+      artifact: structuredClone(artifact),
+      actual,
+      ...(resolvedTree ? { resolvedTree } : {}),
+    });
   };
 
   const releaseWriterWorktree = async ({ runId, nodeId } = {}) => {
@@ -2031,6 +2421,7 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
     manager: {
       createWriterWorktree,
       createResultWorkspace,
+      captureTurnOutput,
       recordArtifact,
       verifyArtifact,
       releaseWriterWorktree,

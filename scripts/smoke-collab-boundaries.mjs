@@ -1363,6 +1363,336 @@ test('_node_output_git_artifact_requires_base_descended_current_head_and_survive
   }
 });
 
+test('captureTurnOutput pins independent writer trees without touching writer indexes', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const common = {
+      runId: 'run-capture-tree',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+      grantVersion: 1,
+    };
+    const first = await manager.manager.createWriterWorktree({
+      ...common,
+      nodeId: 'node-a',
+      writeScope: ['src/a/**'],
+    });
+    const second = await manager.manager.createWriterWorktree({
+      ...common,
+      nodeId: 'node-b',
+      writeScope: ['src/b/**'],
+    });
+    assert.equal(first.ok, true, first.message);
+    assert.equal(second.ok, true, second.message);
+
+    writeFileSync(path.join(first.worktree.path, 'src', 'a', 'captured.txt'), 'writer-a\n');
+    writeFileSync(path.join(second.worktree.path, 'src', 'b', 'captured.txt'), 'writer-b\n');
+    const indexPaths = [first, second].map(({ worktree }) =>
+      path.resolve(
+        worktree.path,
+        git(worktree.path, 'rev-parse', '--git-path', 'index'),
+      ));
+    const indexesBefore = indexPaths.map((indexPath) => sha256(readFileSync(indexPath)));
+
+    const [capturedA, capturedB] = await Promise.all([
+      manager.manager.captureTurnOutput({
+        runId: common.runId,
+        nodeId: 'node-a',
+        turnId: 'turn-a',
+        grantVersion: 1,
+        turnStatus: 'completed',
+      }),
+      manager.manager.captureTurnOutput({
+        runId: common.runId,
+        nodeId: 'node-b',
+        turnId: 'turn-b',
+        grantVersion: 1,
+        turnStatus: 'completed',
+      }),
+    ]);
+    assert.equal(capturedA.ok, true, capturedA.message);
+    assert.equal(capturedB.ok, true, capturedB.message);
+    assert.match(capturedA.resolvedTree, /^[0-9a-f]{40}$/);
+    assert.match(capturedB.resolvedTree, /^[0-9a-f]{40}$/);
+    assert.notEqual(capturedA.resolvedTree, capturedB.resolvedTree);
+    assert.equal(capturedA.artifact.ref.kind, 'git_tree');
+    assert.equal(capturedB.artifact.ref.kind, 'git_tree');
+    assert.equal(capturedA.artifact.turnId, 'turn-a');
+    assert.equal(capturedB.artifact.turnId, 'turn-b');
+    assert.equal(
+      git(repo.root, 'show', `${capturedA.resolvedTree}:src/a/captured.txt`),
+      'writer-a',
+    );
+    assert.equal(
+      git(repo.root, 'show', `${capturedB.resolvedTree}:src/b/captured.txt`),
+      'writer-b',
+    );
+    assert.deepEqual(
+      indexPaths.map((indexPath) => sha256(readFileSync(indexPath))),
+      indexesBefore,
+    );
+    assert.equal(git(first.worktree.path, 'diff', '--cached', '--name-only'), '');
+    assert.equal(git(second.worktree.path, 'diff', '--cached', '--name-only'), '');
+
+    const [verifiedA, verifiedB] = await Promise.all([
+      manager.manager.verifyArtifact({
+        runId: common.runId,
+        artifactId: capturedA.artifact.artifactId,
+      }),
+      manager.manager.verifyArtifact({
+        runId: common.runId,
+        artifactId: capturedB.artifact.artifactId,
+      }),
+    ]);
+    assert.equal(verifiedA.ok, true, verifiedA.message);
+    assert.equal(verifiedB.ok, true, verifiedB.message);
+    assert.equal(
+      verifiedA.resolvedTree,
+      git(
+        repo.root,
+        'rev-parse',
+        `${capturedA.artifact.ref.durableRef}^{tree}`,
+      ),
+    );
+    assert.equal(
+      verifiedB.resolvedTree,
+      git(
+        repo.root,
+        'rev-parse',
+        `${capturedB.artifact.ref.durableRef}^{tree}`,
+      ),
+    );
+
+    git(
+      repo.root,
+      'update-ref',
+      capturedA.artifact.ref.durableRef,
+      git(repo.root, 'rev-parse', `${repo.baseSha}^{tree}`),
+    );
+    const tamperedTree = await manager.manager.verifyArtifact({
+      runId: common.runId,
+      artifactId: capturedA.artifact.artifactId,
+    });
+    assert.equal(tamperedTree.ok, false);
+    assert.equal(tamperedTree.code, 'artifact_tree_mismatch');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput makes retries idempotent and rejects reuse by another turn', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const request = {
+    runId: 'run-capture-turn',
+    nodeId: 'node-a',
+    grantVersion: 1,
+  };
+  try {
+    const created = await manager.manager.createWriterWorktree({
+      ...request,
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+    });
+    assert.equal(created.ok, true, created.message);
+    const output = path.join(created.worktree.path, 'src', 'a', 'turn.txt');
+    writeFileSync(output, 'turn-a\n');
+
+    const first = await manager.manager.captureTurnOutput({
+      ...request,
+      turnId: 'turn-a',
+      turnStatus: 'completed',
+    });
+    assert.equal(first.ok, true, first.message);
+    const retried = await manager.manager.captureTurnOutput({
+      ...request,
+      turnId: 'turn-a',
+      turnStatus: 'completed',
+    });
+    assert.equal(retried.ok, true, retried.message);
+    assert.equal(retried.replayed, true);
+    assert.equal(retried.artifactId, first.artifactId);
+
+    git(repo.root, 'update-ref', '-d', first.artifact.ref.durableRef);
+    const repinned = await manager.manager.captureTurnOutput({
+      ...request,
+      turnId: 'turn-a',
+      turnStatus: 'completed',
+    });
+    assert.equal(repinned.ok, true, repinned.message);
+    const verified = await manager.manager.verifyArtifact({
+      runId: request.runId,
+      artifactId: first.artifactId,
+    });
+    assert.equal(verified.ok, true, verified.message);
+    assert.equal(verified.resolvedTree, first.resolvedTree);
+
+    const otherTurn = await manager.manager.captureTurnOutput({
+      ...request,
+      turnId: 'turn-b',
+      turnStatus: 'completed',
+    });
+    assert.equal(otherTurn.ok, false);
+    assert.equal(otherTurn.code, 'turn_output_reused');
+    const artifactsPath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      request.runId,
+      'artifacts.json',
+    );
+    assert.equal(JSON.parse(readFileSync(artifactsPath, 'utf8')).artifacts.length, 1);
+
+    writeFileSync(output, 'turn-b\n');
+    const advanced = await manager.manager.captureTurnOutput({
+      ...request,
+      turnId: 'turn-b',
+      turnStatus: 'completed',
+    });
+    assert.equal(advanced.ok, true, advanced.message);
+    assert.notEqual(advanced.artifactId, first.artifactId);
+    assert.equal(advanced.artifact.turnId, 'turn-b');
+    assert.equal(advanced.changedPaths.includes('src/a/turn.txt'), true);
+    assert.equal(JSON.parse(readFileSync(artifactsPath, 'utf8')).artifacts.length, 2);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput publishes nothing for unauthorized, linked, incomplete, or stale turns', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const common = {
+    runId: 'run-capture-reject',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    inputRefs: [],
+    dependencies: [],
+    environment: { node: process.version },
+    gitInputs: [],
+    grantVersion: 1,
+  };
+  const artifactsPath = path.join(
+    repo.root,
+    '.relay',
+    'collab',
+    common.runId,
+    'artifacts.json',
+  );
+  try {
+    const first = await manager.manager.createWriterWorktree({
+      ...common,
+      nodeId: 'node-a',
+      writeScope: ['src/a/**'],
+    });
+    const second = await manager.manager.createWriterWorktree({
+      ...common,
+      nodeId: 'node-b',
+      writeScope: ['src/b/**'],
+    });
+    assert.equal(first.ok, true, first.message);
+    assert.equal(second.ok, true, second.message);
+
+    writeFileSync(path.join(first.worktree.path, 'src', 'b', 'escape.txt'), 'outside scope\n');
+    const outsideScope = await manager.manager.captureTurnOutput({
+      runId: common.runId,
+      nodeId: 'node-a',
+      turnId: 'turn-outside',
+      grantVersion: 1,
+      turnStatus: 'completed',
+    });
+    assert.equal(outsideScope.ok, false);
+    assert.equal(outsideScope.code, 'user_constraint_violation');
+    rmSync(path.join(first.worktree.path, 'src', 'b', 'escape.txt'));
+
+    symlinkSync(
+      second.worktree.path,
+      path.join(first.worktree.path, 'src', 'a', 'node-b'),
+      'dir',
+    );
+    const otherNode = await manager.manager.captureTurnOutput({
+      runId: common.runId,
+      nodeId: 'node-a',
+      turnId: 'turn-link',
+      grantVersion: 1,
+      turnStatus: 'completed',
+    });
+    assert.equal(otherNode.ok, false);
+    assert.equal(otherNode.code, 'symlink_escape');
+    rmSync(path.join(first.worktree.path, 'src', 'a', 'node-b'));
+
+    writeFileSync(path.join(first.worktree.path, 'src', 'a', '.env'), 'TOKEN=capture\n');
+    const protectedPath = await manager.manager.captureTurnOutput({
+      runId: common.runId,
+      nodeId: 'node-a',
+      turnId: 'turn-protected',
+      grantVersion: 1,
+      turnStatus: 'completed',
+    });
+    assert.equal(protectedPath.ok, false);
+    assert.equal(protectedPath.code, 'protected_path');
+    rmSync(path.join(first.worktree.path, 'src', 'a', '.env'));
+    assert.equal(existsSync(artifactsPath), false);
+    assert.equal(
+      git(repo.root, 'for-each-ref', '--format=%(refname)', `refs/relay/collab/${common.runId}`),
+      '',
+    );
+
+    writeFileSync(path.join(first.worktree.path, 'src', 'a', 'allowed.txt'), 'allowed\n');
+    const incomplete = await manager.manager.captureTurnOutput({
+      runId: common.runId,
+      nodeId: 'node-a',
+      turnId: 'turn-incomplete',
+      grantVersion: 1,
+      turnStatus: 'active',
+    });
+    assert.equal(incomplete.ok, false);
+    assert.equal(incomplete.code, 'turn_not_completed');
+
+    const staleGrant = await manager.manager.captureTurnOutput({
+      runId: common.runId,
+      nodeId: 'node-a',
+      turnId: 'turn-stale',
+      grantVersion: 2,
+      turnStatus: 'completed',
+    });
+    assert.equal(staleGrant.ok, false);
+    assert.equal(staleGrant.code, 'grant_version_changed');
+    assert.equal(existsSync(artifactsPath), false);
+
+    git(first.worktree.path, 'add', 'src/a/allowed.txt');
+    git(first.worktree.path, 'commit', '-m', 'tampered writer Git metadata');
+    const movedBaseline = await manager.manager.captureTurnOutput({
+      runId: common.runId,
+      nodeId: 'node-a',
+      turnId: 'turn-moved-head',
+      grantVersion: 1,
+      turnStatus: 'completed',
+    });
+    assert.equal(movedBaseline.ok, false);
+    assert.equal(movedBaseline.code, 'worktree_state_mismatch');
+    assert.equal(existsSync(artifactsPath), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
 test('_run_and_node_ids_cannot_traverse_collaboration_runtime_root', async () => {
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
