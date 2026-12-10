@@ -146,6 +146,7 @@ const contextFor = (state, identity) => ({
   identity,
   capabilities: state.capabilities || state.run.capabilities || {},
   startGrant: state.startGrant || null,
+  confirmation: state.confirmation || null,
   run: state.run,
   now: Date.now(),
 });
@@ -284,6 +285,18 @@ const clearBlocked = (run) => {
 const allNodesComplete = (run) =>
   (run.nodes || []).length > 0
   && run.nodes.every((node) => node.status === 'completed');
+
+const awaitingRelayAcceptance = (state) => {
+  const run = state?.run;
+  const candidate = (run?.candidates || []).find(
+    (item) => item.candidateId === run?.currentCandidateId,
+  );
+  return !!(
+    candidate
+    && ['frozen', 'confirmed'].includes(candidate.status)
+    && state?.finalize?.status !== 'completed'
+  );
+};
 
 const waitingNodes = (run) =>
   (run.nodes || []).filter((node) => node.status === 'waiting');
@@ -445,6 +458,7 @@ export class CollabScheduler {
     limits = {},
     now = () => Date.now(),
     authorizeDispatch = null,
+    onResultAccepted = null,
     runtime = null,
     worktreeManager = null,
     invokeInitiatorAction = null,
@@ -457,6 +471,7 @@ export class CollabScheduler {
     this.authorizeDispatch = authorizeDispatch;
     this.invokeInitiatorAction = invokeInitiatorAction;
     this.worktreeManager = worktreeManager || runtime?.worktreeManager || null;
+    this.onResultAccepted = onResultAccepted;
     this.runtime = runtime || new CollabRuntime({
       controlRoot: store.controlRoot || null,
       worktreeManager: this.worktreeManager,
@@ -472,6 +487,8 @@ export class CollabScheduler {
     ensureSchedulerState(recovered.state.run);
     return {
       run: clone(recovered.state.run),
+      confirmation: clone(recovered.state.confirmation || null),
+      finalize: clone(recovered.state.finalize || null),
       boundary: clone(recovered.boundary),
       eventSeq: recovered.boundary.seq,
     };
@@ -578,7 +595,7 @@ export class CollabScheduler {
             }
           }
           for (const candidate of run.candidates || []) {
-            if (affected.has(candidate.nodeId)) {
+            if (affected.has(candidate.nodeId || candidate.integrationNodeId)) {
               candidate.status = 'invalidated';
               candidate.invalidatedAt = new Date(this.now()).toISOString();
             }
@@ -963,12 +980,34 @@ export class CollabScheduler {
         const candidate = run.candidates.find(
           (item) => item.candidateId === normalized.candidateId,
         );
+        const existingConfirmation = state.confirmation;
+        if (
+          candidate?.status === 'confirmed'
+          && existingConfirmation?.candidateId === candidate.candidateId
+          && existingConfirmation.evidenceDigest === candidate.evidenceDigest
+          && existingConfirmation.planRevision === run.planRevision
+          && existingConfirmation.decision === normalized.decision
+          && existingConfirmation.scopeDigest === candidate.scopeDigest
+          && existingConfirmation.approvalDigest === candidate.approvalDigest
+        ) {
+          return {
+            state,
+            events: [],
+            receipt: completed(
+              'confirm',
+              normalized.requestId,
+              clone(existingConfirmation),
+            ),
+          };
+        }
         if (
           !candidate
           || run.currentCandidateId !== normalized.candidateId
           || candidate.status !== 'frozen'
           || candidate.evidenceDigest !== normalized.evidenceDigest
           || candidate.planRevision !== run.planRevision
+          || typeof candidate.scopeDigest !== 'string'
+          || typeof candidate.approvalDigest !== 'string'
         ) {
           return {
             state,
@@ -986,6 +1025,8 @@ export class CollabScheduler {
           evidenceDigest: candidate.evidenceDigest,
           decision: normalized.decision,
           planRevision: run.planRevision,
+          scopeDigest: candidate.scopeDigest,
+          approvalDigest: candidate.approvalDigest,
           confirmedAt: new Date(this.now()).toISOString(),
         };
         state.confirmation = confirmation;
@@ -1568,7 +1609,7 @@ export class CollabScheduler {
             body: '',
           });
           result.resultMessageId = delivery.messageId;
-          run.status = allNodesComplete(run) ? 'completed' : 'active';
+          run.status = 'active';
           run.blocked = null;
           scheduler.blocked = null;
           scheduler.noProgressSince = null;
@@ -1635,21 +1676,57 @@ export class CollabScheduler {
         run.blocked = clone(scheduler.blocked);
         return blockedResult(scheduler.blocked);
       }
+      const integration = this.onResultAccepted && run.results.find((result) => (
+        result.status === 'accepted'
+        && result.body?.integration === true
+        && result.inputSnapshot?.planRevision === run.planRevision
+        && !run.candidates.some((candidate) => candidate.integrationResultId === result.resultId)
+      ));
+      if (integration) {
+        const resolved = await this.onResultAccepted({
+          runId,
+          nodeId: integration.nodeId,
+          turnId: integration.turnId,
+          resultId: integration.resultId,
+        }).catch((error) => ({
+          integration: { ok: false, code: error?.code, message: error?.message || String(error) },
+        }));
+        if (resolved?.integration?.ok) continue;
+        const current = await this.store.transact(runId, {}, (state) => {
+          if (state.run.planRevision !== run.planRevision || state.cancelling) {
+            return { state, events: [] };
+          }
+          const failure = resolved?.integration;
+          const blocked = setBlocked(
+            state.run,
+            failure?.code || 'integration_freeze_failed',
+            failure?.message || 'the accepted integration result could not be frozen',
+            { continueCondition: 'review the integration result and resume the run', now: this.now() },
+          );
+          return { state, events: [{ type: 'run_blocked', code: blocked.code }] };
+        });
+        if (current.run.blocked) return blockedResult(current.run.blocked);
+        continue;
+      }
       const controlNode = run.managedInitiator?.node;
       const controlReady = controlNode
         && ['pending', 'waiting'].includes(controlNode.status)
         && managedInitiatorInput(run)?.pending;
       const activeSlots = Object.values(scheduler.executionSlots).filter(Boolean).length;
       if (allNodesComplete(run) && !controlReady && activeSlots === 0) {
-        const status = controlNode ? 'awaiting_confirmation' : 'completed';
+        const awaitingAcceptance = awaitingRelayAcceptance(recovered.state);
+        const status = awaitingAcceptance ? 'active' : controlNode ? 'awaiting_confirmation' : 'completed';
         if (run.status !== status || run.blocked) {
           const updated = await this.store.transact(runId, {}, (state) => {
+            if (state.cancelling || ['cancelled', 'completed'].includes(state.run.status)) {
+              return { state, events: [] };
+            }
             state.run.status = status;
             state.run.blocked = null;
             ensureSchedulerState(state.run).blocked = null;
             return {
               state,
-              events: [{ type: controlNode ? 'run_awaiting_confirmation' : 'run_completed' }],
+              events: [{ type: status === 'completed' ? 'run_completed' : 'candidate_awaiting_relay_acceptance' }],
             };
           });
           return clone(updated.run);
@@ -1981,8 +2058,10 @@ export class CollabScheduler {
       && (!nodeId || turn.nodeId === nodeId)
     ));
     const requested = await this.store.transact(runId, {}, (state) => {
-      state.cancelling = true;
-      state.run.status = 'cancelling';
+      if (!nodeId) {
+        state.cancelling = true;
+        state.run.status = 'cancelling';
+      }
       const scheduler = ensureSchedulerState(state.run);
       const requestedTurns = state.run.turns.filter((turn) => (
         ['active', 'waiting', 'effect_unknown', 'permission_required'].includes(turn.status)
@@ -2064,7 +2143,7 @@ export class CollabScheduler {
       },
       (state) => {
         const scheduler = ensureSchedulerState(state.run);
-        state.cancelling = false;
+        if (!nodeId) state.cancelling = false;
         if (nodeId) {
           const node = nodeOf(state.run, nodeId);
           if (node) {

@@ -4,7 +4,11 @@ import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { CollabScheduler } from '../src/engines/collab/scheduler.mjs';
-import { CollabStore } from '../src/engines/collab/store.mjs';
+import {
+  CollabStore,
+  collabApprovedScopeDigest,
+  collabCandidateApprovalDigest,
+} from '../src/engines/collab/store.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
 
 const worker = {
@@ -168,13 +172,12 @@ test('resuming a blocked managed initiator retries its plan in a new official tu
   assert.notEqual(controlTurns[0].turnId, controlTurns[1].turnId);
 });
 
-test('a managed initiator receives frozen evidence and confirms the exact candidate', async (t) => {
+test('a recovered integration result is frozen and confirmed by the managed initiator', async (t) => {
   const candidate = {
     candidateId: 'candidate-review',
     status: 'frozen',
     planRevision: 1,
     evidenceDigest: 'a'.repeat(64),
-    integrationResultId: 'integration-review',
     acceptanceDigest: 'b'.repeat(64),
     artifactDigests: [{ artifactId: 'review-output', digest: 'c'.repeat(64) }],
     resultRefs: [{ ref: 'review-summary', digest: 'd'.repeat(64) }],
@@ -192,15 +195,43 @@ test('a managed initiator receives frozen evidence and confirms the exact candid
       };
     }
     return { body: { action, processedMessageIds: input.inputSnapshot.messageIds } };
+  }, {
+    adapters: {
+      reviewer: createSyntheticAdapter({
+        adapterId: worker.adapterId,
+        script: async () => ({ outcome: 'propose', body: { integration: true, count: 3 } }),
+      }),
+    },
   });
+
   await fixture.scheduler.run(fixture.runId);
-  await fixture.store.transact(fixture.runId, {}, (state) => {
-    state.run.candidates.push(candidate);
-    state.run.currentCandidateId = candidate.candidateId;
-    return { state, events: [{ type: 'fixture_candidate_frozen' }] };
+  const before = (await fixture.store.recover(fixture.runId)).state.run;
+  assert.equal(before.results[0].status, 'accepted');
+  assert.equal(before.candidates.length, 0);
+  let integrations = 0;
+  const recoveredScheduler = new CollabScheduler({
+    store: fixture.store,
+    adapters: fixture.scheduler.adapters,
+    onResultAccepted: async ({ runId, resultId }) => {
+      assert.equal(resultId, before.results[0].resultId);
+      integrations += 1;
+      await fixture.store.transact(runId, {}, (state) => {
+        const frozen = {
+          ...candidate,
+          integrationResultId: resultId,
+          scopeDigest: collabApprovedScopeDigest(state.run),
+        };
+        frozen.approvalDigest = collabCandidateApprovalDigest(runId, frozen);
+        state.run.candidates.push(frozen);
+        state.run.currentCandidateId = candidate.candidateId;
+        return { state, events: [{ type: 'fixture_candidate_frozen' }] };
+      });
+      return { integration: { ok: true } };
+    },
   });
-  await fixture.scheduler.run(fixture.runId);
-  assert.equal(offered.integrationResultId, candidate.integrationResultId);
+  await recoveredScheduler.run(fixture.runId);
+  assert.equal(integrations, 1);
+  assert.equal(offered?.integrationResultId, before.results[0].resultId);
   assert.equal(offered.acceptanceDigest, candidate.acceptanceDigest);
   assert.deepEqual(offered.artifactDigests, candidate.artifactDigests);
   assert.deepEqual(offered.resultRefs, candidate.resultRefs);
@@ -210,6 +241,8 @@ test('a managed initiator receives frozen evidence and confirms the exact candid
   assert.equal(state.confirmation?.candidateId, candidate.candidateId);
   assert.equal(state.confirmation?.evidenceDigest, candidate.evidenceDigest);
   assert.notEqual(state.run.status, 'completed');
+  await recoveredScheduler.run(fixture.runId);
+  assert.equal(integrations, 1);
 });
 
 test('official worker replies wake peers and are committed with their turn outcomes', async (t) => {

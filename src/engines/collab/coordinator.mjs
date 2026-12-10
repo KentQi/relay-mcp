@@ -25,6 +25,7 @@ import {
   normalizeCollabRequest,
   validateCollabRequest,
 } from './contract.mjs';
+import { CollabFinalizer } from './finalize.mjs';
 import { createManagedInitiator } from './managed-initiator.mjs';
 import { CollabScheduler } from './scheduler.mjs';
 import { createCollabWorktreeManager } from './worktrees.mjs';
@@ -907,11 +908,13 @@ const invokeStart = async ({
 const invokeReceipt = async ({
   store,
   scheduler,
+  finalizer,
   controlRoot,
   request,
   connection,
   authorizeStart,
   scheduleRun,
+  trackBackground,
 }) => {
   const normalized = normalizeCollabRequest({ ...request, root: controlRoot });
   if (!normalized.ok) return normalized.receipt;
@@ -976,6 +979,56 @@ const invokeReceipt = async ({
       break;
     case 'confirm':
       receipt = await scheduler.confirm(canonicalRequest, { identity });
+      if (
+        receipt?.status === COLLAB_STATUSES.COMPLETED
+        && canonicalRequest.decision === 'accept'
+      ) {
+        const recovered = await store.recover(canonicalRequest.runId);
+        const candidate = (recovered.state.run.candidates || []).find(
+          (item) => item.candidateId === canonicalRequest.candidateId,
+        );
+        if (candidate?.source === 'integration_result') {
+          const finalization = finalizer.finalize({
+            runId: canonicalRequest.runId,
+            candidateId: canonicalRequest.candidateId,
+            evidenceDigest: canonicalRequest.evidenceDigest,
+            requestId: canonicalRequest.requestId,
+          });
+          trackBackground(finalization.catch(async (error) => {
+            await store.transact(canonicalRequest.runId, {}, (state) => {
+              if (state.finalize?.candidateId === canonicalRequest.candidateId) {
+                state.finalize.lastError = {
+                  code: error?.code || 'finalize_background_failed',
+                  message: error?.message || String(error),
+                  at: new Date().toISOString(),
+                };
+              }
+              return {
+                state,
+                events: [{
+                  type: 'finalize_background_failed',
+                  candidateId: canonicalRequest.candidateId,
+                }],
+              };
+            }).catch(() => {});
+          }));
+          receipt = makeCollabReceipt({
+            action: 'confirm',
+            status: COLLAB_STATUSES.ACCEPTED,
+            requestId: canonicalRequest.requestId,
+            details: {
+              confirmation: receipt.details,
+              candidateId: canonicalRequest.candidateId,
+              evidenceDigest: canonicalRequest.evidenceDigest,
+              finalize: {
+                status: COLLAB_STATUSES.ACCEPTED,
+                waitAction: 'status',
+              },
+              statusLocation: path.join(controlRoot, COLLAB_REL, canonicalRequest.runId),
+            },
+          });
+        }
+      }
       break;
     case 'authorize':
       receipt = await scheduler.authorize(canonicalRequest, { identity });
@@ -990,13 +1043,65 @@ const invokeReceipt = async ({
         identity,
       }));
       break;
-    case 'cancel':
-      receipt = schedulerLifecycleReceipt('cancel', canonicalRequest, await scheduler.cancel(canonicalRequest.runId, {
+    case 'cancel': {
+      const recovered = await store.recover(canonicalRequest.runId);
+      const validation = validateCollabRequest(canonicalRequest, {
+        trustedChannel: true,
+        identity,
+        capabilities: connection.capabilities,
+        confirmation: recovered.state.confirmation || null,
+        run: recovered.state.run,
+        now: Date.now(),
+      });
+      if (validation.status !== COLLAB_STATUSES.VALIDATED) {
+        receipt = validation;
+        break;
+      }
+      const finalizeStatus = recovered.state.finalize?.status || null;
+      if (
+        !canonicalRequest.nodeId
+        && ['publishing', 'published', 'completed'].includes(finalizeStatus)
+      ) {
+        receipt = await finalizer.cancel(canonicalRequest.runId, {
+          requestId: canonicalRequest.requestId,
+          reason: 'cancel requested while finalize owns publication',
+        });
+        break;
+      }
+      const schedulerResult = await scheduler.cancel(canonicalRequest.runId, {
         nodeId: canonicalRequest.nodeId || null,
         requestId: canonicalRequest.requestId,
         identity,
-      }));
+      });
+      receipt = schedulerLifecycleReceipt('cancel', canonicalRequest, schedulerResult);
+      if (!canonicalRequest.nodeId && schedulerResult?.status === COLLAB_STATUSES.COMPLETED) {
+        const cancelled = await store.recover(canonicalRequest.runId);
+        if (
+          cancelled.state.cancelled === true
+          && cancelled.state.run.status === 'cancelled'
+          && cancelled.state.finalize
+        ) {
+          const finalizedCancel = await finalizer.cancel(canonicalRequest.runId, {
+            requestId: canonicalRequest.requestId,
+            reason: 'cancel committed by collaboration scheduler',
+          });
+          if (!finalizedCancel.ok) {
+            receipt = makeCollabReceipt({
+              action: 'cancel',
+              status: finalizedCancel.status || COLLAB_STATUSES.EFFECT_UNKNOWN,
+              code: finalizedCancel.code || 'finalize_cancel_failed',
+              message: finalizedCancel.message || null,
+              requestId: canonicalRequest.requestId,
+              details: {
+                scheduler: receipt,
+                finalize: finalizedCancel,
+              },
+            });
+          }
+        }
+      }
       break;
+    }
     default:
       receipt = receiptRejected(
         canonicalRequest.action,
@@ -1015,6 +1120,7 @@ const dispatchRequest = async ({
   endpoint,
   store,
   scheduler,
+  finalizer,
   brokerByToken,
   connections,
   authorizeStart,
@@ -1022,6 +1128,7 @@ const dispatchRequest = async ({
   hostConfigGeneration,
   close,
   scheduleRun,
+  trackBackground,
 }) => {
   if (request?.protocol !== PROTOCOL || request?.version !== PROTOCOL_VERSION) {
     return { ok: false, code: 'protocol_mismatch', message: 'coordinator protocol/version mismatch' };
@@ -1099,6 +1206,8 @@ const dispatchRequest = async ({
         ok: true,
         kind: 'status',
         run: snapshot.run,
+        confirmation: snapshot.confirmation,
+        finalize: snapshot.finalize,
         boundary: snapshot.boundary,
         eventSeq: snapshot.eventSeq,
       };
@@ -1153,11 +1262,13 @@ const dispatchRequest = async ({
       const receipt = await invokeReceipt({
         store,
         scheduler,
+        finalizer,
         controlRoot: endpoint.controlRoot,
         request: request.request,
         connection,
         authorizeStart,
         scheduleRun,
+        trackBackground,
       });
       return { ok: true, kind: 'invoke', receipt };
     } catch (error) {
@@ -1290,6 +1401,7 @@ export const startCoordinator = async ({
   onClose = null,
   brokers = [],
   adapters = {},
+  finalizer = null,
   schedulerLimits = {},
   writerInventory = discoverLegacyWriterInventory,
 } = {}) => {
@@ -1328,6 +1440,15 @@ export const startCoordinator = async ({
     }
     worktreeManager = worktreeManagerReceipt.manager;
   }
+  const collabFinalizer = finalizer || new CollabFinalizer({
+    controlRoot: paths.controlRoot,
+    store: collabStore,
+  });
+  const pendingWork = new Set();
+  const trackBackground = (operation) => {
+    pendingWork.add(operation);
+    operation.finally(() => pendingWork.delete(operation)).catch(() => {});
+  };
   const scheduler = new CollabScheduler({
     store: collabStore,
     adapters,
@@ -1336,17 +1457,21 @@ export const startCoordinator = async ({
     invokeInitiatorAction: (request, identity) => invokeReceipt({
       store: collabStore,
       scheduler,
+      finalizer: collabFinalizer,
       controlRoot: paths.controlRoot,
       request,
       connection: { identity },
       scheduleRun: () => {},
+      trackBackground,
+    }),
+    onResultAccepted: async ({ runId, nodeId, resultId }) => ({
+      integration: await collabFinalizer.freezeFromRun({ runId, nodeId, resultId }),
     }),
   });
-  const pendingSchedulerRuns = new Set();
   const scheduleRun = (runId) => kickScheduler(
     scheduler,
     runId,
-    pendingSchedulerRuns,
+    pendingWork,
   );
   const brokerEntries = normalizeBrokerEntries(brokers);
   const brokerTokens = Object.create(null);
@@ -1453,11 +1578,11 @@ export const startCoordinator = async ({
     if (closing) return closed;
     closing = true;
     await new Promise((resolve) => server.close(() => resolve()));
-    await removeEndpointFiles(paths);
     await onClose?.(reason);
-    while (pendingSchedulerRuns.size > 0) {
-      await Promise.all([...pendingSchedulerRuns]);
+    while (pendingWork.size > 0) {
+      await Promise.all([...pendingWork]);
     }
+    await removeEndpointFiles(paths);
     closeResolve();
     return closed;
   };
@@ -1491,6 +1616,7 @@ export const startCoordinator = async ({
           endpoint,
           store: collabStore,
           scheduler,
+          finalizer: collabFinalizer,
           brokerByToken,
           connections,
           authorizeStart,
@@ -1498,6 +1624,7 @@ export const startCoordinator = async ({
           hostConfigGeneration,
           close,
           scheduleRun,
+          trackBackground,
         });
       } catch (error) {
         response = {
@@ -1540,6 +1667,7 @@ export const startCoordinator = async ({
     ...endpoint,
     store: collabStore,
     scheduler,
+    finalizer: collabFinalizer,
     brokerTokens,
     createBrokerClient: (brokerId) => {
       const brokerToken = brokerTokens[brokerId];
