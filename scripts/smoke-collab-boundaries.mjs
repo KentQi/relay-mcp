@@ -1686,6 +1686,64 @@ test('captureTurnOutput revalidates the strict run workspace binding before capt
   }
 });
 
+test('captureTurnOutput discards quarantine when the ledger changes during capture', async () => {
+  const repo = createRepository();
+  try {
+    const runId = 'run-capture-revision-race';
+    const { workspace } = createRegisteredCaptureWriter({ repo, runId });
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    let verifications = 0;
+    const captureAuthority = {
+      read: store.captureVerifier.read,
+      async verify(facts) {
+        verifications += 1;
+        if (verifications === 1) {
+          return { ok: true, status: 'verified', facts };
+        }
+        return {
+          ok: false,
+          status: 'paused',
+          code: 'stale_turn',
+          message: 'node revision changed during capture',
+        };
+      },
+    };
+    const manager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority,
+    });
+    const objects = () => new Set(
+      git(repo.root, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+        .split('\n')
+        .filter(Boolean),
+    );
+    const before = objects();
+    writeFileSync(path.join(workspace, 'src', 'a', 'raced.txt'), 'raced\n');
+
+    const captured = await manager.manager.captureTurnOutput({
+      capability: capabilities['node-a'],
+    });
+
+    assert.equal(captured.ok, false);
+    assert.equal(captured.code, 'stale_turn');
+    assert.equal(verifications, 2);
+    assert.deepEqual(objects(), before);
+    assert.equal(existsSync(path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      runId,
+      'artifacts.json',
+    )), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
 test('captureTurnOutput authorization rejection leaves the formal Git object database unchanged', async () => {
   const repo = createRepository();
   try {
