@@ -44,6 +44,7 @@ export const buildTurnPrompt = (input, session) => {
       ? [
           'Follow assignment.title and verify assignment.acceptance. Use only the supplied messages and authorized results as collaboration inputs.',
           'Respond with a JSON object containing outcome (propose, wait, or fail) and body. When waiting for a peer, include waitingOn with their participant IDs.',
+          'To message one peer in this run, put relayMessage (to, body, and optional inReplyTo from an incoming message) and the business result under body, using the result field for the business result.',
         ]
       : []),
     `<relay_collab_data encoding="${encoding}">`,

@@ -277,6 +277,55 @@ const allNodesComplete = (run) =>
 const waitingNodes = (run) =>
   (run.nodes || []).filter((node) => node.status === 'waiting');
 
+const enqueueMessage = (state, request, sender, now, turnId = null) => {
+  const run = state.run;
+  const scheduler = ensureSchedulerState(run);
+  const waiting = waitingNodes(run).filter((node) => node.participantId === request.to);
+  for (const node of waiting) {
+    node.wakePending = true;
+    node.status = 'pending';
+    node.wait = null;
+  }
+  if (waiting.length) {
+    clearBlocked(run);
+    run.status = 'active';
+    scheduler.noProgressSince = new Date(now).toISOString();
+  }
+  const message = appendInbox(state, {
+    kind: 'message',
+    sender,
+    recipient: request.to,
+    body: request.body,
+    inReplyTo: request.inReplyTo || null,
+    ...(turnId ? { sentFromTurn: turnId } : {}),
+  });
+  scheduler.lastRelevantWakeSeq = message.seq;
+  return message;
+};
+
+const workerMessage = (state, identity, turn, value) => {
+  if (
+    !value
+    || typeof value !== 'object'
+    || Array.isArray(value)
+    || Object.keys(value).some((key) => !['to', 'body', 'inReplyTo'].includes(key))
+    || typeof value.body !== 'string'
+    || Buffer.byteLength(value.body, 'utf8') > 8192
+    || value.to === turn.participantId
+    || (value.inReplyTo && !turn.inputSnapshot.messageIds.includes(value.inReplyTo))
+  ) {
+    return rejected('send', COLLAB_ERROR_CODES.INVALID_REQUEST,
+      'use a distinct run recipient and an optional reply target from this turn');
+  }
+  return validateCollabRequest({
+    ...value,
+    root: state.run.controlRoot,
+    runId: state.run.runId,
+    action: 'send',
+    requestId: `turn-send-${turn.turnId}`,
+  }, contextFor(state, identity));
+};
+
 const isDependencySatisfied = (run, node, dependencyId) => {
   const dependency = nodeOf(run, dependencyId);
   return dependency?.status === 'completed'
@@ -597,27 +646,8 @@ export class CollabScheduler {
         requestDigest: requestDigest(normalized),
       },
       (state) => {
-        const run = state.run;
-        const scheduler = ensureSchedulerState(run);
-        const waiting = waitingNodes(run).filter((node) => node.participantId === normalized.to);
-        for (const node of waiting) {
-          node.wakePending = true;
-          node.status = 'pending';
-          node.wait = null;
-        }
-        if (waiting.length) {
-          clearBlocked(run);
-          run.status = 'active';
-          scheduler.noProgressSince = new Date(this.now()).toISOString();
-        }
-        const message = appendInbox(state, {
-          kind: 'message',
-          sender: identity.kind === 'participant' ? identity.participantId : identity.id,
-          recipient: normalized.to,
-          body: normalized.body,
-          inReplyTo: normalized.inReplyTo || null,
-        });
-        scheduler.lastRelevantWakeSeq = message.seq;
+        const sender = identity.kind === 'participant' ? identity.participantId : identity.id;
+        const message = enqueueMessage(state, normalized, sender, this.now());
         return {
           state,
           events: [{
@@ -731,6 +761,27 @@ export class CollabScheduler {
             ),
           };
         }
+        let outcome = normalized.outcome;
+        let messageFailure = null;
+        const events = [];
+        if (outcome !== 'fail' && Object.hasOwn(adapterResult || {}, 'relayMessage')) {
+          const send = workerMessage(state, identity, activeTurn, adapterResult.relayMessage);
+          if (send.status === COLLAB_STATUSES.VALIDATED) {
+            const delivery = enqueueMessage(
+              state,
+              send.details.request,
+              activeTurn.participantId,
+              this.now(),
+              activeTurn.turnId,
+            );
+            events.push({ type: 'message_enqueued', messageId: delivery.messageId,
+              recipient: delivery.recipient, seq: delivery.seq });
+            activeTurn.outgoingMessageId = delivery.messageId;
+          } else {
+            outcome = 'fail';
+            messageFailure = { code: 'relay_message_invalid', message: send.error?.message || send.code };
+          }
+        }
         if (sessionUpdate?.sessionKey && sessionUpdate.sessionHandle) {
           scheduler.sessionHandles[sessionUpdate.sessionKey] = clone(
             sessionUpdate.sessionHandle,
@@ -752,7 +803,7 @@ export class CollabScheduler {
         releaseTurnSlot(run, activeTurn);
         activeTurn.finishedAt = new Date(this.now()).toISOString();
         let receipt;
-        if (normalized.outcome === 'wait') {
+        if (outcome === 'wait') {
           activeTurn.status = 'waiting';
           activeTurn.waitingOn = [...(adapterResult?.waitingOn || [])];
           node.status = 'waiting';
@@ -778,7 +829,7 @@ export class CollabScheduler {
             woke: queued.length > 0,
             turnId: activeTurn.turnId,
           });
-        } else if (normalized.outcome === 'propose') {
+        } else if (outcome === 'propose') {
           activeTurn.status = 'completed';
           node.status = 'completed';
           node.wait = null;
@@ -817,7 +868,8 @@ export class CollabScheduler {
           node.status = 'failed';
           node.wait = null;
           const failure = clone(
-            adapterResult?.failure
+            messageFailure
+            || adapterResult?.failure
             || adapterResult?.body?.error
             || {
               code: 'adapter_failure',
@@ -846,11 +898,7 @@ export class CollabScheduler {
         }
         return {
           state,
-          events: [{
-            type: 'turn_outcome_accepted',
-            turnId: activeTurn.turnId,
-            outcome: normalized.outcome,
-          }],
+          events: [...events, { type: 'turn_outcome_accepted', turnId: activeTurn.turnId, outcome }],
           receipt,
         };
       },
@@ -2597,6 +2645,10 @@ export class CollabScheduler {
         return await this.#recordInitiatorReply(runId, prepared, adapterResult, session);
       }
       const outcome = adapterResult?.outcome || 'propose';
+      const body = adapterResult?.body;
+      const hasRelayMessage = prepared.node.title
+        && adapterResult?.evidence?.turn?.turnId === prepared.turn.turnId
+        && Object.hasOwn(body || {}, 'relayMessage');
       const current = await this.store.recover(runId);
       const currentTurn = current.state.run.turns.find(
         (turn) => turn.turnId === prepared.turn.turnId,
@@ -2616,7 +2668,8 @@ export class CollabScheduler {
       }, {
         adapterResult: {
           callRef: adapterResult?.callRef || null,
-          body: adapterResult?.body ?? null,
+          body: (hasRelayMessage ? body.result : body) ?? null,
+          ...(hasRelayMessage ? { relayMessage: body.relayMessage } : {}),
           waitingOn: adapterResult?.waitingOn || [],
           adapterStatus: adapterResult?.status || null,
           adapterEvidence: adapterResult?.evidence || null,

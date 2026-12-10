@@ -27,24 +27,29 @@ const plan = {
   }],
 };
 
-const setup = async (t, script) => {
+const asOfficialReceipt = (adapter) => {
+  const startTurn = adapter.startTurn.bind(adapter);
+  adapter.startTurn = async (session, input) => {
+    const result = await startTurn(session, input);
+    const status = result.outcome === 'wait' ? 'waiting' : 'completed';
+    return {
+      ok: true,
+      status,
+      turn: { turnId: input.turnId, callRef: result.callRef, status },
+      result: { outcome: result.outcome || 'propose', body: result.body, waitingOn: result.waitingOn },
+    };
+  };
+  return adapter;
+};
+
+const setup = async (t, script, options = {}) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-managed-initiator-'));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const root = await realpath(temp);
   await mkdir(path.join(root, '.relay'));
   const runId = 'run-managed';
   const store = new CollabStore({ controlRoot: root });
-  const initiator = createSyntheticAdapter({ adapterId: 'fixture-initiator', script });
-  const startTurn = initiator.startTurn.bind(initiator);
-  initiator.startTurn = async (session, input) => {
-    const business = await startTurn(session, input);
-    return {
-      ok: true,
-      status: 'completed',
-      turn: { turnId: input.turnId, callRef: business.callRef, status: 'completed' },
-      result: { outcome: 'propose', body: business.body },
-    };
-  };
+  const initiator = asOfficialReceipt(createSyntheticAdapter({ adapterId: 'fixture-initiator', script }));
   await store.initializeRun(runId, {
     run: {
       runId,
@@ -52,7 +57,11 @@ const setup = async (t, script) => {
       controlRoot: root,
       initiatorId: 'initiator-1',
       planRevision: 0,
-      constraints: { version: 1, participants: [worker], acceptance: 'Review the fixture' },
+      constraints: {
+        version: 1,
+        participants: options.participants || [worker],
+        acceptance: 'Review the fixture',
+      },
       status: 'active',
       managedInitiator: {
         participant: {
@@ -81,6 +90,7 @@ const setup = async (t, script) => {
         adapterId: worker.adapterId,
         script: async () => ({ outcome: 'propose', body: { count: 3 } }),
       }),
+      ...options.adapters,
     },
   });
   return { store, runId, scheduler, initiator };
@@ -129,4 +139,72 @@ test('a managed initiator cannot apply user authorization or acknowledge invente
     assert.equal(run.turns.length, 1);
     assert.equal(fixture.initiator.calls, 1);
   }
+});
+
+test('official worker replies wake peers and are committed with their turn outcomes', async (t) => {
+  const writer = { ...worker, participantId: 'writer', adapterId: 'fixture-writer', role: 'author' };
+  const peerPlan = {
+    ...plan,
+    participants: [worker, writer],
+    nodes: [...plan.nodes, {
+      nodeId: 'draft',
+      participantId: 'writer',
+      title: 'Draft a statement',
+      acceptance: 'Apply the reviewer answer',
+    }],
+  };
+  const fixture = await setup(t, async ({ input }) => ({
+    body: {
+      action: input.inputSnapshot.planRevision === 0 ? peerPlan : null,
+      processedMessageIds: input.inputSnapshot.messageIds,
+    },
+  }), {
+    participants: peerPlan.participants,
+    adapters: {
+      writer: asOfficialReceipt(createSyntheticAdapter({
+        adapterId: writer.adapterId,
+        script: async ({ input }) => {
+          const answer = input.messages.find((message) => message.body === 'accepted wording');
+          return answer
+            ? { outcome: 'propose', body: { wording: answer.body } }
+            : {
+                outcome: 'wait',
+                waitingOn: ['reviewer'],
+                body: { relayMessage: { to: 'reviewer', body: 'please review wording' } },
+              };
+        },
+      })),
+      reviewer: asOfficialReceipt(createSyntheticAdapter({
+        adapterId: worker.adapterId,
+        script: async ({ input }) => {
+          const request = input.messages.find((message) => message.body === 'please review wording');
+          return request
+            ? {
+                outcome: 'propose',
+                body: {
+                  result: { reviewed: true },
+                  relayMessage: { to: 'writer', body: 'accepted wording', inReplyTo: request.messageId },
+                },
+              }
+            : { outcome: 'wait', waitingOn: ['writer'] };
+        },
+      })),
+    },
+  });
+  await fixture.scheduler.run(fixture.runId);
+  const { run } = (await fixture.store.recover(fixture.runId)).state;
+  const direct = run.messages.filter((message) => message.kind === 'message');
+  assert.deepEqual(direct.map((message) => [message.sender, message.recipient]), [
+    ['writer', 'reviewer'], ['reviewer', 'writer'],
+  ]);
+  assert.equal(direct[1].inReplyTo, direct[0].messageId);
+  for (const message of direct) {
+    const sender = run.turns.find((turn) => turn.turnId === message.sentFromTurn);
+    const reader = run.turns.find((turn) => turn.turnId === message.processedByTurn);
+    assert.equal(sender.participantId, message.sender);
+    assert.equal(reader.participantId, message.recipient);
+    assert.ok(reader.inputSnapshot.messageIds.includes(message.messageId));
+  }
+  assert.deepEqual(run.results.find((item) => item.nodeId === 'review').body, { reviewed: true });
+  assert.deepEqual(run.results.find((item) => item.nodeId === 'draft').body, { wording: 'accepted wording' });
 });
