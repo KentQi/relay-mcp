@@ -1591,6 +1591,111 @@ test('send_idempotency_conflicts_on_changed_body_and_replays_original_receipt', 
   }
 });
 
+test('close_waits_for_queued_scheduler_work_before_releasing_the_runtime_root', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  const runEntered = deferred();
+  const runRelease = deferred();
+  const runDone = deferred();
+  const onCloseEntered = deferred();
+  const onCloseRelease = deferred();
+  let runStarted = false;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const {
+      CollabStore,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const participants = [{
+      participantId: 'worker-a',
+      adapterId: 'synthetic',
+      role: 'worker',
+      writeScope: [],
+    }];
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun('run-close-drains-scheduler', {
+      run: {
+        runId: 'run-close-drains-scheduler',
+        controlRoot: await realpath(root),
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        planRevision: 0,
+        constraints: {
+          version: 1,
+          participants,
+          allowedModes: ['result'],
+        },
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      sequence: 0,
+    });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      writerInventory: async () => [],
+      onClose: async () => {
+        onCloseEntered.resolve();
+        await onCloseRelease.promise;
+      },
+    });
+    const originalRun = handle.scheduler.run.bind(handle.scheduler);
+    handle.scheduler.run = async (runId) => {
+      runStarted = true;
+      runEntered.resolve();
+      await runRelease.promise;
+      try {
+        return await originalRun(runId);
+      } finally {
+        runDone.resolve();
+      }
+    };
+    const client = handle.createBrokerClient('initiator');
+    const planned = await client.invoke({
+      root,
+      action: 'plan',
+      runId: 'run-close-drains-scheduler',
+      expectedPlanRevision: 0,
+      participants,
+      nodes: [],
+      requestId: 'plan-close-drains-scheduler',
+    });
+    assert.equal(planned.receipt.status, 'completed', JSON.stringify(planned));
+    await runEntered.promise;
+
+    let closeResolved = false;
+    const closing = handle.close().then(() => {
+      closeResolved = true;
+    });
+    await onCloseEntered.promise;
+    onCloseRelease.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+      closeResolved,
+      false,
+      'coordinator close resolved while a queued scheduler run was still active',
+    );
+
+    runRelease.resolve();
+    await closing;
+    await runDone.promise;
+  } finally {
+    onCloseRelease.resolve();
+    runRelease.resolve();
+    if (handle) await handle.close().catch(() => {});
+    if (runStarted) await runDone.promise;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('plan_replays_committed_receipt_before_mutable_revision_validation', async () => {
   const root = await makeRoot();
   let handle = null;
@@ -1751,6 +1856,65 @@ test('omitted_node_versions_reach_dispatch_and_stale_reports_are_rejected', asyn
     });
     assert.equal(stale.receipt.status, 'rejected');
     assert.equal(stale.receipt.code, 'stale_turn');
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('start_persists_and_replays_the_trusted_start_grant_and_user_id', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      writerInventory: async () => [],
+    });
+    const request = {
+      root,
+      action: 'start',
+      mode: 'result',
+      constraints: {
+        version: 1,
+        participants: [{
+          participantId: 'worker-a',
+          adapterId: 'synthetic',
+          role: 'worker',
+          writeScope: [],
+        }],
+        allowedModes: ['result'],
+        returnTo: 'managed',
+        acceptance: 'fixture',
+      },
+      requestId: 'start-durable-trusted-grant',
+    };
+    const client = handle.createBrokerClient('initiator');
+    const first = await client.invoke(request);
+    assert.equal(first.receipt.status, 'accepted', JSON.stringify(first));
+    const runId = first.receipt.details.runId;
+    const initial = await store.recover(runId);
+    assert.equal(initial.state.userId, 'broker:initiator');
+    assert.equal(initial.state.startGrant.userId, 'broker:initiator');
+    assert.equal(initial.state.startGrant.initiatorId, 'initiator-1');
+    assert.equal(initial.state.startGrant.controlRoot, await realpath(root));
+    assert.deepEqual(initial.state.startGrant.constraints, request.constraints);
+
+    await store.transact(runId, {}, (state) => {
+      state.run.status = 'preparing';
+      return { state, events: [{ type: 'fixture_grant_replay_gap' }] };
+    });
+    const replay = await client.invoke(request);
+    assert.equal(replay.receipt.status, 'accepted');
+    assert.deepEqual(replay.receipt, first.receipt);
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.run.status, 'active');
+    assert.equal(recovered.state.userId, initial.state.userId);
+    assert.deepEqual(recovered.state.startGrant, initial.state.startGrant);
   } finally {
     if (handle) await handle.close().catch(() => {});
     await rm(root, { recursive: true, force: true });

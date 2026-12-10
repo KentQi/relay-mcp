@@ -1591,7 +1591,7 @@ export const createCliAdapter = (spec) => {
       if (decision.grantVersion !== pending.grantVersion) {
         return failure('stale_turn', 'grant_version_changed', 'permission grantVersion is stale');
       }
-      if (decision.actionDigest !== pending.actionDigest) {
+      if (permissionDigest(request) !== pending.actionDigest) {
         return failure('invalid_request', 'action_changed', 'permission action changed after approval');
       }
       if (request.respondedAt) {

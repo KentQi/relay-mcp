@@ -248,6 +248,8 @@ const normalizeTurnInput = (input) => {
       messageId: typeof message.messageId === 'string' ? message.messageId : null,
       sender: typeof message.sender === 'string' ? message.sender : null,
       body: message.body,
+      ...(typeof message.resultId === 'string' ? { resultId: message.resultId } : {}),
+      ...(typeof message.inReplyTo === 'string' ? { inReplyTo: message.inReplyTo } : {}),
     });
   }
   const rawRefs =
@@ -266,6 +268,7 @@ const normalizeTurnInput = (input) => {
       inputRefs: [...rawRefs],
       node: input.node,
       authorizedInputs: input.authorizedInputs,
+      managedInitiator: input.managedInitiator,
     },
   };
 };
