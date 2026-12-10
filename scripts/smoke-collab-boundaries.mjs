@@ -496,6 +496,14 @@ test('approval_store_validates_start_grant_against_the_actual_run_mode', async (
     generation: 1,
   };
   try {
+    const missingMode = await createApprovalStore({
+      adapterId: 'synthetic',
+      startGrant: grant,
+      now: () => 1_900_000_000_000,
+    });
+    assert.equal(missingMode.ok, false);
+    assert.equal(missingMode.code, 'invalid_request');
+
     const wrongMode = await createApprovalStore({
       adapterId: 'synthetic',
       mode: 'result',
@@ -504,6 +512,15 @@ test('approval_store_validates_start_grant_against_the_actual_run_mode', async (
     });
     assert.equal(wrongMode.ok, false);
     assert.equal(wrongMode.code, 'unsupported_mode');
+
+    const missingTask = await createApprovalStore({
+      adapterId: 'synthetic',
+      mode: 'worktree',
+      startGrant: grant,
+      now: () => 1_900_000_000_000,
+    });
+    assert.equal(missingTask.ok, false);
+    assert.equal(missingTask.code, 'invalid_request');
 
     const actualMode = await createApprovalStore({
       adapterId: 'synthetic',
@@ -600,9 +617,21 @@ test('file_write_requires_current_fence_and_exact_content_before_effect', async 
     assert.equal(callbackEffects, 0);
     assert.equal(store.getApproval(requested.approval.approvalId).status, 'authorized');
 
+    let capturedInvocation = null;
+    const observedFence = new Proxy(made.worktree.executionFence, {
+      get(target, property, receiver) {
+        if (property === 'wrapInvocation') {
+          return (invocation) => {
+            capturedInvocation = invocation;
+            return target.wrapInvocation(invocation);
+          };
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
     const fencedBinding = {
       ...unsignedBinding,
-      executionFence: made.worktree.executionFence,
+      executionFence: observedFence,
     };
     const changedContent = await store.executeApproval({
       approvalId: requested.approval.approvalId,
@@ -623,9 +652,123 @@ test('file_write_requires_current_fence_and_exact_content_before_effect', async 
     assert.equal(executed.ok, true, executed.message);
     assert.equal(executed.status, 'executed');
     assert.equal(executed.result.sha256, sha256('allowed\n'));
+    assert.equal(Object.hasOwn(executed.result.evidence.termination, 'stdout'), false);
+    assert.equal(Object.hasOwn(executed.result.evidence.termination, 'stderr'), false);
+    assert.doesNotMatch(JSON.stringify(executed.result.evidence), /allowed\\n/);
+    assert.ok(capturedInvocation);
+    assert.equal(JSON.stringify(capturedInvocation.args).includes('allowed\\n'), false);
+    assert.equal(
+      capturedInvocation.args.includes(Buffer.from('allowed\n').toString('base64')),
+      false,
+    );
     assert.equal(readFileSync(allowed, 'utf8'), 'allowed\n');
     assert.equal(existsSync(outside), false);
     assert.equal(store.getApproval(requested.approval.approvalId).status, 'consumed');
+
+    const errorContent = 'benign-error-content\n';
+    const errorAction = {
+      kind: 'file_write',
+      path: 'src/a/error-receipt.txt',
+      contentSha256: sha256(errorContent),
+    };
+    const errorRequest = await store.requestApproval(participantRequest({
+      runId: 'run-sandbox',
+      nodeId: 'node-sandbox',
+      turnId: 'turn-sandbox',
+      action: errorAction,
+      writeScope: ['src/a/**'],
+      officialRequestId: 'official-error-receipt',
+    }));
+    await store.authorizeApproval(userDecision({
+      approvalId: errorRequest.approval.approvalId,
+      requestId: 'decision-error-receipt',
+    }));
+    const failedFence = new Proxy(made.worktree.executionFence, {
+      get(target, property, receiver) {
+        if (property === 'wrapInvocation') {
+          return () => target.wrapInvocation({
+            binary: process.execPath,
+            args: ['-e', "process.stderr.write('benign-stderr'); process.exit(9);"],
+          });
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const failed = await store.executeApproval({
+      approvalId: errorRequest.approval.approvalId,
+      binding: {
+        ...binding({
+          runId: 'run-sandbox',
+          nodeId: 'node-sandbox',
+          turnId: 'turn-sandbox',
+          action: errorAction,
+          writeScope: ['src/a/**'],
+        }),
+        executionFence: failedFence,
+      },
+      content: errorContent,
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.code, 'effect_unknown');
+    assert.equal(Object.hasOwn(failed.details.evidence.termination, 'stdout'), false);
+    assert.equal(Object.hasOwn(failed.details.evidence.termination, 'stderr'), false);
+    assert.doesNotMatch(JSON.stringify(failed.details), /benign-error-content/);
+    assert.doesNotMatch(JSON.stringify(failed.details), /benign-stderr/);
+    assert.equal(
+      JSON.stringify(failed.details).includes(
+        Buffer.from(errorContent).toString('base64'),
+      ),
+      false,
+    );
+
+    const concurrentAction = {
+      kind: 'file_write',
+      path: 'src/a/concurrent.txt',
+      contentSha256: sha256('concurrent-content\n'),
+    };
+    const concurrent = await store.requestApproval(participantRequest({
+      runId: 'run-sandbox',
+      nodeId: 'node-sandbox',
+      turnId: 'turn-sandbox',
+      action: concurrentAction,
+      writeScope: ['src/a/**'],
+      officialRequestId: 'official-concurrent',
+    }));
+    await store.authorizeApproval(userDecision({
+      approvalId: concurrent.approval.approvalId,
+      requestId: 'decision-concurrent',
+    }));
+    const concurrentBinding = {
+      ...binding({
+        runId: 'run-sandbox',
+        nodeId: 'node-sandbox',
+        turnId: 'turn-sandbox',
+        action: concurrentAction,
+        writeScope: ['src/a/**'],
+      }),
+      executionFence: made.worktree.executionFence,
+    };
+    const attempts = await Promise.all([
+      store.executeApproval({
+        approvalId: concurrent.approval.approvalId,
+        binding: concurrentBinding,
+        content: 'concurrent-content\n',
+      }),
+      store.executeApproval({
+        approvalId: concurrent.approval.approvalId,
+        binding: concurrentBinding,
+        content: 'concurrent-content\n',
+      }),
+    ]);
+    assert.equal(attempts.filter((attempt) => attempt.ok).length, 1);
+    assert.equal(
+      attempts.filter((attempt) => attempt.code === 'approval_consumed').length,
+      1,
+    );
+    assert.equal(
+      readFileSync(path.join(made.worktree.path, 'src', 'a', 'concurrent.txt'), 'utf8'),
+      'concurrent-content\n',
+    );
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }

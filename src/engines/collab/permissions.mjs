@@ -1,8 +1,7 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import {
   COLLAB_MODES,
   COLLAB_ERROR_CODES,
@@ -15,8 +14,6 @@ import {
   assertNotSymlinkFile,
   findSensitivePaths,
 } from '../../util.mjs';
-
-const execFileAsync = promisify(execFile);
 
 const ACTION_KINDS = Object.freeze([
   'file_write',
@@ -495,15 +492,75 @@ const FILE_WRITE_SCRIPT = [
   'const target = path.resolve(root, ...process.argv[1].split("/"));',
   'const rel = path.relative(root, target);',
   'if (!rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) process.exit(41);',
-  'const bytes = Buffer.from(process.argv[2], "base64");',
+  'const bytes = fs.readFileSync(0);',
   "fs.writeFileSync(target, bytes, { flag: 'w' });",
   'const written = fs.readFileSync(target);',
   'const digest = "sha256:" + crypto.createHash("sha256").update(written).digest("hex");',
-  'if (digest !== process.argv[3]) process.exit(42);',
+  'if (digest !== process.argv[2]) process.exit(42);',
   'process.stdout.write(JSON.stringify({ sha256: digest, bytes: written.length }));',
 ].join('');
 
-const executeFencedFileWrite = async ({ startGrant, approval, binding, execute, content }) => {
+const runFencedFileWrite = ({ wrapped, cwd, env, input }) =>
+  new Promise((resolve) => {
+    const child = spawn(wrapped.binary, wrapped.args, {
+      cwd,
+      env,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let settled = false;
+    let timedOut = false;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, 15_000);
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ...value,
+        timedOut,
+        stdoutBytes,
+        stderrBytes,
+      });
+    };
+    child.stdout.on('data', (chunk) => {
+      stdoutBytes += chunk.length;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderrBytes += chunk.length;
+    });
+    child.on('error', (error) => {
+      finish({
+        exitCode: null,
+        signal: null,
+        spawnErrorCode: error?.code || 'UNKNOWN',
+      });
+    });
+    child.on('close', (exitCode, signal) => {
+      finish({
+        exitCode,
+        signal,
+        spawnErrorCode: null,
+      });
+    });
+    child.stdin.on('error', () => {
+      // A failed child may close stdin early. Close evidence decides the result.
+    });
+    child.stdin.end(input);
+  });
+
+const executeFencedFileWrite = async ({
+  startGrant,
+  approval,
+  binding,
+  execute,
+  content,
+  claimApproval,
+}) => {
   const prepared = await prepareFencedFileWrite({
     startGrant,
     approval,
@@ -518,15 +575,14 @@ const executeFencedFileWrite = async ({ startGrant, approval, binding, execute, 
       'file_write execution is owned by Relay and rejects external callbacks',
     );
   }
-  approval.usedAt = new Date().toISOString();
-  approval.status = 'consumed';
+  const claimed = claimApproval();
+  if (!claimed.ok) return claimed;
   const wrapped = prepared.fence.wrapInvocation({
     binary: process.execPath,
     args: [
       '-e',
       FILE_WRITE_SCRIPT,
       prepared.normalizedPath,
-      prepared.bytes.toString('base64'),
       prepared.expectedDigest,
     ],
     cwd: prepared.fenceRoot,
@@ -535,27 +591,12 @@ const executeFencedFileWrite = async ({ startGrant, approval, binding, execute, 
     PATH: process.env.PATH || '/usr/bin:/bin',
     TMPDIR: prepared.fence.env?.TMPDIR || prepared.fence.tempRoot || '/tmp',
   };
-  let processResult = null;
-  try {
-    const { stdout, stderr } = await execFileAsync(
-      wrapped.binary,
-      wrapped.args,
-      {
-        cwd: prepared.fenceRoot,
-        env,
-        encoding: 'utf8',
-        timeout: 15_000,
-        maxBuffer: 1024 * 1024,
-      },
-    );
-    processResult = { exitCode: 0, stdout, stderr };
-  } catch (error) {
-    processResult = {
-      exitCode: Number.isInteger(error?.code) ? error.code : null,
-      stdout: String(error?.stdout || ''),
-      stderr: String(error?.stderr || error?.message || error),
-    };
-  }
+  const processResult = await runFencedFileWrite({
+    wrapped,
+    cwd: prepared.fenceRoot,
+    env,
+    input: prepared.bytes,
+  });
   const observed = await (async () => {
     try {
       const targetStat = await lstat(prepared.absolute);
@@ -788,6 +829,26 @@ export const createApprovalStore = async ({
     return success('authorized', { approval: structuredClone(approval) });
   };
 
+  const claimApproval = (approvalId, expected) => {
+    const current = approvals.get(approvalId);
+    if (current !== expected) {
+      return failure('paused', 'approval_changed', 'approval changed while execution was prepared');
+    }
+    if (current.usedAt || current.status === 'consumed') {
+      return failure('paused', 'approval_consumed', 'approval has already been consumed');
+    }
+    if (current.decision !== 'allow' || current.status !== 'authorized') {
+      return failure('paused', 'approval_not_allowed', 'approval is not authorized for execution');
+    }
+    if (now() >= current.expiresAt) {
+      current.status = 'expired';
+      return failure('paused', 'approval_expired', 'approval expired while execution was prepared');
+    }
+    current.usedAt = new Date(now()).toISOString();
+    current.status = 'consumed';
+    return success('claimed');
+  };
+
   const executeApproval = async ({ approvalId, binding = {}, execute, content } = {}) => {
     const approval = approvals.get(approvalId);
     if (!approval) {
@@ -840,6 +901,7 @@ export const createApprovalStore = async ({
         binding,
         execute,
         content,
+        claimApproval: () => claimApproval(approvalId, approval),
       });
     } else if (normalizedBinding.action.kind === 'network' && policy.network !== true) {
       return failure(
