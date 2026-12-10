@@ -23,6 +23,7 @@ import {
   CollabStore,
   ensureBindingLedger,
   publishRootBinding,
+  collabSessionEnd,
 } from '../src/engines/collab/store.mjs';
 import {
   CollabFinalizer,
@@ -344,6 +345,11 @@ const fakePublishResult = (args, internal = null, overrides = {}) => {
         finalizeId: collabFinalize.finalizeId,
         candidateId: collabFinalize.candidateId,
         mode: collabFinalize.mode,
+        marker: collabFinalize.marker,
+        authorizationDigest: collabFinalize.authorizationDigest,
+        approvalDigest: collabFinalize.approvalDigest,
+        scopeDigest: collabFinalize.scopeDigest,
+        claimGeneration: collabFinalize.claimGeneration || null,
         codeSha: collabFinalize.mode === 'worktree'
           ? (overrides.codeSha || '1'.repeat(40))
           : null,
@@ -352,6 +358,7 @@ const fakePublishResult = (args, internal = null, overrides = {}) => {
           : null,
         codeTreeSha: collabFinalize.treeSha || null,
         controlSha: overrides.controlSha || '2'.repeat(40),
+        controlCommitted: true,
         registryCompleted: collabFinalize.mode === 'worktree',
         ...overrides,
       },
@@ -540,6 +547,171 @@ test('node_scoped_cancel_does_not_cancel_the_whole_run_finalize', async () => {
       recovered.state.run.turns.find((turn) => turn.turnId === 'turn-worker-node').status,
       'cancelled',
     );
+  } finally {
+    await coordinator.close('test complete').catch(() => {});
+  }
+});
+
+test('public_session_exports_do_not_expose_a_replayable_collaboration_capability', async () => {
+  const publicSession = await import('../src/engines/session.mjs');
+  const fixture = await setupManagedRun('forged-symbol-capability', {
+    acceptance: 'test:scripts/acceptance.mjs',
+    files: {
+      'src/result.txt': 'must not publish through a forged capability\n',
+      'scripts/acceptance.mjs': 'process.exit(0);\n',
+    },
+  });
+  const attempted = await publicSession.relaySessionEnd({
+    root: fixture.executionRoot,
+    model: fixture.model,
+    summary: 'forged imported Symbol capability',
+    done_task: fixture.task,
+  }, {
+    capability: publicSession.COLLAB_INTERNAL?.FINALIZE || Symbol('forged-capability'),
+    finalize: {
+      version: 1,
+      runId: fixture.runId,
+      finalizeId: 'forged-symbol-finalize',
+      candidateId: 'forged-symbol-candidate',
+      mode: 'worktree',
+      task: fixture.task,
+      acceptanceRoot: fixture.executionRoot,
+      preflight: async () => {},
+      precommitCheck: async () => {},
+    },
+  });
+  assert.equal(attempted.isError, true, resultText(attempted));
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(publicSession, 'COLLAB_INTERNAL'),
+    false,
+  );
+});
+
+test('direct_session_bridge_requires_a_durable_finalize_authorization', async () => {
+  const fixture = await setupResultRun('forged-session-bridge');
+  const logPath = path.join(fixture.controlRoot, 'LOG.md');
+  const logBefore = readFileSync(logPath, 'utf8');
+  const headBefore = git(fixture.controlRoot, 'rev-parse', 'HEAD');
+  const attempted = await collabSessionEnd({
+    root: fixture.controlRoot,
+    model: 'model-result',
+    summary: 'forged direct session bridge call',
+    maintenance: true,
+  }, {
+    finalize: {
+      version: 1,
+      runId: fixture.runId,
+      finalizeId: 'forged-direct-session-bridge',
+      candidateId: 'forged-candidate',
+      mode: 'result',
+      acceptanceRoot: fixture.controlRoot,
+      marker: 'relay-collab-finalize:forged',
+      authorizationDigest: sha256('forged authorization'),
+      approvalDigest: sha256('forged approval'),
+      scopeDigest: sha256('forged scope'),
+      verifyAuthorization: async () => {},
+    },
+  });
+  assert.equal(attempted.isError, true, resultText(attempted));
+  assert.match(
+    resultText(attempted),
+    /持久|授权|候选|durable|authorization|candidate/i,
+  );
+  assert.equal(readFileSync(logPath, 'utf8'), logBefore);
+  assert.equal(git(fixture.controlRoot, 'rev-parse', 'HEAD'), headBefore);
+});
+
+test('publish_start_rejects_a_cancelling_run_before_session_effects', async () => {
+  const fixture = await setupResultRun('publish-cancelling');
+  let publishCalls = 0;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => {
+      publishCalls += 1;
+      return fakePublishResult(args, internal);
+    },
+  });
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest: fixture.finalizeRequest,
+    evidenceDigest: fixture.evidenceDigest,
+    resultRefs: [{ digest: sha256('cancelling publish result') }],
+  });
+  await fixture.store.transact(fixture.runId, {}, (state) => {
+    state.cancelling = true;
+    state.run.status = 'cancelling';
+    return { state, events: [{ type: 'fixture_whole_run_cancelling' }] };
+  });
+  const result = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: fixture.evidenceDigest,
+    ...fixture.finalizeRequest,
+  });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.code, 'run_cancelled', JSON.stringify(result));
+  assert.equal(publishCalls, 0);
+});
+
+test('coordinator_propagates_finalize_cancel_effect_unknown', async () => {
+  const fixture = await setupResultRun('cancel-effect-unknown');
+  await enableCoordinatorWriters(fixture.controlRoot);
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => fakePublishResult(args, internal),
+  });
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest: fixture.finalizeRequest,
+    evidenceDigest: fixture.evidenceDigest,
+    resultRefs: [{ digest: sha256('cancel propagation result') }],
+  });
+  await finalizer.prepare({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: fixture.evidenceDigest,
+    ...fixture.finalizeRequest,
+  });
+  const coordinator = await startCoordinator({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    finalizer,
+    brokers: [{
+      id: 'initiator',
+      identity: { kind: 'initiator', id: 'initiator-1' },
+      capabilities: {},
+    }],
+    writerInventory: async () => [],
+  });
+  const originalCancel = finalizer.cancel.bind(finalizer);
+  finalizer.cancel = async (...args) => {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.finalize.status = 'publishing';
+      state.finalize.publishIntent = {
+        mode: 'result',
+        acceptanceRoot: fixture.controlRoot,
+      };
+      return { state, events: [{ type: 'fixture_publish_won_cancel_race' }] };
+    });
+    return originalCancel(...args);
+  };
+  try {
+    const response = await coordinator.createBrokerClient('initiator').invoke({
+      root: fixture.controlRoot,
+      action: 'cancel',
+      runId: fixture.runId,
+      requestId: 'cancel-must-not-hide-effect-unknown',
+    });
+    assert.equal(response.receipt.status, 'effect_unknown', JSON.stringify(response.receipt));
+    assert.equal(response.receipt.code, 'publish_in_progress', JSON.stringify(response.receipt));
   } finally {
     await coordinator.close('test complete').catch(() => {});
   }
@@ -777,6 +949,68 @@ test('changed_tree_invalidates_confirmation', async () => {
   assert.equal(recovered.state.run.currentCandidateId, null);
 });
 
+test('changed_approved_scope_invalidates_confirmation_before_publication', async () => {
+  const fixture = await setupManagedRun('changed-approved-scope', {
+    files: { 'src/result.txt': 'scope bound\n' },
+  });
+  await fixture.store.transact(fixture.runId, {}, (state) => {
+    state.run.nodes = [{
+      nodeId: 'worker-node',
+      participantId: 'worker',
+      role: 'worker',
+      nodeRevision: 1,
+      grantVersion: 1,
+      dependsOn: [],
+      inputRefs: [],
+      writeScope: ['src/**'],
+      status: 'completed',
+    }];
+    return { state, events: [{ type: 'fixture_approved_scope' }] };
+  });
+  let publishCalls = 0;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => {
+      publishCalls += 1;
+      return fakePublishResult(args, internal);
+    },
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'scope must remain exact',
+    requestId: 'finalize-changed-approved-scope',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  await fixture.store.transact(fixture.runId, {}, (state) => {
+    state.run.nodes[0].writeScope = ['src/**', 'scripts/**'];
+    return { state, events: [{ type: 'fixture_approved_scope_changed' }] };
+  });
+
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+  assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal(receipt.code, 'candidate_changed', JSON.stringify(receipt));
+  assert.match(
+    receipt.error.message,
+    /approved scope|scope digest|write scope/i,
+  );
+  assert.equal(publishCalls, 0);
+  const recovered = await fixture.store.recover(fixture.runId);
+  assert.equal(recovered.state.run.currentCandidateId, null);
+  assert.equal(recovered.state.confirmation, null);
+});
+
 test('test_side_effect_is_excluded_from_candidate_and_code_commit', async () => {
   const fixture = await setupManagedRun('side-effect', {
     acceptance: 'test:scripts/acceptance.mjs',
@@ -794,7 +1028,7 @@ test('test_side_effect_is_excluded_from_candidate_and_code_commit', async () => 
   const finalizer = new CollabFinalizer({
     controlRoot: fixture.controlRoot,
     store: fixture.store,
-    sessionEnd: relaySessionEnd,
+    sessionEnd: collabSessionEnd,
   });
   const finalizeRequest = {
     model: fixture.model,
@@ -908,7 +1142,13 @@ test('accepted_results_and_verified_artifacts_flow_through_confirm_and_finalize'
     planRevision: 1,
     participants,
   });
-  const scheduler = new CollabScheduler({ store, adapters: {} });
+  const scheduler = new CollabScheduler({
+    store,
+    adapters: {
+      worker: createSyntheticAdapter({ adapterId: 'synthetic' }),
+      integrator: createSyntheticAdapter({ adapterId: 'synthetic' }),
+    },
+  });
   const planned = await scheduler.plan({
     root: controlRoot,
     action: 'plan',
@@ -1105,7 +1345,7 @@ test('accepted_results_and_verified_artifacts_flow_through_confirm_and_finalize'
   });
   try {
   const run = await coordinator.scheduler.run(runId);
-  assert.equal(run.status, 'completed', JSON.stringify(run));
+  assert.notEqual(run.status, 'completed', JSON.stringify(run));
   assert.ok(workerArtifact && integrationArtifact);
   const historicalArtifact = await manager.recordArtifact({
     runId,
@@ -1324,7 +1564,7 @@ test('expired_claim_fences_completion_and_ttl_takeover_rebinds_once', async () =
   const takeoverFinalizer = new CollabFinalizer({
     controlRoot: fixture.controlRoot,
     store: fixture.store,
-    sessionEnd: relaySessionEnd,
+    sessionEnd: collabSessionEnd,
   });
   const recovered = await takeoverFinalizer.finalize({
     runId: fixture.runId,
@@ -1351,7 +1591,7 @@ test('failed_control_commit_is_recovered_once', async () => {
   const finalizer = new CollabFinalizer({
     controlRoot: fixture.controlRoot,
     store: fixture.store,
-    sessionEnd: relaySessionEnd,
+    sessionEnd: collabSessionEnd,
   });
   const finalizeRequest = {
     model: fixture.model,
@@ -1412,6 +1652,189 @@ exit 0
   assert.equal((log.match(new RegExp(`task=${fixture.task} 完成`, 'g')) || []).length, 1);
   const tasks = readFileSync(path.join(fixture.controlRoot, 'TASKS.md'), 'utf8');
   assert.equal((tasks.match(new RegExp(`^- \\[x\\] ${fixture.task} `, 'gm')) || []).length, 1);
+});
+
+test('published_git_evidence_recovers_when_process_dies_before_finalize_ledger', async () => {
+  const fixture = await setupManagedRun('published-before-ledger', {
+    files: { 'src/result.txt': 'published before ledger\n' },
+  });
+  let publishCalls = 0;
+  const interruptedFinalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    verifyPublishedGit: true,
+    sessionEnd: async (args, internal) => {
+      publishCalls += 1;
+      const result = await collabSessionEnd(args, internal);
+      throw new Error(`simulated process loss after dual commit: ${result.isError}`);
+    },
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'recover published commits before ledger',
+    requestId: 'finalize-published-before-ledger',
+  };
+  await freezeAndConfirm({
+    finalizer: interruptedFinalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const request = {
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  };
+  const codeBefore = git(fixture.executionRoot, 'rev-parse', 'HEAD');
+  const controlBefore = git(fixture.controlRoot, 'rev-parse', 'HEAD');
+  const interrupted = await interruptedFinalizer.finalize(request);
+  assert.equal(interrupted.ok, false, JSON.stringify(interrupted));
+  const codePublished = git(fixture.executionRoot, 'rev-parse', 'HEAD');
+  const controlPublished = git(fixture.controlRoot, 'rev-parse', 'HEAD');
+  assert.notEqual(codePublished, codeBefore);
+  assert.notEqual(controlPublished, controlBefore);
+  assert.equal(existsSync(path.join(
+    fixture.controlRoot, '.relay', 'claims', `${fixture.task}.lock`,
+  )), false);
+  const publishing = await fixture.store.recover(fixture.runId);
+  assert.equal(publishing.state.finalize.status, 'published');
+  assert.match(
+    publishing.state.finalize.published.marker,
+    /^relay-collab-finalize:/,
+  );
+  assert.match(
+    git(fixture.executionRoot, 'show', '-s', '--format=%B', codePublished),
+    new RegExp(publishing.state.finalize.published.marker),
+  );
+  assert.match(
+    git(fixture.controlRoot, 'show', '-s', '--format=%B', controlPublished),
+    new RegExp(publishing.state.finalize.published.marker),
+  );
+
+  const recoveredFinalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+  });
+  const recovered = await recoveredFinalizer.finalize(request);
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'completed');
+  assert.equal(git(fixture.executionRoot, 'rev-parse', 'HEAD'), codePublished);
+  assert.equal(git(fixture.controlRoot, 'rev-parse', 'HEAD'), controlPublished);
+  assert.equal(publishCalls, 1);
+  const log = readFileSync(path.join(fixture.controlRoot, 'LOG.md'), 'utf8');
+  assert.equal((log.match(new RegExp(`task=${fixture.task} 完成`, 'g')) || []).length, 1);
+});
+
+test('published_commits_and_released_claim_recover_without_a_finalizer_ack', async () => {
+  const fixture = await setupManagedRun('released-before-ledger', {
+    files: { 'src/result.txt': 'released before finalizer ledger\n' },
+  });
+  let publishCalls = 0;
+  const interruptedFinalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    verifyPublishedGit: true,
+    sessionEnd: async (args, internal) => {
+      publishCalls += 1;
+      const result = await collabSessionEnd(args, {
+        ...internal,
+        finalize: {
+          ...internal.finalize,
+          onPublishEvidence: null,
+        },
+      });
+      throw new Error(`simulated process loss after claim release: ${result.isError}`);
+    },
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'recover released claim from exact Git receipts',
+    requestId: 'finalize-released-before-ledger',
+  };
+  await freezeAndConfirm({
+    finalizer: interruptedFinalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const request = {
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  };
+  const interrupted = await interruptedFinalizer.finalize(request);
+  assert.equal(interrupted.ok, false, JSON.stringify(interrupted));
+  assert.equal(existsSync(path.join(
+    fixture.controlRoot, '.relay', 'claims', `${fixture.task}.lock`,
+  )), false);
+  const pending = await fixture.store.recover(fixture.runId);
+  assert.equal(pending.state.finalize.status, 'publishing');
+  assert.equal(pending.state.finalize.published, null);
+
+  const recovered = await new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+  }).finalize(request);
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(publishCalls, 1);
+  const completed = await fixture.store.recover(fixture.runId);
+  assert.equal(completed.state.finalize.status, 'completed');
+  assert.equal(completed.state.run.status, 'completed');
+  const log = readFileSync(path.join(fixture.controlRoot, 'LOG.md'), 'utf8');
+  assert.equal((log.match(new RegExp(`task=${fixture.task} 完成`, 'g')) || []).length, 1);
+});
+
+test('recovery_rejects_a_tampered_durable_git_receipt', async () => {
+  const fixture = await setupManagedRun('tampered-git-receipt', {
+    files: { 'src/result.txt': 'tampered receipt\n' },
+  });
+  const interruptedFinalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    verifyPublishedGit: true,
+    sessionEnd: async (args, internal) => {
+      await collabSessionEnd(args, internal);
+      throw new Error('simulated loss after durable publication evidence');
+    },
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'tampered publication receipt',
+    requestId: 'finalize-tampered-git-receipt',
+  };
+  await freezeAndConfirm({
+    finalizer: interruptedFinalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const request = {
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  };
+  const controlBefore = git(fixture.controlRoot, 'rev-parse', 'HEAD');
+  await interruptedFinalizer.finalize(request);
+  await fixture.store.transact(fixture.runId, {}, (state) => {
+    state.finalize.published.controlSha = controlBefore;
+    return { state, events: [{ type: 'fixture_tampered_control_receipt' }] };
+  });
+
+  const recovered = await new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+  }).finalize(request);
+  assert.equal(recovered.ok, false, JSON.stringify(recovered));
+  assert.match(recovered.code, /receipt|evidence|publish/i);
+  const blocked = await fixture.store.recover(fixture.runId);
+  assert.notEqual(blocked.state.finalize.status, 'completed');
+  assert.notEqual(blocked.state.run.status, 'completed');
 });
 
 test('other_exit_does_not_publish_pending_completion', async () => {
@@ -1501,7 +1924,7 @@ test('result_mode_writes_only_one_replayable_maintenance_summary', async () => {
   const finalizer = new CollabFinalizer({
     controlRoot: fixture.controlRoot,
     store: fixture.store,
-    sessionEnd: relaySessionEnd,
+    sessionEnd: collabSessionEnd,
   });
   const scheduler = new CollabScheduler({
     store: fixture.store,
@@ -1553,7 +1976,7 @@ test('result_mode_writes_only_one_replayable_maintenance_summary', async () => {
   });
   assert.equal(planned.status, 'completed', JSON.stringify(planned));
   const run = await scheduler.run(fixture.runId);
-  assert.equal(run.status, 'completed', JSON.stringify(run));
+  assert.notEqual(run.status, 'completed', JSON.stringify(run));
   const candidate = (await fixture.store.recover(fixture.runId))
     .state.run.candidates.at(-1);
   assert.ok(candidate, 'accepted analysis result must produce a candidate');
@@ -1605,10 +2028,7 @@ test('persistent_intent_boundaries_recover_without_duplicate_publish', async () 
     const faults = {
       nextFault: () => queued.shift() || null,
     };
-    const fixture = await setupResultRun(`boundary-${faultAt}`, {
-      faults,
-      seedConfirmedCandidate: true,
-    });
+    const fixture = await setupResultRun(`boundary-${faultAt}`);
     let publishCalls = 0;
     const finalizer = new CollabFinalizer({
       controlRoot: fixture.controlRoot,
@@ -1624,6 +2044,16 @@ test('persistent_intent_boundaries_recover_without_duplicate_publish', async () 
       evidenceDigest: fixture.evidenceDigest,
       ...fixture.finalizeRequest,
     };
+    await freezeAndConfirm({
+      finalizer,
+      store: fixture.store,
+      controlRoot: fixture.controlRoot,
+      runId: fixture.runId,
+      finalizeRequest: fixture.finalizeRequest,
+      evidenceDigest: fixture.evidenceDigest,
+      resultRefs: [{ digest: sha256(`boundary ${faultAt} result`) }],
+    });
+    fixture.store.faults = faults;
     const interrupted = await finalizer.finalize(request);
     assert.equal(interrupted.ok, false, `${faultAt}: ${JSON.stringify(interrupted)}`);
     const recovered = await finalizer.finalize(request);

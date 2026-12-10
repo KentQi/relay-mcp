@@ -269,6 +269,18 @@ const allNodesComplete = (run) =>
   (run.nodes || []).length > 0
   && run.nodes.every((node) => node.status === 'completed');
 
+const awaitingRelayAcceptance = (state) => {
+  const run = state?.run;
+  const candidate = (run?.candidates || []).find(
+    (item) => item.candidateId === run?.currentCandidateId,
+  );
+  return !!(
+    candidate
+    && ['frozen', 'confirmed'].includes(candidate.status)
+    && state?.finalize?.status !== 'completed'
+  );
+};
+
 const waitingNodes = (run) =>
   (run.nodes || []).filter((node) => node.status === 'waiting');
 
@@ -904,6 +916,8 @@ export class CollabScheduler {
           || candidate.status !== 'frozen'
           || candidate.evidenceDigest !== normalized.evidenceDigest
           || candidate.planRevision !== run.planRevision
+          || typeof candidate.scopeDigest !== 'string'
+          || typeof candidate.approvalDigest !== 'string'
         ) {
           return {
             state,
@@ -921,6 +935,8 @@ export class CollabScheduler {
           evidenceDigest: candidate.evidenceDigest,
           decision: normalized.decision,
           planRevision: run.planRevision,
+          scopeDigest: candidate.scopeDigest,
+          approvalDigest: candidate.approvalDigest,
           confirmedAt: new Date(this.now()).toISOString(),
         };
         state.confirmation = confirmation;
@@ -1157,6 +1173,21 @@ export class CollabScheduler {
         return blockedResult(scheduler.blocked);
       }
       if (allNodesComplete(run)) {
+        if (awaitingRelayAcceptance(recovered.state)) {
+          if (run.status !== 'active' || run.blocked) {
+            const updated = await this.store.transact(runId, {}, (state) => {
+              state.run.status = 'active';
+              state.run.blocked = null;
+              ensureSchedulerState(state.run).blocked = null;
+              return {
+                state,
+                events: [{ type: 'candidate_awaiting_relay_acceptance' }],
+              };
+            });
+            return clone(updated.run);
+          }
+          return clone(run);
+        }
         if (run.status !== 'completed' || run.blocked) {
           const updated = await this.store.transact(runId, {}, (state) => {
             state.run.status = 'completed';
@@ -1486,8 +1517,10 @@ export class CollabScheduler {
       && (!nodeId || turn.nodeId === nodeId)
     ));
     const requested = await this.store.transact(runId, {}, (state) => {
-      state.cancelling = true;
-      state.run.status = 'cancelling';
+      if (!nodeId) {
+        state.cancelling = true;
+        state.run.status = 'cancelling';
+      }
       const scheduler = ensureSchedulerState(state.run);
       const requestedTurns = state.run.turns.filter((turn) => (
         ['active', 'waiting', 'effect_unknown'].includes(turn.status)
@@ -1569,7 +1602,7 @@ export class CollabScheduler {
       },
       (state) => {
         const scheduler = ensureSchedulerState(state.run);
-        state.cancelling = false;
+        if (!nodeId) state.cancelling = false;
         if (nodeId) {
           const node = nodeOf(state.run, nodeId);
           if (node) node.status = 'cancelled';

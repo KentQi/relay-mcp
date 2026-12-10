@@ -981,10 +981,23 @@ const invokeReceipt = async ({
           && cancelled.state.run.status === 'cancelled'
           && cancelled.state.finalize
         ) {
-          await finalizer.cancel(canonicalRequest.runId, {
+          const finalizedCancel = await finalizer.cancel(canonicalRequest.runId, {
             requestId: canonicalRequest.requestId,
             reason: 'cancel committed by collaboration scheduler',
-          }).catch(() => null);
+          });
+          if (!finalizedCancel.ok) {
+            receipt = makeCollabReceipt({
+              action: 'cancel',
+              status: finalizedCancel.status || COLLAB_STATUSES.EFFECT_UNKNOWN,
+              code: finalizedCancel.code || 'finalize_cancel_failed',
+              message: finalizedCancel.message || null,
+              requestId: canonicalRequest.requestId,
+              details: {
+                scheduler: receipt,
+                finalize: finalizedCancel,
+              },
+            });
+          }
         }
       }
       break;

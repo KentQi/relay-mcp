@@ -667,6 +667,56 @@ test('cancel_requires_adapter_termination_evidence_and_blocks_late_results', asy
   }
 });
 
+test('node_cancel_preserves_global_scheduling_and_sibling_result_acceptance', async () => {
+  const started = deferred();
+  const release = deferred();
+  const adapterA = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => {
+      started.resolve();
+      await release.promise;
+      return { outcome: 'propose', body: { node: 'a' } };
+    },
+  });
+  const adapterB = createSyntheticAdapter({
+    adapterId: 'b',
+    script: async () => ({ outcome: 'propose', body: { node: 'b' } }),
+  });
+  const fixture = await setupRun({
+    runId: 'run-node-cancel-sibling',
+    participants: [participant('a'), participant('b')],
+    nodes: [node('n1', 'a'), node('n2', 'b')],
+    adapters: { a: adapterA, b: adapterB },
+    limits: { maxConcurrent: 1 },
+  });
+  try {
+    const running = fixture.scheduler.run(fixture.runId);
+    await started.promise;
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'cancel-only-n1',
+    });
+    assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+    release.resolve();
+    await running;
+
+    await fixture.scheduler.run(fixture.runId);
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    assert.notEqual(snapshot.run.status, 'cancelling');
+    assert.equal(snapshot.cancelled, undefined);
+    assert.equal(adapterB.calls, 1);
+    assert.equal(
+      snapshot.run.results.some((result) => (
+        result.nodeId === 'n2' && result.status === 'accepted'
+      )),
+      true,
+    );
+  } finally {
+    release.resolve();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('expired_turn_budget_and_stale_late_results_fail_closed', async () => {
   const adapter = createSyntheticAdapter({
     adapterId: 'a',

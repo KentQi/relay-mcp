@@ -27,10 +27,14 @@ import {
   listUnmergedTaskBranches, managedRecordBaseError, readWorktreeConfig, readWorktreeConfigRaw, readWorktreeRegistryState, registryRecoveryHint,
   resolveRelayRoots, rollbackTaskWorktree, touchWorktree, upsertWorktreeRecord,
 } from './worktree.mjs';
-import { checkLegacyWriter } from './collab/store.mjs';
+import {
+  checkLegacyWriter,
+  registerCollabSessionBridge,
+  verifyCollabPublishAuthorization,
+} from './collab/store.mjs';
 
 const SECTION_ORDER = ['进行中', '待办', '已完成'];
-export const COLLAB_INTERNAL = Object.freeze({
+const COLLAB_INTERNAL = Object.freeze({
   CLAIM_TAKEOVER: Symbol('relay-collab-claim-takeover'),
   FINALIZE: Symbol('relay-collab-session-finalize'),
 });
@@ -347,6 +351,54 @@ const findControlCompletionCommit = async (controlRoot, executionRoot, doneTask,
     return { sha: '', error: `找到 ${ancestors.length} 个可匹配的历史完成提交,无法确定唯一 codeSha` };
   }
   return { sha: '', error: '当前 HEAD 历史中找不到与 branch/当前任务历史匹配的完成提交' };
+};
+
+const commitMessageWithCollabMarker = (message, collabFinalize) => (
+  collabFinalize?.marker
+    ? `${message}\n\nRelay-Collab-Finalize: ${collabFinalize.marker}`
+    : message
+);
+
+const findCollabMarkerCommits = async (root, marker) => {
+  if (typeof marker !== 'string' || !marker) return [];
+  const found = await gitRun(
+    root,
+    'log',
+    '--all',
+    '--format=%H',
+    '--fixed-strings',
+    '--grep',
+    marker,
+  );
+  return found.ok
+    ? found.stdout.split('\n').map((item) => item.trim()).filter(Boolean)
+    : [];
+};
+
+const findCollabControlMarkerCommits = async (root, marker, allowedPaths) => {
+  const matches = [];
+  for (const commit of await findCollabMarkerCommits(root, marker)) {
+    const changed = await gitRun(
+      root,
+      'diff-tree',
+      '--root',
+      '--no-commit-id',
+      '--name-only',
+      '-r',
+      commit,
+      '--',
+    );
+    if (!changed.ok) continue;
+    const paths = changed.stdout.split('\n').map((item) => item.trim()).filter(Boolean);
+    if (
+      paths.length > 0
+      && paths.every((relative) => allowedPaths.includes(relative))
+      && allowedPaths.some((relative) => paths.includes(relative))
+    ) {
+      matches.push(commit);
+    }
+  }
+  return matches;
 };
 
 // —— 验收测试路径安检(H-A):交接单上的 test: 路径必须是一枚"真测试文件"——
@@ -839,7 +891,7 @@ export const relaySessionStart = async (args = {}) => {
 // ============================================================
 // relay_claim — 并行模式任务认领
 // ============================================================
-export const relayClaim = async (args = {}, internal = null) => {
+const relayClaimInternal = async (args = {}, internal = null) => {
   const task = String(args.task ?? '').trim();
   const model = String(args.model ?? '').trim();
   const fail = (msg, extra = []) => ({
@@ -1147,6 +1199,8 @@ const completionOwnershipError = async (root, doneTask, model) => {
   return null;
 };
 
+export const relayClaim = async (args = {}) => relayClaimInternal(args);
+
 // ============================================================
 // relay_session_end — 出场协议(绿闸铁律)
 // ============================================================
@@ -1251,7 +1305,7 @@ const clearFailureMark = async (root) => {
   } catch { /* 缺失/被替换/不可读都不清理,运行时诊断宁留不误删 */ }
 };
 
-export const relaySessionEnd = async (args = {}, internal = null) => {
+const relaySessionEndInternal = async (args = {}, internal = null) => {
   const startedAt = Date.now(); // 事实行的「耗时」:从进场到出场的墙钟时间
   const roots = await resolveRelayRoots(args.root || process.cwd());
   const root = roots.controlRoot;
@@ -1272,6 +1326,11 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
     && typeof collabFinalize.runId === 'string'
     && typeof collabFinalize.finalizeId === 'string'
     && typeof collabFinalize.candidateId === 'string'
+    && typeof collabFinalize.marker === 'string'
+    && /^sha256:[a-f0-9]{64}$/.test(String(collabFinalize.authorizationDigest || ''))
+    && /^sha256:[a-f0-9]{64}$/.test(String(collabFinalize.approvalDigest || ''))
+    && /^sha256:[a-f0-9]{64}$/.test(String(collabFinalize.scopeDigest || ''))
+    && typeof collabFinalize.verifyAuthorization === 'function'
     && ['worktree', 'result'].includes(collabFinalize.mode)
   );
   const collabResultOnly = collabFinalizeActive && collabFinalize.mode === 'result';
@@ -1304,9 +1363,23 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
   }
   if (collabFinalize && !collabFinalizeActive) {
     out.push('## 协作候选校验失败 — 未提交', '',
-      '内部协作出场参数不完整或版本不受支持。', '',
+      '内部协作出场缺少当前候选、批准范围或持久授权凭据。', '',
       '修复:由当前协作 finalizer 重新构造候选出场,不要手工拼接内部参数。');
     return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+  }
+  if (collabFinalizeActive) {
+    try {
+      await verifyCollabPublishAuthorization({
+        controlRoot: root,
+        finalize: collabFinalize,
+      });
+      await collabFinalize.verifyAuthorization();
+    } catch (error) {
+      out.push('## 协作候选校验失败 — 未提交', '',
+        `持久出场授权与当前候选或只读状态不一致:${flattenText(error?.message || String(error)).slice(0, 500)}`, '',
+        '本次未执行验收、未更新 TASKS/LOG、未提交、未释放认领。');
+      return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+    }
   }
   const doneTask = String(args.done_task ?? '').trim();
   if (doneTask && !/^T\d+$/.test(doneTask)) {
@@ -1850,12 +1923,15 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
     const branch = record?.branch || '';
     const managedHead = doneTask ? `${doneTask} 完成 · ` : '';
     const managedTpl = (cfg && cfg.commitMessageTemplate) || DEFAULT_COMMIT_TEMPLATE;
-    const managedMessage = renderCommitMessage(managedTpl, {
-      task: managedHead,
-      taskId: doneTask,
-      summary: summary.split('\n')[0].trim(),
-      evidence: evidenceLine,
-    }, { maxLen: managedTpl.includes('{{evidence}}') ? 240 : 80 });
+    const managedMessage = commitMessageWithCollabMarker(
+      renderCommitMessage(managedTpl, {
+        task: managedHead,
+        taskId: doneTask,
+        summary: summary.split('\n')[0].trim(),
+        evidence: evidenceLine,
+      }, { maxLen: managedTpl.includes('{{evidence}}') ? 240 : 80 }),
+      collabFinalizeActive ? collabFinalize : null,
+    );
     const rejectCommit = (reason) => {
       out.push('## 代码提交失败 — 未更新 TASKS/LOG', '', reason, '',
         `controlRoot 的 ${doneTask || '(本次会话)'} 保持原状态,认领锁保留。修复 executionRoot 后重跑出场。`);
@@ -1920,6 +1996,7 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
       && /^[0-9a-f]{40}$/.test(String(collabFinalize.treeSha || ''))
       ? collabFinalize.treeSha
       : null;
+    let collabCodeSha = null;
     if (frozenTree) {
       const currentHead = await gitRun(executionRoot, 'rev-parse', 'HEAD');
       const currentTree = await gitRun(executionRoot, 'rev-parse', `${frozenTree}^{tree}`);
@@ -1932,11 +2009,33 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
         'rev-parse',
         `${currentHeadSha}^{tree}`,
       )).stdout.trim();
-      if (currentHeadTree !== frozenTree) {
+      let existingMarkerCommit = '';
+      for (const commit of await findCollabMarkerCommits(
+        executionRoot,
+        collabFinalize.marker,
+      )) {
+        const tree = await gitRun(executionRoot, 'rev-parse', `${commit}^{tree}`);
+        const inBranch = await gitRun(
+          executionRoot,
+          'merge-base',
+          '--is-ancestor',
+          commit,
+          currentHeadSha,
+        );
+        if (tree.ok && tree.stdout.trim() === frozenTree && inBranch.ok) {
+          existingMarkerCommit = commit;
+          break;
+        }
+      }
+      if (existingMarkerCommit) {
+        collabCodeSha = existingMarkerCommit;
+      } else {
         if (currentHeadSha !== collabFinalize.expectedHead) {
-          return rejectCommit(
-            `任务分支头在发布前变化:预期 ${collabFinalize.expectedHead},实际 ${currentHeadSha}。`,
-          );
+          if (currentHeadTree !== frozenTree) {
+            return rejectCommit(
+              `任务分支头在发布前变化:预期 ${collabFinalize.expectedHead},实际 ${currentHeadSha}。`,
+            );
+          }
         }
         const treeCommit = await gitRun(
           executionRoot,
@@ -1944,7 +2043,7 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
           'commit-tree',
           frozenTree,
           '-p',
-          collabFinalize.expectedHead,
+          currentHeadSha,
           '-m',
           managedMessage,
         );
@@ -1959,7 +2058,7 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
           'update-ref',
           `refs/heads/${branch}`,
           newCommit,
-          collabFinalize.expectedHead,
+          currentHeadSha,
         );
         if (!updated.ok) {
           return rejectCommit(
@@ -1978,6 +2077,7 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
             `冻结树已提交但工作树物化失败:${materialized.stderr || materialized.stdout}`,
           );
         }
+        collabCodeSha = newCommit;
       }
     } else if (statusPaths.length) {
       const added = await gitRun(executionRoot, 'add', '-A');
@@ -1987,7 +2087,7 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
     }
     const sha = await gitRun(executionRoot, 'rev-parse', 'HEAD');
     if (!sha.ok || !sha.stdout.trim()) return rejectCommit(`无法读取任务分支提交 SHA:${sha.stderr || sha.stdout}`);
-    const codeSha = sha.stdout.trim();
+    const codeSha = collabCodeSha || sha.stdout.trim();
     // 伪 SHA 闸:HEAD 仍等于 baseSha 且本次无任何改动 → 没有可验收的代码提交。
     if (doneTask && !statusPaths.length && record?.baseSha && codeSha === record.baseSha) {
       return rejectCommit(`伪 SHA:任务分支 HEAD 仍等于 baseSha(${codeSha.slice(0, 12)}),本次没有任何新提交或改动;`
@@ -2197,7 +2297,17 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
     evidence: evidenceLine,
   };
   const commitMaxLen = tpl.includes('{{evidence}}') ? 240 : 80;
-  const commitMsg = renderCommitMessage(tpl, tplVars, { maxLen: commitMaxLen });
+  const commitMsgWithMarker = commitMessageWithCollabMarker(
+    renderCommitMessage(tpl, tplVars, { maxLen: commitMaxLen }),
+    collabFinalizeActive ? collabFinalize : null,
+  );
+  const commitMsg = commitMsgWithMarker;
+  const collabMarkerSuffix = collabFinalizeActive
+    ? `\n\nRelay-Collab-Finalize: ${collabFinalize.marker}`
+    : '';
+  const commitMsgBase = collabMarkerSuffix
+    ? commitMsg.slice(0, -collabMarkerSuffix.length)
+    : commitMsg;
   // 人工建议命令串专用:码点安全截断 + POSIX 双引号内元字符转义(防 summary 自由文本注入);
   // 自动提交不走此串(gitRun 以 argv 传参,无 shell 解析)
   const commitMsgSh = renderCommitMessage(tpl, tplVars, { maxLen: commitMaxLen, codePointSafe: true })
@@ -2238,50 +2348,76 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
       controlCommitSkipped = 'manifest.autoCommit = false(控制面未提交)';
     } else {
       // TASKS 完成行不记 sha(自指无解),考古靠提交消息 token:自定义模板若不含任务号则补前缀
-      const controlCommitMsg = doneTask && !commitMsg.includes(`${doneTask} 完成`)
-        ? `${doneTask} 完成 · ${commitMsg}`.slice(0, 80) : commitMsg;
-      const added = await gitRun(root, 'add', '--', ...controlPlanePaths);
-      if (!added.ok) {
+      const controlCommitMsg = commitMessageWithCollabMarker(
+        doneTask && !commitMsgBase.includes(`${doneTask} 完成`)
+          ? `${doneTask} 完成 · ${commitMsgBase}`.slice(0, 80)
+          : commitMsgBase,
+        collabFinalizeActive ? collabFinalize : null,
+      );
+      const markerCommits = collabFinalizeActive
+        ? await findCollabControlMarkerCommits(
+            root,
+            collabFinalize.marker,
+            ['TASKS.md', 'LOG.md'],
+          )
+        : [];
+      if (markerCommits.length > 1) {
         out.push('## 控制面提交失败 — 未落完成状态', '',
-          `executionRoot 代码已提交(${managedCommit?.sha || '?'}),但 controlRoot 的 TASKS/LOG 暂存失败:${added.stderr || added.stdout}`, '',
-          '本次未更新注册表完成状态、未释放认领锁;TASKS.md/LOG.md 已在工作区更新。修复后重跑 relay_session_end 补交(幂等)。');
+          `同一协作 finalize 在 controlRoot 出现多个标记提交:${markerCommits.join(', ')}`, '',
+          '本次未更新注册表状态、未释放认领锁。请人工核对后只保留一个精确完成提交。');
         return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
       }
-      const staged = await gitRun(root, 'diff', '--cached', '--name-only', '--', ...controlPlanePaths);
-      const stagedNames = staged.ok ? staged.stdout.split('\n').map((s) => s.trim()).filter(Boolean) : [];
-      if (stagedNames.length) {
-        const cR = await gitRun(root, ...(await gitIdentityArgs(root)), 'commit', '-m', controlCommitMsg, '--', ...controlPlanePaths);
-        if (!cR.ok) {
-          out.push('## 控制面提交失败 — 未落完成状态', '',
-            `git commit(TASKS.md/LOG.md)失败:${(cR.stderr || cR.stdout || '').split('\n').find(Boolean) || '未知原因'}`, '',
-            'executionRoot 代码提交保留;controlRoot 协议面未提交、注册表未更新、认领锁保留。修复后重跑出场补交(幂等)。');
-          return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
-        }
-        const shaR = await gitRun(root, 'rev-parse', 'HEAD');
+      if (markerCommits.length === 1) {
         controlCommit = {
-          sha: shaR.ok ? shaR.stdout.trim() : '',
-          message: controlCommitMsg,
-          committed: true,
-        };
-      } else {
-        const recovered = await findControlCompletionCommit(root, executionRoot, doneTask, {
-          branch: managedCommit?.branch || '',
-          codeSha: managedCommit?.sha || '',
-        });
-        if (!recovered.sha) {
-          out.push('## 控制面完成提交缺失 — 未落完成状态', '',
-            `TASKS.md/LOG.md 没有待提交内容,但无法反查到 ${doneTask} 的有效完成提交:${recovered.error}`, '',
-            '本次未更新注册表状态、未释放认领锁。修复控制面提交历史后重跑出场。');
-          return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
-        }
-        controlCommit = {
-          sha: recovered.sha,
+          sha: markerCommits[0],
           message: controlCommitMsg,
           committed: false,
           recovered: true,
         };
-        if (managedCommit && recovered.codeSha && recovered.codeSha !== managedCommit.sha) {
-          managedCommit = { ...managedCommit, sha: recovered.codeSha, recoveredHistorical: true };
+      } else {
+        const added = await gitRun(root, 'add', '--', ...controlPlanePaths);
+        if (!added.ok) {
+          out.push('## 控制面提交失败 — 未落完成状态', '',
+            `executionRoot 代码已提交(${managedCommit?.sha || '?'}),但 controlRoot 的 TASKS/LOG 暂存失败:${added.stderr || added.stdout}`, '',
+            '本次未更新注册表完成状态、未释放认领锁;TASKS.md/LOG.md 已在工作区更新。修复后重跑 relay_session_end 补交(幂等)。');
+          return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+        }
+        const staged = await gitRun(root, 'diff', '--cached', '--name-only', '--', ...controlPlanePaths);
+        const stagedNames = staged.ok ? staged.stdout.split('\n').map((s) => s.trim()).filter(Boolean) : [];
+        if (stagedNames.length) {
+          const cR = await gitRun(root, ...(await gitIdentityArgs(root)), 'commit', '-m', controlCommitMsg, '--', ...controlPlanePaths);
+          if (!cR.ok) {
+            out.push('## 控制面提交失败 — 未落完成状态', '',
+              `git commit(TASKS.md/LOG.md)失败:${(cR.stderr || cR.stdout || '').split('\n').find(Boolean) || '未知原因'}`, '',
+              'executionRoot 代码提交保留;controlRoot 协议面未提交、注册表未更新、认领锁保留。修复后重跑出场补交(幂等)。');
+            return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+          }
+          const shaR = await gitRun(root, 'rev-parse', 'HEAD');
+          controlCommit = {
+            sha: shaR.ok ? shaR.stdout.trim() : '',
+            message: controlCommitMsg,
+            committed: true,
+          };
+        } else {
+          const recovered = await findControlCompletionCommit(root, executionRoot, doneTask, {
+            branch: managedCommit?.branch || '',
+            codeSha: managedCommit?.sha || '',
+          });
+          if (!recovered.sha) {
+            out.push('## 控制面完成提交缺失 — 未落完成状态', '',
+              `TASKS.md/LOG.md 没有待提交内容,但无法反查到 ${doneTask} 的有效完成提交:${recovered.error}`, '',
+              '本次未更新注册表状态、未释放认领锁。修复控制面提交历史后重跑出场。');
+            return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+          }
+          controlCommit = {
+            sha: recovered.sha,
+            message: controlCommitMsg,
+            committed: false,
+            recovered: true,
+          };
+          if (managedCommit && recovered.codeSha && recovered.codeSha !== managedCommit.sha) {
+            managedCommit = { ...managedCommit, sha: recovered.codeSha, recoveredHistorical: true };
+          }
         }
       }
     }
@@ -2355,7 +2491,25 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
       if (!pendingR.ok) {
         commitError = '无法读取 Git 暂存区';
       } else if (!pendingR.stdout) {
-        commitSection = ['- (无变更可提交:重复出场或本次未产生改动,幂等跳过)'];
+        if (collabResultOnly) {
+          const markerCommits = await findCollabControlMarkerCommits(
+            root,
+            collabFinalize.marker,
+            ['LOG.md'],
+          );
+          if (markerCommits.length === 1) {
+            commitSha = markerCommits[0];
+            commitSection = [
+              `- \`${commitSha.slice(0, 7)}\` ${commitMsg}(复用已落盘的协作摘要提交)`,
+            ];
+          } else {
+            commitError = markerCommits.length
+              ? `协作摘要出现多个标记提交:${markerCommits.join(', ')}`
+              : '协作摘要标记提交缺失';
+          }
+        } else {
+          commitSection = ['- (无变更可提交:重复出场或本次未产生改动,幂等跳过)'];
+        }
       } else {
       const cR = collabResultOnly
         ? await gitRun(
@@ -2371,9 +2525,9 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
       if (!cR.ok) {
         commitError = `git commit 失败: ${(cR.stderr || cR.stdout || '').split('\n').find(Boolean) || '未知原因'}`;
       } else {
-        const shaR = await gitRun(executionRoot, 'rev-parse', '--short', 'HEAD');
+        const shaR = await gitRun(executionRoot, 'rev-parse', 'HEAD');
         commitSha = shaR.ok ? shaR.stdout.trim() : '';
-        commitSection = [`- \`${commitSha}\` ${commitMsg}`];
+        commitSection = [`- \`${commitSha.slice(0, 7)}\` ${commitMsg}`];
         if (doneTask) commitSection.push(`- 完成提交可反查:\`git log --grep "${doneTask} 完成"\``);
         if (root !== executionRoot) {
           // 未登记的 linked worktree(维护出场):代码提交在任务分支,协议面写 controlRoot;
@@ -2431,6 +2585,42 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
           '修复:恢复注册表可写后用原 model 和任务号重跑 relay_session_end。');
         return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
       }
+    }
+    if (
+      collabFinalizeActive
+      && settled
+      && typeof collabFinalize.onPublishEvidence === 'function'
+    ) {
+      const codeSha = managedCommit?.sha || null;
+      const codeTreeSha = codeSha
+        ? (await gitRun(executionRoot, 'rev-parse', `${codeSha}^{tree}`)).stdout.trim() || null
+        : null;
+      const resultHead = collabResultOnly
+        ? await gitRun(root, 'rev-parse', 'HEAD')
+        : null;
+      await collabFinalize.onPublishEvidence({
+        runId: collabFinalize.runId,
+        finalizeId: collabFinalize.finalizeId,
+        candidateId: collabFinalize.candidateId,
+        mode: collabFinalize.mode,
+        task: doneTask || null,
+        marker: collabFinalize.marker,
+        authorizationDigest: collabFinalize.authorizationDigest,
+        approvalDigest: collabFinalize.approvalDigest,
+        scopeDigest: collabFinalize.scopeDigest,
+        claimGeneration: collabFinalize.claimGeneration || null,
+        codeSha,
+        codeBranch: managedCommit?.branch || null,
+        codeTreeSha,
+        controlSha: collabResultOnly
+          ? (commitSha || (resultHead?.ok ? resultHead.stdout.trim() : null))
+          : (controlCommit?.sha || null),
+        controlCommitted: collabResultOnly
+          ? !!(resultHead?.ok && commitSection)
+          : !!controlCommit,
+        registryCompleted: collabResultOnly || !!(doneTask && managedCommit),
+        acceptedAt: nowIso(),
+      });
     }
     const claimTokens = doneTaskIds.length ? doneTaskIds : [];
     const releasedNotes = [];
@@ -2521,11 +2711,16 @@ export const relaySessionEnd = async (args = {}, internal = null) => {
         candidateId: collabFinalize.candidateId,
         mode: collabFinalize.mode,
         task: doneTask || null,
+        marker: collabFinalize.marker,
+        authorizationDigest: collabFinalize.authorizationDigest,
+        approvalDigest: collabFinalize.approvalDigest,
+        scopeDigest: collabFinalize.scopeDigest,
+        claimGeneration: collabFinalize.claimGeneration || null,
         codeSha,
         codeBranch: managedCommit?.branch || null,
         codeTreeSha,
         controlSha: collabResultOnly
-          ? (resultHead?.ok ? resultHead.stdout.trim() : null)
+          ? (commitSha || (resultHead?.ok ? resultHead.stdout.trim() : null))
           : (controlCommit?.sha || null),
         controlCommitted: collabResultOnly
           ? !!(resultHead?.ok && commitSection)
@@ -2560,3 +2755,17 @@ const nextTaskIdFromLines = (lines) => {
   }
   return '(见 TASKS.md 待办区)';
 };
+
+
+export const relaySessionEnd = async (args = {}) => relaySessionEndInternal(args);
+
+registerCollabSessionBridge({
+  claim: (args, internal = {}) => relayClaimInternal(args, {
+    ...internal,
+    capability: COLLAB_INTERNAL.CLAIM_TAKEOVER,
+  }),
+  sessionEnd: (args, internal = {}) => relaySessionEndInternal(args, {
+    ...internal,
+    capability: COLLAB_INTERNAL.FINALIZE,
+  }),
+});

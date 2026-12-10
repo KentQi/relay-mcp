@@ -9,17 +9,17 @@ import {
 } from './contract.mjs';
 import {
   assertRootBindingCurrent,
+  collabApprovedScopeDigest,
+  collabCandidateApprovalDigest,
   ensureBindingLedger,
   refreshRootBindingClaim,
   settleRootBinding,
+  collabSessionClaim,
+  collabSessionEnd,
 } from './store.mjs';
 import { createCollabWorktreeManager } from './worktrees.mjs';
 import { claimLockExpiry, gitRun, parseLockContent } from '../../util.mjs';
-import {
-  COLLAB_INTERNAL,
-  relayClaim,
-  relaySessionEnd,
-} from '../session.mjs';
+import '../session.mjs';
 
 const FINALIZE_VERSION = 1;
 const SHA_RE = /^[0-9a-f]{40}$/;
@@ -43,6 +43,24 @@ const digestOf = (value) =>
   `sha256:${createHash('sha256')
     .update(JSON.stringify(canonicalValue(value)))
     .digest('hex')}`;
+
+const approvedScopeDigestFor = collabApprovedScopeDigest;
+const candidateApprovalDigestFor = collabCandidateApprovalDigest;
+
+const publicationMarkerFor = ({
+  runId,
+  finalizeId,
+  candidateId,
+  approvalDigest,
+  scopeDigest,
+}) => `relay-collab-finalize:${digestOf({
+  version: FINALIZE_VERSION,
+  runId,
+  finalizeId,
+  candidateId,
+  approvalDigest,
+  scopeDigest,
+}).slice('sha256:'.length, 'sha256:'.length + 32)}`;
 
 export class CollabFinalizeError extends Error {
   constructor(code, message, details = {}) {
@@ -267,7 +285,7 @@ const sessionFailureMessage = (result) =>
     .slice(0, 8)
     .join('\n');
 
-const ensureCompletionEvidence = (mode, details, candidate) => {
+const ensureCompletionEvidence = (mode, details, candidate, publishIntent = null) => {
   if (!details || typeof details !== 'object') {
     fail('invalid_publish_evidence', 'relay_session_end returned no finalization evidence');
   }
@@ -290,6 +308,22 @@ const ensureCompletionEvidence = (mode, details, candidate) => {
   } else if (!SHA_RE.test(String(details.controlSha || ''))) {
     fail('invalid_publish_evidence', 'maintenance summary commit SHA is missing');
   }
+  if (publishIntent) {
+    if (
+      details.marker !== publishIntent.marker
+      || details.authorizationDigest !== publishIntent.authorizationDigest
+      || details.approvalDigest !== candidate.approvalDigest
+      || details.scopeDigest !== candidate.scopeDigest
+      || details.claimGeneration !== (
+        publishIntent.authorization?.claimGeneration || null
+      )
+    ) {
+      fail(
+        'invalid_publish_evidence',
+        'published Git receipt does not match the durable finalize authorization',
+      );
+    }
+  }
   return clone(details);
 };
 
@@ -308,7 +342,8 @@ export class CollabFinalizer {
   constructor({
     controlRoot,
     store,
-    sessionEnd = relaySessionEnd,
+    sessionEnd = collabSessionEnd,
+    verifyPublishedGit = sessionEnd === collabSessionEnd,
     now = () => Date.now(),
   } = {}) {
     if (typeof controlRoot !== 'string' || !controlRoot.trim()) {
@@ -323,6 +358,7 @@ export class CollabFinalizer {
     this.controlRoot = path.resolve(controlRoot);
     this.store = store;
     this.sessionEnd = sessionEnd;
+    this.verifyPublishedGit = verifyPublishedGit === true;
     this.now = now;
     this.locks = new Map();
   }
@@ -410,7 +446,7 @@ export class CollabFinalizer {
       && allowClaimTakeover
       && claim.expiry.expired
     ) {
-      const takeover = await relayClaim(
+      const takeover = await collabSessionClaim(
         {
           root: this.controlRoot,
           task,
@@ -418,7 +454,6 @@ export class CollabFinalizer {
           worktree: true,
         },
         {
-          capability: COLLAB_INTERNAL.CLAIM_TAKEOVER,
           takeover: {
             allow: true,
             runId,
@@ -533,6 +568,10 @@ export class CollabFinalizer {
   }) {
     const recovered = await this.store.recover(runId);
     const run = recovered.state.run;
+    if (recovered.state.cancelled || recovered.state.cancelling
+      || ['cancelled', 'cancelling'].includes(run.status)) {
+      fail('run_cancelled', 'run is cancelling or cancelled before publication');
+    }
     const candidate = candidateOf(run, candidateId);
     if (!candidate || run.currentCandidateId !== candidateId) {
       fail('candidate_changed', 'candidate is no longer current');
@@ -550,11 +589,29 @@ export class CollabFinalizer {
     ) {
       fail('candidate_changed', 'candidate plan revision is stale');
     }
+    const currentScopeDigest = approvedScopeDigestFor(run);
+    if (
+      !DIGEST_RE.test(String(candidate.scopeDigest || ''))
+      || candidate.scopeDigest !== currentScopeDigest
+    ) {
+      fail(
+        'candidate_changed',
+        'approved scope digest changed after the candidate was frozen',
+      );
+    }
+    if (
+      !DIGEST_RE.test(String(candidate.approvalDigest || ''))
+      || candidate.approvalDigest !== candidateApprovalDigestFor(runId, candidate)
+    ) {
+      fail('candidate_changed', 'candidate approval digest is missing or changed');
+    }
     const confirmation = recovered.state.confirmation;
     if (
       !confirmation
       || confirmation.candidateId !== candidateId
       || confirmation.evidenceDigest !== evidenceDigest
+      || confirmation.approvalDigest !== candidate.approvalDigest
+      || confirmation.scopeDigest !== candidate.scopeDigest
       || confirmation.decision !== 'accept'
       || (
         confirmation.planRevision !== undefined
@@ -575,6 +632,20 @@ export class CollabFinalizer {
         model: publication.model,
         allowClaimTakeover,
       });
+      const currentBranch = await gitOrFail(
+        binding.executionRoot,
+        'branch',
+        '--show-current',
+      );
+      if (
+        candidate.task !== run.task
+        || candidate.codeBranch !== currentBranch
+      ) {
+        fail(
+          'candidate_changed',
+          'candidate task branch no longer matches the active publication scope',
+        );
+      }
       const head = await gitOrFail(binding.executionRoot, 'rev-parse', 'HEAD');
       if (
         requireCleanHead
@@ -666,11 +737,15 @@ export class CollabFinalizer {
       let binding = null;
       let expectedHead = null;
       let treeSha = null;
+      let codeBranch = null;
       if (run.mode === 'worktree') {
         binding = await this.#bindingForRun(runId, recovered.state, run.task);
         expectedHead = await gitOrFail(binding.executionRoot, 'rev-parse', 'HEAD');
+        codeBranch = await gitOrFail(binding.executionRoot, 'branch', '--show-current');
+        if (!codeBranch) fail('candidate_changed', 'task execution root is detached');
         treeSha = await captureWorkingTree(binding.executionRoot, expectedHead);
       }
+      const scopeDigest = approvedScopeDigestFor(run);
 
       const frozenAt = new Date(this.now()).toISOString();
       const persisted = await this.store.transact(runId, {}, (state) => {
@@ -702,10 +777,13 @@ export class CollabFinalizer {
           resultRefs: results,
           treeSha,
           expectedHead,
-          codeBranch: binding?.branch || null,
-          task: binding?.task || state.run.task || null,
+          codeBranch,
+          task: state.run.task || null,
+          claimGeneration: binding?.claimGeneration || null,
+          scopeDigest,
           frozenAt,
         };
+        candidate.approvalDigest = candidateApprovalDigestFor(runId, candidate);
         const existingIndex = (state.run.candidates || []).findIndex(
           (item) => item.candidateId === candidateId,
         );
@@ -804,6 +882,7 @@ export class CollabFinalizer {
       let binding = null;
       let expectedHead = null;
       let treeSha = null;
+      let codeBranch = null;
       let verifiedArtifacts = [];
       if (run.mode === 'worktree') {
         binding = await this.#assertClaim({
@@ -814,6 +893,10 @@ export class CollabFinalizer {
           allowClaimTakeover: false,
         });
         expectedHead = await gitOrFail(binding.executionRoot, 'rev-parse', 'HEAD');
+        codeBranch = await gitOrFail(binding.executionRoot, 'branch', '--show-current');
+        if (!codeBranch) {
+          fail('integration_worktree_dirty', 'task execution root is detached');
+        }
         const workingTree = await captureWorkingTree(binding.executionRoot, expectedHead);
         const expectedTree = await gitOrFail(
           binding.executionRoot,
@@ -970,6 +1053,7 @@ export class CollabFinalizer {
       const id = candidateId
         || `candidate-${nodeId}-${run.planRevision}-${evidenceDigest.slice(7, 15)}`;
       const frozenAt = new Date(this.now()).toISOString();
+      const scopeDigest = approvedScopeDigestFor(run);
       const integrated = await this.store.transact(runId, {}, (state) => {
         if (state.run.planRevision !== run.planRevision) {
           fail('plan_revision_changed', 'plan changed while integrating the candidate');
@@ -1008,10 +1092,13 @@ export class CollabFinalizer {
           resultRefs,
           treeSha,
           expectedHead,
-          codeBranch: binding?.branch || null,
-          task: binding?.task || state.run.task || null,
+          codeBranch,
+          task: state.run.task || null,
+          claimGeneration: binding?.claimGeneration || null,
+          scopeDigest,
           frozenAt,
         };
+        candidate.approvalDigest = candidateApprovalDigestFor(runId, candidate);
         state.run.candidates.push(candidate);
         state.run.currentCandidateId = id;
         state.confirmation = null;
@@ -1140,7 +1227,9 @@ export class CollabFinalizer {
       if (operation.status === 'cancelled') {
         fail('run_cancelled', 'finalize was cancelled before acceptance completed');
       }
-      operation.status = 'accepted';
+      if (operation.status !== 'publishing') {
+        operation.status = 'accepted';
+      }
       operation.acceptance = clone(acceptance);
       operation.acceptedAt = new Date(this.now()).toISOString();
       return {
@@ -1150,13 +1239,55 @@ export class CollabFinalizer {
     });
   }
 
+  async #verifyPublishAuthorization({
+    runId,
+    candidateId,
+    evidenceDigest,
+    finalizeId,
+    authorizationDigest,
+    marker,
+    model,
+    allowClaimTakeover,
+  }) {
+    const recovered = await this.store.recover(runId);
+    const operation = recovered.state.finalize;
+    if (
+      !operation
+      || operation.finalizeId !== finalizeId
+      || operation.candidateId !== candidateId
+      || operation.evidenceDigest !== evidenceDigest
+      || operation.status !== 'publishing'
+      || !operation.publishIntent
+    ) {
+      fail('durable_authorization_missing', 'durable finalize publish intent is unavailable');
+    }
+    if (
+      operation.publishIntent.authorizationDigest !== authorizationDigest
+      || digestOf(operation.publishIntent.authorization) !== authorizationDigest
+      || operation.publishIntent.marker !== marker
+    ) {
+      fail('durable_authorization_changed', 'durable finalize publish authorization changed');
+    }
+    return this.#assertCandidate({
+      runId,
+      candidateId,
+      evidenceDigest,
+      publication: { model },
+      allowClaimTakeover,
+      requireCleanHead: false,
+    });
+  }
+
   async #markPublishing(runId, finalizeId, publishIntent) {
     return this.store.transact(runId, {}, (state) => {
       const operation = state.finalize;
       if (!operation || operation.finalizeId !== finalizeId) {
         fail('finalize_conflict', 'publish request does not match the durable finalize intent');
       }
-      if (operation.status === 'cancelled') {
+      if (operation.status === 'cancelled'
+        || state.cancelled
+        || state.cancelling
+        || ['cancelled', 'cancelling'].includes(state.run.status)) {
         fail('run_cancelled', 'finalize was cancelled before publish started');
       }
       if (operation.status === 'completed') return { state, events: [] };
@@ -1339,6 +1470,255 @@ export class CollabFinalizer {
     };
   }
 
+  async #commitReceipt(root, sha, label) {
+    if (!SHA_RE.test(String(sha || ''))) {
+      fail('invalid_publish_evidence', `${label} commit SHA is invalid`);
+    }
+    const resolved = await gitRun(root, 'rev-parse', '--verify', `${sha}^{commit}`);
+    if (!resolved.ok || resolved.stdout.trim() !== sha) {
+      fail('invalid_publish_evidence', `${label} commit does not exist at the recorded SHA`);
+    }
+    const tree = await gitRun(root, 'rev-parse', `${sha}^{tree}`);
+    const metadata = await gitRun(root, 'show', '-s', '--format=%P%x00%B', sha);
+    if (!tree.ok || !metadata.ok) {
+      fail('invalid_publish_evidence', `${label} commit metadata is unavailable`);
+    }
+    const normalized = metadata.stdout.replace(/\r\n/g, '\n');
+    const separator = normalized.indexOf('\0');
+    if (separator < 0) {
+      fail('invalid_publish_evidence', `${label} commit metadata is malformed`);
+    }
+    const parents = normalized
+      .slice(0, separator)
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    const message = normalized.slice(separator + 1).trim();
+    const changed = await gitRun(
+      root,
+      'diff-tree',
+      '--root',
+      '--no-commit-id',
+      '--name-only',
+      '-r',
+      sha,
+      '--',
+    );
+    if (!changed.ok) {
+      fail('invalid_publish_evidence', `${label} commit paths are unavailable`);
+    }
+    return {
+      sha,
+      treeSha: tree.stdout.trim(),
+      parentSha: parents[0] || null,
+      message,
+      changedPaths: changed.stdout
+        .split('\n')
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .sort(),
+    };
+  }
+
+  async #markerCommits(root, marker) {
+    const found = await gitRun(
+      root,
+      'log',
+      '--all',
+      '--format=%H',
+      '--fixed-strings',
+      '--grep',
+      marker,
+    );
+    if (!found.ok) {
+      fail('invalid_publish_evidence', found.stderr || found.stdout || 'git log failed');
+    }
+    return found.stdout.split('\n').map((item) => item.trim()).filter(Boolean);
+  }
+
+  async #verifyCompletionEvidence({ publishIntent, candidate, details }) {
+    const shaped = ensureCompletionEvidence(
+      publishIntent.mode,
+      details,
+      candidate,
+      publishIntent,
+    );
+    if (!this.verifyPublishedGit) {
+      return {
+        ...shaped,
+        receiptDigest: digestOf(shaped),
+      };
+    }
+    const markerLine = `Relay-Collab-Finalize: ${publishIntent.marker}`;
+    let codeReceipt = null;
+    if (publishIntent.mode === 'worktree') {
+      codeReceipt = await this.#commitReceipt(
+        publishIntent.executionRoot,
+        shaped.codeSha,
+        'code',
+      );
+      if (
+        codeReceipt.treeSha !== candidate.treeSha
+        || !codeReceipt.message.includes(markerLine)
+        || shaped.codeBranch !== candidate.codeBranch
+      ) {
+        fail(
+          'invalid_publish_evidence',
+          'code commit tree, marker, or branch does not match the confirmed candidate',
+        );
+      }
+      if (
+        candidate.expectedHead
+        && codeReceipt.parentSha
+        && codeReceipt.parentSha !== candidate.expectedHead
+      ) {
+        fail(
+          'invalid_publish_evidence',
+          'code commit parent does not match the frozen task branch head',
+        );
+      }
+      const branchRef = await gitRun(
+        publishIntent.executionRoot,
+        'rev-parse',
+        '--verify',
+        `refs/heads/${candidate.codeBranch}`,
+      );
+      const inBranch = branchRef.ok
+        ? await gitRun(
+            publishIntent.executionRoot,
+            'merge-base',
+            '--is-ancestor',
+            codeReceipt.sha,
+            branchRef.stdout.trim(),
+          )
+        : { ok: false };
+      if (!branchRef.ok || !inBranch.ok) {
+        fail('invalid_publish_evidence', 'code receipt is not owned by the task branch');
+      }
+    }
+    const controlReceipt = await this.#commitReceipt(
+      this.controlRoot,
+      shaped.controlSha,
+      'control',
+    );
+    if (!controlReceipt.message.includes(markerLine)) {
+      fail('invalid_publish_evidence', 'control commit is missing the finalize marker');
+    }
+    const expectedControlPaths = publishIntent.mode === 'worktree'
+      ? ['LOG.md', 'TASKS.md']
+      : ['LOG.md'];
+    if (
+      controlReceipt.changedPaths.length === 0
+      || controlReceipt.changedPaths.some(
+        (relative) => !expectedControlPaths.includes(relative),
+      )
+      || (
+        publishIntent.mode === 'worktree'
+        && expectedControlPaths.some(
+          (relative) => !controlReceipt.changedPaths.includes(relative),
+        )
+      )
+    ) {
+      fail(
+        'invalid_publish_evidence',
+        `control commit changed unexpected paths: ${controlReceipt.changedPaths.join(', ') || '(none)'}`,
+      );
+    }
+    if (publishIntent.mode === 'worktree') {
+      const committedTasks = await gitRun(
+        this.controlRoot,
+        'show',
+        `${controlReceipt.sha}:TASKS.md`,
+      );
+      const committedLog = await gitRun(
+        this.controlRoot,
+        'show',
+        `${controlReceipt.sha}:LOG.md`,
+      );
+      if (
+        !committedTasks.ok
+        || !committedLog.ok
+        || (committedTasks.stdout.match(
+          new RegExp(`^- \\[x\\] ${candidate.task} `, 'gm'),
+        ) || []).length !== 1
+        || (committedLog.stdout.match(
+          new RegExp(`task=${candidate.task} 完成`, 'g'),
+        ) || []).length !== 1
+      ) {
+        fail(
+          'invalid_publish_evidence',
+          'control commit does not contain one exact task completion and LOG receipt',
+        );
+      }
+    }
+    const enriched = {
+      ...shaped,
+      codeParentSha: codeReceipt?.parentSha || null,
+      controlParentSha: controlReceipt.parentSha,
+      controlPaths: controlReceipt.changedPaths,
+      gitVerified: true,
+    };
+    return {
+      ...enriched,
+      receiptDigest: digestOf(enriched),
+    };
+  }
+
+  async #recoverMarkerPublication(operation, candidate) {
+    if (
+      !this.verifyPublishedGit
+      || !operation?.publishIntent?.marker
+      || !operation.publishIntent.authorizationDigest
+    ) {
+      return null;
+    }
+    const intent = operation.publishIntent;
+    const controlCommits = await this.#markerCommits(this.controlRoot, intent.marker);
+    const codeCommits = intent.mode === 'worktree'
+      ? await this.#markerCommits(intent.executionRoot, intent.marker)
+      : [null];
+    const matches = [];
+    for (const codeSha of codeCommits) {
+      for (const controlSha of controlCommits) {
+        const candidateEvidence = {
+          runId: operation.runId,
+          finalizeId: operation.finalizeId,
+          candidateId: operation.candidateId,
+          mode: operation.mode,
+          task: operation.task || null,
+          marker: intent.marker,
+          authorizationDigest: intent.authorizationDigest,
+          approvalDigest: candidate.approvalDigest,
+          scopeDigest: candidate.scopeDigest,
+          claimGeneration: intent.authorization?.claimGeneration || null,
+          codeSha,
+          codeBranch: intent.mode === 'worktree' ? candidate.codeBranch : null,
+          codeTreeSha: intent.mode === 'worktree' ? candidate.treeSha : null,
+          controlSha,
+          controlCommitted: true,
+          registryCompleted: true,
+          acceptedAt: new Date(this.now()).toISOString(),
+        };
+        try {
+          matches.push(await this.#verifyCompletionEvidence({
+            publishIntent: intent,
+            candidate,
+            details: candidateEvidence,
+          }));
+        } catch (error) {
+          if (!(error instanceof CollabFinalizeError)) throw error;
+        }
+      }
+    }
+    if (matches.length > 1) {
+      fail(
+        'publication_receipt_ambiguous',
+        'multiple exact Git receipts match the same finalize marker',
+      );
+    }
+    return matches[0] || null;
+  }
+
   async #settleBinding(runId, operation) {
     if (operation.mode !== 'worktree') return null;
     return settleRootBinding({
@@ -1401,6 +1781,95 @@ export class CollabFinalizer {
       const existingReceipt = await this.store.readReceipt(runId, idempotencyKey);
       if (existingReceipt) return existingReceipt;
 
+      const existing = await this.store.recover(runId);
+      if (existing.state.finalize?.finalizeId === finalizeId
+        && existing.state.finalize.status === 'published') {
+        const operation = existing.state.finalize;
+        const candidate = candidateOf(existing.state.run, operation.candidateId);
+        let evidence;
+        try {
+          evidence = await this.#verifyCompletionEvidence({
+            publishIntent: operation.publishIntent,
+            candidate,
+            details: operation.published,
+          });
+        } catch (error) {
+          if (error instanceof CollabFinalizeError) {
+            return receipt({
+              status: 'paused',
+              code: error.code,
+              message: error.message,
+              requestId: options.requestId || operation.requestId || null,
+              details: {
+                finalizeId,
+                publishIntent: operation.publishIntent || null,
+              },
+            });
+          }
+          throw error;
+        }
+        const settled = await this.#settleBinding(runId, operation);
+        return this.#complete(runId, finalizeId, options.requestId || operation.requestId, {
+          ...evidence,
+          candidateId: operation.candidateId,
+          evidenceDigest: operation.evidenceDigest,
+          bindingSettled: !!settled,
+          finalizeId,
+        });
+      }
+      if (
+        existing.state.finalize?.finalizeId === finalizeId
+        && ['accepted', 'publishing'].includes(existing.state.finalize.status)
+        && this.verifyPublishedGit
+      ) {
+        const operation = existing.state.finalize;
+        const recovered = existing.state;
+        const candidate = candidateOf(recovered.run, operation.candidateId);
+        const confirmation = recovered.confirmation;
+        const currentScopeDigest = approvedScopeDigestFor(recovered.run);
+        if (
+          !candidate
+          || recovered.run.currentCandidateId !== candidate.candidateId
+          || candidate.candidateId !== candidateId
+          || candidate.evidenceDigest !== evidenceDigest
+          || candidate.scopeDigest !== currentScopeDigest
+          || candidate.approvalDigest !== candidateApprovalDigestFor(runId, candidate)
+          || !confirmation
+          || (
+            confirmation.candidateId !== candidate.candidateId
+            || confirmation.evidenceDigest !== candidate.evidenceDigest
+            || confirmation.scopeDigest !== candidate.scopeDigest
+            || confirmation.approvalDigest !== candidate.approvalDigest
+          )
+        ) {
+          return receipt({
+            status: 'paused',
+            code: 'candidate_changed',
+            message: 'durable candidate or approved scope changed before receipt recovery',
+            requestId: options.requestId || operation.requestId || null,
+            details: { finalizeId },
+          });
+        }
+        const recoveredEvidence = await this.#recoverMarkerPublication(
+          operation,
+          candidate,
+        );
+        if (recoveredEvidence) {
+          await this.#recordPublished(runId, finalizeId, recoveredEvidence);
+          const settled = await this.#settleBinding(runId, operation);
+          return this.#complete(
+            runId,
+            finalizeId,
+            options.requestId || operation.requestId,
+            {
+              ...recoveredEvidence,
+              bindingSettled: !!settled,
+              finalizeId,
+            },
+          );
+        }
+      }
+
       let prepared;
       try {
         prepared = await this.#prepare({
@@ -1441,13 +1910,18 @@ export class CollabFinalizer {
 
       const initialOperation = prepared.state.finalize;
       if (initialOperation.status === 'published') {
+        const evidence = await this.#verifyCompletionEvidence({
+          publishIntent: initialOperation.publishIntent,
+          candidate: candidateOf(prepared.state.run, initialOperation.candidateId),
+          details: initialOperation.published,
+        });
         const settled = await this.#settleBinding(runId, initialOperation);
         return this.#complete(
           runId,
           finalizeId,
           options.requestId || initialOperation.requestId,
           {
-            ...initialOperation.published,
+            ...evidence,
             bindingSettled: !!settled,
             finalizeId,
           },
@@ -1482,6 +1956,32 @@ export class CollabFinalizer {
         const expectedCandidateRoot = checked.run.mode === 'worktree'
           ? candidateRootFor(this.controlRoot, runId, finalizeId)
           : null;
+        const authorization = {
+          version: FINALIZE_VERSION,
+          runId,
+          finalizeId,
+          candidateId,
+          evidenceDigest,
+          mode: checked.run.mode,
+          task: checked.run.task || null,
+          expectedHead: checked.candidate.expectedHead || null,
+          treeSha: checked.candidate.treeSha || null,
+          codeBranch: checked.candidate.codeBranch || null,
+          claimGeneration: checked.binding?.claimGeneration || null,
+          approvalDigest: checked.candidate.approvalDigest,
+          scopeDigest: checked.candidate.scopeDigest,
+          controlRoot: this.controlRoot,
+          executionRoot: checked.binding?.executionRoot || this.controlRoot,
+          acceptanceRoot: expectedCandidateRoot || this.controlRoot,
+        };
+        const authorizationDigest = digestOf(authorization);
+        const marker = publicationMarkerFor({
+          runId,
+          finalizeId,
+          candidateId,
+          approvalDigest: checked.candidate.approvalDigest,
+          scopeDigest: checked.candidate.scopeDigest,
+        });
         const publishIntent = {
           mode: checked.run.mode,
           task: checked.run.task || null,
@@ -1491,6 +1991,9 @@ export class CollabFinalizer {
           acceptanceRoot: expectedCandidateRoot || this.controlRoot,
           controlRoot: this.controlRoot,
           executionRoot: checked.binding?.executionRoot || this.controlRoot,
+          authorization,
+          authorizationDigest,
+          marker,
         };
         await this.#markPublishing(runId, finalizeId, publishIntent);
         if (checked.run.mode === 'worktree') {
@@ -1523,10 +2026,33 @@ export class CollabFinalizer {
           expectedHead: checked.run.mode === 'worktree' ? checked.candidate.expectedHead : null,
           acceptanceRoot: checked.run.mode === 'worktree' ? candidateRoot.path : this.controlRoot,
           resultOnly: checked.run.mode === 'result',
+          marker,
+          authorizationDigest,
+          scopeDigest: checked.candidate.scopeDigest,
+          approvalDigest: checked.candidate.approvalDigest,
+          claimGeneration: checked.binding?.claimGeneration || null,
+          verifyAuthorization: async () => this.#verifyPublishAuthorization({
+            runId,
+            candidateId,
+            evidenceDigest,
+            finalizeId,
+            authorizationDigest,
+            marker,
+            model,
+            allowClaimTakeover: options.allowClaimTakeover === true,
+          }),
           preflight,
           precommitCheck: preflight,
           onAcceptance: async (acceptance) =>
             this.#recordAcceptance(runId, finalizeId, acceptance),
+          onPublishEvidence: async (evidence) => {
+            const verified = await this.#verifyCompletionEvidence({
+              publishIntent,
+              candidate: checked.candidate,
+              details: evidence,
+            });
+            await this.#recordPublished(runId, finalizeId, verified);
+          },
         };
         const args = checked.run.mode === 'worktree'
           ? {
@@ -1553,7 +2079,6 @@ export class CollabFinalizer {
         let published;
         try {
           published = await this.sessionEnd(args, {
-            capability: COLLAB_INTERNAL.FINALIZE,
             finalize: collabFinalize,
           });
         } catch (error) {
@@ -1587,11 +2112,11 @@ export class CollabFinalizer {
           });
         }
 
-        const evidence = ensureCompletionEvidence(
-          checked.run.mode,
-          published?.details?.collabFinalize,
-          checked.candidate,
-        );
+        const evidence = await this.#verifyCompletionEvidence({
+          publishIntent,
+          candidate: checked.candidate,
+          details: published?.details?.collabFinalize,
+        });
         await this.#recordPublished(runId, finalizeId, evidence);
         const settled = await this.#settleBinding(runId, initialOperation);
         return this.#complete(
@@ -1696,26 +2221,44 @@ export class CollabFinalizer {
       });
     }
     const cancelledAt = new Date(this.now()).toISOString();
-    await this.store.transact(runId, {}, (state) => {
-      if (!state.finalize || state.finalize.finalizeId !== operation.finalizeId) {
-        fail('finalize_conflict', 'finalize changed while cancellation was waiting');
-      }
-      if (['publishing', 'published', 'completed'].includes(state.finalize.status)) {
-        fail('publish_in_progress', 'publication started before cancellation was committed', {
-          retryable: true,
+    try {
+      await this.store.transact(runId, {}, (state) => {
+        if (!state.finalize || state.finalize.finalizeId !== operation.finalizeId) {
+          fail('finalize_conflict', 'finalize changed while cancellation was waiting');
+        }
+        if (['publishing', 'published', 'completed'].includes(state.finalize.status)) {
+          fail('publish_in_progress', 'publication started before cancellation was committed', {
+            retryable: true,
+          });
+        }
+        state.finalize.status = 'cancelled';
+        state.finalize.cancelRequestedAt = cancelledAt;
+        state.finalize.cancelReason = reason;
+        state.cancelled = true;
+        state.cancelling = false;
+        state.run.status = 'cancelled';
+        return {
+          state,
+          events: [{ type: 'finalize_cancelled', finalizeId: operation.finalizeId }],
+        };
+      });
+    } catch (error) {
+      if (error instanceof CollabFinalizeError && error.code === 'publish_in_progress') {
+        return receipt({
+          status: COLLAB_STATUSES.EFFECT_UNKNOWN,
+          code: 'publish_in_progress',
+          message: error.message,
+          requestId,
+          details: {
+            runId,
+            finalizeId: operation.finalizeId,
+            status: 'publishing',
+            continueCondition: 'wait for publication to settle, then inspect Git evidence',
+          },
         });
       }
-      state.finalize.status = 'cancelled';
-      state.finalize.cancelRequestedAt = cancelledAt;
-      state.finalize.cancelReason = reason;
-      state.cancelled = true;
-      state.cancelling = false;
-      state.run.status = 'cancelled';
-      return {
-        state,
-        events: [{ type: 'finalize_cancelled', finalizeId: operation.finalizeId }],
-      };
-    });
+      throw error;
+    }
     await this.#settleBinding(runId, operation).catch(() => {});
     return receipt({
       status: COLLAB_STATUSES.COMPLETED,

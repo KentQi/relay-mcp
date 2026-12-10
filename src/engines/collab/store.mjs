@@ -40,6 +40,29 @@ const MAX_REPLAY_RECORDS = 100_000;
 
 const clone = (value) => structuredClone(value);
 
+let collabSessionBridge = null;
+
+export const registerCollabSessionBridge = (handlers) => {
+  if (collabSessionBridge) return;
+  collabSessionBridge = Object.freeze({
+    claim: handlers.claim,
+    sessionEnd: handlers.sessionEnd,
+  });
+};
+
+const requireCollabSessionBridge = () => {
+  if (!collabSessionBridge) {
+    fail('collab_session_bridge_unavailable', 'trusted session bridge is not initialized');
+  }
+  return collabSessionBridge;
+};
+
+export const collabSessionClaim = (args, internal) =>
+  requireCollabSessionBridge().claim(args, internal);
+
+export const collabSessionEnd = (args, internal) =>
+  requireCollabSessionBridge().sessionEnd(args, internal);
+
 const canonicalValue = (value) => {
   if (Array.isArray(value)) return value.map(canonicalValue);
   if (!value || typeof value !== 'object') return value;
@@ -53,6 +76,63 @@ const canonicalValue = (value) => {
 
 const canonicalJson = (value) => JSON.stringify(canonicalValue(value));
 const digestOf = (value) => `sha256:${createHash('sha256').update(canonicalJson(value)).digest('hex')}`;
+
+export const collabApprovedScopeDigest = (run) => digestOf({
+  version: 1,
+  mode: run.mode,
+  task: run.task || null,
+  planRevision: run.planRevision ?? null,
+  constraintsDigest: digestOf(run.constraints || null),
+  participants: (run.participants || [])
+    .map((participant) => ({
+      participantId: participant.participantId,
+      adapterId: participant.adapterId || null,
+      role: participant.role || null,
+      model: participant.model || null,
+      effort: participant.effort || null,
+      writeScope: [...new Set(participant.writeScope || [])].sort(),
+    }))
+    .sort((left, right) => left.participantId.localeCompare(right.participantId)),
+  nodes: (run.nodes || [])
+    .map((node) => ({
+      nodeId: node.nodeId,
+      participantId: node.participantId,
+      nodeRevision: node.nodeRevision,
+      grantVersion: node.grantVersion || 1,
+      role: node.role || null,
+      model: node.model || null,
+      effort: node.effort || null,
+      dependsOn: [...new Set(node.dependsOn || [])].sort(),
+      inputRefs: [...new Set(node.inputRefs || [])].sort(),
+      writeScope: [...new Set(node.writeScope || [])].sort(),
+    }))
+    .sort((left, right) => left.nodeId.localeCompare(right.nodeId)),
+});
+
+export const collabCandidateApprovalDigest = (runId, candidate) => digestOf({
+  version: 1,
+  runId,
+  candidateId: candidate.candidateId,
+  planRevision: candidate.planRevision ?? null,
+  evidenceDigest: candidate.evidenceDigest,
+  artifactDigests: [...(candidate.artifactDigests || [])]
+    .map((item) => ({
+      artifactId: item.artifactId,
+      digest: item.digest,
+      ...(item.nodeId ? { nodeId: item.nodeId } : {}),
+      ...(item.turnId ? { turnId: item.turnId } : {}),
+    }))
+    .sort((left, right) => left.artifactId.localeCompare(right.artifactId)),
+  acceptanceDigest: candidate.acceptanceDigest,
+  resultRefs: [...(candidate.resultRefs || [])]
+    .map((item) => item.digest || item.ref)
+    .sort(),
+  treeSha: candidate.treeSha || null,
+  expectedHead: candidate.expectedHead || null,
+  codeBranch: candidate.codeBranch || null,
+  task: candidate.task || null,
+  scopeDigest: candidate.scopeDigest,
+});
 
 export class CollabStoreError extends Error {
   constructor(code, message, details = {}) {
@@ -1388,6 +1468,108 @@ export class CollabStore {
     };
   }
 }
+
+export const verifyCollabPublishAuthorization = async ({
+  controlRoot,
+  finalize,
+} = {}) => {
+  if (
+    !finalize
+    || finalize.version !== 1
+    || typeof finalize.runId !== 'string'
+    || typeof finalize.finalizeId !== 'string'
+    || typeof finalize.candidateId !== 'string'
+    || !SHA256_RE.test(String(finalize.authorizationDigest || ''))
+    || !SHA256_RE.test(String(finalize.approvalDigest || ''))
+    || !SHA256_RE.test(String(finalize.scopeDigest || ''))
+    || typeof finalize.marker !== 'string'
+  ) {
+    fail(
+      'durable_authorization_missing',
+      'durable collaboration publication authorization is incomplete',
+    );
+  }
+  const root = await canonicalRoot(controlRoot);
+  const store = new CollabStore({ controlRoot: root });
+  const recovered = await store.recover(finalize.runId);
+  const operation = recovered.state.finalize;
+  const candidate = (recovered.state.run.candidates || []).find(
+    (item) => item.candidateId === finalize.candidateId,
+  );
+  if (
+    !operation
+    || operation.runId !== finalize.runId
+    || operation.finalizeId !== finalize.finalizeId
+    || operation.candidateId !== finalize.candidateId
+    || operation.mode !== finalize.mode
+    || operation.status !== 'publishing'
+    || !operation.publishIntent
+  ) {
+    fail(
+      'durable_authorization_missing',
+      'no matching durable publishing intent exists for this finalize',
+    );
+  }
+  const intent = operation.publishIntent;
+  if (
+    intent.authorizationDigest !== finalize.authorizationDigest
+    || digestOf(intent.authorization) !== finalize.authorizationDigest
+    || intent.marker !== finalize.marker
+    || intent.authorization?.approvalDigest !== finalize.approvalDigest
+    || intent.authorization?.scopeDigest !== finalize.scopeDigest
+  ) {
+    fail(
+      'durable_authorization_changed',
+      'durable finalize authorization does not match the requested publication',
+    );
+  }
+  if (
+    !candidate
+    || recovered.state.run.currentCandidateId !== candidate.candidateId
+    || !['frozen', 'confirmed'].includes(candidate.status)
+    || candidate.evidenceDigest !== operation.evidenceDigest
+    || candidate.planRevision !== recovered.state.run.planRevision
+    || candidate.scopeDigest !== collabApprovedScopeDigest(recovered.state.run)
+    || candidate.approvalDigest !== collabCandidateApprovalDigest(
+      finalize.runId,
+      candidate,
+    )
+  ) {
+    fail(
+      'candidate_changed',
+      'current candidate no longer matches the approved publication boundary',
+    );
+  }
+  const confirmation = recovered.state.confirmation;
+  if (
+    !confirmation
+    || confirmation.candidateId !== candidate.candidateId
+    || confirmation.evidenceDigest !== candidate.evidenceDigest
+    || confirmation.scopeDigest !== candidate.scopeDigest
+    || confirmation.approvalDigest !== candidate.approvalDigest
+    || confirmation.decision !== 'accept'
+  ) {
+    fail(
+      'confirmation_required',
+      'initiator confirmation does not match the durable candidate',
+    );
+  }
+  if (operation.mode === 'worktree') {
+    const claimGeneration = await readClaimGeneration(root, candidate.task);
+    if (claimGeneration !== intent.authorization?.claimGeneration) {
+      fail(
+        'stale_claim_generation',
+        'claim generation changed after publication authorization',
+      );
+    }
+  }
+  return {
+    state: recovered.state,
+    operation: clone(operation),
+    candidate: clone(candidate),
+    confirmation: clone(confirmation),
+  };
+};
 
 export const collabStoreInternals = Object.freeze({
   canonicalJson,
