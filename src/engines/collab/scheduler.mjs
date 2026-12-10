@@ -1465,6 +1465,37 @@ export class CollabScheduler {
         normalized.requestId,
       );
     }
+    const continuation = await this.store.recover(request.runId);
+    const continuationRun = continuation.state.run;
+    const continuationTurn = continuationRun.turns?.find(
+      (item) => item.turnId === prepared.intent.turnId,
+    );
+    const continuationNode = continuationTurn
+      ? nodeOf(continuationRun, continuationTurn.nodeId)
+      : null;
+    const managedProposal = (
+      continuationTurn?.purpose === 'initiator'
+      || continuationNode?.nodeId === continuationRun.managedInitiator?.node?.nodeId
+    );
+    if (
+      authorized.outcome === 'propose'
+      && (
+        managedProposal
+        || (
+          !managedProposal
+          && writesTaskTree(continuationRun, continuationNode)
+        )
+      )
+    ) {
+      return this.#completeDeferredAuthorizedProposal({
+        runId: request.runId,
+        normalized,
+        authorized,
+        authorizationDigest,
+        idempotencyKey: validated.details.idempotencyKey,
+        managed: managedProposal,
+      });
+    }
     return this.store.transact(
       request.runId,
       {
@@ -1676,6 +1707,327 @@ export class CollabScheduler {
         };
       },
     );
+  }
+
+  async #finalizeDeferredAuthorization({
+    runId,
+    normalized,
+    authorized,
+    authorizationDigest,
+  }) {
+    return this.store.transact(runId, {}, (state) => {
+      const run = state.run;
+      const scheduler = ensureSchedulerState(run);
+      const currentPending = run.pendingApprovals?.[normalized.approvalId];
+      const intent = scheduler.authorizationIntents[normalized.approvalId];
+      if (
+        !intent
+        || intent.status !== 'dispatching'
+        || intent.requestDigest !== authorizationDigest
+      ) {
+        return {
+          state,
+          events: [],
+          result: {
+            ok: false,
+            receipt: effectUnknown(
+              'authorize',
+              normalized.requestId,
+              'provider continuation completed without the expected durable authorization intent',
+              { approvalId: normalized.approvalId },
+            ),
+          },
+        };
+      }
+      if (!currentPending || currentPending.status === 'consumed') {
+        return {
+          state,
+          events: [],
+          result: {
+            ok: false,
+            receipt: effectUnknown(
+              'authorize',
+              normalized.requestId,
+              'permission approval changed after the provider continuation completed',
+              { approvalId: normalized.approvalId, turnId: intent.turnId },
+            ),
+          },
+        };
+      }
+      const turn = run.turns.find((item) => item.turnId === currentPending.turnId);
+      const node = turn ? nodeOf(run, turn.nodeId) : null;
+      if (
+        !turn
+        || !node
+        || turn.status !== 'permission_required'
+        || turn.nodeRevision !== currentPending.nodeRevision
+        || node.nodeRevision !== currentPending.nodeRevision
+        || currentPending.grantVersion !== (node.grantVersion || 1)
+      ) {
+        return {
+          state,
+          events: [],
+          result: {
+            ok: false,
+            receipt: effectUnknown(
+              'authorize',
+              normalized.requestId,
+              'permission approval no longer matches the current turn, node, or grant after the provider effect',
+              { approvalId: normalized.approvalId, turnId: intent.turnId },
+            ),
+          },
+        };
+      }
+
+      const decidedAt = new Date(this.now()).toISOString();
+      intent.status = 'completed';
+      intent.completedAt = decidedAt;
+      intent.termination = clone(authorized.termination || null);
+      intent.permissionDenials = clone(authorized.permissionDenials || []);
+      releaseTurnSlot(run, turn);
+      currentPending.status = 'consumed';
+      currentPending.authorizationStatus = 'completed';
+      currentPending.usedAt = decidedAt;
+      run.approvals = {
+        ...(run.approvals || {}),
+        [normalized.approvalId]: {
+          approvalId: normalized.approvalId,
+          decision: normalized.decision,
+          decidedAt,
+          turnId: turn.turnId,
+          nodeId: node.nodeId,
+          userId: currentPending.userId,
+          officialRequestId: currentPending.officialRequestId,
+          actionDigest: currentPending.actionDigest,
+          grantVersion: currentPending.grantVersion,
+          expiresAt: currentPending.expiresAt,
+          usedAt: decidedAt,
+          continuation: clone(authorized.evidence || null),
+          termination: clone(authorized.termination || null),
+        },
+      };
+      turn.status = 'active';
+      turn.permissionStatus = 'consumed';
+      turn.permissionDecision = normalized.decision;
+      turn.permissionEvidence = clone(authorized.evidence || null);
+      turn.permissionTermination = clone(authorized.termination || null);
+      node.status = 'running';
+      node.wait = null;
+      run.status = 'active';
+      run.blocked = null;
+      scheduler.blocked = null;
+      scheduler.noProgressSince = null;
+      if (turn.sessionKey) {
+        scheduler.executionSlots[turn.sessionKey] = turn.turnId;
+      }
+      return {
+        state,
+        events: [{
+          type: 'permission_authorized',
+          approvalId: normalized.approvalId,
+          decision: normalized.decision,
+          turnId: turn.turnId,
+        }],
+        result: {
+          ok: true,
+          approvalId: normalized.approvalId,
+          turnId: turn.turnId,
+        },
+      };
+    });
+  }
+
+  async #recordDeferredAuthorizationReceipt({
+    runId,
+    normalized,
+    authorizationDigest,
+    idempotencyKey,
+    capture = null,
+    managed = false,
+  }) {
+    return this.store.transact(
+      runId,
+      { idempotencyKey, requestDigest: authorizationDigest },
+      (state) => {
+        const run = state.run;
+        const scheduler = ensureSchedulerState(run);
+        const intent = scheduler.authorizationIntents[normalized.approvalId];
+        if (!intent || intent.status !== 'completed') {
+          return {
+            state,
+            events: [],
+            result: {
+              ok: false,
+              receipt: effectUnknown(
+                'authorize',
+                normalized.requestId,
+                'authorization continuation did not commit the expected provider receipt',
+                {
+                  approvalId: normalized.approvalId,
+                  turnId: intent?.turnId || null,
+                },
+              ),
+            },
+          };
+        }
+        const turn = run.turns.find((item) => item.turnId === intent.turnId) || null;
+        const result = turn
+          ? run.results.find((item) => item.resultId === turn.resultId) || null
+          : null;
+        const accepted = result?.status === 'accepted' ? result : null;
+        const receipt = completed('authorize', normalized.requestId, {
+          approvalId: normalized.approvalId,
+          decision: normalized.decision,
+          turnId: intent.turnId,
+          resultId: result?.resultId || turn?.resultId || null,
+          artifactId: accepted?.artifactId || null,
+          termination: clone(intent.termination || null),
+          ...(capture
+            ? {
+                capture: capture.ok
+                  ? {
+                      ok: true,
+                      artifactId: capture.artifactId || accepted?.artifactId || null,
+                    }
+                  : {
+                      ok: false,
+                      code: capture.code || 'capture_failed',
+                      message: capture.message || 'worktree capture failed',
+                    },
+              }
+            : {}),
+          ...(managed
+            ? {
+                managedInitiator: {
+                  action: turn?.initiatorAction?.action || null,
+                  receipt: clone(turn?.initiatorReceipt || null),
+                },
+              }
+            : {}),
+        });
+        intent.receipt = clone(receipt);
+        return {
+          state,
+          events: [{
+            type: 'authorization_completed',
+            approvalId: normalized.approvalId,
+            turnId: intent.turnId,
+            resultId: receipt.details.resultId,
+            captureOk: capture?.ok ?? null,
+          }],
+          receipt,
+        };
+      },
+    );
+  }
+
+  async #completeDeferredAuthorizedProposal({
+    runId,
+    normalized,
+    authorized,
+    authorizationDigest,
+    idempotencyKey,
+    managed,
+  }) {
+    const finalized = await this.#finalizeDeferredAuthorization({
+      runId,
+      normalized,
+      authorized,
+      authorizationDigest,
+    });
+    if (!finalized.ok) return finalized.receipt;
+    const recovered = await this.store.recover(runId);
+    const run = recovered.state.run;
+    const turn = run.turns.find((item) => item.turnId === finalized.turnId);
+    const node = turn ? nodeOf(run, turn.nodeId) : null;
+    const participant = node ? participantOf(run, node.participantId) : null;
+    if (!turn || !node || !participant) {
+      return effectUnknown(
+        'authorize',
+        normalized.requestId,
+        'authorized proposal lost its current turn, node, or participant',
+        { approvalId: normalized.approvalId, turnId: finalized.turnId },
+      );
+    }
+    const prepared = {
+      controlRoot: run.controlRoot,
+      node: clone(node),
+      participant: clone(participant),
+      turn: {
+        turnId: turn.turnId,
+        attempt: turn.attempt,
+        nodeRevision: turn.nodeRevision,
+      },
+      sessionKey: turn.sessionHandleKey || turn.sessionKey,
+      inputSnapshot: clone(turn.inputSnapshot),
+    };
+    const callRef = (
+      authorized.evidence?.turn?.callRef
+      || authorized.evidence?.callRef
+      || turn.adapterCallRef
+      || turn.callRef
+      || null
+    );
+    if (managed) {
+      const evidence = clone(authorized.evidence || {});
+      evidence.turn = {
+        ...(evidence.turn && typeof evidence.turn === 'object' ? evidence.turn : {}),
+        turnId: turn.turnId,
+        callRef,
+      };
+      await this.#recordInitiatorReply(runId, prepared, {
+        kind: 'outcome',
+        ok: true,
+        status: 'completed',
+        outcome: 'propose',
+        body: clone(authorized.body ?? null),
+        callRef,
+        evidence,
+      }, null);
+      await this.#applyInitiatorAction(runId);
+      return this.#recordDeferredAuthorizationReceipt({
+        runId,
+        normalized,
+        authorizationDigest,
+        idempotencyKey,
+        managed: true,
+      });
+    }
+
+    const body = authorized.body;
+    const hasRelayMessage = (
+      body
+      && typeof body === 'object'
+      && !Array.isArray(body)
+      && Object.hasOwn(body, 'relayMessage')
+    );
+    const captured = await this.#captureWorktreeProposal(
+      runId,
+      prepared,
+      {
+        kind: 'outcome',
+        ok: true,
+        status: 'completed',
+        outcome: 'propose',
+        body: clone(hasRelayMessage ? (body.result ?? null) : (body ?? null)),
+        ...(hasRelayMessage ? { relayMessage: clone(body.relayMessage) } : {}),
+        callRef,
+        evidence: clone(authorized.evidence || null),
+      },
+      null,
+    );
+    return this.#recordDeferredAuthorizationReceipt({
+      runId,
+      normalized,
+      authorizationDigest,
+      idempotencyKey,
+      capture: captured.ok
+        ? {
+            ok: true,
+            artifactId: captured.captured?.artifactId || captured.receipt?.details?.artifactId || null,
+          }
+        : captured.failure,
+    });
   }
 
   run(runId) {
@@ -2652,7 +3004,9 @@ export class CollabScheduler {
         resultId,
       };
       scheduler.noProgressSince = null;
-      scheduler.sessionHandles[prepared.sessionKey] = this.runtime.sessionRecord(session);
+      if (session) {
+        scheduler.sessionHandles[prepared.sessionKey] = this.runtime.sessionRecord(session);
+      }
       return {
         state,
         events: [{
@@ -2665,8 +3019,103 @@ export class CollabScheduler {
     return staged;
   }
 
+  async #captureWorktreeProposal(runId, prepared, adapterResult, session) {
+    if (
+      !this.worktreeManager
+      || typeof this.worktreeManager.captureTurnOutput !== 'function'
+      || typeof this.worktreeManager.verifyArtifact !== 'function'
+    ) {
+      const failure = {
+        code: 'worktree_manager_unavailable',
+        message: 'worktree proposal requires a production worktree manager with durable capture',
+      };
+      await this.#markCaptureFailure(runId, prepared, failure);
+      return { ok: false, failure };
+    }
+    let staged;
+    try {
+      staged = await this.#stageCapturedResult(runId, prepared, adapterResult, session);
+    } catch (error) {
+      const failure = {
+        code: error?.code || 'capture_stage_failed',
+        message: error?.message || String(error),
+      };
+      await this.#markCaptureFailure(runId, prepared, failure);
+      return { ok: false, failure };
+    }
+    const captured = await this.worktreeManager.captureTurnOutput({
+      capability: staged.capability,
+    });
+    if (!captured?.ok) {
+      const failure = captured || {
+        code: 'capture_failed',
+        message: 'worktree capture returned no receipt',
+      };
+      await this.#markCaptureFailure(runId, prepared, failure);
+      return { ok: false, failure };
+    }
+    const verified = await this.worktreeManager.verifyArtifact({
+      runId,
+      artifactId: captured.artifactId,
+    });
+    if (!verified?.ok) {
+      const failure = verified || {
+        code: 'artifact_verification_failed',
+        message: 'artifact verification returned no receipt',
+      };
+      await this.#markCaptureFailure(runId, prepared, failure);
+      return { ok: false, failure };
+    }
+    try {
+      const receipt = await this.#acceptCapturedResult(runId, prepared, {
+        ...captured,
+        facts: staged.facts,
+        verified,
+      });
+      return { ok: true, receipt, staged, captured, verified };
+    } catch (error) {
+      const failure = {
+        code: error?.code || 'capture_acceptance_failed',
+        message: error?.message || String(error),
+      };
+      await this.#markCaptureFailure(runId, prepared, failure);
+      return { ok: false, failure, staged, captured, verified };
+    }
+  }
+
   async #acceptCapturedResult(runId, prepared, captureReceipt) {
-    const artifact = captureReceipt?.artifact;
+    const capturedArtifact = captureReceipt?.artifact;
+    const verified = captureReceipt?.verified;
+    if (
+      !capturedArtifact?.artifactId
+      || capturedArtifact.artifactId !== captureReceipt.artifactId
+    ) {
+      throw Object.assign(
+        new Error('capture receipt does not identify the registered artifact'),
+        { code: 'capture_artifact_mismatch' },
+      );
+    }
+    if (
+      !verified?.ok
+      || !verified.artifact?.artifactId
+      || verified.artifact.artifactId !== capturedArtifact.artifactId
+    ) {
+      throw Object.assign(
+        new Error('artifact verification does not match the captured artifact'),
+        { code: 'capture_artifact_mismatch' },
+      );
+    }
+    if (
+      !/^sha256:[0-9a-f]{64}$/.test(String(verified.actual || ''))
+      || verified.artifact.sha256 !== verified.actual
+      || capturedArtifact.sha256 !== verified.actual
+    ) {
+      throw Object.assign(
+        new Error('artifact verification does not match the captured digest'),
+        { code: 'artifact_hash_mismatch' },
+      );
+    }
+    const artifact = verified.artifact;
     if (!artifact?.artifactId || !artifact.ref) {
       throw Object.assign(
         new Error('durable capture did not return a registered artifact'),
@@ -3185,7 +3634,9 @@ export class CollabScheduler {
       turn.callRef = adapterResult.callRef || null;
       turn.finishedAt = new Date(this.now()).toISOString();
       turn.adapterEvidence = clone(adapterResult.evidence || null);
-      scheduler.sessionHandles[prepared.sessionKey] = this.runtime.sessionRecord(session);
+      if (session) {
+        scheduler.sessionHandles[prepared.sessionKey] = this.runtime.sessionRecord(session);
+      }
       releaseTurnSlot(run, turn);
       initiator.node.status = reply.ok ? 'waiting' : 'failed';
 
@@ -3310,6 +3761,20 @@ export class CollabScheduler {
       adapterId: prepared.participant.adapterId,
     });
 
+    const dependencyVersions = Array.isArray(prepared.inputSnapshot?.dependencyVersions)
+      ? prepared.inputSnapshot.dependencyVersions
+      : [];
+    const acceptedArtifacts = prepared.managed
+      ? null
+      : dependencyVersions
+          .filter((dependency) => dependency?.artifact?.artifactId && dependency?.artifact?.digest)
+          .map((dependency) => ({
+            nodeId: dependency.nodeId,
+            nodeRevision: dependency.nodeRevision,
+            resultId: dependency.resultId,
+            artifactId: dependency.artifact.artifactId,
+            artifactDigest: dependency.artifact.digest,
+          }));
     let workspaceReceipt;
     try {
       workspaceReceipt = await this.runtime.prepareWorkspace({
@@ -3317,6 +3782,7 @@ export class CollabScheduler {
         node: prepared.node,
         participant: prepared.participant,
         turn: prepared.turn,
+        ...(acceptedArtifacts ? { acceptedArtifacts } : {}),
       });
     } catch (error) {
       workspaceReceipt = {
@@ -3437,7 +3903,7 @@ export class CollabScheduler {
       inputRefs: prepared.node.inputRefs || [],
       sessionMode,
       managedInitiator: prepared.managed,
-    });
+    }, { artifactInput: workspaceReceipt.artifactInput || null });
     const afterAdapter = await this.store.recover(runId);
     const afterAdapterTurn = afterAdapter.state.run.turns.find(
       (turn) => turn.turnId === prepared.turn.turnId,
@@ -3490,55 +3956,13 @@ export class CollabScheduler {
       ? { ...adapterResult, body: body.result, relayMessage: body.relayMessage }
       : adapterResult;
     if (!prepared.managed && writesTaskTree(guardedRun, prepared.node) && outcome === 'propose') {
-      if (
-        !this.worktreeManager
-        || typeof this.worktreeManager.captureTurnOutput !== 'function'
-        || typeof this.worktreeManager.verifyArtifact !== 'function'
-      ) {
-        await this.#markCaptureFailure(runId, prepared, {
-          code: 'worktree_manager_unavailable',
-          message: 'worktree proposal requires a production worktree manager with durable capture',
-        });
-        return null;
-      }
-      let staged;
-      try {
-        staged = await this.#stageCapturedResult(runId, prepared, reply, session);
-      } catch (error) {
-        await this.#markCaptureFailure(runId, prepared, {
-          code: error?.code || 'capture_stage_failed',
-          message: error?.message || String(error),
-        });
-        return null;
-      }
-      const captured = await this.worktreeManager.captureTurnOutput({
-        capability: staged.capability,
-      });
-      if (!captured?.ok) {
-        await this.#markCaptureFailure(runId, prepared, captured);
-        return null;
-      }
-      const verified = await this.worktreeManager.verifyArtifact({
+      const captured = await this.#captureWorktreeProposal(
         runId,
-        artifactId: captured.artifactId,
-      });
-      if (!verified?.ok) {
-        await this.#markCaptureFailure(runId, prepared, verified);
-        return null;
-      }
-      try {
-        return await this.#acceptCapturedResult(runId, prepared, {
-          ...captured,
-          facts: staged.facts,
-          verified,
-        });
-      } catch (error) {
-        await this.#markCaptureFailure(runId, prepared, {
-          code: error?.code || 'capture_acceptance_failed',
-          message: error?.message || String(error),
-        });
-        return null;
-      }
+        prepared,
+        reply,
+        session,
+      );
+      return captured.ok ? captured.receipt : null;
     }
     try {
       if (prepared.managed) {

@@ -7,6 +7,7 @@ import {
   COLLAB_STATUSES,
   makeCollabReceipt,
 } from './contract.mjs';
+import { validateCollabWrite } from './permissions.mjs';
 import {
   assertRootBindingCurrent,
   collabApprovedScopeDigest,
@@ -122,6 +123,136 @@ const artifactIdsFromResult = (result) => {
     });
   }
   return [];
+};
+
+const capturedResultDigestFor = (result) => {
+  const {
+    acceptedAt,
+    artifactId,
+    artifactDigest,
+    artifactIds,
+    resultMessageId,
+    ...staged
+  } = result;
+  return digestOf({
+    ...staged,
+    status: 'capturing',
+  });
+};
+
+const capturedResultsFor = (run, integrationNode, integrationResult) => {
+  const owners = [{ node: integrationNode, result: integrationResult }];
+  const seen = new Set([integrationNode.nodeId]);
+  for (const owner of owners) {
+    const { node, result } = owner;
+    const { artifactId, artifactDigest, artifactIds, inputSnapshot } = result;
+    if (
+      typeof artifactId !== 'string' || !artifactId
+      || !DIGEST_RE.test(String(artifactDigest || ''))
+      || !Array.isArray(artifactIds) || artifactIds.length !== 1 || artifactIds[0] !== artifactId
+    ) {
+      fail('integration_artifact_missing', `accepted result ${result.resultId} has no captured output`);
+    }
+    const turn = (run.turns || []).find((item) => item.turnId === result.turnId);
+    if (
+      node.status !== 'completed'
+      || result.runId !== run.runId
+      || result.participantId !== node.participantId
+      || turn?.status !== 'completed'
+      || turn.nodeId !== node.nodeId
+      || turn.participantId !== node.participantId
+      || turn.artifactId !== artifactId
+      || turn.resultId !== result.resultId
+      || turn.nodeRevision !== node.nodeRevision
+      || !Number.isInteger(turn.attempt) || turn.attempt !== node.attempt || turn.attempt !== result.attempt
+      || !Number.isInteger(inputSnapshot?.planRevision)
+      || inputSnapshot.planRevision > run.planRevision
+      || (node === integrationNode && inputSnapshot.planRevision !== run.planRevision)
+      || inputSnapshot.nodeRevision !== node.nodeRevision
+      || inputSnapshot.grantVersion !== (node.grantVersion || run.grantVersion || 1)
+      || digestOf(inputSnapshot) !== digestOf(turn.inputSnapshot ?? null)
+    ) {
+      fail('artifact_owner_stale', `captured output is not owned by the current turn of ${node.nodeId}`);
+    }
+    owner.turn = turn;
+    const dependencyIds = [...new Set([...(node.dependsOn || []), ...(node.inputRefs || [])])];
+    const versions = inputSnapshot.dependencyVersions;
+    if (!Array.isArray(versions) || versions.length !== dependencyIds.length) {
+      fail('integration_dependency_stale', `captured inputs no longer match the plan for ${node.nodeId}`);
+    }
+    for (const dependencyId of dependencyIds) {
+      const dependency = (run.nodes || []).find((item) => item.nodeId === dependencyId);
+      const accepted = dependency && acceptedResultForNode(run, dependencyId, dependency.nodeRevision);
+      if (!accepted || !versions.some((version) => (
+        version?.nodeId === dependencyId
+        && version.nodeRevision === dependency.nodeRevision
+        && version.resultId === accepted.resultId
+      ))) {
+        fail('integration_dependency_stale', `captured inputs do not include the current result of ${dependencyId}`);
+      }
+      if (!seen.has(dependencyId)) {
+        seen.add(dependencyId);
+        owners.push({ node: dependency, result: accepted });
+      }
+    }
+  }
+  return owners;
+};
+
+const capturedChangesFor = async ({ run, binding, owner, artifact }) => {
+  const { node, result, turn } = owner;
+  const ref = artifact.ref;
+  if (
+    ref?.kind !== 'git_tree' || ref.source !== 'output'
+    || !SHA_RE.test(String(ref.resolvedTree || ''))
+    || ref.baseSha !== binding.baseSha
+    || ref.executionBranch !== binding.executionBranch
+    || ref.executionRoot !== binding.executionRoot
+    || artifact.runId !== run.runId
+    || artifact.nodeId !== node.nodeId
+    || artifact.turnId !== turn.turnId
+    || artifact.sha256 !== result.artifactDigest
+    || ref.resultId !== result.resultId
+    || ref.resultDigest !== capturedResultDigestFor(result)
+    || ref.nodeRevision !== node.nodeRevision
+    || ref.attempt !== turn.attempt
+    || ref.planRevision !== result.inputSnapshot.planRevision
+    || ref.grantVersion !== result.inputSnapshot.grantVersion
+    || digestOf(ref.inputSnapshot ?? null) !== digestOf(result.inputSnapshot)
+  ) {
+    fail('integration_artifact_binding_changed', `captured artifact ${artifact.artifactId} does not match the accepted turn and task binding`);
+  }
+  const participant = (run.participants || []).find((item) => item.participantId === node.participantId);
+  if (!participant) fail('integration_artifact_scope_changed', `participant for ${node.nodeId} is missing`);
+  const approved = (run.constraints?.participants || []).find((item) => item.participantId === node.participantId);
+  const scopes = new Map([node.writeScope || [], participant.writeScope || [], approved?.writeScope]
+    .filter((scope) => scope !== undefined).map((scope) => [JSON.stringify(scope), scope]));
+  // With a common base, identical raw entries prove the blob, mode and deletion agree.
+  const entries = (await gitOrFail(
+    binding.executionRoot, 'diff-tree', '--no-commit-id', '--no-renames', '--raw',
+    '--no-abbrev', '-r', '-z', binding.baseSha, ref.resolvedTree, '--',
+  )).split('\0');
+  entries.pop();
+  if (!entries.length) fail('integration_artifact_missing', `captured artifact ${artifact.artifactId} has no changes`);
+  const changes = new Map();
+  for (let index = 0; index < entries.length; index += 2) {
+    const file = entries[index + 1];
+    for (const scope of scopes.values()) {
+      const allowed = await validateCollabWrite({
+        repositoryRoot: binding.executionRoot,
+        participantId: node.participantId,
+        adapterId: participant.adapterId,
+        role: participant.role,
+        participantWriteScope: scope,
+        path: file,
+      });
+      if (!allowed.ok || allowed.normalizedPath !== file) {
+        fail('integration_artifact_scope_changed', `captured change ${file} is outside the approved scope of ${node.nodeId}`);
+      }
+    }
+    changes.set(file, entries[index]);
+  }
+  return changes;
 };
 
 const validateResultRefs = (resultRefs) => {
@@ -859,8 +990,12 @@ export class CollabFinalizer {
       ) {
         fail('integration_result_stale', 'integration result belongs to an older plan revision');
       }
-      const acceptedDependencies = [];
-      for (const dependencyId of node.dependsOn || []) {
+      const captured = run.mode === 'worktree' && (
+        run.executionBranch
+        || ['artifactId', 'artifactDigest', 'artifactIds'].some((key) => Object.hasOwn(result, key))
+      ) ? capturedResultsFor(run, node, result) : null;
+      const acceptedDependencies = captured ? captured.slice(1).map((owner) => owner.result) : [];
+      for (const dependencyId of captured ? [] : node.dependsOn || []) {
         const dependency = (run.nodes || []).find((item) => item.nodeId === dependencyId);
         if (!dependency) {
           fail('integration_dependency_missing', `dependency node not found: ${dependencyId}`);
@@ -883,7 +1018,7 @@ export class CollabFinalizer {
       let expectedHead = null;
       let treeSha = null;
       let codeBranch = null;
-      let verifiedArtifacts = [];
+      const verifiedArtifacts = [];
       if (run.mode === 'worktree') {
         binding = await this.#assertClaim({
           runId,
@@ -896,6 +1031,15 @@ export class CollabFinalizer {
         codeBranch = await gitOrFail(binding.executionRoot, 'branch', '--show-current');
         if (!codeBranch) {
           fail('integration_worktree_dirty', 'task execution root is detached');
+        }
+        if (captured && (
+          codeBranch !== binding.executionBranch
+          || run.executionBranch !== codeBranch
+          || run.executionRoot !== binding.executionRoot
+          || run.baseSha !== binding.baseSha
+          || expectedHead !== binding.baseSha
+        )) {
+          fail('integration_candidate_changed', 'task root, branch or head has changed since the captured baseline');
         }
         const workingTree = await captureWorkingTree(binding.executionRoot, expectedHead);
         const expectedTree = await gitOrFail(
@@ -910,14 +1054,16 @@ export class CollabFinalizer {
           );
         }
 
-        const artifactIds = [...new Set(artifactIdsFromResult(result))];
+        const artifactIds = captured
+          ? captured.map(({ result: ownerResult }) => ownerResult.artifactId)
+          : [...new Set(artifactIdsFromResult(result))];
         if (artifactIds.length === 0) {
           fail(
             'integration_artifact_missing',
             'integration result must reference at least one verified artifact',
           );
         }
-        const dependencyArtifactIds = new Set(
+        const dependencyArtifactIds = new Set(captured ? [] :
           acceptedDependencies.flatMap((dependencyResult) =>
             artifactIdsFromResult(dependencyResult)),
         );
@@ -930,10 +1076,7 @@ export class CollabFinalizer {
             `integration result omitted dependency artifacts: ${omittedDependencyArtifacts.join(', ')}`,
           );
         }
-        const allowedArtifactNodes = new Set([
-          nodeId,
-          ...(node.dependsOn || []),
-        ]);
+        const legacyOwners = new Map([result, ...acceptedDependencies].map((owner) => [owner.nodeId, owner]));
         const created = await createCollabWorktreeManager({
           controlRoot: this.controlRoot,
         });
@@ -952,20 +1095,13 @@ export class CollabFinalizer {
             );
           }
           const artifact = verified.artifact;
-          if (!allowedArtifactNodes.has(artifact.nodeId)) {
+          if (!captured && (artifact.ref?.kind === 'git_tree' || !legacyOwners.has(artifact.nodeId))) {
             fail(
               'integration_artifact_unauthorized',
-              `artifact ${artifactId} belongs to a node outside the integration dependency set`,
+              `artifact ${artifactId} is not a legacy artifact of an accepted integration input`,
             );
           }
-          const ownerResult = acceptedResultForNode(run, artifact.nodeId);
-          if (!ownerResult) {
-            fail(
-              'artifact_owner_unaccepted',
-              `artifact ${artifactId} belongs to a node without an accepted result`,
-            );
-          }
-          if (artifact.turnId !== ownerResult.turnId) {
+          if (!captured && artifact.turnId !== legacyOwners.get(artifact.nodeId).turnId) {
             fail(
               'artifact_owner_stale',
               `artifact ${artifactId} was not emitted by the node's current accepted turn`,
@@ -973,9 +1109,10 @@ export class CollabFinalizer {
           }
           verifiedArtifacts.push(artifact);
         }
-        const candidateArtifactId =
-          result.body?.candidateArtifactId
-          || (verifiedArtifacts.length === 1 ? verifiedArtifacts[0].artifactId : null);
+        const candidateArtifactId = captured
+          ? result.artifactId
+          : (result.body?.candidateArtifactId
+            || (verifiedArtifacts.length === 1 ? verifiedArtifacts[0].artifactId : null));
         if (!candidateArtifactId) {
           fail(
             'integration_candidate_ambiguous',
@@ -991,30 +1128,39 @@ export class CollabFinalizer {
             `candidate artifact is not in the verified artifact set: ${candidateArtifactId}`,
           );
         }
-        if (
-          candidateArtifact.nodeId !== nodeId
-          || candidateArtifact.ref?.kind !== 'git'
-          || candidateArtifact.ref?.source !== 'output'
-          || !SHA_RE.test(String(candidateArtifact.ref?.resolvedCommit || ''))
-          || !SHA_RE.test(String(candidateArtifact.ref?.resolvedTree || ''))
-        ) {
-          fail(
-            'integration_candidate_invalid',
-            'candidateArtifactId must identify a Git output artifact from the integration node',
+        if (captured) {
+          const candidateChanges = await capturedChangesFor({ run, binding, owner: captured[0], artifact: candidateArtifact });
+          for (const owner of captured.slice(1)) {
+            const artifact = verifiedArtifacts.find((item) => item.artifactId === owner.result.artifactId);
+            const changes = await capturedChangesFor({ run, binding, owner, artifact });
+            for (const [file, change] of changes) {
+              if (candidateChanges.get(file) !== change) {
+                fail('integration_dependency_not_integrated', `candidate does not preserve the captured change to ${file} from ${owner.node.nodeId}`);
+              }
+            }
+          }
+        } else {
+          if (
+            candidateArtifact.nodeId !== nodeId
+            || candidateArtifact.ref?.kind !== 'git'
+            || candidateArtifact.ref?.source !== 'output'
+            || !SHA_RE.test(String(candidateArtifact.ref?.resolvedCommit || ''))
+            || !SHA_RE.test(String(candidateArtifact.ref?.resolvedTree || ''))
+          ) {
+            fail(
+              'integration_candidate_invalid',
+              'candidateArtifactId must identify a Git output artifact from the integration node',
+            );
+          }
+          const descends = await gitRun(
+            binding.executionRoot, 'merge-base', '--is-ancestor', expectedHead, candidateArtifact.ref.resolvedCommit,
           );
-        }
-        const descends = await gitRun(
-          binding.executionRoot,
-          'merge-base',
-          '--is-ancestor',
-          expectedHead,
-          candidateArtifact.ref.resolvedCommit,
-        );
-        if (!descends.ok) {
-          fail(
-            'integration_candidate_changed',
-            'candidate artifact does not descend from the current task branch head',
-          );
+          if (!descends.ok) {
+            fail(
+              'integration_candidate_changed',
+              'candidate artifact does not descend from the current task branch head',
+            );
+          }
         }
         treeSha = candidateArtifact.ref.resolvedTree;
       }
@@ -1038,6 +1184,7 @@ export class CollabFinalizer {
         nodeId: artifact.nodeId,
         turnId: artifact.turnId,
       }));
+      const scopeDigest = approvedScopeDigestFor(run);
       const evidenceDigest = digestOf({
         version: FINALIZE_VERSION,
         runId,
@@ -1049,14 +1196,30 @@ export class CollabFinalizer {
         artifactDigests,
         resultRefs,
         acceptance,
+        ...(captured ? { treeSha, expectedHead, codeBranch, scopeDigest } : {}),
       });
       const id = candidateId
         || `candidate-${nodeId}-${run.planRevision}-${evidenceDigest.slice(7, 15)}`;
       const frozenAt = new Date(this.now()).toISOString();
-      const scopeDigest = approvedScopeDigestFor(run);
       const integrated = await this.store.transact(runId, {}, (state) => {
-        if (state.run.planRevision !== run.planRevision) {
-          fail('plan_revision_changed', 'plan changed while integrating the candidate');
+        if (state.cancelled || state.cancelling || ['cancelled', 'cancelling'].includes(state.run.status)) {
+          fail('run_cancelled', 'run was cancelled before candidate freeze');
+        }
+        if (approvedScopeDigestFor(state.run) !== scopeDigest) {
+          fail('plan_revision_changed', 'plan or approved scope changed while integrating the candidate');
+        }
+        if (captured) {
+          const currentNode = state.run.nodes.find((item) => item.nodeId === nodeId);
+          const currentResult = acceptedResultForNode(state.run, nodeId, currentNode.nodeRevision);
+          if (
+            !currentResult
+            || state.run.baseSha !== binding.baseSha
+            || state.run.executionBranch !== codeBranch
+            || state.run.executionRoot !== binding.executionRoot
+            || digestOf(capturedResultsFor(state.run, currentNode, currentResult)) !== digestOf(captured)
+          ) {
+            fail('integration_result_stale', 'captured integration evidence changed before candidate freeze');
+          }
         }
         const replayed = (state.run.candidates || []).find((candidate) => (
           candidate.integrationResultId === result.resultId

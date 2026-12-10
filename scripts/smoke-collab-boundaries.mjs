@@ -1984,6 +1984,125 @@ test('captureTurnOutput pins independent writer trees without touching writer in
   }
 });
 
+test('successor writer reads only the accepted tree delta through its execution fence', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  t.after(() => rmSync(repo.root, { recursive: true, force: true }));
+  const runId = 'run-accepted-tree-input';
+  const { manager: writerManager } = createCollabWorktreeManager({ controlRoot: repo.root });
+  const upstream = await writerManager.createWriterWorktree({
+    runId,
+    nodeId: 'node-a',
+    baseSha: repo.baseSha,
+    writeScope: ['src/a/**'],
+  });
+  assert.equal(upstream.ok, true, upstream.message);
+  rmSync(path.join(upstream.worktree.path, 'src/a/base.txt'));
+  const outputPath = path.join(upstream.worktree.path, 'src/a/output.txt');
+  writeFileSync(outputPath, 'accepted output\n');
+  chmodSync(outputPath, 0o755);
+
+  const { store, capabilities } = await createCaptureLedger({
+    repo,
+    runId,
+    writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+  });
+  const { manager } = createCollabWorktreeManager({
+    controlRoot: repo.root,
+    captureAuthority: store.captureVerifier,
+  });
+  const captured = await manager.captureTurnOutput({ capability: capabilities['node-a'] });
+  assert.equal(captured.ok, true, captured.message);
+
+  const accepted = {
+    nodeId: 'node-a',
+    nodeRevision: 1,
+    resultId: 'result-a',
+    artifactId: captured.artifactId,
+    artifactDigest: captured.artifact.sha256,
+  };
+  await store.transact(runId, {}, (state) => {
+    const { nodes, turns, results } = state.run;
+    nodes[0].status = 'completed';
+    turns[0].status = 'completed';
+    turns[0].artifactId = captured.artifactId;
+    Object.assign(results[0], {
+      status: 'accepted',
+      artifactId: captured.artifactId,
+      artifactDigest: captured.artifact.sha256,
+      artifactIds: [captured.artifactId],
+    });
+    return { state, events: [] };
+  });
+
+  const request = {
+    runId,
+    nodeId: 'node-b',
+    baseSha: repo.baseSha,
+    writeScope: ['src/b/**'],
+    dependencies: ['node-a'],
+    acceptedArtifacts: [accepted],
+  };
+  const successor = await manager.createWriterWorktree(request);
+  assert.equal(successor.ok, true, successor.message);
+  const { worktree } = successor;
+  const inputRoot = path.join(realpathSync(repo.root), '.relay', 'collab', runId, 'inputs', 'node-b');
+  const manifestPath = path.join(inputRoot, '.artifacts.json');
+  const materialized = path.join(inputRoot, accepted.artifactId, 'src/a/output.txt');
+  const deleted = path.join(inputRoot, accepted.artifactId, 'src/a/base.txt');
+  assert.equal(worktree.materializedInputs?.root, inputRoot);
+  assert.equal(worktree.materializedInputs.manifestPath, manifestPath);
+  assert.equal(readFileSync(materialized, 'utf8'), 'accepted output\n');
+  assert.equal(existsSync(deleted), false);
+  assert.equal(existsSync(path.join(inputRoot, accepted.artifactId, 'README.md')), false);
+  assert.deepEqual(JSON.parse(readFileSync(manifestPath, 'utf8')), {
+    version: 1,
+    artifacts: [{
+      ...accepted,
+      files: [{ path: 'src/a/output.txt', mode: '100755' }],
+      deletedPaths: ['src/a/base.txt'],
+    }],
+  });
+  assert.equal(readFileSync(path.join(worktree.path, 'src/a/base.txt'), 'utf8'), 'base-a\n');
+  assert.equal(existsSync(path.join(worktree.path, 'src/a/output.txt')), false);
+
+  // Later upstream workspace edits cannot change the accepted Git bytes.
+  writeFileSync(outputPath, 'later workspace output\n');
+  const reused = await manager.createWriterWorktree(request);
+  assert.equal(reused.ok, true, reused.message);
+  assert.equal(reused.reused, true);
+  const unregistered = path.join(inputRoot, 'unregistered.txt');
+  writeFileSync(unregistered, 'outside the approved file set\n');
+  const script = [
+    "const fs = require('node:fs');",
+    'const [approved, manifest, other, upstream] = process.argv.slice(1);',
+    "const probe = (fn) => { try { return fn(); } catch (error) { return error.code; } };",
+    'console.log(JSON.stringify({',
+    "  approved: probe(() => fs.readFileSync(approved, 'utf8')),",
+    "  deletedPaths: probe(() => JSON.parse(fs.readFileSync(manifest, 'utf8')).artifacts[0].deletedPaths),",
+    "  write: probe(() => fs.writeFileSync(approved, 'changed')),",
+    "  unregistered: probe(() => fs.readFileSync(other, 'utf8')),",
+    "  upstream: probe(() => fs.readFileSync(upstream, 'utf8')),",
+    '}));',
+  ].join('\n');
+  const wrapped = reused.worktree.executionFence.wrapInvocation({
+    binary: process.execPath,
+    args: ['-e', script, materialized, manifestPath, unregistered, outputPath],
+  });
+  const child = spawnSync(wrapped.binary, wrapped.args, { cwd: worktree.path, encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr || child.stdout);
+  const observed = JSON.parse(child.stdout);
+  assert.equal(observed.approved, 'accepted output\n');
+  assert.deepEqual(observed.deletedPaths, ['src/a/base.txt']);
+  for (const key of ['write', 'unregistered', 'upstream']) {
+    assert.match(observed[key], /^(EPERM|EACCES)$/);
+  }
+  const tampered = await manager.createWriterWorktree(request);
+  assert.equal(tampered.ok, false);
+  assert.equal(tampered.code, 'input_snapshot_mismatch');
+  assert.equal(readFileSync(unregistered, 'utf8'), 'outside the approved file set\n');
+});
+
 test('captureTurnOutput makes retries idempotent and rejects reuse by another turn', async (t) => {
   if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
