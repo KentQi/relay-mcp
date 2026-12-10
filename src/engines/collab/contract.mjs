@@ -212,6 +212,16 @@ const stringValue = (value, label, { allowEmpty = false } = {}) => {
   return { ok: true, value: normalized };
 };
 
+const messageBodyValue = (value, label) => {
+  if (typeof value !== 'string') {
+    return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, `${label} must be a string`, { path: label });
+  }
+  if (value.length === 0) {
+    return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, `${label} must not be empty`, { path: label });
+  }
+  return { ok: true, value };
+};
+
 const integerValue = (value, label, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) => {
   if (!Number.isInteger(value) || value < min || value > max) {
     return failure(
@@ -397,6 +407,8 @@ const normalizeNode = (value, label) => {
   node.dependsOn ||= [];
   node.inputRefs ||= [];
   node.writeScope ||= [];
+  node.nodeRevision ||= 1;
+  node.grantVersion ||= 1;
   return { ok: true, value: node };
 };
 
@@ -537,7 +549,7 @@ const normalizeActionField = (action, field, value) => {
     case 'limit':
       return integerValue(value, field, { min: 1, max: 100 });
     case 'body':
-      return stringValue(value, 'body', { allowEmpty: false });
+      return messageBodyValue(value, 'body');
     default:
       return stringValue(value, field);
   }
@@ -936,7 +948,7 @@ const findCycle = (nodes) => {
   const outgoing = new Map(nodes.map((node) => [node.nodeId, []]));
   for (const node of nodes) indegree.set(node.nodeId, 0);
   for (const node of nodes) {
-    for (const dependency of node.dependsOn || []) {
+    for (const dependency of new Set([...(node.dependsOn || []), ...(node.inputRefs || [])])) {
       if (!outgoing.has(dependency)) continue;
       outgoing.get(dependency).push(node.nodeId);
       indegree.set(node.nodeId, indegree.get(node.nodeId) + 1);
@@ -1005,7 +1017,7 @@ const hasParticipantDependencyPath = (nodes, before, after) => {
   const byId = new Map(nodes.map((node) => [node.nodeId, node]));
   const downstream = new Map(nodes.map((node) => [node.nodeId, []]));
   for (const node of nodes) {
-    for (const dependency of node.dependsOn || []) {
+    for (const dependency of new Set([...(node.dependsOn || []), ...(node.inputRefs || [])])) {
       downstream.get(dependency)?.push(node.nodeId);
     }
   }

@@ -18,6 +18,7 @@ import {
   COLLAB_ERROR_CODES,
   COLLAB_STATUSES,
   collabConstraintsDigest,
+  collabIdempotencyKey,
   makeCollabReceipt,
   normalizeCollabRequest,
   validateCollabRequest,
@@ -438,8 +439,19 @@ const ensureControlRun = async (store) => {
   }
 };
 
+const canonicalValue = (value) => {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .filter((key) => value[key] !== undefined)
+      .map((key) => [key, canonicalValue(value[key])]),
+  );
+};
+
 const requestDigestOf = (request) =>
-  createHash('sha256').update(JSON.stringify(request)).digest('hex');
+  createHash('sha256').update(JSON.stringify(canonicalValue(request))).digest('hex');
 
 const startReceipt = (request, runId) =>
   makeCollabReceipt({
@@ -488,6 +500,41 @@ const schedulerLifecycleReceipt = (action, request, result) => {
   });
 };
 
+const projectStatusForIdentity = (snapshot, identity) => {
+  const projected = clone(snapshot);
+  const run = projected.run;
+  if (!run || identity.kind !== 'participant') return projected;
+
+  const participantId = identity.participantId || identity.id;
+  const participant = (run.participants || []).find(
+    (item) => item.participantId === participantId,
+  ) || (run.constraints?.participants || []).find(
+    (item) => item.participantId === participantId,
+  );
+  const sessionKeys = new Set([
+    participantId,
+    participant?.sessionRef,
+  ].filter(Boolean));
+
+  run.messages = (run.messages || []).filter(
+    (message) => message.recipient === participantId,
+  );
+  if (run.scheduler) {
+    run.scheduler.sessionHandles = Object.fromEntries(
+      Object.entries(run.scheduler.sessionHandles || {})
+        .filter(([sessionKey]) => sessionKeys.has(sessionKey)),
+    );
+    run.scheduler.executionSlots = Object.fromEntries(
+      Object.entries(run.scheduler.executionSlots || {})
+        .filter(([sessionKey]) => sessionKeys.has(sessionKey)),
+    );
+    run.scheduler.dispatchIntents = (run.scheduler.dispatchIntents || []).filter(
+      (intent) => intent.participantId === participantId,
+    );
+  }
+  return projected;
+};
+
 const invokeStart = async ({
   store,
   controlRoot,
@@ -498,6 +545,37 @@ const invokeStart = async ({
   const normalized = normalizeCollabRequest({ ...request, root: controlRoot });
   if (!normalized.ok) return normalized.receipt;
   const canonicalRequest = normalized.request;
+  const idempotencyKey = collabIdempotencyKey({
+    controlRoot,
+    identity: connection.identity,
+    request: canonicalRequest,
+  });
+  const controlDigest = requestDigestOf(canonicalRequest);
+  await ensureControlRun(store);
+  const control = await store.recover(COORDINATOR_CONTROL_RUN);
+  let intent = control.state.startIntents?.[idempotencyKey] || null;
+  if (intent && intent.requestDigest !== controlDigest) {
+    return receiptRejected(
+      'start',
+      COLLAB_ERROR_CODES.IDEMPOTENCY_CONFLICT,
+      'start request digest changed for the same idempotency key',
+      canonicalRequest.requestId,
+    );
+  }
+  if (intent?.receipt?.status === COLLAB_STATUSES.ACCEPTED) {
+    const recoveredRun = await store.recover(intent.runId);
+    if (recoveredRun.state.run.status === 'preparing') {
+      await store.transact(intent.runId, {}, (state) => {
+        state.run.status = 'active';
+        return {
+          state,
+          events: [{ type: 'start_bound_recovered' }],
+        };
+      });
+    }
+    return clone(intent.receipt);
+  }
+
   const approval = await authorizeStart({
     connection,
     request: canonicalRequest,
@@ -521,25 +599,10 @@ const invokeStart = async ({
   });
   if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
 
-  await ensureControlRun(store);
-  const idempotencyKey = validated.details.idempotencyKey;
-  const controlDigest = requestDigestOf(validated.details.request);
-  const control = await store.recover(COORDINATOR_CONTROL_RUN);
-  let intent = control.state.startIntents?.[idempotencyKey] || null;
-  if (intent?.receipt?.status === COLLAB_STATUSES.ACCEPTED) {
-    const recoveredRun = await store.recover(intent.runId);
-    if (recoveredRun.state.run.status === 'preparing') {
-      await store.transact(intent.runId, {}, (state) => {
-        state.run.status = 'active';
-        return {
-          state,
-          events: [{ type: 'start_bound_recovered' }],
-        };
-      });
-    }
-    return clone(intent.receipt);
-  }
-  if (intent && intent.requestDigest !== controlDigest) {
+  if (
+    validated.details.idempotencyKey !== idempotencyKey
+    || requestDigestOf(validated.details.request) !== controlDigest
+  ) {
     return receiptRejected(
       'start',
       COLLAB_ERROR_CODES.IDEMPOTENCY_CONFLICT,
@@ -549,10 +612,22 @@ const invokeStart = async ({
   }
   let runId = intent?.runId || `run-${randomUUID()}`;
   if (!intent) {
-    intent = await store.transact(COORDINATOR_CONTROL_RUN, {}, (state) => {
+    const prepared = await store.transact(COORDINATOR_CONTROL_RUN, {}, (state) => {
       const current = state.startIntents?.[idempotencyKey];
       if (current) {
         runId = current.runId;
+        if (current.requestDigest !== controlDigest) {
+          return {
+            state,
+            events: [],
+            result: receiptRejected(
+              'start',
+              COLLAB_ERROR_CODES.IDEMPOTENCY_CONFLICT,
+              'start request digest changed for the same idempotency key',
+              canonicalRequest.requestId,
+            ),
+          };
+        }
         return { state, events: [], result: clone(current) };
       }
       const next = {
@@ -576,6 +651,8 @@ const invokeStart = async ({
         result: clone(next),
       };
     });
+    if (prepared?.schemaVersion) return prepared;
+    intent = prepared;
   }
   runId = intent.runId;
   await store.initializeRun(runId, {
@@ -740,7 +817,7 @@ const invokeReceipt = async ({
         action: 'status',
         status: COLLAB_STATUSES.COMPLETED,
         requestId: canonicalRequest.requestId || null,
-        details: snapshot,
+        details: projectStatusForIdentity(snapshot, identity),
       });
       break;
     }
@@ -863,7 +940,7 @@ const dispatchRequest = async ({
     setImmediate(() => close('shutdown-request'));
     return { ok: true, kind: 'shutdown', accepted: true };
   }
-  if (request.kind === 'status') {
+  if (testMode && request.kind === 'internal_status') {
     try {
       const snapshot = await scheduler.status(request.runId);
       return {
@@ -877,7 +954,7 @@ const dispatchRequest = async ({
       return { ok: false, code: error?.code || 'status_failed', message: error?.message || String(error) };
     }
   }
-  if (request.kind === 'cancel') {
+  if (testMode && request.kind === 'internal_cancel') {
     const requestId = request.requestId || `cancel-${randomUUID()}`;
     try {
       const recovered = await store.recover(request.runId);

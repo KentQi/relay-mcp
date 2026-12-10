@@ -993,14 +993,28 @@ export class CollabStore {
     return withRunLock(await canonicalRoot(this.controlRoot), id, async () => {
       const ledger = path.join(dir, 'ledger.log');
       const boundary = path.join(dir, 'boundary.json');
+      let ledgerInfo = null;
       try {
-        const ledgerInfo = await stat(ledger);
+        ledgerInfo = await stat(ledger);
         if (ledgerInfo.size > 0) {
           const recovered = await this.#recoverUnlocked(id, { truncateUncommitted: false });
           return recovered;
         }
       } catch (error) {
         if (error?.code !== 'ENOENT') throw error;
+      }
+      const boundaryExists = await lstat(boundary).then(
+        () => true,
+        (error) => {
+          if (error?.code === 'ENOENT') return false;
+          throw error;
+        },
+      );
+      if (ledgerInfo?.size === 0 && boundaryExists) {
+        fail('committed_history_corrupt', 'committed boundary exists but the ledger is empty');
+      }
+      if (!ledgerInfo && boundaryExists) {
+        fail('committed_history_corrupt', 'committed boundary exists but the ledger is missing');
       }
 
       const record = {
