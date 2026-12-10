@@ -3,7 +3,17 @@
 // trusted identity boundaries, collaboration graph checks, and replayable data.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -275,8 +285,46 @@ const normalizeLegacyReceipt = (result, { root, executionRoot }) => {
   };
 };
 
+const normalizeSuccessfulClaim = (result, paths) => {
+  const normalized = normalizeLegacyReceipt(result, paths);
+  return {
+    ...normalized,
+    text: normalized.text
+      .replace(/(认领: [^\n]+ @ )\d{4}-\d{2}-\d{2} \d{2}:\d{2}/, '$1<TIMESTAMP>')
+      .replace(/(baseSha: )[0-9a-f]{40}/, '$1<SHA>'),
+  };
+};
+
+const normalizeLegacyRescueShow = (result, paths, rescueId) => {
+  const normalized = normalizeLegacyReceipt(result, paths);
+  return {
+    ...normalized,
+    text: normalized.text
+      .split(rescueId).join('<RESCUE_ID>')
+      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/g, '<TIMESTAMP>')
+      .replace(/sha256 [0-9a-f]{12}…/g, 'sha256 <SHA256>'),
+  };
+};
+
+const copyLegacyRescueFixture = (sourceRoot, targetRoot, replacementRoot) => {
+  const walk = (relativePath = '') => {
+    const source = path.join(sourceRoot, relativePath);
+    const target = path.join(targetRoot, relativePath);
+    if (statSync(source).isDirectory()) {
+      mkdirSync(target, { recursive: true });
+      for (const entry of readdirSync(source)) walk(path.join(relativePath, entry));
+      return;
+    }
+    const text = readFileSync(source, 'utf8').split('<<ROOT>>').join(replacementRoot);
+    writeFileSync(target, text);
+  };
+  walk();
+};
+
 const collectLegacyReceiptCases = async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'relay-legacy-receipts-'));
+  const rescueRepo = mkdtempSync(path.join(tmpdir(), 'relay-legacy-rescue-repo-'));
+  const rescueHome = mkdtempSync(path.join(tmpdir(), 'relay-legacy-rescue-home-'));
   const executionRoot = path.join(root, '.relay', 'worktrees', 'T900');
   const normalized = (result) => normalizeLegacyReceipt(result, { root, executionRoot });
   try {
@@ -300,6 +348,64 @@ const collectLegacyReceiptCases = async () => {
       ),
     };
 
+    const rescueInitialized = await dispatch('relay_init', {
+      root: rescueRepo,
+      name: 'legacy-rescue-receipt',
+      preset: 'node',
+    });
+    assert.ok(!rescueInitialized.isError, receiptText(rescueInitialized));
+    const rescueHomeCc = path.join(rescueHome, 'cc');
+    copyLegacyRescueFixture(
+      path.join(ROOT, 'scripts', 'fixtures', 'rescue', 'claude'),
+      rescueHomeCc,
+      rescueRepo,
+    );
+    const rescueManifestPath = path.join(rescueRepo, '.relay', 'manifest.json');
+    const rescueManifest = JSON.parse(readFileSync(rescueManifestPath, 'utf8'));
+    rescueManifest.rescue = {
+      ...(rescueManifest.rescue || {}),
+      sources: [{ profile: 'legacy-jsonl', root: path.join(rescueHomeCc, 'projects') }],
+      profiles: [
+        {
+          id: 'legacy-jsonl',
+          title: 'legacy jsonl transcripts',
+          kind: 'jsonl-message',
+          filePattern: '^agent-(.+)\\.jsonl$',
+        },
+      ],
+      maxAgeDays: 365,
+    };
+    writeFileSync(rescueManifestPath, `${JSON.stringify(rescueManifest, null, 2)}\n`);
+
+    const rescued = await dispatch('relay_rescue', {
+      root: rescueRepo,
+      action: 'capture',
+      id: 'claude-ok',
+      confirm: true,
+    });
+    assert.ok(!rescued.isError, receiptText(rescued));
+    const rescueRoot = path.join(rescueRepo, '.relay', 'rescue');
+    const rescueId = readdirSync(rescueRoot)
+      .filter((entry) => !entry.startsWith('.'))
+      .sort()[0];
+    const rescueDir = path.join(rescueRoot, rescueId);
+    const rescueStatePath = path.join(rescueDir, 'state.json');
+    const rescueState = JSON.parse(readFileSync(rescueStatePath, 'utf8'));
+    rescueState.version = 1;
+    delete rescueState.profile;
+    delete rescueState.transcriptless;
+    delete rescueState.cardFile;
+    delete rescueState.cardSha256;
+    delete rescueState.export;
+    rescueState.harness = 'claude';
+    writeFileSync(rescueStatePath, `${JSON.stringify(rescueState, null, 2)}\n`);
+    rmSync(path.join(rescueDir, 'card.json'), { force: true });
+    cases.rescue_legacy_card_show = normalizeLegacyRescueShow(
+      await dispatch('relay_rescue', { root: rescueRepo, id: rescueId }),
+      { root: rescueRepo, executionRoot: rescueDir },
+      rescueId,
+    );
+
     const tasksPath = path.join(root, 'TASKS.md');
     const tasks = readFileSync(tasksPath, 'utf8').replace(
       '## 待办\n',
@@ -313,6 +419,7 @@ const collectLegacyReceiptCases = async () => {
       model: 'legacy-model',
     });
     assert.ok(!claimed.isError, receiptText(claimed));
+    cases.claim_success = normalizeSuccessfulClaim(claimed, { root, executionRoot });
 
     writeFileSync(
       path.join(executionRoot, 'package.json'),
@@ -337,6 +444,8 @@ const collectLegacyReceiptCases = async () => {
     return cases;
   } finally {
     rmSync(root, { recursive: true, force: true });
+    rmSync(rescueRepo, { recursive: true, force: true });
+    rmSync(rescueHome, { recursive: true, force: true });
   }
 };
 
