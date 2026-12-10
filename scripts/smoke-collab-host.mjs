@@ -1207,6 +1207,85 @@ test('official adapter factory pauses an unverified profile', async () => {
   }
 });
 
+test('host constructed Kimi adapter stays closed until tool isolation is verified', async () => {
+  const root = await makeRoot('relay-collab-host-kimi-isolation-');
+  const fixture = await makeOfficialAdaptersHostFixture(root);
+  let adapter = null;
+  let opened = null;
+  try {
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const options = await loadConfiguredCoordinatorOptions({
+      configPath: fixture.configPath,
+      controlRoot: root,
+    });
+    const kimiLaunches = async () => (
+      await readFile(fixture.binaries.kimiLogPath, 'utf8')
+    ).split('\n').filter(Boolean).length;
+    const launchesBefore = await kimiLaunches();
+    adapter = options.adapters['kimi-participant'];
+    const forgedSession = {
+      adapterId: 'kimi-code',
+      officialSessionId: 'kimi-forged-session',
+      cwd: root,
+      closed: false,
+    };
+
+    for (const [operation, run] of [
+      ['openSession', () => adapter.openSession({
+        participantId: 'kimi-participant',
+        role: 'backend',
+        cwd: root,
+        writeScope: [],
+        executionFence: {
+          version: 1,
+          verified: true,
+          backend: 'fixture-guard',
+          workspaceRoot: root,
+          writeScope: [],
+          userId: 'user-1',
+          grantVersion: 1,
+        },
+      })],
+      ['startTurn', () => adapter.startTurn(forgedSession, {
+        turnId: 'turn-isolation',
+        messages: [{ body: 'review the fixture' }],
+        inputRefs: [],
+      })],
+    ]) {
+      const result = await run();
+      if (operation === 'openSession' && result.ok) opened = result;
+      assert.equal(result.ok, false, operation);
+      assert.equal(result.status, 'capability_unavailable', operation);
+      assert.equal(result.code, 'tool_isolation_unavailable', operation);
+      assert.equal(result.details.operation, operation);
+    }
+    assert.equal(
+      await kimiLaunches(),
+      launchesBefore,
+      'no Kimi provider process may start for a closed session',
+    );
+
+    const kimiBinding = fixture.config.bindings.find(
+      (binding) => binding.id === 'kimi-participant',
+    );
+    kimiBinding.adapter.toolIsolation = { verify: 'allow' };
+    await writeFixtureConfig(fixture);
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: fixture.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'invalid_host_config'
+        && /toolIsolation/.test(error.message),
+    );
+  } finally {
+    if (opened) await adapter.closeSession(opened.session).catch(() => {});
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
 test('host constructs each official adapter factory with the mapped adapterId and bound probe input', async () => {
   const root = await makeRoot('relay-collab-host-official-route-');
   const fixture = await makeOfficialAdaptersHostFixture(root);

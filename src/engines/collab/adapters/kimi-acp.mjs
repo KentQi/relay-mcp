@@ -389,6 +389,50 @@ export const createKimiAcpAdapter = (options = {}) => {
     return null;
   };
 
+  // A Kimi prompt can drive file, shell, and web tools inside the provider
+  // process. Relay opens and drives a session only when code it controls
+  // verifies that every such tool runs inside a Relay fence. The verifier is
+  // supplied in code, so neither a profile nor the Host configuration can
+  // assert it.
+  const toolIsolationVerifier = typeof options.toolIsolation?.verify === 'function'
+    ? options.toolIsolation.verify
+    : null;
+
+  const isolationFailure = (operation, reason) => failure(
+    'capability_unavailable',
+    'tool_isolation_unavailable',
+    `${KIMI_ACP_ADAPTER_ID}: ${operation} is unavailable because tool execution has no verified Relay isolation`,
+    {
+      details: {
+        operation,
+        requirement: 'Kimi ACP reverse fs and terminal handlers must route every tool action through the Relay execution fence, with no local fallback for automatic web, hooks, MCP, plugins, or file tools',
+        reason,
+      },
+    },
+  );
+
+  const requireToolIsolation = async (operation, scope) => {
+    if (!toolIsolationVerifier) {
+      return isolationFailure(operation, 'no tool isolation verifier is installed');
+    }
+    let evidence = null;
+    try {
+      evidence = await toolIsolationVerifier({ operation, ...scope });
+    } catch (error) {
+      return isolationFailure(operation, safeMessage(error));
+    }
+    if (evidence?.ok !== true) {
+      return isolationFailure(
+        operation,
+        evidence?.message || 'the tool isolation verifier did not confirm isolation',
+      );
+    }
+    if (typeof evidence.evidenceRef !== 'string' || evidence.evidenceRef.trim() === '') {
+      return isolationFailure(operation, 'the tool isolation verifier returned no evidence reference');
+    }
+    return null;
+  };
+
   const transportFailure = (error, operation, { prompt = false } = {}) => {
     if (prompt) {
       return failure(
@@ -1363,6 +1407,10 @@ export const createKimiAcpAdapter = (options = {}) => {
           `${KIMI_ACP_ADAPTER_ID}: effort ${context.effort} is unsupported because no effective ACP effort mapping is evidenced`,
         );
       }
+      const isolationError = await requireToolIsolation('openSession', {
+        cwd: context.cwd || null,
+      });
+      if (isolationError) return isolationError;
       let cwd;
       try {
         cwd = await resolveCwd(context.cwd);
@@ -1474,6 +1522,16 @@ export const createKimiAcpAdapter = (options = {}) => {
           `${KIMI_ACP_ADAPTER_ID}: effort ${expected.effort} is unsupported because no effective ACP effort mapping is evidenced`,
           { session },
         );
+      }
+      const isolationError = await requireToolIsolation('resumeSession', {
+        officialSessionId: session.officialSessionId,
+        cwd: session.cwd,
+      });
+      if (isolationError) {
+        return {
+          ...isolationError,
+          session,
+        };
       }
       for (const key of ['participantId', 'role', 'model', 'userId', 'grantVersion']) {
         if (
@@ -1587,6 +1645,16 @@ export const createKimiAcpAdapter = (options = {}) => {
       const inputError = validateInput(input);
       if (inputError) {
         return failure('invalid_request', 'invalid_request', inputError, { session });
+      }
+      const isolationError = await requireToolIsolation('startTurn', {
+        officialSessionId: session.officialSessionId,
+        cwd: session.cwd,
+      });
+      if (isolationError) {
+        return {
+          ...isolationError,
+          session,
+        };
       }
       if (session.activeTurn) {
         return failure(
