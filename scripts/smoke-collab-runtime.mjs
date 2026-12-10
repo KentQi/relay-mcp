@@ -642,6 +642,57 @@ test('runtime_rejects_a_negative_receipt_without_status_instead_of_accepting_an_
   assert.equal(result.code, 'provider_unavailable');
 });
 
+test('runtime_rejects_adapter_turns_with_mismatched_turn_attempt_or_session_binding', async () => {
+  const runtime = new CollabRuntime();
+  const session = {
+    adapterId: 'synthetic',
+    participantId: 'worker-a',
+    relaySessionId: 'relay-session-current',
+    officialRef: 'official-session-current',
+    capabilityBinding: { configurationDigest: 'configuration-current' },
+  };
+  const input = {
+    runId: 'run-turn-binding',
+    participantId: 'worker-a',
+    node: { nodeId: 'node-a' },
+    turnId: 'turn-current',
+    turn: { attempt: 2 },
+  };
+  const currentTurn = {
+    adapterId: 'synthetic',
+    participantId: 'worker-a',
+    turnId: 'turn-current',
+    attempt: 2,
+    sessionId: 'relay-session-current',
+    officialRef: 'official-session-current',
+    capabilityBinding: { configurationDigest: 'configuration-current' },
+  };
+  for (const override of [
+    { turnId: 'turn-old' },
+    { attempt: 1 },
+    { sessionId: 'relay-session-old' },
+    { officialRef: 'official-session-old' },
+    { participantId: 'worker-other' },
+    { capabilityBinding: { configurationDigest: 'configuration-old' } },
+  ]) {
+    const adapter = {
+      adapterId: 'synthetic',
+      async startTurn() {
+        return {
+          ok: true,
+          status: 'completed',
+          turn: { ...currentTurn, ...override },
+          result: { outcome: 'propose', body: { mustNotBeAccepted: true } },
+        };
+      },
+    };
+    const result = await runtime.startTurn(adapter, session, input);
+    assert.equal(result.kind, 'failure', JSON.stringify({ override, result }));
+    assert.equal(result.code, 'adapter_turn_mismatch', JSON.stringify({ override, result }));
+  }
+  assert.equal(runtime.liveTurns.size, 0);
+});
+
 test('p4_wait_releases_the_turn_without_accepting_a_result', async () => {
   const runId = 'run-runtime-wait';
   const harness = await setupRuntimeHarness({

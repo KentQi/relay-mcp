@@ -1,0 +1,960 @@
+#!/usr/bin/env node
+// Offline contract for the official Codex app-server stdio adapter.
+import assert from 'node:assert/strict';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
+import { createAdapterRegistry } from '../src/engines/collab/adapters/registry.mjs';
+
+const loadAdapterModule = async () => {
+  try {
+    return await import('../src/engines/collab/adapters/codex-app-server.mjs');
+  } catch (error) {
+    if (error?.code === 'ERR_MODULE_NOT_FOUND') return {};
+    throw error;
+  }
+};
+
+const measuredProfile = () => ({
+  ok: true,
+  status: 'ready',
+  verified: true,
+  transport: 'app-server',
+  version: '0.176.0-alpha.10',
+  evidenceRef: 'fixture://codex-app-server/0.176.0-alpha.10',
+  authentication: {
+    status: 'authenticated',
+    evidenceRef: 'fixture://codex-app-server/authentication',
+  },
+  models: ['gpt-6.2-sol'],
+  modelEfforts: {
+    'gpt-6.2-sol': ['low'],
+  },
+  supportsEffort: true,
+  defaultModel: 'gpt-6.2-sol',
+  defaultEffort: 'low',
+  catalogEvidenceRef: 'fixture://codex-app-server/model-catalog',
+  effectiveConfigurations: [{
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    evidenceRef: 'fixture://codex-app-server/thread-start-and-turn-completed',
+  }],
+  efforts: ['low'],
+  permissionProfile: 'relay_p0',
+});
+
+const waitFor = async (predicate, timeoutMs = 1000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('condition was not observed before timeout');
+};
+
+const fixtureScript = (directory, source) => {
+  const filename = path.join(directory, `fixture-${Math.random().toString(16).slice(2)}.mjs`);
+  writeFileSync(
+    filename,
+    source.startsWith('#!') ? source : `#!/usr/bin/env node\n${source}`,
+    'utf8',
+  );
+  chmodSync(filename, 0o700);
+  return filename;
+};
+
+const readFixtureLog = (filename) => {
+  if (!filename) return [];
+  try {
+    return readFileSync(filename, 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+};
+
+const inputFor = (turnId, body = 'registered collaboration message') => ({
+  turnId,
+  messages: [{
+    messageId: `message-${turnId}`,
+    sender: 'participant-1',
+    body,
+  }],
+  inputRefs: [`ref-${turnId}`],
+});
+
+const makeAppServerFixture = (t, scenario = 'success') => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'relay-codex-app-server-'));
+  const workspace = path.join(directory, 'workspace');
+  const logPath = path.join(directory, 'fixture.jsonl');
+  mkdirSync(workspace, { recursive: true });
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  const script = fixtureScript(directory, `
+import { appendFileSync } from 'node:fs';
+import readline from 'node:readline';
+
+const logPath = process.env.FIXTURE_LOG;
+const scenario = process.env.FIXTURE_SCENARIO || 'success';
+const log = (value) => appendFileSync(logPath, JSON.stringify(value) + '\\n');
+
+if (process.argv[2] === '--version') {
+  log({ kind: 'version' });
+  process.stdout.write('codex-cli 0.176.0-alpha.10\\n');
+  process.exit(0);
+}
+
+if (process.argv[2] !== 'app-server') {
+  log({ kind: 'unexpected_argv', argv: process.argv.slice(2) });
+  process.exit(2);
+}
+
+const argv = process.argv.slice(2);
+log({ kind: 'launch', argv, cwd: process.cwd() });
+const configs = [];
+for (let index = 0; index < argv.length; index += 1) {
+  if (argv[index] === '-c') configs.push(argv[index + 1]);
+}
+const cwd = process.cwd();
+const requiredConfigs = [
+  'default_permissions="relay_p0"',
+  'permissions.relay_p0.network.enabled=false',
+  'mcp_servers={}',
+  'hooks={}',
+  'features.apps=false',
+  'features.hooks=false',
+  'features.plugins=false',
+  'web_search="disabled"',
+  'model_reasoning_effort="low"',
+];
+const filesystemConfig = configs.find((value) =>
+  value.startsWith('permissions.relay_p0.filesystem='));
+const safeConfig =
+  requiredConfigs.every((value) => configs.includes(value))
+  && filesystemConfig?.includes('":minimal" = "read"')
+  && filesystemConfig.includes(JSON.stringify(cwd) + ' = "read"')
+  && !configs.some((value) => /danger|readOnly|sandboxPolicy/i.test(value));
+if (!safeConfig) {
+  log({ kind: 'unsafe_config', configs });
+  process.exit(3);
+}
+
+let initialized = false;
+let turnNumber = 0;
+let activeTurn = null;
+const permissions = new Map();
+const threadId = 'thread-fixture-1';
+const send = (message) => {
+  log({ kind: 'sent', message });
+  process.stdout.write(JSON.stringify(message) + '\\n');
+};
+const response = (message, result) => send({ id: message.id, result });
+const notify = (method, params) => send({ method, params });
+const fail = (message, detail) => {
+  response(message, null);
+  send({
+    id: message.id,
+    error: { code: -32000, message: detail },
+  });
+};
+const emitSuccess = () => {
+  notify('item/started', {
+    threadId,
+    turnId: activeTurn.id,
+    item: { id: 'foreign-message', type: 'agentMessage', text: 'foreign result' },
+  });
+  notify('item/completed', {
+    threadId,
+    turnId: 'turn-foreign',
+    item: { id: 'foreign-message', type: 'agentMessage', text: 'foreign result' },
+  });
+  notify('item/completed', {
+    threadId,
+    turnId: activeTurn.id,
+    item: {
+      id: 'current-message',
+      type: 'agentMessage',
+      text: JSON.stringify({ outcome: 'propose', turn: turnNumber }),
+    },
+  });
+  notify('turn/completed', {
+    threadId,
+    turn: {
+      id: activeTurn.id,
+      status: 'completed',
+      items: [],
+      error: null,
+    },
+  });
+};
+const emitFailure = () => {
+  notify('turn/completed', {
+    threadId,
+    turn: {
+      id: activeTurn.id,
+      status: 'failed',
+      items: [],
+      error: { message: 'fixture provider rejected the turn' },
+    },
+  });
+};
+const emitMissingResult = () => {
+  notify('turn/completed', {
+    threadId,
+    turn: {
+      id: activeTurn.id,
+      status: 'completed',
+      items: [],
+      error: null,
+    },
+  });
+};
+const emitInterrupted = () => {
+  notify('turn/completed', {
+    threadId,
+    turn: {
+      id: activeTurn.id,
+      status: 'interrupted',
+      items: [],
+      error: null,
+    },
+  });
+};
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const message = JSON.parse(line);
+  log({ kind: 'received', message });
+  if (message.method === 'initialize') {
+    if (message.params?.capabilities?.experimentalApi !== true) {
+      send({
+        id: message.id,
+        error: { code: -32000, message: 'experimentalApi was not enabled' },
+      });
+      return;
+    }
+    initialized = true;
+    response(message, {
+      userAgent: 'relay-codex-app-server-fixture',
+      platformFamily: 'unix',
+      platformOs: 'macos',
+    });
+    return;
+  }
+  if (message.method === 'initialized') return;
+  if (!initialized) {
+    send({
+      id: message.id,
+      error: { code: -32000, message: 'not initialized' },
+    });
+    return;
+  }
+  if (message.method === 'permissionProfile/list') {
+    if (message.params?.cwd !== cwd) {
+      send({
+        id: message.id,
+        error: { code: -32000, message: 'permission profile cwd mismatch' },
+      });
+      return;
+    }
+    response(message, {
+      data: [
+        { id: 'relay_p0', allowed: true, description: 'Relay read-only node' },
+        { id: ':workspace', allowed: true, description: 'workspace' },
+      ],
+      nextCursor: null,
+    });
+    return;
+  }
+  if (message.method === 'thread/start' || message.method === 'thread/resume') {
+    const params = message.params || {};
+    if (
+      params.permissions !== 'relay_p0'
+      || Object.hasOwn(params, 'sandbox')
+      || Object.hasOwn(params, 'sandboxPolicy')
+      || params.cwd !== cwd
+      || params.approvalPolicy !== 'on-request'
+      || params.approvalsReviewer !== 'user'
+    ) {
+      send({
+        id: message.id,
+        error: { code: -32000, message: 'unsafe or mismatched thread configuration' },
+      });
+      return;
+    }
+    response(message, {
+      thread: {
+        id: threadId,
+        sessionId: threadId,
+        cwd,
+        cliVersion: '0.176.0-alpha.10',
+        modelProvider: 'openai',
+        ephemeral: false,
+        preview: '',
+        projectId: null,
+        source: 'appServer',
+        status: { type: 'idle' },
+        turns: [],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'low',
+      cwd,
+      activePermissionProfile: { id: 'relay_p0', extends: null },
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: { type: 'readOnly', access: { type: 'fullAccess' } },
+      modelProvider: 'openai',
+      instructionSources: [],
+    });
+    return;
+  }
+  if (message.method === 'turn/start') {
+    const params = message.params || {};
+    if (
+      params.threadId !== threadId
+      || params.permissions !== 'relay_p0'
+      || params.cwd !== cwd
+      || params.model !== 'gpt-6.2-sol'
+      || params.effort !== 'low'
+      || params.approvalPolicy !== 'on-request'
+      || Object.hasOwn(params, 'sandboxPolicy')
+      || Object.hasOwn(params, 'sandbox')
+    ) {
+      send({
+        id: message.id,
+        error: { code: -32000, message: 'unsafe or mismatched turn configuration' },
+      });
+      return;
+    }
+    turnNumber += 1;
+    activeTurn = { id: 'turn-fixture-' + turnNumber, responseId: message.id };
+    response(message, {
+      turn: {
+        id: activeTurn.id,
+        status: 'inProgress',
+        items: [],
+        error: null,
+      },
+    });
+    notify('turn/started', {
+      threadId,
+      turn: { id: activeTurn.id, status: 'inProgress', items: [], error: null },
+    });
+    setTimeout(() => {
+      if (scenario === 'permission') {
+        const requestId = 'permission-request-' + turnNumber;
+        permissions.set(String(requestId), activeTurn.id);
+        send({
+          id: requestId,
+          method: 'item/commandExecution/requestApproval',
+          params: {
+            itemId: 'command-' + turnNumber,
+            startedAtMs: Date.now(),
+            threadId,
+            turnId: activeTurn.id,
+            command: 'touch forbidden.txt',
+            cwd,
+            reason: 'fixture write request',
+            availableDecisions: ['accept', 'decline', 'cancel'],
+          },
+        });
+      } else if (scenario === 'failed') {
+        emitFailure();
+      } else if (scenario === 'missing-result') {
+        emitMissingResult();
+      } else if (scenario !== 'cancel') {
+        emitSuccess();
+      }
+    }, 5);
+    return;
+  }
+  if (message.method === 'turn/interrupt') {
+    if (message.params?.threadId !== threadId || message.params?.turnId !== activeTurn?.id) {
+      send({
+        id: message.id,
+        error: { code: -32600, message: 'interrupt did not target the current turn' },
+      });
+      return;
+    }
+    response(message, {});
+    setTimeout(emitInterrupted, 5);
+    return;
+  }
+  if (Object.hasOwn(message, 'id') && !Object.hasOwn(message, 'method')) {
+    const permissionTurnId = permissions.get(String(message.id));
+    if (permissionTurnId) {
+      permissions.delete(String(message.id));
+      notify('serverRequest/resolved', {
+        threadId,
+        requestId: message.id,
+      });
+      setTimeout(emitSuccess, 5);
+      return;
+    }
+    send({
+      id: message.id,
+      error: { code: -32600, message: 'unknown response target' },
+    });
+  }
+});
+`);
+
+  const adapterModulePromise = loadAdapterModule();
+  const adapterOptions = {
+    binary: script,
+    workspaceRoot: workspace,
+    profile: measuredProfile(),
+    env: {
+      FIXTURE_LOG: logPath,
+      FIXTURE_SCENARIO: scenario,
+    },
+    requestTimeoutMs: 500,
+    turnTimeoutMs: 1500,
+    closeTimeoutMs: 250,
+  };
+  return {
+    directory,
+    workspace: realpathSync(workspace),
+    logPath,
+    adapterOptions,
+    async createAdapter(module = null) {
+      const loaded = module || await adapterModulePromise;
+      return loaded.createCodexAppServerAdapter(adapterOptions);
+    },
+    log() {
+      return readFixtureLog(logPath);
+    },
+  };
+};
+
+test('factory_uses_codex_id_profile_transport_and_safe_binary_resolution', async () => {
+  const adapterModule = await loadAdapterModule();
+  assert.equal(
+    typeof adapterModule.createCodexAppServerAdapter,
+    'function',
+    'createCodexAppServerAdapter must be exported for host registration',
+  );
+  assert.equal(adapterModule.codexAppServerAdapterRegistration.adapterId, 'codex');
+  assert.equal(
+    adapterModule.codexAppServerAdapterRegistration.transport,
+    'app-server',
+  );
+  assert.equal(
+    adapterModule.codexAppServerAdapterRegistration.matchesProfile(measuredProfile()),
+    true,
+  );
+  assert.equal(
+    adapterModule.codexAppServerAdapterRegistration.matchesProfile({
+      ...measuredProfile(),
+      transport: 'exec-json',
+    }),
+    false,
+  );
+  assert.throws(
+    () => adapterModule.createCodexAppServerAdapter({
+      profile: { ...measuredProfile(), transport: 'exec-json' },
+      workspaceRoot: '/fixture/workspace',
+    }),
+    /transport/i,
+  );
+
+  const adapter = adapterModule.createCodexAppServerAdapter({
+    binary: '/fixture/codex',
+    profile: measuredProfile(),
+    workspaceRoot: '/fixture/workspace',
+  });
+
+  assert.equal(adapter.adapterId, 'codex');
+  assert.equal(adapter.binary, '/fixture/codex');
+  assert.equal(adapter.getCapability().transport, 'app-server');
+  for (const operation of ADAPTER_OPERATIONS) {
+    assert.equal(typeof adapter[operation], 'function', `missing adapter operation ${operation}`);
+  }
+  assert.equal(adapter.getCapability().verified, false);
+
+  const registry = createAdapterRegistry([adapter]);
+  const registered = registry.get('codex');
+  assert.ok(registered, 'host registry must accept the factory output');
+  assert.deepEqual(registered.getCapability().operations, ADAPTER_OPERATIONS);
+  const factoryRegistry = createAdapterRegistry();
+  const factoryRegistered = adapterModule.codexAppServerAdapterRegistration.register(
+    factoryRegistry,
+    {
+      binary: '/fixture/codex',
+      profile: measuredProfile(),
+      workspaceRoot: '/fixture/workspace',
+    },
+  );
+  assert.equal(factoryRegistered.ok, true, factoryRegistered.message);
+  assert.ok(factoryRegistry.get('codex'));
+
+  const previous = process.env.RELAY_CODEX_BIN;
+  process.env.RELAY_CODEX_BIN = '/verified/codex';
+  try {
+    assert.equal(
+      adapterModule.createCodexAppServerAdapter().binary,
+      '/verified/codex',
+    );
+  } finally {
+    if (previous === undefined) delete process.env.RELAY_CODEX_BIN;
+    else process.env.RELAY_CODEX_BIN = previous;
+  }
+  const unprofiled = adapterModule.createCodexAppServerAdapter();
+  assert.equal(unprofiled.getCapability().verified, false);
+  assert.equal(unprofiled.getCapability().models, undefined);
+  assert.equal(unprofiled.getCapability().efforts, undefined);
+});
+
+test('jsonl_rpc_has_bounded_lines_timeouts_deferred_requests_and_explicit_close_evidence', async (t) => {
+  const module = await import('../src/engines/collab/adapters/jsonl-rpc.mjs')
+    .catch((error) => {
+      if (error?.code === 'ERR_MODULE_NOT_FOUND') return {};
+      throw error;
+    });
+  assert.equal(typeof module.spawnJsonlRpc, 'function');
+
+  const directory = mkdtempSync(path.join(tmpdir(), 'relay-jsonl-rpc-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const script = fixtureScript(directory, `
+import readline from 'node:readline';
+
+const mode = process.argv[2];
+if (mode === 'oversize') {
+  process.stdout.write('x'.repeat(4096) + '\\n');
+}
+if (mode === 'stubborn') {
+  process.on('SIGTERM', () => {});
+  setInterval(() => {}, 1000);
+}
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const message = JSON.parse(line);
+  if (message.method === 'echo') {
+    process.stdout.write(JSON.stringify({ id: message.id, result: { echoed: message.params } }) + '\\n');
+    return;
+  }
+  if (message.method === 'never') return;
+  if (message.method === 'trigger') {
+    process.stdout.write(JSON.stringify({ method: 'fixture/notice', params: { value: 1 } }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      id: 'server-request-1',
+      method: 'fixture/ask',
+      params: { value: 2 },
+    }) + '\\n');
+  }
+  if (message.id === 'server-request-1') {
+    process.stdout.write(JSON.stringify({
+      method: 'fixture/answered',
+      params: message.result,
+    }) + '\\n');
+  }
+});
+`);
+
+  const notifications = [];
+  const requests = [];
+  const rpc = module.spawnJsonlRpc({
+    command: process.execPath,
+    args: [script, 'normal'],
+    cwd: directory,
+    env: { PATH: process.env.PATH },
+    maxLineBytes: 2048,
+    requestTimeoutMs: 500,
+    closeTimeoutMs: 250,
+    onNotification(message) {
+      notifications.push(message);
+    },
+    onRequest(message) {
+      requests.push(message);
+      return { defer: true };
+    },
+  });
+
+  const echoed = await rpc.request('echo', { value: 7 });
+  assert.deepEqual(echoed, { echoed: { value: 7 } });
+  rpc.sendNotification('trigger', {});
+  await waitFor(() => requests.length === 1);
+  assert.equal(requests[0].id, 'server-request-1');
+  await rpc.respond('server-request-1', { decision: 'accept' });
+  await waitFor(() => notifications.some((item) => item.method === 'fixture/answered'));
+  const closeEvidence = await rpc.close();
+  assert.equal(closeEvidence.exited, true);
+  assert.equal(closeEvidence.stdinClosed, true);
+
+  const oversized = module.spawnJsonlRpc({
+    command: process.execPath,
+    args: [script, 'oversize'],
+    cwd: directory,
+    env: { PATH: process.env.PATH },
+    maxLineBytes: 512,
+    requestTimeoutMs: 1000,
+    closeTimeoutMs: 100,
+  });
+  await assert.rejects(
+    oversized.request('echo', {}),
+    (error) => error.code === 'line_too_large',
+  );
+  await oversized.close();
+
+  const timedOut = module.spawnJsonlRpc({
+    command: process.execPath,
+    args: [script, 'normal'],
+    cwd: directory,
+    env: { PATH: process.env.PATH },
+    requestTimeoutMs: 50,
+    closeTimeoutMs: 100,
+  });
+  await assert.rejects(
+    timedOut.request('never', {}),
+    (error) => error.code === 'rpc_timeout',
+  );
+  await timedOut.close();
+
+  const stubborn = module.spawnJsonlRpc({
+    command: process.execPath,
+    args: [script, 'stubborn'],
+    cwd: directory,
+    env: { PATH: process.env.PATH },
+    closeTimeoutMs: 100,
+  });
+  const stubbornEvidence = await stubborn.close();
+  assert.deepEqual(stubbornEvidence.signals, ['SIGTERM', 'SIGKILL']);
+});
+
+test('probe_open_turns_and_native_resume_use_exact_profile_without_sandbox_policy', async (t) => {
+  const fixture = makeAppServerFixture(t);
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+  assert.equal(probed.status, 'ready');
+  assert.equal(probed.capability.verified, true);
+  assert.equal(probed.capability.transport, 'app-server');
+  assert.equal(probed.result.workspace, fixture.workspace);
+  assert.equal(probed.result.permissionProfile, 'relay_p0');
+
+  const opened = await adapter.openSession({
+    sessionId: 'session-1',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+  });
+  assert.equal(opened.ok, true, opened.message);
+  assert.equal(opened.status, 'ready');
+  assert.equal(opened.session.officialRef, 'thread-fixture-1');
+  assert.equal(opened.session.model, 'gpt-6.2-sol');
+  assert.equal(opened.session.effort, 'low');
+  assert.equal(opened.session.permissionProfile, 'relay_p0');
+  assert.equal(opened.session.cwd, fixture.workspace);
+  assert.equal(opened.turn, null);
+
+  const first = await adapter.startTurn(opened.session, inputFor('relay-turn-1'));
+  assert.equal(first.ok, true, first.message);
+  assert.equal(first.status, 'completed');
+  assert.equal(first.turn.officialTurnId, 'turn-fixture-1');
+  assert.equal(first.result.text, '{"outcome":"propose","turn":1}');
+  assert.equal(first.session, opened.session);
+
+  const second = await adapter.startTurn(opened.session, inputFor('relay-turn-2'));
+  assert.equal(second.ok, true, second.message);
+  assert.equal(second.turn.officialTurnId, 'turn-fixture-2');
+  assert.equal(second.result.text, '{"outcome":"propose","turn":2}');
+  const replayed = await adapter.readEvents(second.turn, 0);
+  assert.equal(replayed.ok, true);
+  assert.equal(replayed.events.length > 0, true);
+  assert.equal(replayed.nextCursor, replayed.events.at(-1).seq);
+
+  const snapshot = structuredClone(opened.session);
+  const closed = await adapter.closeSession(opened.session);
+  assert.equal(closed.ok, true);
+  assert.equal(closed.status, 'closed');
+
+  const resumedAdapter = await fixture.createAdapter();
+  const resumedProbe = await resumedAdapter.probe({ runVerification: true });
+  assert.equal(resumedProbe.ok, true, resumedProbe.message);
+  const resumed = await resumedAdapter.resumeSession(snapshot, {
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+  });
+  assert.equal(resumed.ok, true, resumed.message);
+  assert.equal(resumed.status, 'resumed');
+  assert.equal(resumed.session.officialRef, 'thread-fixture-1');
+  assert.equal(resumed.result.activePermissionProfile.id, 'relay_p0');
+  assert.equal(resumed.result.cwd, fixture.workspace);
+  assert.equal(resumed.result.model, 'gpt-6.2-sol');
+  assert.equal(resumed.result.reasoningEffort, 'low');
+  const resumedTurn = await resumedAdapter.startTurn(
+    resumed.session,
+    inputFor('relay-turn-3'),
+  );
+  assert.equal(resumedTurn.ok, true, resumedTurn.message);
+  assert.equal(resumedTurn.result.text, '{"outcome":"propose","turn":1}');
+  await resumedAdapter.closeSession(resumed.session);
+
+  const log = fixture.log();
+  const launches = log.filter((entry) => entry.kind === 'launch');
+  assert.equal(launches.length >= 3, true);
+  for (const launch of launches) {
+    assert.deepEqual(launch.argv.slice(0, 1), ['app-server']);
+    assert.equal(launch.cwd, fixture.workspace);
+  }
+  const initialize = log.find(
+    (entry) => entry.kind === 'received'
+      && entry.message?.method === 'initialize',
+  );
+  assert.equal(initialize.message.params.capabilities.experimentalApi, true);
+  assert.equal(initialize.message.params.clientInfo.name, 'relay_mcp_collab');
+  const profileList = log.find(
+    (entry) => entry.kind === 'received'
+      && entry.message?.method === 'permissionProfile/list',
+  );
+  assert.equal(profileList.message.params.cwd, fixture.workspace);
+  const threadRequests = log
+    .filter((entry) => entry.kind === 'received'
+      && ['thread/start', 'thread/resume', 'turn/start'].includes(entry.message?.method))
+    .map((entry) => entry.message);
+  assert.equal(threadRequests.length >= 5, true);
+  for (const request of threadRequests) {
+    assert.equal(request.params.permissions, 'relay_p0');
+    assert.equal(Object.hasOwn(request.params, 'sandbox'), false);
+    assert.equal(Object.hasOwn(request.params, 'sandboxPolicy'), false);
+  }
+  assert.equal(
+    log.some((entry) =>
+      entry.kind === 'received'
+      && entry.message?.method === 'thread/resume'),
+    true,
+  );
+  assert.equal(log.some((entry) => entry.kind === 'unsafe_config'), false);
+});
+
+test('turn_failures_and_success_without_current_agent_message_are_not_completed', async (t) => {
+  for (const [scenario, expectedCode] of [
+    ['failed', 'turn_failed'],
+    ['missing-result', 'missing_result'],
+  ]) {
+    const fixture = makeAppServerFixture(t, scenario);
+    const adapter = await fixture.createAdapter();
+    const probed = await adapter.probe({ runVerification: true });
+    assert.equal(probed.ok, true, probed.message);
+    const opened = await adapter.openSession({
+      sessionId: `session-${scenario}`,
+      cwd: fixture.workspace,
+      participantId: 'participant-1',
+      role: 'backend',
+      model: 'gpt-6.2-sol',
+      effort: 'low',
+      writeScope: [],
+    });
+    assert.equal(opened.ok, true, opened.message);
+    const failed = await adapter.startTurn(opened.session, inputFor(`relay-${scenario}`));
+    assert.equal(failed.ok, false);
+    assert.equal(failed.status, 'error');
+    assert.equal(failed.code, expectedCode);
+    assert.equal(failed.result, null);
+    assert.equal(failed.turn.status === 'failed' || failed.turn.status === 'error', true);
+    await adapter.closeSession(opened.session);
+  }
+});
+
+test('permission_responses_are_bound_to_the_current_turn_and_official_request', async (t) => {
+  const fixture = makeAppServerFixture(t, 'permission');
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+  const opened = await adapter.openSession({
+    sessionId: 'session-permission',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+    userId: 'user-1',
+    grantVersion: 1,
+    permissionApprovals: [],
+  });
+  assert.equal(opened.ok, true, opened.message);
+  const session = opened.session;
+
+  const pending = await adapter.startTurn(session, inputFor('relay-permission-1'));
+  assert.equal(pending.ok, true, pending.message);
+  assert.equal(pending.status, 'permission_required');
+  const permission = pending.turn.permissionRequests[0];
+  assert.equal(permission.type, 'permission_request');
+  assert.equal(permission.data.officialRequestId, 'permission-request-1');
+  assert.equal(permission.data.officialMethod, 'item/commandExecution/requestApproval');
+  assert.equal(permission.data.params.turnId, 'turn-fixture-1');
+  assert.equal(typeof permission.data.actionDigest, 'string');
+
+  const forged = structuredClone(permission);
+  forged.data.officialRequestId = 'permission-forged';
+  session.permissionApprovals.push({
+    approvalId: 'approval-1',
+    officialRequestId: permission.data.officialRequestId,
+    turnId: pending.turn.turnId,
+    actionDigest: permission.data.actionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 30_000,
+    userId: 'user-1',
+    adapterId: 'codex',
+    participantId: 'participant-1',
+  });
+  const decision = {
+    trustedChannel: true,
+    actor: { kind: 'user', id: 'user-1', authenticated: true },
+    turnId: pending.turn.turnId,
+    approvalId: 'approval-1',
+    actionDigest: permission.data.actionDigest,
+    grantVersion: 1,
+    expiresAt: session.permissionApprovals[0].expiresAt,
+    decision: 'allow',
+  };
+  const rejectedForgery = await adapter.respondPermission(forged, decision);
+  assert.equal(rejectedForgery.ok, false);
+  assert.equal(rejectedForgery.code, 'unknown_official_request');
+
+  const allowed = await adapter.respondPermission(permission, decision);
+  assert.equal(
+    allowed.ok,
+    true,
+    `${JSON.stringify(allowed, null, 2)}\n${JSON.stringify(fixture.log().slice(-20), null, 2)}`,
+  );
+  assert.equal(allowed.status, 'resumed');
+  assert.equal(allowed.result.text, '{"outcome":"propose","turn":1}');
+  assert.equal(allowed.turn.status, 'completed');
+
+  const pendingDenied = await adapter.startTurn(session, inputFor('relay-permission-2'));
+  assert.equal(pendingDenied.status, 'permission_required', pendingDenied.message);
+  const deniedPermission = pendingDenied.turn.permissionRequests[0];
+  const deniedApproval = {
+    approvalId: 'approval-2',
+    officialRequestId: deniedPermission.data.officialRequestId,
+    turnId: pendingDenied.turn.turnId,
+    actionDigest: deniedPermission.data.actionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 30_000,
+    userId: 'user-1',
+    adapterId: 'codex',
+    participantId: 'participant-1',
+  };
+  session.permissionApprovals.push(deniedApproval);
+  const denied = await adapter.respondPermission(deniedPermission, {
+    ...decision,
+    turnId: pendingDenied.turn.turnId,
+    approvalId: deniedApproval.approvalId,
+    actionDigest: deniedApproval.actionDigest,
+    expiresAt: deniedApproval.expiresAt,
+    decision: 'deny',
+  });
+  assert.equal(denied.ok, true, denied.message);
+  assert.equal(denied.status, 'denied');
+  assert.equal(denied.turn.status, 'denied');
+  await adapter.closeSession(session);
+
+  const approvalResponses = fixture.log().filter(
+    (entry) => entry.kind === 'received'
+      && Object.hasOwn(entry.message || {}, 'id')
+      && !Object.hasOwn(entry.message || {}, 'method'),
+  );
+  assert.deepEqual(
+    approvalResponses.map((entry) => entry.message.result),
+    [{ decision: 'accept' }, { decision: 'decline' }],
+  );
+});
+
+test('cancel_interrupts_the_current_official_turn_and_returns_terminal_evidence', async (t) => {
+  const fixture = makeAppServerFixture(t, 'cancel');
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+  const opened = await adapter.openSession({
+    sessionId: 'session-cancel',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+  });
+  assert.equal(opened.ok, true, opened.message);
+  const running = adapter.startTurn(opened.session, inputFor('relay-cancel'));
+  await waitFor(() => opened.session.activeTurn?.officialTurnId === 'turn-fixture-1');
+  const cancelled = await adapter.cancelTurn(opened.session.activeTurn);
+  assert.equal(cancelled.ok, true, cancelled.message);
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.termination.requested, true);
+  assert.equal(cancelled.termination.terminalStatus, 'interrupted');
+  assert.equal(cancelled.termination.turnId, 'turn-fixture-1');
+  const settled = await running;
+  assert.equal(settled.ok, false);
+  assert.equal(settled.status, 'cancelled');
+  await adapter.closeSession(opened.session);
+
+  const interrupt = fixture.log().find(
+    (entry) => entry.kind === 'received'
+      && entry.message?.method === 'turn/interrupt',
+  );
+  assert.deepEqual(interrupt.message.params, {
+    threadId: 'thread-fixture-1',
+    turnId: 'turn-fixture-1',
+  });
+});
+
+test('legacy_read_only_access_and_caller_sandbox_fields_are_rejected_before_thread_start', async (t) => {
+  const fixture = makeAppServerFixture(t);
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+  const base = {
+    sessionId: 'session-invalid-permission',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+  };
+  const legacy = await adapter.openSession({
+    ...base,
+    readOnlyAccess: { type: 'restricted' },
+  });
+  assert.equal(legacy.ok, false);
+  assert.equal(legacy.status, 'unavailable');
+  assert.match(legacy.message, /readOnlyAccess|legacy|permission/i);
+  const sandbox = await adapter.openSession({
+    ...base,
+    sandboxPolicy: { type: 'readOnly' },
+  });
+  assert.equal(sandbox.ok, false);
+  assert.equal(sandbox.status, 'unavailable');
+  assert.match(sandbox.message, /sandbox|legacy|permission/i);
+  assert.equal(
+    fixture.log().some((entry) =>
+      entry.kind === 'received'
+      && entry.message?.method === 'thread/start'),
+    false,
+  );
+});

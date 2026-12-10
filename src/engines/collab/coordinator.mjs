@@ -454,12 +454,20 @@ const startReceipt = (request, runId) =>
     },
   });
 
-const kickScheduler = (scheduler, runId) => {
-  setImmediate(() => {
-    scheduler.run(runId).catch(() => {
-      // The scheduler persists effect_unknown or blocked state before returning errors.
+const kickScheduler = (scheduler, runId, pendingRuns) => {
+  const tracked = new Promise((resolve) => {
+    setImmediate(async () => {
+      try {
+        await scheduler.run(runId);
+      } catch {
+        // The scheduler persists effect_unknown or blocked state before returning errors.
+      } finally {
+        pendingRuns.delete(tracked);
+        resolve();
+      }
     });
   });
+  pendingRuns.add(tracked);
 };
 
 const schedulerLifecycleReceipt = (action, request, result) => {
@@ -600,9 +608,16 @@ const invokeStart = async ({
   }
   if (intent?.receipt?.status === COLLAB_STATUSES.ACCEPTED) {
     const recoveredRun = await store.recover(intent.runId);
-    if (recoveredRun.state.run.status === 'preparing') {
+    if (
+      recoveredRun.state.run.status === 'preparing'
+      || (intent.startGrant && !recoveredRun.state.startGrant)
+    ) {
       await store.transact(intent.runId, {}, (state) => {
         state.run.status = 'active';
+        if (!state.startGrant && intent.startGrant) {
+          state.startGrant = clone(intent.startGrant);
+          state.userId = intent.startGrant.userId;
+        }
         return {
           state,
           events: [{ type: 'start_bound_recovered' }],
@@ -675,6 +690,8 @@ const invokeStart = async ({
           kind: connection.identity.kind,
           id: connection.identity.id,
         },
+        startGrant: clone(approval.startGrant || null),
+        userId: approval.startGrant?.userId || null,
         preparedAt: new Date().toISOString(),
       };
       state.startIntents = {
@@ -713,6 +730,8 @@ const invokeStart = async ({
       capabilities: connection.capabilities || null,
       claimGeneration: null,
     },
+    startGrant: clone(approval.startGrant || null),
+    userId: approval.startGrant?.userId || null,
     acceptedCommands: {},
     sequence: 0,
     cancelled: false,
@@ -771,6 +790,10 @@ const invokeStart = async ({
   }
 
   await store.transact(runId, {}, (state) => {
+    if (!state.startGrant && approval.startGrant) {
+      state.startGrant = clone(approval.startGrant);
+      state.userId = approval.startGrant.userId;
+    }
     if (state.run.status === 'active') {
       return { state, events: [] };
     }
@@ -820,6 +843,7 @@ const invokeReceipt = async ({
   request,
   connection,
   authorizeStart,
+  scheduleRun,
 }) => {
   const normalized = normalizeCollabRequest({ ...request, root: controlRoot });
   if (!normalized.ok) return normalized.receipt;
@@ -860,13 +884,13 @@ const invokeReceipt = async ({
     case 'plan':
       receipt = await scheduler.plan(canonicalRequest, { identity, capabilities: connection.capabilities });
       if (receipt?.status === COLLAB_STATUSES.COMPLETED) {
-        kickScheduler(scheduler, canonicalRequest.runId);
+        scheduleRun(canonicalRequest.runId);
       }
       break;
     case 'send':
       receipt = await scheduler.send(canonicalRequest, { identity });
       if (receipt?.status === COLLAB_STATUSES.COMPLETED) {
-        kickScheduler(scheduler, canonicalRequest.runId);
+        scheduleRun(canonicalRequest.runId);
       }
       break;
     case 'inbox':
@@ -875,7 +899,7 @@ const invokeReceipt = async ({
     case 'report':
       receipt = await scheduler.report(canonicalRequest, { identity });
       if (receipt?.status === COLLAB_STATUSES.COMPLETED) {
-        kickScheduler(scheduler, canonicalRequest.runId);
+        scheduleRun(canonicalRequest.runId);
       }
       break;
     case 'confirm':
@@ -921,6 +945,7 @@ const dispatchRequest = async ({
   authorizeStart,
   testMode,
   close,
+  scheduleRun,
 }) => {
   if (request?.protocol !== PROTOCOL || request?.version !== PROTOCOL_VERSION) {
     return { ok: false, code: 'protocol_mismatch', message: 'coordinator protocol/version mismatch' };
@@ -1041,6 +1066,7 @@ const dispatchRequest = async ({
         request: request.request,
         connection,
         authorizeStart,
+        scheduleRun,
       });
       return { ok: true, kind: 'invoke', receipt };
     } catch (error) {
@@ -1200,6 +1226,12 @@ export const startCoordinator = async ({
     adapters,
     limits: schedulerLimits,
   });
+  const pendingSchedulerRuns = new Set();
+  const scheduleRun = (runId) => kickScheduler(
+    scheduler,
+    runId,
+    pendingSchedulerRuns,
+  );
   const brokerEntries = normalizeBrokerEntries(brokers);
   const brokerTokens = Object.create(null);
   const brokerByToken = new Map();
@@ -1295,6 +1327,9 @@ export const startCoordinator = async ({
     await new Promise((resolve) => server.close(() => resolve()));
     await removeEndpointFiles(paths);
     await onClose?.(reason);
+    while (pendingSchedulerRuns.size > 0) {
+      await Promise.all([...pendingSchedulerRuns]);
+    }
     closeResolve();
     return closed;
   };
@@ -1333,6 +1368,7 @@ export const startCoordinator = async ({
           authorizeStart,
           testMode,
           close,
+          scheduleRun,
         });
       } catch (error) {
         response = {

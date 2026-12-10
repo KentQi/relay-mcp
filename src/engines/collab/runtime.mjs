@@ -493,6 +493,39 @@ export class CollabRuntime {
       ? (receipt.turn || receipt.details?.turn || null)
       : null;
     if (adapterTurn) {
+      const bindings = [
+        ['turnId', input.turnId, true],
+        ['attempt', input.turn?.attempt ?? input.attempt, false],
+        ['adapterId', session.adapterId || adapter.adapterId || null, false],
+        ['participantId', input.participantId || session.participantId || null, false],
+        ['sessionId', session.relaySessionId ?? null, false],
+        ['officialRef', session.officialRef ?? null, false],
+        ['officialSessionId', session.officialSessionId ?? null, false],
+      ];
+      for (const [field, expected, required] of bindings) {
+        if (!required && adapterTurn[field] === undefined) continue;
+        if (expected !== undefined && adapterTurn[field] !== expected) {
+          return failure(
+            'invalid_request',
+            'adapter_turn_mismatch',
+            `adapter returned ${field} that does not match the current turn or session`,
+            { field, expected, actual: adapterTurn[field] },
+          );
+        }
+      }
+      if (
+        adapterTurn.capabilityBinding !== undefined
+        && session.capabilityBinding !== undefined
+        && collabConstraintsDigest(adapterTurn.capabilityBinding)
+          !== collabConstraintsDigest(session.capabilityBinding)
+      ) {
+        return failure(
+          'invalid_request',
+          'adapter_turn_mismatch',
+          'adapter returned a turn bound to another session capability',
+          { field: 'capabilityBinding' },
+        );
+      }
       this.rememberLiveTurn(
         input.runId,
         input.participantId,
