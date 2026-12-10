@@ -68,6 +68,7 @@ const requiredSuites = [
   ['official Codex App Server', 'scripts/smoke-collab-codex-app-server.mjs'],
   ['official Claude permission host', 'scripts/smoke-collab-claude-host.mjs'],
   ['official Kimi ACP', 'scripts/smoke-collab-kimi-acp.mjs'],
+  ['official Kimi ACP stdio', 'scripts/smoke-collab-kimi-acp-stdio.mjs'],
 ];
 
 const suitePaths = requiredSuites.map(([, suite]) => suite);

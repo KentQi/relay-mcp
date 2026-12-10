@@ -43,6 +43,8 @@ const MODULE_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_WAIT_MS = 5_000;
 const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 const COORDINATOR_CONTROL_RUN = 'coordinator-control';
+// Start approval is one-shot; node permission approvals use the longer run-scoped bound.
+const COLLAB_RUN_GRANT_TTL_MS = 24 * 60 * 60 * 1000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -691,6 +693,45 @@ const invokeStart = async ({
     intent = prepared;
   }
   runId = intent.runId;
+  const approvedAt = Date.now();
+  const approvalExpiresAt = Number.isSafeInteger(approval.startGrant?.expiresAt)
+    ? approval.startGrant.expiresAt
+    : approvedAt + 60_000;
+  const startGrant = {
+    userId: approval.startGrant?.userId
+      || (connection.identity.kind === 'user' ? connection.identity.id : `broker:${connection.identity.id}`),
+    initiatorId: connection.identity.id,
+    controlRoot,
+    constraintsDigest: collabConstraintsDigest(canonicalRequest.constraints),
+    constraints: clone(canonicalRequest.constraints),
+    expiresAt: Math.max(
+      approvalExpiresAt + 1,
+      approvedAt + COLLAB_RUN_GRANT_TTL_MS,
+    ),
+    generation: Number.isSafeInteger(approval.startGrant?.generation)
+      ? approval.startGrant.generation
+      : 1,
+  };
+  const startScope = approval.startScope
+    ? clone(approval.startScope)
+    : {
+        mode: canonicalRequest.mode,
+        task: canonicalRequest.task || null,
+        taskTitle: null,
+        constraintsDigest: startGrant.constraintsDigest,
+      };
+  if (
+    startScope.mode !== canonicalRequest.mode
+    || (startScope.task || null) !== (canonicalRequest.task || null)
+    || startScope.constraintsDigest !== startGrant.constraintsDigest
+  ) {
+    return receiptRejected(
+      'start',
+      COLLAB_ERROR_CODES.UNAUTHORIZED,
+      'protected broker approved a different collaboration scope',
+      canonicalRequest.requestId,
+    );
+  }
   await store.initializeRun(runId, {
     run: {
       runId,
@@ -698,6 +739,7 @@ const invokeStart = async ({
       mode: canonicalRequest.mode,
       task: canonicalRequest.task || null,
       initiatorId: connection.identity.id,
+      userId: startGrant.userId,
       participantId: connection.identity.participantId || connection.identity.id,
       planRevision: 0,
       currentCandidateId: null,
@@ -713,6 +755,9 @@ const invokeStart = async ({
       capabilities: connection.capabilities || null,
       claimGeneration: null,
     },
+    startGrant,
+    startScope,
+    startApprovalExpiresAt: approvalExpiresAt,
     acceptedCommands: {},
     sequence: 0,
     cancelled: false,
@@ -1210,7 +1255,12 @@ export const startCoordinator = async ({
     if (brokerTokens[broker.id]) {
       coordinatorFailure('invalid_broker', `duplicate broker id: ${broker.id}`);
     }
-    const brokerToken = randomBytes(32).toString('hex');
+    const brokerToken = broker.brokerToken === undefined
+      ? randomBytes(32).toString('hex')
+      : String(broker.brokerToken);
+    if (!/^[a-f0-9]{64}$/.test(brokerToken)) {
+      coordinatorFailure('invalid_broker', `invalid broker credential for ${broker.id}`);
+    }
     brokerTokens[broker.id] = brokerToken;
     brokerByToken.set(brokerToken, broker);
   }
@@ -1226,7 +1276,6 @@ export const startCoordinator = async ({
       : connection.identity.kind === 'user';
     const approved = verdict === true || verdict?.approved === true;
     if (!approved) return { approved: false };
-    if (connection.identity.kind !== 'initiator') return { approved: true };
     grantGeneration += 1;
     const expiresAt = Date.now() + (
       Number.isFinite(broker.startGrantTtlMs)
@@ -1242,6 +1291,13 @@ export const startCoordinator = async ({
       expiresAt,
       generation: grantGeneration,
     };
+    if (connection.identity.kind !== 'initiator') {
+      return {
+        approved: true,
+        startGrant: grant,
+        startScope: verdict?.startScope || null,
+      };
+    }
     const proof = randomBytes(32).toString('hex');
     grantProofs.set(proof, {
       requestDigest: requestDigestOf({
@@ -1257,6 +1313,7 @@ export const startCoordinator = async ({
     return {
       approved: true,
       startGrant: grant,
+      startScope: verdict?.startScope || null,
       verifyStartGrant: ({ request: verifiedRequest, identity: verifiedIdentity }) => {
         const record = grantProofs.get(proof);
         if (!record || record.used || Date.now() >= record.expiresAt) return false;
@@ -1456,11 +1513,17 @@ export const ensureCoordinator = async (controlRoot, {
   }
 
   const args = [MODULE_PATH, '--serve', '--root', paths.controlRoot];
+  if (process.env.RELAY_COLLAB_HOST_CONFIG) {
+    args.push('--host-config', process.env.RELAY_COLLAB_HOST_CONFIG);
+  }
   if (runtimeBaseDir) args.push('--runtime-base-dir', paths.runtimeBaseDir);
+  const daemonEnv = { ...process.env };
+  delete daemonEnv.RELAY_COLLAB_BROKER_TOKEN;
+  delete daemonEnv.RELAY_COLLAB_HOST_CONFIG;
   const child = spawn(process.execPath, args, {
     detached: true,
     stdio: 'ignore',
-    env: process.env,
+    env: daemonEnv,
   });
   child.unref();
 
@@ -1490,7 +1553,7 @@ export const invokeCoordinator = async (controlRoot, {
 }, {
   timeoutMs = 5_000,
   runtimeBaseDir = null,
-  autoStart = true,
+  autoStart = process.env.RELAY_COLLAB_HOST_MANAGED !== '1',
 } = {}) => {
   if (typeof brokerToken !== 'string' || !/^[a-f0-9]{64}$/.test(brokerToken)) {
     return {
@@ -1569,6 +1632,7 @@ const parseArgs = (argv) => {
     const token = argv[index];
     if (token === '--serve') parsed.serve = true;
     else if (token === '--root') parsed.root = argv[++index];
+    else if (token === '--host-config') parsed.hostConfig = argv[++index];
     else if (token === '--runtime-base-dir') parsed.runtimeBaseDir = argv[++index];
   }
   return parsed;
@@ -1582,10 +1646,24 @@ if (isMain) {
     process.exit(2);
   }
   try {
-    const handle = await startCoordinator({
-      controlRoot: args.root,
-      runtimeBaseDir: args.runtimeBaseDir || null,
-    });
+    const hostConfigPath = args.hostConfig || process.env.RELAY_COLLAB_HOST_CONFIG || null;
+    let handle;
+    if (hostConfigPath) {
+      const { loadConfiguredCoordinatorOptions } = await import('./host.mjs');
+      const hostOptions = await loadConfiguredCoordinatorOptions({
+        configPath: hostConfigPath,
+        controlRoot: args.root,
+      });
+      handle = await startCoordinator({
+        ...hostOptions,
+        runtimeBaseDir: args.runtimeBaseDir || null,
+      });
+    } else {
+      handle = await startCoordinator({
+        controlRoot: args.root,
+        runtimeBaseDir: args.runtimeBaseDir || null,
+      });
+    }
     const shutdown = async () => {
       await handle.close('signal');
       process.exit(0);
