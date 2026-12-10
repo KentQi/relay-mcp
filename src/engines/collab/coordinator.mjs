@@ -14,6 +14,7 @@ import {
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gitRun } from '../../util.mjs';
 import {
   COLLAB_ERROR_CODES,
   COLLAB_STATUSES,
@@ -26,6 +27,7 @@ import {
 } from './contract.mjs';
 import { createManagedInitiator } from './managed-initiator.mjs';
 import { CollabScheduler } from './scheduler.mjs';
+import { createCollabWorktreeManager } from './worktrees.mjs';
 import {
   COLLAB_REL,
   CollabStore,
@@ -1311,10 +1313,26 @@ export const startCoordinator = async ({
     token,
   });
   const collabStore = store || new CollabStore({ controlRoot: paths.controlRoot });
+  const gitRoot = await gitRun(paths.controlRoot, 'rev-parse', '--git-dir');
+  let worktreeManager = null;
+  if (gitRoot.ok) {
+    const worktreeManagerReceipt = await createCollabWorktreeManager({
+      controlRoot: paths.controlRoot,
+      captureAuthority: collabStore.captureVerifier || null,
+    });
+    if (!worktreeManagerReceipt?.ok || !worktreeManagerReceipt.manager) {
+      coordinatorFailure(
+        worktreeManagerReceipt?.code || 'worktree_manager_unavailable',
+        worktreeManagerReceipt?.message || 'collaboration worktree manager is unavailable',
+      );
+    }
+    worktreeManager = worktreeManagerReceipt.manager;
+  }
   const scheduler = new CollabScheduler({
     store: collabStore,
     adapters,
     limits: schedulerLimits,
+    worktreeManager,
     invokeInitiatorAction: (request, identity) => invokeReceipt({
       store: collabStore,
       scheduler,

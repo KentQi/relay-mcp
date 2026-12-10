@@ -350,6 +350,8 @@ export class CollabRuntime {
       runId: run.runId,
       nodeId: node.nodeId,
       baseSha: run.baseSha,
+      executionRoot: run.executionRoot || null,
+      executionBranch: run.executionBranch || null,
       inputRefs: node.inputRefs || [],
       dependencies: node.dependsOn || [],
       environment: run.environment || {},

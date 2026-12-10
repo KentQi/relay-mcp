@@ -519,3 +519,5 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **安全断言**:安全套件覆盖签名约束被篡改、旧批准、跨 run 调用、提示注入数据化、协作运行时目录权限、账本中的凭据/用户路径不进入已跟踪文件、`.relay/collab/` 忽略和 R11 命中阻断。
 - **本机运行时**:`.relay/collab/` 加入统一 `.gitignore` 基线。协作账本可保留本机绝对路径和短期凭据,但仓库摘要只接收结构化、脱敏且可复算的内容;R11 继续扫描协议面与 `docs/archive/*.md`。
 - **新旧链路复核**:普通 claim/出场、单根/双根提交、认领 TTL 接管、旧 rescue state、入口 projection 与 ignored worktree cleanup 继续由既有 `npm test` 套件验证。
+- **P5 产物接线**:Runtime 只准备隔离工作区并把账本权威的 `baseSha`、`executionBranch`、`executionRoot` 传给 worktree manager。Scheduler 在适配器返回当前轮官方结果后先持久化 `capturing` result、由 Store 签发 capture capability,再调用真实 manager 捕获 Git tree;只有 artifact 验证、ref CAS 和 ledger 复核通过后才写 accepted result、下游唤醒与回执。Finalize 只消费 accepted result 的 `artifactId`、`artifactDigest`、`artifactIds` 与已登记 tree,不得重新解释调用方状态或自行捕获。
+- **P5 恢复与迁移**:workspace record 与 Git-tree artifact 必须携带 `baseSha`、`executionBranch`、`executionRoot`、`planRevision`、`nodeRevision`、`attempt`、`inputSnapshot`、`resultId`、`resultDigest`。旧记录缺字段时 fail-closed,需重规划或重新捕获;deterministic durable ref 是发布意图,registry 缺失但 ref 内容一致时按 CAS 证据补登记,ref 冲突时保留原 ref 并拒绝覆盖。

@@ -21,6 +21,7 @@ import {
   gitRun,
   nowIso,
 } from '../../util.mjs';
+import { createCollabTurnCaptureAuthority } from './worktrees.mjs';
 
 export const COLLAB_REL = '.relay/collab';
 export const COLLAB_BINDING_REL = path.join(COLLAB_REL, 'bindings.json');
@@ -314,6 +315,8 @@ const validateBindingRecord = (record) => {
   if (record.mode === 'worktree') {
     return /^T\d+$/.test(String(record.task || ''))
       && typeof record.executionRoot === 'string'
+      && typeof record.executionBranch === 'string'
+      && record.executionBranch.trim() !== ''
       && /^[a-f0-9]{40,64}$/.test(String(record.baseSha || ''))
       && /^claim:[a-f0-9]{64}$/.test(String(record.claimGeneration || ''));
   }
@@ -742,6 +745,7 @@ export const publishRootBinding = async ({
   task = '',
   initiatorId,
   executionRoot = '',
+  executionBranch = '',
   baseSha = '',
   claimGeneration = '',
   deriveBinding = null,
@@ -767,14 +771,12 @@ export const publishRootBinding = async ({
       if (typeof deriveBinding === 'function') {
         const derived = await deriveBinding({ controlRoot: root, task });
         executionRoot = derived?.executionRoot || '';
+        executionBranch = derived?.executionBranch || derived?.branch || '';
         baseSha = derived?.baseSha || '';
         claimGeneration = derived?.claimGeneration || '';
       }
       if (!/^[a-f0-9]{40,64}$/.test(String(baseSha || ''))) {
         fail('binding_derivation_failed', 'worktree binding requires a full baseSha');
-      }
-      if (!path.isAbsolute(String(executionRoot || ''))) {
-        fail('binding_derivation_failed', 'worktree binding requires an absolute executionRoot');
       }
       const actualGeneration = await readClaimGeneration(root, task);
       if (claimGeneration && claimGeneration !== actualGeneration) {
@@ -783,6 +785,31 @@ export const publishRootBinding = async ({
       if (!/^claim:[a-f0-9]{64}$/.test(String(claimGeneration || ''))) {
         fail('binding_derivation_failed', 'worktree binding requires a current claim generation');
       }
+      if (!path.isAbsolute(String(executionRoot || ''))) {
+        fail('binding_derivation_failed', 'worktree binding requires an absolute executionRoot');
+      }
+      const executionRootReal = await realpath(executionRoot).catch(() => null);
+      if (!executionRootReal) {
+        fail('binding_derivation_failed', 'worktree binding executionRoot is unavailable');
+      }
+      const actualExecutionBranch = await gitRun(
+        executionRootReal,
+        'symbolic-ref',
+        '-q',
+        '--short',
+        'HEAD',
+      );
+      const resolvedExecutionBranch = executionBranch || actualExecutionBranch.stdout.trim();
+      if (
+        !actualExecutionBranch.ok
+        || typeof resolvedExecutionBranch !== 'string'
+        || resolvedExecutionBranch.trim() === ''
+        || actualExecutionBranch.stdout.trim() !== resolvedExecutionBranch
+      ) {
+        fail('binding_derivation_failed', 'worktree executionBranch does not match executionRoot');
+      }
+      executionRoot = executionRootReal;
+      executionBranch = resolvedExecutionBranch;
     }
     const current = await readBindings(root, { missing: 'error' });
     const sameRun = current.bindings.find(
@@ -796,6 +823,7 @@ export const publishRootBinding = async ({
           mode !== 'worktree'
           || (
             sameRun.executionRoot === path.resolve(executionRoot)
+            && sameRun.executionBranch === executionBranch
             && sameRun.baseSha === baseSha
             && sameRun.claimGeneration === claimGeneration
           )
@@ -826,6 +854,7 @@ export const publishRootBinding = async ({
       status: 'active',
       task: mode === 'worktree' ? task : null,
       executionRoot: mode === 'worktree' ? path.resolve(executionRoot || '') : null,
+      executionBranch: mode === 'worktree' ? executionBranch : null,
       baseSha: mode === 'worktree' ? baseSha : null,
       claimGeneration: mode === 'worktree' ? claimGeneration : null,
       createdAt: nowIso(),
@@ -886,6 +915,21 @@ export const assertRootBindingCurrent = async ({
   ));
   if (!binding) fail('binding_not_found', `active collaboration binding not found for ${runId}`);
   if (binding.mode === 'worktree') {
+    const executionRoot = await realpath(binding.executionRoot).catch(() => null);
+    const executionBranch = executionRoot
+      ? await gitRun(executionRoot, 'symbolic-ref', '-q', '--short', 'HEAD')
+      : { ok: false, stdout: '' };
+    if (
+      !executionRoot
+      || executionRoot !== path.resolve(binding.executionRoot)
+      || !executionBranch.ok
+      || executionBranch.stdout.trim() !== binding.executionBranch
+    ) {
+      fail(
+        'workspace_binding_changed',
+        `binding ${runId} executionRoot no longer resolves to executionBranch`,
+      );
+    }
     const actualGeneration = await readClaimGeneration(root, binding.task);
     if (binding.claimGeneration !== actualGeneration) {
       fail('stale_claim_generation', `binding ${runId} no longer owns the current claim generation for ${binding.task}`);
@@ -965,13 +1009,98 @@ export const checkLegacyWriter = async ({
 };
 
 export class CollabStore {
-  constructor({ controlRoot, faults = null } = {}) {
+  constructor({ controlRoot, faults = null, captureAuthority = null } = {}) {
     if (typeof controlRoot !== 'string' || !controlRoot.trim()) {
       throw new TypeError('controlRoot is required');
     }
     this.controlRoot = path.resolve(controlRoot);
     this.faults = faults;
     this.halted = new Map();
+    const authority = captureAuthority || createCollabTurnCaptureAuthority();
+    this.captureMint = authority.mint;
+    this.captureVerifier = Object.freeze({
+      read: authority.read,
+      verify: async (facts) => {
+        try {
+          const recovered = await this.recover(facts?.runId);
+          const current = this.turnCaptureFacts(recovered.state, facts?.turnId);
+          if (canonicalJson(current) !== canonicalJson(facts)) {
+            fail('stale_turn', 'capture facts changed before Git tree publication');
+          }
+          return {
+            ok: true,
+            status: 'verified',
+            facts: current,
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            status: 'paused',
+            code: error?.code || 'stale_turn',
+            message: error?.message || String(error),
+          };
+        }
+      },
+    });
+  }
+
+  turnCaptureFacts(state, turnId) {
+    const run = state?.run;
+    const turn = run?.turns?.find((item) => item.turnId === turnId) || null;
+    const node = run?.nodes?.find((item) => item.nodeId === turn?.nodeId) || null;
+    const result = run?.results?.find((item) => item.resultId === turn?.resultId) || null;
+    const executionRoot = run?.executionRoot;
+    const executionBranch = run?.executionBranch || run?.branch;
+    if (
+      run?.mode !== 'worktree'
+      || !/^[a-f0-9]{40,64}$/.test(String(run?.baseSha || ''))
+      || typeof executionRoot !== 'string'
+      || !path.isAbsolute(executionRoot)
+      || typeof executionBranch !== 'string'
+      || executionBranch.trim() === ''
+      || turn?.status !== 'capturing'
+      || node?.nodeRevision !== turn.nodeRevision
+      || node?.attempt !== turn.attempt
+      || turn.inputSnapshot?.planRevision !== run.planRevision
+      || turn.inputSnapshot?.nodeRevision !== turn.nodeRevision
+      || turn.inputSnapshot?.grantVersion !== (node.grantVersion || run.grantVersion || 1)
+      || result?.status !== 'capturing'
+      || result?.turnId !== turn.turnId
+      || result?.nodeId !== turn.nodeId
+      || result?.nodeRevision !== turn.nodeRevision
+      || result?.attempt !== turn.attempt
+      || result?.inputSnapshot == null
+      || canonicalJson(result.inputSnapshot) !== canonicalJson(turn.inputSnapshot)
+    ) {
+      fail('stale_turn', 'capturing turn is not bound to the current ledger node, result, and input snapshot');
+    }
+    return {
+      runId: run.runId,
+      nodeId: turn.nodeId,
+      turnId: turn.turnId,
+      grantVersion: node.grantVersion || run.grantVersion || 1,
+      baseSha: run.baseSha,
+      executionRoot,
+      executionBranch,
+      planRevision: turn.inputSnapshot.planRevision,
+      nodeRevision: turn.nodeRevision,
+      attempt: turn.attempt,
+      inputSnapshot: clone(turn.inputSnapshot),
+      resultId: result.resultId,
+      resultDigest: digestOf(result),
+    };
+  }
+
+  mintTurnCaptureCapability(state, turnId) {
+    return this.captureMint(this.turnCaptureFacts(state, turnId));
+  }
+
+  assertTurnCaptureCurrent(state, facts) {
+    const current = this.turnCaptureFacts(state, facts?.turnId);
+    if (canonicalJson(current) !== canonicalJson(facts)) {
+      fail('stale_turn', 'capture facts changed before artifact acceptance');
+    }
+    return current;
   }
 
   async runDir(runId) {

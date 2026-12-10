@@ -10,9 +10,11 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,6 +30,7 @@ import {
 } from '../src/engines/collab/permissions.mjs';
 import { createCollabWorktreeManager } from '../src/engines/collab/worktrees.mjs';
 import { createCollabExecutionFence } from '../src/engines/collab/execution-fence.mjs';
+import { CollabStore } from '../src/engines/collab/store.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
 
 const sha256 = (value) =>
@@ -74,6 +77,142 @@ const createRepository = () => {
   git(root, 'add', '.');
   git(root, 'commit', '-m', 'fixture baseline');
   return { root, baseSha: git(root, 'rev-parse', 'HEAD') };
+};
+
+const createRegisteredCaptureWriter = ({
+  repo,
+  runId,
+  nodeId = 'node-a',
+  writeScope = ['src/a/**'],
+  grantVersion = 1,
+}) => {
+  const relativeRoot = `.relay/collab/${runId}`;
+  const relativeWorkspace = `${relativeRoot}/worktrees/${nodeId}`;
+  const workspace = path.join(repo.root, ...relativeWorkspace.split('/'));
+  mkdirSync(path.dirname(workspace), { recursive: true });
+  git(repo.root, 'worktree', 'add', '--detach', workspace, repo.baseSha);
+  const actual = realpathSync(workspace);
+  const tempRoot = path.join(actual, '.tmp');
+  mkdirSync(tempRoot, { recursive: true });
+  const record = {
+    runId,
+    nodeId,
+    mode: 'worktree',
+    path: relativeWorkspace,
+    absolutePath: actual,
+    baseSha: repo.baseSha,
+    executionRoot: realpathSync(repo.root),
+    executionBranch: 'main',
+    branch: 'detached',
+    writeScope,
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+    adapterId: 'synthetic',
+    executionFence: {
+      version: 1,
+      verified: true,
+      backend: 'sandbox-exec',
+      workspaceRoot: actual,
+      writeScope,
+      tempRoot,
+      userId: 'user-1',
+      grantVersion,
+      network: false,
+      networkPolicy: 'denied',
+    },
+    status: 'active',
+    createdAt: new Date().toISOString(),
+  };
+  writeFileSync(
+    path.join(repo.root, ...relativeRoot.split('/'), 'worktrees.json'),
+    `${JSON.stringify({ version: 1, runId, worktrees: [record] }, null, 2)}\n`,
+  );
+  return { record, workspace: actual };
+};
+
+const createCaptureLedger = async ({ repo, runId, writers }) => {
+  chmodSync(path.join(repo.root, '.relay', 'collab'), 0o700);
+  chmodSync(path.join(repo.root, '.relay', 'collab', runId), 0o700);
+  const store = new CollabStore({ controlRoot: repo.root });
+  const participants = writers.map(({ nodeId }) => ({
+    participantId: `${nodeId}-participant`,
+    adapterId: 'synthetic',
+    role: 'worker',
+    writeScope: ['src/a/**', 'src/b/**'],
+  }));
+  const nodes = writers.map(({ nodeId, grantVersion = 1 }, index) => ({
+    nodeId,
+    participantId: participants[index].participantId,
+    role: 'worker',
+    nodeRevision: 1,
+    grantVersion,
+    dependsOn: [],
+    inputRefs: [],
+    writeScope: ['src/a/**', 'src/b/**'],
+    status: 'capturing',
+    attempt: 1,
+  }));
+  const inputSnapshot = (grantVersion = 1) => ({
+    planRevision: 1,
+    nodeRevision: 1,
+    grantVersion,
+    dependencyVersions: [],
+    messageIds: [],
+  });
+  const turns = writers.map(({ nodeId, turnId, resultId, grantVersion = 1 }, index) => ({
+    turnId,
+    nodeId,
+    nodeRevision: 1,
+    participantId: participants[index].participantId,
+    attempt: 1,
+    sessionKey: nodeId,
+    inputSnapshot: inputSnapshot(grantVersion),
+    resultId,
+    status: 'capturing',
+  }));
+  const results = writers.map(({ nodeId, turnId, resultId, grantVersion = 1 }, index) => ({
+    resultId,
+    runId,
+    nodeId,
+    nodeRevision: 1,
+    participantId: participants[index].participantId,
+    attempt: 1,
+    turnId,
+    inputSnapshot: inputSnapshot(grantVersion),
+    body: null,
+    status: 'capturing',
+  }));
+  await store.initializeRun(runId, {
+    run: {
+      runId,
+      controlRoot: repo.root,
+      mode: 'worktree',
+      baseSha: repo.baseSha,
+      executionRoot: realpathSync(repo.root),
+      executionBranch: 'main',
+      initiatorId: 'initiator-1',
+      planRevision: 1,
+      grantVersion: 1,
+      participants,
+      nodes,
+      turns,
+      results,
+      messages: [],
+      candidates: [],
+      status: 'active',
+      blocked: null,
+    },
+  });
+  const capabilities = {};
+  await store.transact(runId, {}, (state) => {
+    for (const { nodeId, turnId } of writers) {
+      capabilities[nodeId] = store.mintTurnCaptureCapability(state, turnId);
+    }
+    return { state, events: [] };
+  });
+  return { store, capabilities };
 };
 
 const constraints = (profile = 'codex', scope = ['src/a/**']) => ({
@@ -945,6 +1084,7 @@ test('_concurrent_writer_creation_preserves_every_registry_record', async () => 
     ]);
     assert.equal(first.ok, true, first.message);
     assert.equal(second.ok, true, second.message);
+
     const state = JSON.parse(readFileSync(
       path.join(repo.root, '.relay', 'collab', 'run-concurrent', 'worktrees.json'),
       'utf8',
@@ -1358,6 +1498,807 @@ test('_node_output_git_artifact_requires_base_descended_current_head_and_survive
       git(repo.root, 'rev-parse', recorded.artifact.ref.durableRef),
       outputCommit,
     );
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput rejects caller-authored turn facts without a store capability', async () => {
+  const repo = createRepository();
+  try {
+    const { workspace } = createRegisteredCaptureWriter({
+      repo,
+      runId: 'run-capture-forged-capability',
+    });
+    writeFileSync(path.join(workspace, 'src', 'a', 'forged.txt'), 'forged\n');
+    const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+    const captured = await manager.manager.captureTurnOutput({
+      runId: 'run-capture-forged-capability',
+      nodeId: 'node-a',
+      turnId: 'turn-forged',
+      grantVersion: 1,
+      turnStatus: 'completed',
+    });
+    assert.equal(captured.ok, false);
+    assert.equal(captured.code, 'capture_capability_required');
+    assert.equal(existsSync(path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      'run-capture-forged-capability',
+      'artifacts.json',
+    )), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput rejects a stale capability before changing the formal Git object database', async () => {
+  const repo = createRepository();
+  try {
+    const runId = 'run-capture-stale-ledger';
+    const { workspace } = createRegisteredCaptureWriter({ repo, runId });
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    const manager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority: store.captureVerifier,
+    });
+    const objects = () => new Set(
+      git(repo.root, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+        .split('\n')
+        .filter(Boolean),
+    );
+    const before = objects();
+    await store.transact(runId, {}, (state) => {
+      state.run.nodes[0].nodeRevision = 2;
+      return { state, events: [{ type: 'fixture_node_revision_advanced' }] };
+    });
+    writeFileSync(path.join(workspace, 'src', 'a', 'stale.txt'), 'stale capture\n');
+
+    const captured = await manager.manager.captureTurnOutput({
+      capability: capabilities['node-a'],
+    });
+
+    assert.equal(captured.ok, false);
+    assert.equal(captured.code, 'stale_turn');
+    assert.deepEqual(objects(), before);
+    assert.equal(existsSync(path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      runId,
+      'artifacts.json',
+    )), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput rejects a capability after the committed official result changes', async () => {
+  const repo = createRepository();
+  try {
+    const runId = 'run-capture-stale-result';
+    const { workspace } = createRegisteredCaptureWriter({ repo, runId });
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    const manager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority: store.captureVerifier,
+    });
+    await store.transact(runId, {}, (state) => {
+      state.run.results[0].body = {
+        outcome: 'propose',
+        body: { summary: 'official result' },
+      };
+      return { state, events: [{ type: 'fixture_official_result_committed' }] };
+    });
+    let capability;
+    await store.transact(runId, {}, (state) => {
+      capability = store.mintTurnCaptureCapability(state, 'turn-a');
+      return { state, events: [] };
+    });
+    await store.transact(runId, {}, (state) => {
+      state.run.results[0].body = {
+        outcome: 'propose',
+        body: { summary: 'rewritten by a caller' },
+      };
+      return { state, events: [{ type: 'fixture_official_result_rewritten' }] };
+    });
+    writeFileSync(path.join(workspace, 'src', 'a', 'result-stale.txt'), 'stale result\n');
+
+    const captured = await manager.manager.captureTurnOutput({ capability });
+
+    assert.equal(captured.ok, false);
+    assert.equal(captured.code, 'stale_turn');
+    assert.equal(existsSync(path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      runId,
+      'artifacts.json',
+    )), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput revalidates the strict run workspace binding before capture', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const executionRoot = realpathSync(repo.root);
+    const created = await manager.manager.createWriterWorktree({
+      runId: 'run-capture-workspace-binding',
+      nodeId: 'node-a',
+      baseSha: repo.baseSha,
+      executionRoot,
+      executionBranch: 'main',
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+      grantVersion: 1,
+    });
+    assert.equal(created.ok, true, created.message);
+    assert.equal(created.worktree.baseSha, repo.baseSha);
+    assert.equal(created.worktree.executionRoot, executionRoot);
+    assert.equal(created.worktree.executionBranch, 'main');
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId: 'run-capture-workspace-binding',
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    const captureManager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority: store.captureVerifier,
+    });
+    await store.transact('run-capture-workspace-binding', {}, (state) => {
+      state.run.executionRoot = path.join(repo.root, 'different-execution-root');
+      return { state, events: [{ type: 'fixture_execution_root_moved' }] };
+    });
+    writeFileSync(path.join(created.worktree.path, 'src', 'a', 'workspace.txt'), 'workspace\n');
+
+    const captured = await captureManager.manager.captureTurnOutput({
+      capability: capabilities['node-a'],
+    });
+
+    assert.equal(captured.ok, false);
+    assert.equal(captured.code, 'stale_turn');
+    assert.equal(existsSync(path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      'run-capture-workspace-binding',
+      'artifacts.json',
+    )), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput authorization rejection leaves the formal Git object database unchanged', async () => {
+  const repo = createRepository();
+  try {
+    const runId = 'run-capture-quarantine-reject';
+    const { workspace } = createRegisteredCaptureWriter({ repo, runId });
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    const manager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority: store.captureVerifier,
+    });
+    const objects = () => new Set(
+      git(repo.root, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+        .split('\n')
+        .filter(Boolean),
+    );
+    const before = objects();
+    writeFileSync(path.join(workspace, 'src', 'b', 'rejected.txt'), 'quarantine me\n');
+    const rejected = await manager.manager.captureTurnOutput({ capability: capabilities['node-a'] });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.code, 'user_constraint_violation');
+    assert.deepEqual(objects(), before);
+    assert.equal(existsSync(path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      runId,
+      'artifacts.json',
+    )), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput rejects non-regular modes found by final NUL tree validation', async () => {
+  const repo = createRepository();
+  try {
+    symlinkSync('README.md', path.join(repo.root, 'src', 'a', 'baseline-link'));
+    git(repo.root, 'add', 'src/a/baseline-link');
+    git(repo.root, 'commit', '-m', 'baseline symlink');
+    repo.baseSha = git(repo.root, 'rev-parse', 'HEAD');
+    const runId = 'run-capture-final-tree-mode';
+    const { workspace } = createRegisteredCaptureWriter({ repo, runId });
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    const manager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority: store.captureVerifier,
+    });
+    writeFileSync(path.join(workspace, 'src', 'a', 'regular.txt'), 'regular\n');
+    const captured = await manager.manager.captureTurnOutput({ capability: capabilities['node-a'] });
+    assert.equal(captured.ok, false);
+    assert.equal(captured.code, 'invalid_git_tree_entry');
+    assert.equal(existsSync(path.join(repo.root, '.relay', 'collab', runId, 'artifacts.json')), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput rejects a baseline gitlink before formal object publication', async () => {
+  const repo = createRepository();
+  try {
+    git(
+      repo.root,
+      'update-index',
+      '--add',
+      '--cacheinfo',
+      `160000,${repo.baseSha},vendor-submodule`,
+    );
+    git(repo.root, 'commit', '-m', 'baseline gitlink');
+    repo.baseSha = git(repo.root, 'rev-parse', 'HEAD');
+    const runId = 'run-capture-gitlink';
+    const { workspace } = createRegisteredCaptureWriter({ repo, runId });
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    const manager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority: store.captureVerifier,
+    });
+    const objects = () => new Set(
+      git(repo.root, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+        .split('\n')
+        .filter(Boolean),
+    );
+    const before = objects();
+    writeFileSync(path.join(workspace, 'src', 'a', 'regular.txt'), 'regular\n');
+
+    const captured = await manager.manager.captureTurnOutput({
+      capability: capabilities['node-a'],
+    });
+
+    assert.equal(captured.ok, false);
+    assert.equal(captured.code, 'invalid_git_tree_entry');
+    assert.deepEqual(objects(), before);
+    assert.equal(existsSync(path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      runId,
+      'artifacts.json',
+    )), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput pins independent writer trees without touching writer indexes', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const common = {
+      runId: 'run-capture-tree',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+      grantVersion: 1,
+    };
+    const first = await manager.manager.createWriterWorktree({
+      ...common,
+      nodeId: 'node-a',
+      writeScope: ['src/a/**'],
+    });
+    const second = await manager.manager.createWriterWorktree({
+      ...common,
+      nodeId: 'node-b',
+      writeScope: ['src/b/**'],
+    });
+    assert.equal(first.ok, true, first.message);
+    assert.equal(second.ok, true, second.message);
+
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId: common.runId,
+      writers: [
+        { nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' },
+        { nodeId: 'node-b', turnId: 'turn-b', resultId: 'result-b' },
+      ],
+    });
+    const captureManager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority: store.captureVerifier,
+    });
+
+    writeFileSync(path.join(first.worktree.path, 'src', 'a', 'captured.txt'), 'writer-a\n');
+    writeFileSync(path.join(second.worktree.path, 'src', 'b', 'captured.txt'), 'writer-b\n');
+    const indexPaths = [first, second].map(({ worktree }) =>
+      path.resolve(
+        worktree.path,
+        git(worktree.path, 'rev-parse', '--git-path', 'index'),
+      ));
+    const indexesBefore = indexPaths.map((indexPath) => sha256(readFileSync(indexPath)));
+
+    const [capturedA, capturedB] = await Promise.all([
+      captureManager.manager.captureTurnOutput({ capability: capabilities['node-a'] }),
+      captureManager.manager.captureTurnOutput({ capability: capabilities['node-b'] }),
+    ]);
+    assert.equal(capturedA.ok, true, capturedA.message);
+    assert.equal(capturedB.ok, true, capturedB.message);
+    assert.match(capturedA.resolvedTree, /^[0-9a-f]{40}$/);
+    assert.match(capturedB.resolvedTree, /^[0-9a-f]{40}$/);
+    assert.notEqual(capturedA.resolvedTree, capturedB.resolvedTree);
+    assert.equal(capturedA.artifact.ref.kind, 'git_tree');
+    assert.equal(capturedB.artifact.ref.kind, 'git_tree');
+    assert.equal(capturedA.artifact.turnId, 'turn-a');
+    assert.equal(capturedB.artifact.turnId, 'turn-b');
+    assert.equal(
+      git(repo.root, 'show', `${capturedA.resolvedTree}:src/a/captured.txt`),
+      'writer-a',
+    );
+    assert.equal(
+      git(repo.root, 'show', `${capturedB.resolvedTree}:src/b/captured.txt`),
+      'writer-b',
+    );
+    assert.deepEqual(
+      indexPaths.map((indexPath) => sha256(readFileSync(indexPath))),
+      indexesBefore,
+    );
+    assert.equal(git(first.worktree.path, 'diff', '--cached', '--name-only'), '');
+    assert.equal(git(second.worktree.path, 'diff', '--cached', '--name-only'), '');
+
+    const [verifiedA, verifiedB] = await Promise.all([
+      manager.manager.verifyArtifact({
+        runId: common.runId,
+        artifactId: capturedA.artifact.artifactId,
+      }),
+      manager.manager.verifyArtifact({
+        runId: common.runId,
+        artifactId: capturedB.artifact.artifactId,
+      }),
+    ]);
+    assert.equal(verifiedA.ok, true, verifiedA.message);
+    assert.equal(verifiedB.ok, true, verifiedB.message);
+    assert.equal(
+      verifiedA.resolvedTree,
+      git(
+        repo.root,
+        'rev-parse',
+        `${capturedA.artifact.ref.durableRef}^{tree}`,
+      ),
+    );
+    assert.equal(
+      verifiedB.resolvedTree,
+      git(
+        repo.root,
+        'rev-parse',
+        `${capturedB.artifact.ref.durableRef}^{tree}`,
+      ),
+    );
+
+    git(
+      repo.root,
+      'update-ref',
+      capturedA.artifact.ref.durableRef,
+      git(repo.root, 'rev-parse', `${repo.baseSha}^{tree}`),
+    );
+    const tamperedTree = await manager.manager.verifyArtifact({
+      runId: common.runId,
+      artifactId: capturedA.artifact.artifactId,
+    });
+    assert.equal(tamperedTree.ok, false);
+    assert.equal(tamperedTree.code, 'artifact_tree_mismatch');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput makes retries idempotent and rejects reuse by another turn', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const request = {
+    runId: 'run-capture-turn',
+    nodeId: 'node-a',
+    grantVersion: 1,
+  };
+  try {
+    const created = await manager.manager.createWriterWorktree({
+      ...request,
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+    });
+    assert.equal(created.ok, true, created.message);
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId: request.runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    const captureManager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority: store.captureVerifier,
+    });
+    const output = path.join(created.worktree.path, 'src', 'a', 'turn.txt');
+    writeFileSync(output, 'turn-a\n');
+
+    const first = await captureManager.manager.captureTurnOutput({ capability: capabilities['node-a'] });
+    assert.equal(first.ok, true, first.message);
+    const retried = await captureManager.manager.captureTurnOutput({ capability: capabilities['node-a'] });
+    assert.equal(retried.ok, true, retried.message);
+    assert.equal(retried.replayed, true);
+    assert.equal(retried.artifactId, first.artifactId);
+
+    git(repo.root, 'update-ref', '-d', first.artifact.ref.durableRef);
+    const repinned = await captureManager.manager.captureTurnOutput({ capability: capabilities['node-a'] });
+    assert.equal(repinned.ok, true, repinned.message);
+    const verified = await manager.manager.verifyArtifact({
+      runId: request.runId,
+      artifactId: first.artifactId,
+    });
+    assert.equal(verified.ok, true, verified.message);
+    assert.equal(verified.resolvedTree, first.resolvedTree);
+
+    let capabilityB;
+    await store.transact(request.runId, {}, (state) => {
+      state.run.turns[0].status = 'superseded';
+      state.run.results[0].status = 'invalidated';
+      state.run.nodes[0].attempt = 2;
+      const inputSnapshot = {
+        planRevision: 1,
+        nodeRevision: 1,
+        grantVersion: 1,
+        dependencyVersions: [],
+        messageIds: [],
+      };
+      state.run.turns.push({
+        turnId: 'turn-b',
+        nodeId: 'node-a',
+        nodeRevision: 1,
+        participantId: 'node-a-participant',
+        attempt: 2,
+        inputSnapshot,
+        resultId: 'result-b',
+        status: 'capturing',
+      });
+      state.run.results.push({
+        resultId: 'result-b',
+        runId: request.runId,
+        nodeId: 'node-a',
+        nodeRevision: 1,
+        participantId: 'node-a-participant',
+        attempt: 2,
+        turnId: 'turn-b',
+        inputSnapshot,
+        status: 'capturing',
+      });
+      capabilityB = store.mintTurnCaptureCapability(state, 'turn-b');
+      return { state, events: [] };
+    });
+    const otherTurn = await captureManager.manager.captureTurnOutput({ capability: capabilityB });
+    assert.equal(otherTurn.ok, false);
+    assert.equal(otherTurn.code, 'turn_output_reused');
+    const artifactsPath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      request.runId,
+      'artifacts.json',
+    );
+    assert.equal(JSON.parse(readFileSync(artifactsPath, 'utf8')).artifacts.length, 1);
+
+    writeFileSync(output, 'turn-b\n');
+    const advanced = await captureManager.manager.captureTurnOutput({ capability: capabilityB });
+    assert.equal(advanced.ok, true, advanced.message);
+    assert.notEqual(advanced.artifactId, first.artifactId);
+    assert.equal(advanced.artifact.turnId, 'turn-b');
+    assert.equal(advanced.changedPaths.includes('src/a/turn.txt'), true);
+    assert.equal(JSON.parse(readFileSync(artifactsPath, 'utf8')).artifacts.length, 2);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput recovers a durable ref intent after the artifact registry is lost', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  try {
+    const runId = 'run-capture-ref-recovery';
+    const { workspace } = createRegisteredCaptureWriter({ repo, runId });
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    const manager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority: store.captureVerifier,
+    });
+    writeFileSync(path.join(workspace, 'src', 'a', 'recover.txt'), 'recover me\n');
+    const first = await manager.manager.captureTurnOutput({
+      capability: capabilities['node-a'],
+    });
+    assert.equal(first.ok, true, first.message);
+    assert.equal(first.recoveredFromRef, false);
+    const artifactsPath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      runId,
+      'artifacts.json',
+    );
+    const durableRef = first.artifact.ref.durableRef;
+    const durableTree = git(repo.root, 'rev-parse', durableRef);
+    rmSync(artifactsPath);
+
+    const recovered = await manager.manager.captureTurnOutput({
+      capability: capabilities['node-a'],
+    });
+
+    assert.equal(recovered.ok, true, recovered.message);
+    assert.equal(recovered.recoveredFromRef, true);
+    assert.equal(recovered.artifactId, first.artifactId);
+    assert.equal(git(repo.root, 'rev-parse', durableRef), durableTree);
+    const restored = JSON.parse(readFileSync(artifactsPath, 'utf8'));
+    assert.equal(restored.artifacts.length, 1);
+    assert.equal(restored.artifacts[0].artifactId, first.artifactId);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput preserves a conflicting durable ref without registering the artifact', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  try {
+    const runId = 'run-capture-ref-conflict';
+    const { workspace } = createRegisteredCaptureWriter({ repo, runId });
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    const manager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority: store.captureVerifier,
+    });
+    writeFileSync(path.join(workspace, 'src', 'a', 'conflict.txt'), 'conflict\n');
+    const first = await manager.manager.captureTurnOutput({
+      capability: capabilities['node-a'],
+    });
+    assert.equal(first.ok, true, first.message);
+    const artifactsPath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      runId,
+      'artifacts.json',
+    );
+    rmSync(artifactsPath);
+    const conflictingTree = git(repo.root, 'rev-parse', `${repo.baseSha}^{tree}`);
+    git(repo.root, 'update-ref', first.artifact.ref.durableRef, conflictingTree);
+
+    const conflicted = await manager.manager.captureTurnOutput({
+      capability: capabilities['node-a'],
+    });
+
+    assert.equal(conflicted.ok, false);
+    assert.equal(conflicted.code, 'artifact_ref_conflict');
+    assert.equal(
+      git(repo.root, 'rev-parse', first.artifact.ref.durableRef),
+      conflictingTree,
+    );
+    assert.equal(existsSync(artifactsPath), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput quarantines ignored hardlinked oversized and foreign-owned outputs', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  try {
+    writeFileSync(path.join(repo.root, '.gitignore'), 'src/a/ignored.txt\n');
+    git(repo.root, 'add', '.gitignore');
+    git(repo.root, 'commit', '-m', 'ignore writer scratch output');
+    repo.baseSha = git(repo.root, 'rev-parse', 'HEAD');
+    const runId = 'run-capture-quarantine-bounds';
+    const { workspace } = createRegisteredCaptureWriter({ repo, runId });
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    const manager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority: store.captureVerifier,
+    });
+    const objects = () => new Set(
+      git(repo.root, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+        .split('\n')
+        .filter(Boolean),
+    );
+    const before = objects();
+
+    const ignoredPath = path.join(workspace, 'src', 'a', 'ignored.txt');
+    writeFileSync(ignoredPath, 'ignored\n');
+    const ignored = await manager.manager.captureTurnOutput({
+      capability: capabilities['node-a'],
+    });
+    assert.equal(ignored.ok, false);
+    assert.equal(ignored.code, 'ignored_output');
+    rmSync(ignoredPath);
+
+    const outsideHardlink = path.join(repo.root, 'outside-hardlink');
+    const hardlinkPath = path.join(workspace, 'src', 'a', 'hard.txt');
+    writeFileSync(outsideHardlink, 'hardlink\n');
+    linkSync(outsideHardlink, hardlinkPath);
+    const hardlink = await manager.manager.captureTurnOutput({
+      capability: capabilities['node-a'],
+    });
+    assert.equal(hardlink.ok, false);
+    assert.equal(hardlink.code, 'hardlink_target');
+    rmSync(hardlinkPath);
+    rmSync(outsideHardlink);
+
+    const oversizedPath = path.join(workspace, 'src', 'a', 'oversized.txt');
+    writeFileSync(oversizedPath, 'x');
+    truncateSync(oversizedPath, (16 * 1024 * 1024) + 1);
+    const oversized = await manager.manager.captureTurnOutput({
+      capability: capabilities['node-a'],
+    });
+    assert.equal(oversized.ok, false);
+    assert.equal(oversized.code, 'capture_file_too_large');
+    rmSync(oversizedPath);
+
+    const worktreesPath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      runId,
+      'worktrees.json',
+    );
+    const worktrees = JSON.parse(readFileSync(worktreesPath, 'utf8'));
+    worktrees.worktrees[0].executionBranch = 'foreign-branch';
+    writeFileSync(worktreesPath, `${JSON.stringify(worktrees, null, 2)}\n`);
+    writeFileSync(path.join(workspace, 'src', 'a', 'owned.txt'), 'owned\n');
+    const foreignOwned = await manager.manager.captureTurnOutput({
+      capability: capabilities['node-a'],
+    });
+    assert.equal(foreignOwned.ok, false);
+    assert.equal(foreignOwned.code, 'workspace_binding_changed');
+
+    assert.deepEqual(objects(), before);
+    assert.equal(existsSync(path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      runId,
+      'artifacts.json',
+    )), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('captureTurnOutput publishes nothing for unauthorized, linked, incomplete, or stale turns', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const common = {
+    runId: 'run-capture-reject',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    inputRefs: [],
+    dependencies: [],
+    environment: { node: process.version },
+    gitInputs: [],
+    grantVersion: 1,
+  };
+  const artifactsPath = path.join(
+    repo.root,
+    '.relay',
+    'collab',
+    common.runId,
+    'artifacts.json',
+  );
+  try {
+    const first = await manager.manager.createWriterWorktree({
+      ...common,
+      nodeId: 'node-a',
+      writeScope: ['src/a/**'],
+    });
+    const second = await manager.manager.createWriterWorktree({
+      ...common,
+      nodeId: 'node-b',
+      writeScope: ['src/b/**'],
+    });
+    assert.equal(first.ok, true, first.message);
+    assert.equal(second.ok, true, second.message);
+
+    const { store, capabilities } = await createCaptureLedger({
+      repo,
+      runId: common.runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-capture', resultId: 'result-capture' }],
+    });
+    const captureManager = createCollabWorktreeManager({
+      controlRoot: repo.root,
+      captureAuthority: store.captureVerifier,
+    });
+
+    writeFileSync(path.join(first.worktree.path, 'src', 'b', 'escape.txt'), 'outside scope\n');
+    const outsideScope = await captureManager.manager.captureTurnOutput({ capability: capabilities['node-a'] });
+    assert.equal(outsideScope.ok, false);
+    assert.equal(outsideScope.code, 'user_constraint_violation');
+    rmSync(path.join(first.worktree.path, 'src', 'b', 'escape.txt'));
+
+    symlinkSync(
+      second.worktree.path,
+      path.join(first.worktree.path, 'src', 'a', 'node-b'),
+      'dir',
+    );
+    const otherNode = await captureManager.manager.captureTurnOutput({ capability: capabilities['node-a'] });
+    assert.equal(otherNode.ok, false);
+    assert.equal(otherNode.code, 'symlink_escape');
+    rmSync(path.join(first.worktree.path, 'src', 'a', 'node-b'));
+
+    writeFileSync(path.join(first.worktree.path, 'src', 'a', '.env'), 'TOKEN=capture\n');
+    const protectedPath = await captureManager.manager.captureTurnOutput({ capability: capabilities['node-a'] });
+    assert.equal(protectedPath.ok, false);
+    assert.equal(protectedPath.code, 'protected_path');
+    rmSync(path.join(first.worktree.path, 'src', 'a', '.env'));
+    assert.equal(existsSync(artifactsPath), false);
+    assert.equal(
+      git(repo.root, 'for-each-ref', '--format=%(refname)', `refs/relay/collab/${common.runId}`),
+      '',
+    );
+
+    writeFileSync(path.join(first.worktree.path, 'src', 'a', 'allowed.txt'), 'allowed\n');
+    git(first.worktree.path, 'add', 'src/a/allowed.txt');
+    git(first.worktree.path, 'commit', '-m', 'tampered writer Git metadata');
+    const movedBaseline = await captureManager.manager.captureTurnOutput({ capability: capabilities['node-a'] });
+    assert.equal(movedBaseline.ok, false);
+    assert.equal(movedBaseline.code, 'worktree_state_mismatch');
+    assert.equal(existsSync(artifactsPath), false);
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }

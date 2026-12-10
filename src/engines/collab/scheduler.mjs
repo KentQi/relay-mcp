@@ -456,9 +456,10 @@ export class CollabScheduler {
     this.now = now;
     this.authorizeDispatch = authorizeDispatch;
     this.invokeInitiatorAction = invokeInitiatorAction;
+    this.worktreeManager = worktreeManager || runtime?.worktreeManager || null;
     this.runtime = runtime || new CollabRuntime({
       controlRoot: store.controlRoot || null,
-      worktreeManager,
+      worktreeManager: this.worktreeManager,
       now,
     });
     this.runnerId = `scheduler-${randomUUID()}`;
@@ -731,6 +732,17 @@ export class CollabScheduler {
     const validated = validateCollabRequest(request, contextFor(recovered.state, identity));
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const normalized = validated.details.request;
+    if (
+      recovered.state.run.mode === 'worktree'
+      && normalized.outcome === 'propose'
+    ) {
+      return rejected(
+        'report',
+        'capture_required',
+        'worktree proposals must be captured by the production scheduler before acceptance',
+        normalized.requestId || null,
+      );
+    }
     const idempotencyKey = validated.details.idempotencyKey;
     const persistence = this.store.transact(
       request.runId,
@@ -2379,6 +2391,237 @@ export class CollabScheduler {
     });
   }
 
+  async #stageCapturedResult(runId, prepared, adapterResult, session) {
+    let staged = null;
+    await this.store.transact(runId, {}, (state) => {
+      const run = state.run;
+      const scheduler = ensureSchedulerState(run);
+      const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
+      const node = nodeOf(run, prepared.node.nodeId);
+      const identity = turn ? identityFor(run, turn.participantId) : null;
+      if (
+        run.mode !== 'worktree'
+        || turn?.status !== 'active'
+        || turn.purpose === 'initiator'
+        || turn.nodeId !== prepared.node.nodeId
+        || turn.attempt !== prepared.turn.attempt
+        || turn.nodeRevision !== prepared.turn.nodeRevision
+        || turn.inputSnapshot?.planRevision !== run.planRevision
+        || participantIdOf(identity) !== turn.participantId
+        || node?.nodeRevision !== turn.nodeRevision
+      ) {
+        throw Object.assign(
+          new Error('worktree proposal no longer matches the active ledger turn'),
+          { code: COLLAB_ERROR_CODES.STALE_TURN },
+        );
+      }
+      const send = Object.hasOwn(adapterResult, 'relayMessage')
+        ? workerMessage(state, identity, turn, adapterResult.relayMessage)
+        : null;
+      if (send && send.status !== COLLAB_STATUSES.VALIDATED) {
+        throw Object.assign(new Error(send.error?.message || send.code), {
+          code: 'relay_message_invalid',
+        });
+      }
+      const resultId = `result-${randomUUID()}`;
+      const result = {
+        resultId,
+        runId,
+        nodeId: turn.nodeId,
+        nodeRevision: turn.nodeRevision,
+        participantId: turn.participantId,
+        attempt: turn.attempt,
+        turnId: turn.turnId,
+        inputSnapshot: clone(turn.inputSnapshot),
+        body: clone(adapterResult?.body ?? null),
+        ...(send ? { relayMessage: send.details.request } : {}),
+        officialResult: {
+          adapterStatus: adapterResult?.status || null,
+          callRef: adapterResult?.callRef || null,
+          adapterEvidence: clone(adapterResult?.evidence || null),
+        },
+        status: 'capturing',
+        stagedAt: new Date(this.now()).toISOString(),
+      };
+      run.results.push(result);
+      turn.callRef = result.officialResult.callRef;
+      turn.adapterStatus = result.officialResult.adapterStatus;
+      turn.adapterEvidence = clone(result.officialResult.adapterEvidence);
+      turn.status = 'capturing';
+      turn.resultId = resultId;
+      turn.captureStartedAt = result.stagedAt;
+      if (node) {
+        node.status = 'capturing';
+        node.wait = null;
+      }
+      const facts = this.store.turnCaptureFacts(state, turn.turnId);
+      staged = {
+        capability: this.store.mintTurnCaptureCapability(state, turn.turnId),
+        facts,
+        resultId,
+      };
+      scheduler.noProgressSince = null;
+      scheduler.sessionHandles[prepared.sessionKey] = this.runtime.sessionRecord(session);
+      return {
+        state,
+        events: [{
+          type: 'turn_capture_staged',
+          turnId: turn.turnId,
+          resultId,
+        }],
+      };
+    });
+    return staged;
+  }
+
+  async #acceptCapturedResult(runId, prepared, captureReceipt) {
+    const artifact = captureReceipt?.artifact;
+    if (!artifact?.artifactId || !artifact.ref) {
+      throw Object.assign(
+        new Error('durable capture did not return a registered artifact'),
+        { code: 'capture_artifact_missing' },
+      );
+    }
+    const idempotencyKey = `adapter-report-${prepared.turn.turnId}`;
+    return this.store.transact(runId, {
+      idempotencyKey,
+      requestDigest: requestDigest({
+        root: prepared.controlRoot,
+        action: 'report',
+        runId,
+        nodeId: prepared.node.nodeId,
+        attempt: prepared.turn.attempt,
+        turnId: prepared.turn.turnId,
+        outcome: 'propose',
+        requestId: idempotencyKey,
+        artifactId: artifact.artifactId,
+      }),
+    }, (state) => {
+      const run = state.run;
+      const scheduler = ensureSchedulerState(run);
+      const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
+      const node = nodeOf(run, prepared.node.nodeId);
+      const result = run.results.find((item) => item.resultId === turn?.resultId);
+      const facts = this.store.assertTurnCaptureCurrent(state, captureReceipt.facts);
+      if (
+        turn?.status !== 'capturing'
+        || result?.status !== 'capturing'
+        || artifact.runId !== run.runId
+        || artifact.nodeId !== turn.nodeId
+        || artifact.turnId !== turn.turnId
+        || artifact.ref.kind !== 'git_tree'
+        || artifact.ref.source !== 'output'
+        || artifact.ref.resultId !== result.resultId
+        || artifact.ref.resultDigest !== facts.resultDigest
+        || artifact.ref.baseSha !== facts.baseSha
+        || artifact.ref.executionRoot !== facts.executionRoot
+        || artifact.ref.executionBranch !== facts.executionBranch
+      ) {
+        throw Object.assign(
+          new Error('durable capture artifact no longer matches the current ledger turn'),
+          { code: COLLAB_ERROR_CODES.STALE_TURN },
+        );
+      }
+      const executedMessageIds = new Set(turn.inputSnapshot?.messageIds || []);
+      for (const message of run.messages || []) {
+        if (executedMessageIds.has(message.messageId) && !message.processedByTurn) {
+          message.processedByTurn = turn.turnId;
+          message.processedAt = new Date(this.now()).toISOString();
+        }
+      }
+      releaseTurnSlot(run, turn);
+      turn.status = 'completed';
+      turn.finishedAt = new Date(this.now()).toISOString();
+      turn.artifactId = artifact.artifactId;
+      node.status = 'completed';
+      node.wait = null;
+      node.wakePending = false;
+      scheduler.noProgressSince = null;
+      result.status = 'accepted';
+      result.acceptedAt = new Date(this.now()).toISOString();
+      result.artifactId = artifact.artifactId;
+      result.artifactDigest = artifact.sha256;
+      result.artifactIds = [artifact.artifactId];
+      const events = [];
+      if (result.relayMessage) {
+        const message = enqueueMessage(state, result.relayMessage, turn.participantId, this.now(), turn.turnId);
+        turn.outgoingMessageId = message.messageId;
+        events.push({
+          type: 'message_enqueued', messageId: message.messageId,
+          recipient: message.recipient, seq: message.seq,
+        });
+      }
+      const delivery = appendInbox(state, {
+        kind: 'turn_result',
+        sender: turn.participantId,
+        recipient: run.initiatorId,
+        resultId: result.resultId,
+        body: '',
+      });
+      result.resultMessageId = delivery.messageId;
+      return {
+        state,
+        events: [...events, {
+          type: 'turn_outcome_accepted',
+          turnId: turn.turnId,
+          outcome: 'propose',
+          artifactId: artifact.artifactId,
+        }],
+        receipt: completed('report', idempotencyKey, {
+          accepted: true,
+          outcome: 'propose',
+          resultId: result.resultId,
+          turnId: turn.turnId,
+          artifactId: artifact.artifactId,
+        }),
+      };
+    });
+  }
+
+  async #markCaptureFailure(runId, prepared, captureFailure) {
+    let blocked = null;
+    await this.store.transact(runId, {}, (state) => {
+      const run = state.run;
+      const scheduler = ensureSchedulerState(run);
+      const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
+      const node = nodeOf(run, prepared.node.nodeId);
+      const result = run.results.find((item) => item.turnId === prepared.turn.turnId);
+      if (turn) {
+        releaseTurnSlot(run, turn);
+        turn.status = 'failed';
+        turn.failure = {
+          code: captureFailure?.code || 'capture_failed',
+          message: captureFailure?.message || 'durable capture failed',
+        };
+      }
+      if (node) node.status = 'blocked';
+      if (result) {
+        result.status = 'failed';
+        result.failure = clone(turn?.failure || null);
+      }
+      blocked = setBlocked(
+        run,
+        'capture_failed',
+        captureFailure?.message || 'durable capture failed',
+        {
+          failureCode: captureFailure?.code || 'capture_failed',
+          continueCondition: 'repair the registered workspace or capture boundary, then resume the node',
+          now: this.now(),
+        },
+      );
+      scheduler.blocked = clone(blocked);
+      return {
+        state,
+        events: [{
+          type: 'turn_capture_failed',
+          turnId: turn?.turnId || prepared.turn.turnId,
+          code: captureFailure?.code || 'capture_failed',
+        }],
+      };
+    });
+    return blockedResult(blocked);
+  }
+
   async #markEffectUnknown(runId, prepared, error, returned = null) {
     const callRef = error?.callRef || returned?.callRef || null;
     const message = error?.message || 'adapter returned an unknown side-effect state';
@@ -2609,12 +2852,14 @@ export class CollabScheduler {
   async #guardDispatch(runId, prepared) {
     const recovered = await this.store.recover(runId);
     const run = recovered.state.run;
+    let rootBinding = null;
     if (run.mode === 'worktree') {
-      await assertRootBindingCurrent({
+      const current = await assertRootBindingCurrent({
         controlRoot: run.controlRoot,
         runId,
         task: run.task,
       });
+      rootBinding = current.binding;
     }
     const participant = participantOf(run, prepared.node.participantId);
     const node = nodeOf(run, prepared.node.nodeId);
@@ -2644,7 +2889,25 @@ export class CollabScheduler {
         throw error;
       }
     }
-    return { run, state: recovered.state, adapterSelection: selection };
+    if (rootBinding) {
+      const bound = await this.store.transact(runId, {}, (state) => {
+        state.run.baseSha = rootBinding.baseSha;
+        state.run.executionRoot = rootBinding.executionRoot;
+        state.run.executionBranch = rootBinding.executionBranch;
+        state.run.expectedHead ||= rootBinding.baseSha;
+        return {
+          state,
+          events: [{ type: 'workspace_binding_applied' }],
+        };
+      });
+      return {
+        run: clone(bound.run),
+        state: bound,
+        adapterSelection: selection,
+        rootBinding: clone(rootBinding),
+      };
+    }
+    return { run, state: recovered.state, adapterSelection: selection, rootBinding };
   }
 
   async #blockAdapterUnavailable(runId, nodeId, participant, failure) {
@@ -3027,15 +3290,69 @@ export class CollabScheduler {
       });
       return null;
     }
+    const outcome = adapterResult?.outcome || 'propose';
+    const body = adapterResult?.body;
+    const hasRelayMessage = prepared.node.title
+      && adapterResult?.evidence?.turn?.turnId === prepared.turn.turnId
+      && Object.hasOwn(body || {}, 'relayMessage');
+    const reply = hasRelayMessage
+      ? { ...adapterResult, body: body.result, relayMessage: body.relayMessage }
+      : adapterResult;
+    if (!prepared.managed && guardedRun.mode === 'worktree' && outcome === 'propose') {
+      if (
+        !this.worktreeManager
+        || typeof this.worktreeManager.captureTurnOutput !== 'function'
+        || typeof this.worktreeManager.verifyArtifact !== 'function'
+      ) {
+        await this.#markCaptureFailure(runId, prepared, {
+          code: 'worktree_manager_unavailable',
+          message: 'worktree proposal requires a production worktree manager with durable capture',
+        });
+        return null;
+      }
+      let staged;
+      try {
+        staged = await this.#stageCapturedResult(runId, prepared, reply, session);
+      } catch (error) {
+        await this.#markCaptureFailure(runId, prepared, {
+          code: error?.code || 'capture_stage_failed',
+          message: error?.message || String(error),
+        });
+        return null;
+      }
+      const captured = await this.worktreeManager.captureTurnOutput({
+        capability: staged.capability,
+      });
+      if (!captured?.ok) {
+        await this.#markCaptureFailure(runId, prepared, captured);
+        return null;
+      }
+      const verified = await this.worktreeManager.verifyArtifact({
+        runId,
+        artifactId: captured.artifactId,
+      });
+      if (!verified?.ok) {
+        await this.#markCaptureFailure(runId, prepared, verified);
+        return null;
+      }
+      try {
+        return await this.#acceptCapturedResult(runId, prepared, {
+          ...captured,
+          facts: staged.facts,
+          verified,
+        });
+      } catch (error) {
+        await this.#markCaptureFailure(runId, prepared, {
+          code: error?.code || 'capture_acceptance_failed',
+          message: error?.message || String(error),
+        });
+        return null;
+      }
+    }
     try {
       if (prepared.managed) {
         return await this.#recordInitiatorReply(runId, prepared, adapterResult, session);
       }
-      const outcome = adapterResult?.outcome || 'propose';
-      const body = adapterResult?.body;
-      const hasRelayMessage = prepared.node.title
-        && adapterResult?.evidence?.turn?.turnId === prepared.turn.turnId
-        && Object.hasOwn(body || {}, 'relayMessage');
       const current = await this.store.recover(runId);
       const currentTurn = current.state.run.turns.find(
         (turn) => turn.turnId === prepared.turn.turnId,
@@ -3055,8 +3372,8 @@ export class CollabScheduler {
       }, {
         adapterResult: {
           callRef: adapterResult?.callRef || null,
-          body: (hasRelayMessage ? body.result : body) ?? null,
-          ...(hasRelayMessage ? { relayMessage: body.relayMessage } : {}),
+          body: reply?.body ?? null,
+          ...(hasRelayMessage ? { relayMessage: reply.relayMessage } : {}),
           waitingOn: adapterResult?.waitingOn || [],
           adapterStatus: adapterResult?.status || null,
           adapterEvidence: adapterResult?.evidence || null,

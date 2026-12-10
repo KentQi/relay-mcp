@@ -735,6 +735,9 @@ test('managed_binding_guards_legacy_writers_even_when_coordinator_is_offline', a
     assert.match(generation, /^claim:/);
     assert.notEqual(generation, `claim:${lock.token}`);
     await ensureBindingLedger(root);
+    const executionRoot = path.join(root, '.relay', 'worktrees', 'T900');
+    await mkdir(executionRoot, { recursive: true });
+    await execFile('git', ['init', '-q', '-b', 'relay/T900', executionRoot]);
 
     await assert.rejects(
       publishRootBinding({
@@ -743,7 +746,8 @@ test('managed_binding_guards_legacy_writers_even_when_coordinator_is_offline', a
         mode: 'worktree',
         task: 'T900',
         initiatorId: 'initiator-1',
-        executionRoot: path.join(root, '.relay', 'worktrees', 'T900'),
+        executionRoot,
+        executionBranch: 'relay/T900',
         baseSha: 'a'.repeat(40),
         claimGeneration: 'claim:wrong-generation',
       }),
@@ -756,7 +760,8 @@ test('managed_binding_guards_legacy_writers_even_when_coordinator_is_offline', a
       mode: 'worktree',
       task: 'T900',
       initiatorId: 'initiator-1',
-      executionRoot: path.join(root, '.relay', 'worktrees', 'T900'),
+      executionRoot,
+      executionBranch: 'relay/T900',
       baseSha: 'a'.repeat(40),
       claimGeneration: generation,
     });
@@ -774,7 +779,8 @@ test('managed_binding_guards_legacy_writers_even_when_coordinator_is_offline', a
         mode: 'worktree',
         task: 'T900',
         initiatorId: 'initiator-2',
-        executionRoot: path.join(root, '.relay', 'worktrees', 'T900'),
+        executionRoot,
+        executionBranch: 'relay/T900',
         baseSha: 'a'.repeat(40),
         claimGeneration: generation,
       }),
