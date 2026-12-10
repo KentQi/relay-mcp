@@ -140,7 +140,15 @@ export const createSyntheticAdapter = ({
     },
     async cancelTurn(turn) {
       events.push({ type: 'cancelTurn', callRef: turn.callRef || null });
-      return { status: 'terminated', callRef: turn.callRef || null };
+      return {
+        ok: true,
+        status: 'terminated',
+        callRef: turn.callRef || null,
+        termination: {
+          exited: true,
+          signal: 'SIGTERM',
+        },
+      };
     },
     async closeSession() {
       return { ok: true };

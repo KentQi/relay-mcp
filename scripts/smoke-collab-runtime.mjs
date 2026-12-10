@@ -693,6 +693,481 @@ test('runtime_rejects_adapter_turns_with_mismatched_turn_attempt_or_session_bind
   assert.equal(runtime.liveTurns.size, 0);
 });
 
+test('runtime_normalizes_official_reply_envelopes_without_losing_business_bodies', async () => {
+  const runtime = new CollabRuntime();
+  const input = {
+    runId: 'run-reply-envelope',
+    participantId: 'worker-a',
+    node: { nodeId: 'node-a' },
+    turnId: 'turn-reply-envelope',
+    turn: { attempt: 1 },
+  };
+  const runAdapter = async (adapterId, result) => {
+    const adapter = {
+      adapterId,
+      async startTurn() {
+        return {
+          ok: true,
+          status: 'completed',
+          turn: {
+            adapterId,
+            participantId: 'worker-a',
+            turnId: input.turnId,
+            attempt: 1,
+          },
+          result,
+        };
+      },
+    };
+    return runtime.startTurn(adapter, {
+      adapterId,
+      participantId: 'worker-a',
+    }, input);
+  };
+
+  const explicit = await runAdapter('controller-managed', {
+    outcome: 'propose',
+    body: { controllerBody: true },
+    waitingOn: [],
+  });
+  assert.equal(explicit.outcome, 'propose', JSON.stringify(explicit));
+  assert.deepEqual(explicit.body, { controllerBody: true });
+
+  const managedBody = await runAdapter('controller-managed', {
+    body: { preserved: true },
+  });
+  assert.deepEqual(managedBody.body, { preserved: true });
+
+  const arbitraryJson = await runAdapter('synthetic', {
+    text: '{"greeting":"hello"}',
+    stopReason: 'end_turn',
+  });
+  assert.deepEqual(arbitraryJson.body, { greeting: 'hello' });
+
+  const textBusiness = await runAdapter('kimi-code', {
+    text: 'plain business answer',
+    stopReason: 'end_turn',
+  });
+  assert.deepEqual(textBusiness.body, {
+    text: 'plain business answer',
+    stopReason: 'end_turn',
+  });
+
+  const claudeWrapped = await runAdapter('claude-code-permission-host', {
+    summary: {
+      outcome: 'propose',
+      body: { claudeBody: true },
+    },
+    permissionDenials: [{ tool_name: 'Read' }],
+    raw: { type: 'result' },
+  });
+  assert.equal(claudeWrapped.outcome, 'propose', JSON.stringify(claudeWrapped));
+  assert.deepEqual(claudeWrapped.body, { claudeBody: true });
+  assert.deepEqual(claudeWrapped.permissionDenials, [{ tool_name: 'Read' }]);
+});
+
+test('normalized_reply_body_reaches_dependent_authorized_inputs', async () => {
+  const runId = 'run-reply-dependent-body';
+  const fixture = await makeRuntimeRoot();
+  const participantA = {
+    participantId: 'worker-a',
+    adapterId: 'receipt-a',
+    role: 'worker',
+    writeScope: [],
+  };
+  const participantB = {
+    participantId: 'worker-b',
+    adapterId: 'receipt-b',
+    role: 'reviewer',
+    writeScope: [],
+  };
+  const constraints = {
+    version: 1,
+    participants: [participantA, participantB],
+    dependencies: [],
+    allowedModes: ['result'],
+    returnTo: 'managed',
+    acceptance: 'fixture acceptance',
+  };
+  const store = new CollabStore({ controlRoot: fixture.root });
+  const managerReceipt = await createCollabWorktreeManager({
+    controlRoot: fixture.root,
+  });
+  assert.equal(managerReceipt.ok, true, managerReceipt.message);
+  const adapter = (adapterId, startTurn) => ({
+    adapterId,
+    async getCapability() {
+      return {
+        adapterId,
+        version: 'fixture-1',
+        evidenceRef: `fixture://${adapterId}`,
+        verified: true,
+        operations: [
+          'probe',
+          'openSession',
+          'resumeSession',
+          'startTurn',
+          'readEvents',
+          'cancelTurn',
+          'closeSession',
+        ],
+      };
+    },
+    async probe() {
+      return this.getCapability();
+    },
+    async openSession(context) {
+      return {
+        adapterId,
+        participantId: context.participantId,
+        role: context.role,
+        cwd: context.cwd,
+        executionFence: context.executionFence,
+      };
+    },
+    async resumeSession(session) {
+      return session;
+    },
+    startTurn,
+    async readEvents() {
+      return { ok: true, status: 'events', events: [] };
+    },
+    async cancelTurn(turn) {
+      return {
+        ok: true,
+        status: 'terminated',
+        turn,
+        termination: { exited: true },
+      };
+    },
+    async closeSession() {
+      return { ok: true, status: 'closed' };
+    },
+  });
+  let dependentInputs = null;
+  const adapters = {
+    'worker-a': adapter('receipt-a', async (_session, input) => ({
+      ok: true,
+      status: 'completed',
+      turn: {
+        adapterId: 'receipt-a',
+        participantId: 'worker-a',
+        turnId: input.turnId,
+        attempt: input.turn.attempt,
+      },
+      result: {
+        text: '{"greeting":"hello"}',
+        stopReason: 'end_turn',
+      },
+    })),
+    'worker-b': adapter('receipt-b', async (_session, input) => {
+      dependentInputs = structuredClone(input.authorizedInputs);
+      return {
+        ok: true,
+        status: 'completed',
+        turn: {
+          adapterId: 'receipt-b',
+          participantId: 'worker-b',
+          turnId: input.turnId,
+          attempt: input.turn.attempt,
+        },
+        result: {
+          outcome: 'propose',
+          body: { reviewed: true },
+        },
+      };
+    }),
+  };
+  try {
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: fixture.root,
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        initiator: { id: 'initiator-1', kind: 'initiator' },
+        baseSha: fixture.head,
+        grantVersion: 1,
+        planRevision: 0,
+        currentCandidateId: null,
+        constraints,
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      sequence: 0,
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    const scheduler = new CollabScheduler({
+      store,
+      adapters,
+      worktreeManager: managerReceipt.manager,
+    });
+    const planned = await scheduler.plan({
+      root: fixture.root,
+      action: 'plan',
+      runId,
+      expectedPlanRevision: 0,
+      participants: [participantA, participantB],
+      nodes: [
+        {
+          nodeId: 'node-a',
+          participantId: 'worker-a',
+          role: 'worker',
+          nodeRevision: 1,
+          grantVersion: 1,
+          dependsOn: [],
+          inputRefs: [],
+          writeScope: [],
+        },
+        {
+          nodeId: 'node-b',
+          participantId: 'worker-b',
+          role: 'reviewer',
+          nodeRevision: 1,
+          grantVersion: 1,
+          dependsOn: ['node-a'],
+          inputRefs: [],
+          writeScope: [],
+        },
+      ],
+      requestId: 'plan-dependent-reply-body',
+    });
+    assert.equal(planned.status, 'completed', JSON.stringify(planned));
+    const completed = await scheduler.run(runId);
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+    assert.deepEqual(dependentInputs.results[0].body, { greeting: 'hello' });
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_requires_actual_probe_or_cancel_evidence_before_termination', () => {
+  const runtime = new CollabRuntime();
+  for (const method of ['normalizeProbe', 'normalizeCancel']) {
+    const bare = runtime[method]({
+      ok: true,
+      status: 'terminated',
+      callRef: 'call-bare-status',
+    });
+    assert.equal(bare.status, 'unknown', `${method}: ${JSON.stringify(bare)}`);
+
+    const bareNonReceipt = runtime[method]({
+      status: 'terminated',
+      callRef: 'call-bare-non-receipt',
+    });
+    assert.equal(
+      bareNonReceipt.status,
+      'unknown',
+      `${method}: ${JSON.stringify(bareNonReceipt)}`,
+    );
+
+    const exited = runtime[method]({
+      ok: true,
+      status: 'terminated',
+      turn: {
+        turnId: 'turn-current',
+        callRef: 'call-current',
+      },
+      termination: {
+        exited: true,
+        signal: 'SIGTERM',
+      },
+    });
+    assert.equal(exited.status, 'terminated', `${method}: ${JSON.stringify(exited)}`);
+    assert.equal(exited.termination.exited, true);
+
+    const exitedNonReceipt = runtime[method]({
+      status: 'terminated',
+      termination: {
+        exited: true,
+        signal: 'SIGTERM',
+      },
+    });
+    assert.equal(
+      exitedNonReceipt.status,
+      'terminated',
+      `${method}: ${JSON.stringify(exitedNonReceipt)}`,
+    );
+
+    const isolated = runtime[method]({
+      ok: true,
+      status: 'isolated',
+      evidence: {
+        workspaceRemoved: true,
+        processExited: true,
+      },
+    });
+    assert.equal(isolated.status, 'isolated', `${method}: ${JSON.stringify(isolated)}`);
+
+    const bareIsolation = runtime[method]({
+      ok: true,
+      status: 'isolated',
+      callRef: 'call-without-isolation-evidence',
+    });
+    assert.equal(
+      bareIsolation.status,
+      'unknown',
+      `${method}: ${JSON.stringify(bareIsolation)}`,
+    );
+  }
+});
+
+test('permission_continuation_rejects_missing_termination_stale_results_and_wrong_order', async () => {
+  const runId = 'run-permission-evidence-boundary';
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pendingSnapshot = await harness.scheduler.status(runId);
+    const approval = Object.values(pendingSnapshot.run.pendingApprovals || {})[0];
+    const turn = pendingSnapshot.run.turns[0];
+    assert.ok(approval);
+
+    const resultEvent = (turnId = turn.turnId) => ({
+      turnId,
+      type: 'result',
+      data: {
+        text: JSON.stringify({
+          outcome: 'propose',
+          body: { accepted: true },
+        }),
+      },
+    });
+    const terminationEvent = (turnId = turn.turnId) => ({
+      turnId,
+      type: 'termination',
+      data: {
+        completed: true,
+        reason: 'turn.completed',
+      },
+    });
+
+    for (const [label, response] of [
+      ['missing termination', {
+        ok: true,
+        status: 'resumed',
+        events: [resultEvent()],
+      }],
+      ['foreign result', {
+        ok: true,
+        status: 'resumed',
+        events: [resultEvent('turn-foreign'), terminationEvent()],
+        termination: { completed: true, reason: 'turn.completed' },
+      }],
+      ['foreign result payload', {
+        ok: true,
+        status: 'resumed',
+        events: [
+          {
+            ...resultEvent(),
+            data: {
+              ...resultEvent().data,
+              turnId: 'turn-foreign-payload',
+            },
+          },
+          terminationEvent(),
+        ],
+        termination: { completed: true, reason: 'turn.completed' },
+      }],
+      ['result after termination', {
+        ok: true,
+        status: 'resumed',
+        events: [terminationEvent(), resultEvent()],
+        termination: { completed: true, reason: 'turn.completed' },
+      }],
+    ]) {
+      const live = harness.scheduler.runtime.pendingPermissions.get(
+        `${runId}\0${approval.officialRequestId}`,
+      );
+      assert.ok(live);
+      live.adapter = {
+        adapterId: harness.adapter.adapterId,
+        async respondPermission() {
+          return response;
+        },
+      };
+      const allowed = await harness.scheduler.authorize({
+        root: harness.root,
+        action: 'authorize',
+        runId,
+        approvalId: approval.approvalId,
+        decision: 'allow',
+        requestId: `authorize-${label.replaceAll(' ', '-')}`,
+      }, { identity: user });
+      const expectedStatus = label.startsWith('foreign result')
+        ? 'rejected'
+        : 'effect_unknown';
+      assert.equal(allowed.status, expectedStatus, `${label}: ${JSON.stringify(allowed)}`);
+      const after = await harness.scheduler.status(runId);
+      assert.equal(after.run.results.length, 0, label);
+      if (expectedStatus === 'rejected') {
+        assert.equal(after.run.turns[0].status, 'permission_required', label);
+      } else {
+        assert.equal(after.run.turns[0].status, 'effect_unknown', label);
+      }
+      const current = after.run.pendingApprovals[approval.approvalId];
+      assert.equal(
+        current.status,
+        expectedStatus === 'rejected' ? 'pending' : 'effect_unknown',
+        label,
+      );
+      await harness.store.transact(runId, {}, (state) => {
+        const currentRun = state.run;
+        const currentTurn = currentRun.turns[0];
+        const currentNode = currentRun.nodes[0];
+        const currentPending = currentRun.pendingApprovals[approval.approvalId];
+        currentPending.status = 'pending';
+        currentPending.decision = null;
+        currentPending.usedAt = null;
+        currentPending.authorizationStatus = null;
+        currentTurn.status = 'permission_required';
+        currentTurn.permissionStatus = 'pending';
+        currentTurn.unknownReason = null;
+        currentNode.status = 'permission_required';
+        currentNode.wait = {
+          turnId: currentTurn.turnId,
+          attempt: currentTurn.attempt,
+          waitingOn: ['user'],
+          since: new Date().toISOString(),
+        };
+        currentRun.status = 'blocked';
+        currentRun.blocked = {
+          code: 'permission_required',
+          message: 'exact user approval is required',
+          waitingOn: ['user'],
+          continueCondition: 'authorize the exact official request',
+          since: new Date().toISOString(),
+        };
+        delete currentRun.scheduler.authorizationIntents[approval.approvalId];
+        currentRun.scheduler.blocked = structuredClone(currentRun.blocked);
+        return { state, events: [{ type: 'permission_fixture_reset', label }] };
+      });
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test('p4_wait_releases_the_turn_without_accepting_a_result', async () => {
   const runId = 'run-runtime-wait';
   const harness = await setupRuntimeHarness({
@@ -941,6 +1416,216 @@ test('official_permission_request_binds_exact_user_turn_action_and_is_consumed_o
     assert.equal(retry.code, 'approval_consumed');
     const afterRetry = await harness.scheduler.status(runId);
     assert.equal(afterRetry.run.results.length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('authorize_persists_an_exact_intent_before_provider_effect_and_fences_unknown_retry', async () => {
+  const runId = 'run-runtime-authorize-intent';
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    const turn = pending.run.turns[0];
+    assert.ok(approval);
+    const live = harness.scheduler.runtime.pendingPermissions.get(
+      `${runId}\0${approval.officialRequestId}`,
+    );
+    assert.ok(live);
+    let providerCalls = 0;
+    let intentAtProvider = null;
+    live.adapter = {
+      adapterId: harness.adapter.adapterId,
+      async respondPermission() {
+        providerCalls += 1;
+        const during = await harness.store.recover(runId);
+        intentAtProvider = structuredClone(
+          during.state.run.scheduler.authorizationIntents[approval.approvalId],
+        );
+        return {
+          ok: false,
+          status: 'effect_unknown',
+          code: 'effect_unknown',
+          message: 'permission continuation transport lost after dispatch',
+        };
+      },
+    };
+
+    const request = {
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-durable-intent',
+    };
+    const unknown = await harness.scheduler.authorize(request, { identity: user });
+    assert.equal(unknown.status, 'effect_unknown', JSON.stringify(unknown));
+    assert.equal(providerCalls, 1);
+    assert.ok(intentAtProvider, JSON.stringify(intentAtProvider));
+    assert.equal(intentAtProvider.status, 'dispatching');
+    assert.equal(intentAtProvider.turnId, turn.turnId);
+    assert.equal(intentAtProvider.nodeId, turn.nodeId);
+    assert.equal(intentAtProvider.actionDigest, approval.actionDigest);
+    assert.equal(intentAtProvider.userId, approval.userId);
+    assert.equal(intentAtProvider.expiresAt, approval.expiresAt);
+
+    const after = await harness.scheduler.status(runId);
+    const intent = after.run.scheduler.authorizationIntents[approval.approvalId];
+    assert.equal(intent.status, 'effect_unknown');
+    assert.equal(after.run.turns[0].status, 'effect_unknown');
+    assert.equal(after.run.nodes[0].status, 'effect_unknown');
+    assert.equal(after.run.blocked.code, 'effect_unknown');
+
+    const fenced = await harness.scheduler.authorize(request, { identity: user });
+    assert.equal(fenced.status, 'effect_unknown', JSON.stringify(fenced));
+    assert.equal(fenced.code, 'effect_unknown', JSON.stringify(fenced));
+    assert.equal(providerCalls, 1);
+
+    harness.scheduler.runtime.probeTurn = async () => ({
+      status: 'terminated',
+      evidence: {
+        processExited: true,
+      },
+      termination: {
+        exited: true,
+        signal: 'SIGTERM',
+      },
+    });
+    const resumed = await harness.scheduler.resume(runId, {
+      nodeId: turn.nodeId,
+      requestId: 'resume-after-authorization-effect-unknown',
+    });
+    assert.equal(resumed.status, 'blocked', JSON.stringify(resumed));
+    assert.equal(resumed.blocked.code, 'permission_required', JSON.stringify(resumed));
+    assert.equal(harness.invocations.length, 2);
+    const recovered = await harness.scheduler.status(runId);
+    const retired = recovered.run.turns.find((item) => item.turnId === turn.turnId);
+    assert.equal(retired.status, 'cancelled');
+    assert.equal(retired.terminationEvidence.status, 'terminated');
+    assert.equal(
+      recovered.run.scheduler.authorizationIntents[approval.approvalId].status,
+      'effect_unknown',
+    );
+    assert.equal(recovered.run.pendingApprovals[approval.approvalId].status, 'effect_unknown');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('authorize_rejects_stale_and_expired_approval_before_provider_effect', async () => {
+  const runId = 'run-runtime-authorize-preflight';
+  let clock = Date.now();
+  const expiresAt = clock + 30_000;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    now: () => clock,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(expiresAt)),
+      stderr: '',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    const turn = pending.run.turns[0];
+    assert.ok(approval);
+    const live = harness.scheduler.runtime.pendingPermissions.get(
+      `${runId}\0${approval.officialRequestId}`,
+    );
+    assert.ok(live);
+    let providerCalls = 0;
+    live.adapter = {
+      adapterId: harness.adapter.adapterId,
+      async respondPermission() {
+        providerCalls += 1;
+        return {
+          ok: true,
+          status: 'resumed',
+          events: [
+            {
+              turnId: turn.turnId,
+              type: 'result',
+              data: {
+                text: JSON.stringify({
+                  outcome: 'propose',
+                  body: { mustNotRun: true },
+                }),
+              },
+            },
+            {
+              turnId: turn.turnId,
+              type: 'termination',
+              data: { completed: true },
+            },
+          ],
+          termination: { completed: true },
+        };
+      },
+    };
+
+    await harness.store.transact(runId, {}, (state) => {
+      state.run.pendingApprovals[approval.approvalId].turnId = 'turn-stale-for-approval';
+      return { state, events: [] };
+    });
+    const stale = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-stale-durable-approval',
+    }, { identity: user });
+    assert.equal(stale.status, 'rejected', JSON.stringify(stale));
+    assert.equal(stale.code, 'stale_turn');
+    assert.equal(providerCalls, 0);
+
+    await harness.store.transact(runId, {}, (state) => {
+      state.run.pendingApprovals[approval.approvalId].turnId = turn.turnId;
+      return { state, events: [] };
+    });
+    clock = expiresAt;
+    const expired = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-expired-durable-approval',
+    }, { identity: user });
+    assert.equal(expired.status, 'rejected', JSON.stringify(expired));
+    assert.equal(expired.code, 'approval_expired');
+    assert.equal(providerCalls, 0);
+    const after = await harness.scheduler.status(runId);
+    assert.equal(
+      after.run.pendingApprovals[approval.approvalId].status,
+      'expired',
+    );
   } finally {
     await harness.cleanup();
   }

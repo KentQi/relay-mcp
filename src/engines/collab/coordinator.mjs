@@ -977,6 +977,9 @@ const invokeReceipt = async ({
       break;
     case 'authorize':
       receipt = await scheduler.authorize(canonicalRequest, { identity });
+      if (receipt?.status === COLLAB_STATUSES.COMPLETED) {
+        scheduleRun(canonicalRequest.runId);
+      }
       break;
     case 'resume':
       receipt = schedulerLifecycleReceipt('resume', canonicalRequest, await scheduler.resume(canonicalRequest.runId, {

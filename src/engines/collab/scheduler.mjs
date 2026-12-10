@@ -53,6 +53,16 @@ const completed = (action, requestId, details) =>
     details,
   });
 
+const effectUnknown = (action, requestId, message, details = null) =>
+  makeCollabReceipt({
+    action,
+    status: COLLAB_STATUSES.EFFECT_UNKNOWN,
+    code: 'effect_unknown',
+    message,
+    requestId,
+    details,
+  });
+
 const ensureSchedulerState = (run) => {
   run.participants = Array.isArray(run.participants) ? run.participants : [];
   run.nodes = Array.isArray(run.nodes) ? run.nodes : [];
@@ -67,6 +77,7 @@ const ensureSchedulerState = (run) => {
   scheduler.workspaceHandles = scheduler.workspaceHandles || {};
   scheduler.executionSlots = scheduler.executionSlots || {};
   scheduler.dispatchIntents = scheduler.dispatchIntents || [];
+  scheduler.authorizationIntents = scheduler.authorizationIntents || {};
   scheduler.turnCounter = Number.isSafeInteger(scheduler.turnCounter)
     ? scheduler.turnCounter
     : 0;
@@ -1010,14 +1021,345 @@ export class CollabScheduler {
         normalized.requestId,
       );
     }
-    const authorized = await this.runtime.authorizePendingApproval({
-      run: recovered.state.run,
-      pendingApproval,
-      identity,
-      decision: normalized.decision,
-      requestId: normalized.requestId,
-    });
+    const authorizationDigest = requestDigest(normalized);
+    const prepared = await this.store.transact(
+      request.runId,
+      {
+        idempotencyKey: validated.details.idempotencyKey,
+        requestDigest: authorizationDigest,
+      },
+      (state) => {
+        const run = state.run;
+        const scheduler = ensureSchedulerState(run);
+        const currentPending = run.pendingApprovals?.[normalized.approvalId];
+        if (!currentPending) {
+          return {
+            state,
+            events: [],
+            result: {
+              ok: false,
+              receipt: rejected(
+                'authorize',
+                COLLAB_ERROR_CODES.NOT_FOUND,
+                'approvalId does not match an official pending permission request',
+                normalized.requestId,
+              ),
+            },
+          };
+        }
+        if (
+          currentPending.status === 'consumed'
+          || run.approvals?.[normalized.approvalId]
+        ) {
+          return {
+            state,
+            events: [],
+            result: {
+              ok: false,
+              receipt: rejected(
+                'authorize',
+                'approval_consumed',
+                'permission approval was already consumed',
+                normalized.requestId,
+              ),
+            },
+          };
+        }
+        const turn = run.turns.find(
+          (item) => item.turnId === currentPending.turnId,
+        );
+        const node = turn ? nodeOf(run, turn.nodeId) : null;
+        const participant = node ? participantOf(run, node.participantId) : null;
+        if (
+          !turn
+          || !node
+          || !participant
+          || currentPending.approvalId !== normalized.approvalId
+          || currentPending.runId !== run.runId
+          || currentPending.nodeId !== node.nodeId
+          || currentPending.participantId !== participant.participantId
+          || currentPending.adapterId !== participant.adapterId
+          || currentPending.turnId !== turn.turnId
+          || turn.status !== 'permission_required'
+          || currentPending.nodeRevision !== turn.nodeRevision
+          || turn.nodeRevision !== node.nodeRevision
+          || currentPending.grantVersion !== (node.grantVersion || 1)
+        ) {
+          return {
+            state,
+            events: [],
+            result: {
+              ok: false,
+              receipt: rejected(
+                'authorize',
+                COLLAB_ERROR_CODES.STALE_TURN,
+                'permission approval no longer matches the current run, node, turn, adapter, or grant',
+                normalized.requestId,
+              ),
+            },
+          };
+        }
+        if (currentPending.userId !== identity?.id) {
+          return {
+            state,
+            events: [],
+            result: {
+              ok: false,
+              receipt: rejected(
+                'authorize',
+                COLLAB_ERROR_CODES.UNAUTHORIZED,
+                'only the user bound to the pending permission request may authorize it',
+                normalized.requestId,
+              ),
+            },
+          };
+        }
+        if (
+          !Number.isFinite(currentPending.expiresAt)
+          || this.now() >= currentPending.expiresAt
+        ) {
+          currentPending.status = 'expired';
+          return {
+            state,
+            events: [{ type: 'authorization_expired', approvalId: normalized.approvalId }],
+            result: {
+              ok: false,
+              receipt: rejected(
+                'authorize',
+                'approval_expired',
+                'approval request has expired',
+                normalized.requestId,
+              ),
+            },
+          };
+        }
+
+        const previousIntent = scheduler.authorizationIntents[normalized.approvalId];
+        if (previousIntent && previousIntent.requestDigest !== authorizationDigest) {
+          return {
+            state,
+            events: [],
+            result: {
+              ok: false,
+              receipt: rejected(
+                'authorize',
+                'decision_conflict',
+                'approval already has a different durable authorization intent',
+                normalized.requestId,
+              ),
+            },
+          };
+        }
+        if (previousIntent?.status === 'completed') {
+          return {
+            state,
+            events: [],
+            result: {
+              ok: false,
+              receipt: rejected(
+                'authorize',
+                'approval_consumed',
+                'permission approval was already consumed',
+                normalized.requestId,
+              ),
+            },
+          };
+        }
+        if (
+          previousIntent
+          && ['dispatching', 'effect_unknown'].includes(previousIntent.status)
+        ) {
+          const receipt = previousIntent.receipt || effectUnknown(
+            'authorize',
+            normalized.requestId,
+            'authorization dispatch has no committed outcome and cannot be repeated',
+            { approvalId: normalized.approvalId, turnId: turn.turnId },
+          );
+          previousIntent.status = 'effect_unknown';
+          previousIntent.receipt = clone(receipt);
+          previousIntent.unknownReason =
+            'authorization dispatch was not followed by a committed effect receipt';
+          currentPending.status = 'effect_unknown';
+          turn.status = 'effect_unknown';
+          turn.unknownReason = previousIntent.unknownReason;
+          releaseTurnSlot(run, turn);
+          node.status = 'effect_unknown';
+          node.wait = null;
+          const blocked = setBlocked(
+            run,
+            'effect_unknown',
+            `authorization for ${normalized.approvalId} has an unknown effect`,
+            {
+              continueCondition: 'resume after confirming termination or isolating the permission continuation',
+              now: this.now(),
+            },
+          );
+          scheduler.blocked = clone(blocked);
+          return {
+            state,
+            events: [{
+              type: 'authorization_effect_unknown',
+              approvalId: normalized.approvalId,
+              turnId: turn.turnId,
+            }],
+            result: { ok: false, receipt },
+          };
+        }
+
+        const intent = {
+          approvalId: normalized.approvalId,
+          requestId: normalized.requestId,
+          requestDigest: authorizationDigest,
+          decision: normalized.decision,
+          status: 'dispatching',
+          runId: run.runId,
+          nodeId: node.nodeId,
+          nodeRevision: node.nodeRevision,
+          turnId: turn.turnId,
+          participantId: participant.participantId,
+          adapterId: participant.adapterId,
+          userId: currentPending.userId,
+          officialRequestId: currentPending.officialRequestId,
+          actionDigest: currentPending.actionDigest,
+          grantVersion: currentPending.grantVersion,
+          expiresAt: currentPending.expiresAt,
+          preparedAt: new Date(this.now()).toISOString(),
+          attempt: (previousIntent?.attempt || 0) + 1,
+        };
+        scheduler.authorizationIntents[normalized.approvalId] = intent;
+        currentPending.authorizationStatus = 'dispatching';
+        return {
+          state,
+          events: [{
+            type: 'authorization_intent',
+            approvalId: normalized.approvalId,
+            turnId: turn.turnId,
+          }],
+          result: { ok: true, intent: clone(intent) },
+        };
+      },
+    );
+    if (!prepared?.ok) return prepared.receipt;
+
+    let authorized;
+    try {
+      authorized = await this.runtime.authorizePendingApproval({
+        run: recovered.state.run,
+        pendingApproval,
+        identity,
+        decision: normalized.decision,
+        requestId: normalized.requestId,
+      });
+    } catch (error) {
+      authorized = {
+        kind: 'effect_unknown',
+        ok: false,
+        status: 'effect_unknown',
+        code: error?.code || COLLAB_ERROR_CODES.EFFECT_UNKNOWN,
+        message: error?.message || String(error),
+        sideEffect: 'unknown',
+      };
+    }
+    if (
+      authorized?.kind === 'effect_unknown'
+      || authorized?.status === COLLAB_STATUSES.EFFECT_UNKNOWN
+      || authorized?.sideEffect === 'unknown'
+    ) {
+      const receipt = effectUnknown(
+        'authorize',
+        normalized.requestId,
+        authorized?.message || 'permission continuation has an unknown effect',
+        {
+          approvalId: normalized.approvalId,
+          turnId: prepared.intent.turnId,
+        },
+      );
+      try {
+        return await this.store.transact(
+          request.runId,
+          {
+            idempotencyKey: validated.details.idempotencyKey,
+            requestDigest: authorizationDigest,
+          },
+          (state) => {
+            const run = state.run;
+            const scheduler = ensureSchedulerState(run);
+            const intent = scheduler.authorizationIntents[normalized.approvalId];
+            const turn = run.turns.find((item) => item.turnId === prepared.intent.turnId);
+            const node = turn ? nodeOf(run, turn.nodeId) : null;
+            if (intent) {
+              intent.status = 'effect_unknown';
+              intent.receipt = clone(receipt);
+              intent.unknownReason =
+                authorized?.message || 'permission continuation outcome is unknown';
+              intent.failedAt = new Date(this.now()).toISOString();
+            }
+            const currentPending = run.pendingApprovals?.[normalized.approvalId];
+            if (currentPending) currentPending.status = 'effect_unknown';
+            if (turn) {
+              turn.status = 'effect_unknown';
+              turn.unknownReason =
+                authorized?.message || 'permission continuation outcome is unknown';
+              turn.permissionStatus = 'effect_unknown';
+              releaseTurnSlot(run, turn);
+            }
+            if (node) {
+              node.status = 'effect_unknown';
+              node.wait = null;
+            }
+            const blocked = setBlocked(
+              run,
+              'effect_unknown',
+              `authorization for ${normalized.approvalId} has an unknown effect: ${
+                authorized?.message || 'no provider outcome'
+              }`,
+              {
+                continueCondition: 'resume after confirming termination or isolating the permission continuation',
+                now: this.now(),
+              },
+            );
+            scheduler.blocked = clone(blocked);
+            return {
+              state,
+              events: [{
+                type: 'authorization_effect_unknown',
+                approvalId: normalized.approvalId,
+                turnId: prepared.intent.turnId,
+              }],
+              receipt,
+            };
+          },
+        );
+      } catch {
+        return receipt;
+      }
+    }
     if (!authorized?.ok) {
+      await this.store.transact(request.runId, {}, (state) => {
+        const scheduler = ensureSchedulerState(state.run);
+        const intent = scheduler.authorizationIntents[normalized.approvalId];
+        if (intent?.status === 'dispatching') {
+          intent.status = 'failed_before_effect';
+          intent.failure = {
+            code: authorized?.code || 'permission_transport_unavailable',
+            message:
+              authorized?.message || 'permission continuation could not be verified',
+          };
+          intent.failedAt = new Date(this.now()).toISOString();
+        }
+        const currentPending = state.run.pendingApprovals?.[normalized.approvalId];
+        if (currentPending && authorized?.code === 'approval_expired') {
+          currentPending.status = 'expired';
+        }
+        return {
+          state,
+          events: [{
+            type: 'authorization_failed_before_effect',
+            approvalId: normalized.approvalId,
+            code: authorized?.code || 'permission_transport_unavailable',
+          }],
+        };
+      }).catch(() => {});
       return rejected(
         'authorize',
         authorized?.code || 'permission_transport_unavailable',
@@ -1029,12 +1371,30 @@ export class CollabScheduler {
       request.runId,
       {
         idempotencyKey: validated.details.idempotencyKey,
-        requestDigest: requestDigest(normalized),
+        requestDigest: authorizationDigest,
       },
       (state) => {
         const run = state.run;
         const scheduler = ensureSchedulerState(run);
         const currentPending = run.pendingApprovals?.[normalized.approvalId];
+        const intent = scheduler.authorizationIntents[normalized.approvalId];
+        if (
+          !intent
+          || intent.status !== 'dispatching'
+          || intent.requestDigest !== authorizationDigest
+        ) {
+          const receipt = effectUnknown(
+            'authorize',
+            normalized.requestId,
+            'provider continuation completed without the expected durable authorization intent',
+            { approvalId: normalized.approvalId },
+          );
+          if (intent) {
+            intent.status = 'effect_unknown';
+            intent.receipt = clone(receipt);
+          }
+          return { state, events: [], receipt };
+        }
         if (!currentPending || currentPending.status === 'consumed') {
           return {
             state,
@@ -1068,8 +1428,13 @@ export class CollabScheduler {
             ),
           };
         }
+        intent.status = 'completed';
+        intent.completedAt = new Date(this.now()).toISOString();
+        intent.termination = clone(authorized.termination || null);
+        intent.permissionDenials = clone(authorized.permissionDenials || []);
         releaseTurnSlot(run, turn);
         currentPending.status = 'consumed';
+        currentPending.authorizationStatus = 'completed';
         currentPending.usedAt = new Date(this.now()).toISOString();
         run.approvals = {
           ...(run.approvals || {}),
@@ -1086,11 +1451,13 @@ export class CollabScheduler {
             expiresAt: currentPending.expiresAt,
             usedAt: currentPending.usedAt,
             continuation: clone(authorized.evidence || null),
+            termination: clone(authorized.termination || null),
           },
         };
         turn.permissionStatus = 'consumed';
         turn.permissionDecision = normalized.decision;
         turn.permissionEvidence = clone(authorized.evidence || null);
+        turn.permissionTermination = clone(authorized.termination || null);
         scheduler.blocked = null;
         if (normalized.decision === 'deny' || authorized.outcome === 'fail') {
           turn.status = 'denied';
@@ -1166,6 +1533,7 @@ export class CollabScheduler {
             decision: normalized.decision,
             turnId: turn.turnId,
             resultId: turn.resultId || null,
+            termination: clone(authorized.termination || null),
           }),
         };
       },
@@ -1540,7 +1908,7 @@ export class CollabScheduler {
     const validated = validateCollabRequest(normalizedRequest, contextFor(recovered.state, identity));
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const turnsToCancel = run.turns.filter((turn) => (
-      ['active', 'waiting', 'effect_unknown'].includes(turn.status)
+      ['active', 'waiting', 'effect_unknown', 'permission_required'].includes(turn.status)
       && (!nodeId || turn.nodeId === nodeId)
     ));
     const requested = await this.store.transact(runId, {}, (state) => {
@@ -1548,7 +1916,7 @@ export class CollabScheduler {
       state.run.status = 'cancelling';
       const scheduler = ensureSchedulerState(state.run);
       const requestedTurns = state.run.turns.filter((turn) => (
-        ['active', 'waiting', 'effect_unknown'].includes(turn.status)
+        ['active', 'waiting', 'effect_unknown', 'permission_required'].includes(turn.status)
         && (!nodeId || turn.nodeId === nodeId)
       ));
       for (const turn of requestedTurns) {
@@ -1630,9 +1998,16 @@ export class CollabScheduler {
         state.cancelling = false;
         if (nodeId) {
           const node = nodeOf(state.run, nodeId);
-          if (node) node.status = 'cancelled';
+          if (node) {
+            node.status = 'cancelled';
+            node.wait = null;
+          }
           for (const turn of state.run.turns) {
-            if (turn.nodeId === nodeId && ['active', 'waiting', 'effect_unknown', 'cancelling'].includes(turn.status)) {
+            if (
+              turn.nodeId === nodeId
+              && ['active', 'waiting', 'effect_unknown', 'permission_required', 'cancelling']
+                .includes(turn.status)
+            ) {
               turn.status = 'cancelled';
               turn.terminationEvidence = clone(
                 evidence.find((item) => item.turnId === turn.turnId)?.cancellation || null,
@@ -1645,7 +2020,10 @@ export class CollabScheduler {
           state.run.status = 'cancelled';
           scheduler.executionSlots = {};
           for (const turn of state.run.turns) {
-            if (['active', 'waiting', 'effect_unknown', 'cancelling'].includes(turn.status)) {
+            if (
+              ['active', 'waiting', 'effect_unknown', 'permission_required', 'cancelling']
+                .includes(turn.status)
+            ) {
               turn.status = 'cancelled';
               turn.terminationEvidence = clone(
                 evidence.find((item) => item.turnId === turn.turnId)?.cancellation || null,

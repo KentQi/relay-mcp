@@ -35,33 +35,57 @@ const normalizedFailure = (receipt, operation, fallbackCode = 'adapter_error') =
     || (receipt?.status === 'effect_unknown' ? 'unknown' : 'none'),
 });
 
-const parseStructuredResult = (value) => {
+const explicitReplyEnvelope = (value) => (
+  value
+  && typeof value === 'object'
+  && !Array.isArray(value)
+  && (own(value, 'outcome') || own(value, 'body') || own(value, 'waitingOn'))
+);
+
+const parseJsonReply = (value) => {
+  try {
+    return { ok: true, value: JSON.parse(value) };
+  } catch {
+    return { ok: false, value: null };
+  }
+};
+
+const parseStructuredResult = (value, { adapterId = null } = {}) => {
   if (value == null) return null;
   if (typeof value === 'object' && !Array.isArray(value)) {
-    if (own(value, 'outcome') || own(value, 'body') || own(value, 'waitingOn')) {
-      return clone(value);
+    if (explicitReplyEnvelope(value)) return clone(value);
+    if (
+      adapterId === 'claude-code-permission-host'
+      && own(value, 'summary')
+    ) {
+      const summary = parseStructuredResult(value.summary);
+      const envelope = explicitReplyEnvelope(summary)
+        ? summary
+        : { body: summary?.body ?? summary ?? null };
+      if (Array.isArray(value.permissionDenials)) {
+        envelope.permissionDenials = clone(value.permissionDenials);
+      }
+      return envelope;
     }
     if (typeof value.text === 'string') {
-      try {
-        const parsed = JSON.parse(value.text);
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-          ? parsed
-          : { body: parsed };
-      } catch {
-        return { body: { text: value.text } };
+      const parsed = parseJsonReply(value.text);
+      if (parsed.ok) {
+        return explicitReplyEnvelope(parsed.value)
+          ? clone(parsed.value)
+          : { body: clone(parsed.value) };
       }
+      return { body: clone(value) };
     }
     return { body: clone(value) };
   }
   if (typeof value === 'string') {
-    try {
-      const parsed = JSON.parse(value);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? parsed
-        : { body: parsed };
-    } catch {
-      return { body: { text: value } };
+    const parsed = parseJsonReply(value);
+    if (parsed.ok) {
+      return explicitReplyEnvelope(parsed.value)
+        ? clone(parsed.value)
+        : { body: clone(parsed.value) };
     }
+    return { body: { text: value } };
   }
   return { body: value };
 };
@@ -97,6 +121,119 @@ const failure = (status, code, message, details = null) => ({
   message,
   details,
 });
+
+const hasEvidenceValue = (value) => {
+  if (typeof value === 'string') return value.trim() !== '';
+  if (Array.isArray(value)) return value.length > 0;
+  return Boolean(value && typeof value === 'object' && Object.keys(value).length > 0);
+};
+
+const terminationEvidenceOf = (receipt) => (
+  receipt?.termination
+  || receipt?.turn?.processDone
+  || receipt?.turn?.continuationTermination
+  || receipt?.turn?.termination
+  || null
+);
+
+const permissionContinuationEvidence = (receipt, {
+  turnId,
+  adapterId,
+  decision,
+}) => {
+  if (
+    receipt?.turn?.turnId !== undefined
+    && receipt.turn.turnId !== turnId
+  ) {
+    return failure('stale_turn', 'stale_turn', 'permission continuation belongs to another turn');
+  }
+  if (
+    receipt?.turn?.adapterId !== undefined
+    && receipt.turn.adapterId !== adapterId
+  ) {
+    return failure('stale_turn', 'stale_turn', 'permission continuation belongs to another adapter');
+  }
+  const events = Array.isArray(receipt?.events) ? receipt.events : [];
+  const foreign = events.find((event) => (
+    event?.turnId !== undefined && event.turnId !== turnId
+  ));
+  if (foreign) {
+    return failure('stale_turn', 'stale_turn', 'permission continuation evidence belongs to another turn');
+  }
+  const resultEntries = events
+    .map((event, index) => ({ event, index }))
+    .filter(({ event }) => event?.type === 'result');
+  const terminationEntries = events
+    .map((event, index) => ({ event, index }))
+    .filter(({ event }) => event?.type === 'termination');
+  const resultEntry = resultEntries.at(-1) || null;
+  const terminationEntry = terminationEntries.at(-1) || null;
+  const termination = terminationEvidenceOf(receipt)
+    || terminationEntry?.event?.data
+    || null;
+  if (!hasEvidenceValue(termination)) {
+    return failure(
+      'effect_unknown',
+      'effect_unknown',
+      'permission continuation has no current-turn termination evidence',
+    );
+  }
+  const result = receipt?.result
+    ?? receipt?.turn?.result
+    ?? resultEntry?.event?.data
+    ?? null;
+  const resultTurnId = (
+    result
+    && typeof result === 'object'
+    && (result.turnId ?? result.turn_id)
+  );
+  if (
+    resultTurnId !== undefined
+    && resultTurnId !== null
+    && resultTurnId !== turnId
+  ) {
+    return failure('stale_turn', 'stale_turn', 'permission result payload belongs to another turn');
+  }
+  const resultAdapterId = (
+    result
+    && typeof result === 'object'
+    && result.adapterId
+  );
+  if (
+    resultAdapterId !== undefined
+    && resultAdapterId !== null
+    && resultAdapterId !== adapterId
+  ) {
+    return failure('stale_turn', 'stale_turn', 'permission result payload belongs to another adapter');
+  }
+  if (decision === 'allow') {
+    if (!result) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'permission continuation has no current-turn result',
+      );
+    }
+    if (
+      resultEntry
+      && terminationEntry
+      && resultEntry.index > terminationEntry.index
+    ) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'permission result was observed after turn termination',
+      );
+    }
+  }
+  return success('continued', {
+    result,
+    termination,
+    permissionDenials: Array.isArray(receipt?.permissionDenials)
+      ? clone(receipt.permissionDenials)
+      : [],
+  });
+};
 
 export class CollabRuntime {
   constructor({
@@ -584,7 +721,10 @@ export class CollabRuntime {
     if (!['completed', 'waiting'].includes(receipt.status)) {
       return normalizedFailure(receipt, 'startTurn', 'invalid_adapter_receipt');
     }
-    const payload = parseStructuredResult(receipt.result || receipt.turn?.result || null);
+    const payload = parseStructuredResult(
+      receipt.result || receipt.turn?.result || null,
+      { adapterId: adapter.adapterId || session.adapterId || null },
+    );
     if (!payload) {
       return normalizedFailure(
         {
@@ -614,6 +754,9 @@ export class CollabRuntime {
         events: sanitize(receipt.events || []),
         audit: sanitize(receipt.audit || null),
       },
+      ...(Array.isArray(payload.permissionDenials)
+        ? { permissionDenials: clone(payload.permissionDenials) }
+        : {}),
       code: outcome === 'fail' ? (payload.code || 'turn_failed') : null,
       message: outcome === 'fail' ? (payload.message || 'adapter reported failure') : null,
     };
@@ -780,16 +923,22 @@ export class CollabRuntime {
     if (!responded?.ok) {
       return normalizedFailure(responded, 'respondPermission');
     }
+    const continuation = permissionContinuationEvidence(responded, {
+      turnId: pendingApproval.turnId,
+      adapterId: pendingApproval.adapterId,
+      decision,
+    });
+    if (!continuation.ok) return continuation;
     if (decision === 'deny') {
       return success('denied', {
         decision,
         evidence: sanitize(responded),
+        termination: sanitize(continuation.termination),
       });
     }
-    const resultEvent = [...(responded.events || [])].reverse().find(
-      (event) => event.type === 'result',
-    );
-    const payload = parseStructuredResult(resultEvent?.data || null);
+    const payload = parseStructuredResult(continuation.result, {
+      adapterId: pendingApproval.adapterId,
+    });
     if (!payload) {
       return failure(
         'error',
@@ -805,6 +954,10 @@ export class CollabRuntime {
       body: clone(payload.body ?? null),
       waitingOn: clone(payload.waitingOn || []),
       evidence: sanitize(responded),
+      termination: sanitize(continuation.termination),
+      ...(continuation.permissionDenials.length > 0
+        ? { permissionDenials: clone(continuation.permissionDenials) }
+        : {}),
     });
   }
 
@@ -837,28 +990,45 @@ export class CollabRuntime {
   }
 
   normalizeProbe(receipt) {
-    if (!receiptLike(receipt)) {
-      return receipt?.status ? receipt : { status: 'unknown' };
-    }
-    if (receipt.ok === true && ['terminated', 'isolated'].includes(receipt.status)) {
-      return clone(receipt);
+    const normalized = receiptLike(receipt)
+      ? receipt
+      : (receipt?.status ? { ...receipt, ok: true } : null);
+    if (!normalized) return { status: 'unknown' };
+    const termination = terminationEvidenceOf(normalized);
+    const actualEvidence = (
+      termination?.exited === true
+      || hasEvidenceValue(normalized.evidence)
+      || hasEvidenceValue(normalized.isolationEvidence)
+    );
+    if (
+      normalized.ok === true
+      && ['terminated', 'isolated'].includes(normalized.status)
+      && actualEvidence
+    ) {
+      if (!termination && normalized.evidence !== undefined) {
+        return {
+          ...clone(normalized),
+          evidence: sanitize(normalized.evidence),
+        };
+      }
+      return clone(normalized);
     }
     if (
-      receipt.ok === true
-      && ['cancel_requested', 'cancelled', 'already_terminated'].includes(receipt.status)
-      && receipt.termination?.exited === true
+      normalized.ok === true
+      && ['cancel_requested', 'cancelled', 'already_terminated'].includes(normalized.status)
+      && normalized.termination?.exited === true
     ) {
       return {
         status: 'terminated',
-        callRef: receipt.turn?.callRef || receipt.callRef || null,
-        evidence: sanitize(receipt),
-        termination: clone(receipt.termination),
+        callRef: normalized.turn?.callRef || normalized.callRef || null,
+        evidence: sanitize(normalized),
+        termination: clone(normalized.termination),
       };
     }
     return {
       status: 'unknown',
-      message: receipt.message || 'adapter turn state is unknown',
-      evidence: sanitize(receipt),
+      message: normalized.message || 'adapter turn state is unknown',
+      evidence: sanitize(normalized),
     };
   }
 
@@ -895,34 +1065,46 @@ export class CollabRuntime {
   }
 
   normalizeCancel(receipt) {
-    if (!receiptLike(receipt)) {
-      return receipt?.status
-        ? receipt
-        : failure('effect_unknown', 'effect_unknown', 'adapter cancellation has no receipt');
+    const normalized = receiptLike(receipt)
+      ? receipt
+      : (receipt?.status ? { ...receipt, ok: true } : null);
+    if (!normalized) {
+      return failure('effect_unknown', 'effect_unknown', 'adapter cancellation has no receipt');
     }
     const terminated = (
-      receipt.ok === true
+      normalized.ok === true
       && (
-        ['cancel_requested', 'already_terminated', 'cancelled', 'terminated', 'isolated'].includes(receipt.status)
+        ['cancel_requested', 'already_terminated', 'cancelled', 'terminated', 'isolated']
+          .includes(normalized.status)
       )
-      && receipt.termination?.exited === true
+      && normalized.termination?.exited === true
     );
     if (terminated) {
       return {
         status: 'terminated',
-        evidence: sanitize(receipt),
-        callRef: receipt.turn?.callRef || receipt.callRef || null,
-        termination: clone(receipt.termination || null),
+        evidence: sanitize(normalized),
+        callRef: normalized.turn?.callRef || normalized.callRef || null,
+        termination: clone(normalized.termination || null),
       };
     }
-    if (receipt.ok === true && ['terminated', 'isolated'].includes(receipt.status)) {
-      return clone(receipt);
+    const termination = terminationEvidenceOf(normalized);
+    const actualEvidence = (
+      termination?.exited === true
+      || hasEvidenceValue(normalized.evidence)
+      || hasEvidenceValue(normalized.isolationEvidence)
+    );
+    if (
+      normalized.ok === true
+      && ['terminated', 'isolated'].includes(normalized.status)
+      && actualEvidence
+    ) {
+      return clone(normalized);
     }
     return {
       status: 'unknown',
-      message: receipt.message || 'adapter cancellation did not prove termination',
-      evidence: sanitize(receipt),
-      callRef: receipt.turn?.callRef || receipt.callRef || null,
+      message: normalized.message || 'adapter cancellation did not prove termination',
+      evidence: sanitize(normalized),
+      callRef: normalized.turn?.callRef || normalized.callRef || null,
     };
   }
 }
