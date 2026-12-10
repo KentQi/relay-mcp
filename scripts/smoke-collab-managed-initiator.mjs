@@ -141,6 +141,77 @@ test('a managed initiator cannot apply user authorization or acknowledge invente
   }
 });
 
+test('resuming a blocked managed initiator retries its plan in a new official turn', async (t) => {
+  let first = true;
+  const fixture = await setup(t, async ({ input }) => {
+    if (first) {
+      first = false;
+      return { body: { action: null, processedMessageIds: [] } };
+    }
+    return {
+      body: {
+        action: input.inputSnapshot.planRevision === 0 ? plan : null,
+        processedMessageIds: input.inputSnapshot.messageIds,
+      },
+    };
+  });
+  await fixture.scheduler.run(fixture.runId);
+  const blocked = (await fixture.store.recover(fixture.runId)).state.run;
+  assert.equal(blocked.blocked.code, 'initiator_reply_invalid');
+  assert.equal(blocked.planRevision, 0);
+  await fixture.scheduler.resume(fixture.runId, { requestId: 'retry-managed-plan' });
+  const { run } = (await fixture.store.recover(fixture.runId)).state;
+  assert.equal(run.planRevision, 1);
+  const controlTurns = run.turns.filter((turn) => turn.purpose === 'initiator');
+  assert.equal(controlTurns[0].status, 'failed');
+  assert.equal(controlTurns[1].initiatorAction.action, 'plan');
+  assert.notEqual(controlTurns[0].turnId, controlTurns[1].turnId);
+});
+
+test('a managed initiator receives frozen evidence and confirms the exact candidate', async (t) => {
+  const candidate = {
+    candidateId: 'candidate-review',
+    status: 'frozen',
+    planRevision: 1,
+    evidenceDigest: 'a'.repeat(64),
+    integrationResultId: 'integration-review',
+    acceptanceDigest: 'b'.repeat(64),
+    artifactDigests: [{ artifactId: 'review-output', digest: 'c'.repeat(64) }],
+    resultRefs: [{ ref: 'review-summary', digest: 'd'.repeat(64) }],
+  };
+  let offered = null;
+  const fixture = await setup(t, async ({ input }) => {
+    let action = input.inputSnapshot.planRevision === 0 ? plan : null;
+    if (input.managedInitiator.candidate) {
+      offered = input.managedInitiator.candidate;
+      action = {
+        action: 'confirm',
+        candidateId: offered.candidateId,
+        evidenceDigest: offered.evidenceDigest,
+        decision: 'accept',
+      };
+    }
+    return { body: { action, processedMessageIds: input.inputSnapshot.messageIds } };
+  });
+  await fixture.scheduler.run(fixture.runId);
+  await fixture.store.transact(fixture.runId, {}, (state) => {
+    state.run.candidates.push(candidate);
+    state.run.currentCandidateId = candidate.candidateId;
+    return { state, events: [{ type: 'fixture_candidate_frozen' }] };
+  });
+  await fixture.scheduler.run(fixture.runId);
+  assert.equal(offered.integrationResultId, candidate.integrationResultId);
+  assert.equal(offered.acceptanceDigest, candidate.acceptanceDigest);
+  assert.deepEqual(offered.artifactDigests, candidate.artifactDigests);
+  assert.deepEqual(offered.resultRefs, candidate.resultRefs);
+  const { state } = await fixture.store.recover(fixture.runId);
+  const confirmingTurn = state.run.turns.find((turn) => turn.initiatorAction?.action === 'confirm');
+  assert.equal(confirmingTurn.inputSnapshot.candidate.evidenceDigest, candidate.evidenceDigest);
+  assert.equal(state.confirmation?.candidateId, candidate.candidateId);
+  assert.equal(state.confirmation?.evidenceDigest, candidate.evidenceDigest);
+  assert.notEqual(state.run.status, 'completed');
+});
+
 test('official worker replies wake peers and are committed with their turn outcomes', async (t) => {
   const writer = { ...worker, participantId: 'writer', adapterId: 'fixture-writer', role: 'author' };
   const peerPlan = {

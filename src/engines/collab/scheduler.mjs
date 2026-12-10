@@ -1435,6 +1435,15 @@ export class CollabScheduler {
     if (!unknownTurns.length) {
       await this.store.transact(runId, {}, (state) => {
         const scheduler = ensureSchedulerState(state.run);
+        const initiator = state.run.managedInitiator;
+        if (
+          initiator?.node.status === 'failed'
+          && (!nodeId || nodeId === initiator.node.nodeId)
+          && ['initiator_reply_invalid', 'initiator_action_rejected'].includes(scheduler.blocked?.code)
+        ) {
+          initiator.node.status = 'pending';
+          initiator.seenCandidateId = null;
+        }
         for (const node of state.run.nodes || []) {
           const terminatedCancellation = state.run.turns.some((turn) => (
             turn.nodeId === node.nodeId

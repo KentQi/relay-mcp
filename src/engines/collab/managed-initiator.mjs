@@ -9,7 +9,8 @@ const object = (value) => value !== null && typeof value === 'object' && !Array.
 export const createManagedInitiator = (runId, binding, constraints) => {
   if (!binding) return null;
   const id = `control-${runId}`;
-  const selected = constraints.participants.find((item) => item.participantId === binding.adapterBinding);
+  const selected = [...constraints.participants, ...(constraints.allowedParticipants || [])]
+    .find((item) => item.participantId === binding.adapterBinding);
   return {
     participant: {
       participantId: id,
@@ -61,6 +62,11 @@ export const managedInitiatorInput = (run) => {
     candidateId: candidate.candidateId,
     evidenceDigest: candidate.evidenceDigest,
     planRevision: candidate.planRevision,
+    integrationResultId: candidate.integrationResultId || null,
+    treeSha: candidate.treeSha || null,
+    acceptanceDigest: candidate.acceptanceDigest || null,
+    artifactDigests: candidate.artifactDigests || [],
+    resultRefs: candidate.resultRefs || [],
   };
   return {
     pending: run.planRevision === 0 || messages.length > 0
