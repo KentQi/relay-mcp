@@ -34,6 +34,14 @@ import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs'
 const sha256 = (value) =>
   `sha256:${createHash('sha256').update(value).digest('hex')}`;
 
+const hasSandbox = existsSync('/usr/bin/sandbox-exec');
+
+const skipWithoutSandbox = (t) => {
+  if (hasSandbox) return false;
+  t.skip('requires macOS /usr/bin/sandbox-exec');
+  return true;
+};
+
 const git = (cwd, ...args) => {
   const result = spawnSync('git', ['-C', cwd, ...args], {
     encoding: 'utf8',
@@ -1121,6 +1129,74 @@ test('result_mode_uses_isolated_workspace_and_can_register_git_input_hash', asyn
   }
 });
 
+test('result_git_inputs_materialize_once_and_later_rounds_keep_the_registered_bytes', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const request = {
+      runId: 'run-result-snapshot',
+      nodeId: 'node-result-snapshot',
+      inputRefs: ['plan'],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [{
+        inputRef: 'plan',
+        object: repo.baseSha,
+        path: 'README.md',
+      }],
+    };
+    const first = await manager.manager.createResultWorkspace(request);
+    assert.equal(first.ok, true, first.message);
+    assert.equal(first.workspace.materializedInputs.files.length, 1);
+    const materialized = path.join(
+      first.workspace.materializedInputs.root,
+      'plan',
+      'README.md',
+    );
+    assert.equal(readFileSync(materialized, 'utf8'), '# fixture\n');
+    assert.equal(first.workspace.materializedInputs.files[0].sha256, sha256('# fixture\n'));
+
+    writeFileSync(path.join(repo.root, 'README.md'), '# uncommitted replacement\n');
+    const second = await manager.manager.createResultWorkspace(request);
+    assert.equal(second.ok, true, second.message);
+    assert.equal(second.reused, true);
+    assert.equal(readFileSync(materialized, 'utf8'), '# fixture\n');
+
+    const unregistered = path.join(repo.root, 'README.md');
+    const script = [
+      "const fs = require('node:fs');",
+      "const out = {};",
+      "try { out.approved = fs.readFileSync(process.argv[1], 'utf8'); } catch (error) { out.approvedError = error.code; }",
+      "try { out.unregistered = fs.readFileSync(process.argv[2], 'utf8'); } catch (error) { out.unregisteredError = error.code; }",
+      'process.stdout.write(JSON.stringify(out));',
+    ].join('');
+    const wrapped = second.workspace.executionFence.wrapInvocation({
+      binary: process.execPath,
+      args: ['-e', script, materialized, unregistered],
+      cwd: second.workspace.path,
+    });
+    const child = spawnSync(wrapped.binary, wrapped.args, {
+      cwd: second.workspace.path,
+      encoding: 'utf8',
+    });
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+    const observed = JSON.parse(child.stdout);
+    assert.equal(observed.approved, '# fixture\n');
+    assert.match(observed.unregisteredError, /^(EPERM|EACCES)$/);
+
+    writeFileSync(
+      path.join(second.workspace.materializedInputs.root, 'plan', 'unregistered.txt'),
+      'unexpected\n',
+    );
+    const rejected = await manager.manager.createResultWorkspace(request);
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.code, 'runtime_state_corrupt');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
 test('_result_fence_reads_registered_inputs_but_denies_unapproved_repository_files', async () => {
   if (!existsSync('/usr/bin/sandbox-exec')) {
     return;
@@ -1145,7 +1221,11 @@ test('_result_fence_reads_registered_inputs_but_denies_unapproved_repository_fil
       }],
     });
     assert.equal(resultSpace.ok, true, resultSpace.message);
-    const approved = path.join(repo.root, 'README.md');
+    const approved = path.join(
+      resultSpace.workspace.materializedInputs.root,
+      'approved-readme',
+      'README.md',
+    );
     const unapproved = path.join(repo.root, 'private', 'unapproved.txt');
     const outsideUnapproved = path.join(outsideRoot, 'secret.txt');
     const script = [
