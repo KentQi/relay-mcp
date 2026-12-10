@@ -39,7 +39,7 @@ status: 执行中
 | `relay_collab` action | 参数要点 | 返回与权限 |
 |---|---|---|
 | `start` | `mode, task?, constraints, requestId` | 受信启动入口记录用户约束、发起身份、回传要求和结果验收条件。`worktree` 必填 `task` 并校验根认领和任务分支。`result` 使用项目只读执行范围，可以带任务引用便于查询。返回 `runId` 和结果查看位置。 |
-| `plan` | `runId, expectedPlanRevision, participants, nodes, requestId` | 发起方发布任务图。返回生效的 `planRevision` 或版本冲突。 |
+| `plan` | `runId, expectedPlanRevision, participants, nodes, requestId` | 发起方在用户的硬约束和本机受信参与范围内发布任务图。每项派发附带节点任务标题及适用验收条件。返回生效的 `planRevision` 或版本冲突。 |
 | `status` | `runId` | 返回调用者可见的运行进度、产物、候选、实际回传状态和当前可采取的动作。 |
 | `send` | `runId, to, body, inReplyTo?, requestId` | 任务内参与方经 Relay 向指定收件对象投递。持久化后返回 `messageId` 与序号。 |
 | `inbox` | `runId, recipient, cursor?, limit?` | 按收件权限返回快照内的一页消息、结果和回执，以及该收件对象的下一游标。读取可重复。 |
@@ -56,7 +56,7 @@ status: 执行中
 |---|---|
 | 根绑定 | `runId, mode, controlRoot, initiatorId`、用户约束版本和回传位置。受管交付另绑定 `task, executionRoot, baseSha`、起始分支头和认领代次。 |
 | 参与者 | `participantId, adapterId`、官方入口和会话引用。能力证据绑定实际 profile 和版本。 |
-| 任务图与节点 | `planRevision`。节点含 `nodeId, nodeRevision, participantId, role, dependsOn, inputRefs, writeScope, grantVersion` 及模型配置。依赖图为 DAG。 |
+| 任务图与节点 | `planRevision`。节点含 `nodeId, nodeRevision, participantId, role, title, acceptance, dependsOn, inputRefs, writeScope, grantVersion` 及模型配置。依赖图为 DAG。修改题目或验收条件时，失效受影响节点的轮次和依赖结果。 |
 | 轮次 | Relay 分配 `turnId`，绑定节点修订、尝试、认领代次、授权和固定输入集合。记录官方会话、运行和终止证据。 |
 | 消息与结果 | 每个 run 的 `seq` 单调递增。记录发送者、收件对象、消息引用和入队、官方会话接收、实际处理的证据。结果包含当前依赖、已登记消息引用、输入摘要及产物引用。 |
 | 候选与出场 | `candidateId, planRevision, artifactDigests, evidenceDigest`，绑定权限版本和验收配置。代码候选另绑定 `treeSha` 和预期任务分支头。出场操作记录唯一 `finalizeId`、已确认候选及实际 Git 提交证据。 |
@@ -116,7 +116,7 @@ P6 与 P7 的独立用例可提前开发。集成验收先由真实 daemon 进�
 
 **2026-12-10 实测起点**　Codex CLI 0.174.0-alpha.17 的 `codex exec --json` 最小真实轮次成功，并返回 `thread.started` 和 `turn.completed`。Kimi Code 2.9.1 的真实轮次被 `No model configured` 阻断。Claude Code 2.1.325 成功建立结构化会话，但探针遭遇持续 429，最终结果在 P8 前重新核实。Codex 和 Claude Code 均公开模型与 effort 配置，Kimi Code 仅公开模型别名。
 
-**当天复测**　Codex CLI 0.176.0-alpha.10 在独立夹具完成最小轮次，app-server 完成 stdio 握手并返回模型及支持档位目录。目录用于筛选候选组合，实际执行和配置生效仍须逐一取证。Kimi Code 2.9.1 的 ACP 握手成功，创建会话返回 `-32000`，本机 provider 列表为空。Claude Code 2.1.325 的结构化 CLI 已完成最小轮次，仍须验证正式托管执行、权限回送和恢复。以上为独立探针，P8 以经过 Relay 的实际记录验收。[Codex App Server](https://learn.chatgpt.com/docs/app-server) · [Kimi Code ACP](https://moonshotai.github.io/kimi-code/en/reference/kimi-acp) · [Claude Code 批处理](https://code.claude.com/docs/en/headless)
+**当天复测**　Codex CLI 0.176.0-alpha.10 的 App Server 完成 stdio 握手并返回各模型的支持档位。隔离夹具以具名只读 profile 执行一轮，官方会话回执确认 `gpt-6.2-sol` 和 `low`，当前轮次正常结束。Kimi Code 2.9.1 的 ACP 握手成功，创建会话返回 `-32000`，本机 provider 列表为空。Claude Code 2.1.325 通过 CLI 的权限回调在同一轮允许一项夹具读取、拒绝另一项，回执包含拒绝证据。P8 以经过 Relay 的实际记录验收。[Codex App Server](https://learn.chatgpt.com/docs/app-server) · [Kimi Code ACP](https://moonshotai.github.io/kimi-code/en/reference/kimi-acp) · [Claude Code 批处理](https://code.claude.com/docs/en/headless)
 
 ### Task P1 — 定协议、动作校验和验收契约
 
@@ -143,6 +143,7 @@ P6 与 P7 的独立用例可提前开发。集成验收先由真实 daemon 进�
 
 - [ ] 写失败用例。三条独立节点通过启动屏障证明重叠，发送回复与登记等待交换先后顺序，覆盖分页、重复唤醒、两个节点互等、发起方兼任执行者和上游答复失效。
 - [ ] 调度依赖已接纳且授权满足的节点，每个官方会话同一时刻一轮。等待和收件检查同次提交，轮次结束后释放执行位。将接纳结果持久入队到发起方收件对象，按能力启动下一轮并记录其处理证据。按并发量、轮次数与无进展时间限制循环，超限时显示原因和继续条件。无关消息不延长无进展时限。
+- [ ] 验证发起方没有执行节点时仍可被结果唤醒。每个执行轮次接收固定的节点任务标题、验收条件和授权输入，用户指定参与方及分工优先，并验证发起方能在受信范围内为未指定角色选择已接入的 harness。
 - [ ] 按用户约束校验修订。依照 `inputRefs` 和依赖关系使受影响的消息用途、结果和候选失效，保留其他可用结果。轮次恢复使用已确定的输入快照。允许重读消息，接纳结果时验证实际轮次、归属和依赖版本。
 - [ ] 持久化派发意图后才调用官方接口。恢复与取消先核对进程、会话、终止事件和产物。未知时暂停，证实旧轮次终止或隔离其副作用后才重派。原生恢复优先，重建只装载当前授权输入。原生历史重放保持历史归属。
 - [ ] 运行 `node --test scripts/smoke-collab-scheduler.mjs`。断言等待不占已结束轮次的执行位，已入队的回复仍能唤醒，有效结果只接纳一次，未知轮次、旧输入和迟到报告无法发布新结果。
