@@ -106,7 +106,7 @@ try {
   ok(expCwd === ROOT, 'cwd 展开为插件根', expCwd);
   const hs = await handshake(server.command, expArgs, expCwd, { ...process.env, PLUGIN_ROOT: ROOT, PLUGIN_DATA: dataDir });
   ok(hs.ok, '按 mcp.json 启动可完成 MCP initialize + tools/list', hs.error || '');
-  ok(hs.tools?.length === 15, '工具清单 = 15 个 relay_*', String(hs.tools?.length));
+  ok(hs.tools?.length === 16 && hs.tools?.some((t) => t.name === 'relay_collab'), '工具清单 = 16 个 relay_* 且含 relay_collab', String(hs.tools?.length));
   ok(hs.tools?.some((t) => t.name === 'relay_verify') && hs.tools?.some((t) => t.name === 'relay_session_end') && hs.tools?.some((t) => t.name === 'relay_archive_log'), '关键工具在清单内');
   const hsProps = (name) => hs.tools?.find((t) => t.name === name)?.inputSchema?.properties || {};
   ok(hsProps('relay_claim').ttl_minutes?.type === 'number', 'MCP tools/list 实际暴露 claim.ttl_minutes');

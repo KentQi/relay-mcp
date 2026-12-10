@@ -2,7 +2,7 @@
 // T084 验收:relay_rescue 公共契约( MCP/CLI schema)、旧接力单兼容与 T077 验收严格化。
 //
 // 覆盖(Task 7 brief + 控制方结转义务):
-//   1) MCP tools/list 仍恰好 15 个工具;relay_rescue schema 暴露 checkpoint/export 与
+//   1) MCP tools/list 恰好 16 个工具(含 relay_collab);旧 15 个工具 schema 与 relay_rescue 的 checkpoint/export 继续兼容;
 //      receiver/receiverVersion/account/mode/force/acceptance,且新字段全部可选(旧调用不改签名即可通过);
 //   2) CLI 按同一份 TOOLS schema 校验:新键被接受,未知键仍 exit 2;
 //   3) 新卡没有 receiver 时按 manual/fresh 降级(卡片 receiver=null / handoff.mode=fresh,takeover 不派发);
@@ -217,7 +217,7 @@ try {
   {
     tools = await mcpSession();
     const names = tools.map((t) => t.name);
-    ok(tools.length === 15, 'MCP tools/list 恰好 15 个工具(没有新增工具)', `got ${tools.length}:${names.join(',')}`);
+    ok(tools.length === 16 && names.includes('relay_collab'), 'MCP tools/list 恰好 16 个工具且含 relay_collab', `got ${tools.length}:${names.join(',')}`);
     ok(new Set(names).size === names.length, '工具名不重复');
     ok(names.includes('relay_rescue') && !names.some((n) => n.startsWith('relay_rescue_') && n !== 'relay_rescue'),
       'relay_rescue 仍是唯一抢救工具(没有拆分出新工具)');

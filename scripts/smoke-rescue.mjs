@@ -774,7 +774,7 @@ try {
     const plugin = JSON.parse(read(path.join(RELAY, 'plugin.json')));
     ok(pkg.version === plugin.version, 'package.json 与 plugin.json 版本一致', `${pkg.version} vs ${plugin.version}`);
     ok(/15 个 relay_\* 工具/.test(plugin.description), 'plugin 描述的工具数与实际一致(15)');
-    ok(TOOLS.length === 15, '工具数确为 15', String(TOOLS.length));
+    ok(TOOLS.length === 16 && TOOLS.some((tool) => tool.name === 'relay_collab'), '工具数确为 16 且含 relay_collab', String(TOOLS.length));
   }
 
   // ==========================================================================
