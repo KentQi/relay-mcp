@@ -5,6 +5,7 @@ import {
   makeCollabReceipt,
   validateCollabRequest,
 } from './contract.mjs';
+import { CollabRuntime } from './runtime.mjs';
 import { assertRootBindingCurrent } from './store.mjs';
 
 const clone = (value) => structuredClone(value);
@@ -59,6 +60,7 @@ const ensureSchedulerState = (run) => {
     ? run.scheduler
     : {};
   scheduler.sessionHandles = scheduler.sessionHandles || {};
+  scheduler.workspaceHandles = scheduler.workspaceHandles || {};
   scheduler.executionSlots = scheduler.executionSlots || {};
   scheduler.dispatchIntents = scheduler.dispatchIntents || [];
   scheduler.turnCounter = Number.isSafeInteger(scheduler.turnCounter)
@@ -372,6 +374,8 @@ export class CollabScheduler {
     limits = {},
     now = () => Date.now(),
     authorizeDispatch = null,
+    runtime = null,
+    worktreeManager = null,
   } = {}) {
     if (!store) throw new TypeError('CollabScheduler requires a durable CollabStore transaction interface');
     this.store = store;
@@ -379,6 +383,11 @@ export class CollabScheduler {
     this.limits = normalizeSchedulerLimits(limits);
     this.now = now;
     this.authorizeDispatch = authorizeDispatch;
+    this.runtime = runtime || new CollabRuntime({
+      controlRoot: store.controlRoot || null,
+      worktreeManager,
+      now,
+    });
     this.runnerId = `scheduler-${randomUUID()}`;
     this.effectUnknownPending = new Set();
   }
@@ -582,7 +591,11 @@ export class CollabScheduler {
     });
   }
 
-  async report(request, { adapterResult = null, identity: suppliedIdentity = null } = {}) {
+  async report(request, {
+    adapterResult = null,
+    identity: suppliedIdentity = null,
+    sessionUpdate = null,
+  } = {}) {
     let recovered = await this.store.recover(request.runId);
     const turn = (recovered.state.run.turns || []).find((item) => item.turnId === request.turnId);
     if (!turn) {
@@ -640,6 +653,16 @@ export class CollabScheduler {
               normalized.requestId,
             ),
           };
+        }
+        if (sessionUpdate?.sessionKey && sessionUpdate.sessionHandle) {
+          scheduler.sessionHandles[sessionUpdate.sessionKey] = clone(
+            sessionUpdate.sessionHandle,
+          );
+          Object.assign(activeTurn, clone(sessionUpdate.sessionFacts || {}));
+          const intent = scheduler.dispatchIntents.find(
+            (item) => item.turnId === activeTurn.turnId,
+          );
+          if (intent) Object.assign(intent, clone(sessionUpdate.sessionFacts || {}));
         }
         if (adapterResult?.callRef) activeTurn.callRef = adapterResult.callRef;
         const executedMessageIds = new Set(activeTurn.inputSnapshot?.messageIds || []);
@@ -1452,6 +1475,39 @@ export class CollabScheduler {
     });
   }
 
+  async #persistWorkspace(runId, prepared, workspace, executionFence) {
+    const workspaceRecord = this.runtime.workspaceRecord(workspace);
+    const fenceRecord = this.runtime.executionFenceRecord(executionFence);
+    await this.store.transact(runId, {}, (state) => {
+      const scheduler = ensureSchedulerState(state.run);
+      const turn = state.run.turns.find((item) => item.turnId === prepared.turn.turnId);
+      const intent = scheduler.dispatchIntents.find(
+        (item) => item.turnId === prepared.turn.turnId,
+      );
+      const workspaceFacts = {
+        workspace: clone(workspaceRecord),
+        executionFence: clone(fenceRecord),
+      };
+      if (turn) Object.assign(turn, clone(workspaceFacts));
+      if (intent) Object.assign(intent, clone(workspaceFacts));
+      scheduler.workspaceHandles[prepared.node.nodeId] = {
+        runId,
+        nodeId: prepared.node.nodeId,
+        ...clone(workspaceFacts),
+      };
+      return {
+        state,
+        events: [{
+          type: 'workspace_bound',
+          nodeId: prepared.node.nodeId,
+          turnId: prepared.turn.turnId,
+          mode: workspaceRecord?.mode || null,
+          fenceBackend: fenceRecord?.backend || null,
+        }],
+      };
+    });
+  }
+
   async #markEffectUnknown(runId, prepared, error, returned = null) {
     const callRef = error?.callRef || returned?.callRef || null;
     const message = error?.message || 'adapter returned an unknown side-effect state';
@@ -1542,6 +1598,56 @@ export class CollabScheduler {
     });
   }
 
+  async #persistAdapterFailure(runId, prepared, adapterResult, error = null) {
+    if (
+      adapterResult?.sideEffect === 'unknown'
+      || adapterResult?.status === 'effect_unknown'
+      || adapterResult?.kind === 'effect_unknown'
+      || error?.sideEffect === 'unknown'
+    ) {
+      await this.#markEffectUnknown(runId, prepared, error, adapterResult);
+      return null;
+    }
+    const failure = adapterResult || {};
+    try {
+      const receipt = await this.report({
+        root: prepared.controlRoot,
+        action: 'report',
+        runId,
+        nodeId: prepared.node.nodeId,
+        attempt: prepared.turn.attempt,
+        turnId: prepared.turn.turnId,
+        outcome: 'fail',
+        requestId: `adapter-fail-${prepared.turn.turnId}`,
+      }, {
+        adapterResult: {
+          callRef: failure.callRef || null,
+          body: {
+            error: {
+              status: failure.status || null,
+              code: failure.code || 'adapter_error',
+              message: failure.message || 'adapter failed before producing a result',
+              details: failure.details ?? null,
+            },
+          },
+          failure: clone(failure),
+        },
+      });
+      if (receipt.status === COLLAB_STATUSES.REJECTED) {
+        await this.#markEffectUnknown(
+          runId,
+          prepared,
+          new Error(`known adapter failure was rejected: ${receipt.code}`),
+          failure,
+        );
+      }
+      return receipt;
+    } catch (persistenceError) {
+      await this.#markEffectUnknown(runId, prepared, persistenceError, failure);
+      return null;
+    }
+  }
+
   async #guardDispatch(runId, prepared) {
     const recovered = await this.store.recover(runId);
     const run = recovered.state.run;
@@ -1565,6 +1671,7 @@ export class CollabScheduler {
         throw error;
       }
     }
+    return run;
   }
 
   async #markBindingGuardFailure(runId, prepared, error) {
@@ -1602,8 +1709,9 @@ export class CollabScheduler {
   async #dispatchNode(runId, nodeId) {
     const prepared = await this.#prepareDispatch(runId, nodeId);
     if (!prepared) return null;
+    let guardedRun = null;
     try {
-      await this.#guardDispatch(runId, prepared);
+      guardedRun = await this.#guardDispatch(runId, prepared);
     } catch (error) {
       await this.#markBindingGuardFailure(runId, prepared, error);
       return null;
@@ -1618,131 +1726,146 @@ export class CollabScheduler {
       return null;
     }
 
-    let session = prepared.existingSession;
-    let sessionMode = session ? 'resume' : 'open';
-    let historyMode = session ? 'native' : 'authorized-current';
+    let workspaceReceipt;
+    try {
+      workspaceReceipt = await this.runtime.prepareWorkspace({
+        run: guardedRun,
+        node: prepared.node,
+        participant: prepared.participant,
+        turn: prepared.turn,
+      });
+    } catch (error) {
+      workspaceReceipt = {
+        ok: false,
+        status: error?.status || 'error',
+        code: error?.code || 'workspace_prepare_failed',
+        message: error?.message || String(error),
+        sideEffect: error?.sideEffect || 'unknown',
+      };
+    }
+    if (!workspaceReceipt?.ok) {
+      await this.#persistAdapterFailure(runId, prepared, workspaceReceipt);
+      return null;
+    }
+    if (workspaceReceipt.workspace) {
+      try {
+        await this.#persistWorkspace(
+          runId,
+          prepared,
+          workspaceReceipt.workspace,
+          workspaceReceipt.executionFence,
+        );
+      } catch (error) {
+        await this.#markEffectUnknown(runId, prepared, error, workspaceReceipt);
+        return null;
+      }
+    }
+
+    let session = null;
+    let sessionMode = prepared.existingSession ? 'resume' : 'open';
+    let historyMode = prepared.existingSession ? 'native' : 'authorized-current';
     let historyOwner = prepared.participant.participantId;
     let sessionEvidence = null;
-    if (session && typeof adapter.resumeSession === 'function') {
-      try {
-        session = await adapter.resumeSession(session, {
-          controlRoot: prepared.controlRoot,
-          runId,
-          participantId: prepared.participant.participantId,
-          nodeRevision: prepared.node.nodeRevision,
-          planRevision: prepared.inputSnapshot.planRevision,
-          inputSnapshot: prepared.inputSnapshot,
-          authorizedInputs: prepared.authorizedInputs,
-        });
-        historyMode = session?.historyMode || 'native';
-        historyOwner = session?.historyOwner || historyOwner;
-        sessionEvidence = session?.evidenceRef || session?.evidence || null;
-      } catch (error) {
-        if (
-          error?.sideEffect === 'unknown'
-          || !['native_resume_unavailable', 'capability_unsupported'].includes(error?.code)
-        ) {
-          await this.#markEffectUnknown(runId, prepared, error);
-          return null;
-        }
+    const sessionContext = this.runtime.sessionContext({
+      run: guardedRun,
+      node: prepared.node,
+      participant: prepared.participant,
+      workspace: workspaceReceipt.workspace,
+      executionFence: workspaceReceipt.executionFence,
+    });
+    if (prepared.existingSession) {
+      const resumed = await this.runtime.resumeSession(
+        adapter,
+        prepared.existingSession,
+        sessionContext,
+      );
+      if (!resumed?.ok) {
+        await this.#persistAdapterFailure(runId, prepared, resumed);
+        return null;
+      }
+      if (resumed.status === 'rebuild') {
         sessionMode = 'rebuild';
         historyMode = 'authorized-current';
         session = null;
+      } else {
+        session = resumed.session;
+        sessionMode = resumed.mode === 'resume-handle' ? 'resume-handle' : 'resume';
+        historyMode = session?.historyMode || 'native';
+        historyOwner = session?.historyOwner || historyOwner;
+        sessionEvidence = session?.evidenceRef || session?.evidence || resumed.evidence || null;
       }
-    } else if (session) {
-      sessionMode = 'resume-handle';
-      historyMode = session?.historyMode || 'resume-handle';
-      historyOwner = session?.historyOwner || historyOwner;
-    } else {
-      sessionMode = 'open';
-      historyMode = 'authorized-current';
     }
     if (!session) {
+      const opened = await this.runtime.openSession(adapter, sessionContext);
+      if (!opened?.ok) {
+        await this.#persistAdapterFailure(runId, prepared, opened);
+        return null;
+      }
+      session = opened.session;
+      sessionMode = prepared.existingSession ? 'rebuild' : 'open';
+      historyMode = session?.historyMode || 'authorized-current';
+      historyOwner = session?.historyOwner || historyOwner;
+      sessionEvidence = session?.evidenceRef || session?.evidence || null;
+    }
+    if (session) {
       try {
-        session = await adapter.openSession({
-          controlRoot: prepared.controlRoot,
+        await this.#persistSessionHandle(
           runId,
-          participant: prepared.participant,
-          nodeRevision: prepared.node.nodeRevision,
-          planRevision: prepared.inputSnapshot.planRevision,
-          inputSnapshot: prepared.inputSnapshot,
-          authorizedInputs: prepared.authorizedInputs,
-        });
-        historyMode = session?.historyMode || 'authorized-current';
-        historyOwner = session?.historyOwner || historyOwner;
-        sessionEvidence = session?.evidenceRef || session?.evidence || null;
+          prepared.sessionKey,
+          this.runtime.sessionRecord(session),
+          prepared.turn.turnId,
+          {
+            sessionMode,
+            historyMode,
+            historyOwner,
+            sessionEvidence,
+            sessionBinding: {
+              adapterId: session.adapterId || adapter.adapterId || null,
+              participantId: session.participantId || prepared.participant.participantId,
+              role: session.role || prepared.node.role,
+              cwd: session.cwd || workspaceReceipt.workspace?.path || null,
+            },
+          },
+        );
       } catch (error) {
         await this.#markEffectUnknown(runId, prepared, error);
         return null;
       }
     }
-    try {
-      await this.#persistSessionHandle(
-        runId,
-        prepared.sessionKey,
-        session,
-        prepared.turn.turnId,
-        {
-          sessionMode,
-          historyMode,
-          historyOwner,
-          sessionEvidence,
-        },
-      );
-    } catch (error) {
-      await this.#markEffectUnknown(runId, prepared, error);
-      return null;
-    }
 
-    let adapterResult;
-    try {
-      adapterResult = await adapter.startTurn(session, {
-        runId,
-        controlRoot: prepared.controlRoot,
-        participant: prepared.participant,
-        node: prepared.node,
-        turn: {
-          turnId: prepared.turn.turnId,
-          attempt: prepared.turn.attempt,
-        },
-        inputSnapshot: prepared.inputSnapshot,
-        authorizedInputs: prepared.authorizedInputs,
-        messages: prepared.messages,
-        sessionMode,
-      });
-    } catch (error) {
-      if (
-        error?.sideEffect === 'unknown'
-        || error?.code === 'turn_timeout'
-        || error?.sideEffect !== 'none'
-      ) {
-        await this.#markEffectUnknown(runId, prepared, error);
-      } else {
-        try {
-          await this.report({
-            root: prepared.controlRoot,
-            action: 'report',
-            runId,
-            nodeId: prepared.node.nodeId,
-            attempt: prepared.turn.attempt,
-            turnId: prepared.turn.turnId,
-            outcome: 'fail',
-            requestId: `adapter-fail-${prepared.turn.turnId}`,
-          }, {
-            adapterResult: {
-              callRef: error?.callRef || null,
-              body: { error: error?.message || String(error) },
-            },
-          });
-        } catch (persistenceError) {
-          await this.#markEffectUnknown(runId, prepared, persistenceError, error);
-        }
-      }
-      return null;
-    }
+    const adapterResult = await this.runtime.startTurn(adapter, session, {
+      runId,
+      controlRoot: prepared.controlRoot,
+      participant: prepared.participant,
+      node: prepared.node,
+      role: prepared.node.role || prepared.participant.role,
+      participantId: prepared.participant.participantId,
+      turnId: prepared.turn.turnId,
+      turn: {
+        turnId: prepared.turn.turnId,
+        attempt: prepared.turn.attempt,
+      },
+      inputSnapshot: prepared.inputSnapshot,
+      authorizedInputs: prepared.authorizedInputs,
+      messages: prepared.messages,
+      inputRefs: prepared.node.inputRefs || [],
+      sessionMode,
+    });
 
-    if (adapterResult?.status === 'effect_unknown') {
+    if (adapterResult?.kind === 'effect_unknown' || adapterResult?.status === 'effect_unknown') {
       await this.#markEffectUnknown(runId, prepared, null, adapterResult);
+      return null;
+    }
+    if (adapterResult?.kind === 'failure') {
+      await this.#persistAdapterFailure(runId, prepared, adapterResult);
+      return null;
+    }
+    if (adapterResult?.kind === 'permission_required') {
+      await this.#persistAdapterFailure(runId, prepared, {
+        ...adapterResult,
+        code: 'permission_required',
+        message: 'adapter requires permission handling before a turn result can be accepted',
+      });
       return null;
     }
     try {
@@ -1768,6 +1891,21 @@ export class CollabScheduler {
           callRef: adapterResult?.callRef || null,
           body: adapterResult?.body ?? null,
           waitingOn: adapterResult?.waitingOn || [],
+          adapterStatus: adapterResult?.status || null,
+          adapterEvidence: adapterResult?.evidence || null,
+        },
+        sessionUpdate: {
+          sessionKey: prepared.sessionKey,
+          sessionHandle: this.runtime.sessionRecord(session),
+          sessionFacts: {
+            sessionMode,
+            historyMode,
+            historyOwner,
+            sessionEvidence,
+            adapterStatus: adapterResult?.status || null,
+            adapterCallRef: adapterResult?.callRef || null,
+            adapterEvidence: clone(adapterResult?.evidence || null),
+          },
         },
       });
       if (reportReceipt.status === COLLAB_STATUSES.REJECTED) {
