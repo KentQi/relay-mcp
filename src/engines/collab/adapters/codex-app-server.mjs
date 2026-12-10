@@ -1,10 +1,11 @@
+import { ADAPTER_OPERATIONS } from '../contract.mjs';
 import {
-  ADAPTER_OPERATIONS,
-  normalizeAdapterCapability,
-} from '../contract.mjs';
+  collabAdapterCapability,
+  resolveAdapterBinary,
+} from './registry.mjs';
 
-export const CODEX_APP_SERVER_DEFAULT_BINARY =
-  '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
+export const CODEX_APP_SERVER_DEFAULT_BINARY = 'codex';
+export const CODEX_APP_SERVER_TRANSPORT = 'app-server';
 
 const unavailable = (operation) => ({
   ok: false,
@@ -17,22 +18,27 @@ const unavailable = (operation) => ({
 });
 
 export const createCodexAppServerAdapter = (options = {}) => {
-  const trustedProfile = options.trustedProfile || {};
-  const capabilityResult = normalizeAdapterCapability({
-    adapterId: 'codex-app-server',
-    version: trustedProfile.version || 'unknown',
+  const profile = options.profile || {};
+  const binary = resolveAdapterBinary({
+    binary: options.binary,
+    envKey: 'RELAY_CODEX_BIN',
+    command: CODEX_APP_SERVER_DEFAULT_BINARY,
+  });
+  const capabilityResult = collabAdapterCapability('codex', {
+    ...profile,
     verified: false,
-    evidenceRef: trustedProfile.evidenceRef || 'unverified:codex-app-server',
+    transport: CODEX_APP_SERVER_TRANSPORT,
+    evidenceRef: profile.evidenceRef || 'unverified:codex-app-server',
     operations: [...ADAPTER_OPERATIONS],
-    models: trustedProfile.models,
-    supportsEffort: true,
-    efforts: trustedProfile.efforts,
+  }, {
+    transport: CODEX_APP_SERVER_TRANSPORT,
+    operations: [...ADAPTER_OPERATIONS],
   });
   if (!capabilityResult.ok) throw new Error('invalid Codex app-server capability profile');
 
   return Object.freeze({
-    adapterId: 'codex-app-server',
-    binary: options.binary || CODEX_APP_SERVER_DEFAULT_BINARY,
+    adapterId: 'codex',
+    binary,
     getCapability: () => structuredClone(capabilityResult.capability),
     getCapabilityError: () => null,
     probe: async () => unavailable('probe'),

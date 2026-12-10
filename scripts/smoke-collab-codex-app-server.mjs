@@ -17,11 +17,30 @@ const loadAdapterModule = async () => {
   }
 };
 
-const trustedProfile = () => ({
+const measuredProfile = () => ({
+  ok: true,
+  status: 'ready',
   verified: true,
+  transport: 'app-server',
   version: '0.176.0-alpha.10',
   evidenceRef: 'fixture://codex-app-server/0.176.0-alpha.10',
+  authentication: {
+    status: 'authenticated',
+    evidenceRef: 'fixture://codex-app-server/authentication',
+  },
   models: ['gpt-6.2-sol'],
+  modelEfforts: {
+    'gpt-6.2-sol': ['low'],
+  },
+  supportsEffort: true,
+  defaultModel: 'gpt-6.2-sol',
+  defaultEffort: 'low',
+  catalogEvidenceRef: 'fixture://codex-app-server/model-catalog',
+  effectiveConfigurations: [{
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    evidenceRef: 'fixture://codex-app-server/thread-start-and-turn-completed',
+  }],
   efforts: ['low'],
   permissionProfile: 'relay_p0',
 });
@@ -42,7 +61,7 @@ const fixtureScript = (directory, source) => {
   return filename;
 };
 
-test('factory_exports_every_current_adapter_operation_without_preverified_capability', async () => {
+test('factory_uses_codex_id_profile_transport_and_safe_binary_resolution', async () => {
   const adapterModule = await loadAdapterModule();
   assert.equal(
     typeof adapterModule.createCodexAppServerAdapter,
@@ -52,19 +71,38 @@ test('factory_exports_every_current_adapter_operation_without_preverified_capabi
 
   const adapter = adapterModule.createCodexAppServerAdapter({
     binary: '/fixture/codex',
-    trustedProfile: trustedProfile(),
+    profile: measuredProfile(),
     workspaceRoot: '/fixture/workspace',
   });
 
+  assert.equal(adapter.adapterId, 'codex');
+  assert.equal(adapter.binary, '/fixture/codex');
+  assert.equal(adapter.getCapability().transport, 'app-server');
   for (const operation of ADAPTER_OPERATIONS) {
     assert.equal(typeof adapter[operation], 'function', `missing adapter operation ${operation}`);
   }
   assert.equal(adapter.getCapability().verified, false);
 
   const registry = createAdapterRegistry([adapter]);
-  const registered = registry.get('codex-app-server');
+  const registered = registry.get('codex');
   assert.ok(registered, 'host registry must accept the factory output');
   assert.deepEqual(registered.getCapability().operations, ADAPTER_OPERATIONS);
+
+  const previous = process.env.RELAY_CODEX_BIN;
+  process.env.RELAY_CODEX_BIN = '/verified/codex';
+  try {
+    assert.equal(
+      adapterModule.createCodexAppServerAdapter().binary,
+      '/verified/codex',
+    );
+  } finally {
+    if (previous === undefined) delete process.env.RELAY_CODEX_BIN;
+    else process.env.RELAY_CODEX_BIN = previous;
+  }
+  const unprofiled = adapterModule.createCodexAppServerAdapter();
+  assert.equal(unprofiled.getCapability().verified, false);
+  assert.equal(unprofiled.getCapability().models, undefined);
+  assert.equal(unprofiled.getCapability().efforts, undefined);
 });
 
 test('jsonl_rpc_has_bounded_lines_timeouts_deferred_requests_and_explicit_close_evidence', async (t) => {
