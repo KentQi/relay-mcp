@@ -1621,6 +1621,11 @@ export class CollabScheduler {
     if (capability.verified !== true) {
       return failed(`adapter ${participant.adapterId} capability is not verified`);
     }
+    if (capability.adapterId !== participant.adapterId) {
+      return failed(
+        `capability profile ${capability.adapterId} does not belong to adapter ${participant.adapterId}`,
+      );
+    }
     const missingOperation = capability.operations.find(
       (operation) => typeof adapter[operation] !== 'function',
     );

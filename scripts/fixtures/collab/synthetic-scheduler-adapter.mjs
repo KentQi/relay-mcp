@@ -56,7 +56,15 @@ export const createSyntheticAdapter = ({
         version: 'fixture-1',
         evidenceRef: `fixture://${adapterId}`,
         verified: true,
-        operations: ['probe', 'openSession', 'startTurn', 'readEvents', 'closeSession'],
+        operations: [
+          'probe',
+          'openSession',
+          'resumeSession',
+          'startTurn',
+          'readEvents',
+          'cancelTurn',
+          'closeSession',
+        ],
       };
     },
     setStateProbe(probe) { stateProbe = probe; },

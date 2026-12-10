@@ -534,7 +534,7 @@ export class CollabRuntime {
             session,
             officialTurn: receipt.turn || null,
             event,
-            actionDigest: collabConstraintsDigest(request.action),
+            requestedActionDigest: collabConstraintsDigest(request.action),
             request: sanitize(request),
           },
         );
@@ -614,7 +614,7 @@ export class CollabRuntime {
         || live.nodeId !== node.nodeId
         || live.turnId !== turn.turnId
         || live.adapterId !== participant.adapterId
-        || live.actionDigest !== collabConstraintsDigest(request.action)
+        || live.requestedActionDigest !== collabConstraintsDigest(request.action)
       ) {
         return failure(
           'permission_binding_unavailable',
@@ -657,6 +657,7 @@ export class CollabRuntime {
         ...sanitize(requested.approval),
         nodeRevision: turn.nodeRevision,
       };
+      live.approvalActionDigest = approval.actionDigest;
       session.permissionApprovals ||= [];
       if (
         !session.permissionApprovals.some(
@@ -697,7 +698,7 @@ export class CollabRuntime {
       || live.nodeId !== pendingApproval.nodeId
       || live.turnId !== pendingApproval.turnId
       || live.adapterId !== pendingApproval.adapterId
-      || live.actionDigest !== pendingApproval.actionDigest
+      || live.approvalActionDigest !== pendingApproval.actionDigest
     ) {
       return failure(
         'permission_binding_unavailable',

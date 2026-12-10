@@ -418,6 +418,37 @@ test('plan_rejects_an_ambiguous_adapter_id_profile_for_a_generic_participant', a
   }
 });
 
+test('plan_rejects_a_verified_capability_profile_for_a_different_adapter_id', async () => {
+  const runId = 'run-runtime-plan-mismatched-capability-adapter';
+  const base = createSyntheticAdapter();
+  const mismatched = {
+    ...base,
+    getCapability() {
+      return {
+        ...base.getCapability(),
+        adapterId: 'another-adapter',
+      };
+    },
+  };
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapters: { synthetic: mismatched },
+    planShouldComplete: false,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    assert.equal(harness.planned.status, 'rejected', JSON.stringify(harness.planned));
+    assert.equal(harness.planned.code, 'capability_unsupported');
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.planRevision, 0);
+    assert.equal(snapshot.run.nodes.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test('plan_prefers_a_participant_specific_adapter_over_shared_adapter_id_profiles', async () => {
   const runId = 'run-runtime-plan-participant-specific-adapter';
   const baseSpecific = createSyntheticAdapter({
@@ -853,6 +884,75 @@ test('official_permission_request_binds_exact_user_turn_action_and_is_consumed_o
     assert.equal(retry.code, 'approval_consumed');
     const afterRetry = await harness.scheduler.status(runId);
     assert.equal(afterRetry.run.results.length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('normalized_permission_action_digest_remains_bound_to_the_live_official_request', async () => {
+  const runId = 'run-runtime-permission-normalized-action';
+  const expiresAt = Date.now() + 30_000;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-normalized-permission' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-normalized',
+          action: {
+            kind: 'file_write',
+            path: 'src\\permission-result.txt',
+          },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async () => ({
+      ok: true,
+      events: [
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'propose',
+            body: { summary: 'normalized action approved' },
+          }),
+        },
+        { type: 'turn.completed' },
+      ],
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+    assert.deepEqual(approval.action, {
+      kind: 'file_write',
+      path: 'src/permission-result.txt',
+    });
+
+    const authorized = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-normalized-action',
+    }, { identity: user });
+    assert.equal(authorized.status, 'completed', JSON.stringify(authorized));
+    const completed = await harness.scheduler.status(runId);
+    assert.equal(completed.run.results.length, 1);
   } finally {
     await harness.cleanup();
   }
