@@ -18,6 +18,8 @@ import {
   COLLAB_ERROR_CODES,
   COLLAB_STATUSES,
   collabConstraintsDigest,
+  collabIdempotencyKey,
+  collabRequestDigest,
   makeCollabReceipt,
   normalizeCollabRequest,
   validateCollabRequest,
@@ -440,8 +442,7 @@ const ensureControlRun = async (store) => {
   }
 };
 
-const requestDigestOf = (request) =>
-  createHash('sha256').update(JSON.stringify(request)).digest('hex');
+const requestDigestOf = collabRequestDigest;
 
 const startReceipt = (request, runId) =>
   makeCollabReceipt({
@@ -490,6 +491,88 @@ const schedulerLifecycleReceipt = (action, request, result) => {
   });
 };
 
+const withoutCallRefs = (value) => {
+  if (Array.isArray(value)) return value.map(withoutCallRefs);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => !['callRef', 'call_ref'].includes(key))
+      .map(([key, item]) => [key, withoutCallRefs(item)]),
+  );
+};
+
+const projectStatusForIdentity = (snapshot, identity) => {
+  const projected = clone(snapshot);
+  const run = projected.run;
+  if (!run || identity.kind !== 'participant') return projected;
+
+  const participantId = identity.participantId || identity.id;
+  const participant = (run.participants || []).find(
+    (item) => item.participantId === participantId,
+  ) || (run.constraints?.participants || []).find(
+    (item) => item.participantId === participantId,
+  );
+  const allParticipants = (run.participants || []).length > 0
+    ? run.participants
+    : run.constraints?.participants || [];
+  const uniqueSessionRef = participant?.sessionRef
+    && allParticipants.filter((item) => item.sessionRef === participant.sessionRef).length === 1
+    ? participant.sessionRef
+    : null;
+  const sessionKeys = new Set([
+    participantId,
+    uniqueSessionRef,
+  ].filter(Boolean));
+  const currentOwnNodeIds = new Set(
+    (run.nodes || [])
+      .filter((node) => node.participantId === participantId)
+      .map((node) => node.nodeId),
+  );
+  const dependencyNodeIds = new Set();
+  for (const node of run.nodes || []) {
+    if (!currentOwnNodeIds.has(node.nodeId)) continue;
+    for (const dependency of node.dependsOn || []) dependencyNodeIds.add(dependency);
+    for (const dependency of node.inputRefs || []) dependencyNodeIds.add(dependency);
+  }
+
+  run.messages = (run.messages || []).filter(
+    (message) => message.recipient === participantId,
+  );
+  run.turns = (run.turns || []).map((turn) => {
+    if (turn.participantId === participantId) return turn;
+    return withoutCallRefs({
+      ...turn,
+      callRef: null,
+    });
+  });
+  run.results = (run.results || []).map((result) => {
+    if (
+      result.participantId === participantId
+      || dependencyNodeIds.has(result.nodeId)
+    ) {
+      return result;
+    }
+    return {
+      ...result,
+      body: null,
+    };
+  });
+  if (run.scheduler) {
+    run.scheduler.sessionHandles = Object.fromEntries(
+      Object.entries(run.scheduler.sessionHandles || {})
+        .filter(([sessionKey]) => sessionKeys.has(sessionKey)),
+    );
+    run.scheduler.executionSlots = Object.fromEntries(
+      Object.entries(run.scheduler.executionSlots || {})
+        .filter(([sessionKey]) => sessionKeys.has(sessionKey)),
+    );
+    run.scheduler.dispatchIntents = (run.scheduler.dispatchIntents || []).filter(
+      (intent) => intent.participantId === participantId,
+    );
+  }
+  return projected;
+};
+
 const invokeStart = async ({
   store,
   controlRoot,
@@ -500,6 +583,37 @@ const invokeStart = async ({
   const normalized = normalizeCollabRequest({ ...request, root: controlRoot });
   if (!normalized.ok) return normalized.receipt;
   const canonicalRequest = normalized.request;
+  const idempotencyKey = collabIdempotencyKey({
+    controlRoot,
+    identity: connection.identity,
+    request: canonicalRequest,
+  });
+  const controlDigest = requestDigestOf(canonicalRequest);
+  await ensureControlRun(store);
+  const control = await store.recover(COORDINATOR_CONTROL_RUN);
+  let intent = control.state.startIntents?.[idempotencyKey] || null;
+  if (intent && intent.requestDigest !== controlDigest) {
+    return receiptRejected(
+      'start',
+      COLLAB_ERROR_CODES.IDEMPOTENCY_CONFLICT,
+      'start request digest changed for the same idempotency key',
+      canonicalRequest.requestId,
+    );
+  }
+  if (intent?.receipt?.status === COLLAB_STATUSES.ACCEPTED) {
+    const recoveredRun = await store.recover(intent.runId);
+    if (recoveredRun.state.run.status === 'preparing') {
+      await store.transact(intent.runId, {}, (state) => {
+        state.run.status = 'active';
+        return {
+          state,
+          events: [{ type: 'start_bound_recovered' }],
+        };
+      });
+    }
+    return clone(intent.receipt);
+  }
+
   const approval = await authorizeStart({
     connection,
     request: canonicalRequest,
@@ -523,25 +637,10 @@ const invokeStart = async ({
   });
   if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
 
-  await ensureControlRun(store);
-  const idempotencyKey = validated.details.idempotencyKey;
-  const controlDigest = requestDigestOf(validated.details.request);
-  const control = await store.recover(COORDINATOR_CONTROL_RUN);
-  let intent = control.state.startIntents?.[idempotencyKey] || null;
-  if (intent?.receipt?.status === COLLAB_STATUSES.ACCEPTED) {
-    const recoveredRun = await store.recover(intent.runId);
-    if (recoveredRun.state.run.status === 'preparing') {
-      await store.transact(intent.runId, {}, (state) => {
-        state.run.status = 'active';
-        return {
-          state,
-          events: [{ type: 'start_bound_recovered' }],
-        };
-      });
-    }
-    return clone(intent.receipt);
-  }
-  if (intent && intent.requestDigest !== controlDigest) {
+  if (
+    validated.details.idempotencyKey !== idempotencyKey
+    || requestDigestOf(validated.details.request) !== controlDigest
+  ) {
     return receiptRejected(
       'start',
       COLLAB_ERROR_CODES.IDEMPOTENCY_CONFLICT,
@@ -551,10 +650,22 @@ const invokeStart = async ({
   }
   let runId = intent?.runId || `run-${randomUUID()}`;
   if (!intent) {
-    intent = await store.transact(COORDINATOR_CONTROL_RUN, {}, (state) => {
+    const prepared = await store.transact(COORDINATOR_CONTROL_RUN, {}, (state) => {
       const current = state.startIntents?.[idempotencyKey];
       if (current) {
         runId = current.runId;
+        if (current.requestDigest !== controlDigest) {
+          return {
+            state,
+            events: [],
+            result: receiptRejected(
+              'start',
+              COLLAB_ERROR_CODES.IDEMPOTENCY_CONFLICT,
+              'start request digest changed for the same idempotency key',
+              canonicalRequest.requestId,
+            ),
+          };
+        }
         return { state, events: [], result: clone(current) };
       }
       const next = {
@@ -578,6 +689,8 @@ const invokeStart = async ({
         result: clone(next),
       };
     });
+    if (prepared?.schemaVersion) return prepared;
+    intent = prepared;
   }
   runId = intent.runId;
   const approvedAt = Date.now();
@@ -785,7 +898,7 @@ const invokeReceipt = async ({
         action: 'status',
         status: COLLAB_STATUSES.COMPLETED,
         requestId: canonicalRequest.requestId || null,
-        details: snapshot,
+        details: projectStatusForIdentity(snapshot, identity),
       });
       break;
     }
@@ -908,7 +1021,7 @@ const dispatchRequest = async ({
     setImmediate(() => close('shutdown-request'));
     return { ok: true, kind: 'shutdown', accepted: true };
   }
-  if (request.kind === 'status') {
+  if (testMode && request.kind === 'internal_status') {
     try {
       const snapshot = await scheduler.status(request.runId);
       return {
@@ -922,7 +1035,7 @@ const dispatchRequest = async ({
       return { ok: false, code: error?.code || 'status_failed', message: error?.message || String(error) };
     }
   }
-  if (request.kind === 'cancel') {
+  if (testMode && request.kind === 'internal_cancel') {
     const requestId = request.requestId || `cancel-${randomUUID()}`;
     try {
       const recovered = await store.recover(request.runId);

@@ -119,6 +119,8 @@ export const GITIGNORE_BASELINE = Object.freeze([
   // 抢救接力单(T048):本机运行时状态,内含 transcript 副本与工作区快照锚点。
   // 必须忽略:.relay/** 是受保护路径,不忽略会让下一次出场触发护栏而拒绝提交。
   '.relay/rescue/',
+  // 协作账本、租约和产物引用只属本机运行状态,不得进入仓库摘要或控制提交。
+  '.relay/collab/',
   '*.relay-bak-*',
   'coverage/', '*.log',
 ]);

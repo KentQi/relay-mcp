@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import {
   COLLAB_ERROR_CODES,
   COLLAB_STATUSES,
+  collabRequestDigest,
   makeCollabReceipt,
   validateCollabRequest,
+  validateCollabRequestAuthorization,
 } from './contract.mjs';
 import { assertRootBindingCurrent } from './store.mjs';
 
@@ -128,8 +130,7 @@ const contextFor = (state, identity) => ({
   now: Date.now(),
 });
 
-const requestDigest = (request) =>
-  structuralJson(request);
+const requestDigest = collabRequestDigest;
 
 const messageForParticipant = (run, participantId) =>
   (run.messages || []).filter((message) => (
@@ -400,7 +401,25 @@ export class CollabScheduler {
       recovered.state.run,
       recovered.state.run.initiatorId,
     );
-    const validated = validateCollabRequest(request, contextFor(recovered.state, identity));
+    const context = contextFor(recovered.state, identity);
+    const authorized = validateCollabRequestAuthorization(request, context);
+    if (authorized.status !== COLLAB_STATUSES.VALIDATED) return authorized;
+    const authorizedRequest = authorized.details.request;
+    const authorizedDigest = requestDigest(authorizedRequest);
+    const committed = recovered.receipts.get(authorized.details.idempotencyKey);
+    if (committed) {
+      if (committed.requestDigest !== authorizedDigest) {
+        return rejected(
+          'plan',
+          COLLAB_ERROR_CODES.IDEMPOTENCY_CONFLICT,
+          'plan idempotency key was reused with a different request',
+          authorized.requestId,
+        );
+      }
+      return clone(committed.receipt);
+    }
+
+    const validated = validateCollabRequest(request, context);
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const normalized = validated.details.request;
     const idempotencyKey = validated.details.idempotencyKey;

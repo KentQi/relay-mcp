@@ -7,6 +7,10 @@ import { normalizeCollabRequest } from './contract.mjs';
 
 const execFileAsync = promisify(execFile);
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
+const TRUSTED_FENCE_BRAND = Symbol('relay.collab.executionFence');
+
+export const isTrustedCollabExecutionFence = (value) =>
+  value?.[TRUSTED_FENCE_BRAND] === true;
 
 const failure = (status, code, message, details = null) => ({
   ok: false,
@@ -222,6 +226,8 @@ export const createCollabExecutionFence = async ({
     `(allow file-write* (literal ${sbplString('/dev/null')}))`,
     ...normalizedScope.map((scope) => allowRule(root, scope)),
   ];
+  const readDenyRules = normalizedDenyReadRoots.map((denied) =>
+    `(deny file-read-data (subpath ${sbplString(denied)}))`);
   const readRules = [
     `(allow file-read-data (subpath ${sbplString(root)}))`,
     `(allow file-read-data (subpath ${sbplString(tempReal)}))`,
@@ -241,6 +247,7 @@ export const createCollabExecutionFence = async ({
     '(deny network*)',
     '(deny file-write*)',
     ...writeRules,
+    ...readDenyRules,
     ...readRules,
     ...protectedWriteRules,
   ];
@@ -301,5 +308,9 @@ export const createCollabExecutionFence = async ({
       };
     },
   };
+  Object.defineProperty(fence, TRUSTED_FENCE_BRAND, {
+    value: true,
+    enumerable: false,
+  });
   return success('ready', { fence });
 };

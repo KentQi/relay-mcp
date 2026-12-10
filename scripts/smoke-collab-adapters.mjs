@@ -33,6 +33,31 @@ const profile = (overrides = {}) => ({
   ...overrides,
 });
 
+const measuredProfile = (overrides = {}) => ({
+  ok: true,
+  status: 'ready',
+  verified: true,
+  transport: 'stream-json',
+  authentication: {
+    status: 'authenticated',
+    evidenceRef: 'fixture://authentication',
+  },
+  evidenceRef: 'fixture://measured-capability',
+  catalogEvidenceRef: 'fixture://official-model-catalog',
+  models: ['fixture-model'],
+  modelEfforts: {
+    'fixture-model': ['low'],
+  },
+  defaultModel: 'fixture-model',
+  defaultEffort: 'low',
+  effectiveConfigurations: [{
+    model: 'fixture-model',
+    effort: 'low',
+    evidenceRef: 'fixture://official-effective-configuration',
+  }],
+  ...overrides,
+});
+
 const executionFence = (
   cwd,
   writeScope = ['src/**'],
@@ -245,7 +270,7 @@ test('codex_first_turn_then_same_session_uses_native_resume_and_parses_events', 
     model: 'fixture-model',
     effort: 'low',
   });
-  assert.equal(resumed.status, 'resumed');
+  assert.equal(resumed.status, 'resume_required');
   assert.equal(resumed.mode, 'native');
 
   const second = await adapter.startTurn(session, inputFor('turn-2'));
@@ -258,6 +283,389 @@ test('codex_first_turn_then_same_session_uses_native_resume_and_parses_events', 
   assert.equal(replay.ok, true);
   assert.ok(replay.nextCursor > 1);
   assert.ok(replay.events.every((event) => event.seq >= 1));
+});
+
+test('real_adapters_start_unverified_and_do_not_probe_without_current_measurement', async () => {
+  const invocations = [];
+  const runCommand = async (invocation) => {
+    invocations.push(invocation);
+    return {
+      exitCode: 0,
+      signal: null,
+      stdout: 'unexpected-version\n',
+      stderr: '',
+    };
+  };
+  const adapters = [
+    createCodexAdapter({ runCommand }),
+    createKimiAdapter({ runCommand }),
+    createClaudeAdapter({ runCommand }),
+  ];
+
+  for (const adapter of adapters) {
+    const capability = adapter.getCapability();
+    assert.equal(capability.verified, false, adapter.adapterId);
+    const probed = await adapter.probe({});
+    assert.equal(probed.ok, false, adapter.adapterId);
+    assert.equal(probed.status, 'capability_unavailable', adapter.adapterId);
+    assert.equal(probed.audit.executed, false, adapter.adapterId);
+  }
+  assert.equal(invocations.length, 0);
+});
+
+test('official_binaries_are_user_selectable_and_never_personal_paths', () => {
+  const previous = new Map([
+    ['RELAY_CODEX_BIN', process.env.RELAY_CODEX_BIN],
+    ['RELAY_KIMI_BIN', process.env.RELAY_KIMI_BIN],
+    ['RELAY_CLAUDE_BIN', process.env.RELAY_CLAUDE_BIN],
+  ]);
+  process.env.RELAY_CODEX_BIN = '/verified/install/codex';
+  process.env.RELAY_KIMI_BIN = '/verified/install/kimi';
+  process.env.RELAY_CLAUDE_BIN = '/verified/install/claude';
+  try {
+    assert.equal(createCodexAdapter().binary, '/verified/install/codex');
+    assert.equal(createKimiAdapter().binary, '/verified/install/kimi');
+    assert.equal(createClaudeAdapter().binary, '/verified/install/claude');
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test('capability_verification_requires_version_authentication_catalog_and_effective_config', async () => {
+  const version = '2.9.1';
+  const runCommand = async () => ({
+    exitCode: 0,
+    signal: null,
+    stdout: `${version}\n`,
+    stderr: '',
+  });
+  const directoryOnly = createKimiAdapter({
+    binary: '/fixture/kimi',
+    runCommand,
+    probeVerifier: async ({ versionOutput }) => measuredProfile({
+      version: versionOutput,
+      supportsEffort: false,
+      efforts: undefined,
+      defaultEffort: null,
+      modelEfforts: {
+        'fixture-model': [],
+      },
+      effectiveConfigurations: [],
+    }),
+  });
+  const rejected = await directoryOnly.probe({ runVerification: true });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.status, 'capability_unavailable');
+  assert.match(rejected.message, /configuration|effective/i);
+  assert.equal(directoryOnly.getCapability().verified, false);
+  assert.deepEqual(directoryOnly.getCapability().operations, ['probe']);
+
+  const measured = createKimiAdapter({
+    binary: '/fixture/kimi',
+    runCommand,
+    probeVerifier: async ({ versionOutput }) => measuredProfile({
+      version: versionOutput,
+      supportsEffort: false,
+      efforts: undefined,
+      defaultEffort: null,
+      modelEfforts: {
+        'fixture-model': [],
+      },
+      effectiveConfigurations: [{
+        model: 'fixture-model',
+        effort: null,
+        evidenceRef: 'fixture://official-session-configuration',
+      }],
+    }),
+  });
+  const accepted = await measured.probe({ runVerification: true });
+  assert.equal(accepted.ok, true, accepted.message);
+  assert.equal(accepted.capability.verified, true);
+  assert.equal(accepted.capability.defaultModel, 'fixture-model');
+  assert.equal(accepted.capability.configurationEvidenceRef, 'fixture://official-session-configuration');
+});
+
+test('probe_failure_or_version_change_revokes_capability_operations', async () => {
+  let versionCalls = 0;
+  const invocations = [];
+  const adapter = createCodexAdapter({
+    binary: '/fixture/codex',
+    runCommand: async (invocation) => {
+      invocations.push(invocation);
+      versionCalls += 1;
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: versionCalls === 1
+          ? 'codex-cli 0.176.0-alpha.10\n'
+          : 'codex-cli 0.177.0\n',
+        stderr: '',
+      };
+    },
+    probeVerifier: async ({ versionOutput }) => measuredProfile({
+      transport: 'exec-json',
+      version: versionOutput,
+      models: ['gpt-6.2-sol'],
+      modelEfforts: {
+        'gpt-6.2-sol': ['low'],
+      },
+      defaultModel: 'gpt-6.2-sol',
+      defaultEffort: 'low',
+      effectiveConfigurations: [{
+        model: 'gpt-6.2-sol',
+        effort: 'low',
+        evidenceRef: 'fixture://exec-effective-configuration',
+      }],
+    }),
+  });
+  const registry = createAdapterRegistry([adapter]);
+  const verified = await registry.invoke('codex', 'probe', { runVerification: true });
+  assert.equal(verified.ok, true, verified.message);
+  assert.equal(verified.capability.verified, true);
+
+  const failed = await registry.invoke('codex', 'probe', { runVerification: true });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.status, 'capability_unavailable');
+  assert.equal(failed.capability.verified, false);
+  assert.deepEqual(failed.capability.operations, ['probe']);
+
+  const blocked = await registry.invoke('codex', 'openSession', {});
+  assert.equal(blocked.ok, false);
+  assert.ok(['unsupported', 'capability_unavailable'].includes(blocked.status));
+  assert.equal(invocations.length, 2);
+});
+
+test('provider_auth_failure_revokes_capability_before_later_operations', async () => {
+  const adapter = createCodexAdapter({
+    binary: '/fixture/codex',
+    profile: profile({ version: '0.176.0-alpha.10' }),
+    runCommand: async () => ({
+      exitCode: 1,
+      signal: null,
+      stdout: '',
+      stderr: 'login required: authentication expired',
+    }),
+  });
+  const { session } = await openFixtureSession(adapter);
+  const failed = await adapter.startTurn(session, inputFor('turn-auth-expired'));
+
+  assert.equal(failed.ok, false);
+  assert.equal(failed.status, 'capability_unavailable');
+  assert.equal(adapter.getCapability().verified, false);
+  assert.deepEqual(adapter.getCapability().operations, ['probe']);
+
+  const blocked = await adapter.resumeSession(session, {
+    cwd: session.cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'fixture-model',
+    effort: 'low',
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.status, 'capability_unavailable');
+});
+
+test('codex_app_server_evidence_does_not_verify_the_exec_transport', async () => {
+  const adapter = createCodexAdapter({
+    binary: '/fixture/codex',
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: 'codex-cli 0.176.0-alpha.10\n',
+      stderr: '',
+    }),
+    probeVerifier: async ({ versionOutput }) => measuredProfile({
+      transport: 'app-server',
+      version: versionOutput,
+      evidenceRef: 'fixture://codex-app-server-real-turn',
+      models: ['gpt-6.2-sol'],
+      modelEfforts: {
+        'gpt-6.2-sol': ['low'],
+      },
+      defaultModel: 'gpt-6.2-sol',
+      defaultEffort: 'low',
+      effectiveConfigurations: [{
+        model: 'gpt-6.2-sol',
+        effort: 'low',
+        evidenceRef: 'fixture://codex-app-server-thread-start-and-turn-completed',
+      }],
+    }),
+  });
+  const probed = await adapter.probe({ runVerification: true });
+
+  assert.equal(probed.ok, false);
+  assert.equal(probed.status, 'capability_unavailable');
+  assert.match(probed.message, /transport|app-server|exec/i);
+  assert.equal(adapter.getCapability().verified, false);
+});
+
+test('model_and_effort_selection_uses_model_efforts_and_the_verified_default', async () => {
+  const adapter = createCliAdapter({
+    adapterId: 'mapped',
+    binary: '/fixture/mapped',
+    transport: 'fixture-transport',
+    profile: {
+      status: 'ready',
+      verified: true,
+      transport: 'fixture-transport',
+      authentication: {
+        status: 'authenticated',
+        evidenceRef: 'fixture://mapped-auth',
+      },
+      version: '1.0.0',
+      evidenceRef: 'fixture://mapped-capability',
+      catalogEvidenceRef: 'fixture://mapped-catalog',
+      operations: ADAPTER_OPERATIONS,
+      models: ['model-a', 'model-b'],
+      modelEfforts: {
+        'model-a': ['low', 'high'],
+        'model-b': ['high'],
+      },
+      supportsEffort: true,
+      efforts: ['low', 'high'],
+      defaultModel: 'model-b',
+      defaultEffort: 'high',
+      effectiveConfigurations: [
+        {
+          model: 'model-a',
+          effort: 'low',
+          evidenceRef: 'fixture://model-a-low',
+        },
+        {
+          model: 'model-b',
+          effort: 'high',
+          evidenceRef: 'fixture://model-b-high',
+        },
+      ],
+    },
+    buildStartArgs: () => ['turn'],
+    buildResumeArgs: () => ['resume'],
+  });
+  const cwd = mkdtempSync(path.join(tmpdir(), 'relay-model-map-'));
+  const base = {
+    cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    writeScope: ['src/**'],
+    executionFence: executionFence(cwd),
+  };
+
+  const defaulted = await adapter.openSession(base);
+  assert.equal(defaulted.ok, true, defaulted.message);
+  assert.equal(defaulted.session.model, 'model-b');
+  assert.equal(defaulted.session.effort, 'high');
+  assert.equal(defaulted.session.configurationSource.model, 'official_default');
+  assert.equal(defaulted.session.configurationSource.effort, 'official_default');
+  assert.equal(
+    defaulted.session.capabilityBinding.configurationEvidenceRef,
+    'fixture://model-b-high',
+  );
+
+  const unsupportedEffort = await adapter.openSession({
+    ...base,
+    model: 'model-a',
+    effort: 'high',
+  });
+  assert.equal(unsupportedEffort.ok, false);
+  assert.equal(unsupportedEffort.status, 'capability_unavailable');
+  assert.match(unsupportedEffort.message, /model|effort|configuration/i);
+
+  const supported = await adapter.openSession({
+    ...base,
+    model: 'model-a',
+    effort: 'low',
+  });
+  assert.equal(supported.ok, true, supported.message);
+});
+
+test('native_resume_requires_a_matching_official_continuation_event', async () => {
+  const invocations = [];
+  const adapter = createCodexAdapter({
+    binary: '/fixture/codex',
+    profile: profile({ models: ['fixture-model'], version: '0.176.0-alpha.10' }),
+    runCommand: queuedRunner([
+      CODEX_EVENTS('thread-1', 1),
+      [
+        {
+          type: 'item.completed',
+          item: {
+            type: 'agent_message',
+            text: 'result without a native continuation event',
+          },
+        },
+        { type: 'turn.completed' },
+      ],
+      CODEX_EVENTS('thread-1', 3),
+    ], invocations),
+  });
+  const { session } = await openFixtureSession(adapter);
+  const first = await adapter.startTurn(session, inputFor('turn-1'));
+  assert.equal(first.ok, true, first.message);
+  assert.equal(first.turn.officialRef, 'thread-1');
+
+  const prepared = await adapter.resumeSession(session, {
+    cwd: session.cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'fixture-model',
+    effort: 'low',
+  });
+  assert.equal(prepared.status, 'resume_required');
+  assert.equal(prepared.mode, 'native');
+
+  const missingEvent = await adapter.startTurn(session, inputFor('turn-2'));
+  assert.equal(missingEvent.ok, false);
+  assert.equal(missingEvent.status, 'effect_unknown');
+  assert.equal(missingEvent.code, 'missing_resume_evidence');
+
+  const preparedAgain = await adapter.resumeSession(session, {
+    cwd: session.cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'fixture-model',
+    effort: 'low',
+  });
+  assert.equal(preparedAgain.status, 'resume_required');
+  const resumed = await adapter.startTurn(session, inputFor('turn-3'));
+  assert.equal(resumed.ok, true, resumed.message);
+  assert.equal(resumed.turn.resumeEvidence.officialRef, 'thread-1');
+  assert.equal(resumed.turn.resumeEvidence.adapterId, 'codex');
+  assert.equal(resumed.session.historyMode, 'native_resumed');
+});
+
+test('native_resume_rejects_changed_capability_binding_and_configuration', async () => {
+  const adapter = createSyntheticAdapter({
+    binary: '/fixture/synthetic',
+    profile: profile({ version: 'fixture-1' }),
+    runCommand: queuedRunner([[
+      { type: 'session.started', session_id: 'synthetic-bound' },
+      { type: 'result', subtype: 'success', result: 'bound result' },
+      { type: 'turn.completed' },
+    ]]),
+  });
+  const { session } = await openFixtureSession(adapter, 'synthetic-bound');
+  const first = await adapter.startTurn(session, inputFor('turn-bound-1'));
+  assert.equal(first.ok, true, first.message);
+  assert.equal(session.capabilityBinding.adapterId, 'synthetic');
+  assert.equal(session.capabilityBinding.version, 'fixture-1');
+  assert.equal(typeof session.capabilityBinding.evidenceRef, 'string');
+  assert.equal(typeof session.capabilityBinding.configurationDigest, 'string');
+
+  session.capabilityBinding.version = 'fixture-2';
+  const changedVersion = await adapter.resumeSession(session, {
+    cwd: session.cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'fixture-model',
+    effort: 'low',
+  });
+  assert.equal(changedVersion.ok, false);
+  assert.equal(changedVersion.code, 'capability_binding_changed');
+  assert.equal(session.officialRef, null);
+  assert.deepEqual(session.historyRefs, ['synthetic-bound']);
 });
 
 test('native_resume_rejects_changed_permission_scope_user_or_grant_version', async () => {
@@ -387,13 +795,22 @@ test('probe_override_cannot_flip_unavailable_with_version_only_but_accepts_measu
         stderr: '',
       };
     },
-    probeVerifier: async ({ versionOutput }) => ({
-      ok: true,
-      status: 'ready',
-      verified: true,
+    probeVerifier: async ({ versionOutput }) => measuredProfile({
       version: versionOutput,
       evidenceRef: 'measured:kimi:configured-after-p0',
       models: ['kimi-k2'],
+      modelEfforts: {
+        'kimi-k2': [],
+      },
+      defaultModel: 'kimi-k2',
+      defaultEffort: null,
+      supportsEffort: false,
+      efforts: undefined,
+      effectiveConfigurations: [{
+        model: 'kimi-k2',
+        effort: null,
+        evidenceRef: 'measured:kimi:official-session-configuration',
+      }],
     }),
   });
   const before = await adapter.probe({});
@@ -948,6 +1365,7 @@ test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group',
   const makeAdapter = () => createCliAdapter({
     adapterId: 'synthetic',
     binary: process.execPath,
+    version: 'fixture-1',
     profile: profile(),
     evidenceRef: 'fixture://signal-ignore',
     supportsEffort: true,

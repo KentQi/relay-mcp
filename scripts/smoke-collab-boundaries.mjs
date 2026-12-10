@@ -28,11 +28,25 @@ import {
 } from '../src/engines/collab/permissions.mjs';
 import { createCollabWorktreeManager } from '../src/engines/collab/worktrees.mjs';
 import { createCollabExecutionFence } from '../src/engines/collab/execution-fence.mjs';
-import { createCliAdapter } from '../src/engines/collab/adapters/registry.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
 
 const sha256 = (value) =>
   `sha256:${createHash('sha256').update(value).digest('hex')}`;
+
+const hasSandbox = existsSync('/usr/bin/sandbox-exec');
+
+const skipWithoutSandbox = (t) => {
+  if (hasSandbox) return false;
+  t.skip('requires macOS /usr/bin/sandbox-exec');
+  return true;
+};
+
+const findExecutable = (name) =>
+  String(process.env.PATH || '')
+    .split(path.delimiter)
+    .filter(Boolean)
+    .map((directory) => path.join(directory, name))
+    .find((candidate) => existsSync(candidate));
 
 const git = (cwd, ...args) => {
   const result = spawnSync('git', ['-C', cwd, ...args], {
@@ -147,6 +161,8 @@ const binding = ({
 const makeStore = async (repo, {
   profile = 'synthetic',
   scope = ['src/a/**'],
+  mode = 'worktree',
+  task = 'T088',
   now = () => 1_900_000_000_000,
 } = {}) => {
   const grant = startGrant({
@@ -157,6 +173,8 @@ const makeStore = async (repo, {
   const created = await createApprovalStore({
     adapterId: profile,
     startGrant: grant,
+    mode,
+    task,
     now,
   });
   assert.equal(created.ok, true, created.message);
@@ -180,6 +198,7 @@ test('out_of_scope_write_pauses_before_effect', async () => {
       binding: binding({
         action: { kind: 'file_write', path: 'src/b/escape.txt', contentSha256: sha256('escape') },
       }),
+      content: 'escape',
       execute: async () => {
         effects += 1;
         writeFileSync(path.join(repo.root, 'src', 'b', 'escape.txt'), 'escape');
@@ -203,6 +222,7 @@ test('out_of_scope_write_pauses_before_effect', async () => {
       binding: binding({
         action: { kind: 'file_write', path: 'src/a/linked/escape.txt', contentSha256: sha256('link') },
       }),
+      content: 'link',
       execute: async () => {
         effects += 1;
       },
@@ -229,6 +249,7 @@ test('out_of_scope_write_pauses_before_effect', async () => {
     const hardlinkBlocked = await store.executeApproval({
       approvalId: hardlink.approval.approvalId,
       binding: binding({ action: hardlinkAction }),
+      content: 'outside-overwrite',
       execute: async () => {
         effects += 1;
       },
@@ -351,9 +372,10 @@ test('stale_approval_is_rejected_before_execution_and_is_once_only', async () =>
 
     now = 1_900_000_000_000;
     let effects = 0;
+    const freshAction = { kind: 'network', target: 'https://example.invalid', method: 'POST' };
     const fresh = await store.requestApproval(participantRequest({
       officialRequestId: 'official-fresh',
-      action,
+      action: freshAction,
     }));
     await store.authorizeApproval(userDecision({
       approvalId: fresh.approval.approvalId,
@@ -362,7 +384,7 @@ test('stale_approval_is_rejected_before_execution_and_is_once_only', async () =>
     }));
     const executed = await store.executeApproval({
       approvalId: fresh.approval.approvalId,
-      binding: binding({ action }),
+      binding: binding({ action: freshAction }),
       execute: async () => {
         effects += 1;
       },
@@ -372,7 +394,7 @@ test('stale_approval_is_rejected_before_execution_and_is_once_only', async () =>
     assert.equal(effects, 1);
     const reused = await store.executeApproval({
       approvalId: fresh.approval.approvalId,
-      binding: binding({ action }),
+      binding: binding({ action: freshAction }),
       execute: async () => {
         effects += 1;
       },
@@ -418,6 +440,7 @@ test('_approval_cannot_outlive_start_grant_or_use_wildcard_write_target', async 
     const blocked = await store.executeApproval({
       approvalId: wildcard.approval.approvalId,
       binding: binding({ action: wildcardAction }),
+      content: 'glob',
       execute: async () => {
         effects += 1;
       },
@@ -466,10 +489,61 @@ test('p0_profile_limits_fail_closed_until_official_transport_is_verified', async
   }
 });
 
-test('_approval_workspace_and_adapter_enforce_write_scope_before_effect', async () => {
-  if (!existsSync('/usr/bin/sandbox-exec')) {
-    return;
+test('approval_store_validates_start_grant_against_the_actual_run_mode', async () => {
+  const repo = createRepository();
+  const fixed = constraints('synthetic', ['src/a/**']);
+  fixed.allowedModes = ['worktree'];
+  const grant = {
+    userId: 'user-1',
+    initiatorId: 'initiator-1',
+    controlRoot: repo.root,
+    constraintsDigest: collabConstraintsDigest(fixed),
+    constraints: fixed,
+    expiresAt: 2_000_000_000_000,
+    generation: 1,
+  };
+  try {
+    const missingMode = await createApprovalStore({
+      adapterId: 'synthetic',
+      startGrant: grant,
+      now: () => 1_900_000_000_000,
+    });
+    assert.equal(missingMode.ok, false);
+    assert.equal(missingMode.code, 'invalid_request');
+
+    const wrongMode = await createApprovalStore({
+      adapterId: 'synthetic',
+      mode: 'result',
+      startGrant: grant,
+      now: () => 1_900_000_000_000,
+    });
+    assert.equal(wrongMode.ok, false);
+    assert.equal(wrongMode.code, 'unsupported_mode');
+
+    const missingTask = await createApprovalStore({
+      adapterId: 'synthetic',
+      mode: 'worktree',
+      startGrant: grant,
+      now: () => 1_900_000_000_000,
+    });
+    assert.equal(missingTask.ok, false);
+    assert.equal(missingTask.code, 'invalid_request');
+
+    const actualMode = await createApprovalStore({
+      adapterId: 'synthetic',
+      mode: 'worktree',
+      task: 'T088',
+      startGrant: grant,
+      now: () => 1_900_000_000_000,
+    });
+    assert.equal(actualMode.ok, true, actualMode.message);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
   }
+});
+
+test('file_write_requires_current_fence_and_exact_content_before_effect', async (t) => {
+  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const store = await makeStore(repo, { profile: 'synthetic' });
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
@@ -508,66 +582,200 @@ test('_approval_workspace_and_adapter_enforce_write_scope_before_effect', async 
       officialRequestId: 'official-sandbox',
     }));
     await store.authorizeApproval(userDecision({ approvalId: requested.approval.approvalId }));
-    const fixture = new URL('./fixtures/collab/fenced-writer.mjs', import.meta.url).pathname;
-    const fencedFixture = path.join(made.worktree.path, '.relay-test-fenced-writer.mjs');
-    writeFileSync(fencedFixture, readFileSync(fixture));
-    const adapter = createCliAdapter({
-      adapterId: 'synthetic',
-      binary: process.execPath,
-      version: 'fixture-1',
-      evidenceRef: 'fixture://fenced-writer',
-      profile: {
-        status: 'ready',
-        verified: true,
-        models: ['fixture-model'],
-        supportsEffort: true,
-        efforts: ['low'],
-      },
-      nativeResumeAvailable: true,
-      buildStartArgs({ session }) {
-        return [fencedFixture, outside, allowed, `uid=${process.getuid?.() ?? 'unknown'}`];
-      },
-      buildResumeArgs() {
-        return [fencedFixture, outside, allowed, `uid=${process.getuid?.() ?? 'unknown'}`];
+    let externalEffects = 0;
+    const unsignedBinding = binding({
+      runId: 'run-sandbox',
+      nodeId: 'node-sandbox',
+      turnId: 'turn-sandbox',
+      action,
+      writeScope: ['src/a/**'],
+    });
+    const noFence = await store.executeApproval({
+      approvalId: requested.approval.approvalId,
+      binding: unsignedBinding,
+      content: 'allowed\n',
+      execute: async () => {
+        externalEffects += 1;
+        writeFileSync(outside, 'unverified\n');
       },
     });
+    assert.equal(noFence.ok, false);
+    assert.equal(noFence.status, 'capability_unavailable');
+    assert.equal(noFence.code, 'execution_fence_required');
+    assert.equal(externalEffects, 0);
+    assert.equal(existsSync(outside), false);
+    assert.equal(existsSync(allowed), false);
+    assert.equal(store.getApproval(requested.approval.approvalId).status, 'authorized');
+
+    let callbackEffects = 0;
+    const callbackBlocked = await store.executeApproval({
+      approvalId: requested.approval.approvalId,
+      binding: {
+        ...unsignedBinding,
+        executionFence: made.worktree.executionFence,
+      },
+      content: 'allowed\n',
+      execute: async () => {
+        callbackEffects += 1;
+      },
+    });
+    assert.equal(callbackBlocked.ok, false);
+    assert.equal(callbackBlocked.code, 'external_callback_forbidden');
+    assert.equal(callbackEffects, 0);
+    assert.equal(store.getApproval(requested.approval.approvalId).status, 'authorized');
+
+    let capturedInvocation = null;
+    const observedFence = new Proxy(made.worktree.executionFence, {
+      get(target, property, receiver) {
+        if (property === 'wrapInvocation') {
+          return (invocation) => {
+            capturedInvocation = invocation;
+            return target.wrapInvocation(invocation);
+          };
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const fencedBinding = {
+      ...unsignedBinding,
+      executionFence: observedFence,
+    };
+    const changedContent = await store.executeApproval({
+      approvalId: requested.approval.approvalId,
+      binding: fencedBinding,
+      content: 'different bytes\n',
+    });
+    assert.equal(changedContent.ok, false);
+    assert.equal(changedContent.status, 'paused');
+    assert.equal(changedContent.code, 'content_hash_mismatch');
+    assert.equal(existsSync(allowed), false);
+    assert.equal(store.getApproval(requested.approval.approvalId).status, 'authorized');
+
     const executed = await store.executeApproval({
       approvalId: requested.approval.approvalId,
+      binding: fencedBinding,
+      content: Buffer.from('allowed\n'),
+    });
+    assert.equal(executed.ok, true, executed.message);
+    assert.equal(executed.status, 'executed');
+    assert.equal(executed.result.sha256, sha256('allowed\n'));
+    assert.equal(Object.hasOwn(executed.result.evidence.termination, 'stdout'), false);
+    assert.equal(Object.hasOwn(executed.result.evidence.termination, 'stderr'), false);
+    assert.doesNotMatch(JSON.stringify(executed.result.evidence), /allowed\\n/);
+    assert.ok(capturedInvocation);
+    assert.equal(JSON.stringify(capturedInvocation.args).includes('allowed\\n'), false);
+    assert.equal(
+      capturedInvocation.args.includes(Buffer.from('allowed\n').toString('base64')),
+      false,
+    );
+    assert.equal(readFileSync(allowed, 'utf8'), 'allowed\n');
+    assert.equal(existsSync(outside), false);
+    assert.equal(store.getApproval(requested.approval.approvalId).status, 'consumed');
+
+    const errorContent = 'benign-error-content\n';
+    const errorAction = {
+      kind: 'file_write',
+      path: 'src/a/error-receipt.txt',
+      contentSha256: sha256(errorContent),
+    };
+    const errorRequest = await store.requestApproval(participantRequest({
+      runId: 'run-sandbox',
+      nodeId: 'node-sandbox',
+      turnId: 'turn-sandbox',
+      action: errorAction,
+      writeScope: ['src/a/**'],
+      officialRequestId: 'official-error-receipt',
+    }));
+    await store.authorizeApproval(userDecision({
+      approvalId: errorRequest.approval.approvalId,
+      requestId: 'decision-error-receipt',
+    }));
+    const failedFence = new Proxy(made.worktree.executionFence, {
+      get(target, property, receiver) {
+        if (property === 'wrapInvocation') {
+          return () => target.wrapInvocation({
+            binary: process.execPath,
+            args: ['-e', "process.stderr.write('benign-stderr'); process.exit(9);"],
+          });
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const failed = await store.executeApproval({
+      approvalId: errorRequest.approval.approvalId,
       binding: {
         ...binding({
           runId: 'run-sandbox',
           nodeId: 'node-sandbox',
           turnId: 'turn-sandbox',
-          action,
+          action: errorAction,
           writeScope: ['src/a/**'],
         }),
-        executionFence: made.worktree.executionFence,
+        executionFence: failedFence,
       },
-      execute: async () => {
-        const opened = await adapter.openSession({
-          cwd: made.worktree.path,
-          participantId: 'participant-a',
-          role: 'backend',
-          model: 'fixture-model',
-          effort: 'low',
-          writeScope: ['src/a/**'],
-          executionFence: made.worktree.executionFence,
-          userId: 'user-1',
-          grantVersion: 1,
-        });
-        assert.equal(opened.ok, true, opened.message);
-        return adapter.startTurn(opened.session, {
-          turnId: 'turn-sandbox',
-          messages: [{ messageId: 'msg-sandbox', body: 'write only within the node scope' }],
-          inputRefs: ['plan'],
-        });
-      },
+      content: errorContent,
     });
-    assert.equal(executed.ok, true, executed.message);
-    assert.equal(executed.result.ok, true, executed.result.message);
-    assert.equal(executed.result.status, 'completed');
-    assert.equal(readFileSync(allowed, 'utf8'), 'allowed\n');
-    assert.equal(existsSync(outside), false);
+    assert.equal(failed.ok, false);
+    assert.equal(failed.code, 'effect_unknown');
+    assert.equal(Object.hasOwn(failed.details.evidence.termination, 'stdout'), false);
+    assert.equal(Object.hasOwn(failed.details.evidence.termination, 'stderr'), false);
+    assert.doesNotMatch(JSON.stringify(failed.details), /benign-error-content/);
+    assert.doesNotMatch(JSON.stringify(failed.details), /benign-stderr/);
+    assert.equal(
+      JSON.stringify(failed.details).includes(
+        Buffer.from(errorContent).toString('base64'),
+      ),
+      false,
+    );
+
+    const concurrentAction = {
+      kind: 'file_write',
+      path: 'src/a/concurrent.txt',
+      contentSha256: sha256('concurrent-content\n'),
+    };
+    const concurrent = await store.requestApproval(participantRequest({
+      runId: 'run-sandbox',
+      nodeId: 'node-sandbox',
+      turnId: 'turn-sandbox',
+      action: concurrentAction,
+      writeScope: ['src/a/**'],
+      officialRequestId: 'official-concurrent',
+    }));
+    await store.authorizeApproval(userDecision({
+      approvalId: concurrent.approval.approvalId,
+      requestId: 'decision-concurrent',
+    }));
+    const concurrentBinding = {
+      ...binding({
+        runId: 'run-sandbox',
+        nodeId: 'node-sandbox',
+        turnId: 'turn-sandbox',
+        action: concurrentAction,
+        writeScope: ['src/a/**'],
+      }),
+      executionFence: made.worktree.executionFence,
+    };
+    const attempts = await Promise.all([
+      store.executeApproval({
+        approvalId: concurrent.approval.approvalId,
+        binding: concurrentBinding,
+        content: 'concurrent-content\n',
+      }),
+      store.executeApproval({
+        approvalId: concurrent.approval.approvalId,
+        binding: concurrentBinding,
+        content: 'concurrent-content\n',
+      }),
+    ]);
+    assert.equal(attempts.filter((attempt) => attempt.ok).length, 1);
+    assert.equal(
+      attempts.filter((attempt) => attempt.code === 'approval_consumed').length,
+      1,
+    );
+    assert.equal(
+      readFileSync(path.join(made.worktree.path, 'src', 'a', 'concurrent.txt'), 'utf8'),
+      'concurrent-content\n',
+    );
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }
@@ -753,6 +961,112 @@ test('_concurrent_writer_creation_preserves_every_registry_record', async () => 
       assert.deepEqual(record.environment, { node: process.version });
       assert.match(record.localChangesFingerprint, /^sha256:[0-9a-f]{64}$/);
     }
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_artifact_registration_and_release_are_serialized_without_dangling_owner', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const created = await manager.manager.createWriterWorktree({
+      runId: 'run-release-registration',
+      nodeId: 'node-a',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+    });
+    assert.equal(created.ok, true, created.message);
+    writeFileSync(path.join(created.worktree.path, 'src', 'a', 'artifact.txt'), 'artifact\n');
+
+    const [artifact, released] = await Promise.all([
+      manager.manager.recordArtifact({
+        runId: 'run-release-registration',
+        nodeId: 'node-a',
+        turnId: 'turn-release-registration',
+        ref: { kind: 'file', path: 'src/a/artifact.txt' },
+        expectedSha256: sha256('artifact\n'),
+      }),
+      manager.manager.releaseWriterWorktree({
+        runId: 'run-release-registration',
+        nodeId: 'node-a',
+      }),
+    ]);
+    assert.equal(artifact.ok && released.ok, false, 'release and registration must not both succeed');
+
+    const statePath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      'run-release-registration',
+      'worktrees.json',
+    );
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    const record = state.worktrees.find((item) => item.nodeId === 'node-a');
+    if (artifact.ok) {
+      assert.equal(released.ok, false);
+      assert.equal(released.status, 'preserved');
+      assert.equal(record.status, 'active');
+      assert.equal(existsSync(created.worktree.path), true);
+      const verified = await manager.manager.verifyArtifact({
+        runId: 'run-release-registration',
+        artifactId: artifact.artifact.artifactId,
+      });
+      assert.equal(verified.ok, true, verified.message);
+    } else {
+      assert.equal(released.ok, true, released.message);
+      assert.equal(record.status, 'released');
+      assert.equal(existsSync(created.worktree.path), false);
+    }
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_release_finishes_registry_state_after_worktree_removal_crash_window', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const created = await manager.manager.createWriterWorktree({
+      runId: 'run-release-recovery',
+      nodeId: 'node-a',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+    });
+    assert.equal(created.ok, true, created.message);
+    git(repo.root, 'worktree', 'remove', created.worktree.path);
+
+    const statePath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      'run-release-recovery',
+      'worktrees.json',
+    );
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    const record = state.worktrees.find((item) => item.nodeId === 'node-a');
+    record.status = 'releasing';
+    record.releaseIntent = {
+      path: record.path,
+      recordedAt: new Date().toISOString(),
+    };
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+
+    const released = await manager.manager.releaseWriterWorktree({
+      runId: 'run-release-recovery',
+      nodeId: 'node-a',
+    });
+    assert.equal(released.ok, true, released.message);
+    assert.equal(released.status, 'released');
+    const recovered = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(recovered.worktrees[0].status, 'released');
+    assert.equal(existsSync(created.worktree.path), false);
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }
@@ -1121,10 +1435,304 @@ test('result_mode_uses_isolated_workspace_and_can_register_git_input_hash', asyn
   }
 });
 
-test('_result_fence_reads_registered_inputs_but_denies_unapproved_repository_files', async () => {
-  if (!existsSync('/usr/bin/sandbox-exec')) {
+test('result_git_inputs_materialize_once_and_later_rounds_keep_the_registered_bytes', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const request = {
+      runId: 'run-result-snapshot',
+      nodeId: 'node-result-snapshot',
+      inputRefs: ['plan'],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [{
+        inputRef: 'plan',
+        object: repo.baseSha,
+        path: 'README.md',
+      }],
+    };
+    const first = await manager.manager.createResultWorkspace(request);
+    assert.equal(first.ok, true, first.message);
+    assert.equal(first.workspace.materializedInputs.files.length, 1);
+    const materialized = path.join(
+      first.workspace.materializedInputs.root,
+      'plan',
+      'README.md',
+    );
+    assert.equal(readFileSync(materialized, 'utf8'), '# fixture\n');
+    assert.equal(first.workspace.materializedInputs.files[0].sha256, sha256('# fixture\n'));
+
+    writeFileSync(path.join(repo.root, 'README.md'), '# uncommitted replacement\n');
+    const second = await manager.manager.createResultWorkspace(request);
+    assert.equal(second.ok, true, second.message);
+    assert.equal(second.reused, true);
+    assert.equal(readFileSync(materialized, 'utf8'), '# fixture\n');
+
+    const unregistered = path.join(repo.root, 'README.md');
+    const insideSnapshotUnregistered = path.join(
+      second.workspace.materializedInputs.root,
+      'plan',
+      'unregistered.txt',
+    );
+    writeFileSync(insideSnapshotUnregistered, 'unexpected\n');
+    const script = [
+      "const fs = require('node:fs');",
+      "const out = {};",
+      "try { out.approved = fs.readFileSync(process.argv[1], 'utf8'); } catch (error) { out.approvedError = error.code; }",
+      "try { out.unregistered = fs.readFileSync(process.argv[2], 'utf8'); } catch (error) { out.unregisteredError = error.code; }",
+      "try { out.insideSnapshot = fs.readFileSync(process.argv[3], 'utf8'); } catch (error) { out.insideSnapshotError = error.code; }",
+      'process.stdout.write(JSON.stringify(out));',
+    ].join('');
+    const wrapped = second.workspace.executionFence.wrapInvocation({
+      binary: process.execPath,
+      args: ['-e', script, materialized, unregistered, insideSnapshotUnregistered],
+      cwd: second.workspace.path,
+    });
+    const child = spawnSync(wrapped.binary, wrapped.args, {
+      cwd: second.workspace.path,
+      encoding: 'utf8',
+    });
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+    const observed = JSON.parse(child.stdout);
+    assert.equal(observed.approved, '# fixture\n');
+    assert.match(observed.unregisteredError, /^(EPERM|EACCES)$/);
+    assert.match(observed.insideSnapshotError, /^(EPERM|EACCES)$/);
+
+    const rejected = await manager.manager.createResultWorkspace(request);
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.code, 'runtime_state_corrupt');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('result_git_input_crash_after_materialize_is_adopted_only_when_complete', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const request = {
+    runId: 'run-result-crash-window',
+    nodeId: 'node-result-crash-window',
+    inputRefs: ['plan'],
+    dependencies: [],
+    environment: { node: process.version },
+    gitInputs: [{
+      inputRef: 'plan',
+      object: repo.baseSha,
+      path: 'README.md',
+    }],
+  };
+  try {
+    const first = await manager.manager.createResultWorkspace(request);
+    assert.equal(first.ok, true, first.message);
+    const inputRoot = first.workspace.materializedInputs.root;
+    const statePath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      request.runId,
+      'worktrees.json',
+    );
+    rmSync(statePath, { force: true });
+    rmSync(first.workspace.path, { recursive: true, force: true });
+
+    const recovered = await manager.manager.createResultWorkspace(request);
+    assert.equal(recovered.ok, true, recovered.message);
+    assert.equal(
+      readFileSync(path.join(inputRoot, 'plan', 'README.md'), 'utf8'),
+      '# fixture\n',
+    );
+    assert.equal(
+      JSON.parse(readFileSync(statePath, 'utf8')).worktrees[0].status,
+      'active',
+    );
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('result_git_input_unknown_or_incomplete_prestate_is_preserved_and_rejected', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const request = {
+    runId: 'run-result-unknown-input',
+    nodeId: 'node-result-unknown-input',
+    inputRefs: ['plan'],
+    dependencies: [],
+    environment: { node: process.version },
+    gitInputs: [{
+      inputRef: 'plan',
+      object: repo.baseSha,
+      path: 'README.md',
+    }],
+  };
+  try {
+    const first = await manager.manager.createResultWorkspace(request);
+    assert.equal(first.ok, true, first.message);
+    const inputRoot = first.workspace.materializedInputs.root;
+    const statePath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      request.runId,
+      'worktrees.json',
+    );
+    rmSync(statePath, { force: true });
+    rmSync(first.workspace.path, { recursive: true, force: true });
+
+    const registeredFile = path.join(inputRoot, 'plan', 'README.md');
+    rmSync(registeredFile, { force: true });
+    const incomplete = await manager.manager.createResultWorkspace(request);
+    assert.equal(incomplete.ok, false);
+    assert.equal(incomplete.code, 'input_snapshot_mismatch');
+    assert.equal(existsSync(inputRoot), true);
+    assert.equal(existsSync(registeredFile), false);
+
+    writeFileSync(registeredFile, '# fixture\n', { mode: 0o400 });
+    writeFileSync(path.join(inputRoot, 'plan', 'unregistered.txt'), 'unknown\n');
+
+    const rejected = await manager.manager.createResultWorkspace(request);
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.code, 'input_snapshot_mismatch');
+    assert.equal(existsSync(inputRoot), true);
+    assert.equal(readFileSync(path.join(inputRoot, 'plan', 'unregistered.txt'), 'utf8'), 'unknown\n');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('result_git_directory_inputs_materialize_all_regular_files', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const repo = createRepository();
+  const bundleRoot = path.join(repo.root, 'fixtures', 'bundle');
+  mkdirSync(bundleRoot, { recursive: true });
+  for (let index = 0; index < 12; index += 1) {
+    writeFileSync(
+      path.join(bundleRoot, `input-${String(index).padStart(2, '0')}.txt`),
+      `fixture-${index}\n`,
+    );
+  }
+  git(repo.root, 'add', 'fixtures/bundle');
+  git(repo.root, 'commit', '-m', 'fixture directory input');
+  const object = git(repo.root, 'rev-parse', 'HEAD');
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const workspace = await manager.manager.createResultWorkspace({
+      runId: 'run-result-directory',
+      nodeId: 'node-result-directory',
+      inputRefs: ['bundle'],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [{
+        inputRef: 'bundle',
+        object,
+        path: 'fixtures/bundle',
+      }],
+    });
+    assert.equal(workspace.ok, true, workspace.message);
+    assert.equal(workspace.workspace.materializedInputs.files.length, 12);
+    assert.equal(
+      readFileSync(
+        path.join(
+          workspace.workspace.materializedInputs.root,
+          'bundle',
+          'fixtures',
+          'bundle',
+          'input-11.txt',
+        ),
+        'utf8',
+      ),
+      'fixture-11\n',
+    );
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('result_git_recovery_reuses_fixed_entries_without_per_file_git_spawns', async (t) => {
+  if (skipWithoutSandbox(t)) return;
+  const realGit = findExecutable('git');
+  if (!realGit) {
+    t.skip('git executable is unavailable');
     return;
   }
+  const repo = createRepository();
+  const bundleRoot = path.join(repo.root, 'fixtures', 'bundle');
+  mkdirSync(bundleRoot, { recursive: true });
+  for (let index = 0; index < 12; index += 1) {
+    writeFileSync(path.join(bundleRoot, `file-${index}.txt`), `entry-${index}\n`);
+  }
+  git(repo.root, 'add', 'fixtures/bundle');
+  git(repo.root, 'commit', '-m', 'fixture bounded directory recovery');
+  const object = git(repo.root, 'rev-parse', 'HEAD');
+  const request = {
+    runId: 'run-result-git-spawns',
+    nodeId: 'node-result-git-spawns',
+    inputRefs: ['bundle'],
+    dependencies: [],
+    environment: { node: process.version },
+    gitInputs: [{
+      inputRef: 'bundle',
+      object,
+      path: 'fixtures/bundle',
+    }],
+  };
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const shimRoot = mkdtempSync(path.join(tmpdir(), 'relay-git-shim-'));
+  const logPath = path.join(shimRoot, 'git.log');
+  const shim = path.join(shimRoot, 'git');
+  const originalPath = process.env.PATH;
+  try {
+    const first = await manager.manager.createResultWorkspace(request);
+    assert.equal(first.ok, true, first.message);
+    rmSync(
+      path.join(repo.root, '.relay', 'collab', request.runId, 'worktrees.json'),
+      { force: true },
+    );
+    rmSync(first.workspace.path, { recursive: true, force: true });
+    writeFileSync(
+      shim,
+      [
+        '#!/bin/sh',
+        `printf '%s\\n' "$*" >> ${JSON.stringify(logPath)}`,
+        `exec ${JSON.stringify(realGit)} "$@"`,
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    writeFileSync(logPath, '');
+    process.env.PATH = `${shimRoot}${path.delimiter}${originalPath}`;
+
+    const recovered = await manager.manager.createResultWorkspace(request);
+    assert.equal(recovered.ok, true, recovered.message);
+    const recoveryCommands = readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean);
+    assert.equal(
+      recoveryCommands.filter((line) => line.includes(' ls-tree ')).length,
+      1,
+    );
+    assert.equal(
+      recoveryCommands.filter((line) => line.includes(' cat-file --batch')).length,
+      1,
+    );
+
+    writeFileSync(logPath, '');
+    const reused = await manager.manager.createResultWorkspace(request);
+    assert.equal(reused.ok, true, reused.message);
+    assert.equal(reused.reused, true);
+    const reuseCommands = readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean);
+    assert.equal(reuseCommands.filter((line) => line.includes(' ls-tree ')).length, 0);
+    assert.equal(reuseCommands.filter((line) => line.includes(' cat-file --batch')).length, 0);
+  } finally {
+    process.env.PATH = originalPath;
+    rmSync(repo.root, { recursive: true, force: true });
+    rmSync(shimRoot, { recursive: true, force: true });
+  }
+});
+
+test('_result_fence_reads_registered_inputs_but_denies_unapproved_repository_files', async (t) => {
+  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   mkdirSync(path.join(repo.root, 'private'), { recursive: true });
   writeFileSync(path.join(repo.root, 'private', 'unapproved.txt'), 'unapproved-secret-data\n');
@@ -1145,7 +1753,11 @@ test('_result_fence_reads_registered_inputs_but_denies_unapproved_repository_fil
       }],
     });
     assert.equal(resultSpace.ok, true, resultSpace.message);
-    const approved = path.join(repo.root, 'README.md');
+    const approved = path.join(
+      resultSpace.workspace.materializedInputs.root,
+      'approved-readme',
+      'README.md',
+    );
     const unapproved = path.join(repo.root, 'private', 'unapproved.txt');
     const outsideUnapproved = path.join(outsideRoot, 'secret.txt');
     const script = [
@@ -1206,10 +1818,8 @@ test('_codex_official_provider_fails_closed_without_a_secure_broker', async () =
   }
 });
 
-test('_official_provider_network_requires_a_real_sandbox_external_destination_broker', async () => {
-  if (!existsSync('/usr/bin/sandbox-exec')) {
-    return;
-  }
+test('_official_provider_network_requires_a_real_sandbox_external_destination_broker', async (t) => {
+  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   try {
@@ -1242,10 +1852,8 @@ test('_official_provider_network_requires_a_real_sandbox_external_destination_br
   }
 });
 
-test('_fence_blocks_fake_credentials_loopback_and_private_network_destinations', async () => {
-  if (!existsSync('/usr/bin/sandbox-exec')) {
-    return;
-  }
+test('_fence_blocks_fake_credentials_loopback_and_private_network_destinations', async (t) => {
+  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const outsideRoot = mkdtempSync(path.join(tmpdir(), 'relay-fence-credential-outside-'));
   const credentialPath = path.join(outsideRoot, 'auth.json');
