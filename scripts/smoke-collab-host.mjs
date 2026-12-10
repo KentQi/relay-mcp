@@ -84,11 +84,11 @@ const makeRoot = async (prefix = 'relay-collab-host-') => {
   return realpath(root);
 };
 
-const constraints = () => ({
+const constraints = (adapterId = 'codex') => ({
   version: 1,
   participants: [{
     participantId: 'worker-a',
-    adapterId: 'synthetic',
+    adapterId,
     role: 'worker',
     writeScope: [],
   }],
@@ -99,11 +99,26 @@ const constraints = () => ({
 
 const makeHostFixture = async ({
   root,
-  adapter = null,
+  participantAdapterId = 'codex',
+  participantAdapter = undefined,
+  additionalParticipants = [],
 } = {}) => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-host-config-'));
   const configPath = path.join(home, 'collab-host.json');
-  const fixedConstraints = constraints();
+  const adapterBinary = path.join(home, 'codex-fixture.mjs');
+  await writeFile(
+    adapterBinary,
+    '#!/usr/bin/env node\nconsole.log("codex-cli 0.174.0-alpha.17");\n',
+    'utf8',
+  );
+  await chmod(adapterBinary, 0o755);
+  const fixedConstraints = constraints(participantAdapterId);
+  const install = participantAdapter === undefined
+    ? {
+        factory: 'codex',
+        binary: adapterBinary,
+      }
+    : participantAdapter;
   const config = {
     version: 1,
     controlRoot: root,
@@ -130,9 +145,10 @@ const makeHostFixture = async ({
         version: 1,
         role: 'participant',
         participantId: 'worker-a',
-        adapterId: 'synthetic',
-        ...(adapter ? { adapter } : {}),
+        adapterId: participantAdapterId,
+        ...(install ? { adapter: install } : {}),
       },
+      ...additionalParticipants,
     ],
   };
   await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
@@ -140,9 +156,19 @@ const makeHostFixture = async ({
   return {
     config,
     configPath,
+    adapterBinary,
     fixedConstraints,
     home,
   };
+};
+
+const writeFixtureConfig = async (fixture) => {
+  await writeFile(
+    fixture.configPath,
+    `${JSON.stringify(fixture.config, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  await chmod(fixture.configPath, 0o600);
 };
 
 const runHostedArgv = (argv, {
@@ -428,7 +454,11 @@ test('installed host config survives daemon restart and rejects unbound starts',
 
 test('same host runtime entry serves configured synthetic adapters through CLI and MCP', async () => {
   const root = await makeRoot('relay-collab-host-runtime-');
-  const fixture = await makeHostFixture({ root });
+  const fixture = await makeHostFixture({
+    root,
+    participantAdapterId: 'synthetic',
+    participantAdapter: null,
+  });
   const turnStarted = deferred();
   const releaseTurn = deferred();
   const adapter = createSyntheticAdapter({
@@ -526,29 +556,83 @@ test('same host runtime entry serves configured synthetic adapters through CLI a
   }
 });
 
-test('participant launcher does not inherit the user environment', async () => {
+test('host launch isolates credentials and keeps a fail-closed daemon boundary', async () => {
   const root = await makeRoot('relay-collab-host-env-');
   const fixture = await makeHostFixture({ root });
+  const environmentProbe = [
+    "const env=process.env;",
+    "let endpoint=false;",
+    "try{const {readCoordinatorEndpoint}=await import(process.argv[2]);",
+    "await readCoordinatorEndpoint(process.argv[3]);endpoint=true}catch{}",
+    "const tokenKeys=Object.keys(env).filter((key)=>key.startsWith('RELAY_COLLAB_')&&key.endsWith('_TOKEN')).sort();",
+    "console.log(JSON.stringify({sentinel:Boolean(env.RELAY_HOST_TEST_PRIVATE),",
+    "token:Boolean(env.RELAY_COLLAB_BROKER_TOKEN),tokenKeys,marker:env.RELAY_COLLAB_HOST_MANAGED,",
+    "configKey:Object.hasOwn(env,'RELAY_COLLAB_HOST_CONFIG'),",
+    "configValue:Object.values(env).some((value)=>String(value).includes('collab-host.json')),endpoint}));",
+  ].join('');
+  const failClosedProbe = [
+    "import { spawn } from 'node:child_process';",
+    "const { stopCoordinatorDaemon } = await import(process.argv[2]);",
+    "const root=process.argv[3],cli=process.argv[4];",
+    "await stopCoordinatorDaemon(root,{timeoutMs:2000});",
+    "const child=spawn(process.execPath,[cli,'relay_collab','--json',",
+    "JSON.stringify({root,action:'status',runId:'missing-host-run'})],",
+    "{env:process.env,stdio:['ignore','pipe','pipe']});",
+    "let out='';child.stdout.setEncoding('utf8');child.stdout.on('data',(chunk)=>out+=chunk);",
+    "const code=await new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',resolve)});",
+    "console.log(JSON.stringify({code,receipt:JSON.parse(out.trim())}));",
+  ].join('');
   const probe = [
     "-e",
-    "console.log(JSON.stringify({sentinel:Boolean(process.env.RELAY_HOST_TEST_PRIVATE),"
-      + "token:Boolean(process.env.RELAY_COLLAB_BROKER_TOKEN),"
-      + "config:Boolean(process.env.RELAY_COLLAB_HOST_CONFIG)}))",
+    environmentProbe,
+    'host-env-probe',
+    COORDINATOR_MODULE,
+    root,
   ];
   try {
-    const result = await runHostedArgv(probe, {
+    for (const [broker, sentinel] of [
+      ['local-user', true],
+      ['codex-initiator', true],
+      ['worker-a', false],
+    ]) {
+      const result = await runHostedArgv(probe, {
+        configPath: fixture.configPath,
+        broker,
+        env: {
+          RELAY_HOST_TEST_PRIVATE: 'fixture-sentinel',
+          RELAY_COLLAB_OTHER_BROKER_TOKEN: 'decoy-token',
+          RELAY_COLLAB_HOST_CONFIG: fixture.configPath,
+          RELAY_COLLAB_HOST_CONFIG_COPY: fixture.configPath,
+        },
+      });
+      assert.equal(result.code, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout.trim()), {
+        sentinel,
+        token: true,
+        tokenKeys: ['RELAY_COLLAB_BROKER_TOKEN'],
+        marker: '1',
+        configKey: false,
+        configValue: false,
+        endpoint: true,
+      });
+    }
+
+    const stopped = await runHostedArgv([
+      '-e',
+      failClosedProbe,
+      'host-fail-closed-probe',
+      COORDINATOR_MODULE,
+      root,
+      CLI_PATH,
+    ], {
       configPath: fixture.configPath,
-      broker: 'worker-a',
-      env: {
-        RELAY_HOST_TEST_PRIVATE: 'fixture-sentinel',
-      },
+      broker: 'codex-initiator',
     });
-    assert.equal(result.code, 0, result.stderr);
-    assert.deepEqual(JSON.parse(result.stdout.trim()), {
-      sentinel: false,
-      token: true,
-      config: true,
-    });
+    assert.equal(stopped.code, 0, stopped.stderr);
+    const failedClosed = JSON.parse(stopped.stdout.trim());
+    assert.equal(failedClosed.code, 1);
+    assert.equal(failedClosed.receipt.status, 'unavailable');
+    assert.equal(failedClosed.receipt.code, 'coordinator_unavailable');
   } finally {
     await stopDaemon(root);
     await rm(root, { recursive: true, force: true });
@@ -560,13 +644,10 @@ test('official adapter factory pauses an unverified profile', async () => {
   const root = await makeRoot('relay-collab-host-factory-');
   const fixture = await makeHostFixture({
     root,
-    adapter: {
+    participantAdapterId: 'kimi-code',
+    participantAdapter: {
       factory: 'kimi-code',
       binary: '/fixture/kimi',
-      expected: {
-        version: 'config-expectation-only',
-        models: ['config-expectation-only'],
-      },
     },
   });
   try {
@@ -578,6 +659,120 @@ test('official adapter factory pauses an unverified profile', async () => {
       }),
       (error) => error?.code === 'adapter_capability_unavailable'
         && /kimi-code/.test(error.message),
+    );
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('host rejects adapter factory mismatches and removed expected fields', async () => {
+  const root = await makeRoot('relay-collab-host-adapter-config-');
+  const mismatch = await makeHostFixture({
+    root,
+    participantAdapter: {
+      factory: 'kimi-code',
+      binary: '/fixture/kimi',
+    },
+  });
+  const expected = await makeHostFixture({ root });
+  const expectedParticipant = expected.config.bindings.find(
+    (binding) => binding.role === 'participant',
+  );
+  expectedParticipant.adapter.expected = {
+    version: 'config-expectation-only',
+  };
+  await writeFixtureConfig(expected);
+  try {
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: mismatch.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'invalid_host_config'
+        && /factory.*adapterId|adapterId.*factory/i.test(error.message),
+    );
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: expected.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'invalid_host_config'
+        && /expected/.test(error.message),
+    );
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(mismatch.home, { recursive: true, force: true });
+    await rm(expected.home, { recursive: true, force: true });
+  }
+});
+
+test('production participants require an adapter install while explicit injection is exempt', async () => {
+  const root = await makeRoot('relay-collab-host-adapter-required-');
+  const fixture = await makeHostFixture({
+    root,
+    participantAdapterId: 'synthetic',
+    participantAdapter: null,
+  });
+  try {
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: fixture.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'adapter_install_required'
+        && /worker-a/.test(error.message),
+    );
+    const injected = await loadConfiguredCoordinatorOptions({
+      configPath: fixture.configPath,
+      controlRoot: root,
+      adapters: {
+        'worker-a': createSyntheticAdapter({ adapterId: 'synthetic' }),
+      },
+    });
+    assert.ok(injected.adapters['worker-a']);
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('host rejects conflicting installs for the same adapter id', async () => {
+  const root = await makeRoot('relay-collab-host-adapter-conflict-');
+  const fixture = await makeHostFixture({ root });
+  const secondBinary = path.join(fixture.home, 'codex-fixture-2.mjs');
+  await writeFile(
+    secondBinary,
+    '#!/usr/bin/env node\nconsole.log("codex-cli 0.174.0-alpha.17");\n',
+    'utf8',
+  );
+  await chmod(secondBinary, 0o755);
+  fixture.config.bindings.push({
+    id: 'worker-b',
+    version: 1,
+    role: 'participant',
+    participantId: 'worker-b',
+    adapterId: 'codex',
+    adapter: {
+      factory: 'codex',
+      binary: secondBinary,
+    },
+  });
+  await writeFixtureConfig(fixture);
+  try {
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: fixture.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'invalid_host_config'
+        && /adapterId|adapter id/i.test(error.message),
     );
   } finally {
     await stopDaemon(root);

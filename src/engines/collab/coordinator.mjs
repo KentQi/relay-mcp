@@ -1440,7 +1440,7 @@ export const invokeCoordinator = async (controlRoot, {
 }, {
   timeoutMs = 5_000,
   runtimeBaseDir = null,
-  autoStart = true,
+  autoStart = process.env.RELAY_COLLAB_HOST_MANAGED !== '1',
 } = {}) => {
   if (typeof brokerToken !== 'string' || !/^[a-f0-9]{64}$/.test(brokerToken)) {
     return {

@@ -20,6 +20,7 @@ import { minimalAdapterEnvironment } from './adapters/registry.mjs';
 import { TASK_LINE_RE } from '../verify.mjs';
 
 const COLLAB_HOST_CONFIG_ENV = 'RELAY_COLLAB_HOST_CONFIG';
+const COLLAB_HOST_MANAGED_ENV = 'RELAY_COLLAB_HOST_MANAGED';
 
 const COLLAB_HOST_PROTOCOL_VERSION = 1;
 const COLLAB_HOST_KEY_SUFFIX = '.key';
@@ -139,33 +140,12 @@ const normalizeStartScopes = (value, label) => {
   return value.map((scope, index) => normalizeStartScope(scope, index, label));
 };
 
-const normalizeExpectedAdapterProfile = (value, label) => {
-  if (value === undefined) return null;
-  if (!isPlainObject(value)) {
-    hostFailure('invalid_host_config', `${label} must be an object`);
-  }
-  assertExactFields(value, new Set(['version', 'models', 'efforts']), label);
-  const expected = {};
-  if (value.version !== undefined) {
-    expected.version = assertString(value.version, `${label}.version`);
-  }
-  for (const key of ['models', 'efforts']) {
-    if (value[key] === undefined) continue;
-    if (!Array.isArray(value[key]) || value[key].length === 0) {
-      hostFailure('invalid_host_config', `${label}.${key} must be a non-empty array`);
-    }
-    expected[key] = value[key].map((item, index) =>
-      assertString(item, `${label}.${key}[${index}]`));
-  }
-  return expected;
-};
-
 const normalizeAdapterInstall = (value, label) => {
   if (value === undefined) return null;
   if (!isPlainObject(value)) {
     hostFailure('invalid_host_config', `${label} must be an object`);
   }
-  assertExactFields(value, new Set(['factory', 'binary', 'expected']), label);
+  assertExactFields(value, new Set(['factory', 'binary']), label);
   const factory = assertString(value.factory, `${label}.factory`);
   if (!Object.hasOwn(OFFICIAL_ADAPTER_FACTORIES, factory)) {
     hostFailure(
@@ -176,7 +156,6 @@ const normalizeAdapterInstall = (value, label) => {
   return {
     factory,
     binary: assertString(value.binary, `${label}.binary`),
-    expected: normalizeExpectedAdapterProfile(value.expected, `${label}.expected`),
   };
 };
 
@@ -234,13 +213,21 @@ const normalizeBinding = (binding, index, configVersion) => {
     new Set(['id', 'version', 'role', 'participantId', 'adapterId', 'adapter']),
     label,
   );
+  const adapterId = assertString(binding.adapterId, `${label}.adapterId`);
+  const adapter = normalizeAdapterInstall(binding.adapter, `${label}.adapter`);
+  if (adapter && adapter.factory !== adapterId) {
+    hostFailure(
+      'invalid_host_config',
+      `${label}.adapter.factory must exactly match adapterId ${adapterId}`,
+    );
+  }
   return {
     id,
     version: configVersion,
     role: 'participant',
     participantId: assertString(binding.participantId, `${label}.participantId`),
-    adapterId: assertString(binding.adapterId, `${label}.adapterId`),
-    adapter: normalizeAdapterInstall(binding.adapter, `${label}.adapter`),
+    adapterId,
+    adapter,
   };
 };
 
@@ -288,6 +275,18 @@ const normalizeConfig = (value) => {
       );
     }
     participantIds.add(binding.participantId);
+  }
+  const installsByAdapterId = new Map();
+  for (const binding of bindings.filter((item) => item.role === 'participant' && item.adapter)) {
+    const previous = installsByAdapterId.get(binding.adapterId);
+    const current = canonicalJson(binding.adapter);
+    if (previous !== undefined && previous !== current) {
+      hostFailure(
+        'invalid_host_config',
+        `participants sharing adapterId ${binding.adapterId} must use the same adapter install`,
+      );
+    }
+    installsByAdapterId.set(binding.adapterId, current);
   }
   return {
     version: COLLAB_HOST_PROTOCOL_VERSION,
@@ -480,7 +479,12 @@ export const loadConfiguredCoordinatorOptions = async ({
       const factory = OFFICIAL_ADAPTER_FACTORIES[binding.adapter.factory];
       adapter = factory({ binary: binding.adapter.binary });
     }
-    if (!adapter) continue;
+    if (!adapter) {
+      hostFailure(
+        'adapter_install_required',
+        `${binding.participantId}: production participants require an adapter install`,
+      );
+    }
     let probe;
     try {
       probe = typeof adapter.probe === 'function'
@@ -558,20 +562,59 @@ export const startConfiguredCoordinator = async ({
   });
 };
 
-const runBrokerCommand = async ({ configPath, brokerId, command }) => {
+const runBrokerCommand = async ({
+  configPath,
+  brokerId,
+  command,
+  runtimeBaseDir = null,
+}) => {
   if (command.length === 0) {
     hostFailure('invalid_request', 'a command is required after --');
   }
   const state = await resolveBrokerToken({ configPath, brokerId });
   const binding = state.config.bindings.find((item) => item.id === brokerId);
-  const childEnv = binding.role === 'participant'
+  const previousConfigEnv = process.env[COLLAB_HOST_CONFIG_ENV];
+  process.env[COLLAB_HOST_CONFIG_ENV] = state.configPath;
+  try {
+    const {
+      callCoordinator,
+      ensureCoordinator,
+    } = await import('./coordinator.mjs');
+    const endpoint = await ensureCoordinator(state.controlRoot, {
+      runtimeBaseDir,
+      timeoutMs: 5_000,
+    });
+    const broker = await callCoordinator(state.controlRoot, {
+      kind: 'broker_connect',
+      brokerToken: state.token,
+    }, {
+      runtimeBaseDir,
+      timeoutMs: 2_000,
+    });
+    if (!broker.ok) {
+      hostFailure(
+        'configured_daemon_unavailable',
+        `configured daemon rejected broker binding ${brokerId}`,
+      );
+    }
+    if (endpoint.controlRoot !== state.controlRoot) {
+      hostFailure('configured_daemon_unavailable', 'configured daemon root mismatch');
+    }
+  } finally {
+    if (previousConfigEnv === undefined) delete process.env[COLLAB_HOST_CONFIG_ENV];
+    else process.env[COLLAB_HOST_CONFIG_ENV] = previousConfigEnv;
+  }
+  const baseEnv = binding.role === 'participant'
     ? minimalAdapterEnvironment()
     : { ...process.env };
+  for (const key of Object.keys(baseEnv)) {
+    if (key.startsWith('RELAY_COLLAB_')) delete baseEnv[key];
+  }
   const child = spawn(command[0], command.slice(1), {
     env: {
-      ...childEnv,
-      [COLLAB_HOST_CONFIG_ENV]: state.configPath,
+      ...baseEnv,
       RELAY_COLLAB_BROKER_TOKEN: state.token,
+      [COLLAB_HOST_MANAGED_ENV]: '1',
     },
     shell: false,
     stdio: 'inherit',
@@ -619,7 +662,10 @@ if (isMain) {
         );
         process.exitCode = 2;
       } else {
-        process.exitCode = await runBrokerCommand(args);
+        process.exitCode = await runBrokerCommand({
+          ...args,
+          runtimeBaseDir: args.runtimeBaseDir || null,
+        });
       }
     } else if (args.mode === 'serve') {
       if (!args.configPath) {
