@@ -384,9 +384,10 @@ export const createCliAdapter = (spec) => {
   });
   let capability = capabilityResult.ok ? capabilityResult.capability : null;
   let capabilityError = capabilityResult.ok ? null : capabilityResult.receipt;
+  let currentProfile = { ...(spec.profile || {}) };
   const officialPermissions = new Map();
 
-  const profileStatus = () => spec.profile?.status || 'ready';
+  const profileStatus = () => currentProfile.status || 'ready';
   const adapter = {
     adapterId,
     binary,
@@ -394,10 +395,13 @@ export const createCliAdapter = (spec) => {
     getCapabilityError: () => capabilityError,
 
     async probe(profile = {}) {
-      if (profile.version || profile.verified !== undefined || profile.operations) {
-        capabilityResult = collabAdapterCapability(adapterId, {
-          ...(spec.profile || {}),
+      if (Object.keys(profile).length > 0) {
+        currentProfile = {
+          ...currentProfile,
           ...profile,
+        };
+        capabilityResult = collabAdapterCapability(adapterId, {
+          ...currentProfile,
         }, {
           version: spec.version,
           evidenceRef: spec.evidenceRef,
@@ -460,8 +464,8 @@ export const createCliAdapter = (spec) => {
         return {
           ...capabilityFailure(
             adapterId,
-            spec.profile?.message
-              || (spec.profile?.authentication === 'missing_provider'
+            currentProfile.message
+              || (currentProfile.authentication === 'missing_provider'
                 ? 'provider/default model is not configured'
                 : 'P0 evidence is insufficient for a real turn'),
           ),
@@ -509,11 +513,24 @@ export const createCliAdapter = (spec) => {
       if (context.effort && capability.efforts && !capability.efforts.includes(context.effort)) {
         return capabilityFailure(adapterId, `effort is not in the measured profile enum: ${context.effort}`);
       }
+      const sessionId = context.sessionId || context.relaySessionId || null;
+      const normalizedSessionId = sessionId && spec.normalizeSessionId
+        ? spec.normalizeSessionId(sessionId)
+        : sessionId;
+      if (sessionId && !normalizedSessionId) {
+        return failure('invalid_request', 'invalid_request', 'sessionId is invalid for this official interface');
+      }
       const officialRef = context.officialRef || context.sessionRef || null;
+      const normalizedOfficialRef = officialRef && spec.normalizeSessionId
+        ? spec.normalizeSessionId(officialRef)
+        : officialRef;
+      if (officialRef && !normalizedOfficialRef) {
+        return failure('invalid_request', 'invalid_request', 'officialRef is invalid for this official interface');
+      }
       const session = {
         adapterId,
-        relaySessionId: context.relaySessionId || context.sessionId || null,
-        officialRef,
+        relaySessionId: normalizedSessionId || null,
+        officialRef: normalizedOfficialRef,
         cwd,
         participantId: context.participantId,
         role: context.role,
@@ -531,6 +548,9 @@ export const createCliAdapter = (spec) => {
     async resumeSession(session, expected = {}) {
       if (!session || session.adapterId !== adapterId) {
         return failure('invalid_request', 'invalid_request', 'session belongs to another adapter');
+      }
+      if (capability?.verified !== true || profileStatus() !== 'ready') {
+        return capabilityFailure(adapterId, 'verified capability is not available');
       }
       if (session.closed === true) {
         return failure('invalid_request', 'invalid_request', 'session is closed');

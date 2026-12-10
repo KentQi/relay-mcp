@@ -3,6 +3,8 @@ import { ADAPTER_OPERATIONS } from '../contract.mjs';
 import { createCliAdapter } from './registry.mjs';
 
 export const CLAUDE_DEFAULT_BINARY = '/Users/kent/.local/bin/claude';
+const SESSION_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export const createClaudeAdapter = (options = {}) =>
   createCliAdapter({
@@ -12,6 +14,7 @@ export const createClaudeAdapter = (options = {}) =>
     evidenceRef: 'p0:claude:stream-json-429',
     supportsEffort: true,
     efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    normalizeSessionId: (value) => SESSION_UUID_RE.test(String(value || '')) ? String(value) : null,
     operations: ADAPTER_OPERATIONS.filter((operation) => operation !== 'respondPermission'),
     nativeResumeAvailable: true,
     runCommand: options.runCommand,
@@ -38,7 +41,7 @@ export const createClaudeAdapter = (options = {}) =>
         '--permission-mode',
         'manual',
         '--permission-prompts',
-        'host',
+        'none',
       ];
       if (session.model) args.push('--model', session.model);
       if (session.effort) args.push('--effort', session.effort);
@@ -56,7 +59,7 @@ export const createClaudeAdapter = (options = {}) =>
         '--permission-mode',
         'manual',
         '--permission-prompts',
-        'host',
+        'none',
       ];
       if (session.model) args.push('--model', session.model);
       if (session.effort) args.push('--effort', session.effort);

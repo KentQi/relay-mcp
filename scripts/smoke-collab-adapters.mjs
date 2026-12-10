@@ -14,6 +14,7 @@ import { createClaudeAdapter } from '../src/engines/collab/adapters/claude.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const CLAUDE_SESSION_ID = '9fbb2f00-bf9b-468f-a7bb-44a9ac62b0fc';
 
 const jsonl = (events) => `${events.map((event) => JSON.stringify(event)).join('\n')}\n`;
 
@@ -263,6 +264,48 @@ test('kimi_blocks_without_provider_or_effort_instead_of_using_defaults', async (
   assert.equal(effort.status, 'capability_unavailable');
   assert.match(effort.message, /effort/i);
   assert.equal(invocations.length, 0);
+
+  const resumed = await adapter.resumeSession({
+    adapterId: 'kimi-code',
+    officialRef: 'kimi-session-unavailable',
+    cwd: ROOT,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'kimi-k2',
+    effort: null,
+    closed: false,
+  }, {
+    cwd: ROOT,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'kimi-k2',
+  });
+  assert.equal(resumed.ok, false);
+  assert.equal(resumed.status, 'capability_unavailable');
+});
+
+test('probe_override_recovers_a_newly_configured_profile_without_hiding_version_evidence', async () => {
+  const invocations = [];
+  const adapter = createKimiAdapter({
+    binary: '/fixture/kimi',
+    runCommand: queuedRunner([], invocations),
+  });
+  const before = await adapter.probe({});
+  assert.equal(before.status, 'capability_unavailable');
+
+  const recovered = await adapter.probe({
+    status: 'ready',
+    verified: true,
+    version: '2.9.1',
+    evidenceRef: 'probe:kimi:configured-after-p0',
+    models: ['kimi-k2'],
+    operations: ADAPTER_OPERATIONS.filter((operation) => operation !== 'respondPermission'),
+  });
+  assert.equal(recovered.ok, true, recovered.message);
+  assert.equal(recovered.status, 'ready');
+  assert.equal(recovered.audit.executed, true);
+  assert.equal(invocations.length, 1);
+  assert.deepEqual(invocations[0].args, ['--version']);
 });
 
 test('claude_uses_stream_json_session_model_effort_and_surfaces_429', async () => {
@@ -278,7 +321,17 @@ test('claude_uses_stream_json_session_model_effort_and_surfaces_429', async () =
       efforts: ['low', 'medium', 'high'],
     }),
   });
-  const { session } = await openFixtureSession(adapter, 'claude-session-1', { model: 'sonnet' });
+  const { session } = await openFixtureSession(adapter, CLAUDE_SESSION_ID, { model: 'sonnet' });
+  const invalid = await adapter.openSession({
+    sessionId: 'not-a-uuid',
+    cwd: session.cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'sonnet',
+    effort: 'low',
+  });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.code, 'invalid_request');
   const result = await adapter.startTurn(session, inputFor('turn-claude'));
 
   assert.equal(result.ok, false);
@@ -288,7 +341,9 @@ test('claude_uses_stream_json_session_model_effort_and_surfaces_429', async () =
   assert.equal(invocations[0].argv.includes('--output-format'), true);
   assert.equal(invocations[0].argv.includes('stream-json'), true);
   assert.equal(invocations[0].argv.includes('--session-id'), true);
-  assert.equal(invocations[0].argv.includes('claude-session-1'), true);
+  assert.equal(invocations[0].argv.includes(CLAUDE_SESSION_ID), true);
+  assert.equal(invocations[0].argv.includes('--permission-prompts'), true);
+  assert.equal(invocations[0].argv.includes('none'), true);
   assert.equal(invocations[0].argv.includes('--model'), true);
   assert.equal(invocations[0].argv.includes('sonnet'), true);
   assert.equal(invocations[0].argv.includes('--effort'), true);
