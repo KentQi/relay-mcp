@@ -21,6 +21,7 @@ import {
   gitRun,
   nowIso,
 } from '../../util.mjs';
+import { createCollabTurnCaptureAuthority } from './worktrees.mjs';
 
 export const COLLAB_REL = '.relay/collab';
 export const COLLAB_BINDING_REL = path.join(COLLAB_REL, 'bindings.json');
@@ -965,13 +966,98 @@ export const checkLegacyWriter = async ({
 };
 
 export class CollabStore {
-  constructor({ controlRoot, faults = null } = {}) {
+  constructor({ controlRoot, faults = null, captureAuthority = null } = {}) {
     if (typeof controlRoot !== 'string' || !controlRoot.trim()) {
       throw new TypeError('controlRoot is required');
     }
     this.controlRoot = path.resolve(controlRoot);
     this.faults = faults;
     this.halted = new Map();
+    const authority = captureAuthority || createCollabTurnCaptureAuthority();
+    this.captureMint = authority.mint;
+    this.captureVerifier = Object.freeze({
+      read: authority.read,
+      verify: async (facts) => {
+        try {
+          const recovered = await this.recover(facts?.runId);
+          const current = this.turnCaptureFacts(recovered.state, facts?.turnId);
+          if (canonicalJson(current) !== canonicalJson(facts)) {
+            fail('stale_turn', 'capture facts changed before Git tree publication');
+          }
+          return {
+            ok: true,
+            status: 'verified',
+            facts: current,
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            status: 'paused',
+            code: error?.code || 'stale_turn',
+            message: error?.message || String(error),
+          };
+        }
+      },
+    });
+  }
+
+  turnCaptureFacts(state, turnId) {
+    const run = state?.run;
+    const turn = run?.turns?.find((item) => item.turnId === turnId) || null;
+    const node = run?.nodes?.find((item) => item.nodeId === turn?.nodeId) || null;
+    const result = run?.results?.find((item) => item.resultId === turn?.resultId) || null;
+    const executionRoot = run?.executionRoot;
+    const executionBranch = run?.executionBranch || run?.branch;
+    if (
+      run?.mode !== 'worktree'
+      || !/^[a-f0-9]{40,64}$/.test(String(run?.baseSha || ''))
+      || typeof executionRoot !== 'string'
+      || !path.isAbsolute(executionRoot)
+      || typeof executionBranch !== 'string'
+      || executionBranch.trim() === ''
+      || turn?.status !== 'capturing'
+      || node?.nodeRevision !== turn.nodeRevision
+      || node?.attempt !== turn.attempt
+      || turn.inputSnapshot?.planRevision !== run.planRevision
+      || turn.inputSnapshot?.nodeRevision !== turn.nodeRevision
+      || turn.inputSnapshot?.grantVersion !== (node.grantVersion || run.grantVersion || 1)
+      || result?.status !== 'capturing'
+      || result?.turnId !== turn.turnId
+      || result?.nodeId !== turn.nodeId
+      || result?.nodeRevision !== turn.nodeRevision
+      || result?.attempt !== turn.attempt
+      || result?.inputSnapshot == null
+      || canonicalJson(result.inputSnapshot) !== canonicalJson(turn.inputSnapshot)
+    ) {
+      fail('stale_turn', 'capturing turn is not bound to the current ledger node, result, and input snapshot');
+    }
+    return {
+      runId: run.runId,
+      nodeId: turn.nodeId,
+      turnId: turn.turnId,
+      grantVersion: node.grantVersion || run.grantVersion || 1,
+      baseSha: run.baseSha,
+      executionRoot,
+      executionBranch,
+      planRevision: turn.inputSnapshot.planRevision,
+      nodeRevision: turn.nodeRevision,
+      attempt: turn.attempt,
+      inputSnapshot: clone(turn.inputSnapshot),
+      resultId: result.resultId,
+      resultDigest: digestOf(result),
+    };
+  }
+
+  mintTurnCaptureCapability(state, turnId) {
+    return this.captureMint(this.turnCaptureFacts(state, turnId));
+  }
+
+  assertTurnCaptureCurrent(state, facts) {
+    const current = this.turnCaptureFacts(state, facts?.turnId);
+    if (canonicalJson(current) !== canonicalJson(facts)) {
+      fail('stale_turn', 'capture facts changed before artifact acceptance');
+    }
+    return current;
   }
 
   async runDir(runId) {
