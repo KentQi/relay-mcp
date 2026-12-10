@@ -24,6 +24,9 @@ import { fileURLToPath } from 'node:url';
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
 const FIXTURES = path.join(RELAY, 'scripts', 'fixtures', 'rescue');
+const LEGACY_TOOLS = JSON.parse(
+  readFileSync(path.join(RELAY, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json'), 'utf8'),
+);
 const ACCEPTANCE = 'test:scripts/compat-acceptance.test.mjs';
 
 let pass = 0;
@@ -218,6 +221,10 @@ try {
     tools = await mcpSession();
     const names = tools.map((t) => t.name);
     ok(tools.length === 16 && names.includes('relay_collab'), 'MCP tools/list 恰好 16 个工具且含 relay_collab', `got ${tools.length}:${names.join(',')}`);
+    ok(
+      JSON.stringify(tools.slice(0, 15)) === JSON.stringify(LEGACY_TOOLS.tools),
+      'MCP 实际暴露的旧 15 个工具名称与 schema 逐项匹配 P0 基线',
+    );
     ok(new Set(names).size === names.length, '工具名不重复');
     ok(names.includes('relay_rescue') && !names.some((n) => n.startsWith('relay_rescue_') && n !== 'relay_rescue'),
       'relay_rescue 仍是唯一抢救工具(没有拆分出新工具)');

@@ -18,7 +18,7 @@
 relay-mcp 让不同模型（Claude / Codex / Gemini / Cursor 等）在同一仓库上安全接力：上一个会话的进度、决策、待办与踩坑全部写入 `START / SPEC / DECISIONS / TASKS / LOG`，下一个会话从文件恢复上下文，而不是依赖聊天记录。
 
 - 零运行时依赖（仅 `node:` 内置模块），Node ≥ 22，无构建步骤
-- 15 个 MCP 工具，`node src/index.mjs` 即为 stdio server
+- 16 个 MCP 工具，`node src/index.mjs` 即为 stdio server
 - 规范即检查：R 系列规则全部由 `relay_verify` 机检；出场绿闸同时要求可执行验收真实通过
 - 入口文件单源投影：`AGENTS.md` 必需，`CLAUDE.md` / `GEMINI.md` 按需生成
 
@@ -135,6 +135,24 @@ git merge --no-ff relay/T003
 ```
 
 worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干净且不含 ignored 本地内容的目录。活跃性以 TASKS 的 `[~]` 活跃任务集为准，不以 registry 的 `status=completed` 替代；未提交、冲突、locked、路径越界、分支缺失均保留。`.env`、`node_modules`、构建产物等本地内容默认保留；任务分支始终保留。
+
+### 本机协作（`relay_collab`）
+
+`relay_collab` 在同一 `controlRoot` 内协调受邀参与者。MCP 实际暴露 16 个工具，旧 15 个工具的名称、参数 schema 与常规回执保持兼容；工具发现预算继续按约 4096 tokens 守护。
+
+- 身份来自受保护的连接绑定，模型名、参与者名、回执参数和 Git 路径只用于配置与寻址。用户约束只能经受信用户通道签出、更新或批准。
+- `start` 返回 `runId`。完整活动记录和结果位置在该 run 的本机 `.relay/collab/<runId>/`，发起方用 `status` 按 `runId` 查看进度、结果、候选和实际回传状态。
+- 恢复优先续跑官方原生会话。原生入口不可达时，按当前有效输入重建会话并标记历史重放；权限、工作目录、模型或 effort 不匹配时暂停。
+- 权限请求绑定用户、动作摘要、节点/轮次、授权版本和有效期。批准只续跑对应请求，权限变化、过期、跨 run 引用或重复使用均被拒绝。
+- `worktree` 交付仍走既有 `relay_claim` 与双提交。代码和测试只在 `executionRoot` 写入；验收后先提交 `relay/T###` 代码，再由 `controlRoot` 只提交 `TASKS.md` / `LOG.md`。中断后先核对已有代码 SHA、控制面 SHA 和 LOG 成对证据，再重跑同一补交。
+- 协作原始账本、socket、凭据、租约、transcript 和用户路径只保存在本机并受 `.relay/collab/` 忽略规则保护。仓库投影只允许结构化 ID、脱敏概况、内容哈希和验收证据，R11 仍负责协议面入库扫描。
+
+离线总入口会按 P1 到 P5 顺序运行现有协作套件，并运行 P7 安全回归。`scripts/smoke-collab-finalize.mjs`、`scripts/smoke-collab-runtime.mjs` 与 `scripts/smoke-collab-host.mjs` 一旦存在会自动并入。阶段分支允许这些待集成文件缺席并显式输出“部分阶段检查通过”，不会把结果标成 P1–P7 最终验收；最终集成必须把三者纳入必跑链。真实三端只在显式 `--real` 时交给 P8 端到端套件：
+
+```sh
+node scripts/smoke-collab.mjs
+node scripts/smoke-collab.mjs --real
+```
 
 ### 配置
 
@@ -316,7 +334,7 @@ node src/cli.mjs --version     # 版本
 
 ### 自举
 
-本仓库使用自身协议开发。`START.md` 是入口，`TASKS.md` 管理任务，`LOG.md` 记录会话。`npm test` 执行 `package.json` 列出的 40 套冒烟，包括认领锁边界、受管出场恢复与跨 harness 接力实验室。CI 覆盖 Node 22/24/26。
+本仓库使用自身协议开发。`START.md` 是入口，`TASKS.md` 管理任务，`LOG.md` 记录会话。`npm test` 执行 `package.json` 的完整冒烟链，包括认领锁边界、受管出场恢复、本机协作与跨 harness 接力实验室。CI 覆盖 Node 22/24/26。
 
 一次真实的多模型交接实测记录（含假绿事故的完整证据链）见 [docs/04-test/08-handoff-case-study-v1.0.md](docs/04-test/08-handoff-case-study-v1.0.md)。
 
@@ -330,10 +348,11 @@ node src/cli.mjs --version     # 版本
 
 relay-mcp is an MCP server for reliable handoff across coding models and sessions. Handoff state lives in repository files (`START / SPEC / DECISIONS / TASKS / LOG`), and an exit gate verifies the work with machine-checked rules (R1–R13) plus the project's executable acceptance tests before anything is committed.
 
-- Zero runtime dependencies, Node ≥ 22, no build step; 15 MCP tools over stdio (`node src/index.mjs`)
+- Zero runtime dependencies, Node ≥ 22, no build step; 16 MCP tools over stdio (`node src/index.mjs`)
 - `AGENTS.md` is the required project entry; `CLAUDE.md` / `GEMINI.md` are optional projections
 - The repo root is also a conformant [Agent Plugins v1.0.0](https://agent-plugins.org/specification) package: root `plugin.json`, `mcp.json` (stdio, `${PLUGIN_ROOT}` placeholders), and `skills/relay-protocol/SKILL.md`. Validate with `node scripts/validate-plugin.mjs`.
 - Task worktrees: `relay_claim` returns `controlRoot` and `executionRoot`. Exit makes two commits (task branch code plus controlRoot TASKS/LOG) and reports both SHAs. Accepted is not merged: merge manually with `git merge --no-ff relay/T###`.
+- Local collaboration: `relay_collab` binds trusted identities, keeps raw runs under the ignored `.relay/collab/<runId>/` tree, prefers native resume, pauses on changed permissions, and reports results by `runId`. Staged offline coverage runs with `node scripts/smoke-collab.mjs`; final integration must include the finalize, runtime ABI, and host-boundary suites. Real three-harness acceptance requires `--real`.
 - Cleanup is dry-run by default. Inactivity comes from the TASKS `[~]` active set, not merely registry `status=completed`; dirty, conflicted, locked, unregistered, out-of-cache, branchless, or local-content (including ignored `.env` / `node_modules`) worktrees are kept. Branches are preserved.
 - No automatic merge/rebase/push, and no abort/release/status/sessionId yet. Use unique `model` ids for concurrent sessions. Subagents killed mid-task are rescued by `relay_rescue` into a local, never-committed card under `.relay/rescue/`.
 - `relay_rescue` is host-independent: sources come from manifest-declared format descriptors and optional declarative receivers; built-in formats are generic only (no Claude Code/ZCode adapters). Cards are Rescue Card v2 with `checkpoint`/`export`, liveness gates (`alive` needs `force:true` + `confirm:true`; `unknown` is never dead), idempotent dispatch keyed by `handoff.idempotencyKey`, and a hard rejection of new tasks without executable `acceptance`. Real-harness handoffs are unverified (only Claude Code 2.1.325 was present in the verification environment); per-product capabilities live in the [capability matrix](docs/04-test/14-rescue-harness-capability-matrix-v1.0.md).
