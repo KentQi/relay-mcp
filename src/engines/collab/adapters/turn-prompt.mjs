@@ -38,6 +38,7 @@ export const buildTurnPrompt = (input, session) => {
           'Return a single JSON object with outcome "propose" and body containing action and processedMessageIds. Include the exact IDs of the delivered messages in processedMessageIds.',
           'For the first round, action has action "plan", expectedPlanRevision, participants, and nodes. Include title and acceptance on every node.',
           'For later rounds, action may be null, a revised plan, a send with to, body and optional inReplyTo, or a confirm with the offered candidateId, evidenceDigest and decision (accept or revise).',
+          'Accept a candidate only when initiator.pendingNodes is empty. Relay holds an earlier accept as waiting until every planned node is complete.',
           'Relay binds the action to this run and validates it. Omit root, runId and requestId from action.',
         ]
       : assignment

@@ -8,7 +8,11 @@ import {
   validateCollabRequest,
   validateCollabRequestAuthorization,
 } from './contract.mjs';
-import { managedInitiatorInput, normalizeInitiatorReply } from './managed-initiator.mjs';
+import {
+  managedInitiatorInput,
+  nodesAwaitingAcceptance,
+  normalizeInitiatorReply,
+} from './managed-initiator.mjs';
 import { CollabRuntime } from './runtime.mjs';
 import { assertRootBindingCurrent } from './store.mjs';
 
@@ -1030,6 +1034,34 @@ export class CollabScheduler {
               'candidate changed before confirmation was committed',
               normalized.requestId,
             ),
+          };
+        }
+        // The candidate is visible for review as soon as it is frozen. An
+        // accept publishes nothing until every planned node is accepted, so a
+        // verify or review node that is still running holds the confirmation.
+        const awaiting = normalized.decision === 'accept'
+          ? nodesAwaitingAcceptance(run)
+          : [];
+        if (awaiting.length > 0) {
+          return {
+            state,
+            events: [],
+            receipt: makeCollabReceipt({
+              action: 'confirm',
+              status: COLLAB_STATUSES.WAITING,
+              code: 'candidate_acceptance_pending',
+              message: 'candidate acceptance waits for every planned node to complete',
+              requestId: normalized.requestId,
+              details: {
+                candidateId: candidate.candidateId,
+                evidenceDigest: candidate.evidenceDigest,
+                decision: normalized.decision,
+                unfinishedNodes: awaiting.map((node) => ({
+                  nodeId: node.nodeId,
+                  status: node.status,
+                })),
+              },
+            }),
           };
         }
         const confirmation = {
@@ -2487,6 +2519,7 @@ export class CollabScheduler {
             constraints: clone(run.constraints),
             planRevision: run.planRevision,
             candidate: clone(delivery.candidate),
+            pendingNodes: [...delivery.pendingNodes],
           } : null,
           messages: clone(messages),
         },
