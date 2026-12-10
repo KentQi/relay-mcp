@@ -1,15 +1,19 @@
 import { ADAPTER_OPERATIONS } from '../contract.mjs';
-import { createCliAdapter } from './registry.mjs';
+import { createCliAdapter, resolveAdapterBinary } from './registry.mjs';
 
-export const CODEX_DEFAULT_BINARY =
-  '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
+export const CODEX_DEFAULT_BINARY = 'codex';
 
 export const createCodexAdapter = (options = {}) =>
   createCliAdapter({
     adapterId: 'codex',
-    binary: options.binary || CODEX_DEFAULT_BINARY,
+    binary: resolveAdapterBinary({
+      binary: options.binary,
+      envKey: 'RELAY_CODEX_BIN',
+      command: CODEX_DEFAULT_BINARY,
+    }),
     version: '0.174.0-alpha.17',
     evidenceRef: 'p0:codex:exec-json-resume',
+    transport: 'exec-json',
     supportsEffort: true,
     efforts: ['low'],
     operations: ADAPTER_OPERATIONS.filter((operation) => operation !== 'respondPermission'),
@@ -20,10 +24,12 @@ export const createCodexAdapter = (options = {}) =>
     env: options.env,
     cwd: options.cwd,
     profile: {
-      status: 'ready',
-      verified: true,
+      status: 'capability_unavailable',
+      verified: false,
       supportsEffort: true,
       efforts: options.efforts || ['low'],
+      message:
+        'exec-json evidence is not verified for the current install; Codex 0.176.0-alpha.10 app-server evidence is scoped to that official transport',
       ...(options.profile || {}),
       operations: (options.profile?.operations || ADAPTER_OPERATIONS)
         .filter((operation) => operation !== 'respondPermission'),

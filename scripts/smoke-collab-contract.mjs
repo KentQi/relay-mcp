@@ -556,6 +556,22 @@ test('all_collab_actions_have_one_normalized_shape', async () => {
   }
 });
 
+test('send_preserves_message_body_bytes', async () => {
+  const { normalizeCollabRequest } = await loadCollab();
+  const body = '  first line\n\tsecond line  \n';
+  const normalized = normalizeCollabRequest({
+    root: '/tmp/relay-collab-fixture',
+    action: 'send',
+    runId: 'run-1',
+    to: 'fixture-participant',
+    body,
+    requestId: 'request-send-whitespace',
+  });
+
+  assert.equal(normalized.ok, true, normalized.receipt?.error?.message);
+  assert.equal(normalized.request.body, body);
+});
+
 test('plan_rejects_role_override', async () => {
   const { validateCollabRequest } = await loadCollab();
   const receipt = validateCollabRequest(planArgs({ roleOverride: true }), runContext());
@@ -569,6 +585,21 @@ test('plan_rejects_cycles', async () => {
   const receipt = validateCollabRequest(planArgs({ cycle: true }), runContext());
 
   assertRejected(receipt, 'graph_cycle');
+});
+
+test('plan_rejects_cycles_formed_by_input_refs', async () => {
+  const { validateCollabRequest } = await loadCollab();
+  const args = planArgs();
+  args.nodes.find((node) => node.nodeId === 'backend-build').inputRefs = [
+    'plan-audit',
+    'frontend-build',
+  ];
+  args.nodes.find((node) => node.nodeId === 'frontend-build').inputRefs = [
+    'plan-audit',
+    'backend-build',
+  ];
+
+  assertRejected(validateCollabRequest(args, runContext()), 'graph_cycle');
 });
 
 test('report_rejects_stale_turn', async () => {
@@ -703,6 +734,110 @@ test('same_name_participants_are_distinct_and_legal_plan_replays', async () => {
   assert.deepEqual(second, first);
   assert.equal(JSON.stringify(second), JSON.stringify(first));
   assert.match(first.details.idempotencyKey, /^[a-f0-9]{64}$/);
+});
+
+test('plan_assigns_effective_revisions_when_versions_are_omitted', async () => {
+  const { validateCollabRequest } = await loadCollab();
+  const args = planArgs();
+  for (const node of args.nodes) {
+    delete node.nodeRevision;
+    delete node.grantVersion;
+  }
+
+  const receipt = validateCollabRequest(args, runContext());
+  assert.equal(receipt.status, 'validated', receipt.error?.message);
+  assert.ok(
+    receipt.details.request.nodes.every((node) => (
+      node.nodeRevision === 1 && node.grantVersion === 1
+    )),
+  );
+});
+
+test('idempotency_key_excludes_request_payload', async () => {
+  const { collabIdempotencyKey } = await loadCollab();
+  const identity = {
+    kind: 'initiator',
+    id: 'fixture-initiator',
+    authenticated: true,
+  };
+  const sendA = {
+    action: 'send',
+    runId: 'run-idempotency',
+    to: 'worker-a',
+    body: 'body-a',
+    requestId: 'same-request-id',
+  };
+  const sendB = { ...sendA, body: 'body-b' };
+  const sendKeyArgs = (request) => ({
+    controlRoot: '/tmp/relay-collab-fixture',
+    identity,
+    request,
+  });
+
+  assert.equal(
+    collabIdempotencyKey(sendKeyArgs(sendA)),
+    collabIdempotencyKey(sendKeyArgs(sendB)),
+  );
+  assert.notEqual(
+    collabIdempotencyKey(sendKeyArgs(sendA)),
+    collabIdempotencyKey(sendKeyArgs({ ...sendA, runId: 'run-other' })),
+  );
+  assert.notEqual(
+    collabIdempotencyKey(sendKeyArgs(sendA)),
+    collabIdempotencyKey(sendKeyArgs({ ...sendA, requestId: 'other-request-id' })),
+  );
+
+  const startA = {
+    action: 'start',
+    mode: 'result',
+    constraints: {
+      version: 1,
+      participants: [{
+        participantId: 'worker-a',
+        adapterId: 'synthetic',
+        role: 'worker',
+      }],
+    },
+    requestId: 'same-start-request-id',
+  };
+  const startB = {
+    ...startA,
+    constraints: {
+      ...startA.constraints,
+      acceptance: 'changed-but-valid',
+    },
+  };
+  assert.equal(
+    collabIdempotencyKey(sendKeyArgs(startA)),
+    collabIdempotencyKey(sendKeyArgs(startB)),
+  );
+  assert.notEqual(
+    collabIdempotencyKey(sendKeyArgs(startA)),
+    collabIdempotencyKey(sendKeyArgs({ ...startA, mode: 'worktree', task: 'T900' })),
+  );
+});
+
+test('request_digest_covers_canonical_payload_changes', async () => {
+  const { collabRequestDigest } = await loadCollab();
+  assert.equal(typeof collabRequestDigest, 'function');
+  const first = {
+    action: 'send',
+    runId: 'run-idempotency',
+    to: 'worker-a',
+    body: 'body-a',
+    requestId: 'same-request-id',
+  };
+  const reordered = {
+    requestId: first.requestId,
+    body: first.body,
+    to: first.to,
+    runId: first.runId,
+    action: first.action,
+  };
+  const changed = { ...first, body: 'body-b' };
+
+  assert.equal(collabRequestDigest(first), collabRequestDigest(reordered));
+  assert.notEqual(collabRequestDigest(first), collabRequestDigest(changed));
 });
 
 test('only_trusted_user_can_write_user_constraints', async () => {
@@ -901,6 +1036,15 @@ test('user_order_override_is_rejected', async () => {
   const receipt = validateCollabRequest(planArgs({ missingUserOrder: true }), runContext());
 
   assertRejected(receipt, 'user_constraint_violation');
+});
+
+test('user_order_is_satisfied_by_input_refs_hard_edges', async () => {
+  const { validateCollabRequest } = await loadCollab();
+  const args = planArgs();
+  args.nodes.find((node) => node.nodeId === 'backend-build').dependsOn = [];
+  args.nodes.find((node) => node.nodeId === 'frontend-build').dependsOn = [];
+
+  assert.equal(validateCollabRequest(args, runContext()).status, 'validated');
 });
 
 test('node_model_override_cannot_bypass_user_constraint', async () => {

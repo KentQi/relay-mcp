@@ -19,6 +19,17 @@ export const createSyntheticAdapter = (options = {}) =>
       status: 'ready',
       verified: true,
       models: ['fixture-model'],
+      catalogEvidenceRef: 'fixture://official-model-catalog',
+      modelEfforts: {
+        'fixture-model': ['low'],
+      },
+      defaultModel: 'fixture-model',
+      defaultEffort: 'low',
+      effectiveConfigurations: [{
+        model: 'fixture-model',
+        effort: 'low',
+        evidenceRef: 'fixture://official-effective-configuration',
+      }],
       supportsEffort: true,
       efforts: ['low'],
     },
