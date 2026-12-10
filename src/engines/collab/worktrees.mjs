@@ -2476,6 +2476,15 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
         worktree,
       });
       if (!captured.ok) return captured;
+      const stillCurrent = await captureAuthority.verify(facts);
+      if (!stillCurrent?.ok || !stillCurrent.facts) {
+        await rm(captured.quarantineRoot, { recursive: true, force: true }).catch(() => {});
+        return failure(
+          'paused',
+          stillCurrent?.code || 'stale_turn',
+          stillCurrent?.message || 'capture facts changed during quarantine capture',
+        );
+      }
       const manifest = await treeManifest(root, captured.resolvedTree, captured.gitEnv);
       if (!manifest.ok) return manifest;
       const readArtifacts = await readRuntimeState(paths.artifacts, emptyArtifactState(runId));
