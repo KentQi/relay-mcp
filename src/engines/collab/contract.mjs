@@ -136,6 +136,8 @@ const NODE_FIELDS = new Set([
   'nodeRevision',
   'grantVersion',
   'role',
+  'title',
+  'acceptance',
   'dependsOn',
   'inputRefs',
   'writeScope',
@@ -146,6 +148,7 @@ const NODE_FIELDS = new Set([
 const CONSTRAINT_FIELDS = new Set([
   'version',
   'participants',
+  'allowedParticipants',
   'dependencies',
   'allowedModes',
   'returnTo',
@@ -337,13 +340,14 @@ const normalizeScopeArray = (value, label) => {
   return { ok: true, value: normalized };
 };
 
-const normalizeParticipant = (value, label) => {
+const normalizeParticipant = (value, label, { roleRequired = true } = {}) => {
   if (!isObject(value)) {
     return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, `${label} must be an object`, { path: label });
   }
   const extra = unknownFields(value, PARTICIPANT_FIELDS, label);
   if (extra) return extra;
-  for (const key of ['participantId', 'adapterId', 'role']) {
+  const required = roleRequired ? ['participantId', 'adapterId', 'role'] : ['participantId', 'adapterId'];
+  for (const key of required) {
     const missing = requiredField(value, key, label);
     if (missing) return missing;
   }
@@ -375,7 +379,7 @@ const normalizeParticipants = (value, label, options = {}) => {
   }
   const participants = [];
   for (let index = 0; index < value.length; index += 1) {
-    const read = normalizeParticipant(value[index], `${label}[${index}]`);
+    const read = normalizeParticipant(value[index], `${label}[${index}]`, options);
     if (!read.ok) return read;
     participants.push(read.value);
   }
@@ -405,9 +409,16 @@ const normalizeNode = (value, label) => {
     if (!read.ok) return read;
     node[key] = read.value;
   }
-  for (const key of ['role', 'model', 'effort']) {
+  for (const key of ['role', 'model', 'effort', 'title', 'acceptance']) {
     const error = assignString(node, value, key, label);
     if (error) return error;
+  }
+  if (Object.hasOwn(node, 'title') !== Object.hasOwn(node, 'acceptance')) {
+    return failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      `${label} must provide title and acceptance together`,
+      { path: label },
+    );
   }
   for (const key of ['dependsOn', 'inputRefs']) {
     const error = assignStringArray(node, value, key, label);
@@ -491,11 +502,24 @@ const normalizeConstraints = (value, label = 'constraints') => {
   if (!version.ok) return version;
   constraints.version = version.value;
 
-  const participants = normalizeParticipants(value.participants, `${label}.participants`, {
-    nonEmpty: true,
-  });
+  const participants = normalizeParticipants(value.participants, `${label}.participants`);
   if (!participants.ok) return participants;
   constraints.participants = participants.value;
+  if (Object.hasOwn(value, 'allowedParticipants')) {
+    const allowed = normalizeParticipants(value.allowedParticipants, `${label}.allowedParticipants`, {
+      roleRequired: false,
+    });
+    if (!allowed.ok) return allowed;
+    constraints.allowedParticipants = allowed.value;
+  }
+  const allParticipants = [...constraints.participants, ...(constraints.allowedParticipants || [])];
+  if (allParticipants.length === 0) {
+    return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, `${label} requires at least one allowed participant`);
+  }
+  const duplicate = duplicateId(allParticipants, 'participantId');
+  if (duplicate) {
+    return failure(COLLAB_ERROR_CODES.DUPLICATE_ID, `duplicate participantId in user constraints: ${duplicate}`);
+  }
 
   if (Object.hasOwn(value, 'dependencies')) {
     const dependencies = normalizeDependencies(value.dependencies, `${label}.dependencies`);
@@ -1015,13 +1039,6 @@ const validateStart = (request, context) => {
       `mode ${request.mode} is outside the user-approved allowedModes`,
     );
   }
-  const duplicate = duplicateId(constraints.participants, 'participantId');
-  if (duplicate) {
-    return failure(
-      COLLAB_ERROR_CODES.DUPLICATE_ID,
-      `duplicate participantId in user constraints: ${duplicate}`,
-    );
-  }
   const participantIds = new Set(
     constraints.participants.map((participant) => participant.participantId),
   );
@@ -1044,8 +1061,13 @@ const validateStart = (request, context) => {
   return null;
 };
 
-const constraintMap = (constraints) =>
-  new Map(constraints.participants.map((participant) => [participant.participantId, participant]));
+const constraintMap = (constraints) => new Map([
+  ...constraints.participants.map((participant) => [participant.participantId, participant]),
+  ...(constraints.allowedParticipants || []).map((participant) => [
+    participant.participantId,
+    { ...participant, writeScope: participant.writeScope || [] },
+  ]),
+]);
 
 const hasParticipantDependencyPath = (nodes, before, after) => {
   const byId = new Map(nodes.map((node) => [node.nodeId, node]));
@@ -1096,7 +1118,7 @@ const validatePlan = (request, context) => {
         `participant ${participant.participantId} is not in the user constraints`,
       );
     }
-    if (participant.role !== fixed.role) {
+    if (fixed.role !== undefined && participant.role !== fixed.role) {
       return failure(
         COLLAB_ERROR_CODES.USER_CONSTRAINT_VIOLATION,
         `participant ${participant.participantId} role overrides the user constraint`,
@@ -1116,6 +1138,12 @@ const validatePlan = (request, context) => {
         );
       }
     }
+    if (participant.sessionRef && participant.sessionRef !== fixed.sessionRef) {
+      return failure(
+        COLLAB_ERROR_CODES.USER_CONSTRAINT_VIOLATION,
+        `participant ${participant.participantId} may only use a user-authorized session reference`,
+      );
+    }
     if (fixed.writeScope && !scopesWithin(participant.writeScope || [], fixed.writeScope)) {
       return failure(
         COLLAB_ERROR_CODES.USER_CONSTRAINT_VIOLATION,
@@ -1129,7 +1157,7 @@ const validatePlan = (request, context) => {
     );
     if (unsupported) return unsupported;
   }
-  for (const participantId of allowed.keys()) {
+  for (const { participantId } of constraints.participants) {
     if (!planIds.has(participantId)) {
       return failure(
         COLLAB_ERROR_CODES.USER_CONSTRAINT_VIOLATION,
@@ -1259,7 +1287,13 @@ const validateConfirm = (request, context) => {
       'candidate is no longer the current candidate for this run',
     );
   }
-  if (candidate.status !== 'frozen') {
+  const confirmedReplay =
+    candidate.status === 'confirmed'
+    && request.decision === 'accept'
+    && context?.confirmation?.candidateId === candidate.candidateId
+    && context.confirmation.evidenceDigest === request.evidenceDigest
+    && context.confirmation.planRevision === run.planRevision;
+  if (candidate.status !== 'frozen' && !confirmedReplay) {
     return failure(
       COLLAB_ERROR_CODES.CANDIDATE_NOT_FROZEN,
       'confirm requires a candidate with status=frozen',

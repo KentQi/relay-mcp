@@ -25,6 +25,8 @@ import {
   normalizeCollabRequest,
   validateCollabRequest,
 } from './contract.mjs';
+import { CollabFinalizer } from './finalize.mjs';
+import { createManagedInitiator } from './managed-initiator.mjs';
 import { CollabScheduler } from './scheduler.mjs';
 import { createCollabWorktreeManager } from './worktrees.mjs';
 import {
@@ -45,6 +47,8 @@ const MODULE_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_WAIT_MS = 5_000;
 const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 const COORDINATOR_CONTROL_RUN = 'coordinator-control';
+// Start approval is one-shot; node permission approvals use the longer run-scoped bound.
+const COLLAB_RUN_GRANT_TTL_MS = 24 * 60 * 60 * 1000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -456,12 +460,20 @@ const startReceipt = (request, runId) =>
     },
   });
 
-const kickScheduler = (scheduler, runId) => {
-  setImmediate(() => {
-    scheduler.run(runId).catch(() => {
-      // The scheduler persists effect_unknown or blocked state before returning errors.
+const kickScheduler = (scheduler, runId, pendingRuns) => {
+  const tracked = new Promise((resolve) => {
+    setImmediate(async () => {
+      try {
+        await scheduler.run(runId);
+      } catch {
+        // The scheduler persists effect_unknown or blocked state before returning errors.
+      } finally {
+        pendingRuns.delete(tracked);
+        resolve();
+      }
     });
   });
+  pendingRuns.add(tracked);
 };
 
 const schedulerLifecycleReceipt = (action, request, result) => {
@@ -602,9 +614,16 @@ const invokeStart = async ({
   }
   if (intent?.receipt?.status === COLLAB_STATUSES.ACCEPTED) {
     const recoveredRun = await store.recover(intent.runId);
-    if (recoveredRun.state.run.status === 'preparing') {
+    if (
+      recoveredRun.state.run.status === 'preparing'
+      || (intent.startGrant && !recoveredRun.state.startGrant)
+    ) {
       await store.transact(intent.runId, {}, (state) => {
         state.run.status = 'active';
+        if (!state.startGrant && intent.startGrant) {
+          state.startGrant = clone(intent.startGrant);
+          state.userId = intent.startGrant.userId;
+        }
         return {
           state,
           events: [{ type: 'start_bound_recovered' }],
@@ -623,6 +642,14 @@ const invokeStart = async ({
       'start',
       COLLAB_ERROR_CODES.UNAUTHORIZED,
       approval?.message || 'protected broker did not approve this start request',
+      canonicalRequest.requestId,
+    );
+  }
+  if (canonicalRequest.constraints.returnTo === 'origin_chat') {
+    return receiptRejected(
+      'start',
+      COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
+      'this coordinator has no verified continuation for the initiating chat',
       canonicalRequest.requestId,
     );
   }
@@ -677,6 +704,13 @@ const invokeStart = async ({
           kind: connection.identity.kind,
           id: connection.identity.id,
         },
+        startGrant: clone(approval.startGrant || null),
+        userId: approval.startGrant?.userId || null,
+        managedInitiator: createManagedInitiator(
+          runId,
+          connection.managedInitiator,
+          canonicalRequest.constraints,
+        ),
         preparedAt: new Date().toISOString(),
       };
       state.startIntents = {
@@ -693,6 +727,45 @@ const invokeStart = async ({
     intent = prepared;
   }
   runId = intent.runId;
+  const approvedAt = Date.now();
+  const approvalExpiresAt = Number.isSafeInteger(approval.startGrant?.expiresAt)
+    ? approval.startGrant.expiresAt
+    : approvedAt + 60_000;
+  const startGrant = {
+    userId: approval.startGrant?.userId
+      || (connection.identity.kind === 'user' ? connection.identity.id : `broker:${connection.identity.id}`),
+    initiatorId: connection.identity.id,
+    controlRoot,
+    constraintsDigest: collabConstraintsDigest(canonicalRequest.constraints),
+    constraints: clone(canonicalRequest.constraints),
+    expiresAt: Math.max(
+      approvalExpiresAt + 1,
+      approvedAt + COLLAB_RUN_GRANT_TTL_MS,
+    ),
+    generation: Number.isSafeInteger(approval.startGrant?.generation)
+      ? approval.startGrant.generation
+      : 1,
+  };
+  const startScope = approval.startScope
+    ? clone(approval.startScope)
+    : {
+        mode: canonicalRequest.mode,
+        task: canonicalRequest.task || null,
+        taskTitle: null,
+        constraintsDigest: startGrant.constraintsDigest,
+      };
+  if (
+    startScope.mode !== canonicalRequest.mode
+    || (startScope.task || null) !== (canonicalRequest.task || null)
+    || startScope.constraintsDigest !== startGrant.constraintsDigest
+  ) {
+    return receiptRejected(
+      'start',
+      COLLAB_ERROR_CODES.UNAUTHORIZED,
+      'protected broker approved a different collaboration scope',
+      canonicalRequest.requestId,
+    );
+  }
   await store.initializeRun(runId, {
     run: {
       runId,
@@ -700,6 +773,7 @@ const invokeStart = async ({
       mode: canonicalRequest.mode,
       task: canonicalRequest.task || null,
       initiatorId: connection.identity.id,
+      userId: startGrant.userId,
       participantId: connection.identity.participantId || connection.identity.id,
       planRevision: 0,
       currentCandidateId: null,
@@ -714,7 +788,12 @@ const invokeStart = async ({
       blocked: null,
       capabilities: connection.capabilities || null,
       claimGeneration: null,
+      ...(intent.managedInitiator ? { managedInitiator: clone(intent.managedInitiator) } : {}),
     },
+    startGrant,
+    userId: startGrant?.userId || null,
+    startScope,
+    startApprovalExpiresAt: approvalExpiresAt,
     acceptedCommands: {},
     sequence: 0,
     cancelled: false,
@@ -773,6 +852,10 @@ const invokeStart = async ({
   }
 
   await store.transact(runId, {}, (state) => {
+    if (!state.startGrant && approval.startGrant) {
+      state.startGrant = clone(approval.startGrant);
+      state.userId = approval.startGrant.userId;
+    }
     if (state.run.status === 'active') {
       return { state, events: [] };
     }
@@ -792,6 +875,13 @@ const invokeStart = async ({
       }
       const accepted = startReceipt(canonicalRequest, runId);
       accepted.details.statusLocation = path.join(controlRoot, COLLAB_REL, runId);
+      if (current?.managedInitiator) {
+        accepted.details.returnTo = {
+          kind: 'managed',
+          recipient: connection.identity.id,
+          adapterId: current.managedInitiator.participant.adapterId,
+        };
+      }
       state.startIntents = {
         ...(state.startIntents || {}),
         [idempotencyKey]: {
@@ -818,22 +908,29 @@ const invokeStart = async ({
 const invokeReceipt = async ({
   store,
   scheduler,
+  finalizer,
   controlRoot,
   request,
   connection,
   authorizeStart,
+  scheduleRun,
+  trackBackground,
 }) => {
   const normalized = normalizeCollabRequest({ ...request, root: controlRoot });
   if (!normalized.ok) return normalized.receipt;
   const canonicalRequest = normalized.request;
   if (canonicalRequest.action === 'start') {
-    return invokeStart({
+    const receipt = await invokeStart({
       store,
       controlRoot,
       request,
       connection,
       authorizeStart,
     });
+    if (receipt?.status === COLLAB_STATUSES.ACCEPTED && receipt.details.returnTo?.kind === 'managed') {
+      scheduleRun(receipt.details.runId);
+    }
+    return receipt;
   }
   const identity = connection.identity;
   let receipt;
@@ -862,13 +959,13 @@ const invokeReceipt = async ({
     case 'plan':
       receipt = await scheduler.plan(canonicalRequest, { identity, capabilities: connection.capabilities });
       if (receipt?.status === COLLAB_STATUSES.COMPLETED) {
-        kickScheduler(scheduler, canonicalRequest.runId);
+        scheduleRun(canonicalRequest.runId);
       }
       break;
     case 'send':
       receipt = await scheduler.send(canonicalRequest, { identity });
       if (receipt?.status === COLLAB_STATUSES.COMPLETED) {
-        kickScheduler(scheduler, canonicalRequest.runId);
+        scheduleRun(canonicalRequest.runId);
       }
       break;
     case 'inbox':
@@ -877,14 +974,67 @@ const invokeReceipt = async ({
     case 'report':
       receipt = await scheduler.report(canonicalRequest, { identity });
       if (receipt?.status === COLLAB_STATUSES.COMPLETED) {
-        kickScheduler(scheduler, canonicalRequest.runId);
+        scheduleRun(canonicalRequest.runId);
       }
       break;
     case 'confirm':
       receipt = await scheduler.confirm(canonicalRequest, { identity });
+      if (
+        receipt?.status === COLLAB_STATUSES.COMPLETED
+        && canonicalRequest.decision === 'accept'
+      ) {
+        const recovered = await store.recover(canonicalRequest.runId);
+        const candidate = (recovered.state.run.candidates || []).find(
+          (item) => item.candidateId === canonicalRequest.candidateId,
+        );
+        if (candidate?.source === 'integration_result') {
+          const finalization = finalizer.finalize({
+            runId: canonicalRequest.runId,
+            candidateId: canonicalRequest.candidateId,
+            evidenceDigest: canonicalRequest.evidenceDigest,
+            requestId: canonicalRequest.requestId,
+          });
+          trackBackground(finalization.catch(async (error) => {
+            await store.transact(canonicalRequest.runId, {}, (state) => {
+              if (state.finalize?.candidateId === canonicalRequest.candidateId) {
+                state.finalize.lastError = {
+                  code: error?.code || 'finalize_background_failed',
+                  message: error?.message || String(error),
+                  at: new Date().toISOString(),
+                };
+              }
+              return {
+                state,
+                events: [{
+                  type: 'finalize_background_failed',
+                  candidateId: canonicalRequest.candidateId,
+                }],
+              };
+            }).catch(() => {});
+          }));
+          receipt = makeCollabReceipt({
+            action: 'confirm',
+            status: COLLAB_STATUSES.ACCEPTED,
+            requestId: canonicalRequest.requestId,
+            details: {
+              confirmation: receipt.details,
+              candidateId: canonicalRequest.candidateId,
+              evidenceDigest: canonicalRequest.evidenceDigest,
+              finalize: {
+                status: COLLAB_STATUSES.ACCEPTED,
+                waitAction: 'status',
+              },
+              statusLocation: path.join(controlRoot, COLLAB_REL, canonicalRequest.runId),
+            },
+          });
+        }
+      }
       break;
     case 'authorize':
       receipt = await scheduler.authorize(canonicalRequest, { identity });
+      if (receipt?.status === COLLAB_STATUSES.COMPLETED) {
+        scheduleRun(canonicalRequest.runId);
+      }
       break;
     case 'resume':
       receipt = schedulerLifecycleReceipt('resume', canonicalRequest, await scheduler.resume(canonicalRequest.runId, {
@@ -893,13 +1043,65 @@ const invokeReceipt = async ({
         identity,
       }));
       break;
-    case 'cancel':
-      receipt = schedulerLifecycleReceipt('cancel', canonicalRequest, await scheduler.cancel(canonicalRequest.runId, {
+    case 'cancel': {
+      const recovered = await store.recover(canonicalRequest.runId);
+      const validation = validateCollabRequest(canonicalRequest, {
+        trustedChannel: true,
+        identity,
+        capabilities: connection.capabilities,
+        confirmation: recovered.state.confirmation || null,
+        run: recovered.state.run,
+        now: Date.now(),
+      });
+      if (validation.status !== COLLAB_STATUSES.VALIDATED) {
+        receipt = validation;
+        break;
+      }
+      const finalizeStatus = recovered.state.finalize?.status || null;
+      if (
+        !canonicalRequest.nodeId
+        && ['publishing', 'published', 'completed'].includes(finalizeStatus)
+      ) {
+        receipt = await finalizer.cancel(canonicalRequest.runId, {
+          requestId: canonicalRequest.requestId,
+          reason: 'cancel requested while finalize owns publication',
+        });
+        break;
+      }
+      const schedulerResult = await scheduler.cancel(canonicalRequest.runId, {
         nodeId: canonicalRequest.nodeId || null,
         requestId: canonicalRequest.requestId,
         identity,
-      }));
+      });
+      receipt = schedulerLifecycleReceipt('cancel', canonicalRequest, schedulerResult);
+      if (!canonicalRequest.nodeId && schedulerResult?.status === COLLAB_STATUSES.COMPLETED) {
+        const cancelled = await store.recover(canonicalRequest.runId);
+        if (
+          cancelled.state.cancelled === true
+          && cancelled.state.run.status === 'cancelled'
+          && cancelled.state.finalize
+        ) {
+          const finalizedCancel = await finalizer.cancel(canonicalRequest.runId, {
+            requestId: canonicalRequest.requestId,
+            reason: 'cancel committed by collaboration scheduler',
+          });
+          if (!finalizedCancel.ok) {
+            receipt = makeCollabReceipt({
+              action: 'cancel',
+              status: finalizedCancel.status || COLLAB_STATUSES.EFFECT_UNKNOWN,
+              code: finalizedCancel.code || 'finalize_cancel_failed',
+              message: finalizedCancel.message || null,
+              requestId: canonicalRequest.requestId,
+              details: {
+                scheduler: receipt,
+                finalize: finalizedCancel,
+              },
+            });
+          }
+        }
+      }
       break;
+    }
     default:
       receipt = receiptRejected(
         canonicalRequest.action,
@@ -918,11 +1120,15 @@ const dispatchRequest = async ({
   endpoint,
   store,
   scheduler,
+  finalizer,
   brokerByToken,
   connections,
   authorizeStart,
   testMode,
+  hostConfigGeneration,
   close,
+  scheduleRun,
+  trackBackground,
 }) => {
   if (request?.protocol !== PROTOCOL || request?.version !== PROTOCOL_VERSION) {
     return { ok: false, code: 'protocol_mismatch', message: 'coordinator protocol/version mismatch' };
@@ -945,11 +1151,25 @@ const dispatchRequest = async ({
       controlRoot: endpoint.controlRoot,
       ownerPid: endpoint.ownerPid,
       generation: endpoint.generation,
+      ...(hostConfigGeneration
+        ? { hostConfigGeneration }
+        : {}),
       uid: currentUid(),
       now: new Date().toISOString(),
     };
   }
   if (request.kind === 'broker_connect') {
+    if (
+      hostConfigGeneration
+      && request.hostConfigGeneration !== hostConfigGeneration
+    ) {
+      return {
+        ok: false,
+        code: 'host_config_generation_mismatch',
+        message: 'Host config generation changed while the daemon is running; the active daemon was not stopped',
+        expectedHostConfigGeneration: hostConfigGeneration,
+      };
+    }
     const broker = brokerByToken.get(String(request.brokerToken || ''));
     if (!broker) {
       return { ok: false, code: 'unauthorized', message: 'broker credential is invalid' };
@@ -960,6 +1180,7 @@ const dispatchRequest = async ({
       brokerId: broker.id,
       identity: clone(broker.identity),
       capabilities: clone(broker.capabilities),
+      managedInitiator: clone(broker.managedInitiator || null),
       pid: request.auth.pid,
       createdAt: Date.now(),
       expiresAt: Date.now() + 10 * 60_000,
@@ -985,6 +1206,8 @@ const dispatchRequest = async ({
         ok: true,
         kind: 'status',
         run: snapshot.run,
+        confirmation: snapshot.confirmation,
+        finalize: snapshot.finalize,
         boundary: snapshot.boundary,
         eventSeq: snapshot.eventSeq,
       };
@@ -1039,10 +1262,13 @@ const dispatchRequest = async ({
       const receipt = await invokeReceipt({
         store,
         scheduler,
+        finalizer,
         controlRoot: endpoint.controlRoot,
         request: request.request,
         connection,
         authorizeStart,
+        scheduleRun,
+        trackBackground,
       });
       return { ok: true, kind: 'invoke', receipt };
     } catch (error) {
@@ -1169,11 +1395,13 @@ const removeEndpointFiles = async (paths) => {
 export const startCoordinator = async ({
   controlRoot,
   runtimeBaseDir = null,
+  hostConfigGeneration = null,
   store = null,
   testMode = false,
   onClose = null,
   brokers = [],
   adapters = {},
+  finalizer = null,
   schedulerLimits = {},
   writerInventory = discoverLegacyWriterInventory,
 } = {}) => {
@@ -1212,12 +1440,39 @@ export const startCoordinator = async ({
     }
     worktreeManager = worktreeManagerReceipt.manager;
   }
+  const collabFinalizer = finalizer || new CollabFinalizer({
+    controlRoot: paths.controlRoot,
+    store: collabStore,
+  });
+  const pendingWork = new Set();
+  const trackBackground = (operation) => {
+    pendingWork.add(operation);
+    operation.finally(() => pendingWork.delete(operation)).catch(() => {});
+  };
   const scheduler = new CollabScheduler({
     store: collabStore,
     adapters,
     limits: schedulerLimits,
     worktreeManager,
+    invokeInitiatorAction: (request, identity) => invokeReceipt({
+      store: collabStore,
+      scheduler,
+      finalizer: collabFinalizer,
+      controlRoot: paths.controlRoot,
+      request,
+      connection: { identity },
+      scheduleRun: () => {},
+      trackBackground,
+    }),
+    onResultAccepted: async ({ runId, nodeId, resultId }) => ({
+      integration: await collabFinalizer.freezeFromRun({ runId, nodeId, resultId }),
+    }),
   });
+  const scheduleRun = (runId) => kickScheduler(
+    scheduler,
+    runId,
+    pendingWork,
+  );
   const brokerEntries = normalizeBrokerEntries(brokers);
   const brokerTokens = Object.create(null);
   const brokerByToken = new Map();
@@ -1228,7 +1483,12 @@ export const startCoordinator = async ({
     if (brokerTokens[broker.id]) {
       coordinatorFailure('invalid_broker', `duplicate broker id: ${broker.id}`);
     }
-    const brokerToken = randomBytes(32).toString('hex');
+    const brokerToken = broker.brokerToken === undefined
+      ? randomBytes(32).toString('hex')
+      : String(broker.brokerToken);
+    if (!/^[a-f0-9]{64}$/.test(brokerToken)) {
+      coordinatorFailure('invalid_broker', `invalid broker credential for ${broker.id}`);
+    }
     brokerTokens[broker.id] = brokerToken;
     brokerByToken.set(brokerToken, broker);
   }
@@ -1244,7 +1504,6 @@ export const startCoordinator = async ({
       : connection.identity.kind === 'user';
     const approved = verdict === true || verdict?.approved === true;
     if (!approved) return { approved: false };
-    if (connection.identity.kind !== 'initiator') return { approved: true };
     grantGeneration += 1;
     const expiresAt = Date.now() + (
       Number.isFinite(broker.startGrantTtlMs)
@@ -1260,6 +1519,13 @@ export const startCoordinator = async ({
       expiresAt,
       generation: grantGeneration,
     };
+    if (connection.identity.kind !== 'initiator') {
+      return {
+        approved: true,
+        startGrant: grant,
+        startScope: verdict?.startScope || null,
+      };
+    }
     const proof = randomBytes(32).toString('hex');
     grantProofs.set(proof, {
       requestDigest: requestDigestOf({
@@ -1275,6 +1541,7 @@ export const startCoordinator = async ({
     return {
       approved: true,
       startGrant: grant,
+      startScope: verdict?.startScope || null,
       verifyStartGrant: ({ request: verifiedRequest, identity: verifiedIdentity }) => {
         const record = grantProofs.get(proof);
         if (!record || record.used || Date.now() >= record.expiresAt) return false;
@@ -1311,8 +1578,11 @@ export const startCoordinator = async ({
     if (closing) return closed;
     closing = true;
     await new Promise((resolve) => server.close(() => resolve()));
-    await removeEndpointFiles(paths);
     await onClose?.(reason);
+    while (pendingWork.size > 0) {
+      await Promise.all([...pendingWork]);
+    }
+    await removeEndpointFiles(paths);
     closeResolve();
     return closed;
   };
@@ -1346,11 +1616,15 @@ export const startCoordinator = async ({
           endpoint,
           store: collabStore,
           scheduler,
+          finalizer: collabFinalizer,
           brokerByToken,
           connections,
           authorizeStart,
           testMode,
+          hostConfigGeneration,
           close,
+          scheduleRun,
+          trackBackground,
         });
       } catch (error) {
         response = {
@@ -1393,6 +1667,7 @@ export const startCoordinator = async ({
     ...endpoint,
     store: collabStore,
     scheduler,
+    finalizer: collabFinalizer,
     brokerTokens,
     createBrokerClient: (brokerId) => {
       const brokerToken = brokerTokens[brokerId];
@@ -1474,11 +1749,18 @@ export const ensureCoordinator = async (controlRoot, {
   }
 
   const args = [MODULE_PATH, '--serve', '--root', paths.controlRoot];
+  if (process.env.RELAY_COLLAB_HOST_CONFIG) {
+    args.push('--host-config', process.env.RELAY_COLLAB_HOST_CONFIG);
+  }
   if (runtimeBaseDir) args.push('--runtime-base-dir', paths.runtimeBaseDir);
+  const daemonEnv = { ...process.env };
+  delete daemonEnv.RELAY_COLLAB_BROKER_TOKEN;
+  delete daemonEnv.RELAY_COLLAB_HOST_CONFIG;
+  delete daemonEnv.RELAY_COLLAB_HOST_CONFIG_GENERATION;
   const child = spawn(process.execPath, args, {
     detached: true,
     stdio: 'ignore',
-    env: process.env,
+    env: daemonEnv,
   });
   child.unref();
 
@@ -1508,7 +1790,7 @@ export const invokeCoordinator = async (controlRoot, {
 }, {
   timeoutMs = 5_000,
   runtimeBaseDir = null,
-  autoStart = true,
+  autoStart = process.env.RELAY_COLLAB_HOST_MANAGED !== '1',
 } = {}) => {
   if (typeof brokerToken !== 'string' || !/^[a-f0-9]{64}$/.test(brokerToken)) {
     return {
@@ -1530,6 +1812,12 @@ export const invokeCoordinator = async (controlRoot, {
   const brokerConnection = await callCoordinator(controlRoot, {
     kind: 'broker_connect',
     brokerToken,
+    ...(process.env.RELAY_COLLAB_HOST_CONFIG_GENERATION
+      ? {
+          hostConfigGeneration:
+            process.env.RELAY_COLLAB_HOST_CONFIG_GENERATION,
+        }
+      : {}),
   }, {
     timeoutMs,
     runtimeBaseDir,
@@ -1587,6 +1875,7 @@ const parseArgs = (argv) => {
     const token = argv[index];
     if (token === '--serve') parsed.serve = true;
     else if (token === '--root') parsed.root = argv[++index];
+    else if (token === '--host-config') parsed.hostConfig = argv[++index];
     else if (token === '--runtime-base-dir') parsed.runtimeBaseDir = argv[++index];
   }
   return parsed;
@@ -1600,10 +1889,24 @@ if (isMain) {
     process.exit(2);
   }
   try {
-    const handle = await startCoordinator({
-      controlRoot: args.root,
-      runtimeBaseDir: args.runtimeBaseDir || null,
-    });
+    const hostConfigPath = args.hostConfig || process.env.RELAY_COLLAB_HOST_CONFIG || null;
+    let handle;
+    if (hostConfigPath) {
+      const { loadConfiguredCoordinatorOptions } = await import('./host.mjs');
+      const hostOptions = await loadConfiguredCoordinatorOptions({
+        configPath: hostConfigPath,
+        controlRoot: args.root,
+      });
+      handle = await startCoordinator({
+        ...hostOptions,
+        runtimeBaseDir: args.runtimeBaseDir || null,
+      });
+    } else {
+      handle = await startCoordinator({
+        controlRoot: args.root,
+        runtimeBaseDir: args.runtimeBaseDir || null,
+      });
+    }
     const shutdown = async () => {
       await handle.close('signal');
       process.exit(0);

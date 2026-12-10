@@ -1,0 +1,854 @@
+#!/usr/bin/env node
+// Offline contract for the official Kimi Code ACP JSON-RPC adapter.
+import assert from 'node:assert/strict';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
+import { createAdapterRegistry } from '../src/engines/collab/adapters/registry.mjs';
+
+const loadAdapterModule = async () => {
+  try {
+    return await import('../src/engines/collab/adapters/kimi-acp.mjs');
+  } catch (error) {
+    if (error?.code === 'ERR_MODULE_NOT_FOUND') return {};
+    throw error;
+  }
+};
+
+const measuredProfile = (overrides = {}) => ({
+  version: '2.9.1',
+  verified: true,
+  evidenceRef: 'fixture://kimi-acp/2.9.1/initialize',
+  transport: 'kimi-acp-jsonl',
+  authentication: {
+    status: 'authenticated',
+    evidenceRef: 'fixture://kimi-acp/2.9.1/session-new',
+  },
+  operations: [...ADAPTER_OPERATIONS],
+  supportsEffort: false,
+  ...overrides,
+});
+
+const initializeResponse = (overrides = {}) => ({
+  protocolVersion: 1,
+  agentInfo: {
+    name: 'Kimi Code CLI',
+    version: '2.9.1',
+  },
+  agentCapabilities: {
+    loadSession: true,
+    promptCapabilities: {
+      image: true,
+      audio: false,
+      embeddedContext: true,
+    },
+    sessionCapabilities: {
+      resume: {},
+      close: {},
+    },
+    auth: {},
+  },
+  authMethods: [],
+  ...overrides,
+});
+
+const modelOptions = (currentValue = 'kimi-k2') => [
+  {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    currentValue,
+    options: [
+      { value: 'kimi-k2', name: 'Kimi K2' },
+      { value: 'kimi-k2.5', name: 'Kimi K2.5' },
+    ],
+  },
+];
+
+const createTransportHarness = (scenarios = {}) => {
+  const calls = [];
+  let handlers = null;
+  let factoryCalls = 0;
+  let closed = false;
+
+  const context = {
+    async dispatchRequest(message) {
+      assert.equal(typeof handlers?.onRequest, 'function');
+      return handlers.onRequest(message);
+    },
+    async dispatchNotification(message) {
+      assert.equal(typeof handlers?.onNotification, 'function');
+      return handlers.onNotification(message);
+    },
+  };
+
+  const transport = Object.freeze({
+    async request(method, params) {
+      calls.push({ kind: 'request', method, params });
+      const scenario = scenarios[method];
+      if (!scenario) throw new Error(`unexpected request ${method}`);
+      return scenario(params, context);
+    },
+    async notify(method, params) {
+      calls.push({ kind: 'notify', method, params });
+      const scenario = scenarios.notify;
+      if (scenario) return scenario(method, params, context);
+      return undefined;
+    },
+    async close() {
+      calls.push({ kind: 'close' });
+      closed = true;
+      return {
+        exited: true,
+        stdinClosed: true,
+        signals: [],
+      };
+    },
+  });
+
+  return {
+    calls,
+    context,
+    transport,
+    get closed() {
+      return closed;
+    },
+    get factoryCalls() {
+      return factoryCalls;
+    },
+    async factory(receivedHandlers) {
+      factoryCalls += 1;
+      handlers = receivedHandlers;
+      return transport;
+    },
+    requests(method) {
+      return calls.filter((call) => call.kind === 'request' && call.method === method);
+    },
+    notifications(method) {
+      return calls.filter((call) => call.kind === 'notify' && call.method === method);
+    },
+  };
+};
+
+// Tests supply the isolation fact in code, exactly like a future fenced
+// integration would. Host configuration and profiles cannot carry it.
+const fixtureToolIsolation = {
+  verify: async ({ operation }) => ({
+    ok: true,
+    evidenceRef: `fixture://kimi-acp/tool-isolation/${operation}`,
+  }),
+};
+
+const executionFence = (cwd, overrides = {}) => ({
+  version: 1,
+  verified: true,
+  backend: 'fixture-guard',
+  workspaceRoot: cwd,
+  writeScope: ['src/**'],
+  userId: 'user-1',
+  grantVersion: 1,
+  ...overrides,
+});
+
+const openContext = (cwd, overrides = {}) => ({
+  participantId: 'participant-1',
+  role: 'backend',
+  cwd,
+  writeScope: ['src/**'],
+  executionFence: executionFence(cwd),
+  userId: 'user-1',
+  grantVersion: 1,
+  model: 'kimi-k2.5',
+  ...overrides,
+});
+
+const inputFor = (turnId, body = 'implement the assigned change') => ({
+  turnId,
+  messages: [{
+    messageId: `message-${turnId}`,
+    body,
+  }],
+  inputRefs: [`ref-${turnId}`],
+});
+
+const waitFor = async (predicate, timeoutMs = 1000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error('condition was not observed before timeout');
+};
+
+const tempWorkspace = async (t) => {
+  const created = await mkdtemp(path.join(tmpdir(), 'relay-kimi-acp-'));
+  const cwd = await realpath(created);
+  t.after(async () => {
+    await rm(cwd, { recursive: true, force: true });
+  });
+  return cwd;
+};
+
+test('factory_uses_kimi_code_and_fails_closed_until_capability_is_measured', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  assert.equal(
+    typeof adapterModule.createKimiAcpAdapter,
+    'function',
+    'createKimiAcpAdapter must be exported',
+  );
+  assert.equal(
+    adapterModule.createKimiAcpAdapterFactory,
+    adapterModule.createKimiAcpAdapter,
+    'production factory alias must use the same implementation',
+  );
+
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+  });
+
+  assert.equal(adapter.adapterId, 'kimi-code');
+  assert.equal(adapter.getCapability().transport, 'kimi-acp-jsonl');
+  assert.equal(adapter.getCapability().verified, false);
+  for (const operation of ADAPTER_OPERATIONS) {
+    assert.equal(typeof adapter[operation], 'function', `missing operation ${operation}`);
+  }
+
+  const registry = createAdapterRegistry([adapter]);
+  assert.ok(registry.get('kimi-code'));
+
+  const blocked = await adapter.openSession(openContext(cwd));
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.status, 'capability_unavailable');
+  assert.equal(blocked.code, 'capability_unavailable');
+  assert.equal(harness.factoryCalls, 0);
+  assert.deepEqual(
+    new Set(Object.keys(blocked)),
+    new Set(['ok', 'status', 'code', 'message', 'details', 'result', 'session', 'turn']),
+  );
+
+  const probed = await adapter.probe({});
+  assert.equal(probed.ok, true, probed.message);
+  assert.equal(probed.status, 'initialized');
+  assert.equal(probed.capability.verified, false);
+  assert.equal(probed.authentication.status, 'unverified');
+  assert.equal(harness.factoryCalls, 1);
+  assert.equal(harness.requests('initialize').length, 1);
+  assert.equal(harness.requests('session/new').length, 0);
+});
+
+test('sessions_and_turns_stay_closed_until_tool_isolation_is_verified', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+  });
+  const forgedSession = {
+    adapterId: 'kimi-code',
+    relaySessionId: null,
+    officialSessionId: 'kimi-forged-session',
+    cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'kimi-k2.5',
+    models: ['kimi-k2.5'],
+    effort: null,
+    executionFence: executionFence(cwd),
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+    status: 'ready',
+    closed: false,
+  };
+
+  for (const toolIsolation of [
+    undefined,
+    { verified: true },
+    { verify: async () => ({ ok: false, message: 'reverse fs handler is not fenced' }) },
+    { verify: async () => ({ ok: true }) },
+  ]) {
+    const adapter = adapterModule.createKimiAcpAdapter({
+      transportFactory: harness.factory,
+      profile: measuredProfile(),
+      ...(toolIsolation ? { toolIsolation } : {}),
+    });
+    for (const [operation, run] of [
+      ['openSession', () => adapter.openSession(openContext(cwd))],
+      ['resumeSession', () => adapter.resumeSession(forgedSession, {})],
+      ['startTurn', () => adapter.startTurn(forgedSession, inputFor('turn-isolation'))],
+    ]) {
+      const result = await run();
+      assert.equal(result.ok, false, `${operation} must stay closed`);
+      assert.equal(result.status, 'capability_unavailable', operation);
+      assert.equal(result.code, 'tool_isolation_unavailable', operation);
+      assert.equal(result.details.operation, operation);
+      assert.equal(typeof result.details.requirement, 'string');
+      assert.ok(result.details.requirement.length > 0);
+    }
+  }
+  assert.equal(
+    harness.factoryCalls,
+    0,
+    'no provider transport may start before tool isolation is verified',
+  );
+});
+
+test('initialize_rejects_protocol_and_kimi_version_mismatch', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+
+  for (const [overrides, code] of [
+    [{ protocolVersion: 2 }, 'protocol_version_mismatch'],
+    [{ agentInfo: { name: 'Kimi Code CLI', version: '9.9.9' } }, 'version_mismatch'],
+    [{ agentCapabilities: { loadSession: false } }, 'native_load_unsupported'],
+  ]) {
+    const harness = createTransportHarness({
+      initialize: async () => initializeResponse(overrides),
+    });
+    const adapter = adapterModule.createKimiAcpAdapter({
+      transportFactory: harness.factory,
+      profile: measuredProfile(),
+    });
+    const result = await adapter.probe({});
+    assert.equal(result.ok, false);
+    assert.equal(result.status, 'capability_unavailable');
+    assert.equal(result.code, code);
+    assert.equal(adapter.getCapability().verified, false);
+    assert.equal(harness.requests('session/new').length, 0);
+  }
+
+  assert.ok(cwd);
+});
+
+test('session_new_uses_real_cwd_and_observed_model_config_options', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-session-1',
+      modes: {
+        currentModeId: 'default',
+        availableModes: [{ id: 'default', name: 'Default' }],
+      },
+      configOptions: modelOptions('kimi-k2'),
+    }),
+    'session/set_config_option': async (_params, context) => {
+      assert.ok(context);
+      return {
+        configOptions: modelOptions('kimi-k2.5'),
+      };
+    },
+    'session/close': async () => ({}),
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+
+  await adapter.probe({});
+  const opened = await adapter.openSession(openContext(cwd));
+  assert.equal(opened.ok, true, opened.message);
+  assert.equal(opened.status, 'ready');
+  assert.equal(opened.session.adapterId, 'kimi-code');
+  assert.equal(opened.session.cwd, cwd);
+  assert.equal(opened.session.model, 'kimi-k2.5');
+  assert.equal(opened.session.effort, null);
+  assert.equal(opened.result.cwd, cwd);
+
+  const initialize = harness.requests('initialize')[0];
+  assert.equal(initialize.params.protocolVersion, 1);
+  assert.equal(initialize.params.clientCapabilities.fs.readTextFile, false);
+  assert.equal(initialize.params.clientCapabilities.fs.writeTextFile, false);
+  assert.equal(initialize.params.clientCapabilities.terminal, false);
+
+  const created = harness.requests('session/new')[0];
+  assert.equal(created.params.cwd, cwd);
+  assert.deepEqual(created.params.mcpServers, []);
+  assert.equal(path.isAbsolute(created.params.cwd), true);
+
+  const selected = harness.requests('session/set_config_option')[0];
+  assert.deepEqual(selected.params, {
+    sessionId: 'official-session-1',
+    configId: 'model',
+    value: 'kimi-k2.5',
+  });
+
+  const effort = await adapter.openSession(openContext(cwd, { effort: 'high' }));
+  assert.equal(effort.ok, false);
+  assert.equal(effort.status, 'capability_unavailable');
+  assert.equal(effort.code, 'capability_unsupported');
+  assert.match(effort.message, /effort/i);
+  assert.equal(harness.requests('session/new').length, 1);
+
+  opened.session.executionFence.grantVersion = 2;
+  const staleFence = await adapter.startTurn(
+    opened.session,
+    inputFor('turn-stale-fence'),
+  );
+  assert.equal(staleFence.ok, false);
+  assert.equal(staleFence.code, 'grant_version_changed');
+  assert.equal(harness.requests('session/prompt').length, 0);
+  opened.session.executionFence.grantVersion = 1;
+
+  const closed = await adapter.closeSession(opened.session);
+  assert.equal(closed.ok, true, closed.message);
+  assert.equal(closed.status, 'closed');
+  assert.equal(harness.requests('session/close').length, 1);
+  assert.equal(harness.closed, true);
+});
+
+test('native_load_isolates_replayed_history_from_the_current_prompt_result', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => {
+      const response = initializeResponse();
+      delete response.agentCapabilities.sessionCapabilities.resume;
+      return response;
+    },
+    'session/new': async () => ({
+      sessionId: 'official-session-1',
+      configOptions: modelOptions('kimi-k2'),
+    }),
+    'session/set_config_option': async () => ({
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/load': async (params, context) => {
+      await context.dispatchNotification({
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'history-message',
+            content: { type: 'text', text: 'historical answer' },
+          },
+        },
+      });
+      return {
+        configOptions: modelOptions('kimi-k2.5'),
+      };
+    },
+    'session/prompt': async (params, context) => {
+      await context.dispatchNotification({
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'current-message',
+            content: { type: 'text', text: 'current ' },
+          },
+        },
+      });
+      await context.dispatchNotification({
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'current-message',
+            content: { type: 'text', text: 'answer' },
+          },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    },
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  await adapter.probe({});
+  const opened = await adapter.openSession(openContext(cwd));
+  assert.equal(opened.ok, true, opened.message);
+
+  const resumed = await adapter.resumeSession(opened.session, {
+    cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'kimi-k2.5',
+    effort: null,
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+  });
+  assert.equal(resumed.ok, true, resumed.message);
+  assert.equal(resumed.status, 'resumed');
+  assert.equal(resumed.result.mode, 'native_loaded');
+  assert.equal(resumed.result.historyReplayed, 1);
+  assert.equal(resumed.session.historyEvents.length, 1);
+  assert.equal(resumed.session.historyMode, 'native_loaded');
+
+  const started = await adapter.startTurn(
+    resumed.session,
+    inputFor('turn-current'),
+  );
+  assert.equal(started.ok, true, started.message);
+  assert.equal(started.status, 'completed');
+  assert.equal(started.result.text, 'current answer');
+  assert.equal(started.result.stopReason, 'end_turn');
+  assert.equal(started.turn.events.some((event) => event.data?.text === 'historical answer'), false);
+  assert.equal(
+    started.turn.events.filter((event) => event.type === 'message').length,
+    2,
+  );
+
+  const loaded = harness.requests('session/load')[0];
+  assert.equal(loaded.params.sessionId, 'official-session-1');
+  assert.equal(loaded.params.cwd, cwd);
+  assert.deepEqual(loaded.params.mcpServers, []);
+});
+
+test('cancel_uses_official_notification_and_requires_cancelled_stop_reason', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  let resolvePrompt;
+  const promptResult = new Promise((resolve) => {
+    resolvePrompt = resolve;
+  });
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-session-1',
+      configOptions: modelOptions('kimi-k2'),
+    }),
+    'session/set_config_option': async () => ({
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/prompt': async () => promptResult,
+    notify: async (method) => {
+      if (method === 'session/cancel') {
+        resolvePrompt({ stopReason: 'cancelled' });
+      }
+    },
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  await adapter.probe({});
+  const opened = await adapter.openSession(openContext(cwd));
+  assert.equal(opened.ok, true, opened.message);
+
+  const startedPromise = adapter.startTurn(opened.session, inputFor('turn-cancel'));
+  await waitFor(() => opened.session.activeTurn);
+  const cancelled = await adapter.cancelTurn(opened.session.activeTurn);
+  const started = await startedPromise;
+
+  assert.equal(cancelled.ok, true, cancelled.message);
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(started.ok, false);
+  assert.equal(started.status, 'cancelled');
+  assert.equal(started.code, 'cancelled');
+  assert.equal(started.turn.status, 'cancelled');
+  assert.deepEqual(
+    harness.notifications('session/cancel')[0].params,
+    { sessionId: 'official-session-1' },
+  );
+});
+
+test('runtime_errors_map_to_provider_unavailable_and_effect_unknown', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+
+  const unavailableHarness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => {
+      const error = new Error('No providers configured');
+      error.code = -32000;
+      error.data = {
+        code: 'auth_required',
+        providers: [],
+      };
+      throw error;
+    },
+  });
+  const unavailableAdapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: unavailableHarness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  await unavailableAdapter.probe({});
+  const unavailable = await unavailableAdapter.openSession(openContext(cwd));
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.status, 'capability_unavailable');
+  assert.equal(unavailable.code, 'provider_unavailable');
+  assert.match(unavailable.message, /provider|model|auth/i);
+  assert.equal(unavailableAdapter.getCapability().verified, false);
+
+  const timeoutHarness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-session-2',
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/prompt': async () => {
+      const error = new Error('prompt timed out');
+      error.code = 'rpc_timeout';
+      throw error;
+    },
+  });
+  const timeoutAdapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: timeoutHarness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  await timeoutAdapter.probe({});
+  const opened = await timeoutAdapter.openSession(openContext(cwd, { model: 'kimi-k2.5' }));
+  assert.equal(opened.ok, true, opened.message);
+  const timedOut = await timeoutAdapter.startTurn(
+    opened.session,
+    inputFor('turn-timeout'),
+  );
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.status, 'effect_unknown');
+  assert.equal(timedOut.code, 'turn_timeout');
+  assert.equal(timedOut.sideEffect, 'unknown');
+  assert.equal(timedOut.turn.status, 'effect_unknown');
+});
+
+test('permission_reply_is_bound_to_session_turn_request_and_exact_option', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  let permissionReply = null;
+  let secondPermissionReply = null;
+  let permissionReplyPromise = null;
+  let secondPermissionReplyPromise = null;
+  let resolvePrompt;
+  const promptResult = new Promise((resolve) => {
+    resolvePrompt = resolve;
+  });
+
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-session-1',
+      configOptions: modelOptions('kimi-k2'),
+    }),
+    'session/set_config_option': async () => ({
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/prompt': async (params, context) => {
+      permissionReplyPromise = context.dispatchRequest({
+        id: 'permission-rpc-7',
+        method: 'session/request_permission',
+        params: {
+          sessionId: params.sessionId,
+          toolCall: {
+            toolCallId: 'tool-call-exact',
+            title: 'Run the assigned acceptance command',
+            kind: 'execute',
+            status: 'pending',
+            rawInput: {
+              command: 'node --test scripts/smoke-collab-kimi-acp.mjs',
+              cwd,
+            },
+          },
+          options: [
+            {
+              optionId: 'reject-not-selected-first',
+              name: 'Reject',
+              kind: 'reject_once',
+            },
+            {
+              optionId: 'allow-once-exact',
+              name: 'Allow once',
+              kind: 'allow_once',
+            },
+          ],
+        },
+      });
+      permissionReplyPromise.then(async (reply) => {
+        permissionReply = reply;
+        secondPermissionReplyPromise = context.dispatchRequest({
+          id: 'permission-rpc-8',
+          method: 'session/request_permission',
+          params: {
+            sessionId: params.sessionId,
+            toolCall: {
+              toolCallId: 'tool-call-second',
+              title: 'Run a second assigned command',
+              kind: 'execute',
+              status: 'pending',
+              rawInput: {
+                command: 'node --test scripts/smoke-collab-kimi-acp.mjs',
+                cwd,
+              },
+            },
+            options: [
+              {
+                optionId: 'second-allow-once',
+                name: 'Allow once',
+                kind: 'allow_once',
+              },
+              {
+                optionId: 'second-reject-once',
+                name: 'Reject',
+                kind: 'reject_once',
+              },
+            ],
+          },
+        });
+        secondPermissionReply = await secondPermissionReplyPromise;
+        await context.dispatchNotification({
+          method: 'session/update',
+          params: {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'permission-continuation',
+              content: { type: 'text', text: 'approved result' },
+            },
+          },
+        });
+        resolvePrompt({ stopReason: 'end_turn' });
+      });
+      return promptResult;
+    },
+  });
+
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  await adapter.probe({});
+  const opened = await adapter.openSession(openContext(cwd));
+  assert.equal(opened.ok, true, opened.message);
+
+  const started = await adapter.startTurn(opened.session, inputFor('turn-permission'));
+  assert.equal(started.ok, true, started.message);
+  assert.equal(started.status, 'permission_required');
+  assert.equal(started.turn.permissionRequests.length, 1);
+  const request = started.turn.permissionRequests[0];
+  assert.equal(request.turnId, 'turn-permission');
+  assert.equal(request.sessionId, 'official-session-1');
+  assert.equal(request.data.officialRequestId, 'permission-rpc-7');
+  assert.equal(request.data.toolCall.toolCallId, 'tool-call-exact');
+  assert.equal(typeof request.actionDigest, 'string');
+
+  const untrusted = await adapter.respondPermission(request, {
+    decision: 'allow',
+    trustedChannel: false,
+    actor: { kind: 'model', authenticated: false, id: 'user-1' },
+    turnId: request.turnId,
+    approvalId: 'approval-untrusted',
+    actionDigest: request.actionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 60_000,
+  });
+  assert.equal(untrusted.ok, false);
+  assert.equal(untrusted.status, 'unauthorized');
+
+  const forged = {
+    ...request,
+    data: {
+      ...request.data,
+      officialRequestId: 'different-request',
+    },
+  };
+  const wrongRequest = await adapter.respondPermission(forged, {
+    decision: 'allow',
+    trustedChannel: true,
+    actor: { kind: 'user', authenticated: true, id: 'user-1' },
+    turnId: request.turnId,
+    approvalId: 'approval-forged',
+    actionDigest: request.actionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 60_000,
+  });
+  assert.equal(wrongRequest.ok, false);
+  assert.equal(wrongRequest.code, 'unknown_official_request');
+
+  const crossSession = {
+    ...request,
+    sessionId: 'different-session',
+  };
+  const wrongSession = await adapter.respondPermission(crossSession, {
+    decision: 'allow',
+    trustedChannel: true,
+    actor: { kind: 'user', authenticated: true, id: 'user-1' },
+    turnId: request.turnId,
+    approvalId: 'approval-cross-session',
+    actionDigest: request.actionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 60_000,
+  });
+  assert.equal(wrongSession.ok, false);
+  assert.equal(wrongSession.code, 'unknown_official_request');
+
+  const resumed = await adapter.respondPermission(request, {
+    decision: 'allow',
+    trustedChannel: true,
+    actor: { kind: 'user', authenticated: true, id: 'user-1' },
+    turnId: request.turnId,
+    approvalId: 'approval-current',
+    actionDigest: request.actionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 60_000,
+  });
+  assert.equal(resumed.ok, true, resumed.message);
+  assert.equal(resumed.status, 'permission_required');
+  assert.equal(resumed.turn.permissionRequests.length, 2);
+  assert.deepEqual(permissionReply, {
+    outcome: 'selected',
+    optionId: 'allow-once-exact',
+  });
+  const secondRequest = resumed.turn.permissionRequests[1];
+  assert.equal(secondRequest.data.officialRequestId, 'permission-rpc-8');
+  assert.equal(secondRequest.data.toolCallId, 'tool-call-second');
+  assert.notEqual(secondRequest.actionDigest, request.actionDigest);
+
+  const completed = await adapter.respondPermission(secondRequest, {
+    decision: 'allow',
+    trustedChannel: true,
+    actor: { kind: 'user', authenticated: true, id: 'user-1' },
+    turnId: request.turnId,
+    approvalId: 'approval-second',
+    actionDigest: secondRequest.actionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 60_000,
+  });
+  assert.equal(completed.ok, true, completed.message);
+  assert.equal(completed.status, 'resumed');
+  assert.equal(completed.result.text, 'approved result');
+  assert.deepEqual(secondPermissionReply, {
+    outcome: 'selected',
+    optionId: 'second-allow-once',
+  });
+
+  await assert.rejects(
+    harness.context.dispatchRequest({
+      id: 'reverse-file-1',
+      method: 'fs/read_text_file',
+      params: {
+        sessionId: 'official-session-1',
+        path: path.join(cwd, 'secret.txt'),
+      },
+    }),
+    (error) => error?.rpcCode === -32601,
+  );
+  await assert.rejects(
+    harness.context.dispatchRequest({
+      id: 'reverse-terminal-1',
+      method: 'terminal/create',
+      params: {
+        sessionId: 'official-session-1',
+        command: 'cat',
+        args: [path.join(cwd, 'secret.txt')],
+      },
+    }),
+    (error) => error?.rpcCode === -32601,
+  );
+});
