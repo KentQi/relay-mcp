@@ -22,6 +22,7 @@ import {
   normalizeCollabRequest,
   validateCollabRequest,
 } from './contract.mjs';
+import { CollabFinalizer } from './finalize.mjs';
 import { CollabScheduler } from './scheduler.mjs';
 import {
   COLLAB_REL,
@@ -703,6 +704,7 @@ const invokeStart = async ({
 const invokeReceipt = async ({
   store,
   scheduler,
+  finalizer,
   controlRoot,
   request,
   connection,
@@ -767,6 +769,55 @@ const invokeReceipt = async ({
       break;
     case 'confirm':
       receipt = await scheduler.confirm(canonicalRequest, { identity });
+      if (
+        receipt?.status === COLLAB_STATUSES.COMPLETED
+        && canonicalRequest.decision === 'accept'
+      ) {
+        const recovered = await store.recover(canonicalRequest.runId);
+        const candidate = (recovered.state.run.candidates || []).find(
+          (item) => item.candidateId === canonicalRequest.candidateId,
+        );
+        if (candidate?.finalizeRequest) {
+          const finalization = await finalizer.finalize({
+            runId: canonicalRequest.runId,
+            candidateId: canonicalRequest.candidateId,
+            evidenceDigest: canonicalRequest.evidenceDigest,
+            ...candidate.finalizeRequest,
+            requestId: candidate.finalizeRequest.requestId || canonicalRequest.requestId,
+          });
+          if (!finalization.ok) {
+            const finalStatus = finalization.status !== 'paused'
+              ? finalization.status
+              : (finalization.code === 'publish_failed'
+                ? COLLAB_STATUSES.EFFECT_UNKNOWN
+                : (
+                    ['claim_expired', 'stale_claim_generation', 'claim_not_owned']
+                      .includes(finalization.code)
+                      ? COLLAB_STATUSES.WAITING
+                      : COLLAB_STATUSES.REJECTED
+                  ));
+            receipt = makeCollabReceipt({
+              action: 'confirm',
+              status: finalStatus,
+              code: finalization.code,
+              message: finalization.error?.message || null,
+              requestId: canonicalRequest.requestId,
+              details: {
+                confirmation: receipt.details,
+                finalize: finalization,
+              },
+            });
+          } else {
+            receipt = {
+              ...receipt,
+              details: {
+                ...(receipt.details || {}),
+                finalize: finalization,
+              },
+            };
+          }
+        }
+      }
       break;
     case 'authorize':
       receipt = await scheduler.authorize(canonicalRequest, { identity });
@@ -779,11 +830,26 @@ const invokeReceipt = async ({
       }));
       break;
     case 'cancel':
+      {
+        const recovered = await store.recover(canonicalRequest.runId);
+        const finalizeStatus = recovered.state.finalize?.status || null;
+        if (['publishing', 'published', 'completed'].includes(finalizeStatus)) {
+          receipt = await finalizer.cancel(canonicalRequest.runId, {
+            requestId: canonicalRequest.requestId,
+            reason: 'cancel requested while finalize owns publication',
+          });
+          break;
+        }
+      }
       receipt = schedulerLifecycleReceipt('cancel', canonicalRequest, await scheduler.cancel(canonicalRequest.runId, {
         nodeId: canonicalRequest.nodeId || null,
         requestId: canonicalRequest.requestId,
         identity,
       }));
+      await finalizer.cancel(canonicalRequest.runId, {
+        requestId: canonicalRequest.requestId,
+        reason: 'cancel committed by collaboration scheduler',
+      }).catch(() => null);
       break;
     default:
       receipt = receiptRejected(
@@ -803,6 +869,7 @@ const dispatchRequest = async ({
   endpoint,
   store,
   scheduler,
+  finalizer,
   brokerByToken,
   connections,
   authorizeStart,
@@ -924,6 +991,7 @@ const dispatchRequest = async ({
       const receipt = await invokeReceipt({
         store,
         scheduler,
+        finalizer,
         controlRoot: endpoint.controlRoot,
         request: request.request,
         connection,
@@ -1059,6 +1127,7 @@ export const startCoordinator = async ({
   onClose = null,
   brokers = [],
   adapters = {},
+  finalizer = null,
   schedulerLimits = {},
   writerInventory = discoverLegacyWriterInventory,
 } = {}) => {
@@ -1082,10 +1151,42 @@ export const startCoordinator = async ({
     token,
   });
   const collabStore = store || new CollabStore({ controlRoot: paths.controlRoot });
+  const collabFinalizer = finalizer || new CollabFinalizer({
+    controlRoot: paths.controlRoot,
+    store: collabStore,
+  });
+  const integrateAcceptedResult = async ({ runId, nodeId }) => {
+    const recovered = await collabStore.recover(runId);
+    const node = (recovered.state.run.nodes || []).find((item) => item.nodeId === nodeId);
+    const result = (recovered.state.run.results || [])
+      .filter((item) => (
+        item.nodeId === nodeId
+        && item.nodeRevision === node?.nodeRevision
+        && item.status === 'accepted'
+      ))
+      .sort((left, right) => (
+        String(right.acceptedAt).localeCompare(String(left.acceptedAt))
+      ))[0];
+    if (
+      !result?.body?.integration
+      || !result.body.finalizeRequest
+    ) {
+      return {};
+    }
+    const integrated = await collabFinalizer.integrateCandidate({
+      runId,
+      nodeId,
+      resultId: result.resultId,
+      candidateId: result.body.candidateId || null,
+      finalizeRequest: result.body.finalizeRequest,
+    });
+    return { integration: integrated };
+  };
   const scheduler = new CollabScheduler({
     store: collabStore,
     adapters,
     limits: schedulerLimits,
+    onResultAccepted: integrateAcceptedResult,
   });
   const brokerEntries = normalizeBrokerEntries(brokers);
   const brokerTokens = Object.create(null);
@@ -1215,6 +1316,7 @@ export const startCoordinator = async ({
           endpoint,
           store: collabStore,
           scheduler,
+          finalizer: collabFinalizer,
           brokerByToken,
           connections,
           authorizeStart,
@@ -1262,6 +1364,7 @@ export const startCoordinator = async ({
     ...endpoint,
     store: collabStore,
     scheduler,
+    finalizer: collabFinalizer,
     brokerTokens,
     createBrokerClient: (brokerId) => {
       const brokerToken = brokerTokens[brokerId];

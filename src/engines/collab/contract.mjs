@@ -1213,7 +1213,13 @@ const validateConfirm = (request, context) => {
       'candidate is no longer the current candidate for this run',
     );
   }
-  if (candidate.status !== 'frozen') {
+  const confirmedReplay =
+    candidate.status === 'confirmed'
+    && request.decision === 'accept'
+    && context?.confirmation?.candidateId === candidate.candidateId
+    && context.confirmation.evidenceDigest === request.evidenceDigest
+    && context.confirmation.planRevision === run.planRevision;
+  if (candidate.status !== 'frozen' && !confirmedReplay) {
     return failure(
       COLLAB_ERROR_CODES.CANDIDATE_NOT_FROZEN,
       'confirm requires a candidate with status=frozen',

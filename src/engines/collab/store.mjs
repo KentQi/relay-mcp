@@ -857,7 +857,15 @@ export const settleRootBinding = async ({
       && record.status === 'active'
       && (!task || record.task === task)
     ));
-    if (index < 0) fail('binding_not_found', `active collaboration binding not found for ${runId}`);
+    if (index < 0) {
+      const settled = current.bindings.find((record) => (
+        record.runId === runId
+        && record.status === 'settled'
+        && (!task || record.task === task)
+      ));
+      if (settled) return { ...clone(settled), replayed: true };
+      fail('binding_not_found', `active collaboration binding not found for ${runId}`);
+    }
     const settled = {
       ...current.bindings[index],
       status: 'settled',
@@ -867,6 +875,42 @@ export const settleRootBinding = async ({
     current.bindings[index] = settled;
     await writeBindings(root, current.bindings);
     return clone(settled);
+  } finally {
+    await lock.release();
+  }
+};
+
+export const refreshRootBindingClaim = async ({
+  controlRoot,
+  runId,
+  task = '',
+}) => {
+  const root = await canonicalRoot(controlRoot);
+  const lock = await acquireRepoLock(root, `collab-binding-refresh:${runId}`);
+  if (!lock.ok) {
+    fail('binding_busy', `repository write lock is held by ${lock.holder || 'another writer'}`);
+  }
+  try {
+    const current = await readBindings(root, { missing: 'error' });
+    const index = current.bindings.findIndex((record) => (
+      record.runId === runId
+      && record.status === 'active'
+      && (!task || record.task === task)
+    ));
+    if (index < 0) fail('binding_not_found', `active collaboration binding not found for ${runId}`);
+    const binding = current.bindings[index];
+    if (binding.mode !== 'worktree') {
+      fail('invalid_binding', 'only a worktree binding has a claim generation');
+    }
+    const claimGeneration = await readClaimGeneration(root, binding.task);
+    const refreshed = {
+      ...binding,
+      claimGeneration,
+      claimRefreshedAt: nowIso(),
+    };
+    current.bindings[index] = refreshed;
+    await writeBindings(root, current.bindings);
+    return clone(refreshed);
   } finally {
     await lock.release();
   }

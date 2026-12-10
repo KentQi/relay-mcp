@@ -124,6 +124,7 @@ const contextFor = (state, identity) => ({
   identity,
   capabilities: state.capabilities || state.run.capabilities || {},
   startGrant: state.startGrant || null,
+  confirmation: state.confirmation || null,
   run: state.run,
   now: Date.now(),
 });
@@ -372,6 +373,7 @@ export class CollabScheduler {
     limits = {},
     now = () => Date.now(),
     authorizeDispatch = null,
+    onResultAccepted = null,
   } = {}) {
     if (!store) throw new TypeError('CollabScheduler requires a durable CollabStore transaction interface');
     this.store = store;
@@ -379,6 +381,7 @@ export class CollabScheduler {
     this.limits = normalizeSchedulerLimits(limits);
     this.now = now;
     this.authorizeDispatch = authorizeDispatch;
+    this.onResultAccepted = onResultAccepted;
     this.runnerId = `scheduler-${randomUUID()}`;
     this.effectUnknownPending = new Set();
   }
@@ -738,7 +741,35 @@ export class CollabScheduler {
       },
     );
     try {
-      return await persistence;
+      const acceptedReceipt = await persistence;
+      if (
+        acceptedReceipt?.status === COLLAB_STATUSES.COMPLETED
+        && normalized.outcome === 'propose'
+        && typeof this.onResultAccepted === 'function'
+      ) {
+        const hook = await this.onResultAccepted({
+          runId: request.runId,
+          nodeId: normalized.nodeId,
+          turnId: normalized.turnId,
+          receipt: clone(acceptedReceipt),
+        }).catch((error) => ({
+          ok: false,
+          status: 'effect_unknown',
+          code: error?.code || 'result_hook_failed',
+          error: {
+            code: error?.code || 'result_hook_failed',
+            message: error?.message || String(error),
+          },
+        }));
+        return {
+          ...acceptedReceipt,
+          details: {
+            ...(acceptedReceipt.details || {}),
+            ...(hook ? { integration: hook } : {}),
+          },
+        };
+      }
+      return acceptedReceipt;
     } catch (error) {
       if (error?.boundaryCommitted === true) {
         error.reportIdempotencyKey = idempotencyKey;
@@ -773,6 +804,24 @@ export class CollabScheduler {
         const candidate = run.candidates.find(
           (item) => item.candidateId === normalized.candidateId,
         );
+        const existingConfirmation = state.confirmation;
+        if (
+          candidate?.status === 'confirmed'
+          && existingConfirmation?.candidateId === candidate.candidateId
+          && existingConfirmation.evidenceDigest === candidate.evidenceDigest
+          && existingConfirmation.planRevision === run.planRevision
+          && existingConfirmation.decision === normalized.decision
+        ) {
+          return {
+            state,
+            events: [],
+            receipt: completed(
+              'confirm',
+              normalized.requestId,
+              clone(existingConfirmation),
+            ),
+          };
+        }
         if (
           !candidate
           || run.currentCandidateId !== normalized.candidateId
