@@ -302,6 +302,7 @@ const normalizeLegacyRescueShow = (result, paths, rescueId) => {
     text: normalized.text
       .split(rescueId).join('<RESCUE_ID>')
       .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/g, '<TIMESTAMP>')
+      .replace(/(transcript\.json\()\d+( 字节)/g, '$1<BYTES>$2')
       .replace(/sha256 [0-9a-f]{12}…/g, 'sha256 <SHA256>'),
   };
 };
