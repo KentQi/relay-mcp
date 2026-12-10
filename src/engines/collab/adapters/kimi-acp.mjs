@@ -5,12 +5,17 @@ import {
   ADAPTER_OPERATIONS,
   collabConstraintsDigest,
 } from '../contract.mjs';
-import { collabAdapterCapability } from './registry.mjs';
+import { createKimiAcpStdioTransport } from './kimi-acp-stdio.mjs';
+import {
+  collabAdapterCapability,
+  resolveAdapterBinary,
+} from './registry.mjs';
 
 export const KIMI_ACP_ADAPTER_ID = 'kimi-code';
 export const KIMI_ACP_TRANSPORT = 'kimi-acp-jsonl';
 export const KIMI_ACP_PROTOCOL_VERSION = 1;
 export const KIMI_ACP_EXPECTED_VERSION = '2.9.1';
+export const KIMI_ACP_DEFAULT_BINARY = 'kimi';
 
 const REVERSE_DENIED_METHODS = new Set([
   'fs/read_text_file',
@@ -257,6 +262,11 @@ const receiptFromOutcome = (outcome, session, turn) => {
  */
 export const createKimiAcpAdapter = (options = {}) => {
   const profile = options.profile || {};
+  const binary = resolveAdapterBinary({
+    binary: options.binary,
+    envKey: 'RELAY_KIMI_BIN',
+    command: KIMI_ACP_DEFAULT_BINARY,
+  });
   const authentication = profile.authentication || { status: 'unverified' };
   const verified = (
     profile.verified === true
@@ -311,6 +321,7 @@ export const createKimiAcpAdapter = (options = {}) => {
   let initialized = false;
   let initializePromise = null;
   let initializeResult = null;
+  let verifiedWorkspaceRoot = options.workspaceRoot || profile.workspaceRoot || null;
   let protocolFailure = null;
   const sessions = new Map();
   const turns = new Map();
@@ -441,17 +452,25 @@ export const createKimiAcpAdapter = (options = {}) => {
     if (transport) return transport;
     if (protocolFailure) throw protocolFailure;
     if (transportPromise) return transportPromise;
-    if (typeof options.transportFactory !== 'function') {
-      throw capabilityError(
-        'transport_unavailable',
-        'an injected Kimi ACP transportFactory is required',
-      );
-    }
+    const transportFactory = options.transportFactory || ((handlers) =>
+      createKimiAcpStdioTransport({
+        ...handlers,
+        binary,
+        cwd: verifiedWorkspaceRoot || options.workspaceRoot,
+        env: options.env,
+        maxLineBytes: options.maxLineBytes,
+        maxStderrBytes: options.maxStderrBytes,
+        requestTimeoutMs: options.requestTimeoutMs,
+        closeTimeoutMs: options.closeTimeoutMs,
+      }));
     transportPromise = (async () => {
-      const candidate = await options.transportFactory({
+      const candidate = await transportFactory({
         onRequest: handleRequest,
         onNotification: handleNotification,
         onProtocolError: handleProtocolError,
+        onError: (error) => {
+          revoked('transport_error', safeMessage(error));
+        },
       });
       if (
         !candidate
@@ -473,6 +492,17 @@ export const createKimiAcpAdapter = (options = {}) => {
       transportPromise = null;
       throw error;
     }
+  };
+
+  const closeProbeTransport = async () => {
+    const candidate = transport;
+    transport = null;
+    transportPromise = null;
+    initialized = false;
+    initializePromise = null;
+    initializeResult = null;
+    if (candidate) return candidate.close();
+    return null;
   };
 
   const ensureInitialized = async () => {
@@ -642,6 +672,115 @@ export const createKimiAcpAdapter = (options = {}) => {
       models: [...confirmed.models],
       evidenceRef: confirmed.evidenceRef,
       configId: confirmed.option.id,
+    };
+  };
+
+  const verifyProviderSession = async (input) => {
+    if (capability.verified !== true) {
+      throw capabilityError(
+        'authentication_unverified',
+        'trusted Kimi ACP profile is not authenticated and verified',
+      );
+    }
+    const workspace = await resolveCwd(
+      input.workspaceRoot
+      || verifiedWorkspaceRoot
+      || options.workspaceRoot
+      || profile.workspaceRoot,
+    );
+    verifiedWorkspaceRoot = workspace;
+    const response = await ensureInitialized();
+    const rpc = await ensureTransport();
+    let created;
+    try {
+      created = await rpc.request('session/new', {
+        cwd: workspace,
+        additionalDirectories: [],
+        mcpServers: [],
+      });
+    } catch (error) {
+      revoked('provider_unavailable', safeMessage(error));
+      throw capabilityError(
+        'provider_unavailable',
+        `Kimi ACP provider/session is unavailable: ${safeMessage(error)}`,
+      );
+    }
+    if (typeof created?.sessionId !== 'string' || created.sessionId === '') {
+      revoked('provider_unavailable', 'session/new did not return a sessionId');
+      throw capabilityError(
+        'provider_unavailable',
+        'Kimi ACP session/new did not return a sessionId',
+      );
+    }
+    const selected = await selectModel(
+      created.sessionId,
+      created.configOptions,
+      input.model || profile.defaultModel || null,
+    );
+    if (!selected.ok) {
+      revoked(
+        selected.code || 'model_config_unavailable',
+        selected.message || 'session/new did not expose a usable model',
+      );
+      throw capabilityError(
+        selected.code || 'model_config_unavailable',
+        selected.message || 'Kimi ACP session model configuration is unavailable',
+      );
+    }
+    if (
+      Array.isArray(profile.models)
+      && JSON.stringify(profile.models) !== JSON.stringify(selected.models)
+    ) {
+      revoked(
+        'capability_mismatch',
+        'session/new model catalog does not match the trusted profile',
+      );
+      throw capabilityError(
+        'capability_mismatch',
+        'Kimi ACP session model catalog does not match the trusted profile',
+      );
+    }
+    if (response.agentCapabilities?.sessionCapabilities?.close) {
+      await rpc.request('session/close', {
+        sessionId: created.sessionId,
+      });
+    }
+    const measured = collabAdapterCapability(
+      KIMI_ACP_ADAPTER_ID,
+      {
+        ...profile,
+        verified: true,
+        transport: KIMI_ACP_TRANSPORT,
+        operations: profile.operations || [...ADAPTER_OPERATIONS],
+        models: [...selected.models],
+        defaultModel: profile.defaultModel || selected.model,
+        supportsEffort: false,
+      },
+      {
+        transport: KIMI_ACP_TRANSPORT,
+        operations: profile.operations || [...ADAPTER_OPERATIONS],
+        supportsEffort: false,
+      },
+    );
+    if (!measured.ok) {
+      revoked(
+        'capability_invalid',
+        measured.receipt?.error?.message || 'measured Kimi capability is invalid',
+      );
+      throw capabilityError(
+        'capability_invalid',
+        measured.receipt?.error?.message || 'measured Kimi capability is invalid',
+      );
+    }
+    capability = measured.capability;
+    capabilityErrorValue = null;
+    return {
+      response,
+      workspace,
+      sessionId: created.sessionId,
+      model: selected.model,
+      models: [...selected.models],
+      modelEvidenceRef: selected.evidenceRef,
     };
   };
 
@@ -983,9 +1122,49 @@ export const createKimiAcpAdapter = (options = {}) => {
     getCapability: () => clone(capability),
     getCapabilityError: () => clone(capabilityErrorValue),
 
-    async probe() {
+    async probe(input = {}) {
       try {
         const response = await ensureInitialized();
+        if (input.runVerification === true) {
+          try {
+            const verifiedSession = await verifyProviderSession(input);
+            const transportEvidence = await closeProbeTransport();
+            return success('ready', {
+              result: {
+                protocolVersion: verifiedSession.response.protocolVersion,
+                agentInfo: {
+                  name: verifiedSession.response.agentInfo.name,
+                  version: verifiedSession.response.agentInfo.version,
+                },
+                agentCapabilities: clone(
+                  verifiedSession.response.agentCapabilities || {},
+                ),
+                workspace: verifiedSession.workspace,
+                providerSessionAvailable: true,
+                model: verifiedSession.model,
+                models: verifiedSession.models,
+                modelEvidenceRef: verifiedSession.modelEvidenceRef,
+                transport: KIMI_ACP_TRANSPORT,
+                transportEvidence,
+              },
+              capability: clone(capability),
+              authentication: {
+                status: authenticationStatus(authentication),
+              },
+            });
+          } catch (error) {
+            await closeProbeTransport().catch(() => null);
+            if (error?.capabilityFailure === true) {
+              revoked(error.adapterCode, safeMessage(error));
+              return failure(
+                'capability_unavailable',
+                error.adapterCode,
+                `${KIMI_ACP_ADAPTER_ID}: ${safeMessage(error)}`,
+              );
+            }
+            return transportFailure(error, 'provider session verification');
+          }
+        }
         return success('initialized', {
           result: {
             protocolVersion: response.protocolVersion,
@@ -1003,6 +1182,7 @@ export const createKimiAcpAdapter = (options = {}) => {
           },
         });
       } catch (error) {
+        await closeProbeTransport().catch(() => null);
         if (error?.capabilityFailure === true) {
           revoked(error.adapterCode, safeMessage(error));
           return failure(

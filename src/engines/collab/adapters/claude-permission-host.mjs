@@ -23,6 +23,8 @@ const SESSION_UUID_RE =
 
 const safeMessage = (error) => error?.message || String(error);
 const clone = (value) => structuredClone(value);
+const authenticationStatus = (value) =>
+  String(value?.status || value || '').trim().toLowerCase();
 
 const receipt = ({
   ok,
@@ -75,6 +77,12 @@ const validateProfile = (profile) => {
   if (!nonEmptyString(profile.version) || !nonEmptyString(profile.evidenceRef)) {
     return { ok: false, message: 'Claude profile requires version and evidenceRef' };
   }
+  if (authenticationStatus(profile.authentication) !== 'authenticated') {
+    return {
+      ok: false,
+      message: 'Claude profile requires authenticated source evidence',
+    };
+  }
   if (!Array.isArray(profile.models) || profile.models.length === 0) {
     return { ok: false, message: 'Claude profile requires the measured model enum' };
   }
@@ -93,6 +101,28 @@ const validateProfile = (profile) => {
     },
   };
 };
+
+const extractClaudeVersion = (output) => {
+  const match = String(output || '').match(
+    /\b([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)\b/,
+  );
+  return match?.[1] || null;
+};
+
+const probeFailure = (code, message) => ({
+  ok: false,
+  status: 'capability_unavailable',
+  code,
+  message,
+  result: {
+    code,
+    message,
+    details: null,
+  },
+  session: null,
+  turn: null,
+  capability: null,
+});
 
 const parseJsonLines = (stdout) => {
   const events = [];
@@ -321,6 +351,8 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     version: profile.version,
     verified: true,
     evidenceRef: profile.evidenceRef,
+    transport: 'permission-host-stream-json',
+    authentication: clone(profile.authentication),
     operations: ADAPTER_OPERATIONS.filter((operation) => operation !== 'cancelTurn'),
     models: [...profile.models],
     supportsEffort: profile.supportsEffort === true,
@@ -535,8 +567,68 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       return clone(capabilityResult.capability);
     },
 
-    async probe() {
-      return success('ready', { result: clone(capabilityResult.capability) });
+    async probe(input = {}) {
+      const capability = clone(capabilityResult.capability);
+      if (input.runVerification !== true) {
+        return {
+          ...success('ready', {
+            result: capability,
+          }),
+          capability,
+        };
+      }
+      const workspace = await realpath(
+        String(input.workspaceRoot || options.workspaceRoot || ''),
+      ).catch(() => null);
+      if (!workspace) {
+        return probeFailure(
+          'workspace_unavailable',
+          'Claude permission host probe requires an existing workspaceRoot',
+        );
+      }
+      let verification;
+      try {
+        verification = await runCommand({
+          binary,
+          args: ['--version'],
+          cwd: workspace,
+          env: minimalAdapterEnvironment(options.env),
+          signal: null,
+        });
+      } catch (error) {
+        return probeFailure(
+          'version_probe_failed',
+          `Claude version probe failed: ${safeMessage(error)}`,
+        );
+      }
+      const actualVersion = extractClaudeVersion(verification?.stdout);
+      if (
+        verification?.exitCode !== 0
+        || verification?.signal
+        || actualVersion !== profile.version
+      ) {
+        return probeFailure(
+          'version_mismatch',
+          `Claude version mismatch: expected ${profile.version}, observed ${
+            actualVersion || 'unavailable'
+          }`,
+        );
+      }
+      return {
+        ...success('ready', {
+          result: {
+            version: actualVersion,
+            workspace,
+            transport: 'permission-host-stream-json',
+            authentication: {
+              status: authenticationStatus(profile.authentication),
+              evidenceRef: profile.authentication.evidenceRef,
+            },
+            termination: verification.termination || null,
+          },
+        }),
+        capability,
+      };
     },
 
     async openSession(context = {}) {

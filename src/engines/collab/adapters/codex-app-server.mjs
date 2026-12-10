@@ -114,6 +114,33 @@ const legacyPermissionFields = (value) =>
     (field) => value && Object.hasOwn(value, field) && value[field] !== undefined,
   );
 
+const EXECUTION_FENCE_RECORD_FIELDS = Object.freeze([
+  'version',
+  'verified',
+  'backend',
+  'workspaceRoot',
+  'writeScope',
+  'tempRoot',
+  'userId',
+  'grantVersion',
+  'denyReadRoots',
+  'readMode',
+  'readPaths',
+  'env',
+  'network',
+  'networkPolicy',
+]);
+
+const executionFenceRecord = (value) => {
+  const source = typeof value?.toRecord === 'function' ? value.toRecord() : value;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+  return Object.fromEntries(
+    EXECUTION_FENCE_RECORD_FIELDS
+      .filter((field) => Object.hasOwn(source, field))
+      .map((field) => [field, structuredClone(source[field])]),
+  );
+};
+
 const configurationSelection = (capability, context = {}) => {
   const model = context.model || capability.defaultModel || null;
   if (!model) {
@@ -523,6 +550,143 @@ export const createCodexAppServerAdapter = (options = {}) => {
     return success('ready', { result: state.verifiedProfile });
   };
 
+  const validateContextExecutionFence = async (context, cwd) => {
+    if (context.executionFence === undefined || context.executionFence === null) {
+      return success('verified', { record: null });
+    }
+    const record = executionFenceRecord(context.executionFence);
+    if (
+      !record
+      || record.verified !== true
+      || typeof record.backend !== 'string'
+      || record.backend.trim() === ''
+      || typeof record.workspaceRoot !== 'string'
+      || !Array.isArray(record.writeScope)
+    ) {
+      return failure(
+        'capability_unavailable',
+        'execution_fence_required',
+        'verified execution fence with backend, workspaceRoot, and writeScope is required',
+      );
+    }
+    const fenceRoot = await realpath(record.workspaceRoot).catch(() => null);
+    if (fenceRoot !== cwd) {
+      return failure(
+        'capability_unavailable',
+        'execution_fence_mismatch',
+        'execution fence root does not match the resolved session cwd',
+      );
+    }
+    if (
+      collabConstraintsDigest(record.writeScope)
+      !== collabConstraintsDigest(context.writeScope || [])
+    ) {
+      return failure(
+        'invalid_request',
+        'write_scope_changed',
+        'execution fence writeScope does not match the managed session',
+      );
+    }
+    if (
+      context.userId !== undefined
+      && record.userId !== undefined
+      && context.userId !== record.userId
+    ) {
+      return failure(
+        'user_constraint_violation',
+        'user_constraint_violation',
+        'execution fence user does not match the managed session',
+      );
+    }
+    if (
+      context.grantVersion !== undefined
+      && record.grantVersion !== undefined
+      && context.grantVersion !== record.grantVersion
+    ) {
+      return failure(
+        'capability_unavailable',
+        'grant_version_changed',
+        'execution fence grantVersion does not match the managed session',
+      );
+    }
+    record.workspaceRoot = fenceRoot;
+    return success('verified', {
+      record,
+      binding: {
+        digest: collabConstraintsDigest(record),
+        writeScopeDigest: collabConstraintsDigest(record.writeScope),
+        backend: record.backend,
+        workspaceRoot: fenceRoot,
+        userId: record.userId ?? null,
+        grantVersion: record.grantVersion ?? null,
+      },
+    });
+  };
+
+  const validateSessionExecutionFence = async (session) => {
+    if (!session.executionFence) return null;
+    const binding = session.executionFenceBinding;
+    if (!binding) {
+      return failure(
+        'capability_unavailable',
+        'execution_fence_mismatch',
+        'managed session execution fence binding is unavailable',
+      );
+    }
+    const fenceRoot = await realpath(session.executionFence.workspaceRoot).catch(() => null);
+    if (
+      session.executionFence.backend !== binding.backend
+      || fenceRoot !== binding.workspaceRoot
+      || fenceRoot !== session.cwd
+    ) {
+      return failure(
+        'capability_unavailable',
+        'execution_fence_mismatch',
+        'execution fence backend or workspaceRoot changed after openSession',
+      );
+    }
+    if (
+      collabConstraintsDigest(session.executionFence.writeScope)
+      !== binding.writeScopeDigest
+      || collabConstraintsDigest(session.writeScope)
+      !== binding.writeScopeDigest
+    ) {
+      return failure(
+        'invalid_request',
+        'write_scope_changed',
+        'execution fence writeScope changed after openSession',
+      );
+    }
+    if (
+      session.executionFence.userId !== binding.userId
+      || session.userId !== binding.userId
+    ) {
+      return failure(
+        'user_constraint_violation',
+        'user_constraint_violation',
+        'execution fence user changed after openSession',
+      );
+    }
+    if (
+      session.executionFence.grantVersion !== binding.grantVersion
+      || session.grantVersion !== binding.grantVersion
+    ) {
+      return failure(
+        'capability_unavailable',
+        'grant_version_changed',
+        'execution fence grantVersion changed after openSession',
+      );
+    }
+    if (binding.digest !== collabConstraintsDigest(session.executionFence)) {
+      return failure(
+        'capability_unavailable',
+        'execution_fence_mismatch',
+        'managed session execution fence changed after openSession',
+      );
+    }
+    return null;
+  };
+
   const startRuntime = async (session, handlers = {}) => {
     const args = appServerArgs({
       workspaceRoot: session.cwd,
@@ -642,6 +806,8 @@ export const createCodexAppServerAdapter = (options = {}) => {
         );
       }
     }
+    const executionFence = await validateSessionExecutionFence(session);
+    if (executionFence) return executionFence;
     return success('verified', { session });
   };
 
@@ -1142,6 +1308,8 @@ export const createCodexAppServerAdapter = (options = {}) => {
           `session cwd is outside the verified node workspace: ${cwd}`,
         );
       }
+      const executionFence = await validateContextExecutionFence(context, cwd);
+      if (!executionFence.ok) return executionFence;
       const session = {
         adapterId: 'codex',
         transport: CODEX_APP_SERVER_TRANSPORT,
@@ -1160,10 +1328,14 @@ export const createCodexAppServerAdapter = (options = {}) => {
         ),
         configurationSource: selection.configuration,
         writeScope: Array.isArray(context.writeScope) ? [...context.writeScope] : [],
-        userId: context.userId || null,
+        userId: context.userId
+          ?? executionFence.binding?.userId
+          ?? null,
         grantVersion: Number.isInteger(context.grantVersion)
           ? context.grantVersion
-          : 0,
+          : executionFence.binding?.grantVersion ?? 0,
+        executionFence: executionFence.record,
+        executionFenceBinding: executionFence.binding || null,
         permissionApprovals: Array.isArray(context.permissionApprovals)
           ? structuredClone(context.permissionApprovals)
           : [],

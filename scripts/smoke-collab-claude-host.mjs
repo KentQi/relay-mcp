@@ -24,6 +24,10 @@ const trustedProfile = () => ({
   verified: true,
   version: '2.1.325',
   evidenceRef: 'measured:claude-code:2.1.325:permission-host',
+  authentication: {
+    status: 'authenticated',
+    evidenceRef: 'measured:claude-code:2.1.325:authentication',
+  },
   models: ['fixture-model'],
   allowedTools: ['Read'],
 });
@@ -189,6 +193,36 @@ test('claude_host_builds_locked_down_argv_and_reuses_native_session', async () =
   assert.equal(secondArgs.includes('--resume'), true);
   assert.equal(secondArgs[secondArgs.indexOf('--resume') + 1], HOST_SESSION_ID);
   assert.equal(secondArgs.includes('--session-id'), false);
+});
+
+test('claude_host_probe_verifies_the_local_binary_and_returns_capability_evidence', async () => {
+  const { createClaudePermissionHostAdapter } = await loadHostAdapter();
+  const invocations = [];
+  const adapter = createClaudePermissionHostAdapter({
+    binary: '/fixture/claude',
+    profile: trustedProfile(),
+    runCommand: async (invocation) => {
+      invocations.push(invocation);
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: '2.1.325 (Claude Code)\n',
+        stderr: '',
+      };
+    },
+  });
+  const probed = await adapter.probe({
+    runVerification: true,
+    workspaceRoot: ROOT,
+  });
+  assert.equal(probed.ok, true, probed.result?.message);
+  assert.equal(probed.status, 'ready');
+  assert.deepEqual(invocations[0].args, ['--version']);
+  assert.equal(invocations[0].cwd, ROOT);
+  assert.equal(probed.capability.adapterId, 'claude-code-permission-host');
+  assert.equal(probed.capability.version, '2.1.325');
+  assert.equal(probed.capability.evidenceRef, trustedProfile().evidenceRef);
+  assert.equal(probed.capability.operations.includes('cancelTurn'), false);
 });
 
 test('claude_host_rejects_session_bindings_that_disagree_with_the_execution_guard', async () => {

@@ -6,6 +6,7 @@ import {
   open,
   readFile,
   realpath,
+  stat,
 } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,9 +14,16 @@ import {
   collabConstraintsDigest,
   normalizeAdapterCapability,
 } from './contract.mjs';
-import { createClaudeAdapter } from './adapters/claude.mjs';
-import { createCodexAdapter } from './adapters/codex.mjs';
-import { createKimiAdapter } from './adapters/kimi.mjs';
+import {
+  CODEX_APP_SERVER_TRANSPORT,
+  createCodexAppServerAdapter,
+} from './adapters/codex-app-server.mjs';
+import { createClaudePermissionHostAdapter } from './adapters/claude-permission-host.mjs';
+import {
+  KIMI_ACP_ADAPTER_ID,
+  KIMI_ACP_TRANSPORT,
+  createKimiAcpAdapter,
+} from './adapters/kimi-acp.mjs';
 import { minimalAdapterEnvironment } from './adapters/registry.mjs';
 import { TASK_LINE_RE } from '../verify.mjs';
 
@@ -31,10 +39,72 @@ const ROLES = new Set(['user', 'initiator', 'participant']);
 const START_MODES = new Set(['result', 'worktree']);
 const MODULE_PATH = fileURLToPath(import.meta.url);
 const OFFICIAL_ADAPTER_FACTORIES = Object.freeze({
-  codex: createCodexAdapter,
-  'kimi-code': createKimiAdapter,
-  'claude-code': createClaudeAdapter,
+  'codex-app-server': Object.freeze({
+    adapterId: 'codex',
+    transport: CODEX_APP_SERVER_TRANSPORT,
+    fields: new Set(['factory', 'binary', 'profile', 'workspaceRoot', 'permissionProfile']),
+    create: (options) => createCodexAppServerAdapter(options),
+  }),
+  'kimi-acp': Object.freeze({
+    adapterId: KIMI_ACP_ADAPTER_ID,
+    transport: KIMI_ACP_TRANSPORT,
+    fields: new Set(['factory', 'binary', 'profile', 'workspaceRoot']),
+    create: (options) => createKimiAcpAdapter(options),
+  }),
+  'claude-permission-host': Object.freeze({
+    adapterId: 'claude-code-permission-host',
+    transport: 'permission-host-stream-json',
+    fields: new Set(['factory', 'binary', 'profile', 'workspaceRoot']),
+    create: (options) => createClaudePermissionHostAdapter(options),
+  }),
 });
+
+const PROFILE_CAPABILITY_FIELDS = Object.freeze([
+  'version',
+  'verified',
+  'evidenceRef',
+  'operations',
+  'models',
+  'supportsEffort',
+  'efforts',
+  'transport',
+  'authentication',
+  'catalogEvidenceRef',
+  'modelEfforts',
+  'defaultModel',
+  'defaultEffort',
+  'effectiveConfigurations',
+  'configurationEvidenceRef',
+]);
+const COMMON_PROFILE_FIELDS = Object.freeze([
+  ...PROFILE_CAPABILITY_FIELDS,
+  'status',
+]);
+const PROFILE_FIELDS_BY_FACTORY = Object.freeze({
+  'codex-app-server': new Set([
+    ...COMMON_PROFILE_FIELDS,
+    'ok',
+    'permissionProfile',
+  ]),
+  'kimi-acp': new Set([
+    ...COMMON_PROFILE_FIELDS,
+    'ok',
+  ]),
+  'claude-permission-host': new Set([
+    ...COMMON_PROFILE_FIELDS,
+    'allowedTools',
+  ]),
+});
+const SENSITIVE_FIELD_PARTS = Object.freeze([
+  'apikey',
+  'accesskey',
+  'credential',
+  'password',
+  'passwd',
+  'privatekey',
+  'secret',
+  'token',
+]);
 
 const currentUid = () => process.getuid?.() ?? 0;
 
@@ -97,6 +167,89 @@ const assertExactFields = (value, allowed, label) => {
   }
 };
 
+const sensitiveField = (key) => {
+  const normalized = String(key).replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+  return SENSITIVE_FIELD_PARTS.some((part) => normalized.includes(part));
+};
+
+const assertJsonValue = (value, label, ancestors = new WeakSet()) => {
+  if (
+    value === null
+    || typeof value === 'string'
+    || typeof value === 'boolean'
+  ) {
+    return;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      hostFailure('invalid_host_config', `${label} must contain only finite JSON numbers`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype) {
+      hostFailure('invalid_host_config', `${label} must be a plain JSON array`);
+    }
+    if (ancestors.has(value)) {
+      hostFailure('invalid_host_config', `${label} must not contain cyclic values`);
+    }
+    ancestors.add(value);
+    for (const [index, item] of value.entries()) {
+      assertJsonValue(item, `${label}[${index}]`, ancestors);
+    }
+    ancestors.delete(value);
+    return;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (
+    !isPlainObject(value)
+    || (prototype !== Object.prototype && prototype !== null)
+  ) {
+    hostFailure('invalid_host_config', `${label} must contain only JSON-compatible values`);
+  }
+  if (ancestors.has(value)) {
+    hostFailure('invalid_host_config', `${label} must not contain cyclic values`);
+  }
+  ancestors.add(value);
+  for (const [key, item] of Object.entries(value)) {
+    if (sensitiveField(key)) {
+      hostFailure('invalid_host_config', `${label}.${key} is a forbidden secret field`);
+    }
+    assertJsonValue(item, `${label}.${key}`, ancestors);
+  }
+  ancestors.delete(value);
+};
+
+const expectedInstallCapability = (profile, definition, label) => {
+  if (
+    profile.transport !== undefined
+    && profile.transport !== definition.transport
+  ) {
+    hostFailure(
+      'invalid_host_config',
+      `${label}.profile.transport must be ${definition.transport}`,
+    );
+  }
+  const raw = {
+    adapterId: definition.adapterId,
+    transport: definition.transport,
+    verified: profile.verified === true,
+  };
+  for (const field of PROFILE_CAPABILITY_FIELDS) {
+    if (Object.hasOwn(profile, field)) raw[field] = structuredClone(profile[field]);
+  }
+  const normalized = normalizeAdapterCapability(raw);
+  if (!normalized.ok) {
+    hostFailure(
+      'invalid_host_config',
+      `${label}.profile is not a valid adapter capability: ${
+        normalized.receipt?.error?.message || 'invalid profile'
+      }`,
+    );
+  }
+  return normalized.capability;
+};
+
 const normalizeStartScope = (value, index, label) => {
   if (!isPlainObject(value)) {
     hostFailure('invalid_host_config', `${label}[${index}] must be an object`);
@@ -145,7 +298,7 @@ const normalizeAdapterInstall = (value, label) => {
   if (!isPlainObject(value)) {
     hostFailure('invalid_host_config', `${label} must be an object`);
   }
-  assertExactFields(value, new Set(['factory', 'binary']), label);
+  assertJsonValue(value, label);
   const factory = assertString(value.factory, `${label}.factory`);
   if (!Object.hasOwn(OFFICIAL_ADAPTER_FACTORIES, factory)) {
     hostFailure(
@@ -153,9 +306,59 @@ const normalizeAdapterInstall = (value, label) => {
       `${label}.factory must name a known official adapter factory`,
     );
   }
+  const definition = OFFICIAL_ADAPTER_FACTORIES[factory];
+  assertExactFields(value, definition.fields, label);
+  const profile = value.profile;
+  if (!isPlainObject(profile)) {
+    hostFailure('invalid_host_config', `${label}.profile must be an object`);
+  }
+  assertJsonValue(profile, `${label}.profile`);
+  assertExactFields(
+    profile,
+    PROFILE_FIELDS_BY_FACTORY[factory],
+    `${label}.profile`,
+  );
+  for (const field of [
+    'version',
+    'evidenceRef',
+    'operations',
+    'transport',
+    'models',
+    'supportsEffort',
+  ]) {
+    if (!Object.hasOwn(profile, field)) {
+      hostFailure(
+        'invalid_host_config',
+        `${label}.profile.${field} is required for a measured capability`,
+      );
+    }
+  }
+  const workspaceRoot = assertString(value.workspaceRoot, `${label}.workspaceRoot`);
+  if (!path.isAbsolute(workspaceRoot)) {
+    hostFailure('invalid_host_config', `${label}.workspaceRoot must be an absolute path`);
+  }
+  const permissionProfile = factory === 'codex-app-server'
+    ? assertString(value.permissionProfile, `${label}.permissionProfile`)
+    : null;
+  if (
+    permissionProfile
+    && profile.permissionProfile !== undefined
+    && profile.permissionProfile !== permissionProfile
+  ) {
+    hostFailure(
+      'invalid_host_config',
+      `${label}.profile.permissionProfile must match ${label}.permissionProfile`,
+    );
+  }
   return {
     factory,
+    adapterId: definition.adapterId,
+    transport: definition.transport,
     binary: assertString(value.binary, `${label}.binary`),
+    profile: structuredClone(profile),
+    workspaceRoot,
+    ...(permissionProfile ? { permissionProfile } : {}),
+    expectedCapability: expectedInstallCapability(profile, definition, label),
   };
 };
 
@@ -215,10 +418,10 @@ const normalizeBinding = (binding, index, configVersion) => {
   );
   const adapterId = assertString(binding.adapterId, `${label}.adapterId`);
   const adapter = normalizeAdapterInstall(binding.adapter, `${label}.adapter`);
-  if (adapter && adapter.factory !== adapterId) {
+  if (adapter && adapter.adapterId !== adapterId) {
     hostFailure(
       'invalid_host_config',
-      `${label}.adapter.factory must exactly match adapterId ${adapterId}`,
+      `${label}.adapter factory ${adapter.factory} maps to ${adapter.adapterId}, not adapterId ${adapterId}`,
     );
   }
   return {
@@ -419,6 +622,22 @@ const loadInstalledHostState = async ({ configPath, controlRoot = null } = {}) =
       'invalid_host_config',
       `cannot resolve configured controlRoot: ${error?.message || String(error)}`,
     ));
+  for (const binding of config.bindings) {
+    if (!binding.adapter) continue;
+    const workspaceRoot = await realpath(path.resolve(binding.adapter.workspaceRoot))
+      .catch((error) => hostFailure(
+        'invalid_host_config',
+        `cannot resolve ${binding.id}.adapter.workspaceRoot: ${error?.message || String(error)}`,
+      ));
+    const workspaceInfo = await stat(workspaceRoot);
+    if (!workspaceInfo.isDirectory()) {
+      hostFailure(
+        'invalid_host_config',
+        `${binding.id}.adapter.workspaceRoot must be a directory`,
+      );
+    }
+    binding.adapter.workspaceRoot = workspaceRoot;
+  }
   if (controlRoot !== null && await realpath(path.resolve(String(controlRoot))) !== canonicalRoot) {
     hostFailure('invalid_host_config', 'host config controlRoot does not match the requested root');
   }
@@ -475,9 +694,44 @@ export const loadConfiguredCoordinatorOptions = async ({
       || adapters[binding.participantId]
       || adapters[binding.adapterId]
       || null;
+    let factoryInstall = false;
     if (!adapter && binding.adapter) {
-      const factory = OFFICIAL_ADAPTER_FACTORIES[binding.adapter.factory];
-      adapter = factory({ binary: binding.adapter.binary });
+      const install = binding.adapter;
+      const definition = OFFICIAL_ADAPTER_FACTORIES[install.factory];
+      const profile = install.profile;
+      const profileAuthentication = String(
+        profile.authentication?.status
+        || profile.authentication
+        || '',
+      ).trim().toLowerCase();
+      if (
+        profile.status !== 'ready'
+        || profile.verified !== true
+        || profileAuthentication !== 'authenticated'
+      ) {
+        hostFailure(
+          'adapter_capability_unavailable',
+          `${binding.adapterId}: trusted profile must be ready, verified, and authenticated`,
+        );
+      }
+      try {
+        adapter = definition.create({
+          binary: install.binary,
+          profile: structuredClone(profile),
+          workspaceRoot: install.workspaceRoot,
+          ...(install.permissionProfile
+            ? { permissionProfile: install.permissionProfile }
+            : {}),
+        });
+      } catch (error) {
+        hostFailure(
+          'adapter_capability_unavailable',
+          `${binding.adapterId}: official adapter construction failed: ${
+            error?.message || String(error)
+          }`,
+        );
+      }
+      factoryInstall = true;
     }
     if (!adapter) {
       hostFailure(
@@ -488,7 +742,18 @@ export const loadConfiguredCoordinatorOptions = async ({
     let probe;
     try {
       probe = typeof adapter.probe === 'function'
-        ? await adapter.probe()
+        ? await adapter.probe({
+            runVerification: true,
+            ...(factoryInstall
+              ? {
+                  profile: structuredClone(binding.adapter.profile),
+                  workspaceRoot: binding.adapter.workspaceRoot,
+                  ...(binding.adapter.permissionProfile
+                    ? { permissionProfile: binding.adapter.permissionProfile }
+                    : {}),
+                }
+              : {}),
+          })
         : { status: 'capability_unavailable', message: 'adapter probe is unavailable' };
     } catch (error) {
       probe = {
@@ -496,14 +761,35 @@ export const loadConfiguredCoordinatorOptions = async ({
         message: error?.message || String(error),
       };
     }
-    const rawCapability = probe?.capability || probe;
+    const rawCapability = factoryInstall
+      ? probe?.capability
+      : probe?.capability || probe;
     const normalized = normalizeAdapterCapability(rawCapability);
-    const ready = probe?.status === 'ready' || probe?.verified === true;
+    const ready = factoryInstall
+      ? probe?.ok === true && probe?.status === 'ready'
+      : probe?.status === 'ready' || probe?.verified === true;
     if (!ready || !normalized.ok || normalized.capability.verified !== true) {
       hostFailure(
         'adapter_capability_unavailable',
         `${binding.adapterId}: ${probe?.message || 'measured capability verification is not ready'}`,
       );
+    }
+    if (adapter.adapterId !== binding.adapterId) {
+      hostFailure(
+        'adapter_capability_unavailable',
+        `${binding.adapterId}: adapter reported adapterId ${
+          adapter.adapterId || 'missing'
+        }`,
+      );
+    }
+    if (factoryInstall) {
+      const expected = binding.adapter.expectedCapability;
+      if (canonicalJson(normalized.capability) !== canonicalJson(expected)) {
+        hostFailure(
+          'adapter_capability_unavailable',
+          `${binding.adapterId}: measured capability does not exactly match the trusted profile`,
+        );
+      }
     }
     installedAdapters[binding.participantId] = adapter;
     capabilityByParticipant.set(binding.participantId, {
