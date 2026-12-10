@@ -9,7 +9,10 @@ import {
   collabApprovedScopeDigest,
   collabCandidateApprovalDigest,
 } from '../src/engines/collab/store.mjs';
-import { createSyntheticAdapter } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
+import {
+  createSyntheticAdapter,
+  deferred,
+} from './fixtures/collab/synthetic-scheduler-adapter.mjs';
 
 const worker = {
   participantId: 'reviewer',
@@ -311,4 +314,170 @@ test('official worker replies wake peers and are committed with their turn outco
   }
   assert.deepEqual(run.results.find((item) => item.nodeId === 'review').body, { reviewed: true });
   assert.deepEqual(run.results.find((item) => item.nodeId === 'draft').body, { wording: 'accepted wording' });
+});
+
+const builder = {
+  participantId: 'builder',
+  adapterId: 'fixture-builder',
+  role: 'author',
+  writeScope: [],
+};
+
+const gatedReviewPlan = {
+  action: 'plan',
+  expectedPlanRevision: 0,
+  participants: [builder, worker],
+  nodes: [{
+    nodeId: 'build',
+    participantId: builder.participantId,
+    title: 'Build the fixture',
+    acceptance: 'Return the integration result',
+    writeScope: [],
+  }, {
+    nodeId: 'review',
+    participantId: worker.participantId,
+    title: 'Audit the built fixture',
+    acceptance: 'Return the audit verdict',
+    dependsOn: ['build'],
+    writeScope: [],
+  }],
+};
+
+const waitFor = async (read, label) => {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const value = await read();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+};
+
+// The candidate freezes as soon as the build result is accepted. The review
+// node stays active until the test releases the gate.
+const setupGatedReview = async (t, { decision, offered, auditGate }) => {
+  const candidate = {
+    candidateId: 'candidate-gated-review',
+    status: 'frozen',
+    planRevision: 1,
+    evidenceDigest: 'e'.repeat(64),
+    acceptanceDigest: 'f'.repeat(64),
+    artifactDigests: [],
+    resultRefs: [],
+  };
+  const fixture = await setup(t, async ({ input }) => {
+    const snapshot = input.inputSnapshot;
+    const current = input.managedInitiator.candidate;
+    offered.push(input.managedInitiator);
+    if (snapshot.planRevision === 0) {
+      return { body: { action: gatedReviewPlan, processedMessageIds: [] } };
+    }
+    return {
+      body: {
+        action: current ? {
+          action: 'confirm',
+          candidateId: current.candidateId,
+          evidenceDigest: current.evidenceDigest,
+          decision,
+        } : null,
+        processedMessageIds: snapshot.messageIds,
+      },
+    };
+  }, {
+    participants: gatedReviewPlan.participants,
+    adapters: {
+      builder: asOfficialReceipt(createSyntheticAdapter({
+        adapterId: builder.adapterId,
+        script: async () => ({ outcome: 'propose', body: { integration: true, built: true } }),
+      })),
+      reviewer: asOfficialReceipt(createSyntheticAdapter({
+        adapterId: worker.adapterId,
+        script: async () => {
+          await auditGate.promise;
+          return { outcome: 'propose', body: { verdict: 'pass' } };
+        },
+      })),
+    },
+  });
+  const scheduler = new CollabScheduler({
+    store: fixture.store,
+    adapters: fixture.scheduler.adapters,
+    // Initiator actions apply between dispatch batches, so one slot makes the
+    // confirm land before the review node is dispatched.
+    limits: { maxConcurrent: 1 },
+    onResultAccepted: async ({ runId, resultId }) => {
+      await fixture.store.transact(runId, {}, (state) => {
+        const frozen = {
+          ...candidate,
+          integrationResultId: resultId,
+          scopeDigest: collabApprovedScopeDigest(state.run),
+        };
+        frozen.approvalDigest = collabCandidateApprovalDigest(runId, frozen);
+        state.run.candidates.push(frozen);
+        state.run.currentCandidateId = candidate.candidateId;
+        return { state, events: [{ type: 'fixture_candidate_frozen' }] };
+      });
+      return { integration: { ok: true } };
+    },
+  });
+  return { ...fixture, candidate, scheduler };
+};
+
+test('an early accept waits until every planned node has an accepted result', async (t) => {
+  const auditGate = deferred();
+  t.after(() => auditGate.resolve());
+  const offered = [];
+  const fixture = await setupGatedReview(t, { decision: 'accept', offered, auditGate });
+  let finished = false;
+  const running = fixture.scheduler.run(fixture.runId).then((run) => {
+    finished = true;
+    return run;
+  });
+  t.after(async () => {
+    auditGate.resolve();
+    await running.catch(() => {});
+  });
+
+  const early = await waitFor(async () => {
+    const { state } = await fixture.store.recover(fixture.runId);
+    return (state.run.turns || []).find((turn) => (
+      turn.initiatorAction?.action === 'confirm' && turn.initiatorReceipt
+    )) || null;
+  }, 'the early confirm receipt');
+  assert.equal(finished, false, 'the run ended before the early confirm was recorded');
+  assert.equal(early.initiatorReceipt.status, 'waiting', JSON.stringify(early.initiatorReceipt));
+  assert.equal(early.initiatorReceipt.code, 'candidate_acceptance_pending');
+  assert.deepEqual(
+    early.initiatorReceipt.details.unfinishedNodes.map((node) => node.nodeId),
+    ['review'],
+  );
+  assert.deepEqual(offered.find((input) => input.candidate)?.pendingNodes, ['review']);
+  const held = (await fixture.store.recover(fixture.runId)).state;
+  assert.equal(held.confirmation ?? null, null);
+  assert.equal(held.run.candidates[0].status, 'frozen');
+  assert.equal(held.run.blocked, null);
+  assert.equal(held.run.managedInitiator.node.status, 'waiting');
+
+  auditGate.resolve();
+  await running;
+  const { state } = await fixture.store.recover(fixture.runId);
+  assert.deepEqual(offered.filter((input) => input.candidate).at(-1)?.pendingNodes, []);
+  assert.equal(state.confirmation?.candidateId, fixture.candidate.candidateId);
+  assert.equal(state.confirmation?.decision, 'accept');
+  assert.equal(state.run.candidates[0].status, 'confirmed');
+  assert.equal(state.run.results.find((result) => result.nodeId === 'review')?.status, 'accepted');
+  assert.notEqual(state.run.status, 'completed');
+});
+
+test('revise stays available while review nodes are pending', async (t) => {
+  const auditGate = deferred();
+  t.after(() => auditGate.resolve());
+  const fixture = await setupGatedReview(t, { decision: 'revise', offered: [], auditGate });
+  auditGate.resolve();
+  await fixture.scheduler.run(fixture.runId);
+  const { state } = await fixture.store.recover(fixture.runId);
+  assert.equal(state.confirmation?.decision, 'revise');
+  assert.equal(state.run.candidates[0].status, 'revising');
+  assert.equal(state.run.blocked, null);
+  assert.equal(state.run.results.find((result) => result.nodeId === 'review')?.status, 'accepted');
 });

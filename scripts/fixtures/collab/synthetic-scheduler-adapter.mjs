@@ -85,6 +85,9 @@ export const createSyntheticAdapter = ({
         handle: `session-${adapterId}-${openCount}`,
         expectedRoot: context.controlRoot,
         participantId: context.participant.participantId,
+        // Real adapters bind the session to the workspace the runtime prepared.
+        ...(context.cwd ? { cwd: context.cwd } : {}),
+        ...(context.executionFence ? { executionFence: context.executionFence } : {}),
       };
     },
     async resumeSession(handle, expected) {

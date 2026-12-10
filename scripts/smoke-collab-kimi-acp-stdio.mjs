@@ -16,6 +16,13 @@ import test from 'node:test';
 import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
 import { spawnJsonlRpc } from '../src/engines/collab/adapters/jsonl-rpc.mjs';
 
+const fixtureToolIsolation = {
+  verify: async ({ operation }) => ({
+    ok: true,
+    evidenceRef: `fixture://kimi-acp-stdio/tool-isolation/${operation}`,
+  }),
+};
+
 const measuredProfile = (overrides = {}) => ({
   status: 'ready',
   verified: true,
@@ -263,6 +270,7 @@ test('concurrent_probe_does_not_close_a_running_kimi_provider_session', async (t
     workspaceRoot: workspace,
     probeScratchRoot,
     requireExecutionFence: false,
+    toolIsolation: fixtureToolIsolation,
   });
   const opened = await adapter.openSession({
     participantId: 'participant-1',
@@ -322,6 +330,7 @@ test('prompt_deadline_is_independent_from_the_shorter_control_deadline', async (
     requestTimeoutMs: 3_000,
     promptTimeoutMs: 6_000,
     requireExecutionFence: false,
+    toolIsolation: fixtureToolIsolation,
   });
   const opened = await adapter.openSession({
     participantId: 'participant-1',
@@ -364,6 +373,7 @@ test('prompt_timeout_is_bounded_and_reports_an_unknown_side_effect', async (t) =
     requestTimeoutMs: 3_000,
     promptTimeoutMs: 100,
     requireExecutionFence: false,
+    toolIsolation: fixtureToolIsolation,
   });
   const opened = await adapter.openSession({
     participantId: 'participant-1',

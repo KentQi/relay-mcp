@@ -133,6 +133,15 @@ const createTransportHarness = (scenarios = {}) => {
   };
 };
 
+// Tests supply the isolation fact in code, exactly like a future fenced
+// integration would. Host configuration and profiles cannot carry it.
+const fixtureToolIsolation = {
+  verify: async ({ operation }) => ({
+    ok: true,
+    evidenceRef: `fixture://kimi-acp/tool-isolation/${operation}`,
+  }),
+};
+
 const executionFence = (cwd, overrides = {}) => ({
   version: 1,
   verified: true,
@@ -234,6 +243,62 @@ test('factory_uses_kimi_code_and_fails_closed_until_capability_is_measured', asy
   assert.equal(harness.requests('session/new').length, 0);
 });
 
+test('sessions_and_turns_stay_closed_until_tool_isolation_is_verified', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+  });
+  const forgedSession = {
+    adapterId: 'kimi-code',
+    relaySessionId: null,
+    officialSessionId: 'kimi-forged-session',
+    cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'kimi-k2.5',
+    models: ['kimi-k2.5'],
+    effort: null,
+    executionFence: executionFence(cwd),
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+    status: 'ready',
+    closed: false,
+  };
+
+  for (const toolIsolation of [
+    undefined,
+    { verified: true },
+    { verify: async () => ({ ok: false, message: 'reverse fs handler is not fenced' }) },
+    { verify: async () => ({ ok: true }) },
+  ]) {
+    const adapter = adapterModule.createKimiAcpAdapter({
+      transportFactory: harness.factory,
+      profile: measuredProfile(),
+      ...(toolIsolation ? { toolIsolation } : {}),
+    });
+    for (const [operation, run] of [
+      ['openSession', () => adapter.openSession(openContext(cwd))],
+      ['resumeSession', () => adapter.resumeSession(forgedSession, {})],
+      ['startTurn', () => adapter.startTurn(forgedSession, inputFor('turn-isolation'))],
+    ]) {
+      const result = await run();
+      assert.equal(result.ok, false, `${operation} must stay closed`);
+      assert.equal(result.status, 'capability_unavailable', operation);
+      assert.equal(result.code, 'tool_isolation_unavailable', operation);
+      assert.equal(result.details.operation, operation);
+      assert.equal(typeof result.details.requirement, 'string');
+      assert.ok(result.details.requirement.length > 0);
+    }
+  }
+  assert.equal(
+    harness.factoryCalls,
+    0,
+    'no provider transport may start before tool isolation is verified',
+  );
+});
+
 test('initialize_rejects_protocol_and_kimi_version_mismatch', async (t) => {
   const adapterModule = await loadAdapterModule();
   const cwd = await tempWorkspace(t);
@@ -284,6 +349,7 @@ test('session_new_uses_real_cwd_and_observed_model_config_options', async (t) =>
   });
   const adapter = adapterModule.createKimiAcpAdapter({
     transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
     profile: measuredProfile(),
   });
 
@@ -399,6 +465,7 @@ test('native_load_isolates_replayed_history_from_the_current_prompt_result', asy
   });
   const adapter = adapterModule.createKimiAcpAdapter({
     transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
     profile: measuredProfile(),
   });
   await adapter.probe({});
@@ -467,6 +534,7 @@ test('cancel_uses_official_notification_and_requires_cancelled_stop_reason', asy
   });
   const adapter = adapterModule.createKimiAcpAdapter({
     transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
     profile: measuredProfile(),
   });
   await adapter.probe({});
@@ -508,6 +576,7 @@ test('runtime_errors_map_to_provider_unavailable_and_effect_unknown', async (t) 
   });
   const unavailableAdapter = adapterModule.createKimiAcpAdapter({
     transportFactory: unavailableHarness.factory,
+    toolIsolation: fixtureToolIsolation,
     profile: measuredProfile(),
   });
   await unavailableAdapter.probe({});
@@ -532,6 +601,7 @@ test('runtime_errors_map_to_provider_unavailable_and_effect_unknown', async (t) 
   });
   const timeoutAdapter = adapterModule.createKimiAcpAdapter({
     transportFactory: timeoutHarness.factory,
+    toolIsolation: fixtureToolIsolation,
     profile: measuredProfile(),
   });
   await timeoutAdapter.probe({});
@@ -650,6 +720,7 @@ test('permission_reply_is_bound_to_session_turn_request_and_exact_option', async
 
   const adapter = adapterModule.createKimiAcpAdapter({
     transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
     profile: measuredProfile(),
   });
   await adapter.probe({});

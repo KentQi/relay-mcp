@@ -32,6 +32,12 @@ export const createManagedInitiator = (runId, binding, constraints) => {
   };
 };
 
+// Relay accepts a candidate only after every node of the current plan revision
+// completed. The scheduler marks a node completed when its result is accepted
+// and resets it when a plan revision invalidates that result.
+export const nodesAwaitingAcceptance = (run) =>
+  (run.nodes || []).filter((node) => node.status !== 'completed');
+
 export const managedInitiatorInput = (run) => {
   const initiator = run.managedInitiator;
   if (!initiator) return null;
@@ -74,6 +80,7 @@ export const managedInitiatorInput = (run) => {
     messages,
     results,
     candidate: candidateInput || null,
+    pendingNodes: nodesAwaitingAcceptance(run).map((node) => node.nodeId),
   };
 };
 

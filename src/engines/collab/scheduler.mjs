@@ -8,7 +8,11 @@ import {
   validateCollabRequest,
   validateCollabRequestAuthorization,
 } from './contract.mjs';
-import { managedInitiatorInput, normalizeInitiatorReply } from './managed-initiator.mjs';
+import {
+  managedInitiatorInput,
+  nodesAwaitingAcceptance,
+  normalizeInitiatorReply,
+} from './managed-initiator.mjs';
 import { CollabRuntime } from './runtime.mjs';
 import { assertRootBindingCurrent } from './store.mjs';
 
@@ -286,6 +290,9 @@ const allNodesComplete = (run) =>
   (run.nodes || []).length > 0
   && run.nodes.every((node) => node.status === 'completed');
 
+const writesTaskTree = (run, node) =>
+  run.mode === 'worktree' && (node?.writeScope?.length || 0) > 0;
+
 const awaitingRelayAcceptance = (state) => {
   const run = state?.run;
   const candidate = (run?.candidates || []).find(
@@ -381,11 +388,19 @@ const inputSnapshotFor = (run, node, messages) => {
         nodeId: dependencyId,
         nodeRevision: dependency?.nodeRevision || 0,
         resultId: result?.resultId || null,
+        artifact: inputArtifactFor(result),
       };
     }),
     messageIds: messages.map((message) => message.messageId),
   };
 };
+
+// A downstream node may only read the exact capture that Relay accepted. The
+// same reference is recorded in the turn's input snapshot and handed to the
+// adapter, so both stay byte-identical.
+const inputArtifactFor = (result) => (result?.artifactId
+  ? { artifactId: result.artifactId, digest: result.artifactDigest, turnId: result.turnId }
+  : null);
 
 const authorizedInputsFor = (run, node, messages) => {
   const dependencies = [...new Set([...(node.dependsOn || []), ...(node.inputRefs || [])])];
@@ -398,6 +413,7 @@ const authorizedInputsFor = (run, node, messages) => {
         nodeRevision: dependency?.nodeRevision || 0,
         resultId: result?.resultId || null,
         body: result?.body ?? null,
+        artifact: inputArtifactFor(result),
       };
     }),
     messages: messages.map((message) => ({
@@ -751,7 +767,7 @@ export class CollabScheduler {
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const normalized = validated.details.request;
     if (
-      recovered.state.run.mode === 'worktree'
+      writesTaskTree(recovered.state.run, nodeOf(recovered.state.run, normalized.nodeId))
       && normalized.outcome === 'propose'
     ) {
       return rejected(
@@ -1018,6 +1034,34 @@ export class CollabScheduler {
               'candidate changed before confirmation was committed',
               normalized.requestId,
             ),
+          };
+        }
+        // The candidate is visible for review as soon as it is frozen. An
+        // accept publishes nothing until every planned node is accepted, so a
+        // verify or review node that is still running holds the confirmation.
+        const awaiting = normalized.decision === 'accept'
+          ? nodesAwaitingAcceptance(run)
+          : [];
+        if (awaiting.length > 0) {
+          return {
+            state,
+            events: [],
+            receipt: makeCollabReceipt({
+              action: 'confirm',
+              status: COLLAB_STATUSES.WAITING,
+              code: 'candidate_acceptance_pending',
+              message: 'candidate acceptance waits for every planned node to complete',
+              requestId: normalized.requestId,
+              details: {
+                candidateId: candidate.candidateId,
+                evidenceDigest: candidate.evidenceDigest,
+                decision: normalized.decision,
+                unfinishedNodes: awaiting.map((node) => ({
+                  nodeId: node.nodeId,
+                  status: node.status,
+                })),
+              },
+            }),
           };
         }
         const confirmation = {
@@ -2397,6 +2441,15 @@ export class CollabScheduler {
           result: null,
         };
       }
+      const sessionHandleKey = this.worktreeManager
+        ? JSON.stringify([sessionKey, nodeId])
+        : sessionKey;
+      const previous = this.worktreeManager
+        ? run.turns.findLast((turn) => turn.sessionKey === sessionKey && turn.sessionBinding)
+        : null;
+      const legacyHandle = scheduler.sessionHandles[sessionKey];
+      const existingSession = scheduler.sessionHandles[sessionHandleKey]
+        || (previous?.nodeId === nodeId && previous.sessionBinding.cwd === legacyHandle?.cwd ? legacyHandle : null);
       const attempt = (node.attempt || 0) + 1;
       const turnId = `turn-${node.nodeId}-r${node.nodeRevision}-a${attempt}`;
       const inputSnapshot = inputSnapshotFor(run, node, messages);
@@ -2411,6 +2464,7 @@ export class CollabScheduler {
         participantId: participant.participantId,
         attempt,
         sessionKey,
+        sessionHandleKey,
         runnerId: this.runnerId,
         inputSnapshot,
         ...(managed ? { purpose: 'initiator' } : {}),
@@ -2434,7 +2488,7 @@ export class CollabScheduler {
         attempt,
         runnerId: this.runnerId,
         inputSnapshot: clone(inputSnapshot),
-        sessionMode: scheduler.sessionHandles[sessionKey] ? 'resume' : 'open',
+        sessionMode: existingSession ? 'resume' : 'open',
         intendedAt: new Date(this.now()).toISOString(),
       });
       clearBlocked(run);
@@ -2452,8 +2506,8 @@ export class CollabScheduler {
           node: clone(node),
           participant: clone(participant),
           controlRoot: run.controlRoot,
-          sessionKey,
-          existingSession: clone(scheduler.sessionHandles[sessionKey] || null),
+          sessionKey: sessionHandleKey,
+          existingSession: clone(existingSession),
           inputSnapshot: clone(inputSnapshot),
           authorizedInputs: managed ? { results: clone(delivery.results) }
             : authorizedInputsFor(run, node, messages),
@@ -2465,6 +2519,7 @@ export class CollabScheduler {
             constraints: clone(run.constraints),
             planRevision: run.planRevision,
             candidate: clone(delivery.candidate),
+            pendingNodes: [...delivery.pendingNodes],
           } : null,
           messages: clone(messages),
         },
@@ -2536,7 +2591,7 @@ export class CollabScheduler {
       const node = nodeOf(run, prepared.node.nodeId);
       const identity = turn ? identityFor(run, turn.participantId) : null;
       if (
-        run.mode !== 'worktree'
+        !writesTaskTree(run, node)
         || turn?.status !== 'active'
         || turn.purpose === 'initiator'
         || turn.nodeId !== prepared.node.nodeId
@@ -3434,7 +3489,7 @@ export class CollabScheduler {
     const reply = hasRelayMessage
       ? { ...adapterResult, body: body.result, relayMessage: body.relayMessage }
       : adapterResult;
-    if (!prepared.managed && guardedRun.mode === 'worktree' && outcome === 'propose') {
+    if (!prepared.managed && writesTaskTree(guardedRun, prepared.node) && outcome === 'propose') {
       if (
         !this.worktreeManager
         || typeof this.worktreeManager.captureTurnOutput !== 'function'
