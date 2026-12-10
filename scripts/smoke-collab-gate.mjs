@@ -44,6 +44,14 @@ test('gate_help_is_inert', () => {
   assert.doesNotMatch(result.stdout, /^== /m);
 });
 
+test('gate_real_plan_accepts_explicit_profile_input_without_reading_it', () => {
+  const result = run([GATE, '--plan', '--real', '--profiles', '/nonexistent/relay-e2e-profiles.json']);
+  assert.equal(result.status, 0, result.stderr);
+  const plan = JSON.parse(result.stdout);
+  assert.equal(plan.childProcessesStarted, false);
+  assert.equal(plan.providerRunsStarted, false);
+});
+
 test('gate_self_test_rejects_missing_or_duplicate_suites_without_launching_children', () => {
   const result = run([GATE, '--self-test']);
   assert.equal(result.status, 0, result.stderr);

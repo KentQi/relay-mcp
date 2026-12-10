@@ -16,6 +16,7 @@ import {
   rename,
   rm,
   stat,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -3897,6 +3898,115 @@ const runChildForSelfTest = (args, timeoutMs = 10_000) => new Promise((resolve, 
   });
 });
 
+const selfTestPreflight = async (parsed) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-preflight-'));
+  try {
+    const repoRoot = path.join(root, 'source');
+    const acceptanceRoot = path.join(root, 'acceptance');
+    const reportPath = path.join(acceptanceRoot, 'report.json');
+    const profiles = path.join(root, 'profiles.json');
+    const binary = path.join(root, 'fixture-provider');
+    const launchMarker = path.join(root, 'provider-launched');
+    const args = { ...parsed, acceptanceRoot, report: reportPath, sourceRoots: [repoRoot] };
+    await mkdir(repoRoot);
+    const noModules = await realAcceptance({ ...args, real: true }, reportPath, { repoRoot });
+    assert.equal(noModules.status, 'blocked');
+    assert.equal(noModules.readiness.stages.managedInitiator.status, 'blocked');
+    assert.equal(noModules.readiness.stages.managedFinalize.status, 'blocked');
+    assert.ok(noModules.blockers.some(({ code }) => code === 'managed_initiator_dependency_missing'));
+    assert.ok(noModules.blockers.some(({ code }) => code === 'managed_finalize_dependency_missing'));
+
+    // Inventory stubs only. The loader and strict gate below are repository code.
+    for (const [filename, exports] of [
+      ['managed-initiator.mjs', ['createManagedInitiator', 'managedInitiatorInput', 'normalizeInitiatorReply']],
+      ['finalize.mjs', ['CollabFinalizer', 'collabFinalizeId']],
+      ['runtime.mjs', ['CollabRuntime']],
+    ]) {
+      const directory = path.join(repoRoot, 'src', 'engines', 'collab');
+      await mkdir(directory, { recursive: true });
+      await writeFile(path.join(directory, filename), exports.map((name) => (
+        `export function ${name}() { throw new Error('inventory fixture cannot execute'); }\n`
+      )).join(''));
+    }
+    for (const relative of REQUIRED_SOURCE_FILES.filter((item) => (
+      item.endsWith('/host.mjs') || item.includes('/adapters/') || item === 'scripts/smoke-collab.mjs'
+    ))) {
+      const target = path.join(repoRoot, relative);
+      await mkdir(path.dirname(target), { recursive: true });
+      if (relative === 'scripts/smoke-collab.mjs') {
+        await writeFile(target, await readFile(path.join(ROOT, relative)));
+      } else {
+        await symlink(path.join(ROOT, relative), target);
+      }
+    }
+    const noProfiles = await realAcceptance({ ...args, real: true }, reportPath, { repoRoot });
+    assert.equal(noProfiles.status, 'blocked');
+    assert.equal(noProfiles.readiness.stages.managedInitiator.status, 'ready');
+    assert.equal(noProfiles.readiness.stages.managedFinalize.status, 'ready');
+    assert.equal(noProfiles.readiness.stages.providerConfig.code, 'provider_profiles_required');
+    await assert.rejects(access(acceptanceRoot), { code: 'ENOENT' });
+
+    // A valid executable that makes even a version probe observable.
+    await writeFile(binary, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(launchMarker)}, 'launched');\n`, { mode: 0o700 });
+    const profile = (transport, { model, effort }) => ({
+      status: 'ready',
+      verified: true,
+      version: '1.2.3',
+      evidenceRef: 'https://example.invalid/profile-fixture',
+      authentication: { status: 'authenticated', evidenceRef: 'https://example.invalid/auth-fixture' },
+      transport,
+      operations: ['openSession', 'startTurn'],
+      models: [model],
+      supportsEffort: Boolean(effort),
+      ...(effort ? { efforts: [effort] } : {}),
+    });
+    const fixture = {
+      codex: { binary, permissionProfile: 'fixture-read-only', profile: profile('app-server', parsed.models.codex) },
+      kimi: { binary, profile: profile('kimi-acp-jsonl', parsed.models.kimi) },
+      claude: { binary, profile: profile('permission-host-stream-json', parsed.models.claude) },
+    };
+    await writeFile(profiles, JSON.stringify(fixture), { mode: 0o600 });
+    const dryArgs = { ...args, profiles, preflight: true };
+    const ready = await realAcceptance(dryArgs, reportPath, { repoRoot });
+    assert.equal(ready.status, 'ready', JSON.stringify(ready.blockers));
+    assert.equal(ready.readiness.stages.providerConfig.status, 'ready');
+    assert.equal(ready.readiness.preflightProviderExecutionsStarted, false);
+    assert.equal(ready.acceptance.passed, false);
+    assert.equal(ready.acceptance.required.readiness.status, 'verified');
+    for (const key of ['offlineGate', 'managedInitiator', 'managedFinalize', 'capabilities', 'versions']) {
+      assert.equal(ready.acceptance.required[key].status, 'unverified');
+    }
+    assert.ok(Object.values(ready.runs).every(({ status }) => status === 'not_started'));
+
+    await chmod(profiles, 0o644);
+    const publicProfile = await realAcceptance(dryArgs, reportPath, { repoRoot });
+    assert.equal(publicProfile.status, 'blocked');
+    assert.equal(publicProfile.readiness.stages.providerConfig.code, 'provider_profiles_invalid');
+    await chmod(profiles, 0o600);
+
+    await writeFile(profiles, JSON.stringify({ ...fixture, coverage: { passed: true } }));
+    const claim = await realAcceptance(dryArgs, reportPath, { repoRoot });
+    assert.equal(claim.readiness.stages.providerConfig.code, 'provider_profiles_invalid');
+    await writeFile(profiles, JSON.stringify({ ...fixture, kimi: {
+      ...fixture.kimi,
+      profile: { ...fixture.kimi.profile, transport: 'app-server' },
+    } }));
+    const wrongTransport = await realAcceptance(dryArgs, reportPath, { repoRoot });
+    assert.equal(wrongTransport.readiness.stages.providerConfig.code, 'provider_profiles_invalid');
+    await writeFile(profiles, JSON.stringify(fixture));
+
+    const blockedGate = await realAcceptance({ ...args, profiles, real: true }, reportPath, { repoRoot });
+    assert.equal(blockedGate.status, 'blocked', JSON.stringify(blockedGate.blockers));
+    assert.equal(blockedGate.readiness.status, 'ready');
+    assert.equal(blockedGate.acceptance.required.offlineGate.status, 'blocked');
+    assert.equal(blockedGate.acceptance.passed, false);
+    assert.ok(Object.values(blockedGate.runs).every(({ status }) => status === 'not_started'));
+    await assert.rejects(access(launchMarker), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+};
+
 const selfTest = async () => {
   const parsed = parseArgs([]);
   const specs = buildRunSpecs(parsed.models);
@@ -3956,20 +4066,6 @@ const selfTest = async () => {
     kimi: 'kimi-acp',
     claude: 'claude-permission-host',
   });
-
-  const absentRoot = path.join(os.tmpdir(), 'relay-e2e-absent-controller-dependencies');
-  const absentReadiness = await inspectControllerReadiness({ repoRoot: absentRoot });
-  assert.equal(absentReadiness.preflightProviderExecutionsStarted, false);
-  assert.equal(absentReadiness.stages.managedInitiator.status, 'blocked');
-  assert.equal(absentReadiness.stages.managedFinalize.status, 'blocked');
-  assert.equal(
-    absentReadiness.stages.managedInitiator.code,
-    'managed_initiator_dependency_missing',
-  );
-  assert.equal(
-    absentReadiness.stages.managedFinalize.code,
-    'managed_finalize_dependency_missing',
-  );
 
   const synthetic = createReport({
     models: parsed.models,
@@ -4215,6 +4311,7 @@ const selfTest = async () => {
 
   const missing = await inspectRequiredFiles('/path/that/does/not/exist');
   assert.deepEqual(missing, [...REQUIRED_SOURCE_FILES]);
+  await selfTestPreflight(parsed);
 
   const planned = await runChildForSelfTest(['--plan']);
   assert.equal(planned.code, 0, planned.stderr);
@@ -4266,6 +4363,8 @@ const selfTest = async () => {
   const inertPlan = await runChildForSelfTest([
     '--plan',
     '--real',
+    '--profiles',
+    path.join(inertRoot, 'nonexistent.json'),
     '--acceptance-root',
     inertRoot,
     '--report',
@@ -4282,43 +4381,6 @@ const selfTest = async () => {
   const invalidReal = await runChildForSelfTest(['--real']);
   assert.equal(invalidReal.code, 2);
   assert.match(invalidReal.stderr, /requires --acceptance-root/);
-
-  const blockedRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-blocked-'));
-  try {
-    const blockedReportPath = path.join(blockedRoot, 'report.json');
-    const blocked = await runChildForSelfTest([
-      '--real',
-      '--acceptance-root',
-      blockedRoot,
-      '--report',
-      blockedReportPath,
-    ], 30_000);
-    assert.equal(blocked.code, 1, blocked.stderr);
-    const blockedReport = JSON.parse(await readFile(blockedReportPath, 'utf8'));
-    assert.equal(blockedReport.status, 'blocked');
-    assert.equal(blockedReport.readiness.preflightProviderExecutionsStarted, false);
-    assert.equal(
-      blockedReport.readiness.stages.managedInitiator.status,
-      'blocked',
-    );
-    assert.equal(
-      blockedReport.readiness.stages.managedFinalize.status,
-      'blocked',
-    );
-    assert.equal(
-      blockedReport.readiness.stages.providerConfig.status,
-      'unverified',
-    );
-    assert.ok(blockedReport.blockers.some((item) => (
-      item.code === 'managed_initiator_dependency_missing'
-    )));
-    assert.ok(blockedReport.blockers.some((item) => (
-      item.code === 'managed_finalize_dependency_missing'
-    )));
-    assert.equal((await stat(blockedReportPath)).mode & 0o077, 0);
-  } finally {
-    await rm(blockedRoot, { recursive: true, force: true });
-  }
 
   console.log(JSON.stringify({
     status: 'passed',
