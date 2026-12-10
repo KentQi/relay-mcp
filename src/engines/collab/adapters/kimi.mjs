@@ -1,14 +1,19 @@
 import { ADAPTER_OPERATIONS } from '../contract.mjs';
-import { createCliAdapter } from './registry.mjs';
+import { createCliAdapter, resolveAdapterBinary } from './registry.mjs';
 
-export const KIMI_DEFAULT_BINARY = '/Users/kent/.kimi-code/bin/kimi';
+export const KIMI_DEFAULT_BINARY = 'kimi';
 
 export const createKimiAdapter = (options = {}) =>
   createCliAdapter({
     adapterId: 'kimi-code',
-    binary: options.binary || KIMI_DEFAULT_BINARY,
+    binary: resolveAdapterBinary({
+      binary: options.binary,
+      envKey: 'RELAY_KIMI_BIN',
+      command: KIMI_DEFAULT_BINARY,
+    }),
     version: '2.9.1',
-    evidenceRef: 'p0:kimi:stream-json-no-provider',
+    evidenceRef: 'p0:kimi:2.9.1:acp-initialize-session-new-failed',
+    transport: 'stream-json',
     supportsEffort: false,
     operations: ADAPTER_OPERATIONS.filter((operation) => operation !== 'respondPermission'),
     nativeResumeAvailable: true,
@@ -20,7 +25,8 @@ export const createKimiAdapter = (options = {}) =>
       status: 'capability_unavailable',
       verified: false,
       authentication: 'missing_provider',
-      message: 'provider/default model is not configured and no public effort option exists',
+      message:
+        'provider/default model is not configured; ACP initialized on 2.9.1 but session/new failed with -32000 and the stream-json transport remains unverified',
       ...(options.profile || {}),
       operations: (options.profile?.operations || ADAPTER_OPERATIONS)
         .filter((operation) => operation !== 'respondPermission'),

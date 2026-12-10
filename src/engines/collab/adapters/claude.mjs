@@ -1,17 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { ADAPTER_OPERATIONS } from '../contract.mjs';
-import { createCliAdapter } from './registry.mjs';
+import { createCliAdapter, resolveAdapterBinary } from './registry.mjs';
 
-export const CLAUDE_DEFAULT_BINARY = '/Users/kent/.local/bin/claude';
+export const CLAUDE_DEFAULT_BINARY = 'claude';
 const SESSION_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export const createClaudeAdapter = (options = {}) =>
   createCliAdapter({
     adapterId: 'claude-code',
-    binary: options.binary || CLAUDE_DEFAULT_BINARY,
+    binary: resolveAdapterBinary({
+      binary: options.binary,
+      envKey: 'RELAY_CLAUDE_BIN',
+      command: CLAUDE_DEFAULT_BINARY,
+    }),
     version: '2.1.325',
-    evidenceRef: 'p0:claude:stream-json-429',
+    evidenceRef: 'p0:claude:2.1.325:stream-json-permission-host',
+    transport: 'stream-json',
     supportsEffort: true,
     efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     normalizeSessionId: (value) => SESSION_UUID_RE.test(String(value || '')) ? String(value) : null,
@@ -24,7 +29,8 @@ export const createClaudeAdapter = (options = {}) =>
     profile: {
       status: 'capability_unavailable',
       verified: false,
-      message: 'P0 structured session reached HTTP 429 Token Plan exhaustion',
+      message:
+        'the authenticated permission-prompt host path is a different official entry; this one-shot stream-json adapter is not yet verified',
       ...(options.profile || {}),
       operations: (options.profile?.operations || ADAPTER_OPERATIONS)
         .filter((operation) => operation !== 'respondPermission'),
