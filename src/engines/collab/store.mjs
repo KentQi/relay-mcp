@@ -996,20 +996,31 @@ export class CollabStore {
       let ledgerInfo = null;
       try {
         ledgerInfo = await stat(ledger);
-        if (ledgerInfo.size > 0) {
-          const recovered = await this.#recoverUnlocked(id, { truncateUncommitted: false });
-          return recovered;
-        }
       } catch (error) {
-        if (error?.code !== 'ENOENT') throw error;
+        if (error?.code !== 'ENOENT') {
+          fail('committed_history_corrupt', `cannot inspect collaboration ledger: ${error?.message || String(error)}`);
+        }
       }
       const boundaryExists = await lstat(boundary).then(
         () => true,
         (error) => {
           if (error?.code === 'ENOENT') return false;
-          throw error;
+          fail('committed_history_corrupt', `cannot inspect committed boundary: ${error?.message || String(error)}`);
         },
       );
+      if (ledgerInfo?.size > 0) {
+        try {
+          return await this.#recoverUnlocked(id, { truncateUncommitted: false });
+        } catch (error) {
+          if (boundaryExists && error?.code !== 'committed_history_corrupt') {
+            fail(
+              'committed_history_corrupt',
+              `committed boundary exists but ledger recovery failed: ${error?.message || String(error)}`,
+            );
+          }
+          throw error;
+        }
+      }
       if (ledgerInfo?.size === 0 && boundaryExists) {
         fail('committed_history_corrupt', 'committed boundary exists but the ledger is empty');
       }

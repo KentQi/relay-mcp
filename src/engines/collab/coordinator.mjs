@@ -19,6 +19,7 @@ import {
   COLLAB_STATUSES,
   collabConstraintsDigest,
   collabIdempotencyKey,
+  collabRequestDigest,
   makeCollabReceipt,
   normalizeCollabRequest,
   validateCollabRequest,
@@ -439,19 +440,7 @@ const ensureControlRun = async (store) => {
   }
 };
 
-const canonicalValue = (value) => {
-  if (Array.isArray(value)) return value.map(canonicalValue);
-  if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(
-    Object.keys(value)
-      .sort()
-      .filter((key) => value[key] !== undefined)
-      .map((key) => [key, canonicalValue(value[key])]),
-  );
-};
-
-const requestDigestOf = (request) =>
-  createHash('sha256').update(JSON.stringify(canonicalValue(request))).digest('hex');
+const requestDigestOf = collabRequestDigest;
 
 const startReceipt = (request, runId) =>
   makeCollabReceipt({
@@ -500,6 +489,16 @@ const schedulerLifecycleReceipt = (action, request, result) => {
   });
 };
 
+const withoutCallRefs = (value) => {
+  if (Array.isArray(value)) return value.map(withoutCallRefs);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => !['callRef', 'call_ref'].includes(key))
+      .map(([key, item]) => [key, withoutCallRefs(item)]),
+  );
+};
+
 const projectStatusForIdentity = (snapshot, identity) => {
   const projected = clone(snapshot);
   const run = projected.run;
@@ -511,14 +510,52 @@ const projectStatusForIdentity = (snapshot, identity) => {
   ) || (run.constraints?.participants || []).find(
     (item) => item.participantId === participantId,
   );
+  const allParticipants = (run.participants || []).length > 0
+    ? run.participants
+    : run.constraints?.participants || [];
+  const uniqueSessionRef = participant?.sessionRef
+    && allParticipants.filter((item) => item.sessionRef === participant.sessionRef).length === 1
+    ? participant.sessionRef
+    : null;
   const sessionKeys = new Set([
     participantId,
-    participant?.sessionRef,
+    uniqueSessionRef,
   ].filter(Boolean));
+  const ownNodeIds = new Set(
+    (run.nodes || [])
+      .filter((node) => node.participantId === participantId)
+      .map((node) => node.nodeId),
+  );
+  for (const turn of run.turns || []) {
+    if (turn.participantId === participantId) ownNodeIds.add(turn.nodeId);
+  }
+  for (const result of run.results || []) {
+    if (result.participantId === participantId) ownNodeIds.add(result.nodeId);
+  }
+  const visibleNodeIds = new Set(ownNodeIds);
+  for (const node of run.nodes || []) {
+    if (!ownNodeIds.has(node.nodeId)) continue;
+    for (const dependency of node.dependsOn || []) visibleNodeIds.add(dependency);
+    for (const dependency of node.inputRefs || []) visibleNodeIds.add(dependency);
+  }
 
   run.messages = (run.messages || []).filter(
     (message) => message.recipient === participantId,
   );
+  run.turns = (run.turns || []).map((turn) => {
+    if (visibleNodeIds.has(turn.nodeId)) return turn;
+    return withoutCallRefs({
+      ...turn,
+      callRef: null,
+    });
+  });
+  run.results = (run.results || []).map((result) => {
+    if (visibleNodeIds.has(result.nodeId)) return result;
+    return {
+      ...result,
+      body: null,
+    };
+  });
   if (run.scheduler) {
     run.scheduler.sessionHandles = Object.fromEntries(
       Object.entries(run.scheduler.sessionHandles || {})

@@ -651,6 +651,41 @@ test('initialize_refuses_missing_or_empty_committed_ledgers', async () => {
   }
 });
 
+test('initialize_fails_closed_when_committed_ledger_read_fails_after_stat', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore, CollabStoreError } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-committed-read-failure';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+    });
+    const runDir = await store.runDir(runId);
+    const ledger = path.join(runDir, 'ledger.log');
+    await rm(ledger);
+    await mkdir(ledger);
+
+    await assert.rejects(
+      store.initializeRun(runId, {
+        run: {
+          runId,
+          controlRoot: await realpath(root),
+          planRevision: 0,
+        },
+        marker: 'must-not-replace',
+      }),
+      (error) => error instanceof CollabStoreError
+        && error.code === 'committed_history_corrupt',
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('recovers_an_empty_stale_store_lock_after_a_process_interruption', async () => {
   const root = await makeRoot();
   try {
@@ -1018,13 +1053,13 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
         participantId: 'worker-a',
         adapterId: 'synthetic-a',
         role: 'worker',
-        sessionRef: 'session-a',
+        sessionRef: 'shared-session',
       },
       {
         participantId: 'worker-b',
         adapterId: 'synthetic-b',
         role: 'worker',
-        sessionRef: 'session-b',
+        sessionRef: 'shared-session',
       },
     ];
     const store = new CollabStore({ controlRoot });
@@ -1037,8 +1072,49 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
         planRevision: 1,
         constraints: { version: 1, participants },
         participants,
-        nodes: [],
-        turns: [],
+        nodes: [
+          {
+            nodeId: 'node-a',
+            participantId: 'worker-a',
+            dependsOn: ['node-dependency'],
+            inputRefs: ['node-dependency'],
+          },
+          {
+            nodeId: 'node-dependency',
+            participantId: 'worker-b',
+            dependsOn: [],
+            inputRefs: [],
+          },
+          {
+            nodeId: 'node-b',
+            participantId: 'worker-b',
+            dependsOn: [],
+            inputRefs: [],
+          },
+        ],
+        turns: [
+          {
+            turnId: 'turn-a',
+            nodeId: 'node-a',
+            participantId: 'worker-a',
+            callRef: 'call-a-own',
+          },
+          {
+            turnId: 'turn-dependency',
+            nodeId: 'node-dependency',
+            participantId: 'worker-b',
+            callRef: 'call-dependency-visible',
+          },
+          {
+            turnId: 'turn-b',
+            nodeId: 'node-b',
+            participantId: 'worker-b',
+            callRef: 'call-b-private',
+            terminationEvidence: {
+              callRef: 'call-b-termination-private',
+            },
+          },
+        ],
         messages: [
           {
             messageId: 'message-a',
@@ -1055,18 +1131,42 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
             body: 'private-to-b',
           },
         ],
-        results: [],
+        results: [
+          {
+            resultId: 'result-a',
+            nodeId: 'node-a',
+            participantId: 'worker-a',
+            status: 'accepted',
+            body: { value: 'own-body' },
+          },
+          {
+            resultId: 'result-dependency',
+            nodeId: 'node-dependency',
+            participantId: 'worker-b',
+            status: 'accepted',
+            body: { value: 'dependency-body' },
+          },
+          {
+            resultId: 'result-b',
+            nodeId: 'node-b',
+            participantId: 'worker-b',
+            status: 'accepted',
+            body: { value: 'private-node-body' },
+          },
+        ],
         candidates: [],
         status: 'active',
         blocked: null,
         scheduler: {
           sessionHandles: {
-            'session-a': { officialRef: 'thread-a-private' },
-            'session-b': { officialRef: 'thread-b-private' },
+            'shared-session': { officialRef: 'thread-shared-private' },
+            'worker-a': { officialRef: 'thread-a-own' },
+            'worker-b': { officialRef: 'thread-b-private' },
           },
           executionSlots: {
-            'session-a': 'turn-a',
-            'session-b': 'turn-b',
+            'shared-session': 'turn-shared',
+            'worker-a': 'turn-a',
+            'worker-b': 'turn-b',
           },
           dispatchIntents: [
             { turnId: 'turn-a', participantId: 'worker-a' },
@@ -1102,11 +1202,11 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
     );
     assert.deepEqual(
       Object.keys(participantRun.scheduler.sessionHandles),
-      ['session-a'],
+      ['worker-a'],
     );
     assert.deepEqual(
       Object.keys(participantRun.scheduler.executionSlots),
-      ['session-a'],
+      ['worker-a'],
     );
     assert.deepEqual(
       participantRun.scheduler.dispatchIntents.map((intent) => intent.turnId),
@@ -1114,6 +1214,25 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
     );
     assert.equal(JSON.stringify(participantStatus).includes('private-to-b'), false);
     assert.equal(JSON.stringify(participantStatus).includes('thread-b-private'), false);
+    assert.equal(JSON.stringify(participantStatus).includes('thread-shared-private'), false);
+    assert.equal(JSON.stringify(participantStatus).includes('call-b-private'), false);
+    assert.equal(JSON.stringify(participantStatus).includes('call-b-termination-private'), false);
+    assert.deepEqual(
+      participantRun.turns.map((turn) => [turn.turnId, turn.callRef ?? null]),
+      [
+        ['turn-a', 'call-a-own'],
+        ['turn-dependency', 'call-dependency-visible'],
+        ['turn-b', null],
+      ],
+    );
+    assert.deepEqual(
+      participantRun.results.map((result) => [result.resultId, result.body]),
+      [
+        ['result-a', { value: 'own-body' }],
+        ['result-dependency', { value: 'dependency-body' }],
+        ['result-b', null],
+      ],
+    );
 
     const participantCancel = await handle.createBrokerClient('participant-worker-a').invoke({
       root,
@@ -1136,7 +1255,7 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
     );
     assert.deepEqual(
       Object.keys(initiatorStatus.receipt.details.run.scheduler.sessionHandles),
-      ['session-a', 'session-b'],
+      ['shared-session', 'worker-a', 'worker-b'],
     );
   } finally {
     if (handle) await handle.close().catch(() => {});
@@ -1349,24 +1468,105 @@ test('start_digest_conflict_precedes_broker_approval_and_replay', async () => {
       brokerToken: handle.brokerTokens.initiator,
     });
     assert.equal(first.receipt.status, 'accepted', JSON.stringify(first));
-    await store.transact('coordinator-control', {}, (state) => {
-      const intent = Object.values(state.startIntents || {})[0];
-      assert.ok(intent);
-      intent.requestDigest = 'tampered-request-digest';
-      return {
-        state,
-        events: [{ type: 'fixture_digest_changed' }],
-      };
-    });
     approve = false;
+
+    const changed = await invokeCoordinator(root, {
+      request: {
+        ...request,
+        constraints: {
+          ...request.constraints,
+          acceptance: 'changed-but-still-valid',
+        },
+      },
+      brokerToken: handle.brokerTokens.initiator,
+    });
+    assert.equal(changed.receipt.status, 'rejected');
+    assert.equal(changed.receipt.code, 'idempotency_conflict');
+    assert.equal(approvals, 1);
 
     const replay = await invokeCoordinator(root, {
       request,
       brokerToken: handle.brokerTokens.initiator,
     });
-    assert.equal(replay.receipt.status, 'rejected');
-    assert.equal(replay.receipt.code, 'idempotency_conflict');
+    assert.equal(replay.receipt.status, 'accepted');
+    assert.deepEqual(replay.receipt, first.receipt);
     assert.equal(approvals, 1);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('send_idempotency_conflicts_on_changed_body_and_replays_original_receipt', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const {
+      CollabStore,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun('run-send-idempotency', {
+      run: {
+        runId: 'run-send-idempotency',
+        controlRoot: await realpath(root),
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        planRevision: 1,
+        constraints: {
+          version: 1,
+          participants: [{
+            participantId: 'worker-a',
+            adapterId: 'synthetic',
+            role: 'worker',
+          }],
+        },
+        participants: [{
+          participantId: 'worker-a',
+          adapterId: 'synthetic',
+          role: 'worker',
+        }],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      sequence: 0,
+    });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      writerInventory: async () => [],
+    });
+    const client = handle.createBrokerClient('initiator');
+    const request = {
+      root,
+      action: 'send',
+      runId: 'run-send-idempotency',
+      to: 'worker-a',
+      body: 'original body',
+      requestId: 'stable-send-request-id',
+    };
+
+    const first = await client.invoke(request);
+    assert.equal(first.receipt.status, 'completed', JSON.stringify(first));
+
+    const changed = await client.invoke({ ...request, body: 'changed body' });
+    assert.equal(changed.ok, false);
+    assert.equal(changed.code, 'idempotency_conflict');
+
+    const replay = await client.invoke(request);
+    assert.equal(replay.receipt.status, 'completed');
+    assert.deepEqual(replay.receipt, first.receipt);
+    const recovered = await store.recover('run-send-idempotency');
+    assert.equal(recovered.state.run.messages.length, 1);
+    assert.equal(recovered.state.run.messages[0].body, 'original body');
   } finally {
     if (handle) await handle.close().catch(() => {});
     await rm(root, { recursive: true, force: true });

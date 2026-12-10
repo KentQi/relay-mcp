@@ -753,6 +753,93 @@ test('plan_assigns_effective_revisions_when_versions_are_omitted', async () => {
   );
 });
 
+test('idempotency_key_excludes_request_payload', async () => {
+  const { collabIdempotencyKey } = await loadCollab();
+  const identity = {
+    kind: 'initiator',
+    id: 'fixture-initiator',
+    authenticated: true,
+  };
+  const sendA = {
+    action: 'send',
+    runId: 'run-idempotency',
+    to: 'worker-a',
+    body: 'body-a',
+    requestId: 'same-request-id',
+  };
+  const sendB = { ...sendA, body: 'body-b' };
+  const sendKeyArgs = (request) => ({
+    controlRoot: '/tmp/relay-collab-fixture',
+    identity,
+    request,
+  });
+
+  assert.equal(
+    collabIdempotencyKey(sendKeyArgs(sendA)),
+    collabIdempotencyKey(sendKeyArgs(sendB)),
+  );
+  assert.notEqual(
+    collabIdempotencyKey(sendKeyArgs(sendA)),
+    collabIdempotencyKey(sendKeyArgs({ ...sendA, runId: 'run-other' })),
+  );
+  assert.notEqual(
+    collabIdempotencyKey(sendKeyArgs(sendA)),
+    collabIdempotencyKey(sendKeyArgs({ ...sendA, requestId: 'other-request-id' })),
+  );
+
+  const startA = {
+    action: 'start',
+    mode: 'result',
+    constraints: {
+      version: 1,
+      participants: [{
+        participantId: 'worker-a',
+        adapterId: 'synthetic',
+        role: 'worker',
+      }],
+    },
+    requestId: 'same-start-request-id',
+  };
+  const startB = {
+    ...startA,
+    constraints: {
+      ...startA.constraints,
+      acceptance: 'changed-but-valid',
+    },
+  };
+  assert.equal(
+    collabIdempotencyKey(sendKeyArgs(startA)),
+    collabIdempotencyKey(sendKeyArgs(startB)),
+  );
+  assert.notEqual(
+    collabIdempotencyKey(sendKeyArgs(startA)),
+    collabIdempotencyKey(sendKeyArgs({ ...startA, mode: 'worktree', task: 'T900' })),
+  );
+});
+
+test('request_digest_covers_canonical_payload_changes', async () => {
+  const { collabRequestDigest } = await loadCollab();
+  assert.equal(typeof collabRequestDigest, 'function');
+  const first = {
+    action: 'send',
+    runId: 'run-idempotency',
+    to: 'worker-a',
+    body: 'body-a',
+    requestId: 'same-request-id',
+  };
+  const reordered = {
+    requestId: first.requestId,
+    body: first.body,
+    to: first.to,
+    runId: first.runId,
+    action: first.action,
+  };
+  const changed = { ...first, body: 'body-b' };
+
+  assert.equal(collabRequestDigest(first), collabRequestDigest(reordered));
+  assert.notEqual(collabRequestDigest(first), collabRequestDigest(changed));
+});
+
 test('only_trusted_user_can_write_user_constraints', async () => {
   const { validateCollabRequest } = await loadCollab();
   const args = {

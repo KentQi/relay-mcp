@@ -1329,8 +1329,11 @@ const canonicalJson = (value) => JSON.stringify(canonicalValue(value));
 export const collabConstraintsDigest = (constraints) =>
   `sha256:${createHash('sha256').update(canonicalJson(constraints)).digest('hex')}`;
 
+export const collabRequestDigest = (request) =>
+  `sha256:${createHash('sha256').update(canonicalJson(request)).digest('hex')}`;
+
 export const collabIdempotencyKey = ({ controlRoot, identity, request }) => {
-  const stableIdentity = identity
+  const stableIdentity = identity?.authenticated === true
     ? {
         kind: identity.kind || null,
         id: identity.id || null,
@@ -1338,13 +1341,23 @@ export const collabIdempotencyKey = ({ controlRoot, identity, request }) => {
         adapterId: identity.adapterId || null,
       }
     : null;
+  const scope = request?.action === 'start'
+    ? {
+        mode: request.mode || null,
+        task: request.task || null,
+      }
+    : {
+        runId: request?.runId || null,
+      };
   return createHash('sha256')
     .update(
       canonicalJson({
         schemaVersion: COLLAB_SCHEMA_VERSION,
         controlRoot,
         identity: stableIdentity,
-        request,
+        action: request?.action || null,
+        scope,
+        requestId: request?.requestId || null,
       }),
     )
     .digest('hex');
