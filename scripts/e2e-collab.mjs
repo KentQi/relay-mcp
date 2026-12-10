@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // P8 real three-harness acceptance. This runner enters collaboration through
-// the public relay_collab CLI wrapped by the local collaboration host. It never
-// imports an adapter and never starts a provider unless --real is explicit.
+// the public relay_collab CLI wrapped by the local collaboration host. Offline
+// profile checks use the host loader with injected probes, and no provider starts
+// unless --real plus the full acceptance gate are explicit.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import {
   access,
   chmod,
@@ -1042,6 +1044,82 @@ const assertStringArray = (value, label, { nonEmpty = false } = {}) => {
   return value.map((item) => item.trim());
 };
 
+const profileCapability = (adapterId, profile) => {
+  const capability = { adapterId };
+  for (const field of PROVIDER_PROFILE_FIELDS) {
+    if (field === 'status' || !Object.hasOwn(profile, field)) continue;
+    capability[field] = structuredClone(profile[field]);
+  }
+  return capability;
+};
+
+const validateProfilesWithHostLoader = async (bindings) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-host-loader-'));
+  try {
+    const configPath = path.join(root, 'collab-host.json');
+    const keyPath = `${configPath}.key`;
+    const config = {
+      version: 1,
+      controlRoot: ROOT,
+      bindings: [
+        {
+          id: 'preflight-user',
+          version: 1,
+          role: 'user',
+        },
+        ...Object.entries(bindings).map(([harness, binding]) => ({
+          id: `preflight-${harness}`,
+          version: 1,
+          role: 'participant',
+          participantId: PARTICIPANTS[harness].participantId,
+          adapterId: PARTICIPANTS[harness].adapterId,
+          adapter: {
+            factory: OFFICIAL_ADAPTER_FACTORY[harness],
+            binary: binding.binary,
+            profile: binding.profile,
+            workspaceRoot: ROOT,
+            ...(binding.permissionProfile
+              ? { permissionProfile: binding.permissionProfile }
+              : {}),
+          },
+        })),
+      ],
+    };
+    await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+    await writeFile(keyPath, randomBytes(32).toString('hex'), { mode: 0o600 });
+    await chmod(configPath, 0o600);
+    await chmod(keyPath, 0o600);
+
+    const adapters = {};
+    for (const [harness, binding] of Object.entries(bindings)) {
+      const participant = PARTICIPANTS[harness];
+      adapters[participant.participantId] = {
+        adapterId: participant.adapterId,
+        probe: async () => ({
+          ok: true,
+          status: 'ready',
+          capability: profileCapability(participant.adapterId, binding.profile),
+        }),
+      };
+    }
+    const hostModule = await import(
+      pathToFileURL(path.join(ROOT, 'src', 'engines', 'collab', 'host.mjs')).href
+    );
+    const loaded = await hostModule.loadConfiguredCoordinatorOptions({
+      configPath,
+      controlRoot: ROOT,
+      adapters,
+    });
+    for (const participant of Object.values(PARTICIPANTS)) {
+      if (!loaded.adapters[participant.participantId]) {
+        throw new Error(`host loader did not install ${participant.participantId}`);
+      }
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+};
+
 const inspectProviderProfiles = async ({
   profilesPath,
   sourceRoots = [],
@@ -1101,6 +1179,15 @@ const inspectProviderProfiles = async ({
       if (openedInfo.dev !== canonicalInfo.dev || openedInfo.ino !== canonicalInfo.ino) {
         throw new Error('provider profiles changed while being opened');
       }
+      if ((openedInfo.mode & 0o777) !== PRIVATE_PROFILE_MODE) {
+        throw new Error('provider profiles must remain mode 0600 while being read');
+      }
+      if (
+        typeof process.getuid === 'function'
+        && openedInfo.uid !== process.getuid()
+      ) {
+        throw new Error('provider profiles must remain owned by the current user');
+      }
       raw = await handle.readFile('utf8');
     } finally {
       await handle.close();
@@ -1131,7 +1218,7 @@ const inspectProviderProfiles = async ({
       if (!binaryInfo.isFile() || (binaryInfo.mode & 0o111) === 0) {
         throw new Error(`provider profiles.${harness}.binary must be an executable regular file`);
       }
-      await access(binary, 1);
+      await access(binary, fsConstants.X_OK);
 
       const profile = entry.profile;
       assertExactFields(profile, rule.profileFields, `provider profiles.${harness}.profile`);
@@ -1276,6 +1363,7 @@ const inspectProviderProfiles = async ({
           : {}),
       };
     }
+    await validateProfilesWithHostLoader(bindings);
 
     return {
       stage: providerProfileInspection(
@@ -1284,6 +1372,7 @@ const inspectProviderProfiles = async ({
         null,
         {
           profileDigest: sha256(raw),
+          hostLoaderVerified: true,
           providers: Object.fromEntries(
             Object.entries(bindings).map(([harness, binding]) => [
               harness,
@@ -4271,6 +4360,7 @@ const planOutput = (args) => {
       usesHostPublicParser: 'loadConfiguredCoordinatorOptions',
       providerExecutionsStarted: false,
       importsAdapterModules: false,
+      hostLoaderPreflightUsesInjectedProbes: true,
       importsCoordinatorOnlyForShutdown: true,
       secretsRead: false,
       providerCredentialsPersisted: false,
@@ -4386,6 +4476,7 @@ const selfTestPreflight = async (parsed) => {
     const ready = await realAcceptance(dryArgs, reportPath, { repoRoot });
     assert.equal(ready.status, 'ready', JSON.stringify(ready.blockers));
     assert.equal(ready.readiness.stages.providerConfig.status, 'ready');
+    assert.equal(ready.readiness.stages.providerConfig.hostLoaderVerified, true);
     assert.equal(ready.readiness.preflightProviderExecutionsStarted, false);
     assert.equal(ready.acceptance.passed, false);
     assert.equal(ready.acceptance.required.readiness.status, 'verified');
@@ -4736,6 +4827,7 @@ const selfTest = async () => {
   assert.deepEqual(Object.keys(plan.runs), ['E1', 'E2', 'E3', 'P1', 'C1']);
   assert.deepEqual(plan.requiredReportKeys, [...REQUIRED_REPORT_KEYS]);
   assert.equal(plan.safety.importsAdapterModules, false);
+  assert.equal(plan.safety.hostLoaderPreflightUsesInjectedProbes, true);
   assert.equal(plan.safety.importsCoordinatorOnlyForShutdown, true);
   assert.deepEqual(plan.factoryAliases, OFFICIAL_ADAPTER_FACTORY);
   assert.deepEqual(
