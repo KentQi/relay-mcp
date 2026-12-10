@@ -84,7 +84,10 @@ const mode = process.argv[2];
 if (mode === 'oversize') {
   process.stdout.write('x'.repeat(4096) + '\\n');
 }
-if (mode === 'stubborn') process.on('SIGTERM', () => {});
+if (mode === 'stubborn') {
+  process.on('SIGTERM', () => {});
+  setInterval(() => {}, 1000);
+}
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
