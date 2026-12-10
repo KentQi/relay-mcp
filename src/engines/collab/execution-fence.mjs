@@ -7,6 +7,10 @@ import { normalizeCollabRequest } from './contract.mjs';
 
 const execFileAsync = promisify(execFile);
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
+const TRUSTED_FENCE_BRAND = Symbol('relay.collab.executionFence');
+
+export const isTrustedCollabExecutionFence = (value) =>
+  value?.[TRUSTED_FENCE_BRAND] === true;
 
 const failure = (status, code, message, details = null) => ({
   ok: false,
@@ -301,5 +305,9 @@ export const createCollabExecutionFence = async ({
       };
     },
   };
+  Object.defineProperty(fence, TRUSTED_FENCE_BRAND, {
+    value: true,
+    enumerable: false,
+  });
   return success('ready', { fence });
 };

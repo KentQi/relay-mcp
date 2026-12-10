@@ -1,16 +1,22 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, realpath, stat } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import {
+  COLLAB_MODES,
   COLLAB_ERROR_CODES,
   collabConstraintsDigest,
   validateCollabRequest,
 } from './contract.mjs';
+import { isTrustedCollabExecutionFence } from './execution-fence.mjs';
 import {
   assertNoSymlinkComponents,
   assertNotSymlinkFile,
   findSensitivePaths,
 } from '../../util.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const ACTION_KINDS = Object.freeze([
   'file_write',
@@ -362,12 +368,248 @@ const validatedWrite = async ({
   });
 };
 
+const contentDigest = (bytes) =>
+  `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+
+const normalizeFileContent = (value) => {
+  if (typeof value === 'string') return Buffer.from(value);
+  if (Buffer.isBuffer(value)) return Buffer.from(value);
+  if (value instanceof Uint8Array) return Buffer.from(value);
+  return null;
+};
+
+const prepareFencedFileWrite = async ({ startGrant, approval, binding, content }) => {
+  const fence = binding.executionFence;
+  const trustedFence = isTrustedCollabExecutionFence(fence)
+    && fence.verified === true
+    && fence.backend === 'sandbox-exec'
+    && fence.network === false
+    && fence.networkPolicy === 'denied'
+    && typeof fence.workspaceRoot === 'string'
+    && typeof fence.wrapInvocation === 'function'
+    && Array.isArray(fence.writeScope);
+  const bytes = normalizeFileContent(content);
+  if (!bytes) {
+    return failure(
+      'invalid_request',
+      'invalid_request',
+      'file_write execution requires string or byte content',
+    );
+  }
+  const expectedDigest = normalizeDigest(approval.action.contentSha256);
+  if (!expectedDigest) {
+    return failure(
+      'paused',
+      'content_digest_required',
+      'file_write approval must bind contentSha256 before execution',
+    );
+  }
+  const actualDigest = contentDigest(bytes);
+  if (actualDigest !== expectedDigest) {
+    return failure(
+      'paused',
+      'content_hash_mismatch',
+      'file_write content does not match the approved contentSha256',
+      { expected: expectedDigest, actual: actualDigest },
+    );
+  }
+  const participant = startGrantParticipantFor(approval, startGrant);
+  if (!participant) {
+    return failure('paused', 'binding_changed', 'participant is no longer bound to the approval');
+  }
+  let fenceRoot = null;
+  if (trustedFence) {
+    if (
+      fence.userId !== approval.userId
+      || fence.grantVersion !== approval.grantVersion
+      || collabConstraintsDigest(fence.writeScope) !== collabConstraintsDigest(approval.writeScope)
+    ) {
+      return failure(
+        'paused',
+        'binding_changed',
+        'execution fence identity or writeScope changed after approval',
+      );
+    }
+    try {
+      fenceRoot = await realpath(fence.workspaceRoot);
+      const rootStat = await lstat(fenceRoot);
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+        throw new Error('execution fence root is not a real directory');
+      }
+    } catch (error) {
+      return failure(
+        'capability_unavailable',
+        'execution_fence_required',
+        `trusted execution fence is unavailable: ${error?.message || error}`,
+      );
+    }
+  }
+  const scope = await validatedWrite({
+    repositoryRoot: fenceRoot || startGrant.controlRoot,
+    adapterId: approval.adapterId,
+    participantId: approval.participantId,
+    role: participant.role || 'worker',
+    participantWriteScope: participant.writeScope || [],
+    nodeWriteScope: approval.writeScope,
+    path: approval.action.path,
+  });
+  if (!scope.ok) return scope;
+  if (!trustedFence) {
+    return failure(
+      'capability_unavailable',
+      'execution_fence_required',
+      'file_write requires a trusted, verified, current execution fence',
+    );
+  }
+  const parent = await lstat(path.dirname(scope.absolute)).catch(() => null);
+  if (!parent?.isDirectory() || parent.isSymbolicLink()) {
+    return failure(
+      'paused',
+      'parent_not_materialized',
+      'file_write parent directory must already exist and be a real directory',
+    );
+  }
+  return success('ready', {
+    fence,
+    fenceRoot,
+    bytes,
+    expectedDigest,
+    normalizedPath: scope.normalizedPath,
+    absolute: scope.absolute,
+  });
+};
+
+const startGrantParticipantFor = (approval, startGrant) => {
+  const participants = startGrant?.constraints?.participants;
+  if (!Array.isArray(participants)) return null;
+  return participants.find((participant) =>
+    participant?.participantId === approval.participantId
+    && participant?.adapterId === approval.adapterId) || null;
+};
+
+const FILE_WRITE_SCRIPT = [
+  "const fs = require('node:fs');",
+  "const path = require('node:path');",
+  "const crypto = require('node:crypto');",
+  'const root = fs.realpathSync(process.cwd());',
+  'const target = path.resolve(root, ...process.argv[1].split("/"));',
+  'const rel = path.relative(root, target);',
+  'if (!rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) process.exit(41);',
+  'const bytes = Buffer.from(process.argv[2], "base64");',
+  "fs.writeFileSync(target, bytes, { flag: 'w' });",
+  'const written = fs.readFileSync(target);',
+  'const digest = "sha256:" + crypto.createHash("sha256").update(written).digest("hex");',
+  'if (digest !== process.argv[3]) process.exit(42);',
+  'process.stdout.write(JSON.stringify({ sha256: digest, bytes: written.length }));',
+].join('');
+
+const executeFencedFileWrite = async ({ startGrant, approval, binding, execute, content }) => {
+  const prepared = await prepareFencedFileWrite({
+    startGrant,
+    approval,
+    binding,
+    content,
+  });
+  if (!prepared.ok) return prepared;
+  if (typeof execute === 'function') {
+    return failure(
+      'invalid_request',
+      'external_callback_forbidden',
+      'file_write execution is owned by Relay and rejects external callbacks',
+    );
+  }
+  approval.usedAt = new Date().toISOString();
+  approval.status = 'consumed';
+  const wrapped = prepared.fence.wrapInvocation({
+    binary: process.execPath,
+    args: [
+      '-e',
+      FILE_WRITE_SCRIPT,
+      prepared.normalizedPath,
+      prepared.bytes.toString('base64'),
+      prepared.expectedDigest,
+    ],
+    cwd: prepared.fenceRoot,
+  });
+  const env = {
+    PATH: process.env.PATH || '/usr/bin:/bin',
+    TMPDIR: prepared.fence.env?.TMPDIR || prepared.fence.tempRoot || '/tmp',
+  };
+  let processResult = null;
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      wrapped.binary,
+      wrapped.args,
+      {
+        cwd: prepared.fenceRoot,
+        env,
+        encoding: 'utf8',
+        timeout: 15_000,
+        maxBuffer: 1024 * 1024,
+      },
+    );
+    processResult = { exitCode: 0, stdout, stderr };
+  } catch (error) {
+    processResult = {
+      exitCode: Number.isInteger(error?.code) ? error.code : null,
+      stdout: String(error?.stdout || ''),
+      stderr: String(error?.stderr || error?.message || error),
+    };
+  }
+  const observed = await (async () => {
+    try {
+      const targetStat = await lstat(prepared.absolute);
+      if (!targetStat.isFile() || targetStat.isSymbolicLink()) return null;
+      const bytes = await readFile(prepared.absolute);
+      return {
+        bytes: bytes.length,
+        sha256: contentDigest(bytes),
+      };
+    } catch {
+      return null;
+    }
+  })();
+  const evidence = {
+    path: prepared.normalizedPath,
+    expectedSha256: prepared.expectedDigest,
+    observed,
+    fence: {
+      backend: prepared.fence.backend,
+      workspaceRoot: prepared.fenceRoot,
+      writeScope: [...prepared.fence.writeScope],
+    },
+    termination: processResult,
+  };
+  if (
+    processResult.exitCode !== 0
+    || !observed
+    || observed.sha256 !== prepared.expectedDigest
+  ) {
+    return failure(
+      'effect_unknown',
+      'effect_unknown',
+      'fenced file write did not produce the approved, independently verified effect',
+      { approval: structuredClone(approval), evidence },
+    );
+  }
+  return success('executed', {
+    approval: structuredClone(approval),
+    result: {
+      sha256: observed.sha256,
+      bytes: observed.bytes,
+      evidence,
+    },
+  });
+};
+
 export const validateCollabWrite = (input = {}) =>
   validatedWrite(input);
 
 export const createApprovalStore = async ({
   adapterId,
   startGrant,
+  mode,
+  task,
   now = () => Date.now(),
 } = {}) => {
   if (!nonEmptyString(adapterId)) {
@@ -376,12 +618,16 @@ export const createApprovalStore = async ({
   if (!startGrant || typeof startGrant !== 'object') {
     return failure('unauthorized', 'unauthorized', 'user-bound startGrant is required');
   }
+  if (!COLLAB_MODES.includes(mode)) {
+    return failure('invalid_request', 'invalid_request', 'actual collaboration mode is required');
+  }
   const current = now();
   const grantReceipt = validateCollabRequest(
     {
       root: startGrant.controlRoot,
       action: 'start',
-      mode: 'result',
+      mode,
+      ...(task === undefined ? {} : { task }),
       constraints: startGrant.constraints,
       requestId: 'approval-store-start-grant',
     },
@@ -542,7 +788,7 @@ export const createApprovalStore = async ({
     return success('authorized', { approval: structuredClone(approval) });
   };
 
-  const executeApproval = async ({ approvalId, binding = {}, execute } = {}) => {
+  const executeApproval = async ({ approvalId, binding = {}, execute, content } = {}) => {
     const approval = approvals.get(approvalId);
     if (!approval) {
       return failure('not_found', 'not_found', 'approval request was not found');
@@ -588,39 +834,13 @@ export const createApprovalStore = async ({
       if (policy.fileWrite !== true) {
         return failure('capability_unavailable', 'capability_unavailable', 'file writes are not enabled');
       }
-      const fence = binding.executionFence;
-      if (
-        fence
-        && (
-          fence.verified !== true
-          || typeof fence.workspaceRoot !== 'string'
-          || !Array.isArray(fence.writeScope)
-          || collabConstraintsDigest(fence.writeScope) !== collabConstraintsDigest(approval.writeScope)
-        )
-      ) {
-        return failure(
-          'capability_unavailable',
-          'capability_unavailable',
-          'execution fence is not verified or does not match the approved writeScope',
-        );
-      }
-      const scope = await validatedWrite({
-        repositoryRoot: fence?.workspaceRoot || startGrant.controlRoot,
-        adapterId,
-        participantId: approval.participantId,
-        role: startGrant.constraints.participants.find(
-          (participant) => participant.participantId === approval.participantId,
-        )?.role || 'worker',
-        participantWriteScope: startGrant.constraints.participants.find(
-          (participant) => participant.participantId === approval.participantId,
-        )?.writeScope || [],
-        nodeWriteScope: approval.writeScope,
-        path: normalizedBinding.action.path,
+      return executeFencedFileWrite({
+        startGrant,
+        approval,
+        binding,
+        execute,
+        content,
       });
-      if (!scope.ok) {
-        approval.status = 'paused';
-        return scope;
-      }
     } else if (normalizedBinding.action.kind === 'network' && policy.network !== true) {
       return failure(
         'capability_unavailable',

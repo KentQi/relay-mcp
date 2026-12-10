@@ -28,7 +28,6 @@ import {
 } from '../src/engines/collab/permissions.mjs';
 import { createCollabWorktreeManager } from '../src/engines/collab/worktrees.mjs';
 import { createCollabExecutionFence } from '../src/engines/collab/execution-fence.mjs';
-import { createCliAdapter } from '../src/engines/collab/adapters/registry.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
 
 const sha256 = (value) =>
@@ -155,6 +154,8 @@ const binding = ({
 const makeStore = async (repo, {
   profile = 'synthetic',
   scope = ['src/a/**'],
+  mode = 'worktree',
+  task = 'T088',
   now = () => 1_900_000_000_000,
 } = {}) => {
   const grant = startGrant({
@@ -165,6 +166,8 @@ const makeStore = async (repo, {
   const created = await createApprovalStore({
     adapterId: profile,
     startGrant: grant,
+    mode,
+    task,
     now,
   });
   assert.equal(created.ok, true, created.message);
@@ -188,6 +191,7 @@ test('out_of_scope_write_pauses_before_effect', async () => {
       binding: binding({
         action: { kind: 'file_write', path: 'src/b/escape.txt', contentSha256: sha256('escape') },
       }),
+      content: 'escape',
       execute: async () => {
         effects += 1;
         writeFileSync(path.join(repo.root, 'src', 'b', 'escape.txt'), 'escape');
@@ -211,6 +215,7 @@ test('out_of_scope_write_pauses_before_effect', async () => {
       binding: binding({
         action: { kind: 'file_write', path: 'src/a/linked/escape.txt', contentSha256: sha256('link') },
       }),
+      content: 'link',
       execute: async () => {
         effects += 1;
       },
@@ -237,6 +242,7 @@ test('out_of_scope_write_pauses_before_effect', async () => {
     const hardlinkBlocked = await store.executeApproval({
       approvalId: hardlink.approval.approvalId,
       binding: binding({ action: hardlinkAction }),
+      content: 'outside-overwrite',
       execute: async () => {
         effects += 1;
       },
@@ -359,9 +365,10 @@ test('stale_approval_is_rejected_before_execution_and_is_once_only', async () =>
 
     now = 1_900_000_000_000;
     let effects = 0;
+    const freshAction = { kind: 'network', target: 'https://example.invalid', method: 'POST' };
     const fresh = await store.requestApproval(participantRequest({
       officialRequestId: 'official-fresh',
-      action,
+      action: freshAction,
     }));
     await store.authorizeApproval(userDecision({
       approvalId: fresh.approval.approvalId,
@@ -370,7 +377,7 @@ test('stale_approval_is_rejected_before_execution_and_is_once_only', async () =>
     }));
     const executed = await store.executeApproval({
       approvalId: fresh.approval.approvalId,
-      binding: binding({ action }),
+      binding: binding({ action: freshAction }),
       execute: async () => {
         effects += 1;
       },
@@ -380,7 +387,7 @@ test('stale_approval_is_rejected_before_execution_and_is_once_only', async () =>
     assert.equal(effects, 1);
     const reused = await store.executeApproval({
       approvalId: fresh.approval.approvalId,
-      binding: binding({ action }),
+      binding: binding({ action: freshAction }),
       execute: async () => {
         effects += 1;
       },
@@ -426,6 +433,7 @@ test('_approval_cannot_outlive_start_grant_or_use_wildcard_write_target', async 
     const blocked = await store.executeApproval({
       approvalId: wildcard.approval.approvalId,
       binding: binding({ action: wildcardAction }),
+      content: 'glob',
       execute: async () => {
         effects += 1;
       },
@@ -474,10 +482,44 @@ test('p0_profile_limits_fail_closed_until_official_transport_is_verified', async
   }
 });
 
-test('_approval_workspace_and_adapter_enforce_write_scope_before_effect', async () => {
-  if (!existsSync('/usr/bin/sandbox-exec')) {
-    return;
+test('approval_store_validates_start_grant_against_the_actual_run_mode', async () => {
+  const repo = createRepository();
+  const fixed = constraints('synthetic', ['src/a/**']);
+  fixed.allowedModes = ['worktree'];
+  const grant = {
+    userId: 'user-1',
+    initiatorId: 'initiator-1',
+    controlRoot: repo.root,
+    constraintsDigest: collabConstraintsDigest(fixed),
+    constraints: fixed,
+    expiresAt: 2_000_000_000_000,
+    generation: 1,
+  };
+  try {
+    const wrongMode = await createApprovalStore({
+      adapterId: 'synthetic',
+      mode: 'result',
+      startGrant: grant,
+      now: () => 1_900_000_000_000,
+    });
+    assert.equal(wrongMode.ok, false);
+    assert.equal(wrongMode.code, 'unsupported_mode');
+
+    const actualMode = await createApprovalStore({
+      adapterId: 'synthetic',
+      mode: 'worktree',
+      task: 'T088',
+      startGrant: grant,
+      now: () => 1_900_000_000_000,
+    });
+    assert.equal(actualMode.ok, true, actualMode.message);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
   }
+});
+
+test('file_write_requires_current_fence_and_exact_content_before_effect', async (t) => {
+  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const store = await makeStore(repo, { profile: 'synthetic' });
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
@@ -516,66 +558,74 @@ test('_approval_workspace_and_adapter_enforce_write_scope_before_effect', async 
       officialRequestId: 'official-sandbox',
     }));
     await store.authorizeApproval(userDecision({ approvalId: requested.approval.approvalId }));
-    const fixture = new URL('./fixtures/collab/fenced-writer.mjs', import.meta.url).pathname;
-    const fencedFixture = path.join(made.worktree.path, '.relay-test-fenced-writer.mjs');
-    writeFileSync(fencedFixture, readFileSync(fixture));
-    const adapter = createCliAdapter({
-      adapterId: 'synthetic',
-      binary: process.execPath,
-      version: 'fixture-1',
-      evidenceRef: 'fixture://fenced-writer',
-      profile: {
-        status: 'ready',
-        verified: true,
-        models: ['fixture-model'],
-        supportsEffort: true,
-        efforts: ['low'],
-      },
-      nativeResumeAvailable: true,
-      buildStartArgs({ session }) {
-        return [fencedFixture, outside, allowed, `uid=${process.getuid?.() ?? 'unknown'}`];
-      },
-      buildResumeArgs() {
-        return [fencedFixture, outside, allowed, `uid=${process.getuid?.() ?? 'unknown'}`];
+    let externalEffects = 0;
+    const unsignedBinding = binding({
+      runId: 'run-sandbox',
+      nodeId: 'node-sandbox',
+      turnId: 'turn-sandbox',
+      action,
+      writeScope: ['src/a/**'],
+    });
+    const noFence = await store.executeApproval({
+      approvalId: requested.approval.approvalId,
+      binding: unsignedBinding,
+      content: 'allowed\n',
+      execute: async () => {
+        externalEffects += 1;
+        writeFileSync(outside, 'unverified\n');
       },
     });
-    const executed = await store.executeApproval({
+    assert.equal(noFence.ok, false);
+    assert.equal(noFence.status, 'capability_unavailable');
+    assert.equal(noFence.code, 'execution_fence_required');
+    assert.equal(externalEffects, 0);
+    assert.equal(existsSync(outside), false);
+    assert.equal(existsSync(allowed), false);
+    assert.equal(store.getApproval(requested.approval.approvalId).status, 'authorized');
+
+    let callbackEffects = 0;
+    const callbackBlocked = await store.executeApproval({
       approvalId: requested.approval.approvalId,
       binding: {
-        ...binding({
-          runId: 'run-sandbox',
-          nodeId: 'node-sandbox',
-          turnId: 'turn-sandbox',
-          action,
-          writeScope: ['src/a/**'],
-        }),
+        ...unsignedBinding,
         executionFence: made.worktree.executionFence,
       },
+      content: 'allowed\n',
       execute: async () => {
-        const opened = await adapter.openSession({
-          cwd: made.worktree.path,
-          participantId: 'participant-a',
-          role: 'backend',
-          model: 'fixture-model',
-          effort: 'low',
-          writeScope: ['src/a/**'],
-          executionFence: made.worktree.executionFence,
-          userId: 'user-1',
-          grantVersion: 1,
-        });
-        assert.equal(opened.ok, true, opened.message);
-        return adapter.startTurn(opened.session, {
-          turnId: 'turn-sandbox',
-          messages: [{ messageId: 'msg-sandbox', body: 'write only within the node scope' }],
-          inputRefs: ['plan'],
-        });
+        callbackEffects += 1;
       },
     });
+    assert.equal(callbackBlocked.ok, false);
+    assert.equal(callbackBlocked.code, 'external_callback_forbidden');
+    assert.equal(callbackEffects, 0);
+    assert.equal(store.getApproval(requested.approval.approvalId).status, 'authorized');
+
+    const fencedBinding = {
+      ...unsignedBinding,
+      executionFence: made.worktree.executionFence,
+    };
+    const changedContent = await store.executeApproval({
+      approvalId: requested.approval.approvalId,
+      binding: fencedBinding,
+      content: 'different bytes\n',
+    });
+    assert.equal(changedContent.ok, false);
+    assert.equal(changedContent.status, 'paused');
+    assert.equal(changedContent.code, 'content_hash_mismatch');
+    assert.equal(existsSync(allowed), false);
+    assert.equal(store.getApproval(requested.approval.approvalId).status, 'authorized');
+
+    const executed = await store.executeApproval({
+      approvalId: requested.approval.approvalId,
+      binding: fencedBinding,
+      content: Buffer.from('allowed\n'),
+    });
     assert.equal(executed.ok, true, executed.message);
-    assert.equal(executed.result.ok, true, executed.result.message);
-    assert.equal(executed.result.status, 'completed');
+    assert.equal(executed.status, 'executed');
+    assert.equal(executed.result.sha256, sha256('allowed\n'));
     assert.equal(readFileSync(allowed, 'utf8'), 'allowed\n');
     assert.equal(existsSync(outside), false);
+    assert.equal(store.getApproval(requested.approval.approvalId).status, 'consumed');
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }
