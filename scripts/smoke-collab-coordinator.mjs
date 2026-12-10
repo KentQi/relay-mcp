@@ -1696,6 +1696,88 @@ test('close_waits_for_queued_scheduler_work_before_releasing_the_runtime_root', 
   }
 });
 
+test('completed_authorize_schedules_the_next_scheduler_iteration', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  let scheduledRunId = null;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const {
+      CollabStore,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    const runId = 'run-authorize-reschedule';
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        planRevision: 0,
+        constraints: {
+          version: 1,
+          participants: [{
+            participantId: 'worker-a',
+            adapterId: 'synthetic',
+            role: 'worker',
+            writeScope: [],
+          }],
+          allowedModes: ['result'],
+        },
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      sequence: 0,
+    });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [
+        {
+          id: 'user',
+          identity: { kind: 'user', id: 'user-1' },
+        },
+      ],
+      writerInventory: async () => [],
+    });
+    handle.scheduler.authorize = async (request) => ({
+      schemaVersion: 1,
+      ok: true,
+      action: 'authorize',
+      status: 'completed',
+      requestId: request.requestId,
+      details: { approvalId: request.approvalId },
+    });
+    handle.scheduler.run = async (requestedRunId) => {
+      scheduledRunId = requestedRunId;
+      return { status: 'active' };
+    };
+
+    const authorized = await handle.createBrokerClient('user').invoke({
+      root,
+      action: 'authorize',
+      runId,
+      approvalId: 'approval-current',
+      decision: 'allow',
+      requestId: 'authorize-triggers-scheduler',
+    });
+    assert.equal(authorized.receipt.status, 'completed', JSON.stringify(authorized));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(scheduledRunId, runId);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('plan_replays_committed_receipt_before_mutable_revision_validation', async () => {
   const root = await makeRoot();
   let handle = null;
@@ -2337,6 +2419,10 @@ test('public_cancel_and_resume_route_through_the_same_scheduler_state_machine', 
     adapter.setStateProbe(() => ({
       status: 'terminated',
       callRef: 'call-synthetic-1',
+      termination: {
+        exited: true,
+        reason: 'fixture terminated',
+      },
     }));
     const resumed = await runCliCollab({
       root: await realpath(root),

@@ -584,7 +584,13 @@ test('unknown_side_effect_pauses_then_requires_termination_evidence_before_nativ
     assert.equal(stillUnknown.blocked.code, 'effect_unknown');
     assert.equal(adapter.calls, 1);
 
-    adapter.setStateProbe(() => ({ status: 'terminated' }));
+    adapter.setStateProbe(() => ({
+      status: 'terminated',
+      termination: {
+        exited: true,
+        reason: 'fixture terminated',
+      },
+    }));
     const resumed = await fixture.scheduler.resume(fixture.runId, {
       nodeId: 'n1',
       requestId: 'resume-terminated',
@@ -623,6 +629,95 @@ test('one_official_session_never_runs_two_turns_at_once', async () => {
     await fixture.scheduler.run(fixture.runId);
     assert.equal(adapter.maxActive, 1);
     assert.equal(adapter.calls, 2);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('permission_required_turn_is_included_in_cancel_termination', async () => {
+  let cancellationCalls = 0;
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => {
+      throw new Error('permission-paused turn must not redispatch during cancellation');
+    },
+  });
+  adapter.cancelTurn = async (turn) => {
+    cancellationCalls += 1;
+    return {
+      ok: true,
+      status: 'terminated',
+      turn,
+      termination: {
+        exited: true,
+        reason: 'permission host closed',
+      },
+    };
+  };
+  const fixture = await setupRun({
+    runId: 'run-cancel-permission-required',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    const turnId = 'turn-n1-permission-required';
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      const run = state.run;
+      const scheduler = run.scheduler;
+      const currentNode = run.nodes[0];
+      currentNode.status = 'permission_required';
+      currentNode.attempt = 1;
+      currentNode.wait = {
+        turnId,
+        attempt: 1,
+        waitingOn: ['user'],
+      };
+      run.turns.push({
+        turnId,
+        nodeId: currentNode.nodeId,
+        nodeRevision: currentNode.nodeRevision,
+        participantId: currentNode.participantId,
+        attempt: 1,
+        sessionKey: currentNode.participantId,
+        inputSnapshot: {
+          planRevision: run.planRevision,
+          messageIds: [],
+          dependencyVersions: [],
+        },
+        status: 'permission_required',
+        startedAt: new Date().toISOString(),
+      });
+      scheduler.executionSlots[currentNode.participantId] = turnId;
+      scheduler.blocked = {
+        code: 'permission_required',
+        message: 'exact user approval is required',
+        waitingOn: ['user'],
+        continueCondition: 'authorize or cancel',
+        since: new Date().toISOString(),
+      };
+      run.status = 'blocked';
+      run.blocked = structuredClone(scheduler.blocked);
+      return {
+        state,
+        events: [{ type: 'permission_required_fixture' }],
+      };
+    });
+
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-permission-required',
+    });
+    assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+    assert.equal(cancellationCalls, 1);
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    const turn = snapshot.run.turns.find((item) => item.turnId === turnId);
+    assert.equal(turn.status, 'cancelled', JSON.stringify(turn));
+    assert.equal(turn.terminationEvidence.status, 'terminated');
+    assert.equal(turn.terminationEvidence.termination.exited, true);
+    assert.equal(
+      snapshot.run.scheduler.executionSlots.a,
+      undefined,
+    );
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
@@ -947,7 +1042,14 @@ test('post_adapter_persistence_failure_is_recorded_as_effect_unknown_with_call_r
     assert.match(turn.unknownReason, /ledger|boundary|persist/i);
     assert.equal(paused.run.results.length, 0);
 
-    adapter.setStateProbe(() => ({ status: 'terminated', callRef: 'call-a-1' }));
+    adapter.setStateProbe(() => ({
+      status: 'terminated',
+      callRef: 'call-a-1',
+      termination: {
+        exited: true,
+        reason: 'fixture terminated',
+      },
+    }));
     const resumed = await fixture.scheduler.resume(fixture.runId, {
       nodeId: 'n1',
       requestId: 'resume-after-persistence-failure',
@@ -1349,7 +1451,14 @@ test('rebuild_mode_history_owner_and_actual_dispatch_mode_are_persisted', async 
   });
   try {
     await fixture.scheduler.run(fixture.runId);
-    adapter.setStateProbe(() => ({ status: 'terminated', callRef: 'call-a-1' }));
+    adapter.setStateProbe(() => ({
+      status: 'terminated',
+      callRef: 'call-a-1',
+      termination: {
+        exited: true,
+        reason: 'fixture terminated',
+      },
+    }));
     const resumed = await fixture.scheduler.resume(fixture.runId, {
       nodeId: 'n1',
       requestId: 'resume-with-rebuild',
@@ -1438,7 +1547,14 @@ test('new_scheduler_process_pauses_orphaned_active_dispatch_before_redispatch', 
     assert.equal(orphan.status, 'effect_unknown');
     assert.equal(orphan.callRef, 'call-orphaned');
 
-    adapter.setStateProbe(() => ({ status: 'terminated', callRef: 'call-orphaned' }));
+    adapter.setStateProbe(() => ({
+      status: 'terminated',
+      callRef: 'call-orphaned',
+      termination: {
+        exited: true,
+        reason: 'fixture terminated',
+      },
+    }));
     const resumed = await nextProcess.resume(fixture.runId, {
       nodeId: 'n1',
       requestId: 'resume-orphaned-active',
