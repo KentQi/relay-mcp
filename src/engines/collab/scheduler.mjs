@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   COLLAB_ERROR_CODES,
   COLLAB_STATUSES,
+  collabRequestDigest,
   makeCollabReceipt,
   validateCollabRequest,
 } from './contract.mjs';
@@ -128,8 +129,7 @@ const contextFor = (state, identity) => ({
   now: Date.now(),
 });
 
-const requestDigest = (request) =>
-  structuralJson(request);
+const requestDigest = collabRequestDigest;
 
 const messageForParticipant = (run, participantId) =>
   (run.messages || []).filter((message) => (
