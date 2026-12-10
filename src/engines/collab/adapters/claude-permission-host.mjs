@@ -2,24 +2,33 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ADAPTER_OPERATIONS,
   collabConstraintsDigest,
   normalizeAdapterCapability,
 } from '../contract.mjs';
-import { minimalAdapterEnvironment } from './registry.mjs';
+import {
+  createPermissionBroker,
+  runPermissionMcpBroker,
+} from './claude-permission-broker.mjs';
+import {
+  minimalAdapterEnvironment,
+  resolveAdapterBinary,
+} from './registry.mjs';
 
-export const CLAUDE_PERMISSION_HOST_DEFAULT_BINARY = '/Users/kent/.local/bin/claude';
-export const CLAUDE_PERMISSION_HOST_DEFAULT_TOOL = 'mcp__fixture__decide';
-export const CLAUDE_PERMISSION_HOST_SERVER_NAME = 'fixture';
+export const CLAUDE_PERMISSION_HOST_DEFAULT_BINARY = 'claude';
+export const CLAUDE_PERMISSION_HOST_DEFAULT_TOOL = 'mcp__relay_permission__decide';
+export const CLAUDE_PERMISSION_HOST_SERVER_NAME = 'relay_permission';
 export const CLAUDE_PERMISSION_HOST_TOOL_NAME = 'decide';
+export const CLAUDE_PERMISSION_HOST_STDOUT_LIMIT_BYTES = 4 * 1024 * 1024;
+export const CLAUDE_PERMISSION_HOST_STDERR_LIMIT_BYTES = 1024 * 1024;
 
 const MODULE_PATH = fileURLToPath(import.meta.url);
 const SESSION_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const CLAUDE_VERSION_RE = /\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/;
+const MCP_COMPONENT_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
 const safeMessage = (error) => error?.message || String(error);
 const clone = (value) => structuredClone(value);
@@ -41,8 +50,18 @@ const failure = (status, code, message, details = null, extra = {}) =>
     result: { code, message, details },
   });
 
-const success = (status, { result = null, session = null, turn = null } = {}) =>
-  receipt({ ok: true, status, result, session, turn });
+const success = (
+  status,
+  {
+    result = null,
+    session = null,
+    turn = null,
+    termination,
+  } = {},
+) => ({
+  ...receipt({ ok: true, status, result, session, turn }),
+  ...(termination !== undefined ? { termination } : {}),
+});
 
 const nonEmptyString = (value) =>
   typeof value === 'string' && value.trim() !== '';
@@ -77,6 +96,32 @@ const validateProfile = (profile) => {
   }
   if (!Array.isArray(profile.models) || profile.models.length === 0) {
     return { ok: false, message: 'Claude profile requires the measured model enum' };
+  }
+  if (
+    profile.models.some((model) => !nonEmptyString(model))
+    || new Set(profile.models).size !== profile.models.length
+  ) {
+    return { ok: false, message: 'Claude profile models must be unique non-empty strings' };
+  }
+  if (
+    profile.supportsEffort !== undefined
+    && typeof profile.supportsEffort !== 'boolean'
+  ) {
+    return { ok: false, message: 'Claude profile supportsEffort must be boolean' };
+  }
+  if (
+    profile.supportsEffort === true
+    && (
+      !Array.isArray(profile.efforts)
+      || profile.efforts.length === 0
+      || profile.efforts.some((effort) => !nonEmptyString(effort))
+      || new Set(profile.efforts).size !== profile.efforts.length
+    )
+  ) {
+    return {
+      ok: false,
+      message: 'Claude profile requires a unique non-empty measured efforts list',
+    };
   }
   const tools = normalizeTools(profile.allowedTools);
   if (!tools) {
@@ -120,6 +165,7 @@ const resultFromEvents = (events) => {
         details: null,
       },
       termination: null,
+      stopReason: null,
     };
   }
   let summary = final.result;
@@ -141,13 +187,18 @@ const resultFromEvents = (events) => {
       raw: clone(final),
     },
     termination: final,
+    stopReason:
+      final.stop_reason
+      || final.stopReason
+      || final.subtype
+      || null,
   };
 };
 
 const promptForTurn = (session, input) => {
   const envelope = {
     runId: input.runId,
-    turnId: input.turnId,
+    turnId: input.turnId || input.turn?.turnId || null,
     participantId: session.participantId,
     role: session.role,
     inputRefs: Array.isArray(input.inputRefs) ? input.inputRefs : [],
@@ -166,6 +217,8 @@ const createPermissionConfig = ({
   mcpServerName,
   socketPath,
   brokerToken,
+  identity,
+  timeoutMs,
 }) => ({
   mcpServers: {
     [mcpServerName]: {
@@ -176,7 +229,12 @@ const createPermissionConfig = ({
         RELAY_CLAUDE_PERMISSION_SOCKET: socketPath,
         RELAY_CLAUDE_PERMISSION_TOKEN: brokerToken,
         RELAY_CLAUDE_PERMISSION_SERVER: mcpServerName,
-        RELAY_CLAUDE_PERMISSION_TOOL: CLAUDE_PERMISSION_HOST_TOOL_NAME,
+        RELAY_CLAUDE_PERMISSION_TOOL: identity.toolName,
+        RELAY_CLAUDE_PERMISSION_RUN: identity.runId,
+        RELAY_CLAUDE_PERMISSION_NODE: identity.nodeId,
+        RELAY_CLAUDE_PERMISSION_SESSION: identity.sessionId,
+        RELAY_CLAUDE_PERMISSION_TURN: identity.turnId,
+        RELAY_CLAUDE_PERMISSION_TIMEOUT_MS: String(timeoutMs),
       },
     },
   },
@@ -233,110 +291,360 @@ const mcpToolResult = (value) => ({
 const permissionDigest = ({ toolName, input }) =>
   collabConstraintsDigest({ tool_name: toolName, input });
 
-const defaultRunCommand = async ({
+const parseClaudeVersion = (value) =>
+  String(value || '').match(CLAUDE_VERSION_RE)?.[1] || null;
+
+export const defaultRunCommand = async ({
   binary,
   args,
   cwd,
   env,
   signal,
+  onSpawn = null,
+  terminationGraceMs = 1000,
+  timeoutMs = 600_000,
+  stdoutLimitBytes = CLAUDE_PERMISSION_HOST_STDOUT_LIMIT_BYTES,
+  stderrLimitBytes = CLAUDE_PERMISSION_HOST_STDERR_LIMIT_BYTES,
 }) =>
   new Promise((resolve) => {
-    const child = spawn(binary, args, {
-      cwd,
-      env,
-      shell: false,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: process.platform !== 'win32',
-    });
+    let child;
+    try {
+      child = spawn(binary, args, {
+        cwd,
+        env,
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+      });
+    } catch (error) {
+      resolve({
+        exitCode: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        error: safeMessage(error),
+        termination: {
+          exited: false,
+          exitCode: null,
+          signal: null,
+          signals: [],
+          stopReason: null,
+        },
+      });
+      return;
+    }
     let stdout = '';
     let stderr = '';
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let settled = false;
-    let aborted = false;
+    let closed = false;
+    let terminationStarted = false;
+    let abortReason = null;
+    let spawnError = null;
+    let killTimer = null;
+    let timeoutTimer = null;
+    let errorFallbackTimer = null;
     const signals = [];
+    const stdoutCap = Number.isFinite(stdoutLimitBytes)
+      ? Math.max(0, Math.floor(stdoutLimitBytes))
+      : CLAUDE_PERMISSION_HOST_STDOUT_LIMIT_BYTES;
+    const stderrCap = Number.isFinite(stderrLimitBytes)
+      ? Math.max(0, Math.floor(stderrLimitBytes))
+      : CLAUDE_PERMISSION_HOST_STDERR_LIMIT_BYTES;
+
+    const cleanup = () => {
+      if (killTimer) clearTimeout(killTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (errorFallbackTimer) clearTimeout(errorFallbackTimer);
+      signal?.removeEventListener?.('abort', onAbort);
+    };
 
     const finish = (value) => {
       if (settled) return;
       settled = true;
+      cleanup();
       resolve({
         ...value,
         stdout,
         stderr,
+        stdoutTruncated,
+        stderrTruncated,
+        error: value.error || spawnError,
+        aborted: abortReason === 'aborted',
+        timedOut: abortReason === 'timeout',
         termination: {
-          exited: true,
+          pid: child.pid,
+          exited: closed && !spawnError,
           exitCode: value.exitCode ?? null,
           signal: value.signal ?? null,
-          signals,
+          signals: [...signals],
+          stopReason: abortReason || null,
+          closedAt: closed && !spawnError ? new Date().toISOString() : null,
         },
       });
     };
 
-    const terminate = () => {
-      if (aborted || settled) return;
-      aborted = true;
+    const signalGroup = (name) => {
       try {
         if (process.platform !== 'win32' && child.pid) {
-          process.kill(-child.pid, 'SIGTERM');
+          process.kill(-child.pid, name);
         } else {
-          child.kill('SIGTERM');
+          child.kill(name);
         }
-        signals.push('SIGTERM');
+        signals.push(name);
       } catch {
-        // The missing exit evidence is reported through the cancellation receipt.
+        try {
+          child.kill(name);
+          signals.push(name);
+        } catch {
+          // Missing close evidence keeps the cancellation result fail-closed.
+        }
       }
     };
 
+    const terminate = (reason = 'aborted') => {
+      if (settled || closed || terminationStarted) return false;
+      terminationStarted = true;
+      abortReason = reason;
+      signalGroup('SIGTERM');
+      const grace = Number.isFinite(terminationGraceMs)
+        ? Math.max(25, Math.min(terminationGraceMs, 10_000))
+        : 1000;
+      killTimer = setTimeout(() => {
+        if (!closed && !settled) signalGroup('SIGKILL');
+      }, grace);
+      return true;
+    };
+
+    const onAbort = () => terminate('aborted');
+    const append = (current, chunk, limit) => {
+      const next = current + chunk.toString('utf8');
+      if (Buffer.byteLength(next, 'utf8') <= limit) return next;
+      return Buffer.from(next, 'utf8').subarray(0, limit).toString('utf8');
+    };
+
     child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString('utf8');
+      if (stdoutTruncated) return;
+      const next = stdout + chunk.toString('utf8');
+      if (Buffer.byteLength(next, 'utf8') > stdoutCap) {
+        stdout = append(stdout, chunk, stdoutCap);
+        stdoutTruncated = true;
+      } else {
+        stdout = next;
+      }
     });
     child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString('utf8');
+      if (stderrTruncated) return;
+      const next = stderr + chunk.toString('utf8');
+      if (Buffer.byteLength(next, 'utf8') > stderrCap) {
+        stderr = append(stderr, chunk, stderrCap);
+        stderrTruncated = true;
+      } else {
+        stderr = next;
+      }
     });
     child.on('error', (error) => {
-      finish({ exitCode: null, signal: null, aborted, error: safeMessage(error) });
+      spawnError = safeMessage(error);
+      if (!closed && !settled) {
+        errorFallbackTimer = setTimeout(() => {
+          finish({
+            exitCode: null,
+            signal: null,
+            aborted: abortReason === 'aborted',
+            error: spawnError,
+          });
+        }, 50);
+      }
     });
     child.on('close', (exitCode, signalName) => {
-      finish({ exitCode, signal: signalName, aborted });
+      closed = true;
+      finish({
+        exitCode: spawnError ? null : exitCode,
+        signal: spawnError ? null : signalName,
+        aborted: abortReason === 'aborted',
+      });
     });
-    if (signal?.aborted) terminate();
-    else signal?.addEventListener('abort', terminate, { once: true });
+    try {
+      onSpawn?.({
+        pid: child.pid,
+        terminate,
+        evidence: () => ({
+          pid: child.pid,
+          closed,
+          signals: [...signals],
+          stopReason: abortReason,
+        }),
+      });
+    } catch {
+      terminate('aborted');
+    }
+    if (signal?.aborted) terminate('aborted');
+    else signal?.addEventListener('abort', onAbort, { once: true });
+    const boundedTimeout = Number.isFinite(timeoutMs)
+      ? Math.max(100, timeoutMs)
+      : 600_000;
+    timeoutTimer = setTimeout(() => terminate('timeout'), boundedTimeout);
   });
 
 export const createClaudePermissionHostAdapter = (options = {}) => {
   const validated = validateProfile(options.profile);
   if (!validated.ok) throw new TypeError(validated.message);
   const profile = validated.profile;
-  const binary = String(options.binary || CLAUDE_PERMISSION_HOST_DEFAULT_BINARY);
+  const binary = resolveAdapterBinary({
+    binary: options.binary,
+    envKey: 'RELAY_CLAUDE_BIN',
+    command: CLAUDE_PERMISSION_HOST_DEFAULT_BINARY,
+  });
   const runCommand = options.runCommand || options.runTransport || defaultRunCommand;
   const mcpServerName = String(options.mcpServerName || CLAUDE_PERMISSION_HOST_SERVER_NAME);
   const permissionToolName = String(
     options.permissionToolName || CLAUDE_PERMISSION_HOST_TOOL_NAME,
   );
+  if (!MCP_COMPONENT_RE.test(mcpServerName) || mcpServerName.includes('__')) {
+    throw new TypeError('mcpServerName must be a safe MCP component');
+  }
+  if (!MCP_COMPONENT_RE.test(permissionToolName) || permissionToolName.includes('__')) {
+    throw new TypeError('permissionToolName must be a safe MCP component');
+  }
   const permissionTool = `mcp__${mcpServerName}__${permissionToolName}`;
   const denyMessage = String(options.denyMessage || 'Denied by Relay user');
   const permissionTtlMs = Number.isFinite(options.permissionTtlMs)
     ? Math.max(1000, Math.min(options.permissionTtlMs, 3_600_000))
     : 300_000;
-  const capabilityResult = normalizeAdapterCapability({
+  const terminationGraceMs = Number.isFinite(options.terminationGraceMs)
+    ? Math.max(25, Math.min(options.terminationGraceMs, 10_000))
+    : 1000;
+  const timeoutMs = Number.isFinite(options.timeoutMs)
+    ? Math.max(100, Math.min(options.timeoutMs, 24 * 60 * 60 * 1000))
+    : 30 * 60 * 1000;
+  const measuredCapability = (verified) => normalizeAdapterCapability({
     adapterId: 'claude-code-permission-host',
     version: profile.version,
-    verified: true,
+    verified,
     evidenceRef: profile.evidenceRef,
-    operations: ADAPTER_OPERATIONS.filter((operation) => operation !== 'cancelTurn'),
+    operations: [...ADAPTER_OPERATIONS],
     models: [...profile.models],
     supportsEffort: profile.supportsEffort === true,
     ...(profile.supportsEffort === true ? { efforts: [...profile.efforts] } : {}),
   });
-  if (!capabilityResult.ok) throw new TypeError('Claude permission host capability is invalid');
+  const initialCapability = measuredCapability(false);
+  if (!initialCapability.ok) {
+    throw new TypeError('Claude permission host capability is invalid');
+  }
+  let currentCapability = initialCapability.capability;
 
-  const sessions = new WeakSet();
+  const sessions = new Map();
   const pendingPermissions = new Map();
+  const turnRuntime = new Map();
+  const measurementFailure = () => (
+    currentCapability.verified === true
+      ? null
+      : failure(
+          'capability_unavailable',
+          'probe_required',
+          'Claude permission host requires a successful local measurement probe',
+        )
+  );
+
+  const sessionRecord = (session) => {
+    if (!session || typeof session !== 'object') return null;
+    const identity = session.sessionIdentity;
+    if (!nonEmptyString(identity)) return null;
+    const record = sessions.get(identity);
+    if (!record || record.session.adapterId !== adapter.adapterId) return null;
+    return record;
+  };
+
+  const sessionBindingMatches = (session, record) => {
+    const current = record.session;
+    for (const key of [
+      'runId',
+      'participantId',
+      'role',
+      'cwd',
+      'model',
+      'effort',
+      'userId',
+      'grantVersion',
+      'officialRef',
+    ]) {
+      if (session[key] !== current[key]) return false;
+    }
+    return (
+      session.adapterId === current.adapterId
+      && collabConstraintsDigest(session.writeScope)
+        === collabConstraintsDigest(current.writeScope)
+    );
+  };
+
+  const sessionRecordForTurn = (turn) => {
+    if (!turn || typeof turn !== 'object' || !nonEmptyString(turn.turnId)) {
+      return null;
+    }
+    return [...sessions.values()].find((record) => (
+      record.session.activeTurn?.turnId === turn.turnId
+      || record.session.turns?.some((item) => item.turnId === turn.turnId)
+    )) || null;
+  };
 
   const notifyTurn = (turn) => {
-    const waiters = turn.waiters.splice(0);
+    const runtime = turnRuntime.get(turn.turnId);
+    const waiters = runtime?.waiters?.splice(0) || [];
     for (const resolve of waiters) resolve();
   };
 
-  const finishTurn = (session, turn, response, error = null) => {
+  const resolvePermission = (
+    pending,
+    {
+      status,
+      decision,
+      message,
+    },
+  ) => {
+    if (!pending || pending.consumedAt) return false;
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+    const decidedAt = new Date().toISOString();
+    pending.consumedAt = decidedAt;
+    pending.request.status = status;
+    pending.request.decision = decision;
+    pending.request.decidedAt = decidedAt;
+    pending.turn.continuationRequestId = pending.request.permissionRequestId;
+    pending.turn.continuationDecision = decision;
+    pending.responseResolve(mcpToolResult(
+      decision === 'allow'
+        ? {
+            behavior: 'allow',
+            updatedInput: clone(pending.request.input),
+          }
+        : {
+            behavior: 'deny',
+            message,
+          },
+    ));
+    return true;
+  };
+
+  const resolvePendingForTurn = (turn, status, message) => {
+    for (const pending of pendingPermissions.values()) {
+      if (
+        pending.turn === turn
+        && pending.request.status === 'pending'
+      ) {
+        resolvePermission(pending, {
+          status,
+          decision: 'deny',
+          message,
+        });
+      }
+    }
+  };
+
+  const finishTurn = async (session, turn, response, error = null) => {
+    const runtime = turnRuntime.get(turn.turnId);
     turn.processDone = response?.termination || {
       exited:
         response?.exitCode !== undefined
@@ -344,71 +652,87 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         || response?.aborted === true,
       exitCode: response?.exitCode ?? null,
       signal: response?.signal ?? null,
+      stopReason: null,
     };
     try {
-      turn.events = parseJsonLines(response?.stdout);
-    } catch (parseError) {
-      turn.status = 'error';
-      turn.result = {
-        code: 'invalid_official_event',
-        message: safeMessage(parseError),
-        details: null,
-      };
-      turn.finished = true;
-      session.activeTurn = null;
-      session.turns.push(turn);
-      notifyTurn(turn);
-      return;
-    }
-
-    const init = turn.events.find(
-      (event) => event?.type === 'system' && nonEmptyString(event.session_id),
-    );
-    if (init) {
-      session.officialRef = init.session_id;
-      turn.sessionId = init.session_id;
-    }
-
-    if (turn.controller.signal.aborted || response?.aborted === true) {
-      turn.status = 'cancelled';
-      turn.result = {
-        termination: turn.processDone,
-        message: 'Claude turn was cancelled',
-      };
-      turn.finished = true;
-      session.activeTurn = null;
-      session.turns.push(turn);
-      notifyTurn(turn);
-      return;
-    }
-
-    const outcome = resultFromEvents(turn.events);
-    turn.result = outcome.result;
-    if (
-      error
-      || response?.exitCode !== 0
-      || !outcome.ok
-    ) {
-      turn.status = 'error';
-      if (error || response?.exitCode !== 0) {
+      try {
+        turn.events = parseJsonLines(response?.stdout);
+      } catch (parseError) {
+        turn.status = 'error';
         turn.result = {
-          code: 'turn_failed',
-          message: error ? safeMessage(error) : 'Claude exited without a successful turn result',
-          details: {
-            exitCode: response?.exitCode ?? null,
-            signal: response?.signal ?? null,
-            stderr: String(response?.stderr || '').slice(0, 2000),
-          },
+          code: 'invalid_official_event',
+          message: safeMessage(parseError),
+          details: null,
         };
+        return;
       }
-    } else {
-      turn.status = 'completed';
-      session.nativeEstablished = true;
+
+      const init = turn.events.find(
+        (event) => event?.type === 'system' && nonEmptyString(event.session_id),
+      );
+      if (init) {
+        session.officialRef = init.session_id;
+        turn.sessionId = init.session_id;
+      }
+
+      const outcome = resultFromEvents(turn.events);
+      turn.processDone.stopReason ||= outcome.stopReason;
+      if (
+        turn.cancellationRequested === true
+        || runtime?.controller?.signal.aborted
+        || response?.aborted === true
+      ) {
+        turn.status = 'cancelled';
+        turn.processDone.stopReason = 'cancelled';
+        turn.result = {
+          termination: turn.processDone,
+          stopReason: turn.processDone.stopReason || 'cancelled',
+          message: 'Claude turn was cancelled',
+        };
+        return;
+      }
+
+      turn.result = outcome.result;
+      if (
+        error
+        || response?.exitCode !== 0
+        || !outcome.ok
+      ) {
+        turn.status = 'error';
+        if (error || response?.exitCode !== 0) {
+          turn.result = {
+            code: 'turn_failed',
+            message: error ? safeMessage(error) : 'Claude exited without a successful turn result',
+            details: {
+              exitCode: response?.exitCode ?? null,
+              signal: response?.signal ?? null,
+              stderr: String(response?.stderr || '').slice(0, 2000),
+            },
+          };
+        }
+      } else {
+        turn.status = 'completed';
+        session.nativeEstablished = true;
+      }
+    } finally {
+      resolvePendingForTurn(
+        turn,
+        'denied',
+        turn.status === 'cancelled'
+          ? 'Denied because the Relay turn was cancelled'
+          : 'Denied because the Relay turn terminated',
+      );
+      await runtime?.broker?.close().catch(() => {});
+      turn.mcpClosed = true;
+      if (turn.continuationRequestId) {
+        turn.continuationTermination = clone(turn.processDone);
+      }
+      turn.finished = true;
+      session.activeTurn = null;
+      session.turns.push(turn);
+      notifyTurn(turn);
+      turnRuntime.delete(turn.turnId);
     }
-    turn.finished = true;
-    session.activeTurn = null;
-    session.turns.push(turn);
-    notifyTurn(turn);
   };
 
   const turnReceipt = (session, turn) => {
@@ -447,7 +771,9 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         });
       }
       if (turn.finished) return turnReceipt(session, turn);
-      await new Promise((resolve) => turn.waiters.push(resolve));
+      const runtime = turnRuntime.get(turn.turnId);
+      if (!runtime) return turnReceipt(session, turn);
+      await new Promise((resolve) => runtime.waiters.push(resolve));
     }
   };
 
@@ -475,10 +801,13 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     const capturedInput = clone(input);
     const permissionRequestId = randomUUID();
     const issuedAt = Date.now();
+    const officialRequestId = nonEmptyString(raw?.tool_use_id)
+      ? raw.tool_use_id
+      : permissionRequestId;
     const request = {
       type: 'permission_request',
       permissionRequestId,
-      officialRequestId: permissionRequestId,
+      officialRequestId,
       runId: session.runId,
       participantId: session.participantId,
       role: session.role,
@@ -497,13 +826,25 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     const response = new Promise((resolve) => {
       deferred.resolve = resolve;
     });
-    pendingPermissions.set(permissionRequestId, {
+    const pending = {
       request,
       responseResolve: deferred.resolve,
       session,
       turn,
       consumedAt: null,
-    });
+      timer: null,
+    };
+    pending.timer = setTimeout(() => {
+      if (resolvePermission(pending, {
+        status: 'expired',
+        decision: 'deny',
+        message: 'Denied because the Relay permission approval expired',
+      })) {
+        notifyTurn(turn);
+      }
+    }, permissionTtlMs);
+    pending.timer.unref?.();
+    pendingPermissions.set(permissionRequestId, pending);
     turn.permissionRequests.push(request);
     notifyTurn(turn);
     return response;
@@ -532,28 +873,113 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     binary,
 
     getCapability() {
-      return clone(capabilityResult.capability);
+      return clone(currentCapability);
     },
 
     async probe() {
-      return success('ready', { result: clone(capabilityResult.capability) });
+      const cwd = await realpath(
+        options.cwd || profile.workspaceRoot || process.cwd(),
+      ).catch(() => null);
+      if (!cwd) {
+        return failure(
+          'capability_unavailable',
+          'workspace_unavailable',
+          'Claude probe requires an existing working directory',
+        );
+      }
+      const env = minimalAdapterEnvironment(options.env);
+      const versionRun = await defaultRunCommand({
+        binary,
+        args: ['--version'],
+        cwd,
+        env,
+        timeoutMs: 5000,
+      });
+      const actualVersion = parseClaudeVersion(
+        `${versionRun.stdout}\n${versionRun.stderr}`,
+      );
+      const versionEvidence = {
+        source: 'claude --version',
+        expectedVersion: profile.version,
+        observedVersion: actualVersion,
+        matched: actualVersion === profile.version,
+      };
+      const providerConfiguration =
+        profile.provider ?? profile.authentication ?? null;
+      const provider = {
+        configured: providerConfiguration !== null,
+        configurationEvidenceRef:
+          nonEmptyString(providerConfiguration?.evidenceRef)
+            ? providerConfiguration.evidenceRef
+            : null,
+        status: 'not_tested',
+        started: false,
+        authenticated: null,
+        evidenceRef: null,
+      };
+      if (
+        versionRun.exitCode !== 0
+        || actualVersion === null
+        || actualVersion !== profile.version
+      ) {
+        currentCapability = measuredCapability(false).capability;
+        return failure(
+          'capability_unavailable',
+          'version_mismatch',
+          `Claude version mismatch: expected ${profile.version}, observed ${actualVersion || 'unavailable'}`,
+          {
+            exitCode: versionRun.exitCode,
+            signal: versionRun.signal,
+            stderr: String(versionRun.stderr || '').slice(0, 2000),
+            versionEvidence,
+            provider,
+          },
+        );
+      }
+      const verifiedCapability = measuredCapability(true);
+      currentCapability = verifiedCapability.capability;
+      return success('ready', {
+        result: {
+          capability: clone(currentCapability),
+          version: actualVersion,
+          versionEvidence,
+          versionOutput: versionRun.stdout.trim(),
+          versionTermination: clone(versionRun.termination || null),
+          provider,
+          permissionBridge: {
+            implemented: typeof createPermissionBroker === 'function',
+            protocol: 'mcp-stdio+unix-socket',
+            serverName: mcpServerName,
+            toolName: permissionTool,
+          },
+        },
+      });
     },
 
     async openSession(context = {}) {
+      const unmeasured = measurementFailure();
+      if (unmeasured) return unmeasured;
       if (!safeId(context.runId)) {
         return failure('invalid_request', 'invalid_request', 'openSession requires runId');
       }
-      if (!safeId(context.participantId) || !safeId(context.role)) {
+      const participant = context.participant || {};
+      const participantId = context.participantId || participant.participantId;
+      const role = context.role || participant.role;
+      if (!safeId(participantId) || !safeId(role)) {
         return failure(
           'invalid_request',
           'invalid_request',
           'openSession requires participantId and role',
         );
       }
-      if (!context.cwd) {
+      const fence = context.executionFence || options.executionFence;
+      const requestedCwd =
+        context.cwd
+        || context.workspaceRoot
+        || fence?.workspaceRoot;
+      if (!requestedCwd) {
         return failure('invalid_request', 'invalid_request', 'openSession requires cwd');
       }
-      const fence = context.executionFence;
       if (
         !fence
         || fence.verified !== true
@@ -566,9 +992,32 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           'a verified external execution guard is required',
         );
       }
+      const writeScope = context.writeScope ?? participant.writeScope;
+      const userId = context.userId ?? participant.userId ?? fence.userId ?? null;
+      const grantVersion =
+        context.grantVersion
+        ?? participant.grantVersion
+        ?? fence.grantVersion
+        ?? null;
+      const model = context.model ?? participant.model ?? null;
+      const effort = context.effort ?? participant.effort ?? null;
+      if (!safeId(userId)) {
+        return failure(
+          'unauthorized',
+          'user_identity_required',
+          'a verified execution guard must bind the managed user',
+        );
+      }
+      if (!Number.isInteger(grantVersion) || grantVersion < 0) {
+        return failure(
+          'capability_unavailable',
+          'grant_version_invalid',
+          'a verified execution guard must bind an integer grantVersion',
+        );
+      }
       if (
-        !Array.isArray(context.writeScope)
-        || collabConstraintsDigest(context.writeScope)
+        !Array.isArray(writeScope)
+        || collabConstraintsDigest(writeScope)
           !== collabConstraintsDigest(fence.writeScope)
       ) {
         return failure(
@@ -578,9 +1027,9 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         );
       }
       if (
-        context.userId !== undefined
+        userId !== null
         && fence.userId !== undefined
-        && context.userId !== fence.userId
+        && userId !== fence.userId
       ) {
         return failure(
           'user_constraint_violation',
@@ -589,9 +1038,9 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         );
       }
       if (
-        context.grantVersion !== undefined
+        grantVersion !== null
         && fence.grantVersion !== undefined
-        && context.grantVersion !== fence.grantVersion
+        && grantVersion !== fence.grantVersion
       ) {
         return failure(
           'paused',
@@ -599,7 +1048,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           'session grantVersion does not match the external execution guard',
         );
       }
-      const cwd = await realpath(context.cwd).catch(() => null);
+      const cwd = await realpath(requestedCwd).catch(() => null);
       const fenceRoot = await realpath(fence.workspaceRoot).catch(() => null);
       if (!cwd || cwd !== fenceRoot) {
         return failure(
@@ -608,7 +1057,10 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           'execution guard root must match the managed cwd',
         );
       }
-      const requestedSessionId = context.sessionId || randomUUID();
+      const requestedSessionId =
+        context.sessionId
+        || context.relaySessionId
+        || randomUUID();
       if (!SESSION_UUID_RE.test(requestedSessionId)) {
         return failure(
           'invalid_request',
@@ -617,27 +1069,41 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         );
       }
       if (
-        context.model
-        && !profile.models.includes(context.model)
+        model
+        && !profile.models.includes(model)
       ) {
         return failure(
           'capability_unavailable',
           'model_not_verified',
-          `model is not in the measured profile: ${context.model}`,
+          `model is not in the measured profile: ${model}`,
+        );
+      }
+      if (
+        effort
+        && (
+          profile.supportsEffort !== true
+          || !Array.isArray(profile.efforts)
+          || !profile.efforts.includes(effort)
+        )
+      ) {
+        return failure(
+          'capability_unavailable',
+          'effort_not_verified',
+          `effort is not in the measured profile: ${effort}`,
         );
       }
       const session = {
         adapterId: adapter.adapterId,
+        sessionIdentity: randomUUID(),
         runId: context.runId,
-        participantId: context.participantId,
-        role: context.role,
+        participantId,
+        role,
         cwd,
-        model: context.model || null,
-        effort: context.effort || null,
-        writeScope: [...(context.writeScope || [])],
-        executionFence: fence,
-        userId: context.userId || fence.userId || null,
-        grantVersion: context.grantVersion || fence.grantVersion || null,
+        model,
+        effort,
+        writeScope: [...writeScope],
+        userId,
+        grantVersion,
         officialSessionSeed: requestedSessionId,
         officialRef: requestedSessionId,
         nativeEstablished: false,
@@ -645,21 +1111,34 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         turns: [],
         closed: false,
       };
-      sessions.add(session);
+      sessions.set(session.sessionIdentity, {
+        session,
+        executionFence: fence,
+      });
       return success('ready', { session });
     },
 
-    async resumeSession(session, expected = {}) {
-      if (!sessions.has(session) || session.closed === true) {
+    async resumeSession(incomingSession, expected = {}) {
+      const unmeasured = measurementFailure();
+      if (unmeasured) return unmeasured;
+      const record = sessionRecord(incomingSession);
+      if (
+        !record
+        || record.session.closed === true
+        || !sessionBindingMatches(incomingSession, record)
+      ) {
         return failure('invalid_request', 'invalid_session', 'managed session is unavailable');
       }
+      const session = record.session;
       for (const key of [
         'runId',
         'participantId',
         'role',
         'model',
+        'effort',
         'userId',
         'grantVersion',
+        'officialRef',
       ]) {
         if (expected[key] !== undefined && expected[key] !== session[key]) {
           return failure(
@@ -696,32 +1175,103 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       });
     },
 
-    async startTurn(session, input = {}) {
-      if (!sessions.has(session) || session.closed === true) {
+    async startTurn(incomingSession, input = {}) {
+      const unmeasured = measurementFailure();
+      if (unmeasured) return unmeasured;
+      const record = sessionRecord(incomingSession);
+      if (
+        !record
+        || record.session.closed === true
+        || !sessionBindingMatches(incomingSession, record)
+      ) {
         return failure('invalid_request', 'invalid_session', 'managed session is unavailable');
       }
+      const session = record.session;
+      const fence = record.executionFence;
       if (session.activeTurn) {
         return failure('invalid_request', 'turn_in_progress', 'session already has an active turn');
       }
       if (!safeId(input.runId) || input.runId !== session.runId) {
         return failure('invalid_request', 'run_mismatch', 'turn runId does not match the session');
       }
-      if (!safeId(input.turnId)) {
+      const turnId = input.turnId || input.turn?.turnId;
+      if (!safeId(turnId)) {
         return failure('invalid_request', 'invalid_request', 'turn requires turnId');
+      }
+      const nodeId = input.node?.nodeId || input.nodeId;
+      if (!safeId(nodeId)) {
+        return failure('invalid_request', 'invalid_request', 'turn requires nodeId');
+      }
+      if (
+        input.node?.participantId !== undefined
+        && input.node.participantId !== session.participantId
+      ) {
+        return failure(
+          'invalid_request',
+          'participant_mismatch',
+          'turn participantId does not match the managed session',
+        );
+      }
+      if (
+        input.node?.role !== undefined
+        && input.node.role !== session.role
+      ) {
+        return failure(
+          'user_constraint_violation',
+          'role_mismatch',
+          'turn role does not match the managed session',
+        );
+      }
+      if (
+        input.node?.grantVersion !== undefined
+        && input.node.grantVersion !== session.grantVersion
+      ) {
+        return failure(
+          'paused',
+          'grant_version_changed',
+          'turn grantVersion changed after the session was opened',
+        );
+      }
+      if (
+        input.node?.writeScope !== undefined
+        && collabConstraintsDigest(input.node.writeScope)
+          !== collabConstraintsDigest(session.writeScope)
+      ) {
+        return failure(
+          'invalid_request',
+          'write_scope_changed',
+          'turn writeScope changed after the session was opened',
+        );
       }
       const settings = {
         disableAllHooks: true,
         permissions: { ask: [...profile.allowedTools] },
       };
       const brokerToken = randomBytes(32).toString('hex');
-      const socketPath = path.join(
-        os.tmpdir(),
-        `relay-claude-permission-${randomUUID()}.sock`,
-      );
+      let turn = null;
+      const permissionIdentity = {
+        serverName: mcpServerName,
+        toolName: permissionToolName,
+        runId: session.runId,
+        nodeId,
+        sessionId: session.officialRef,
+        turnId,
+        allowedTools: [...profile.allowedTools],
+      };
+      const broker = await createPermissionBroker({
+        identity: permissionIdentity,
+        token: brokerToken,
+        connectionTimeoutMs: permissionTtlMs + 5000,
+        onPermission: (request) => registerPermission(session, turn, request),
+      }).catch((error) => {
+        throw new Error(`failed to start Claude permission broker: ${safeMessage(error)}`);
+      });
       const mcpConfig = createPermissionConfig({
         mcpServerName,
-        socketPath,
+        socketPath: broker.socketPath,
         brokerToken,
+        identity: permissionIdentity,
+        timeoutMs: permissionTtlMs + 5000,
       });
       const built = buildArgs({
         session,
@@ -739,26 +1289,29 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         cwd: session.cwd,
         env,
       };
-      invocation = session.executionFence.wrapInvocation(invocation);
+      invocation = {
+        ...invocation,
+        ...fence.wrapInvocation(invocation),
+      };
+      invocation.argv ||= [invocation.binary, ...invocation.args];
       const controller = new AbortController();
       const auditArgv = invocation.argv.map((argument) => {
         if (argument === built.prompt) return '<relay-collab-prompt>';
         return String(argument).replaceAll(brokerToken, '[REDACTED]');
       });
-      const turn = {
+      turn = {
         adapterId: adapter.adapterId,
         runId: session.runId,
         sessionId: session.officialRef,
-        turnId: input.turnId,
+        turnId,
+        nodeId,
         status: 'running',
         events: [],
         result: null,
         permissionRequests: [],
         permissionDenials: [],
-        controller,
         processDone: null,
         finished: false,
-        waiters: [],
         audit: {
           argv: auditArgv,
           cwd: session.cwd,
@@ -768,13 +1321,27 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         },
       };
       session.activeTurn = turn;
-      Promise.resolve()
+      const runtime = {
+        broker,
+        session,
+        turn,
+        controller,
+        waiters: [],
+        processControl: null,
+        runPromise: null,
+      };
+      turnRuntime.set(turn.turnId, runtime);
+      const runPromise = Promise.resolve()
         .then(() => runCommand({
           ...invocation,
           input: null,
           signal: controller.signal,
-          permissionRequest: (request) => registerPermission(session, turn, request),
           audit: turn.audit,
+          terminationGraceMs,
+          timeoutMs,
+          onSpawn: (control) => {
+            runtime.processControl = control;
+          },
         }))
         .then(
           (response) => finishTurn(session, turn, response),
@@ -790,6 +1357,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
             error,
           ),
         );
+      runtime.runPromise = runPromise;
       return waitForTurnState(session, turn);
     },
 
@@ -821,24 +1389,6 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           'permission request did not originate from an active managed broker',
         );
       }
-      if (pending.consumedAt || pending.request.status !== 'pending') {
-        return failure(
-          'paused',
-          'approval_consumed',
-          'permission request was already answered',
-          null,
-          { session: pending.session, turn: pending.turn },
-        );
-      }
-      if (!pending.turn || pending.turn.finished) {
-        return failure(
-          'stale_turn',
-          'stale_turn',
-          'permission request belongs to a turn that is no longer active',
-          null,
-          { session: pending.session, turn: pending.turn },
-        );
-      }
       if (
         publicPermissionFingerprint(request)
           !== publicPermissionFingerprint(pending.request)
@@ -865,6 +1415,33 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           { session: pending.session, turn: pending.turn },
         );
       }
+      if (pending.request.status === 'expired') {
+        return failure(
+          'paused',
+          'approval_expired',
+          'permission request expired before the user decision',
+          null,
+          { session: pending.session, turn: pending.turn },
+        );
+      }
+      if (pending.consumedAt || pending.request.status !== 'pending') {
+        return failure(
+          'paused',
+          'approval_consumed',
+          'permission request was already answered',
+          null,
+          { session: pending.session, turn: pending.turn },
+        );
+      }
+      if (!pending.turn || pending.turn.finished) {
+        return failure(
+          'stale_turn',
+          'stale_turn',
+          'permission request belongs to a turn that is no longer active',
+          null,
+          { session: pending.session, turn: pending.turn },
+        );
+      }
       if (!['allow', 'deny'].includes(decision.decision)) {
         return failure(
           'invalid_request',
@@ -875,6 +1452,13 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         );
       }
       if (Date.now() >= pending.request.expiresAt) {
+        if (resolvePermission(pending, {
+          status: 'expired',
+          decision: 'deny',
+          message: 'Denied because the Relay permission approval expired',
+        })) {
+          notifyTurn(pending.turn);
+        }
         return failure(
           'paused',
           'approval_expired',
@@ -900,38 +1484,159 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         );
       }
 
-      const decidedAt = new Date().toISOString();
-      pending.consumedAt = decidedAt;
-      pending.request.status = decision.decision === 'allow' ? 'allowed' : 'denied';
-      pending.request.decidedAt = decidedAt;
-      pending.request.decision = decision.decision;
-      const toolDecision = decision.decision === 'allow'
-        ? { behavior: 'allow', updatedInput: clone(pending.request.input) }
-        : { behavior: 'deny', message: denyMessage };
-      pending.responseResolve(mcpToolResult(toolDecision));
+      if (!resolvePermission(pending, {
+        status: decision.decision === 'allow' ? 'allowed' : 'denied',
+        decision: decision.decision,
+        message: denyMessage,
+      })) {
+        return failure(
+          'paused',
+          'approval_consumed',
+          'permission request was already answered',
+          null,
+          { session: pending.session, turn: pending.turn },
+        );
+      }
       notifyTurn(pending.turn);
       return waitForTurnState(pending.session, pending.turn);
     },
 
-    async cancelTurn() {
-      return failure(
-        'effect_unknown',
-        'effect_unknown',
-        'turn cancellation is not implemented yet',
+    async cancelTurn(candidateTurn) {
+      if (!candidateTurn || candidateTurn.adapterId !== adapter.adapterId) {
+        return failure(
+          'invalid_request',
+          'invalid_request',
+          'turn belongs to another adapter',
+        );
+      }
+      const record = sessionRecordForTurn(candidateTurn);
+      if (!record) {
+        return failure(
+          'invalid_request',
+          'unknown_turn',
+          'turn is not bound to a managed Claude session',
+          null,
+          { turn: candidateTurn },
+        );
+      }
+      const session = record.session;
+      const turn = session.activeTurn?.turnId === candidateTurn.turnId
+        ? session.activeTurn
+        : session.turns.find((item) => item.turnId === candidateTurn.turnId);
+      if (
+        !turn
+        || turn.runId !== session.runId
+        || turn.nodeId !== (candidateTurn.nodeId ?? turn.nodeId)
+        || turn.sessionId !== (candidateTurn.sessionId ?? turn.sessionId)
+      ) {
+        return failure(
+          'invalid_request',
+          'turn_binding_mismatch',
+          'turn binding does not match the managed Claude session',
+          null,
+          { session, turn: turn || candidateTurn },
+        );
+      }
+      const runtime = turnRuntime.get(turn.turnId);
+      if (turn.finished === true && turn.processDone?.exited === true) {
+        return success('terminated', {
+          result: turn.result,
+          session,
+          turn,
+          termination: {
+            requested: false,
+            ...clone(turn.processDone),
+            mcpClosed: turn.mcpClosed === true,
+          },
+        });
+      }
+      if (!runtime || !runtime.processControl) {
+        return failure(
+          'effect_unknown',
+          'effect_unknown',
+          'turn has no live process evidence for cancellation',
+          null,
+          { session, turn },
+        );
+      }
+
+      turn.cancellationRequested = true;
+      resolvePendingForTurn(
+        turn,
+        'denied',
+        'Denied because the Relay turn was cancelled',
       );
+      notifyTurn(turn);
+      runtime.processControl.terminate('cancelled');
+      runtime.controller.abort();
+
+      let timedOut = false;
+      let timeout = null;
+      try {
+        await Promise.race([
+          runtime.runPromise.then(() => 'terminated').catch(() => 'failed'),
+          new Promise((resolve) => {
+            timeout = setTimeout(() => {
+              timedOut = true;
+              resolve('timeout');
+            }, terminationGraceMs + 3000);
+          }),
+        ]);
+      } finally {
+        if (timeout) clearTimeout(timeout);
+      }
+      await runtime.broker.close().catch(() => {});
+      const evidence = {
+        requested: true,
+        ...clone(turn.processDone || runtime.processControl.evidence()),
+        stopReason: 'cancelled',
+        mcpClosed: turn.mcpClosed === true,
+      };
+      if (
+        timedOut
+        || turn.finished !== true
+        || evidence.exited !== true
+      ) {
+        return failure(
+          'effect_unknown',
+          'effect_unknown',
+          'process termination was not observed within the bounded cancellation window',
+          evidence,
+          { session, turn },
+        );
+      }
+      return success('terminated', {
+        result: turn.result,
+        session,
+        turn,
+        termination: evidence,
+      });
     },
 
-    async closeSession(session) {
-      if (!sessions.has(session)) {
+    async closeSession(incomingSession) {
+      const record = sessionRecord(incomingSession);
+      if (!record || !sessionBindingMatches(incomingSession, record)) {
         return failure('invalid_request', 'invalid_session', 'managed session is unavailable');
       }
-      if (session.activeTurn?.controller) session.activeTurn.controller.abort();
+      const session = record.session;
+      let cancellation = null;
+      if (session.activeTurn) {
+        cancellation = await adapter.cancelTurn(session.activeTurn);
+        if (!cancellation.ok) {
+          return {
+            ...cancellation,
+            session,
+            turn: session.activeTurn,
+          };
+        }
+      }
       session.activeTurn = null;
       session.closed = true;
       return success('closed', {
         result: {
           officialRef: session.officialRef,
           persisted: Boolean(session.officialRef),
+          cancellation,
         },
         session,
       });
@@ -940,3 +1645,10 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
 
   return Object.freeze(adapter);
 };
+
+if (
+  process.argv[1] === MODULE_PATH
+  && process.argv.slice(2).includes('--mcp-broker')
+) {
+  await runPermissionMcpBroker();
+}
