@@ -1038,6 +1038,23 @@ test('user_order_override_is_rejected', async () => {
   assertRejected(receipt, 'user_constraint_violation');
 });
 
+test('node_assignment_preserves_title_and_acceptance_in_the_normalized_plan', async () => {
+  const { validateCollabRequest } = await loadCollab();
+  const args = planArgs();
+  args.nodes[1].title = 'Implement the backend handler';
+  args.nodes[1].acceptance = 'The handler returns the agreed response shape';
+
+  const receipt = validateCollabRequest(args, runContext());
+  assert.equal(receipt.status, 'validated', JSON.stringify(receipt));
+  assert.equal(receipt.details.request.nodes[1].title, args.nodes[1].title);
+  assert.equal(receipt.details.request.nodes[1].acceptance, args.nodes[1].acceptance);
+
+  args.nodes[1].acceptance = '   ';
+  assertRejected(validateCollabRequest(args, runContext()), 'invalid_request');
+  delete args.nodes[1].acceptance;
+  assertRejected(validateCollabRequest(args, runContext()), 'invalid_request');
+});
+
 test('user_order_is_satisfied_by_input_refs_hard_edges', async () => {
   const { validateCollabRequest } = await loadCollab();
   const args = planArgs();

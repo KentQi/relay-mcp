@@ -136,6 +136,8 @@ const NODE_FIELDS = new Set([
   'nodeRevision',
   'grantVersion',
   'role',
+  'title',
+  'acceptance',
   'dependsOn',
   'inputRefs',
   'writeScope',
@@ -405,9 +407,16 @@ const normalizeNode = (value, label) => {
     if (!read.ok) return read;
     node[key] = read.value;
   }
-  for (const key of ['role', 'model', 'effort']) {
+  for (const key of ['role', 'model', 'effort', 'title', 'acceptance']) {
     const error = assignString(node, value, key, label);
     if (error) return error;
+  }
+  if (Object.hasOwn(node, 'title') !== Object.hasOwn(node, 'acceptance')) {
+    return failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      `${label} must provide title and acceptance together`,
+      { path: label },
+    );
   }
   for (const key of ['dependsOn', 'inputRefs']) {
     const error = assignStringArray(node, value, key, label);
