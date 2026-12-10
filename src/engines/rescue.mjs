@@ -28,6 +28,7 @@ import {
 } from '../util.mjs';
 import { ensureGitignoreBaseline, readManifestConfig } from '../config.mjs';
 import { readWorktreeRegistryState, resolveRelayRoots } from './worktree.mjs';
+import { checkLegacyWriter } from './collab/store.mjs';
 import {
   MAX_RESCUE_DISCOVERY_CANDIDATES, MAX_RESCUE_SCAN_CANDIDATES, resolveAllProfiles, legacyProfileFor,
 } from './rescue-profiles.mjs';
@@ -2202,6 +2203,19 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
       '', '修复:保留该目录做取证;人工修复或删除损坏卡片后重新 capture。',
     ]);
   }
+  const rescueTask = String(state.task?.id || state.task || args.task || '').trim();
+  const collabGuard = await checkLegacyWriter({
+    controlRoot,
+    task: rescueTask,
+    operation: 'rescue_takeover',
+  });
+  if (!collabGuard.allowed) {
+    return fail('relay rescue — takeover', collabGuard.message, [
+      '',
+      `- runId: ${collabGuard.runId || '(未知)'}`,
+      '修复:由该协作 run 的接管路径处理,或在 run 结算后重试。',
+    ]);
+  }
   const t = await loadTranscript(controlRoot, state, ctxProfiles);
   if (!t.ok) return fail('relay rescue — takeover', t.why, ['', '修复:重新 capture;不要基于被改过的接力单接力。']);
 
@@ -2432,6 +2446,18 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
         return fail('relay rescue — takeover', `仓库写锁被 ${repoLock.holder} 持有,稍后重试。`);
       }
       try {
+        const collabGuardLocked = await checkLegacyWriter({
+          controlRoot,
+          task: newTask || rescueTask,
+          operation: 'rescue_takeover',
+        });
+        if (!collabGuardLocked.allowed) {
+          return fail('relay rescue — takeover', collabGuardLocked.message, [
+            '',
+            `- runId: ${collabGuardLocked.runId || '(未知)'}`,
+            '修复:由该协作 run 的接管路径处理,或在 run 结算后重试。',
+          ]);
+        }
         const fence = await repoLock.check();
         if (!fence.held) {
           return fail('relay rescue — takeover', `仓库写锁在移交期间被接管(${fence.warning || ''})。`);
@@ -2904,6 +2930,18 @@ const actReport = async ({ controlRoot, args }) => {
       '', '修复:保留该目录做取证;人工修复或删除损坏卡片后重新 capture。',
     ]);
   }
+  const collabGuard = await checkLegacyWriter({
+    controlRoot,
+    task: String(state.task?.id || state.task || '').trim(),
+    operation: 'rescue_report',
+  });
+  if (!collabGuard.allowed) {
+    return fail('relay rescue — report', collabGuard.message, [
+      '',
+      `- runId: ${collabGuard.runId || '(未知)'}`,
+      '修复:若该接力单已纳入协作 run,由协调器完成该交接。',
+    ]);
+  }
   // 幂等比较必须用「实际会落盘的规范化 summary」:旧实现拿原始 summary 与已脱敏/截断的
   // state.report.summary 比较,超长或含密钥的 summary 重试永远不相等,被误判成越权。
   const summary = String(args.summary ?? '').trim();
@@ -2956,6 +2994,12 @@ const actReport = async ({ controlRoot, args }) => {
       mode: 0o600,
       expectedHash: loaded.raw == null ? null : sha256Hex(loaded.raw),
       fencing: async () => {
+        const finalGuard = await checkLegacyWriter({
+          controlRoot,
+          task: String(state.task?.id || state.task || '').trim(),
+          operation: 'rescue_report',
+        });
+        if (!finalGuard.allowed) return { ok: false, warning: finalGuard.message };
         if (!heldToken) return { ok: true };
         const raw = await readFileSafe(lockPath, null);
         if (raw == null) return { ok: false, warning: '接力锁文件已不存在(可能已被接管或释放)' };
@@ -3041,6 +3085,18 @@ const actDrop = async ({ controlRoot, args }) => {
       '', '修复:确认没有 worker 在跑后人工检查该目录;drop 不会删除无法校验的卡(避免误删唯一现场)。',
     ]);
   }
+  const collabGuard = await checkLegacyWriter({
+    controlRoot,
+    task: String(state.task?.id || state.task || '').trim(),
+    operation: 'rescue_drop',
+  });
+  if (!collabGuard.allowed) {
+    return fail('relay rescue — drop', collabGuard.message, [
+      '',
+      `- runId: ${collabGuard.runId || '(未知)'}`,
+      '修复:先结算协作 run,再清理对应接力单。',
+    ]);
+  }
 
   // #14(审计):drop 会递归删除目录 + 删掉**唯一**指向现场的快照 ref,因此必须有持有者守卫与
   // 符号链接防线。旧实现两条都没有:正在接力中的卡会被删掉,接手者 report 时报「不存在」。
@@ -3109,6 +3165,18 @@ const actDrop = async ({ controlRoot, args }) => {
     // rm 会把删除作用到仓库外的子树。
     await assertNoSymlinkComponents(controlRoot, '.relay', '.relay 目录');
     await assertNoSymlinkComponents(controlRoot, RESCUE_REL, '接力单目录');
+    const finalCollabGuard = await checkLegacyWriter({
+      controlRoot,
+      task: String(state.task?.id || state.task || '').trim(),
+      operation: 'rescue_drop',
+    });
+    if (!finalCollabGuard.allowed) {
+      return fail('relay rescue — drop', finalCollabGuard.message, [
+        '',
+        `- runId: ${finalCollabGuard.runId || '(未知)'}`,
+        '修复:先结算协作 run,再清理对应接力单。',
+      ]);
+    }
     const finalFence = await dropLock.check();
     if (!finalFence.held) return fail('relay rescue — drop', `最终 fencing 失败:${finalFence.warning || '锁已被接管'}`);
     await rm(rescueDir(controlRoot, id), { recursive: true, force: true });
@@ -3143,6 +3211,21 @@ export const relayRescue = async (args = {}) => {
   const roots = await resolveRelayRoots(inputRoot);
   const controlRoot = roots.controlRoot;
   const executionRoot = roots.executionRoot;
+  if (['capture', 'checkpoint'].includes(action)) {
+    const collabGuard = await checkLegacyWriter({
+      controlRoot,
+      task: String(args.task || '').trim(),
+      operation: `rescue_${action}`,
+    });
+    if (!collabGuard.allowed) {
+      return fail(`relay rescue — ${action}`, collabGuard.message, [
+        '',
+        `- runId: ${collabGuard.runId || '(未知)'}`,
+        `- 绑定任务: ${collabGuard.task || args.task || '(根级 rescue 写入)'}`,
+        '修复:由该协作 run 的受管路径处理,或在 run 结算后重试。',
+      ]);
+    }
+  }
   const cfg = await readManifestConfig(controlRoot);
   // 来源格式描述符:内置参考描述 + 项目/用户自定义描述符(manifest.rescue.profiles)。
   // 核心不认识任何具体 harness;未声明 sources 时**不扫描任何目录**。

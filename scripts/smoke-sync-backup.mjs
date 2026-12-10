@@ -2,7 +2,7 @@
 // T032 冒烟:relay_sync/onboard 的漂移备份(*.relay-bak-*)不得被自动提交。
 // 红线:制造入口漂移 → relay_sync 重写并留下可恢复备份;备份不得出现在 git status / git add -A 暂存区;
 // 旧项目(基线缺该行)运行 relay_sync 后基线被幂等补齐;重复 sync 不产生多余备份;嵌套 .relay 备份同样忽略。
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -157,10 +157,7 @@ try {
     const dir = fresh('sync-missing-template');
     const engine = mkdtempSync(path.join(tmpdir(), 'relay-sync-engine-'));
     tmpDirs.push(engine);
-    mkdirSync(path.join(engine, 'src', 'engines'), { recursive: true });
-    cpSync(path.join(RELAY, 'src', 'util.mjs'), path.join(engine, 'src', 'util.mjs'));
-    cpSync(path.join(RELAY, 'src', 'config.mjs'), path.join(engine, 'src', 'config.mjs'));
-    cpSync(path.join(RELAY, 'src', 'engines', 'sync.mjs'), path.join(engine, 'src', 'engines', 'sync.mjs'));
+    cpSync(path.join(RELAY, 'src'), path.join(engine, 'src'), { recursive: true });
     cpSync(path.join(RELAY, 'templates'), path.join(engine, 'templates'), { recursive: true });
     rmSync(path.join(engine, 'templates', 'AGENTS.md.tpl'));
     const importUrl = pathToFileURL(path.join(engine, 'src', 'engines', 'sync.mjs')).href;

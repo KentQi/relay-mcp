@@ -27,6 +27,7 @@ import {
   listUnmergedTaskBranches, managedRecordBaseError, readWorktreeConfig, readWorktreeConfigRaw, readWorktreeRegistryState, registryRecoveryHint,
   resolveRelayRoots, rollbackTaskWorktree, touchWorktree, upsertWorktreeRecord,
 } from './worktree.mjs';
+import { checkLegacyWriter } from './collab/store.mjs';
 
 const SECTION_ORDER = ['进行中', '待办', '已完成'];
 
@@ -853,6 +854,20 @@ export const relayClaim = async (args = {}) => {
   if (hasControlChars(task)) return fail(controlCharError('task'));
   const roots = await resolveRelayRoots(args.root || process.cwd());
   const root = roots.controlRoot;
+  const collabGuard = await checkLegacyWriter({
+    controlRoot: root,
+    task,
+    operation: 'claim',
+  });
+  if (!collabGuard.allowed) {
+    return fail(`协作绑定阻止 legacy 认领:${collabGuard.message}`, [
+      '',
+      `- runId: ${collabGuard.runId || '(未知)'}`,
+      `- 绑定任务: ${collabGuard.task || task}`,
+      '',
+      '修复:由该协作 run 的受管执行路径继续处理,或在 run 结算后重试;不要删除 .relay/collab/bindings.json 绕过守卫。',
+    ]);
+  }
   // R-08:symlink 防线。TASKS.md/LOG.md/.relay 写成符号链接时,协议读写会被引到仓库外,
   // 认领/出场这类状态变更必须先 fail-closed。
   const protoSafety = await checkProtocolFilesSafe(root);
@@ -891,6 +906,18 @@ export const relayClaim = async (args = {}) => {
   try {
     const fence0 = await claimLock.check();
     if (!fence0.held) return fail(`仓库写锁在认领期间被接管(${fence0.warning || '锁已不属于当前会话'}),未做任何写入;请重试。`);
+    const collabGuardLocked = await checkLegacyWriter({
+      controlRoot: root,
+      task,
+      operation: 'claim',
+    });
+    if (!collabGuardLocked.allowed) {
+      return fail(`协作绑定在仓库锁内阻止 legacy 认领:${collabGuardLocked.message}`, [
+        '',
+        `- runId: ${collabGuardLocked.runId || '(未知)'}`,
+        '修复:由该协作 run 的受管执行路径继续处理,或在 run 结算后重试。',
+      ]);
+    }
     // T002:读一次原文并留哈希,写入前做内容 CAS(防人类手改 / 旧版本进程 / 接管窗口的丢更新)。
     const tasksRaw = await readText(join(root, 'TASKS.md'));
     const tasksHash = sha256Hex(tasksRaw == null ? '' : tasksRaw);
@@ -1272,6 +1299,29 @@ export const relaySessionEnd = async (args = {}) => {
       '修复:把其中一个任务作为 `done_task` 传入(`done_tasks` 只放**额外**任务),或改用单任务出场。');
     return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
   }
+  const collabGuardTasks = doneTaskIds.length ? doneTaskIds : [''];
+  for (const guardedTask of collabGuardTasks) {
+    const operation = doneTaskIds.length
+      ? (doneTaskIds.length > 1 ? 'batch_session_end' : 'session_end')
+      : 'maintenance';
+    const collabGuard = await checkLegacyWriter({
+      controlRoot: root,
+      task: guardedTask,
+      operation,
+    });
+    if (!collabGuard.allowed) {
+      out.push('## 协作绑定阻止 legacy 出场 — 未提交', '',
+        collabGuard.message,
+        '',
+        `- runId: ${collabGuard.runId || '(未知)'}`,
+        `- 绑定任务: ${collabGuard.task || guardedTask || '(根级维护)'}`,
+        `- operation: ${operation}`,
+        '',
+        '本次未更新 TASKS/LOG、未提交、未释放认领锁。',
+        '修复:由该协作 run 的受管出场流程处理,或在 run 结算后重试;不要删除绑定文件绕过守卫。');
+      return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+    }
+  }
   // 任务号必须真实存在于 TASKS:否则会写出一条「task=T### 完成」的幽灵完成条目,
   // 而 R9 只比对最新条目的任务号、看不见它,R7 反而把它计成一次完成。
   if (extraTasks.length) {
@@ -1566,6 +1616,26 @@ export const relaySessionEnd = async (args = {}) => {
     out.push('## 并发出场:被拒 — 未提交', '', `仓库写锁在出场前被接管(${fenceAtStart.warning || '锁已不属于当前会话'}),未做任何写入;请重试。`);
     await exitLock.release();
     return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+  }
+  for (const guardedTask of collabGuardTasks) {
+    const operation = doneTaskIds.length
+      ? (doneTaskIds.length > 1 ? 'batch_session_end' : 'session_end')
+      : 'maintenance';
+    const collabGuardLocked = await checkLegacyWriter({
+      controlRoot: root,
+      task: guardedTask,
+      operation,
+    });
+    if (!collabGuardLocked.allowed) {
+      out.push('## 协作绑定在仓库锁内阻止 legacy 出场 — 未提交', '',
+        collabGuardLocked.message,
+        '',
+        `- runId: ${collabGuardLocked.runId || '(未知)'}`,
+        `- operation: ${operation}`,
+        '',
+        '本次未更新 TASKS/LOG、未提交、未释放认领锁。');
+      return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+    }
   }
   // 锁内二次校验:done_tasks[] 的每一项都必须仍由当前 model 持有。
   for (const t of allDoneTasks) {
