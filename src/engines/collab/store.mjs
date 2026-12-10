@@ -479,21 +479,35 @@ const commandTokens = (command) => {
   return tokens;
 };
 
+const commandScriptPaths = (command) => {
+  const text = String(command || '');
+  const candidates = commandTokens(text)
+    .filter((token) => /(?:^|[\\/])src[\\/](?:index|cli)\.mjs$/.test(token));
+  for (const match of text.matchAll(/(?:^|[\\/])src[\\/](?:index|cli)\.mjs/g)) {
+    const end = match.index + match[0].length;
+    for (let start = 0; start < end; start += 1) {
+      if (start > 0 && !/[\s"'`]/.test(text[start - 1])) continue;
+      const candidate = text.slice(start, end);
+      if (path.isAbsolute(candidate)) candidates.push(candidate);
+    }
+  }
+  return candidates;
+};
+
 const writerScriptPaths = async (writer) => {
   const candidates = [];
   if (typeof writer.scriptPath === 'string' && writer.scriptPath) {
     candidates.push(writer.scriptPath);
   }
-  for (const token of commandTokens(writer.command)) {
-    if (/(?:^|[\\/])src[\\/](?:index|cli)\.mjs$/.test(token)) {
-      candidates.push(token);
-    }
-  }
+  candidates.push(...commandScriptPaths(writer.command));
   const cwd = typeof writer.cwd === 'string' && writer.cwd
     ? path.resolve(writer.cwd)
     : null;
   const usable = [];
+  const seen = new Set();
   for (const candidate of candidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
     if (path.isAbsolute(candidate)) {
       usable.push(candidate);
       continue;
