@@ -10,6 +10,10 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
+const childEnv = { ...process.env };
+// Relay runs this entrypoint with node --test. Each suite needs its own
+// test runner so the parent test context does not skip all of its files.
+delete childEnv.NODE_TEST_CONTEXT;
 
 if (argv.includes('--help') || argv.includes('-h')) {
   console.log([
@@ -35,7 +39,7 @@ const runNodeTest = (relativePath) => {
   const result = spawnSync(process.execPath, ['--test', relativePath], {
     cwd: ROOT,
     stdio: 'inherit',
-    env: process.env,
+    env: childEnv,
   });
   if (result.error) {
     console.error(`${relativePath}: ${result.error.message}`);
@@ -84,7 +88,7 @@ if (argv.includes('--real')) {
     const real = spawnSync(process.execPath, ['scripts/e2e-collab.mjs', '--real'], {
       cwd: ROOT,
       stdio: 'inherit',
-      env: process.env,
+      env: childEnv,
     });
     if (real.error) {
       console.error(`scripts/e2e-collab.mjs: ${real.error.message}`);
