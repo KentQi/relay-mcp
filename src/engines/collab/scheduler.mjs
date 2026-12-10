@@ -331,9 +331,10 @@ const authorizedInputsFor = (run, node, messages) => {
 
 const nodeComparable = (node) => ({
   participantId: node.participantId,
-  nodeRevision: node.nodeRevision,
   grantVersion: node.grantVersion,
   role: node.role || null,
+  title: node.title || null,
+  acceptance: node.acceptance || null,
   dependsOn: [...(node.dependsOn || [])].sort(),
   inputRefs: [...(node.inputRefs || [])].sort(),
   writeScope: [...(node.writeScope || [])].sort(),
@@ -459,7 +460,11 @@ export class CollabScheduler {
         const changed = new Set();
         for (const newNode of newNodes) {
           const oldNode = oldById.get(newNode.nodeId);
-          if (!oldNode || structuralJson(nodeComparable(oldNode)) !== structuralJson(nodeComparable(newNode))) {
+          if (
+            !oldNode
+            || newNode.nodeRevision > oldNode.nodeRevision
+            || structuralJson(nodeComparable(oldNode)) !== structuralJson(nodeComparable(newNode))
+          ) {
             changed.add(newNode.nodeId);
           }
         }
@@ -500,6 +505,10 @@ export class CollabScheduler {
           const invalidated = affected.has(newNode.nodeId);
           return {
             ...newNode,
+            nodeRevision: Math.max(
+              newNode.nodeRevision,
+              (oldNode?.nodeRevision || 0) + (invalidated ? 1 : 0),
+            ),
             status: invalidated || !oldNode ? 'pending' : (oldNode.status || 'pending'),
             attempt: invalidated || !oldNode ? 0 : (oldNode.attempt || 0),
             wait: invalidated || !oldNode ? null : (oldNode.wait || null),

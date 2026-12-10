@@ -451,7 +451,7 @@ test('revision_invalidates_downstream_results_and_candidates_but_preserves_unrel
   const fixture = await setupRun({
     participants,
     nodes: [
-      node('n1', 'a'),
+      node('n1', 'a', { title: 'Deliver upstream', acceptance: 'First acceptance' }),
       node('n2', 'b', { dependsOn: ['n1'], inputRefs: ['n1'] }),
       node('n3', 'c'),
     ],
@@ -481,7 +481,7 @@ test('revision_invalidates_downstream_results_and_candidates_but_preserves_unrel
       expectedPlanRevision: 1,
       participants,
       nodes: [
-        node('n1', 'a', { nodeRevision: 2 }),
+        node('n1', 'a', { title: 'Deliver upstream', acceptance: 'Revised acceptance' }),
         node('n2', 'b', { dependsOn: ['n1'], inputRefs: ['n1'] }),
         node('n3', 'c'),
       ],
@@ -508,6 +508,25 @@ test('revision_invalidates_downstream_results_and_candidates_but_preserves_unrel
       snapshot.run.nodes.find((item) => item.nodeId === 'n2').status,
       'pending',
     );
+    assert.deepEqual(
+      snapshot.run.nodes.map((item) => [item.nodeId, item.nodeRevision]),
+      [['n1', 2], ['n2', 2], ['n3', 1]],
+    );
+    const replan = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId: fixture.runId,
+      expectedPlanRevision: 2,
+      participants,
+      nodes: [
+        node('n1', 'a', { title: 'Deliver upstream', acceptance: 'Revised acceptance' }),
+        node('n2', 'b', { dependsOn: ['n1'], inputRefs: ['n1'] }),
+        node('n3', 'c'),
+      ],
+      requestId: 'revision-3-unchanged',
+    });
+    assert.equal(replan.status, 'completed', JSON.stringify(replan));
+    assert.deepEqual(replan.details.invalidatedNodes, []);
 
     const oldTurn = snapshot.run.turns.find((turn) => turn.nodeId === 'n1');
     const late = await fixture.scheduler.report({
