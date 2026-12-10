@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
+  chmodSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
@@ -25,6 +26,8 @@ import {
   validateCollabWrite,
 } from '../src/engines/collab/permissions.mjs';
 import { createCollabWorktreeManager } from '../src/engines/collab/worktrees.mjs';
+import { createCliAdapter } from '../src/engines/collab/adapters/registry.mjs';
+import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
 
 const sha256 = (value) =>
   `sha256:${createHash('sha256').update(value).digest('hex')}`;
@@ -460,6 +463,444 @@ test('p0_profile_limits_fail_closed_until_official_transport_is_verified', async
   }
 });
 
+test('_approval_workspace_and_adapter_enforce_write_scope_before_effect', async () => {
+  if (!existsSync('/usr/bin/sandbox-exec')) {
+    return;
+  }
+  const repo = createRepository();
+  const store = await makeStore(repo, { profile: 'synthetic' });
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const made = await manager.manager.createWriterWorktree({
+      runId: 'run-sandbox',
+      nodeId: 'node-sandbox',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+      inputRefs: ['plan'],
+      dependencies: ['plan'],
+      environment: { node: process.version, suite: 'sandbox' },
+      gitInputs: [],
+      userId: 'user-1',
+      grantVersion: 1,
+    });
+    assert.equal(made.ok, true, made.message);
+    assert.equal(made.worktree.executionFence.verified, true);
+    assert.equal(made.worktree.executionFence.userId, 'user-1');
+    assert.equal(made.worktree.executionFence.grantVersion, 1);
+    const allowed = path.join(made.worktree.path, 'src', 'a', 'fenced-ok.txt');
+    const outside = path.join(repo.root, 'outside-sandbox.txt');
+    const action = {
+      kind: 'file_write',
+      path: 'src/a/fenced-ok.txt',
+      contentSha256: sha256('allowed\n'),
+    };
+    const requested = await store.requestApproval(participantRequest({
+      runId: 'run-sandbox',
+      nodeId: 'node-sandbox',
+      turnId: 'turn-sandbox',
+      action,
+      writeScope: ['src/a/**'],
+      officialRequestId: 'official-sandbox',
+    }));
+    await store.authorizeApproval(userDecision({ approvalId: requested.approval.approvalId }));
+    const fixture = new URL('./fixtures/collab/fenced-writer.mjs', import.meta.url).pathname;
+    const adapter = createCliAdapter({
+      adapterId: 'synthetic',
+      binary: process.execPath,
+      version: 'fixture-1',
+      evidenceRef: 'fixture://fenced-writer',
+      profile: {
+        status: 'ready',
+        verified: true,
+        models: ['fixture-model'],
+        supportsEffort: true,
+        efforts: ['low'],
+      },
+      nativeResumeAvailable: true,
+      buildStartArgs({ session }) {
+        return [fixture, outside, allowed, `uid=${process.getuid?.() ?? 'unknown'}`];
+      },
+      buildResumeArgs() {
+        return [fixture, outside, allowed, `uid=${process.getuid?.() ?? 'unknown'}`];
+      },
+    });
+    const executed = await store.executeApproval({
+      approvalId: requested.approval.approvalId,
+      binding: {
+        ...binding({
+          runId: 'run-sandbox',
+          nodeId: 'node-sandbox',
+          turnId: 'turn-sandbox',
+          action,
+          writeScope: ['src/a/**'],
+        }),
+        executionFence: made.worktree.executionFence,
+      },
+      execute: async () => {
+        const opened = await adapter.openSession({
+          cwd: made.worktree.path,
+          participantId: 'participant-a',
+          role: 'backend',
+          model: 'fixture-model',
+          effort: 'low',
+          writeScope: ['src/a/**'],
+          executionFence: made.worktree.executionFence,
+          userId: 'user-1',
+          grantVersion: 1,
+        });
+        assert.equal(opened.ok, true, opened.message);
+        return adapter.startTurn(opened.session, {
+          turnId: 'turn-sandbox',
+          messages: [{ messageId: 'msg-sandbox', body: 'write only within the node scope' }],
+          inputRefs: ['plan'],
+        });
+      },
+    });
+    assert.equal(executed.ok, true, executed.message);
+    assert.equal(executed.result.ok, true, executed.result.message);
+    assert.equal(executed.result.status, 'completed');
+    assert.equal(readFileSync(allowed, 'utf8'), 'allowed\n');
+    assert.equal(existsSync(outside), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_store_approval_is_consumed_only_after_same_turn_permission_continuation', async () => {
+  const repo = createRepository();
+  const store = await makeStore(repo, { profile: 'synthetic' });
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const made = await manager.manager.createWriterWorktree({
+      runId: 'run-permission',
+      nodeId: 'node-permission',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+      userId: 'user-1',
+      grantVersion: 1,
+    });
+    const action = { kind: 'file_write', path: 'src/a/permission.txt' };
+    const requested = await store.requestApproval(participantRequest({
+      runId: 'run-permission',
+      nodeId: 'node-permission',
+      turnId: 'turn-permission-store',
+      action,
+      writeScope: ['src/a/**'],
+      officialRequestId: 'official-permission-store',
+      expiresAt: 1_900_000_060_000,
+    }));
+    await store.authorizeApproval(userDecision({ approvalId: requested.approval.approvalId }));
+    const events = [
+      { type: 'session.started', session_id: 'synthetic-permission-store' },
+      {
+        type: 'permission.request',
+        request_id: 'official-permission-store',
+        turn_id: 'turn-permission-store',
+        grant_version: 1,
+        action,
+      },
+      { type: 'assistant.message', content: 'waiting' },
+      { type: 'turn.completed' },
+    ];
+    const adapter = createSyntheticAdapter({
+      binary: '/fixture/synthetic',
+      profile: {
+        status: 'ready',
+        verified: true,
+        models: ['fixture-model'],
+        supportsEffort: true,
+        efforts: ['low'],
+      },
+      runCommand: async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: `${events.map((event) => JSON.stringify(event)).join('\n')}\n`,
+        stderr: '',
+      }),
+    });
+    const opened = await adapter.openSession({
+      cwd: made.worktree.path,
+      participantId: 'participant-a',
+      role: 'backend',
+      model: 'fixture-model',
+      effort: 'low',
+      writeScope: ['src/a/**'],
+      executionFence: made.worktree.executionFence,
+      userId: 'user-1',
+      grantVersion: 1,
+      permissionApprovals: [requested.approval],
+      permissionApprovalConsumer: store.consumePermissionApproval,
+    });
+    assert.equal(opened.ok, true, opened.message);
+    const pending = await adapter.startTurn(opened.session, {
+      turnId: 'turn-permission-store',
+      messages: [{ messageId: 'permission-message', body: 'data only' }],
+      inputRefs: [],
+    });
+    const permission = pending.events.find((event) => event.type === 'permission_request');
+    const responded = await adapter.respondPermission(permission, {
+      decision: 'allow',
+      actor: { kind: 'user', id: 'user-1', authenticated: true },
+      trustedChannel: true,
+      turnId: 'turn-permission-store',
+      approvalId: requested.approval.approvalId,
+      actionDigest: collabConstraintsDigest(action),
+      grantVersion: 1,
+      expiresAt: requested.approval.expiresAt,
+    });
+    assert.equal(responded.ok, true, responded.message);
+    assert.equal(store.getApproval(requested.approval.approvalId).status, 'consumed');
+    const replay = await store.consumePermissionApproval({
+      approvalId: requested.approval.approvalId,
+      decision: 'allow',
+      actor: { kind: 'user', id: 'user-1', authenticated: true },
+      trustedChannel: true,
+      turnId: 'turn-permission-store',
+      actionDigest: collabConstraintsDigest(action),
+      grantVersion: 1,
+      expiresAt: requested.approval.expiresAt,
+    });
+    assert.equal(replay.ok, false);
+    assert.equal(replay.code, 'approval_consumed');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_concurrent_writer_creation_preserves_every_registry_record', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const common = {
+      runId: 'run-concurrent',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      inputRefs: ['plan'],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+    };
+    const [first, second] = await Promise.all([
+      manager.manager.createWriterWorktree({
+        ...common,
+        nodeId: 'node-a',
+        writeScope: ['src/a/**'],
+      }),
+      manager.manager.createWriterWorktree({
+        ...common,
+        nodeId: 'node-b',
+        writeScope: ['src/b/**'],
+      }),
+    ]);
+    assert.equal(first.ok, true, first.message);
+    assert.equal(second.ok, true, second.message);
+    const state = JSON.parse(readFileSync(
+      path.join(repo.root, '.relay', 'collab', 'run-concurrent', 'worktrees.json'),
+      'utf8',
+    ));
+    assert.deepEqual(
+      state.worktrees.map((record) => record.nodeId).sort(),
+      ['node-a', 'node-b'],
+    );
+    assert.equal(existsSync(first.worktree.path), true);
+    assert.equal(existsSync(second.worktree.path), true);
+    for (const record of state.worktrees) {
+      assert.deepEqual(record.inputRefs, ['plan']);
+      assert.deepEqual(record.dependencies, []);
+      assert.deepEqual(record.environment, { node: process.version });
+      assert.match(record.localChangesFingerprint, /^sha256:[0-9a-f]{64}$/);
+    }
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_preflight_mutations_happen_before_any_write_and_post_create_failure_rolls_back', async () => {
+  const repo = createRepository();
+  const wrongBranchManager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const wrongBranch = await wrongBranchManager.manager.createWriterWorktree({
+      runId: 'run-preflight',
+      nodeId: 'node-a',
+      baseSha: repo.baseSha,
+      expectedBranch: 'not-main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+    });
+    assert.equal(wrongBranch.ok, false);
+    assert.equal(wrongBranch.code, 'branch_changed');
+    assert.equal(existsSync(path.join(repo.root, '.gitignore')), false);
+    assert.equal(existsSync(path.join(repo.root, '.relay')), false);
+
+    const protectedScope = await wrongBranchManager.manager.createWriterWorktree({
+      runId: 'run-preflight',
+      nodeId: 'node-protected',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['.relay/**'],
+    });
+    assert.equal(protectedScope.ok, false);
+    assert.equal(protectedScope.code, 'protected_path');
+    assert.equal(existsSync(path.join(repo.root, '.gitignore')), false);
+    assert.equal(existsSync(path.join(repo.root, '.relay')), false);
+
+    writeFileSync(path.join(repo.root, '.env'), 'LOCAL_ONLY=1\n');
+    const hook = path.join(repo.root, '.git', 'hooks', 'post-checkout');
+    const mainRoot = repo.root;
+    writeFileSync(
+      hook,
+      `#!/bin/sh\nprintf 'hook-local\\n' > ${JSON.stringify(path.join(mainRoot, 'hook-local.txt'))}\nprintf 'dirty-created\\n' > worktree-hook-local.txt\n`,
+    );
+    chmodSync(hook, 0o755);
+    const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+    const postCreate = await manager.manager.createWriterWorktree({
+      runId: 'run-preflight',
+      nodeId: 'node-b',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/b/**'],
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+    });
+    assert.equal(postCreate.ok, false);
+    assert.equal(postCreate.code, 'user_state_changed');
+    assert.equal(existsSync(path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      'run-preflight',
+      'worktrees',
+      'node-b',
+    )), false);
+    assert.equal(readFileSync(path.join(repo.root, '.env'), 'utf8'), 'LOCAL_ONLY=1\n');
+    assert.equal(readFileSync(path.join(repo.root, 'hook-local.txt'), 'utf8'), 'hook-local\n');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_corrupt_runtime_preflight_has_no_repository_side_effect', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const stateDir = path.join(repo.root, '.relay', 'collab', 'run-corrupt-preflight');
+  mkdirSync(stateDir, { recursive: true });
+  const statePath = path.join(stateDir, 'worktrees.json');
+  writeFileSync(statePath, '{not-json\n');
+  try {
+    const created = await manager.manager.createWriterWorktree({
+      runId: 'run-corrupt-preflight',
+      nodeId: 'node-a',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+    });
+    assert.equal(created.ok, false);
+    assert.equal(created.code, 'runtime_state_corrupt');
+    assert.equal(existsSync(path.join(repo.root, '.gitignore')), false);
+    assert.equal(
+      existsSync(path.join(repo.root, '.relay', 'collab', 'run-corrupt-preflight', 'worktrees', 'node-a')),
+      false,
+    );
+    assert.equal(readFileSync(statePath, 'utf8'), '{not-json\n');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_git_artifacts_require_registered_input_and_survive_owner_release', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const gitInputs = [{
+      inputRef: 'plan',
+      object: repo.baseSha,
+      path: 'src/a/base.txt',
+    }];
+    const first = await manager.manager.createWriterWorktree({
+      runId: 'run-git',
+      nodeId: 'node-a',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+      inputRefs: ['plan'],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs,
+    });
+    const second = await manager.manager.createWriterWorktree({
+      runId: 'run-git',
+      nodeId: 'node-b',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/b/**'],
+      inputRefs: ['other'],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+    });
+    assert.equal(first.ok, true, first.message);
+    assert.equal(second.ok, true, second.message);
+
+    const recorded = await manager.manager.recordArtifact({
+      runId: 'run-git',
+      nodeId: 'node-a',
+      turnId: 'turn-git',
+      ref: { kind: 'git', inputRef: 'plan', path: 'src/a/base.txt' },
+    });
+    assert.equal(recorded.ok, true, recorded.message);
+    assert.equal(recorded.artifact.ref.resolvedCommit, repo.baseSha);
+    assert.equal(
+      recorded.artifact.ref.resolvedTree,
+      git(repo.root, 'rev-parse', `${repo.baseSha}^{tree}`),
+    );
+
+    const crossNode = await manager.manager.recordArtifact({
+      runId: 'run-git',
+      nodeId: 'node-b',
+      turnId: 'turn-git',
+      ref: { kind: 'git', inputRef: 'plan', path: 'src/a/base.txt' },
+    });
+    assert.equal(crossNode.ok, false);
+    assert.equal(crossNode.code, 'unknown_input_ref');
+
+    const released = await manager.manager.releaseWriterWorktree({
+      runId: 'run-git',
+      nodeId: 'node-a',
+    });
+    assert.equal(released.ok, true, released.message);
+    assert.equal(existsSync(first.worktree.path), false);
+
+    const verified = await manager.manager.verifyArtifact({
+      runId: 'run-git',
+      artifactId: recorded.artifact.artifactId,
+    });
+    assert.equal(verified.ok, true, verified.message);
+    assert.equal(verified.actual, sha256('base-a\n'));
+    assert.equal(
+      git(repo.root, 'rev-parse', `refs/relay/collab/run-git/artifacts/${recorded.artifact.artifactId}`),
+      repo.baseSha,
+    );
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
 test('_run_and_node_ids_cannot_traverse_collaboration_runtime_root', async () => {
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
@@ -494,9 +935,20 @@ test('result_mode_uses_isolated_workspace_and_can_register_git_input_hash', asyn
     const resultSpace = await manager.manager.createResultWorkspace({
       runId: 'run-result',
       nodeId: 'node-result',
+      inputRefs: ['plan'],
+      dependencies: ['audit'],
+      environment: { node: process.version },
+      gitInputs: [{
+        inputRef: 'plan',
+        object: repo.baseSha,
+        path: 'README.md',
+      }],
     });
     assert.equal(resultSpace.ok, true, resultSpace.message);
     assert.match(resultSpace.workspace.path, /\.relay\/collab\/run-result\/results\/node-result$/);
+    assert.deepEqual(resultSpace.workspace.inputRefs, ['plan']);
+    assert.deepEqual(resultSpace.workspace.dependencies, ['audit']);
+    assert.deepEqual(resultSpace.workspace.environment, { node: process.version });
     writeFileSync(path.join(resultSpace.workspace.path, 'report.json'), '{"status":"ok"}\n');
     const artifact = await manager.manager.recordArtifact({
       runId: 'run-result',
@@ -512,7 +964,7 @@ test('result_mode_uses_isolated_workspace_and_can_register_git_input_hash', asyn
       runId: 'run-result',
       nodeId: 'node-result',
       turnId: 'turn-result',
-      ref: { kind: 'git', object: repo.baseSha, path: 'README.md' },
+      ref: { kind: 'git', inputRef: 'plan', path: 'README.md' },
     });
     assert.equal(gitInput.ok, true, gitInput.message);
     assert.equal(gitInput.artifact.sha256, sha256('# fixture\n'));
@@ -680,6 +1132,12 @@ test('two_writers_get_distinct_worktrees_and_artifact_hash_is_recomputable', asy
       ...common,
       nodeId: 'node-a',
       writeScope: ['src/a/**'],
+      inputRefs: ['readme'],
+      gitInputs: [{
+        inputRef: 'readme',
+        object: repo.baseSha,
+        path: 'README.md',
+      }],
     });
     const second = await manager.manager.createWriterWorktree({
       ...common,
@@ -719,7 +1177,7 @@ test('two_writers_get_distinct_worktrees_and_artifact_hash_is_recomputable', asy
       runId: 'run-1',
       nodeId: 'node-a',
       turnId: 'turn-artifact',
-      ref: { kind: 'git', object: repo.baseSha, path: 'README.md' },
+      ref: { kind: 'git', inputRef: 'readme', path: 'README.md' },
     });
     assert.equal(gitArtifact.ok, true, gitArtifact.message);
     assert.equal(gitArtifact.artifact.sha256, sha256('# fixture\n'));

@@ -16,7 +16,8 @@ export const createClaudeAdapter = (options = {}) =>
     efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     normalizeSessionId: (value) => SESSION_UUID_RE.test(String(value || '')) ? String(value) : null,
     operations: ADAPTER_OPERATIONS.filter((operation) => operation !== 'respondPermission'),
-    nativeResumeAvailable: true,
+    nativeResumeAvailable: options.nativeResumeAvailable ?? true,
+    probeVerifier: options.probeVerifier,
     runCommand: options.runCommand,
     env: options.env,
     cwd: options.cwd,
@@ -29,7 +30,7 @@ export const createClaudeAdapter = (options = {}) =>
         .filter((operation) => operation !== 'respondPermission'),
     },
     buildStartArgs({ session, prompt }) {
-      const sessionId = session.relaySessionId || randomUUID();
+      const sessionId = session.officialSessionSeed || randomUUID();
       const args = [
         '-p',
         prompt,

@@ -15,6 +15,7 @@ export const createCodexAdapter = (options = {}) =>
     operations: ADAPTER_OPERATIONS.filter((operation) => operation !== 'respondPermission'),
     promptViaStdin: true,
     nativeResumeAvailable: true,
+    probeVerifier: options.probeVerifier,
     runCommand: options.runCommand,
     env: options.env,
     cwd: options.cwd,
@@ -31,13 +32,21 @@ export const createCodexAdapter = (options = {}) =>
       const args = ['exec', '--json', '-C', session.cwd];
       if (session.model) args.push('-m', session.model);
       if (session.effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(session.effort)}`);
-      args.push('-s', 'workspace-write', '-');
+      if (session.executionFence?.backend === 'sandbox-exec' && session.executionFence.verified) {
+        args.push('--dangerously-bypass-approvals-and-sandbox');
+      } else {
+        args.push('-s', 'workspace-write');
+      }
+      args.push('-');
       return args;
     },
     buildResumeArgs({ session, officialRef }) {
       const args = ['exec', 'resume', officialRef];
       if (session.model) args.push('-m', session.model);
       if (session.effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(session.effort)}`);
+      if (session.executionFence?.backend === 'sandbox-exec' && session.executionFence.verified) {
+        args.push('--dangerously-bypass-approvals-and-sandbox');
+      }
       args.push('--json', '-');
       return args;
     },

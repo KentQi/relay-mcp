@@ -9,6 +9,9 @@ export const createSyntheticAdapter = (options = {}) =>
     supportsEffort: true,
     efforts: ['low'],
     nativeResumeAvailable: options.nativeResumeAvailable,
+    requiresExecutionFence: options.requiresExecutionFence,
+    terminationGraceMs: options.terminationGraceMs,
+    probeVerifier: options.probeVerifier,
     runCommand: options.runCommand,
     env: options.env,
     cwd: options.cwd,
@@ -25,5 +28,16 @@ export const createSyntheticAdapter = (options = {}) =>
     buildResumeArgs({ officialRef, prompt }) {
       return ['resume', officialRef, '--json', prompt];
     },
-    permissionResponder: async ({ decision }) => ({ ok: true, status: 'resumed', decision }),
+    permissionResponder: options.permissionResponder || (async ({ decision }) => ({
+      ok: true,
+      events: decision === 'allow'
+        ? [
+            { type: 'assistant.message', content: 'permission approved' },
+            { type: 'result', subtype: 'success', result: 'approved continuation' },
+            { type: 'turn.completed' },
+          ]
+        : [
+            { type: 'turn.failed', reason: 'permission denied' },
+          ],
+    })),
   });

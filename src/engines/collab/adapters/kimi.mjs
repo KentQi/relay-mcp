@@ -12,6 +12,7 @@ export const createKimiAdapter = (options = {}) =>
     supportsEffort: false,
     operations: ADAPTER_OPERATIONS.filter((operation) => operation !== 'respondPermission'),
     nativeResumeAvailable: true,
+    probeVerifier: options.probeVerifier,
     runCommand: options.runCommand,
     env: options.env,
     cwd: options.cwd,

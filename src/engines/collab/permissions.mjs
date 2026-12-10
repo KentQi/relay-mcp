@@ -588,8 +588,24 @@ export const createApprovalStore = async ({
       if (policy.fileWrite !== true) {
         return failure('capability_unavailable', 'capability_unavailable', 'file writes are not enabled');
       }
+      const fence = binding.executionFence;
+      if (
+        fence
+        && (
+          fence.verified !== true
+          || typeof fence.workspaceRoot !== 'string'
+          || !Array.isArray(fence.writeScope)
+          || collabConstraintsDigest(fence.writeScope) !== collabConstraintsDigest(approval.writeScope)
+        )
+      ) {
+        return failure(
+          'capability_unavailable',
+          'capability_unavailable',
+          'execution fence is not verified or does not match the approved writeScope',
+        );
+      }
       const scope = await validatedWrite({
-        repositoryRoot: startGrant.controlRoot,
+        repositoryRoot: fence?.workspaceRoot || startGrant.controlRoot,
         adapterId,
         participantId: approval.participantId,
         role: startGrant.constraints.participants.find(
@@ -646,6 +662,39 @@ export const createApprovalStore = async ({
     }
   };
 
+  const consumePermissionApproval = async (decision = {}) => {
+    if (
+      decision.trustedChannel !== true
+      || decision.actor?.kind !== 'user'
+      || decision.actor?.authenticated !== true
+      || decision.actor?.id !== startGrant.userId
+    ) {
+      return failure('unauthorized', 'unauthorized', 'only the bound trusted user may consume approval');
+    }
+    const approval = approvals.get(decision.approvalId);
+    if (!approval) return failure('not_found', 'unknown_approval', 'approval request was not found');
+    if (approval.usedAt || approval.status === 'consumed') {
+      return failure('paused', 'approval_consumed', 'approval has already been consumed');
+    }
+    if (now() >= approval.expiresAt || approval.expiresAt !== decision.expiresAt) {
+      return failure('paused', 'approval_expired', 'approval is expired or its expiry changed');
+    }
+    if (!['allow', 'deny'].includes(decision.decision)) {
+      return failure('invalid_request', 'invalid_request', 'approval decision must be allow or deny');
+    }
+    if (
+      approval.decision !== decision.decision
+      || approval.turnId !== decision.turnId
+      || approval.actionDigest !== decision.actionDigest
+      || approval.grantVersion !== decision.grantVersion
+    ) {
+      return failure('paused', 'approval_mismatch', 'permission continuation does not match pending approval');
+    }
+    approval.usedAt = new Date(now()).toISOString();
+    approval.status = 'consumed';
+    return success('consumed', { approval: structuredClone(approval) });
+  };
+
   return success('ready', {
     store: {
       adapterId,
@@ -653,6 +702,7 @@ export const createApprovalStore = async ({
       requestApproval,
       authorizeApproval,
       executeApproval,
+      consumePermissionApproval,
       getApproval(approvalId) {
         const approval = approvals.get(approvalId);
         return approval ? structuredClone(approval) : null;
