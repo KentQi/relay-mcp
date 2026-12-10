@@ -144,29 +144,29 @@ const acceptedResultFor = (run, nodeId, nodeRevision = null) =>
     && (nodeRevision == null || result.nodeRevision === nodeRevision)
   )) || null;
 
-const acceptedResultForTurn = (run, turn) =>
+const terminalResultForTurn = (run, turn) =>
   (run.results || []).find((result) => (
-    result.status === 'accepted'
+    ['accepted', 'invalidated'].includes(result.status)
     && result.turnId === turn.turnId
     && result.nodeId === turn.nodeId
     && result.nodeRevision === turn.nodeRevision
   )) || null;
 
-// A committed result is the authority over transient turn/node status. This also
-// repairs older ledgers which recorded effect_unknown after an ACK loss.
-const reconcileAcceptedTurnResults = (run, { turnId = null, nodeId = null } = {}) => {
+// A persisted terminal result proves the turn committed even when a later plan
+// invalidated its projection. Reconcile the historical turn, never the current
+// plan revision's node projection.
+const reconcileCommittedTurnResults = (run, { turnId = null, nodeId = null } = {}) => {
   const scheduler = ensureSchedulerState(run);
   const repairedTurnIds = [];
   for (const turn of run.turns || []) {
     if (turnId && turn.turnId !== turnId) continue;
     if (nodeId && turn.nodeId !== nodeId) continue;
-    const result = acceptedResultForTurn(run, turn);
+    const result = terminalResultForTurn(run, turn);
     if (!result) continue;
     const node = nodeOf(run, turn.nodeId);
     if (
       turn.status !== 'completed'
       || result.resultId !== turn.resultId
-      || (node && node.nodeRevision === turn.nodeRevision && node.status !== 'completed')
     ) {
       turn.status = 'completed';
       turn.resultId = result.resultId;
@@ -174,7 +174,12 @@ const reconcileAcceptedTurnResults = (run, { turnId = null, nodeId = null } = {}
       releaseTurnSlot(run, turn);
       repairedTurnIds.push(turn.turnId);
     }
-    if (node && node.nodeRevision === turn.nodeRevision) {
+    if (
+      result.status === 'accepted'
+      && node
+      && node.nodeRevision === turn.nodeRevision
+      && node.status !== 'completed'
+    ) {
       node.status = 'completed';
       node.wait = null;
       node.wakePending = false;
@@ -595,10 +600,11 @@ export class CollabScheduler {
     const validated = validateCollabRequest(request, contextFor(recovered.state, identity));
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const normalized = validated.details.request;
-    return this.store.transact(
+    const idempotencyKey = validated.details.idempotencyKey;
+    const persistence = this.store.transact(
       request.runId,
       {
-        idempotencyKey: validated.details.idempotencyKey,
+        idempotencyKey,
         requestDigest: requestDigest(normalized),
       },
       (state) => {
@@ -731,6 +737,17 @@ export class CollabScheduler {
         };
       },
     );
+    try {
+      return await persistence;
+    } catch (error) {
+      if (error?.boundaryCommitted === true) {
+        error.reportIdempotencyKey = idempotencyKey;
+        error.committedReceipt = await this.store
+          .readReceipt(request.runId, idempotencyKey)
+          .catch(() => null);
+      }
+      throw error;
+    }
   }
 
   async confirm(request, { identity: suppliedIdentity = null } = {}) {
@@ -1009,9 +1026,9 @@ export class CollabScheduler {
     let recovered = await this.store.recover(runId);
     let run = recovered.state.run;
     ensureSchedulerState(run);
-    const acceptedTurns = (run.turns || []).filter((turn) => {
+    const committedTurns = (run.turns || []).filter((turn) => {
       if (nodeId && turn.nodeId !== nodeId) return false;
-      if (!acceptedResultForTurn(run, turn)) return false;
+      if (!terminalResultForTurn(run, turn)) return false;
       const node = nodeOf(run, turn.nodeId);
       return (
         turn.status !== 'completed'
@@ -1021,9 +1038,9 @@ export class CollabScheduler {
         )
       );
     });
-    if (acceptedTurns.length > 0) {
+    if (committedTurns.length > 0) {
       await this.store.transact(runId, {}, (state) => {
-        const repaired = reconcileAcceptedTurnResults(state.run, { nodeId });
+        const repaired = reconcileCommittedTurnResults(state.run, { nodeId });
         return {
           state,
           events: repaired.length
@@ -1445,17 +1462,29 @@ export class CollabScheduler {
           const run = state.run;
           const scheduler = ensureSchedulerState(run);
           const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
-          const committedResult = turn ? acceptedResultForTurn(run, turn) : null;
-          const repaired = reconcileAcceptedTurnResults(run, {
+          const committedResult = turn ? terminalResultForTurn(run, turn) : null;
+          const committedReceipt = error?.committedReceipt;
+          const receiptCommitted = (
+            typeof error?.reportIdempotencyKey === 'string'
+            && committedReceipt?.action === 'report'
+            && committedReceipt?.status === COLLAB_STATUSES.COMPLETED
+            && committedReceipt?.details?.accepted === true
+            && committedReceipt?.details?.turnId === prepared.turn.turnId
+          );
+          const repaired = reconcileCommittedTurnResults(run, {
             turnId: prepared.turn.turnId,
             nodeId: prepared.node.nodeId,
           });
-          if (committedResult) {
+          if (
+            committedResult
+            || receiptCommitted
+            || turn?.status === 'completed'
+          ) {
             return {
               state,
               events: repaired.length
                 ? [{
-                    type: 'effect_unknown_reconciled_from_accepted_result',
+                    type: 'effect_unknown_reconciled_from_committed_result',
                     turnIds: repaired,
                   }]
                 : [],

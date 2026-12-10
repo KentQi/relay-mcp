@@ -442,16 +442,103 @@ const writeWriterRegistry = async (controlRoot, writers) => {
   };
 };
 
-const writerBelongsToRoot = async (writer, root) => {
-  if (!writer.controlRoot && !writer.cwd) return true;
-  const reported = path.resolve(String(writer.controlRoot || writer.cwd));
-  const canonicalReported = await realpath(reported).catch(() => reported);
-  if (canonicalReported === root) return true;
-  const common = await gitRun(canonicalReported, 'rev-parse', '--git-common-dir');
+const commandTokens = (command) => {
+  const tokens = [];
+  let token = '';
+  let quote = null;
+  let escaped = false;
+  for (const character of String(command || '')) {
+    if (escaped) {
+      token += character;
+      escaped = false;
+      continue;
+    }
+    if (character === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (character === quote) quote = null;
+      else token += character;
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+      continue;
+    }
+    if (/\s/.test(character)) {
+      if (token) {
+        tokens.push(token);
+        token = '';
+      }
+      continue;
+    }
+    token += character;
+  }
+  if (token) tokens.push(token);
+  return tokens;
+};
+
+const writerScriptPaths = async (writer) => {
+  const candidates = [];
+  if (typeof writer.scriptPath === 'string' && writer.scriptPath) {
+    candidates.push(writer.scriptPath);
+  }
+  for (const token of commandTokens(writer.command)) {
+    if (/(?:^|[\\/])src[\\/](?:index|cli)\.mjs$/.test(token)) {
+      candidates.push(token);
+    }
+  }
+  const cwd = typeof writer.cwd === 'string' && writer.cwd
+    ? path.resolve(writer.cwd)
+    : null;
+  const usable = [];
+  for (const candidate of candidates) {
+    if (path.isAbsolute(candidate)) {
+      usable.push(candidate);
+      continue;
+    }
+    if (!cwd) continue;
+    const resolved = path.resolve(cwd, candidate);
+    const exists = await lstat(resolved).then(() => true).catch(() => false);
+    if (exists) usable.push(resolved);
+  }
+  return usable;
+};
+
+const pathBelongsToRoot = async (candidate, root) => {
+  const resolved = path.resolve(String(candidate || ''));
+  const canonical = await realpath(resolved).catch(() => resolved);
+  const relative = path.relative(root, canonical);
+  if (relative === '' || (
+    relative !== '..'
+    && !relative.startsWith(`..${path.sep}`)
+    && !path.isAbsolute(relative)
+  )) {
+    return true;
+  }
+  const info = await stat(canonical).catch(() => null);
+  const gitRoot = info?.isDirectory() ? canonical : path.dirname(canonical);
+  const common = await gitRun(gitRoot, 'rev-parse', '--git-common-dir');
   if (!common.ok || !common.stdout.trim()) return false;
-  const commonDir = await realpath(path.resolve(canonicalReported, common.stdout.trim()))
-    .catch(() => path.resolve(canonicalReported, common.stdout.trim()));
+  const commonDir = await realpath(path.resolve(gitRoot, common.stdout.trim()))
+    .catch(() => path.resolve(gitRoot, common.stdout.trim()));
   return path.basename(commonDir) === '.git' && path.dirname(commonDir) === root;
+};
+
+const writerBelongsToRoot = async (writer, root) => {
+  const scriptPaths = await writerScriptPaths(writer);
+  const evidence = (scriptPaths.length > 0
+    ? scriptPaths
+    : [
+        writer.controlRoot,
+        writer.cwd,
+      ]).filter((value) => typeof value === 'string' && value.trim());
+  if (evidence.length === 0) return true;
+  for (const candidate of evidence) {
+    if (await pathBelongsToRoot(candidate, root)) return true;
+  }
+  return false;
 };
 
 export const registerLegacyWriter = async (controlRoot, {

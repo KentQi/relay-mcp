@@ -1537,6 +1537,65 @@ test('default_runtime_inventory_detects_an_unregistered_same_repo_writer', async
   }
 });
 
+test('absolute_entry_writer_from_external_cwd_blocks_without_cross_repo_false_positive', async () => {
+  const root = await makeRoot();
+  const outside = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-external-cwd-'));
+  const otherRoot = path.join(outside, 'other-repo');
+  let targetWriter = null;
+  let otherWriter = null;
+  let handle = null;
+  try {
+    const { registerLegacyWriter } = await load(STORE_MODULE);
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const targetEntry = path.join(root, 'src', 'index.mjs');
+    const otherEntry = path.join(otherRoot, 'src', 'index.mjs');
+    await mkdir(path.dirname(targetEntry), { recursive: true });
+    await mkdir(path.dirname(otherEntry), { recursive: true });
+    await writeFile(targetEntry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    await writeFile(otherEntry, 'setInterval(() => {}, 1000);\n', 'utf8');
+
+    targetWriter = spawn(process.execPath, [targetEntry], {
+      cwd: outside,
+      stdio: 'ignore',
+    });
+    otherWriter = spawn(process.execPath, [otherEntry], {
+      cwd: outside,
+      stdio: 'ignore',
+    });
+    await sleep(50);
+
+    const blockedStartup = await startCoordinator({ controlRoot: root })
+      .catch((error) => error);
+    if (blockedStartup && typeof blockedStartup.close === 'function') {
+      await blockedStartup.close();
+    }
+    assert.equal(blockedStartup?.code, 'writer_coverage_unknown');
+
+    const targetStartedAt = await execFile('ps', [
+      '-o',
+      'lstart=',
+      '-p',
+      String(targetWriter.pid),
+    ]);
+    await registerLegacyWriter(root, {
+      pid: targetWriter.pid,
+      startToken: targetStartedAt.stdout.trim(),
+    });
+    handle = await startCoordinator({ controlRoot: root });
+    assert.ok(handle);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    for (const child of [targetWriter, otherWriter]) {
+      if (child && child.exitCode == null) {
+        child.kill('SIGTERM');
+        await new Promise((resolve) => child.once('exit', resolve));
+      }
+    }
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
 test('concurrent_public_reports_accept_the_active_turn_once', async () => {
   const root = await makeRoot();
   let handle = null;

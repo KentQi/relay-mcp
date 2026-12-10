@@ -1016,6 +1016,83 @@ test('committed_report_ack_loss_replays_receipt_without_unknown_or_duplicate_res
   }
 });
 
+test('ack_loss_after_concurrent_replan_preserves_committed_turn_and_invalidated_result', async () => {
+  let nextFault = null;
+  const faults = {
+    nextFault: () => {
+      const value = nextFault;
+      nextFault = null;
+      return value;
+    },
+  };
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => {
+      nextFault = 'afterBoundaryBeforeAck';
+      return {
+        outcome: 'propose',
+        body: { committed: true },
+      };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-report-ack-loss-replan',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    faults,
+  });
+  const originalTransact = fixture.store.transact.bind(fixture.store);
+  let interleaved = false;
+  fixture.store.transact = async (runId, options, updater) => {
+    try {
+      return await originalTransact(runId, options, updater);
+    } catch (error) {
+      if (!interleaved && error?.boundaryCommitted === true) {
+        interleaved = true;
+        const planned = await fixture.scheduler.plan({
+          root: fixture.controlRoot,
+          action: 'plan',
+          runId: fixture.runId,
+          expectedPlanRevision: 1,
+          participants: [participant('a')],
+          nodes: [],
+          requestId: 'replan-between-report-boundary-and-ack-handler',
+        });
+        assert.equal(planned.status, 'completed', JSON.stringify(planned));
+        assert.equal(planned.details.planRevision, 2);
+      }
+      throw error;
+    }
+  };
+  try {
+    const result = await fixture.scheduler.run(fixture.runId);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked.code, 'no_runnable_nodes');
+    assert.equal(adapter.calls, 1);
+
+    const recovered = await fixture.store.recover(fixture.runId);
+    const run = recovered.state.run;
+    assert.equal(run.planRevision, 2);
+    assert.equal(run.turns.length, 1);
+    assert.equal(run.turns[0].status, 'completed');
+    assert.equal(run.turns[0].nodeRevision, 1);
+    assert.equal(run.results.length, 1);
+    assert.equal(run.results[0].status, 'invalidated');
+    assert.equal(run.results[0].turnId, run.turns[0].turnId);
+    assert.notEqual(run.blocked?.code, 'effect_unknown');
+    const reportReceipts = [...recovered.receipts.values()]
+      .map((entry) => entry.receipt)
+      .filter((receipt) => (
+        receipt.action === 'report'
+        && receipt.details?.turnId === run.turns[0].turnId
+      ));
+    assert.equal(reportReceipts.length, 1);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('resume_repairs_an_already_accepted_turn_before_probe_or_redispatch', async () => {
   const adapter = createSyntheticAdapter({
     adapterId: 'a',
