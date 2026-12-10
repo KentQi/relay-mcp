@@ -1282,6 +1282,152 @@ test('captured integration requires the exact upstream change before freezing', 
   }
 });
 
+test('captured integration rejects a git tree with a stale result digest', requiresSandbox, async (t) => {
+  const {
+    controlRoot,
+    store,
+    runId,
+    integration,
+  } = await startCapturedIntegration(t, 'stale-result-digest', {
+    'src/upstream.txt': 'upstream verified',
+    'src/integrated.txt': 'integrated result',
+  });
+  const artifactPath = path.join(controlRoot, '.relay', 'collab', runId, 'artifacts.json');
+  const artifactState = JSON.parse(readFileSync(artifactPath, 'utf8'));
+  const artifact = artifactState.artifacts.find(
+    (item) => item.artifactId === integration.artifactId,
+  );
+  assert.ok(artifact);
+  artifact.ref.resultDigest = sha256('tampered accepted result');
+  writeFileSync(artifactPath, `${JSON.stringify(artifactState, null, 2)}\n`, 'utf8');
+
+  const finalizer = new CollabFinalizer({
+    controlRoot,
+    store,
+    sessionEnd: collabSessionEnd,
+  });
+  const frozen = await finalizer.freezeFromRun({
+    runId,
+    nodeId: 'integration-node',
+    resultId: integration.resultId,
+  });
+  assert.equal(frozen.status, 'paused', JSON.stringify(frozen));
+  assert.equal(frozen.code, 'integration_artifact_binding_changed', JSON.stringify(frozen));
+});
+
+test('legacy git output artifacts remain freezable through finalize', async (t) => {
+  const fixture = await setupManagedRun('legacy-git-artifact');
+  const {
+    controlRoot,
+    executionRoot,
+    store,
+    runId,
+  } = fixture;
+  const baseSha = git(executionRoot, 'rev-parse', 'HEAD');
+  const branch = git(executionRoot, 'branch', '--show-current');
+  const controlBranch = git(controlRoot, 'branch', '--show-current');
+  const created = await createCollabWorktreeManager({ controlRoot });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const workspace = await created.manager.createWriterWorktree({
+    runId,
+    nodeId: 'legacy-integration-node',
+    baseSha,
+    expectedBranch: controlBranch,
+    expectedHead: baseSha,
+    executionRoot,
+    executionBranch: branch,
+    writeScope: ['src/**'],
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+    adapterId: 'synthetic',
+    grantVersion: 1,
+  });
+  assert.equal(workspace.ok, true, JSON.stringify(workspace));
+  const writerRoot = workspace.worktree.absolutePath;
+  await mkdir(path.join(writerRoot, 'src'), { recursive: true });
+  await writeFile(
+    path.join(writerRoot, 'src', 'legacy-integrated.txt'),
+    'legacy integrated result\n',
+    'utf8',
+  );
+  git(writerRoot, 'add', '--', 'src/legacy-integrated.txt');
+  git(writerRoot, 'commit', '-m', 'legacy integration output');
+  const commit = git(writerRoot, 'rev-parse', 'HEAD');
+  const recorded = await created.manager.recordArtifact({
+    runId,
+    nodeId: 'legacy-integration-node',
+    turnId: 'turn-legacy-integration',
+    ref: {
+      kind: 'git',
+      source: 'output',
+      object: commit,
+      path: 'src/legacy-integrated.txt',
+    },
+  });
+  assert.equal(recorded.ok, true, JSON.stringify(recorded));
+  const artifact = recorded.artifact;
+
+  await store.transact(runId, {}, (state) => {
+    state.run.executionBranch = null;
+    state.run.nodes = [{
+      nodeId: 'legacy-integration-node',
+      participantId: 'legacy-integrator',
+      role: 'worker',
+      nodeRevision: 1,
+      grantVersion: 1,
+      dependsOn: [],
+      inputRefs: [],
+      writeScope: ['src/**'],
+      status: 'completed',
+    }];
+    state.run.turns = [{
+      turnId: 'turn-legacy-integration',
+      nodeId: 'legacy-integration-node',
+      participantId: 'legacy-integrator',
+      nodeRevision: 1,
+      attempt: 1,
+      status: 'completed',
+      resultId: 'result-legacy-integration',
+    }];
+    state.run.results = [{
+      resultId: 'result-legacy-integration',
+      runId,
+      nodeId: 'legacy-integration-node',
+      nodeRevision: 1,
+      participantId: 'legacy-integrator',
+      attempt: 1,
+      turnId: 'turn-legacy-integration',
+      status: 'accepted',
+      acceptedAt: new Date().toISOString(),
+      body: {
+        artifactIds: [artifact.artifactId],
+        candidateArtifactId: artifact.artifactId,
+      },
+    }];
+    state.run.candidates = [];
+    state.run.currentCandidateId = null;
+    state.confirmation = null;
+    return { state, events: [{ type: 'fixture_legacy_git_artifact' }] };
+  });
+
+  const finalizer = new CollabFinalizer({
+    controlRoot,
+    store,
+    sessionEnd: collabSessionEnd,
+  });
+  const frozen = await finalizer.freezeFromRun({
+    runId,
+    nodeId: 'legacy-integration-node',
+    resultId: 'result-legacy-integration',
+  });
+  assert.equal(frozen.ok, true, JSON.stringify(frozen));
+  assert.equal(frozen.candidate.source, 'integration_result');
+  assert.equal(frozen.candidate.treeSha, artifact.ref.resolvedTree);
+  assert.equal(frozen.candidate.expectedHead, baseSha);
+});
+
 test('expired_claim_fences_completion_and_ttl_takeover_rebinds_once', async () => {
   const fixture = await setupManagedRun('ttl-takeover', {
     files: { 'src/result.txt': 'ttl candidate\n' },

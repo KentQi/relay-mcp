@@ -125,6 +125,21 @@ const artifactIdsFromResult = (result) => {
   return [];
 };
 
+const capturedResultDigestFor = (result) => {
+  const {
+    acceptedAt,
+    artifactId,
+    artifactDigest,
+    artifactIds,
+    resultMessageId,
+    ...staged
+  } = result;
+  return digestOf({
+    ...staged,
+    status: 'capturing',
+  });
+};
+
 const capturedResultsFor = (run, integrationNode, integrationResult) => {
   const owners = [{ node: integrationNode, result: integrationResult }];
   const seen = new Set([integrationNode.nodeId]);
@@ -198,6 +213,7 @@ const capturedChangesFor = async ({ run, binding, owner, artifact }) => {
     || artifact.turnId !== turn.turnId
     || artifact.sha256 !== result.artifactDigest
     || ref.resultId !== result.resultId
+    || ref.resultDigest !== capturedResultDigestFor(result)
     || ref.nodeRevision !== node.nodeRevision
     || ref.attempt !== turn.attempt
     || ref.planRevision !== result.inputSnapshot.planRevision
