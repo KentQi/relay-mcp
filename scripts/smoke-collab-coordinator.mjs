@@ -1114,6 +1114,12 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
               callRef: 'call-b-termination-private',
             },
           },
+          {
+            turnId: 'turn-a-historical',
+            nodeId: 'node-a',
+            participantId: 'worker-b',
+            callRef: 'call-a-historical-private',
+          },
         ],
         messages: [
           {
@@ -1152,6 +1158,13 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
             participantId: 'worker-b',
             status: 'accepted',
             body: { value: 'private-node-body' },
+          },
+          {
+            resultId: 'result-a-historical',
+            nodeId: 'node-a',
+            participantId: 'worker-b',
+            status: 'accepted',
+            body: { value: 'historical-node-body' },
           },
         ],
         candidates: [],
@@ -1217,12 +1230,16 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
     assert.equal(JSON.stringify(participantStatus).includes('thread-shared-private'), false);
     assert.equal(JSON.stringify(participantStatus).includes('call-b-private'), false);
     assert.equal(JSON.stringify(participantStatus).includes('call-b-termination-private'), false);
+    assert.equal(JSON.stringify(participantStatus).includes('call-dependency-visible'), false);
+    assert.equal(JSON.stringify(participantStatus).includes('call-a-historical-private'), false);
+    assert.equal(JSON.stringify(participantStatus).includes('historical-node-body'), false);
     assert.deepEqual(
       participantRun.turns.map((turn) => [turn.turnId, turn.callRef ?? null]),
       [
         ['turn-a', 'call-a-own'],
-        ['turn-dependency', 'call-dependency-visible'],
+        ['turn-dependency', null],
         ['turn-b', null],
+        ['turn-a-historical', null],
       ],
     );
     assert.deepEqual(
@@ -1231,6 +1248,7 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
         ['result-a', { value: 'own-body' }],
         ['result-dependency', { value: 'dependency-body' }],
         ['result-b', null],
+        ['result-a-historical', null],
       ],
     );
 
@@ -1567,6 +1585,83 @@ test('send_idempotency_conflicts_on_changed_body_and_replays_original_receipt', 
     const recovered = await store.recover('run-send-idempotency');
     assert.equal(recovered.state.run.messages.length, 1);
     assert.equal(recovered.state.run.messages[0].body, 'original body');
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('plan_replays_committed_receipt_before_mutable_revision_validation', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const {
+      CollabStore,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const participants = [{
+      participantId: 'worker-a',
+      adapterId: 'synthetic',
+      role: 'worker',
+      writeScope: [],
+    }];
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun('run-plan-replay', {
+      run: {
+        runId: 'run-plan-replay',
+        controlRoot: await realpath(root),
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        planRevision: 0,
+        constraints: {
+          version: 1,
+          participants,
+          allowedModes: ['result'],
+        },
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      sequence: 0,
+    });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      writerInventory: async () => [],
+    });
+    const client = handle.createBrokerClient('initiator');
+    const request = {
+      root,
+      action: 'plan',
+      runId: 'run-plan-replay',
+      expectedPlanRevision: 0,
+      participants,
+      nodes: [],
+      requestId: 'stable-plan-request-id',
+    };
+
+    const first = await client.invoke(request);
+    assert.equal(first.receipt.status, 'completed', JSON.stringify(first));
+    assert.equal(first.receipt.details.planRevision, 1);
+
+    const replay = await client.invoke(request);
+    assert.equal(replay.receipt.status, 'completed', JSON.stringify(replay));
+    assert.deepEqual(replay.receipt, first.receipt);
+
+    const changed = await client.invoke({
+      ...request,
+      nodes: [{ nodeId: 'node-a', participantId: 'worker-a' }],
+    });
+    assert.equal(changed.receipt.status, 'rejected');
+    assert.equal(changed.receipt.code, 'idempotency_conflict');
   } finally {
     if (handle) await handle.close().catch(() => {});
     await rm(root, { recursive: true, force: true });

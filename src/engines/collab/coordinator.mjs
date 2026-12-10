@@ -521,36 +521,35 @@ const projectStatusForIdentity = (snapshot, identity) => {
     participantId,
     uniqueSessionRef,
   ].filter(Boolean));
-  const ownNodeIds = new Set(
+  const currentOwnNodeIds = new Set(
     (run.nodes || [])
       .filter((node) => node.participantId === participantId)
       .map((node) => node.nodeId),
   );
-  for (const turn of run.turns || []) {
-    if (turn.participantId === participantId) ownNodeIds.add(turn.nodeId);
-  }
-  for (const result of run.results || []) {
-    if (result.participantId === participantId) ownNodeIds.add(result.nodeId);
-  }
-  const visibleNodeIds = new Set(ownNodeIds);
+  const dependencyNodeIds = new Set();
   for (const node of run.nodes || []) {
-    if (!ownNodeIds.has(node.nodeId)) continue;
-    for (const dependency of node.dependsOn || []) visibleNodeIds.add(dependency);
-    for (const dependency of node.inputRefs || []) visibleNodeIds.add(dependency);
+    if (!currentOwnNodeIds.has(node.nodeId)) continue;
+    for (const dependency of node.dependsOn || []) dependencyNodeIds.add(dependency);
+    for (const dependency of node.inputRefs || []) dependencyNodeIds.add(dependency);
   }
 
   run.messages = (run.messages || []).filter(
     (message) => message.recipient === participantId,
   );
   run.turns = (run.turns || []).map((turn) => {
-    if (visibleNodeIds.has(turn.nodeId)) return turn;
+    if (turn.participantId === participantId) return turn;
     return withoutCallRefs({
       ...turn,
       callRef: null,
     });
   });
   run.results = (run.results || []).map((result) => {
-    if (visibleNodeIds.has(result.nodeId)) return result;
+    if (
+      result.participantId === participantId
+      || dependencyNodeIds.has(result.nodeId)
+    ) {
+      return result;
+    }
     return {
       ...result,
       body: null,
