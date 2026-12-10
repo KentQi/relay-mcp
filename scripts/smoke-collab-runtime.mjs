@@ -467,6 +467,103 @@ test('worktree proposal is not accepted or delivered until durable capture compl
   }
 });
 
+test('runtime exposes the accepted upstream delta manifest in the successor prompt', async (t) => {
+  const runId = 'run-runtime-accepted-tree-input';
+  const harness = await setupRuntimeHarness({
+    runId,
+    mode: 'worktree',
+    task: 'T088',
+    withStartGrant: true,
+    runCommand: async (invocation) => {
+      const source = path.join(invocation.cwd, 'src');
+      await mkdir(source, { recursive: true });
+      await writeFile(path.join(source, 'upstream.txt'), 'upstream fixture\n');
+      return { exitCode: 0, signal: null, stdout: jsonl(successfulEvents()), stderr: '' };
+    },
+  });
+  t.after(harness.cleanup);
+  const completed = await harness.scheduler.run(runId);
+  assert.equal(completed.status, 'completed', JSON.stringify(completed));
+  const { run } = await harness.scheduler.status(runId);
+  const accepted = run.results.find((result) => result.status === 'accepted');
+  assert.ok(accepted);
+  const upstreamVersion = {
+    nodeId: accepted.nodeId,
+    nodeRevision: accepted.nodeRevision,
+    resultId: accepted.resultId,
+  };
+  const { artifactId, artifactDigest } = accepted;
+  const participant = { ...workerParticipant, participantId: 'worker-b' };
+  const node = {
+    nodeId: 'node-b',
+    participantId: participant.participantId,
+    role: 'worker',
+    dependsOn: [upstreamVersion.nodeId],
+    inputRefs: [],
+    writeScope: ['src/**'],
+  };
+  const turn = {
+    turnId: 'turn-b',
+    inputSnapshot: { dependencyVersions: [upstreamVersion] },
+  };
+  const runtime = new CollabRuntime({ worktreeManager: harness.manager });
+  const request = {
+    run,
+    node,
+    participant,
+    turn,
+    acceptedArtifacts: [{ ...upstreamVersion, artifactId, artifactDigest }],
+  };
+  const stale = await runtime.prepareWorkspace({
+    ...request,
+    acceptedArtifacts: [{ ...request.acceptedArtifacts[0], resultId: 'result-stale' }],
+  });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.code, 'artifact_input_mismatch');
+  const prepared = await runtime.prepareWorkspace(request);
+  assert.equal(prepared.ok, true, prepared.message);
+  const inputRoot = path.join(harness.root, '.relay', 'collab', runId, 'inputs', 'node-b');
+  const manifestPath = path.join(inputRoot, '.artifacts.json');
+  assert.deepEqual(prepared.artifactInput, { root: inputRoot, manifestPath });
+  let envelope;
+  const adapter = createSyntheticAdapter({
+    runCommand: async (invocation) => {
+      const encoded = invocation.args.at(-1)
+        .split('<relay_collab_data encoding="base64">')[1]
+        .split('</relay_collab_data>')[0]
+        .trim();
+      envelope = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+      return { exitCode: 0, signal: null, stdout: jsonl(successfulEvents()), stderr: '' };
+    },
+  });
+  const opened = await runtime.openSession(adapter, runtime.sessionContext({
+    run,
+    node,
+    participant,
+    workspace: prepared.workspace,
+    executionFence: prepared.executionFence,
+  }));
+  assert.equal(opened.ok, true, opened.message);
+  const messages = [{ sender: 'operator', body: 'Use the upstream result.' }];
+  const result = await runtime.startTurn(adapter, opened.session, {
+    runId,
+    node,
+    participantId: participant.participantId,
+    turnId: turn.turnId,
+    messages,
+  }, { artifactInput: prepared.artifactInput });
+  assert.equal(result.ok, true, result.message);
+  assert.deepEqual(messages, [{ sender: 'operator', body: 'Use the upstream result.' }]);
+  assert.deepEqual(envelope.messages[0], messages[0]);
+  assert.ok(envelope.messages[1].body.includes(manifestPath));
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  assert.deepEqual(manifest.artifacts[0].files, [{ path: 'src/upstream.txt', mode: '100644' }]);
+  assert.equal(
+    await readFile(path.join(inputRoot, artifactId, 'src/upstream.txt'), 'utf8'),
+    'upstream fixture\n',
+  );
+});
+
 test('runtime_passes_the_current_mode_and_task_to_the_approval_store_factory', async () => {
   const runId = 'run-runtime-approval-store-binding';
   let captured = null;

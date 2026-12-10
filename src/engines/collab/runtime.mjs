@@ -201,12 +201,31 @@ export class CollabRuntime {
     return success('ready', { store: created.store });
   }
 
-  async prepareWorkspace({ run, node, participant, turn }) {
+  async prepareWorkspace({ run, node, participant, turn, acceptedArtifacts = [] }) {
+    if (!Array.isArray(acceptedArtifacts) || (acceptedArtifacts.length > 0 && run.mode !== 'worktree')) {
+      return failure('invalid_request', 'invalid_request', 'acceptedArtifacts requires worktree mode and a list');
+    }
     if (!this.worktreeManager) {
+      if (acceptedArtifacts.length > 0) {
+        return failure('paused', 'workspace_unavailable', 'accepted artifacts require a managed writer workspace');
+      }
       return success('unmanaged', {
         workspace: null,
         executionFence: null,
       });
+    }
+    if (run.mode === 'worktree') {
+      const dependencies = turn.inputSnapshot?.dependencyVersions || [];
+      const matchesDependency = (artifact, dependency) =>
+        artifact?.nodeId === dependency.nodeId
+        && artifact?.nodeRevision === dependency.nodeRevision
+        && artifact?.resultId === dependency.resultId;
+      if (
+        acceptedArtifacts.some((artifact) => !dependencies.some((item) => matchesDependency(artifact, item)))
+        || dependencies.some((item) => !acceptedArtifacts.some((artifact) => matchesDependency(artifact, item)))
+      ) {
+        return failure('paused', 'artifact_input_mismatch', 'accepted artifacts do not match the current turn dependencies');
+      }
     }
     const startGrant = this.startGrantFor(run.runId);
     const common = {
@@ -229,6 +248,7 @@ export class CollabRuntime {
           expectedHead: run.expectedHead || null,
           writeScope: node.writeScope || [],
           gitInputs: run.gitInputs || [],
+          acceptedArtifacts,
         })
       : await this.worktreeManager.createResultWorkspace({
           ...common,
@@ -249,11 +269,18 @@ export class CollabRuntime {
         'P5 workspace did not return a path and verified execution fence',
       );
     }
+    const materialized = workspace.materializedInputs;
+    if (acceptedArtifacts.length > 0 && (!materialized?.root || !materialized.manifestPath)) {
+      return failure('paused', 'workspace_unavailable', 'accepted artifact input manifest is unavailable');
+    }
     return success('ready', {
       workspace,
       executionFence: workspace.executionFence,
       reused: prepared.reused === true,
       turnId: turn.turnId,
+      ...(acceptedArtifacts.length > 0 ? {
+        artifactInput: { root: materialized.root, manifestPath: materialized.manifestPath },
+      } : {}),
     });
   }
 
@@ -476,13 +503,21 @@ export class CollabRuntime {
     }
   }
 
-  async startTurn(adapter, session, input) {
+  async startTurn(adapter, session, input, { artifactInput = null } = {}) {
     if (typeof adapter?.startTurn !== 'function') {
       return failure('capability_unavailable', 'capability_unavailable', 'adapter does not implement startTurn');
     }
     let receipt;
     try {
-      receipt = await adapter.startTurn(session, input);
+      const adapterInput = artifactInput ? {
+        ...input,
+        artifactInput,
+        messages: [...(input.messages || []), {
+          sender: 'relay',
+          body: `Accepted upstream Git changes are available for read-only inspection under ${artifactInput.root}. Read ${artifactInput.manifestPath} for changed paths, Git modes, and deletions. File paths in the manifest are relative to their artifactId directory.`,
+        }],
+      } : input;
+      receipt = await adapter.startTurn(session, adapterInput);
     } catch (error) {
       return {
         ...failure('effect_unknown', error?.code || 'adapter_error', error?.message || String(error)),
