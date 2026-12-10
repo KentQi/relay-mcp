@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -451,7 +452,7 @@ test('revision_invalidates_downstream_results_and_candidates_but_preserves_unrel
   const fixture = await setupRun({
     participants,
     nodes: [
-      node('n1', 'a'),
+      node('n1', 'a', { title: 'Deliver upstream', acceptance: 'First acceptance' }),
       node('n2', 'b', { dependsOn: ['n1'], inputRefs: ['n1'] }),
       node('n3', 'c'),
     ],
@@ -481,7 +482,7 @@ test('revision_invalidates_downstream_results_and_candidates_but_preserves_unrel
       expectedPlanRevision: 1,
       participants,
       nodes: [
-        node('n1', 'a', { nodeRevision: 2 }),
+        node('n1', 'a', { title: 'Deliver upstream', acceptance: 'Revised acceptance' }),
         node('n2', 'b', { dependsOn: ['n1'], inputRefs: ['n1'] }),
         node('n3', 'c'),
       ],
@@ -508,6 +509,25 @@ test('revision_invalidates_downstream_results_and_candidates_but_preserves_unrel
       snapshot.run.nodes.find((item) => item.nodeId === 'n2').status,
       'pending',
     );
+    assert.deepEqual(
+      snapshot.run.nodes.map((item) => [item.nodeId, item.nodeRevision]),
+      [['n1', 2], ['n2', 2], ['n3', 1]],
+    );
+    const replan = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId: fixture.runId,
+      expectedPlanRevision: 2,
+      participants,
+      nodes: [
+        node('n1', 'a', { title: 'Deliver upstream', acceptance: 'Revised acceptance' }),
+        node('n2', 'b', { dependsOn: ['n1'], inputRefs: ['n1'] }),
+        node('n3', 'c'),
+      ],
+      requestId: 'revision-3-unchanged',
+    });
+    assert.equal(replan.status, 'completed', JSON.stringify(replan));
+    assert.deepEqual(replan.details.invalidatedNodes, []);
 
     const oldTurn = snapshot.run.turns.find((turn) => turn.nodeId === 'n1');
     const late = await fixture.scheduler.report({
@@ -526,6 +546,111 @@ test('revision_invalidates_downstream_results_and_candidates_but_preserves_unrel
       snapshot.run.results.filter((item) => item.nodeId === 'n1' && item.status === 'accepted').length,
       0,
     );
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('revision_invalidates_an_integration_candidate_through_its_integration_node', async () => {
+  const fixture = await setupRun({
+    runId: 'run-integration-candidate-revision',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: {
+      a: createSyntheticAdapter({
+        adapterId: 'a',
+        script: async () => ({ outcome: 'propose', body: { integrated: true } }),
+      }),
+    },
+  });
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.run.candidates.push({
+        candidateId: 'candidate-integration',
+        status: 'frozen',
+        source: 'integration_result',
+        integrationNodeId: 'n1',
+        planRevision: 1,
+        evidenceDigest: `sha256:${'a'.repeat(64)}`,
+        scopeDigest: `sha256:${'b'.repeat(64)}`,
+        approvalDigest: `sha256:${'c'.repeat(64)}`,
+      });
+      state.run.currentCandidateId = 'candidate-integration';
+      return { state, events: [{ type: 'fixture_integration_candidate' }] };
+    });
+
+    const revised = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId: fixture.runId,
+      expectedPlanRevision: 1,
+      participants: [participant('a')],
+      nodes: [node('n1', 'a', { nodeRevision: 2 })],
+      requestId: 'revision-invalidates-integration-candidate',
+    });
+    assert.equal(revised.status, 'completed', JSON.stringify(revised));
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(
+      recovered.state.run.candidates.find(
+        (candidate) => candidate.candidateId === 'candidate-integration',
+      ).status,
+      'invalidated',
+    );
+    assert.equal(recovered.state.run.currentCandidateId, null);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('confirmation_replay_requires_the_same_scope_and_approval_digests', async () => {
+  const fixture = await setupRun({
+    runId: 'run-confirm-digest-replay',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: {
+      a: createSyntheticAdapter({
+        adapterId: 'a',
+        script: async () => ({ outcome: 'propose', body: { value: true } }),
+      }),
+    },
+  });
+  try {
+    const evidenceDigest = `sha256:${'a'.repeat(64)}`;
+    const scopeDigest = `sha256:${'b'.repeat(64)}`;
+    const approvalDigest = `sha256:${'c'.repeat(64)}`;
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.run.candidates.push({
+        candidateId: 'candidate-confirmed',
+        status: 'confirmed',
+        planRevision: state.run.planRevision,
+        evidenceDigest,
+        scopeDigest,
+        approvalDigest,
+      });
+      state.run.currentCandidateId = 'candidate-confirmed';
+      state.confirmation = {
+        candidateId: 'candidate-confirmed',
+        evidenceDigest,
+        decision: 'accept',
+        planRevision: state.run.planRevision,
+        scopeDigest: `sha256:${'d'.repeat(64)}`,
+        approvalDigest,
+        confirmedAt: new Date().toISOString(),
+      };
+      return { state, events: [{ type: 'fixture_mismatched_confirmation' }] };
+    });
+
+    const replayed = await fixture.scheduler.confirm({
+      root: fixture.controlRoot,
+      action: 'confirm',
+      runId: fixture.runId,
+      candidateId: 'candidate-confirmed',
+      evidenceDigest,
+      decision: 'accept',
+      requestId: 'confirm-digest-replay',
+    });
+    assert.equal(replayed.status, 'rejected', JSON.stringify(replayed));
+    assert.equal(replayed.code, 'candidate_changed', JSON.stringify(replayed));
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
@@ -584,7 +709,13 @@ test('unknown_side_effect_pauses_then_requires_termination_evidence_before_nativ
     assert.equal(stillUnknown.blocked.code, 'effect_unknown');
     assert.equal(adapter.calls, 1);
 
-    adapter.setStateProbe(() => ({ status: 'terminated' }));
+    adapter.setStateProbe(() => ({
+      status: 'terminated',
+      termination: {
+        exited: true,
+        reason: 'fixture terminated',
+      },
+    }));
     const resumed = await fixture.scheduler.resume(fixture.runId, {
       nodeId: 'n1',
       requestId: 'resume-terminated',
@@ -628,6 +759,146 @@ test('one_official_session_never_runs_two_turns_at_once', async () => {
   }
 });
 
+test('concurrent_run_requests_for_one_run_are_serialized', async () => {
+  const started = deferred();
+  const release = deferred();
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async ({ attempt }) => {
+      if (attempt === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return {
+        outcome: 'propose',
+        body: { attempt },
+      };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-concurrent-run-requests',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    const first = fixture.scheduler.run(fixture.runId);
+    await started.promise;
+    let secondResolved = false;
+    const second = fixture.scheduler.run(fixture.runId).then((result) => {
+      secondResolved = true;
+      return result;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+      secondResolved,
+      false,
+      'a second scheduler run resolved while the first still held the adapter turn',
+    );
+
+    release.resolve();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    assert.equal(firstResult.status, 'completed', JSON.stringify(firstResult));
+    assert.equal(secondResult.status, 'completed', JSON.stringify(secondResult));
+    assert.equal(adapter.calls, 1);
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    assert.equal(snapshot.run.turns.length, 1);
+    assert.equal(snapshot.run.results.length, 1);
+  } finally {
+    release.resolve();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('permission_required_turn_is_included_in_cancel_termination', async () => {
+  let cancellationCalls = 0;
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => {
+      throw new Error('permission-paused turn must not redispatch during cancellation');
+    },
+  });
+  adapter.cancelTurn = async (turn) => {
+    cancellationCalls += 1;
+    return {
+      ok: true,
+      status: 'terminated',
+      turn,
+      termination: {
+        exited: true,
+        reason: 'permission host closed',
+      },
+    };
+  };
+  const fixture = await setupRun({
+    runId: 'run-cancel-permission-required',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    const turnId = 'turn-n1-permission-required';
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      const run = state.run;
+      const scheduler = run.scheduler;
+      const currentNode = run.nodes[0];
+      currentNode.status = 'permission_required';
+      currentNode.attempt = 1;
+      currentNode.wait = {
+        turnId,
+        attempt: 1,
+        waitingOn: ['user'],
+      };
+      run.turns.push({
+        turnId,
+        nodeId: currentNode.nodeId,
+        nodeRevision: currentNode.nodeRevision,
+        participantId: currentNode.participantId,
+        attempt: 1,
+        sessionKey: currentNode.participantId,
+        inputSnapshot: {
+          planRevision: run.planRevision,
+          messageIds: [],
+          dependencyVersions: [],
+        },
+        status: 'permission_required',
+        startedAt: new Date().toISOString(),
+      });
+      scheduler.executionSlots[currentNode.participantId] = turnId;
+      scheduler.blocked = {
+        code: 'permission_required',
+        message: 'exact user approval is required',
+        waitingOn: ['user'],
+        continueCondition: 'authorize or cancel',
+        since: new Date().toISOString(),
+      };
+      run.status = 'blocked';
+      run.blocked = structuredClone(scheduler.blocked);
+      return {
+        state,
+        events: [{ type: 'permission_required_fixture' }],
+      };
+    });
+
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-permission-required',
+    });
+    assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+    assert.equal(cancellationCalls, 1);
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    const turn = snapshot.run.turns.find((item) => item.turnId === turnId);
+    assert.equal(turn.status, 'cancelled', JSON.stringify(turn));
+    assert.equal(turn.terminationEvidence.status, 'terminated');
+    assert.equal(turn.terminationEvidence.termination.exited, true);
+    assert.equal(
+      snapshot.run.scheduler.executionSlots.a,
+      undefined,
+    );
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('cancel_requires_adapter_termination_evidence_and_blocks_late_results', async () => {
   const started = deferred();
   const release = deferred();
@@ -663,6 +934,56 @@ test('cancel_requires_adapter_termination_evidence_and_blocks_late_results', asy
     assert.equal(snapshot.run.turns[0].status, 'cancelled');
     assert.equal(snapshot.run.results.length, 0);
   } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('node_cancel_preserves_global_scheduling_and_sibling_result_acceptance', async () => {
+  const started = deferred();
+  const release = deferred();
+  const adapterA = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => {
+      started.resolve();
+      await release.promise;
+      return { outcome: 'propose', body: { node: 'a' } };
+    },
+  });
+  const adapterB = createSyntheticAdapter({
+    adapterId: 'b',
+    script: async () => ({ outcome: 'propose', body: { node: 'b' } }),
+  });
+  const fixture = await setupRun({
+    runId: 'run-node-cancel-sibling',
+    participants: [participant('a'), participant('b')],
+    nodes: [node('n1', 'a'), node('n2', 'b')],
+    adapters: { a: adapterA, b: adapterB },
+    limits: { maxConcurrent: 1 },
+  });
+  try {
+    const running = fixture.scheduler.run(fixture.runId);
+    await started.promise;
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'cancel-only-n1',
+    });
+    assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+    release.resolve();
+    await running;
+
+    await fixture.scheduler.run(fixture.runId);
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    assert.notEqual(snapshot.run.status, 'cancelling');
+    assert.equal(snapshot.cancelled, undefined);
+    assert.equal(adapterB.calls, 1);
+    assert.equal(
+      snapshot.run.results.some((result) => (
+        result.nodeId === 'n2' && result.status === 'accepted'
+      )),
+      true,
+    );
+  } finally {
+    release.resolve();
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
@@ -731,6 +1052,9 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
       `${JSON.stringify(originalLock)}\n`,
       'utf8',
     );
+    const executionRoot = path.join(root, '.relay', 'worktrees', task);
+    await mkdir(executionRoot, { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', `relay/${task}`, executionRoot]);
     const claimGeneration = await readClaimGeneration(root, task);
     await ensureBindingLedger(root);
     const store = new CollabStore({ controlRoot: root });
@@ -769,7 +1093,8 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
       mode: 'worktree',
       task,
       initiatorId: 'initiator-1',
-      executionRoot: path.join(root, '.relay', 'worktrees', task),
+      executionRoot,
+      executionBranch: `relay/${task}`,
       baseSha: 'a'.repeat(40),
       claimGeneration,
     });
@@ -781,9 +1106,99 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
         return { outcome: 'propose', body: { shouldNotRun: true } };
       },
     });
+    const openSession = adapter.openSession.bind(adapter);
+    adapter.openSession = async (context) => ({
+      ...await openSession(context),
+      cwd: context.cwd,
+      writeScope: context.writeScope,
+      executionFence: context.executionFence,
+      userId: context.userId,
+      grantVersion: context.grantVersion,
+    });
+    const workspacePath = path.join(
+      root,
+      '.relay',
+      'collab',
+      runId,
+      'worktrees',
+      'n1',
+    );
+    const worktreeManager = {
+      async createWriterWorktree(request) {
+        await mkdir(workspacePath, { recursive: true });
+        const executionFence = {
+          version: 1,
+          verified: true,
+          backend: 'sandbox-exec',
+          workspaceRoot: workspacePath,
+          writeScope: request.writeScope,
+          userId: request.userId,
+          grantVersion: request.grantVersion,
+          network: false,
+          networkPolicy: 'denied',
+        };
+        return {
+          ok: true,
+          status: 'ready',
+          worktree: {
+            runId: request.runId,
+            nodeId: request.nodeId,
+            mode: 'worktree',
+            path: workspacePath,
+            absolutePath: workspacePath,
+            baseSha: request.baseSha,
+            executionRoot: request.executionRoot,
+            executionBranch: request.executionBranch,
+            writeScope: request.writeScope,
+            executionFence,
+            status: 'active',
+          },
+        };
+      },
+      async captureTurnOutput({ capability }) {
+        const facts = store.captureVerifier.read(capability);
+        const artifactId = `artifact-${'b'.repeat(24)}`;
+        return {
+          ok: true,
+          artifactId,
+          artifact: {
+            artifactId,
+            runId: facts.runId,
+            nodeId: facts.nodeId,
+            turnId: facts.turnId,
+            ref: {
+              kind: 'git_tree',
+              source: 'output',
+              baseSha: facts.baseSha,
+              executionRoot: facts.executionRoot,
+              executionBranch: facts.executionBranch,
+              grantVersion: facts.grantVersion,
+              planRevision: facts.planRevision,
+              nodeRevision: facts.nodeRevision,
+              attempt: facts.attempt,
+              inputSnapshot: facts.inputSnapshot,
+              resultId: facts.resultId,
+              resultDigest: facts.resultDigest,
+              resolvedTree: 'c'.repeat(40),
+              durableRef: `refs/relay/collab/${runId}/artifacts/${artifactId}`,
+            },
+            sha256: `sha256:${'d'.repeat(64)}`,
+            bytes: 1,
+          },
+        };
+      },
+      async verifyArtifact({ artifactId }) {
+        return {
+          ok: true,
+          artifactId,
+          resolvedTree: 'c'.repeat(40),
+        };
+      },
+    };
     const scheduler = new CollabScheduler({
       store,
       adapters: { a: adapter },
+      worktreeManager,
     });
     const planned = await scheduler.plan({
       root: controlRoot,
@@ -947,7 +1362,14 @@ test('post_adapter_persistence_failure_is_recorded_as_effect_unknown_with_call_r
     assert.match(turn.unknownReason, /ledger|boundary|persist/i);
     assert.equal(paused.run.results.length, 0);
 
-    adapter.setStateProbe(() => ({ status: 'terminated', callRef: 'call-a-1' }));
+    adapter.setStateProbe(() => ({
+      status: 'terminated',
+      callRef: 'call-a-1',
+      termination: {
+        exited: true,
+        reason: 'fixture terminated',
+      },
+    }));
     const resumed = await fixture.scheduler.resume(fixture.runId, {
       nodeId: 'n1',
       requestId: 'resume-after-persistence-failure',
@@ -1349,7 +1771,14 @@ test('rebuild_mode_history_owner_and_actual_dispatch_mode_are_persisted', async 
   });
   try {
     await fixture.scheduler.run(fixture.runId);
-    adapter.setStateProbe(() => ({ status: 'terminated', callRef: 'call-a-1' }));
+    adapter.setStateProbe(() => ({
+      status: 'terminated',
+      callRef: 'call-a-1',
+      termination: {
+        exited: true,
+        reason: 'fixture terminated',
+      },
+    }));
     const resumed = await fixture.scheduler.resume(fixture.runId, {
       nodeId: 'n1',
       requestId: 'resume-with-rebuild',
@@ -1438,7 +1867,14 @@ test('new_scheduler_process_pauses_orphaned_active_dispatch_before_redispatch', 
     assert.equal(orphan.status, 'effect_unknown');
     assert.equal(orphan.callRef, 'call-orphaned');
 
-    adapter.setStateProbe(() => ({ status: 'terminated', callRef: 'call-orphaned' }));
+    adapter.setStateProbe(() => ({
+      status: 'terminated',
+      callRef: 'call-orphaned',
+      termination: {
+        exited: true,
+        reason: 'fixture terminated',
+      },
+    }));
     const resumed = await nextProcess.resume(fixture.runId, {
       nodeId: 'n1',
       requestId: 'resume-orphaned-active',

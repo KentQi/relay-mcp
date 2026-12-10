@@ -10,6 +10,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -106,7 +107,8 @@ const makeHostFixture = async ({
 } = {}) => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-host-config-'));
   const configPath = path.join(home, 'collab-host.json');
-  const { codex: adapterBinary } = await officialAdapterBinaries(home, root);
+  const binaries = await officialAdapterBinaries(home, root);
+  const { codex: adapterBinary } = binaries;
   const profiles = officialHostProfiles(root);
   const fixedConstraints = constraints(participantAdapterId);
   const install = participantAdapter === undefined
@@ -156,6 +158,7 @@ const makeHostFixture = async ({
     config,
     configPath,
     adapterBinary,
+    binaries,
     fixedConstraints,
     home,
   };
@@ -168,10 +171,10 @@ const officialHostProfiles = (workspaceRoot) => ({
     verified: true,
     transport: 'app-server',
     version: '0.176.0-alpha.10',
-    evidenceRef: 'fixture://codex-app-server/0.176.0-alpha.10',
+    evidenceRef: 'https://learn.chatgpt.com/docs/app-server',
     authentication: {
       status: 'authenticated',
-      evidenceRef: 'fixture://codex-app-server/authentication',
+      evidenceRef: 'https://learn.chatgpt.com/docs/app-server',
     },
     operations: [...ADAPTER_OPERATIONS],
     models: ['gpt-6.2-sol'],
@@ -182,11 +185,11 @@ const officialHostProfiles = (workspaceRoot) => ({
     efforts: ['low'],
     defaultModel: 'gpt-6.2-sol',
     defaultEffort: 'low',
-    catalogEvidenceRef: 'fixture://codex-app-server/model-catalog',
+    catalogEvidenceRef: 'https://learn.chatgpt.com/docs/app-server',
     effectiveConfigurations: [{
       model: 'gpt-6.2-sol',
       effort: 'low',
-      evidenceRef: 'fixture://codex-app-server/permission-profile',
+      evidenceRef: 'https://learn.chatgpt.com/docs/app-server',
     }],
     permissionProfile: 'relay_p0',
   },
@@ -195,10 +198,10 @@ const officialHostProfiles = (workspaceRoot) => ({
     verified: true,
     transport: 'kimi-acp-jsonl',
     version: '2.9.1',
-    evidenceRef: 'fixture://kimi-acp/2.9.1',
+    evidenceRef: 'https://moonshotai.github.io/kimi-code/en/reference/kimi-acp',
     authentication: {
       status: 'authenticated',
-      evidenceRef: 'fixture://kimi-acp/authentication',
+      evidenceRef: 'https://moonshotai.github.io/kimi-code/en/reference/kimi-acp',
     },
     operations: [...ADAPTER_OPERATIONS],
     models: ['kimi-k2', 'kimi-k2.5'],
@@ -210,12 +213,12 @@ const officialHostProfiles = (workspaceRoot) => ({
     verified: true,
     transport: 'permission-host-stream-json',
     version: '2.1.325',
-    evidenceRef: 'fixture://claude/2.1.325/permission-host',
+    evidenceRef: 'https://code.claude.com/docs/en/headless',
     authentication: {
       status: 'authenticated',
-      evidenceRef: 'fixture://claude/authentication',
+      evidenceRef: 'https://code.claude.com/docs/en/headless',
     },
-    operations: ADAPTER_OPERATIONS.filter((operation) => operation !== 'cancelTurn'),
+    operations: [...ADAPTER_OPERATIONS],
     models: ['fixture-model'],
     supportsEffort: false,
     allowedTools: ['Read'],
@@ -229,6 +232,7 @@ const writeExecutable = async (target, source) => {
 };
 
 const officialAdapterBinaries = async (directory, workspaceRoot) => {
+  const kimiLogPath = path.join(directory, 'kimi-host-fixture.jsonl');
   const codex = await writeExecutable(
     path.join(directory, 'codex-fixture.mjs'),
     `
@@ -278,8 +282,16 @@ rl.on('line', (line) => {
     path.join(directory, 'kimi-fixture.mjs'),
     `
 import readline from 'node:readline';
+import { appendFileSync, readdirSync, statSync } from 'node:fs';
 
 if (process.argv[2] !== 'acp') process.exit(2);
+const cwd = process.cwd();
+appendFileSync(${JSON.stringify(kimiLogPath)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  cwd,
+  mode: statSync(cwd).mode & 0o777,
+  entries: readdirSync(cwd),
+}) + '\\n');
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
@@ -347,7 +359,7 @@ if (process.argv[2] === '--version') {
 process.exit(2);
 `,
   );
-  return { codex, kimi, claude, workspaceRoot };
+  return { codex, kimi, claude, kimiLogPath, workspaceRoot };
 };
 
 const makeOfficialAdaptersHostFixture = async (root) => {
@@ -421,6 +433,20 @@ const writeFixtureConfig = async (fixture) => {
     { mode: 0o600 },
   );
   await chmod(fixture.configPath, 0o600);
+};
+
+const configureKimiParticipant = (fixture, root) => {
+  const participant = fixture.config.bindings.find(
+    (binding) => binding.role === 'participant',
+  );
+  participant.adapterId = 'kimi-code';
+  participant.adapter = {
+    factory: 'kimi-acp',
+    binary: fixture.binaries.kimi,
+    profile: officialHostProfiles(root).kimi,
+    workspaceRoot: root,
+  };
+  return participant;
 };
 
 const runHostedArgv = (argv, {
@@ -704,6 +730,194 @@ test('installed host config survives daemon restart and rejects unbound starts',
   }
 });
 
+test('host config requires the exact private 0600 file mode', async () => {
+  const root = await makeRoot('relay-collab-host-mode-');
+  const fixture = await makeHostFixture({ root });
+  try {
+    await chmod(fixture.configPath, 0o700);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: fixture.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'invalid_host_config'
+        && /host config.*0600|mode 0600/i.test(error.message),
+    );
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('host profile rejects secret-like metadata and non-official evidence', async () => {
+  const root = await makeRoot('relay-collab-host-profile-evidence-');
+  const fixture = await makeHostFixture({ root });
+  const participant = fixture.config.bindings.find(
+    (binding) => binding.role === 'participant',
+  );
+  try {
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    participant.adapter.profile.evidenceRef =
+      `https://learn.chatgpt.com/docs/app-server/sk-ant-${'A'.repeat(28)}`;
+    await writeFixtureConfig(fixture);
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: fixture.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'invalid_host_config'
+        && /secret-like content/.test(error.message),
+    );
+
+    participant.adapter.profile.evidenceRef =
+      'http://learn.chatgpt.com/docs/app-server';
+    await writeFixtureConfig(fixture);
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: fixture.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'invalid_host_config'
+        && /evidenceRef.*HTTPS|official.*HTTPS/i.test(error.message),
+    );
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('host permits executable symlinks after canonical validation and rejects non-executable targets', async () => {
+  const root = await makeRoot('relay-collab-host-binary-');
+  const fixture = await makeHostFixture({ root });
+  const participant = fixture.config.bindings.find(
+    (binding) => binding.role === 'participant',
+  );
+  const symlinkPath = path.join(fixture.home, 'codex-current');
+  await symlink(fixture.binaries.codex, symlinkPath);
+  participant.adapter.binary = symlinkPath;
+  try {
+    await writeFixtureConfig(fixture);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const options = await loadConfiguredCoordinatorOptions({
+      configPath: fixture.configPath,
+      controlRoot: root,
+    });
+    assert.equal(
+      options.adapters['worker-a'].binary,
+      await realpath(fixture.binaries.codex),
+    );
+
+    await chmod(fixture.binaries.codex, 0o600);
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: fixture.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'invalid_host_config'
+        && /executable/.test(error.message),
+    );
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('offline official Kimi daemon probes from an isolated private scratch state', async () => {
+  const root = await makeRoot('relay-collab-host-kimi-daemon-');
+  const fixture = await makeHostFixture({ root });
+  configureKimiParticipant(fixture, root);
+  try {
+    await writeFixtureConfig(fixture);
+    const result = await runHostedCli({
+      root,
+      action: 'status',
+      runId: 'missing-kimi-host-run',
+    }, {
+      configPath: fixture.configPath,
+      broker: 'codex-initiator',
+    });
+    assert.doesNotMatch(
+      result.stderr,
+      /configured_daemon_unavailable|adapter_capability_unavailable/,
+      result.stderr,
+    );
+    assert.equal(result.receipt?.code, 'run_not_initialized');
+    const launches = (await readFile(fixture.binaries.kimiLogPath, 'utf8'))
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    assert.ok(launches.length >= 1, JSON.stringify({ result, launches }));
+    for (const launch of launches) {
+      assert.notEqual(launch.cwd, root);
+      assert.equal(launch.mode, 0o700);
+      assert.deepEqual(launch.entries, []);
+    }
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('host config rotation reports a generation mismatch without stopping the active daemon', async () => {
+  const root = await makeRoot('relay-collab-host-rotation-');
+  const fixture = await makeHostFixture({ root });
+  configureKimiParticipant(fixture, root);
+  try {
+    await writeFixtureConfig(fixture);
+    await runHostedCli({
+      root,
+      action: 'status',
+      runId: 'missing-before-rotation',
+    }, {
+      configPath: fixture.configPath,
+      broker: 'codex-initiator',
+    });
+    const { callCoordinator, readCoordinatorEndpoint } = await import(
+      COORDINATOR_MODULE
+    );
+    const before = await readCoordinatorEndpoint(root);
+    const firstPing = await callCoordinator(root, { kind: 'ping' });
+    assert.equal(firstPing.ok, true, JSON.stringify(firstPing));
+
+    const user = fixture.config.bindings.find((binding) => binding.role === 'user');
+    const initiator = fixture.config.bindings.find(
+      (binding) => binding.role === 'initiator',
+    );
+    user.id = 'local-user-rotated';
+    initiator.userId = user.id;
+    await writeFixtureConfig(fixture);
+    const rotated = await runHostedCli({
+      root,
+      action: 'status',
+      runId: 'missing-after-rotation',
+    }, {
+      configPath: fixture.configPath,
+      broker: 'codex-initiator',
+    });
+    assert.equal(rotated.code, 1, rotated.stdout);
+    assert.match(
+      rotated.stderr,
+      /host_config_generation_mismatch|config generation changed/i,
+    );
+    assert.match(rotated.stderr, /restart|not.*stop|active daemon/i);
+
+    const after = await readCoordinatorEndpoint(root);
+    const secondPing = await callCoordinator(root, { kind: 'ping' });
+    assert.equal(after.ownerPid, before.ownerPid);
+    assert.equal(secondPing.ok, true, JSON.stringify(secondPing));
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
 test('same host runtime entry serves configured synthetic adapters through CLI and MCP', async () => {
   const root = await makeRoot('relay-collab-host-runtime-');
   const fixture = await makeHostFixture({
@@ -892,22 +1106,90 @@ test('host launch isolates credentials and keeps a fail-closed daemon boundary',
   }
 });
 
-test('official adapter factory pauses an unverified profile', async () => {
-  const root = await makeRoot('relay-collab-host-factory-');
-  const profiles = officialHostProfiles(root);
+test('a hosted start automatically runs the configured initiator and consumes a result', async () => {
+  const root = await makeRoot('relay-collab-managed-host-');
   const fixture = await makeHostFixture({
     root,
-    participantAdapterId: 'kimi-code',
-    participantAdapter: {
-      factory: 'kimi-acp',
-      binary: '/fixture/kimi',
-      profile: {
-        ...profiles.kimi,
-        verified: false,
-      },
-      workspaceRoot: root,
+    participantAdapterId: 'synthetic',
+    participantAdapter: null,
+  });
+  fixture.config.bindings.find((binding) => binding.role === 'initiator').managedParticipantId = 'worker-a';
+  await writeFile(fixture.configPath, JSON.stringify(fixture.config));
+  const adapter = createSyntheticAdapter({
+    adapterId: 'synthetic',
+    script: async ({ input }) => {
+      if (input.role !== 'initiator') return { outcome: 'propose', body: { worked: 1 } };
+      const action = input.inputSnapshot.planRevision === 0 ? {
+        action: 'plan',
+        expectedPlanRevision: 0,
+        participants: fixture.fixedConstraints.participants,
+        nodes: [{
+          nodeId: 'only-worker',
+          participantId: 'worker-a',
+          title: 'Work on the managed fixture',
+          acceptance: 'Return a count of one',
+        }],
+      } : null;
+      return { body: { action, processedMessageIds: input.inputSnapshot.messageIds } };
     },
   });
+  const startTurn = adapter.startTurn.bind(adapter);
+  adapter.startTurn = async (session, input) => {
+    const result = await startTurn(session, input);
+    return {
+      ok: true,
+      status: 'completed',
+      turn: { turnId: input.turnId, callRef: result.callRef, status: 'completed' },
+      result: { outcome: result.outcome || 'propose', body: result.body },
+    };
+  };
+  let handle;
+  try {
+    const { startConfiguredCoordinator } = await import(HOST_PATH);
+    handle = await startConfiguredCoordinator({
+      configPath: fixture.configPath,
+      controlRoot: root,
+      adapters: { 'worker-a': adapter },
+    });
+    const auth = { configPath: fixture.configPath, broker: 'codex-initiator' };
+    const started = await runHostedCli({
+      root,
+      action: 'start',
+      mode: 'result',
+      task: 'T910',
+      constraints: fixture.fixedConstraints,
+      requestId: 'host-managed-start',
+    }, auth);
+    assert.equal(started.receipt?.status, 'accepted', started.stderr || started.stdout);
+    assert.equal(started.receipt.details.returnTo.kind, 'managed');
+    const runId = started.receipt.details.runId;
+    const { CollabStore } = await import(path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs'));
+    const store = new CollabStore({ controlRoot: root });
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const { run } = (await store.recover(runId)).state;
+      if (run.messages.some((message) => message.processedByTurn)) break;
+      await sleep(20);
+    }
+    const status = await runHostedMcp({ root, action: 'status', runId }, auth);
+    const { details } = JSON.parse(status.response.result.content[0].text);
+    assert.equal(details.run.planRevision, 1);
+    assert.equal(details.run.results[0].body.worked, 1);
+    assert.ok(details.run.messages[0].processedByTurn);
+    assert.equal(adapter.openCount, 2);
+    assert.equal(adapter.resumeCount, 1);
+  } finally {
+    await handle?.close('test-cleanup');
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('official adapter factory pauses an unverified profile', async () => {
+  const root = await makeRoot('relay-collab-host-factory-');
+  const fixture = await makeHostFixture({ root });
+  const participant = configureKimiParticipant(fixture, root);
+  participant.adapter.profile.verified = false;
+  await writeFixtureConfig(fixture);
   try {
     const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
     await assert.rejects(
@@ -919,6 +1201,85 @@ test('official adapter factory pauses an unverified profile', async () => {
         && /kimi-code/.test(error.message),
     );
   } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('host constructed Kimi adapter stays closed until tool isolation is verified', async () => {
+  const root = await makeRoot('relay-collab-host-kimi-isolation-');
+  const fixture = await makeOfficialAdaptersHostFixture(root);
+  let adapter = null;
+  let opened = null;
+  try {
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const options = await loadConfiguredCoordinatorOptions({
+      configPath: fixture.configPath,
+      controlRoot: root,
+    });
+    const kimiLaunches = async () => (
+      await readFile(fixture.binaries.kimiLogPath, 'utf8')
+    ).split('\n').filter(Boolean).length;
+    const launchesBefore = await kimiLaunches();
+    adapter = options.adapters['kimi-participant'];
+    const forgedSession = {
+      adapterId: 'kimi-code',
+      officialSessionId: 'kimi-forged-session',
+      cwd: root,
+      closed: false,
+    };
+
+    for (const [operation, run] of [
+      ['openSession', () => adapter.openSession({
+        participantId: 'kimi-participant',
+        role: 'backend',
+        cwd: root,
+        writeScope: [],
+        executionFence: {
+          version: 1,
+          verified: true,
+          backend: 'fixture-guard',
+          workspaceRoot: root,
+          writeScope: [],
+          userId: 'user-1',
+          grantVersion: 1,
+        },
+      })],
+      ['startTurn', () => adapter.startTurn(forgedSession, {
+        turnId: 'turn-isolation',
+        messages: [{ body: 'review the fixture' }],
+        inputRefs: [],
+      })],
+    ]) {
+      const result = await run();
+      if (operation === 'openSession' && result.ok) opened = result;
+      assert.equal(result.ok, false, operation);
+      assert.equal(result.status, 'capability_unavailable', operation);
+      assert.equal(result.code, 'tool_isolation_unavailable', operation);
+      assert.equal(result.details.operation, operation);
+    }
+    assert.equal(
+      await kimiLaunches(),
+      launchesBefore,
+      'no Kimi provider process may start for a closed session',
+    );
+
+    const kimiBinding = fixture.config.bindings.find(
+      (binding) => binding.id === 'kimi-participant',
+    );
+    kimiBinding.adapter.toolIsolation = { verify: 'allow' };
+    await writeFixtureConfig(fixture);
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: fixture.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'invalid_host_config'
+        && /toolIsolation/.test(error.message),
+    );
+  } finally {
+    if (opened) await adapter.closeSession(opened.session).catch(() => {});
     await stopDaemon(root);
     await rm(root, { recursive: true, force: true });
     await rm(fixture.home, { recursive: true, force: true });
@@ -951,7 +1312,7 @@ test('host constructs each official adapter factory with the mapped adapterId an
     assert.equal(
       options.brokers.find((broker) => broker.id === 'claude-participant')
         .capabilities['claude-code-permission-host'].operations.includes('cancelTurn'),
-      false,
+      true,
     );
   } finally {
     await stopDaemon(root);
@@ -1037,7 +1398,7 @@ test('host rejects trusted profile capability drift and missing evidence before 
         controlRoot: root,
       }),
       (error) => error?.code === 'adapter_capability_unavailable'
-        && /exactly match/.test(error.message),
+        && /operations|exactly match/i.test(error.message),
     );
 
     delete codex.adapter.profile.evidenceRef;

@@ -21,6 +21,7 @@ import {
   gitRun,
   nowIso,
 } from '../../util.mjs';
+import { createCollabTurnCaptureAuthority } from './worktrees.mjs';
 
 export const COLLAB_REL = '.relay/collab';
 export const COLLAB_BINDING_REL = path.join(COLLAB_REL, 'bindings.json');
@@ -40,6 +41,29 @@ const MAX_REPLAY_RECORDS = 100_000;
 
 const clone = (value) => structuredClone(value);
 
+let collabSessionBridge = null;
+
+export const registerCollabSessionBridge = (handlers) => {
+  if (collabSessionBridge) return;
+  collabSessionBridge = Object.freeze({
+    claim: handlers.claim,
+    sessionEnd: handlers.sessionEnd,
+  });
+};
+
+const requireCollabSessionBridge = () => {
+  if (!collabSessionBridge) {
+    fail('collab_session_bridge_unavailable', 'trusted session bridge is not initialized');
+  }
+  return collabSessionBridge;
+};
+
+export const collabSessionClaim = (args, internal) =>
+  requireCollabSessionBridge().claim(args, internal);
+
+export const collabSessionEnd = (args, internal) =>
+  requireCollabSessionBridge().sessionEnd(args, internal);
+
 const canonicalValue = (value) => {
   if (Array.isArray(value)) return value.map(canonicalValue);
   if (!value || typeof value !== 'object') return value;
@@ -53,6 +77,63 @@ const canonicalValue = (value) => {
 
 const canonicalJson = (value) => JSON.stringify(canonicalValue(value));
 const digestOf = (value) => `sha256:${createHash('sha256').update(canonicalJson(value)).digest('hex')}`;
+
+export const collabApprovedScopeDigest = (run) => digestOf({
+  version: 1,
+  mode: run.mode,
+  task: run.task || null,
+  planRevision: run.planRevision ?? null,
+  constraintsDigest: digestOf(run.constraints || null),
+  participants: (run.participants || [])
+    .map((participant) => ({
+      participantId: participant.participantId,
+      adapterId: participant.adapterId || null,
+      role: participant.role || null,
+      model: participant.model || null,
+      effort: participant.effort || null,
+      writeScope: [...new Set(participant.writeScope || [])].sort(),
+    }))
+    .sort((left, right) => left.participantId.localeCompare(right.participantId)),
+  nodes: (run.nodes || [])
+    .map((node) => ({
+      nodeId: node.nodeId,
+      participantId: node.participantId,
+      nodeRevision: node.nodeRevision,
+      grantVersion: node.grantVersion || 1,
+      role: node.role || null,
+      model: node.model || null,
+      effort: node.effort || null,
+      dependsOn: [...new Set(node.dependsOn || [])].sort(),
+      inputRefs: [...new Set(node.inputRefs || [])].sort(),
+      writeScope: [...new Set(node.writeScope || [])].sort(),
+    }))
+    .sort((left, right) => left.nodeId.localeCompare(right.nodeId)),
+});
+
+export const collabCandidateApprovalDigest = (runId, candidate) => digestOf({
+  version: 1,
+  runId,
+  candidateId: candidate.candidateId,
+  planRevision: candidate.planRevision ?? null,
+  evidenceDigest: candidate.evidenceDigest,
+  artifactDigests: [...(candidate.artifactDigests || [])]
+    .map((item) => ({
+      artifactId: item.artifactId,
+      digest: item.digest,
+      ...(item.nodeId ? { nodeId: item.nodeId } : {}),
+      ...(item.turnId ? { turnId: item.turnId } : {}),
+    }))
+    .sort((left, right) => left.artifactId.localeCompare(right.artifactId)),
+  acceptanceDigest: candidate.acceptanceDigest,
+  resultRefs: [...(candidate.resultRefs || [])]
+    .map((item) => item.digest || item.ref)
+    .sort(),
+  treeSha: candidate.treeSha || null,
+  expectedHead: candidate.expectedHead || null,
+  codeBranch: candidate.codeBranch || null,
+  task: candidate.task || null,
+  scopeDigest: candidate.scopeDigest,
+});
 
 export class CollabStoreError extends Error {
   constructor(code, message, details = {}) {
@@ -314,6 +395,8 @@ const validateBindingRecord = (record) => {
   if (record.mode === 'worktree') {
     return /^T\d+$/.test(String(record.task || ''))
       && typeof record.executionRoot === 'string'
+      && typeof record.executionBranch === 'string'
+      && record.executionBranch.trim() !== ''
       && /^[a-f0-9]{40,64}$/.test(String(record.baseSha || ''))
       && /^claim:[a-f0-9]{64}$/.test(String(record.claimGeneration || ''));
   }
@@ -742,6 +825,7 @@ export const publishRootBinding = async ({
   task = '',
   initiatorId,
   executionRoot = '',
+  executionBranch = '',
   baseSha = '',
   claimGeneration = '',
   deriveBinding = null,
@@ -767,14 +851,12 @@ export const publishRootBinding = async ({
       if (typeof deriveBinding === 'function') {
         const derived = await deriveBinding({ controlRoot: root, task });
         executionRoot = derived?.executionRoot || '';
+        executionBranch = derived?.executionBranch || derived?.branch || '';
         baseSha = derived?.baseSha || '';
         claimGeneration = derived?.claimGeneration || '';
       }
       if (!/^[a-f0-9]{40,64}$/.test(String(baseSha || ''))) {
         fail('binding_derivation_failed', 'worktree binding requires a full baseSha');
-      }
-      if (!path.isAbsolute(String(executionRoot || ''))) {
-        fail('binding_derivation_failed', 'worktree binding requires an absolute executionRoot');
       }
       const actualGeneration = await readClaimGeneration(root, task);
       if (claimGeneration && claimGeneration !== actualGeneration) {
@@ -783,6 +865,31 @@ export const publishRootBinding = async ({
       if (!/^claim:[a-f0-9]{64}$/.test(String(claimGeneration || ''))) {
         fail('binding_derivation_failed', 'worktree binding requires a current claim generation');
       }
+      if (!path.isAbsolute(String(executionRoot || ''))) {
+        fail('binding_derivation_failed', 'worktree binding requires an absolute executionRoot');
+      }
+      const executionRootReal = await realpath(executionRoot).catch(() => null);
+      if (!executionRootReal) {
+        fail('binding_derivation_failed', 'worktree binding executionRoot is unavailable');
+      }
+      const actualExecutionBranch = await gitRun(
+        executionRootReal,
+        'symbolic-ref',
+        '-q',
+        '--short',
+        'HEAD',
+      );
+      const resolvedExecutionBranch = executionBranch || actualExecutionBranch.stdout.trim();
+      if (
+        !actualExecutionBranch.ok
+        || typeof resolvedExecutionBranch !== 'string'
+        || resolvedExecutionBranch.trim() === ''
+        || actualExecutionBranch.stdout.trim() !== resolvedExecutionBranch
+      ) {
+        fail('binding_derivation_failed', 'worktree executionBranch does not match executionRoot');
+      }
+      executionRoot = executionRootReal;
+      executionBranch = resolvedExecutionBranch;
     }
     const current = await readBindings(root, { missing: 'error' });
     const sameRun = current.bindings.find(
@@ -796,6 +903,7 @@ export const publishRootBinding = async ({
           mode !== 'worktree'
           || (
             sameRun.executionRoot === path.resolve(executionRoot)
+            && sameRun.executionBranch === executionBranch
             && sameRun.baseSha === baseSha
             && sameRun.claimGeneration === claimGeneration
           )
@@ -826,6 +934,7 @@ export const publishRootBinding = async ({
       status: 'active',
       task: mode === 'worktree' ? task : null,
       executionRoot: mode === 'worktree' ? path.resolve(executionRoot || '') : null,
+      executionBranch: mode === 'worktree' ? executionBranch : null,
       baseSha: mode === 'worktree' ? baseSha : null,
       claimGeneration: mode === 'worktree' ? claimGeneration : null,
       createdAt: nowIso(),
@@ -857,7 +966,15 @@ export const settleRootBinding = async ({
       && record.status === 'active'
       && (!task || record.task === task)
     ));
-    if (index < 0) fail('binding_not_found', `active collaboration binding not found for ${runId}`);
+    if (index < 0) {
+      const settled = current.bindings.find((record) => (
+        record.runId === runId
+        && record.status === 'settled'
+        && (!task || record.task === task)
+      ));
+      if (settled) return { ...clone(settled), replayed: true };
+      fail('binding_not_found', `active collaboration binding not found for ${runId}`);
+    }
     const settled = {
       ...current.bindings[index],
       status: 'settled',
@@ -867,6 +984,42 @@ export const settleRootBinding = async ({
     current.bindings[index] = settled;
     await writeBindings(root, current.bindings);
     return clone(settled);
+  } finally {
+    await lock.release();
+  }
+};
+
+export const refreshRootBindingClaim = async ({
+  controlRoot,
+  runId,
+  task = '',
+}) => {
+  const root = await canonicalRoot(controlRoot);
+  const lock = await acquireRepoLock(root, `collab-binding-refresh:${runId}`);
+  if (!lock.ok) {
+    fail('binding_busy', `repository write lock is held by ${lock.holder || 'another writer'}`);
+  }
+  try {
+    const current = await readBindings(root, { missing: 'error' });
+    const index = current.bindings.findIndex((record) => (
+      record.runId === runId
+      && record.status === 'active'
+      && (!task || record.task === task)
+    ));
+    if (index < 0) fail('binding_not_found', `active collaboration binding not found for ${runId}`);
+    const binding = current.bindings[index];
+    if (binding.mode !== 'worktree') {
+      fail('invalid_binding', 'only a worktree binding has a claim generation');
+    }
+    const claimGeneration = await readClaimGeneration(root, binding.task);
+    const refreshed = {
+      ...binding,
+      claimGeneration,
+      claimRefreshedAt: nowIso(),
+    };
+    current.bindings[index] = refreshed;
+    await writeBindings(root, current.bindings);
+    return clone(refreshed);
   } finally {
     await lock.release();
   }
@@ -886,6 +1039,21 @@ export const assertRootBindingCurrent = async ({
   ));
   if (!binding) fail('binding_not_found', `active collaboration binding not found for ${runId}`);
   if (binding.mode === 'worktree') {
+    const executionRoot = await realpath(binding.executionRoot).catch(() => null);
+    const executionBranch = executionRoot
+      ? await gitRun(executionRoot, 'symbolic-ref', '-q', '--short', 'HEAD')
+      : { ok: false, stdout: '' };
+    if (
+      !executionRoot
+      || executionRoot !== path.resolve(binding.executionRoot)
+      || !executionBranch.ok
+      || executionBranch.stdout.trim() !== binding.executionBranch
+    ) {
+      fail(
+        'workspace_binding_changed',
+        `binding ${runId} executionRoot no longer resolves to executionBranch`,
+      );
+    }
     const actualGeneration = await readClaimGeneration(root, binding.task);
     if (binding.claimGeneration !== actualGeneration) {
       fail('stale_claim_generation', `binding ${runId} no longer owns the current claim generation for ${binding.task}`);
@@ -965,13 +1133,98 @@ export const checkLegacyWriter = async ({
 };
 
 export class CollabStore {
-  constructor({ controlRoot, faults = null } = {}) {
+  constructor({ controlRoot, faults = null, captureAuthority = null } = {}) {
     if (typeof controlRoot !== 'string' || !controlRoot.trim()) {
       throw new TypeError('controlRoot is required');
     }
     this.controlRoot = path.resolve(controlRoot);
     this.faults = faults;
     this.halted = new Map();
+    const authority = captureAuthority || createCollabTurnCaptureAuthority();
+    this.captureMint = authority.mint;
+    this.captureVerifier = Object.freeze({
+      read: authority.read,
+      verify: async (facts) => {
+        try {
+          const recovered = await this.recover(facts?.runId);
+          const current = this.turnCaptureFacts(recovered.state, facts?.turnId);
+          if (canonicalJson(current) !== canonicalJson(facts)) {
+            fail('stale_turn', 'capture facts changed before Git tree publication');
+          }
+          return {
+            ok: true,
+            status: 'verified',
+            facts: current,
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            status: 'paused',
+            code: error?.code || 'stale_turn',
+            message: error?.message || String(error),
+          };
+        }
+      },
+    });
+  }
+
+  turnCaptureFacts(state, turnId) {
+    const run = state?.run;
+    const turn = run?.turns?.find((item) => item.turnId === turnId) || null;
+    const node = run?.nodes?.find((item) => item.nodeId === turn?.nodeId) || null;
+    const result = run?.results?.find((item) => item.resultId === turn?.resultId) || null;
+    const executionRoot = run?.executionRoot;
+    const executionBranch = run?.executionBranch || run?.branch;
+    if (
+      run?.mode !== 'worktree'
+      || !/^[a-f0-9]{40,64}$/.test(String(run?.baseSha || ''))
+      || typeof executionRoot !== 'string'
+      || !path.isAbsolute(executionRoot)
+      || typeof executionBranch !== 'string'
+      || executionBranch.trim() === ''
+      || turn?.status !== 'capturing'
+      || node?.nodeRevision !== turn.nodeRevision
+      || node?.attempt !== turn.attempt
+      || turn.inputSnapshot?.planRevision !== run.planRevision
+      || turn.inputSnapshot?.nodeRevision !== turn.nodeRevision
+      || turn.inputSnapshot?.grantVersion !== (node.grantVersion || run.grantVersion || 1)
+      || result?.status !== 'capturing'
+      || result?.turnId !== turn.turnId
+      || result?.nodeId !== turn.nodeId
+      || result?.nodeRevision !== turn.nodeRevision
+      || result?.attempt !== turn.attempt
+      || result?.inputSnapshot == null
+      || canonicalJson(result.inputSnapshot) !== canonicalJson(turn.inputSnapshot)
+    ) {
+      fail('stale_turn', 'capturing turn is not bound to the current ledger node, result, and input snapshot');
+    }
+    return {
+      runId: run.runId,
+      nodeId: turn.nodeId,
+      turnId: turn.turnId,
+      grantVersion: node.grantVersion || run.grantVersion || 1,
+      baseSha: run.baseSha,
+      executionRoot,
+      executionBranch,
+      planRevision: turn.inputSnapshot.planRevision,
+      nodeRevision: turn.nodeRevision,
+      attempt: turn.attempt,
+      inputSnapshot: clone(turn.inputSnapshot),
+      resultId: result.resultId,
+      resultDigest: digestOf(result),
+    };
+  }
+
+  mintTurnCaptureCapability(state, turnId) {
+    return this.captureMint(this.turnCaptureFacts(state, turnId));
+  }
+
+  assertTurnCaptureCurrent(state, facts) {
+    const current = this.turnCaptureFacts(state, facts?.turnId);
+    if (canonicalJson(current) !== canonicalJson(facts)) {
+      fail('stale_turn', 'capture facts changed before artifact acceptance');
+    }
+    return current;
   }
 
   async runDir(runId) {
@@ -1344,6 +1597,108 @@ export class CollabStore {
     };
   }
 }
+
+export const verifyCollabPublishAuthorization = async ({
+  controlRoot,
+  finalize,
+} = {}) => {
+  if (
+    !finalize
+    || finalize.version !== 1
+    || typeof finalize.runId !== 'string'
+    || typeof finalize.finalizeId !== 'string'
+    || typeof finalize.candidateId !== 'string'
+    || !SHA256_RE.test(String(finalize.authorizationDigest || ''))
+    || !SHA256_RE.test(String(finalize.approvalDigest || ''))
+    || !SHA256_RE.test(String(finalize.scopeDigest || ''))
+    || typeof finalize.marker !== 'string'
+  ) {
+    fail(
+      'durable_authorization_missing',
+      'durable collaboration publication authorization is incomplete',
+    );
+  }
+  const root = await canonicalRoot(controlRoot);
+  const store = new CollabStore({ controlRoot: root });
+  const recovered = await store.recover(finalize.runId);
+  const operation = recovered.state.finalize;
+  const candidate = (recovered.state.run.candidates || []).find(
+    (item) => item.candidateId === finalize.candidateId,
+  );
+  if (
+    !operation
+    || operation.runId !== finalize.runId
+    || operation.finalizeId !== finalize.finalizeId
+    || operation.candidateId !== finalize.candidateId
+    || operation.mode !== finalize.mode
+    || operation.status !== 'publishing'
+    || !operation.publishIntent
+  ) {
+    fail(
+      'durable_authorization_missing',
+      'no matching durable publishing intent exists for this finalize',
+    );
+  }
+  const intent = operation.publishIntent;
+  if (
+    intent.authorizationDigest !== finalize.authorizationDigest
+    || digestOf(intent.authorization) !== finalize.authorizationDigest
+    || intent.marker !== finalize.marker
+    || intent.authorization?.approvalDigest !== finalize.approvalDigest
+    || intent.authorization?.scopeDigest !== finalize.scopeDigest
+  ) {
+    fail(
+      'durable_authorization_changed',
+      'durable finalize authorization does not match the requested publication',
+    );
+  }
+  if (
+    !candidate
+    || recovered.state.run.currentCandidateId !== candidate.candidateId
+    || !['frozen', 'confirmed'].includes(candidate.status)
+    || candidate.evidenceDigest !== operation.evidenceDigest
+    || candidate.planRevision !== recovered.state.run.planRevision
+    || candidate.scopeDigest !== collabApprovedScopeDigest(recovered.state.run)
+    || candidate.approvalDigest !== collabCandidateApprovalDigest(
+      finalize.runId,
+      candidate,
+    )
+  ) {
+    fail(
+      'candidate_changed',
+      'current candidate no longer matches the approved publication boundary',
+    );
+  }
+  const confirmation = recovered.state.confirmation;
+  if (
+    !confirmation
+    || confirmation.candidateId !== candidate.candidateId
+    || confirmation.evidenceDigest !== candidate.evidenceDigest
+    || confirmation.scopeDigest !== candidate.scopeDigest
+    || confirmation.approvalDigest !== candidate.approvalDigest
+    || confirmation.decision !== 'accept'
+  ) {
+    fail(
+      'confirmation_required',
+      'initiator confirmation does not match the durable candidate',
+    );
+  }
+  if (operation.mode === 'worktree') {
+    const claimGeneration = await readClaimGeneration(root, candidate.task);
+    if (claimGeneration !== intent.authorization?.claimGeneration) {
+      fail(
+        'stale_claim_generation',
+        'claim generation changed after publication authorization',
+      );
+    }
+  }
+  return {
+    state: recovered.state,
+    operation: clone(operation),
+    candidate: clone(candidate),
+    confirmation: clone(confirmation),
+  };
+};
 
 export const collabStoreInternals = Object.freeze({
   canonicalJson,

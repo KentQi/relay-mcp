@@ -50,6 +50,23 @@ export const createSyntheticAdapter = ({
     get active() { return active; },
     get maxActive() { return maxActive; },
     get events() { return [...events]; },
+    getCapability() {
+      return {
+        adapterId,
+        version: 'fixture-1',
+        evidenceRef: `fixture://${adapterId}`,
+        verified: true,
+        operations: [
+          'probe',
+          'openSession',
+          'resumeSession',
+          'startTurn',
+          'readEvents',
+          'cancelTurn',
+          'closeSession',
+        ],
+      };
+    },
     setStateProbe(probe) { stateProbe = probe; },
     setResumeError(error) { resumeError = error; },
     async probe() {
@@ -68,6 +85,9 @@ export const createSyntheticAdapter = ({
         handle: `session-${adapterId}-${openCount}`,
         expectedRoot: context.controlRoot,
         participantId: context.participant.participantId,
+        // Real adapters bind the session to the workspace the runtime prepared.
+        ...(context.cwd ? { cwd: context.cwd } : {}),
+        ...(context.executionFence ? { executionFence: context.executionFence } : {}),
       };
     },
     async resumeSession(handle, expected) {
@@ -123,7 +143,15 @@ export const createSyntheticAdapter = ({
     },
     async cancelTurn(turn) {
       events.push({ type: 'cancelTurn', callRef: turn.callRef || null });
-      return { status: 'terminated', callRef: turn.callRef || null };
+      return {
+        ok: true,
+        status: 'terminated',
+        callRef: turn.callRef || null,
+        termination: {
+          exited: true,
+          signal: 'SIGTERM',
+        },
+      };
     },
     async closeSession() {
       return { ok: true };

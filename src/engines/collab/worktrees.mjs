@@ -1,14 +1,17 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import {
+  copyFile,
   lstat,
+  mkdtemp,
   readFile,
   readdir,
   realpath,
   rm,
   stat,
 } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -27,11 +30,15 @@ import {
   createCollabExecutionFence,
   preflightCollabExecutionFence,
 } from './execution-fence.mjs';
+import { validateCollabWrite } from './permissions.mjs';
 
 const execFileAsync = promisify(execFile);
 const COLLAB_ROOT = '.relay/collab';
 const MAX_ARTIFACT_BYTES = 64 * 1024 * 1024;
 const MAX_INPUT_BYTES = 64 * 1024 * 1024;
+const MAX_CAPTURE_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_CAPTURE_TOTAL_BYTES = 64 * 1024 * 1024;
+const MAX_CAPTURE_FILES = 2048;
 
 const failure = (status, code, message, details = null) => ({
   ok: false,
@@ -46,6 +53,24 @@ const success = (status, details = {}) => ({
   status,
   ...details,
 });
+
+export const createCollabTurnCaptureAuthority = () => {
+  const capabilities = new WeakMap();
+  return {
+    mint(facts) {
+      const capability = Object.freeze({});
+      capabilities.set(capability, structuredClone(facts));
+      return capability;
+    },
+    read(capability) {
+      if ((typeof capability !== 'object' && typeof capability !== 'function') || capability === null) {
+        return null;
+      }
+      const facts = capabilities.get(capability);
+      return facts ? structuredClone(facts) : null;
+    },
+  };
+};
 
 const safeId = (value) =>
   typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value);
@@ -224,7 +249,9 @@ const artifactIdentity = (artifact) =>
       runId: artifact.runId,
       nodeId: artifact.nodeId,
       turnId: artifact.turnId,
-      ref: artifact.ref,
+      ref: Object.fromEntries(
+        Object.entries(artifact.ref || {}).filter(([key]) => key !== 'durableRef'),
+      ),
     }))
     .digest('hex')
     .slice(0, 24)}`;
@@ -233,6 +260,536 @@ const normalizeExpectedDigest = (value) => {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'string' || value.trim() === '') return '';
   return value.trim().startsWith('sha256:') ? value.trim() : `sha256:${value.trim()}`;
+};
+
+const treeManifest = async (root, tree, env = {}) => {
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['-C', root, 'ls-tree', '-r', '-l', '-z', '--full-tree', tree],
+      {
+        encoding: 'buffer',
+        timeout: 8000,
+        maxBuffer: MAX_INPUT_BYTES,
+        env: { ...process.env, ...env },
+      },
+    );
+    const bytes = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+    const validated = validateTreeManifest(bytes);
+    if (!validated.ok) return validated;
+    return success('read', {
+      bytes,
+      sha256: sha256(bytes),
+    });
+  } catch (error) {
+    return failure(
+      'paused',
+      'git_tree_unreadable',
+      `Git tree manifest is unreadable: exit=${error?.code ?? 'unknown'} bytes=${
+        Buffer.byteLength(String(error?.stderr || error?.stdout || ''))
+      }`,
+    );
+  }
+};
+
+const gitBuffer = async (root, args, env = {}) => {
+  try {
+    const { stdout } = await execFileAsync('git', ['-C', root, ...args], {
+      encoding: 'buffer',
+      timeout: 8000,
+      maxBuffer: MAX_CAPTURE_TOTAL_BYTES + (4 * 1024 * 1024),
+      env: { ...process.env, ...env },
+    });
+    return { ok: true, stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout) };
+  } catch (error) {
+    return {
+      ok: false,
+      stdout: Buffer.from(error?.stdout || ''),
+      stderr: Buffer.from(error?.stderr || ''),
+      code: error?.code || null,
+    };
+  }
+};
+
+const exactGitPath = (bytes) => {
+  if (!Buffer.isBuffer(bytes) || bytes.length === 0) return null;
+  const value = bytes.toString('utf8');
+  if (!Buffer.from(value, 'utf8').equals(bytes)) return null;
+  if (
+    value !== value.trim()
+    || /[\u0000-\u001f\u007f\\]/.test(value)
+    || value.startsWith('/')
+    || value.split('/').some((segment) => !segment || segment === '.' || segment === '..')
+  ) {
+    return null;
+  }
+  return value;
+};
+
+const splitNullBuffer = (value) => {
+  const records = [];
+  let start = 0;
+  for (;;) {
+    const end = value.indexOf(0, start);
+    if (end < 0) {
+      if (start !== value.length) return null;
+      return records;
+    }
+    records.push(value.subarray(start, end));
+    start = end + 1;
+  }
+};
+
+const validateTreeManifest = (bytes) => {
+  const records = splitNullBuffer(bytes);
+  if (!records || records.length > MAX_CAPTURE_FILES) {
+    return failure('paused', 'capture_file_count_exceeded', 'captured tree exceeds the file count or NUL layout budget');
+  }
+  let totalBytes = 0;
+  for (const record of records) {
+    const tab = record.indexOf(0x09);
+    const header = tab < 0 ? '' : record.subarray(0, tab).toString('ascii');
+    const match = header.match(/^([0-7]{6}) ([a-z]+) ([0-9a-f]{40}) +(\d+|-)$/);
+    const value = tab < 0 ? null : exactGitPath(record.subarray(tab + 1));
+    if (!match || !value || match[2] !== 'blob' || !['100644', '100755'].includes(match[1])) {
+      return failure(
+        'paused',
+        'invalid_git_tree_entry',
+        'captured tree contains a non-regular mode, non-blob type, or non-identical Git path',
+      );
+    }
+    const size = Number(match[4]);
+    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_CAPTURE_FILE_BYTES) {
+      return failure('paused', 'capture_file_too_large', `captured blob exceeds the byte budget: ${value}`);
+    }
+    totalBytes += size;
+    if (totalBytes > MAX_CAPTURE_TOTAL_BYTES) {
+      return failure('paused', 'capture_total_bytes_exceeded', 'captured tree exceeds the total byte budget');
+    }
+  }
+  return success('validated');
+};
+
+const parseGitStatus = (output) => {
+  const records = splitNullBuffer(output);
+  if (!records) return failure('paused', 'git_status_invalid', 'Git status output did not end at a NUL boundary');
+  const entries = [];
+  for (let index = 0; index < records.length; index += 1) {
+    const record = records[index];
+    if (record.length < 4) return failure('paused', 'git_status_invalid', 'Git status returned a truncated NUL record');
+    const code = record.subarray(0, 2).toString('ascii');
+    const value = exactGitPath(record.subarray(3));
+    if (!value) return failure('paused', 'invalid_git_path', 'Git path bytes are not an exact portable repository path');
+    const entry = { code, path: value };
+    entries.push(entry);
+    if (code.includes('R') || code.includes('C')) {
+      index += 1;
+      const original = index < records.length ? exactGitPath(records[index]) : null;
+      if (!original) return failure('paused', 'invalid_git_path', 'Git rename source path is invalid');
+      entry.originalPath = original;
+      entries.push({ code, path: original, renameSource: true });
+    }
+  }
+  return success('ready', { entries });
+};
+
+const snapshotCapturePaths = async (workspace, entries) => {
+  const snapshots = new Map();
+  let totalBytes = 0;
+  const changed = entries.filter((entry) => entry.code !== '!!');
+  if (changed.length > MAX_CAPTURE_FILES) {
+    return failure('paused', 'capture_file_count_exceeded', 'writer changed too many files for one capture');
+  }
+  for (const entry of changed) {
+    const absolute = path.resolve(workspace, ...entry.path.split('/'));
+    if (!contained(workspace, absolute)) {
+      return failure('paused', 'path_escape', 'capture path escapes its writer workspace');
+    }
+    const before = await lstat(absolute).catch((error) => {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!before) {
+      snapshots.set(entry.path, { missing: true });
+      continue;
+    }
+    if (before.isSymbolicLink()) {
+      return failure('paused', 'symlink_escape', `capture path is a symbolic link: ${entry.path}`);
+    }
+    if (!before.isFile()) {
+      return failure('paused', 'invalid_worktree_change', `capture path is not a regular file: ${entry.path}`);
+    }
+    if (before.nlink > 1) {
+      return failure('paused', 'hardlink_target', `capture path has multiple hard links: ${entry.path}`);
+    }
+    if (before.size > MAX_CAPTURE_FILE_BYTES) {
+      return failure('paused', 'capture_file_too_large', `capture file exceeds the byte budget: ${entry.path}`);
+    }
+    totalBytes += before.size;
+    if (totalBytes > MAX_CAPTURE_TOTAL_BYTES) {
+      return failure('paused', 'capture_total_bytes_exceeded', 'writer output exceeds the total capture byte budget');
+    }
+    const bytes = await readFile(absolute);
+    const after = await lstat(absolute);
+    if (
+      bytes.length !== before.size
+      || after.size !== before.size
+      || after.mtimeMs !== before.mtimeMs
+      || after.ino !== before.ino
+    ) {
+      return failure('paused', 'capture_toctou', `capture file changed while being read: ${entry.path}`);
+    }
+    snapshots.set(entry.path, {
+      missing: false,
+      size: before.size,
+      mode: before.mode,
+      ino: before.ino,
+      mtimeMs: before.mtimeMs,
+      sha256: sha256(bytes),
+    });
+  }
+  return success('ready', { snapshots });
+};
+
+const verifyCaptureSnapshots = async (workspace, snapshots) => {
+  for (const [relative, expected] of snapshots) {
+    const absolute = path.resolve(workspace, ...relative.split('/'));
+    const current = await lstat(absolute).catch((error) => {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (expected.missing) {
+      if (current) return false;
+      continue;
+    }
+    if (
+      !current?.isFile()
+      || current.isSymbolicLink()
+      || current.nlink > 1
+      || current.size !== expected.size
+      || current.mode !== expected.mode
+      || current.ino !== expected.ino
+      || current.mtimeMs !== expected.mtimeMs
+      || sha256(await readFile(absolute)) !== expected.sha256
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const promoteQuarantineObjects = async (quarantineObjects, formalObjects) => {
+  const fans = await readdir(quarantineObjects, { withFileTypes: true });
+  for (const fan of fans) {
+    if (!/^[0-9a-f]{2}$/.test(fan.name)) {
+      if (['info', 'pack'].includes(fan.name) && fan.isDirectory()) continue;
+      throw new Error('quarantine object directory contains an unsupported entry');
+    }
+    if (!fan.isDirectory() || fan.isSymbolicLink()) throw new Error('quarantine fanout is not a real directory');
+    const sourceDir = path.join(quarantineObjects, fan.name);
+    const targetDir = path.join(formalObjects, fan.name);
+    await ensureDir(targetDir);
+    for (const entry of await readdir(sourceDir, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.isSymbolicLink() || !/^[0-9a-f]{38}$/.test(entry.name)) {
+        throw new Error('quarantine object is not a regular loose Git object');
+      }
+      const source = path.join(sourceDir, entry.name);
+      const target = path.join(targetDir, entry.name);
+      try {
+        await copyFile(source, target, constants.COPYFILE_EXCL);
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error;
+        const [left, right] = await Promise.all([readFile(source), readFile(target)]);
+        if (!left.equals(right)) throw new Error('formal Git object collides with quarantine content');
+      }
+    }
+  }
+};
+
+const captureWorkspaceTree = async ({ workspace, worktree }) => {
+  let tempRoot;
+  let preserveQuarantine = false;
+  try {
+    tempRoot = await mkdtemp(path.join(tmpdir(), 'relay-collab-capture-'));
+    const objectPath = await gitRun(workspace, 'rev-parse', '--git-path', 'objects');
+    if (!objectPath.ok) return failure('paused', 'git_tree_capture_failed', 'formal Git object directory is unavailable');
+    const formalObjects = path.resolve(workspace, objectPath.stdout.trim());
+    const quarantineObjects = path.join(tempRoot, 'objects');
+    await ensureDir(quarantineObjects);
+    const gitEnv = {
+      GIT_INDEX_FILE: path.join(tempRoot, 'index'),
+      GIT_OBJECT_DIRECTORY: quarantineObjects,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: formalObjects,
+      GIT_OPTIONAL_LOCKS: '0',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+    };
+    const gitOptions = {
+      __gitOpts: true,
+      maxBuffer: MAX_INPUT_BYTES,
+      env: gitEnv,
+    };
+    const readTree = await gitRun(workspace, 'read-tree', worktree.baseSha, gitOptions);
+    if (!readTree.ok) {
+      return failure(
+        'paused',
+        'git_tree_unreadable',
+        `registered baseline cannot be loaded into the capture index: ${readTree.stderr || readTree.stdout}`,
+      );
+    }
+    const status = await gitBuffer(workspace, [
+      'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching',
+    ], gitEnv);
+    if (!status.ok) return failure('paused', 'git_status_invalid', 'writer status could not be read before capture');
+    const parsedStatus = parseGitStatus(status.stdout);
+    if (!parsedStatus.ok) return parsedStatus;
+    const authorizedPaths = [];
+    for (const entry of parsedStatus.entries) {
+      const allowed = await validateCollabWrite({
+        repositoryRoot: workspace,
+        adapterId: worktree.adapterId || 'relay-capture',
+        participantId: worktree.nodeId,
+        role: 'worker',
+        participantWriteScope: worktree.writeScope,
+        nodeWriteScope: worktree.writeScope,
+        path: entry.path,
+      });
+      if (entry.code === '!!') {
+        if (allowed.ok) {
+          return failure(
+            'paused',
+            'ignored_output',
+            `ignored writer output must be registered explicitly before capture: ${entry.path}`,
+          );
+        }
+        if (allowed.code === 'user_constraint_violation') continue;
+        return allowed;
+      }
+      if (!allowed.ok || allowed.normalizedPath !== entry.path) {
+        return allowed.ok
+          ? failure('paused', 'invalid_git_path', 'Git path changed during scope validation')
+          : allowed;
+      }
+      authorizedPaths.push(entry.path);
+    }
+    authorizedPaths.sort();
+    const before = await snapshotCapturePaths(workspace, parsedStatus.entries);
+    if (!before.ok) return before;
+
+    const staged = await gitRun(workspace, 'add', '-A', '--', '.', gitOptions);
+    if (!staged.ok) {
+      return failure(
+        'paused',
+        'git_tree_capture_failed',
+        `worktree changes cannot be staged in the isolated index: ${staged.stderr || staged.stdout}`,
+      );
+    }
+    const changed = await gitRun(
+      workspace,
+      'diff',
+      '--cached',
+      '--name-only',
+      '--no-renames',
+      '-z',
+      worktree.baseSha,
+      gitOptions,
+    );
+    if (!changed.ok) {
+      return failure(
+        'paused',
+        'git_tree_capture_failed',
+        `captured tree changes are unreadable: ${changed.stderr || changed.stdout}`,
+      );
+    }
+    const changedPaths = changed.stdout.split('\0').filter(Boolean).sort();
+    if (JSON.stringify(changedPaths) !== JSON.stringify([...new Set(authorizedPaths)].sort())) {
+      return failure(
+        'paused',
+        'capture_toctou',
+        'writer paths changed between authorization and isolated tree construction',
+      );
+    }
+    if (changedPaths.length === 0) {
+      return failure(
+        'paused',
+        'no_turn_output',
+        'completed writer turn has no captured file changes',
+      );
+    }
+    for (const changedPath of changedPaths) {
+      const normalized = relativePath(changedPath);
+      if (!normalized) {
+        return failure(
+          'paused',
+          'invalid_worktree_change',
+          'captured tree contains a path with unsupported control or traversal syntax',
+        );
+      }
+      const absolute = path.resolve(workspace, ...normalized.split('/'));
+      if (!contained(workspace, absolute)) {
+        return failure(
+          'paused',
+          'path_escape',
+          'captured tree change escapes the registered writer workspace',
+        );
+      }
+      const item = await lstat(absolute).catch((error) => {
+        if (error?.code === 'ENOENT') return null;
+        throw error;
+      });
+      if (item?.isSymbolicLink()) {
+        return failure(
+          'paused',
+          'symlink_escape',
+          `captured tree change is a symbolic link: ${normalized}`,
+        );
+      }
+      if (item && !item.isFile()) {
+        return failure(
+          'paused',
+          'invalid_worktree_change',
+          `captured tree change is not a regular file: ${normalized}`,
+        );
+      }
+      const allowed = await validateCollabWrite({
+        repositoryRoot: workspace,
+        adapterId: worktree.adapterId || 'relay-capture',
+        participantId: worktree.nodeId,
+        role: 'worker',
+        participantWriteScope: worktree.writeScope,
+        nodeWriteScope: worktree.writeScope,
+        path: normalized,
+      });
+      if (!allowed.ok) return allowed;
+    }
+    const afterStatus = await gitBuffer(workspace, [
+      'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching',
+    ], gitEnv);
+    if (!afterStatus.ok) return failure('paused', 'capture_toctou', 'writer status could not be rechecked');
+    const parsedAfter = parseGitStatus(afterStatus.stdout);
+    if (!parsedAfter.ok) return parsedAfter;
+    if (parsedAfter.entries.some((entry) => entry.code !== '!!' && entry.code[1] !== ' ')) {
+      return failure('paused', 'capture_toctou', 'writer changed while the isolated tree was built');
+    }
+    if (!(await verifyCaptureSnapshots(workspace, before.snapshots))) {
+      return failure('paused', 'capture_toctou', 'writer file bytes or metadata changed during capture');
+    }
+    const written = await gitRun(workspace, 'write-tree', gitOptions);
+    if (!written.ok || !/^[0-9a-f]{40}$/.test(written.stdout.trim())) {
+      return failure(
+        'paused',
+        'git_tree_capture_failed',
+        `captured tree cannot be written: ${written.stderr || written.stdout}`,
+      );
+    }
+    preserveQuarantine = true;
+    return success('captured', {
+      resolvedTree: written.stdout.trim(),
+      changedPaths,
+      quarantineRoot: tempRoot,
+      quarantineObjects,
+      formalObjects,
+      gitEnv,
+      snapshots: before.snapshots,
+    });
+  } catch (error) {
+    return failure(
+      'paused',
+      'git_tree_capture_failed',
+      error?.message || String(error),
+    );
+  } finally {
+    if (tempRoot && !preserveQuarantine) {
+      await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+};
+
+const registerArtifactRecord = async ({
+  root,
+  readArtifacts,
+  artifact,
+  pinObject = null,
+}) => {
+  const ensureDurableRef = async (durableRef) => {
+    const existing = await gitRun(root, 'rev-parse', '--verify', '--quiet', durableRef);
+    if (existing.ok) {
+      if (existing.stdout.trim() !== pinObject) {
+        return failure('paused', 'artifact_ref_conflict', 'durable artifact ref points to another object');
+      }
+      return success('existing', { created: false, recovered: true });
+    }
+    const expectedOld = '0'.repeat(pinObject.length);
+    const updated = await gitRun(root, 'update-ref', durableRef, pinObject, expectedOld);
+    if (!updated.ok) {
+      const raced = await gitRun(root, 'rev-parse', '--verify', '--quiet', durableRef);
+      if (raced.ok && raced.stdout.trim() === pinObject) {
+        return success('existing', { created: false, recovered: true });
+      }
+      return failure(
+        'effect_unknown',
+        'artifact_ref_cas_failed',
+        updated.stderr || updated.stdout || 'durable artifact ref CAS failed',
+      );
+    }
+    return success('created', { created: true, recovered: false });
+  };
+  const artifactState = readArtifacts.state;
+  artifact.artifactId = artifactIdentity(artifact);
+  const previous = artifactState.artifacts.find(
+    (entry) => entry.artifactId === artifact.artifactId,
+  );
+  if (previous) {
+    if (previous.sha256 !== artifact.sha256) {
+      return failure('paused', 'artifact_hash_mismatch', 'registered artifact changed');
+    }
+    if (pinObject) {
+      const expectedRef = `refs/relay/collab/${previous.runId}/artifacts/${previous.artifactId}`;
+      if (previous.ref?.durableRef !== expectedRef) {
+        return failure(
+          'paused',
+          'runtime_state_corrupt',
+          'registered artifact durable ref metadata is invalid',
+        );
+      }
+      const ensured = await ensureDurableRef(expectedRef);
+      if (!ensured.ok) return ensured;
+      return success('registered', {
+        artifact: structuredClone(previous),
+        replayed: true,
+        recoveredFromRef: ensured.recovered,
+      });
+    }
+    return success('registered', { artifact: structuredClone(previous), replayed: true });
+  }
+
+  let durableRef = null;
+  let createdDurableRef = false;
+  let recoveredFromRef = false;
+  if (pinObject) {
+    durableRef = `refs/relay/collab/${artifact.runId}/artifacts/${artifact.artifactId}`;
+    const ensured = await ensureDurableRef(durableRef);
+    if (!ensured.ok) return ensured;
+    createdDurableRef = ensured.created;
+    recoveredFromRef = ensured.recovered;
+    artifact.ref.durableRef = durableRef;
+  }
+  artifactState.artifacts.push(artifact);
+  try {
+    await writeJsonState(runtimePaths(root, artifact.runId).artifacts, artifactState, {
+      expectedHash: readArtifacts.hash,
+    });
+  } catch (error) {
+    if (createdDurableRef) {
+      await gitRun(root, 'update-ref', '-d', durableRef, pinObject);
+    }
+    return failure('paused', 'registry_cas_failed', error?.message || String(error));
+  }
+  return success('registered', {
+    artifact: structuredClone(artifact),
+    replayed: false,
+    recoveredFromRef,
+  });
 };
 
 const publicWorktree = (record, executionFence = null) => ({
@@ -896,12 +1453,20 @@ const validateWorkspaceRecord = async ({
 }) => {
   const mode = record?.mode === 'result' ? 'result' : 'worktree';
   const expected = expectedWorkspaceRelative(runId, nodeId, mode);
+  const workspaceBindingValid = mode !== 'worktree' || (
+    /^[0-9a-f]{40,64}$/.test(String(record?.baseSha || ''))
+    && typeof record.executionRoot === 'string'
+    && path.isAbsolute(record.executionRoot)
+    && typeof record.executionBranch === 'string'
+    && record.executionBranch.trim() !== ''
+  );
   if (
     !record
     || record.runId !== runId
     || record.nodeId !== nodeId
     || !allowedStatuses.includes(record.status)
     || record.path !== expected
+    || !workspaceBindingValid
     || !record.executionFence
     || record.executionFence.verified !== true
     || record.executionFence.backend !== 'sandbox-exec'
@@ -914,6 +1479,26 @@ const validateWorkspaceRecord = async ({
       'runtime_state_corrupt',
       'node workspace record does not match its run/node path',
     );
+  }
+  if (mode === 'worktree') {
+    const executionRoot = await realpath(record.executionRoot).catch(() => null);
+    if (!executionRoot) {
+      return failure('paused', 'runtime_state_corrupt', 'registered executionRoot is unavailable');
+    }
+    const executionBranch = await gitRun(
+      executionRoot,
+      'symbolic-ref',
+      '-q',
+      '--short',
+      'HEAD',
+    );
+    if (!executionBranch.ok || executionBranch.stdout.trim() !== record.executionBranch) {
+      return failure(
+        'paused',
+        'workspace_binding_changed',
+        'registered executionRoot no longer resolves to executionBranch',
+      );
+    }
   }
   const absolute = path.resolve(root, ...record.path.split('/'));
   const runBase = path.resolve(root, ...COLLAB_ROOT.split('/'), runId);
@@ -997,7 +1582,7 @@ const validateRegisteredGitInputs = async (root, record) => {
   return success('valid');
 };
 
-export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
+export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = null } = {}) => {
   if (typeof controlRoot !== 'string' || controlRoot.trim() === '') {
     return failure('invalid_request', 'invalid_request', 'controlRoot is required');
   }
@@ -1013,6 +1598,8 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
     baseSha,
     expectedBranch,
     expectedHead,
+    executionRoot = null,
+    executionBranch = null,
     writeScope,
     inputRefs,
     dependencies,
@@ -1045,6 +1632,55 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
       return failure('invalid_request', 'invalid_request', 'grantVersion must be a positive integer');
     }
     const root = await resolveRoot();
+    const rootReal = await realpath(root);
+    const resolvedExecutionRoot = executionRoot
+      ? await realpath(path.resolve(String(executionRoot))).catch(() => null)
+      : rootReal;
+    if (!resolvedExecutionRoot) {
+      return failure('invalid_request', 'invalid_request', 'executionRoot must be an accessible directory');
+    }
+    const rootCommonDir = await gitRun(
+      root,
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-common-dir',
+    );
+    const executionCommonDir = await gitRun(
+      resolvedExecutionRoot,
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-common-dir',
+    );
+    if (
+      !rootCommonDir.ok
+      || !executionCommonDir.ok
+      || path.resolve(rootCommonDir.stdout.trim()) !== path.resolve(executionCommonDir.stdout.trim())
+    ) {
+      return failure(
+        'invalid_request',
+        'invalid_request',
+        'executionRoot must belong to the same Git repository as controlRoot',
+      );
+    }
+    const executionBranchResult = await gitRun(
+      resolvedExecutionRoot,
+      'symbolic-ref',
+      '-q',
+      '--short',
+      'HEAD',
+    );
+    const expectedExecutionBranch = executionBranch || executionBranchResult.stdout.trim();
+    if (
+      !executionBranchResult.ok
+      || !expectedExecutionBranch
+      || executionBranchResult.stdout.trim() !== expectedExecutionBranch
+    ) {
+      return failure(
+        'invalid_request',
+        'invalid_request',
+        'executionBranch must match the branch checked out at executionRoot',
+      );
+    }
     const inputRefsRead = normalizeIdList(inputRefs, 'inputRefs');
     if (!inputRefsRead.ok) return inputRefsRead;
     const dependenciesRead = normalizeIdList(dependencies, 'dependencies');
@@ -1155,6 +1791,16 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
         if (previous.baseSha !== baseSha) {
           return failure('paused', 'base_changed', 'active node worktree was created from another base');
         }
+        if (
+          previous.executionRoot !== resolvedExecutionRoot
+          || previous.executionBranch !== expectedExecutionBranch
+        ) {
+          return failure(
+            'paused',
+            'workspace_binding_changed',
+            'active node worktree belongs to another execution root or branch',
+          );
+        }
         if (JSON.stringify(previous.writeScope) !== JSON.stringify(writeScope)) {
           return failure('paused', 'write_scope_changed', 'active node worktree has another writeScope');
         }
@@ -1238,6 +1884,8 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           path: targetRelative,
           absolutePath: actual,
           baseSha,
+          executionRoot: resolvedExecutionRoot,
+          executionBranch: expectedExecutionBranch,
           branch: 'detached',
           writeScope: fence.writeScope,
           inputRefs: inputRefsRead.value,
@@ -1715,6 +2363,263 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
     return failure('invalid_request', 'invalid_request', 'artifact ref.kind must be file or git');
   };
 
+  const captureTurnOutput = async ({
+    capability,
+  } = {}) => {
+    let facts = captureAuthority?.read?.(capability) || null;
+    if (!facts) {
+      return failure(
+        'unauthorized',
+        'capture_capability_required',
+        'Git tree capture requires a capability minted from the committed coordinator turn',
+      );
+    }
+    if (typeof captureAuthority?.verify !== 'function') {
+      return failure(
+        'unauthorized',
+        'capture_authority_unavailable',
+        'Git tree capture requires a fresh authoritative ledger verifier',
+      );
+    }
+    const verified = await captureAuthority.verify(facts);
+    if (!verified?.ok || !verified.facts) {
+      return failure(
+        'paused',
+        verified?.code || 'stale_turn',
+        verified?.message || 'capture facts no longer match the authoritative ledger',
+      );
+    }
+    facts = verified.facts;
+    const {
+      runId,
+      nodeId,
+      turnId,
+      grantVersion,
+      baseSha,
+      executionRoot,
+      executionBranch,
+      planRevision,
+      nodeRevision,
+      attempt,
+      inputSnapshot,
+      resultId,
+      resultDigest,
+    } = facts;
+    if (
+      !safeId(runId)
+      || !safeId(nodeId)
+      || !safeId(turnId)
+      || !safeId(resultId)
+      || !Number.isInteger(grantVersion)
+      || grantVersion < 1
+      || !/^[0-9a-f]{40,64}$/.test(String(baseSha || ''))
+      || typeof executionRoot !== 'string'
+      || !path.isAbsolute(executionRoot)
+      || typeof executionBranch !== 'string'
+      || executionBranch.trim() === ''
+      || !Number.isInteger(planRevision)
+      || !Number.isInteger(nodeRevision)
+      || !Number.isInteger(attempt)
+      || !inputSnapshot
+      || typeof inputSnapshot !== 'object'
+      || !/^sha256:[0-9a-f]{64}$/.test(String(resultDigest || ''))
+    ) {
+      return failure('unauthorized', 'capture_capability_invalid', 'capture capability facts are invalid');
+    }
+    const root = await resolveRoot();
+    return withRepoLock(root, `collab-capture:${runId}:${nodeId}:${turnId}`, async () => {
+      try {
+        await assertRuntimeRoot(root, runId);
+      } catch (error) {
+        return failure('paused', 'symlink_escape', error?.message || String(error));
+      }
+      const paths = runtimePaths(root, runId);
+      const readWorktrees = await readRuntimeState(paths.worktrees, emptyWorktreeState(runId));
+      if (!readWorktrees.ok) return readWorktrees;
+      const worktree = readWorktrees.state.worktrees.find(
+        (entry) => entry.nodeId === nodeId,
+      );
+      if (!worktree || worktree.status !== 'active') {
+        return failure('not_found', 'unknown_worktree', 'capture requires an active registered writer workspace');
+      }
+      if (worktree.mode !== 'worktree') {
+        return failure('paused', 'unsupported_mode', 'Git tree capture requires a writer worktree');
+      }
+      const workspace = await validateWorkspaceRecord({
+        root,
+        runId,
+        nodeId,
+        record: worktree,
+      });
+      if (!workspace.ok) return workspace;
+      if (worktree.executionFence.grantVersion !== grantVersion) {
+        return failure(
+          'paused',
+          'grant_version_changed',
+          'capture grantVersion does not match the registered writer authorization',
+        );
+      }
+      if (
+        worktree.baseSha !== baseSha
+        || worktree.executionRoot !== executionRoot
+        || worktree.executionBranch !== executionBranch
+      ) {
+        return failure(
+          'paused',
+          'workspace_binding_changed',
+          'capture facts do not match the registered workspace binding',
+        );
+      }
+
+      const captured = await captureWorkspaceTree({
+        workspace: workspace.absolute,
+        worktree,
+      });
+      if (!captured.ok) return captured;
+      const stillCurrent = await captureAuthority.verify(facts);
+      if (!stillCurrent?.ok || !stillCurrent.facts) {
+        await rm(captured.quarantineRoot, { recursive: true, force: true }).catch(() => {});
+        return failure(
+          'paused',
+          stillCurrent?.code || 'stale_turn',
+          stillCurrent?.message || 'capture facts changed during quarantine capture',
+        );
+      }
+      const manifest = await treeManifest(root, captured.resolvedTree, captured.gitEnv);
+      if (!manifest.ok) return manifest;
+      const readArtifacts = await readRuntimeState(paths.artifacts, emptyArtifactState(runId));
+      if (!readArtifacts.ok) return readArtifacts;
+      const priorTree = readArtifacts.state.artifacts.find(
+        (entry) =>
+          entry.nodeId === nodeId
+          && entry.ref?.kind === 'git_tree'
+          && entry.ref.resolvedTree === captured.resolvedTree,
+      );
+      if (priorTree && priorTree.turnId !== turnId) {
+        await rm(captured.quarantineRoot, { recursive: true, force: true }).catch(() => {});
+        return failure(
+          'paused',
+          'turn_output_reused',
+          'a different completed turn already owns the same Git tree',
+        );
+      }
+      const priorTurn = readArtifacts.state.artifacts.find(
+        (entry) =>
+          entry.nodeId === nodeId
+          && entry.turnId === turnId
+          && entry.ref?.kind === 'git_tree',
+      );
+      if (priorTurn) {
+        if (priorTurn.ref.resolvedTree !== captured.resolvedTree) {
+          await rm(captured.quarantineRoot, { recursive: true, force: true }).catch(() => {});
+          return failure(
+            'paused',
+            'turn_output_changed',
+            'completed turn output changed after its Git tree was captured',
+          );
+        }
+        if (
+          priorTurn.ref.baseSha !== worktree.baseSha
+          || priorTurn.ref.grantVersion !== grantVersion
+          || priorTurn.ref.executionRoot !== worktree.executionRoot
+          || priorTurn.ref.executionBranch !== worktree.executionBranch
+          || priorTurn.ref.planRevision !== planRevision
+          || priorTurn.ref.nodeRevision !== nodeRevision
+          || priorTurn.ref.attempt !== attempt
+          || priorTurn.ref.resultId !== resultId
+          || priorTurn.ref.resultDigest !== resultDigest
+          || JSON.stringify(priorTurn.ref.inputSnapshot) !== JSON.stringify(inputSnapshot)
+        ) {
+          return failure(
+            'paused',
+            'turn_binding_changed',
+            'captured turn tree belongs to another baseline or authorization version',
+          );
+        }
+        const registered = await registerArtifactRecord({
+          root,
+          readArtifacts,
+          artifact: structuredClone(priorTurn),
+          pinObject: captured.resolvedTree,
+        });
+        if (!registered.ok) return registered;
+        await rm(captured.quarantineRoot, { recursive: true, force: true }).catch(() => {});
+        return success('captured', {
+          artifact: registered.artifact,
+          artifactId: registered.artifact.artifactId,
+          resolvedTree: registered.artifact.ref.resolvedTree,
+          baseSha: registered.artifact.ref.baseSha,
+          grantVersion: registered.artifact.ref.grantVersion,
+          changedPaths: captured.changedPaths,
+          replayed: true,
+          recoveredFromRef: registered.recoveredFromRef === true,
+        });
+      }
+
+      const artifact = {
+        runId,
+        nodeId,
+        turnId,
+        ref: {
+          kind: 'git_tree',
+          source: 'output',
+          baseSha: worktree.baseSha,
+          executionRoot: worktree.executionRoot,
+          executionBranch: worktree.executionBranch,
+          grantVersion,
+          planRevision,
+          nodeRevision,
+          attempt,
+          inputSnapshot: structuredClone(inputSnapshot),
+          resultId,
+          resultDigest,
+          resolvedTree: captured.resolvedTree,
+        },
+        sha256: manifest.sha256,
+        bytes: manifest.bytes.length,
+        registeredAt: new Date().toISOString(),
+      };
+      try {
+        await promoteQuarantineObjects(captured.quarantineObjects, captured.formalObjects);
+        const promoted = await gitRun(root, 'cat-file', '-e', captured.resolvedTree);
+        if (!promoted.ok) throw new Error('promoted Git tree is not readable from the formal object database');
+      } catch (error) {
+        await rm(captured.quarantineRoot, { recursive: true, force: true }).catch(() => {});
+        return failure(
+          'effect_unknown',
+          'capture_promotion_unknown',
+          `quarantine promotion did not complete cleanly: ${error?.message || error}`,
+        );
+      }
+      if (!(await verifyCaptureSnapshots(workspace.absolute, captured.snapshots))) {
+        await rm(captured.quarantineRoot, { recursive: true, force: true }).catch(() => {});
+        return failure(
+          'effect_unknown',
+          'capture_toctou',
+          'writer changed while verified objects were promoted; artifact was not registered',
+        );
+      }
+      const registered = await registerArtifactRecord({
+        root,
+        readArtifacts,
+        artifact,
+        pinObject: captured.resolvedTree,
+      });
+      if (!registered.ok) return registered;
+      await rm(captured.quarantineRoot, { recursive: true, force: true }).catch(() => {});
+      return success('captured', {
+        artifact: registered.artifact,
+        artifactId: registered.artifact.artifactId,
+        resolvedTree: registered.artifact.ref.resolvedTree,
+        baseSha: registered.artifact.ref.baseSha,
+        grantVersion: registered.artifact.ref.grantVersion,
+        changedPaths: captured.changedPaths,
+        replayed: registered.replayed,
+        recoveredFromRef: registered.recoveredFromRef === true,
+      });
+    });
+  };
+
   const recordArtifact = async ({
     runId,
     nodeId,
@@ -1745,7 +2650,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
       const paths = runtimePaths(root, runId);
       const readArtifacts = await readRuntimeState(paths.artifacts, emptyArtifactState(runId));
       if (!readArtifacts.ok) return readArtifacts;
-      const artifactState = readArtifacts.state;
       const artifact = {
         runId,
         nodeId,
@@ -1759,47 +2663,12 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
         bytes: owned.bytes.length,
         registeredAt: new Date().toISOString(),
       };
-      artifact.artifactId = artifactIdentity(artifact);
-      const previous = artifactState.artifacts.find(
-        (entry) => entry.artifactId === artifact.artifactId,
-      );
-      if (previous) {
-        if (previous.sha256 !== artifact.sha256) {
-          return failure('paused', 'artifact_hash_mismatch', 'registered artifact changed');
-        }
-        return success('registered', { artifact: structuredClone(previous), replayed: true });
-      }
-
-      let durableRef = null;
-      if (ref.kind === 'git') {
-        durableRef = `refs/relay/collab/${runId}/artifacts/${artifact.artifactId}`;
-        const existing = await gitRun(root, 'rev-parse', '--verify', '--quiet', durableRef);
-        if (existing.ok && existing.stdout.trim() !== owned.gitMeta.resolvedCommit) {
-          return failure('paused', 'artifact_ref_conflict', 'durable artifact ref points to another commit');
-        }
-        if (!existing.ok) {
-          const updated = await gitRun(
-            root,
-            'update-ref',
-            durableRef,
-            owned.gitMeta.resolvedCommit,
-          );
-          if (!updated.ok) {
-            return failure('error', 'git_ref_failed', updated.stderr || updated.stdout);
-          }
-        }
-        artifact.ref.durableRef = durableRef;
-      }
-      artifactState.artifacts.push(artifact);
-      try {
-        await writeJsonState(paths.artifacts, artifactState, {
-          expectedHash: readArtifacts.hash,
-        });
-      } catch (error) {
-        if (durableRef) await gitRun(root, 'update-ref', '-d', durableRef);
-        return failure('paused', 'registry_cas_failed', error?.message || String(error));
-      }
-      return success('registered', { artifact: structuredClone(artifact), replayed: false });
+      return registerArtifactRecord({
+        root,
+        readArtifacts,
+        artifact,
+        pinObject: ref.kind === 'git' ? owned.gitMeta.resolvedCommit : null,
+      });
     });
   };
 
@@ -1833,7 +2702,58 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
       );
     }
     let actual;
-    if (artifact.ref.kind === 'git') {
+    let resolvedTree = null;
+    if (artifact.ref.kind === 'git_tree') {
+      if (
+        artifact.ref.source !== 'output'
+        || !/^[0-9a-f]{40}$/.test(String(artifact.ref.baseSha || ''))
+        || !path.isAbsolute(String(artifact.ref.executionRoot || ''))
+        || typeof artifact.ref.executionBranch !== 'string'
+        || artifact.ref.executionBranch.trim() === ''
+        || !Number.isInteger(artifact.ref.grantVersion)
+        || artifact.ref.grantVersion < 1
+        || !/^[0-9a-f]{40}$/.test(String(artifact.ref.resolvedTree || ''))
+        || !/^sha256:[0-9a-f]{64}$/.test(String(artifact.ref.resultDigest || ''))
+        || artifact.ref.durableRef
+          !== `refs/relay/collab/${runId}/artifacts/${artifact.artifactId}`
+        || artifact.ref.path !== undefined
+      ) {
+        return failure('paused', 'runtime_state_corrupt', 'registered Git tree artifact metadata is invalid');
+      }
+      const liveRef = await gitRun(
+        root,
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        artifact.ref.durableRef,
+      );
+      const liveTree = await gitRun(
+        root,
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        `${artifact.ref.durableRef}^{tree}`,
+      );
+      const liveType = await gitRun(root, 'cat-file', '-t', artifact.ref.durableRef);
+      if (
+        !liveRef.ok
+        || !liveTree.ok
+        || !liveType.ok
+        || liveRef.stdout.trim() !== artifact.ref.resolvedTree
+        || liveTree.stdout.trim() !== artifact.ref.resolvedTree
+        || liveType.stdout.trim() !== 'tree'
+      ) {
+        return failure(
+          'paused',
+          'artifact_tree_mismatch',
+          'durable Git tree ref no longer matches the registered tree',
+        );
+      }
+      const manifest = await treeManifest(root, liveTree.stdout.trim());
+      if (!manifest.ok) return manifest;
+      actual = manifest.sha256;
+      resolvedTree = liveTree.stdout.trim();
+    } else if (artifact.ref.kind === 'git') {
       const source = artifact.ref.source || 'input';
       if (
         !['input', 'output'].includes(source)
@@ -1886,7 +2806,11 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
         { expected: artifact.sha256, actual },
       );
     }
-    return success('verified', { artifact: structuredClone(artifact), actual });
+    return success('verified', {
+      artifact: structuredClone(artifact),
+      actual,
+      ...(resolvedTree ? { resolvedTree } : {}),
+    });
   };
 
   const releaseWriterWorktree = async ({ runId, nodeId } = {}) => {
@@ -2031,6 +2955,7 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
     manager: {
       createWriterWorktree,
       createResultWorkspace,
+      captureTurnOutput,
       recordArtifact,
       verifyArtifact,
       releaseWriterWorktree,
