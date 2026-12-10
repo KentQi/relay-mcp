@@ -1696,6 +1696,100 @@ test('close_waits_for_queued_scheduler_work_before_releasing_the_runtime_root', 
   }
 });
 
+test('close_waits_for_disconnected_inflight_authorization_before_releasing_runtime_root', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  const providerEntered = deferred();
+  const providerRelease = deferred();
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [{
+        id: 'user',
+        identity: {
+          kind: 'user',
+          id: 'user-1',
+        },
+      }],
+      writerInventory: async () => [],
+    });
+    handle.scheduler.authorize = async (request) => {
+      providerEntered.resolve();
+      await providerRelease.promise;
+      return {
+        schemaVersion: 1,
+        ok: true,
+        action: 'authorize',
+        status: 'completed',
+        requestId: request.requestId,
+        details: {
+          approvalId: request.approvalId,
+        },
+      };
+    };
+    const brokerConnection = await connectOnce({
+      socketPath: handle.socketPath,
+      token: handle.token,
+      body: {
+        kind: 'broker_connect',
+        brokerToken: handle.brokerTokens.user,
+      },
+    });
+    assert.equal(brokerConnection.ok, true, JSON.stringify(brokerConnection));
+
+    const socket = net.createConnection(handle.socketPath);
+    const connected = deferred();
+    const socketClosed = deferred();
+    socket.on('connect', connected.resolve);
+    socket.on('close', socketClosed.resolve);
+    socket.on('error', () => {});
+    await connected.promise;
+    socket.write(`${JSON.stringify({
+      protocol: 'relay-collab-coordinator',
+      version: 1,
+      auth: {
+        token: handle.token,
+        uid: process.getuid?.() ?? 0,
+        pid: process.pid,
+      },
+      kind: 'invoke',
+      connectionToken: brokerConnection.connectionToken,
+      request: {
+        root,
+        action: 'authorize',
+        runId: 'run-disconnected-authorize',
+        approvalId: 'approval-disconnected-authorize',
+        decision: 'allow',
+        requestId: 'authorize-disconnected-client',
+      },
+    })}\n`);
+    await providerEntered.promise;
+    socket.destroy();
+    await socketClosed.promise;
+
+    let closeResolved = false;
+    const closing = handle.close().then(() => {
+      closeResolved = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+      closeResolved,
+      false,
+      'coordinator close resolved while an authorization callback still held the runtime root',
+    );
+    providerRelease.resolve();
+    await closing;
+  } finally {
+    providerRelease.resolve();
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('completed_authorize_schedules_the_next_scheduler_iteration', async () => {
   const root = await makeRoot();
   let handle = null;

@@ -405,6 +405,7 @@ export class CollabScheduler {
     });
     this.runnerId = `scheduler-${randomUUID()}`;
     this.effectUnknownPending = new Set();
+    this.runChains = new Map();
   }
 
   async status(runId) {
@@ -1303,17 +1304,64 @@ export class CollabScheduler {
           }
           return { state, events: [], receipt };
         }
-        if (!currentPending || currentPending.status === 'consumed') {
+        const fenceAfterProvider = (message) => {
+          const receipt = effectUnknown(
+            'authorize',
+            normalized.requestId,
+            message,
+            {
+              approvalId: normalized.approvalId,
+              turnId: intent.turnId,
+            },
+          );
+          intent.status = 'effect_unknown';
+          intent.receipt = clone(receipt);
+          intent.unknownReason = message;
+          intent.failedAt = new Date(this.now()).toISOString();
+          const currentPending = run.pendingApprovals?.[normalized.approvalId];
+          const currentTurn = run.turns.find(
+            (item) => item.turnId === intent.turnId,
+          );
+          const currentNode = currentTurn
+            ? nodeOf(run, currentTurn.nodeId)
+            : null;
+          if (currentPending) {
+            currentPending.authorizationStatus = 'effect_unknown';
+          }
+          if (currentTurn) {
+            currentTurn.status = 'effect_unknown';
+            currentTurn.unknownReason = message;
+            currentTurn.permissionStatus = 'effect_unknown';
+            releaseTurnSlot(run, currentTurn);
+          }
+          if (currentNode) {
+            currentNode.status = 'effect_unknown';
+            currentNode.wait = null;
+          }
+          const blocked = setBlocked(
+            run,
+            'effect_unknown',
+            message,
+            {
+              continueCondition: 'resume after confirming termination or isolating the permission continuation',
+              now: this.now(),
+            },
+          );
+          scheduler.blocked = clone(blocked);
           return {
             state,
-            events: [],
-            receipt: rejected(
-              'authorize',
-              'approval_consumed',
-              'permission approval was already consumed',
-              normalized.requestId,
-            ),
+            events: [{
+              type: 'authorization_effect_unknown',
+              approvalId: normalized.approvalId,
+              turnId: intent.turnId,
+            }],
+            receipt,
           };
+        };
+        if (!currentPending || currentPending.status === 'consumed') {
+          return fenceAfterProvider(
+            'permission approval changed after the provider continuation completed',
+          );
         }
         const turn = run.turns.find((item) => item.turnId === currentPending.turnId);
         const node = turn ? nodeOf(run, turn.nodeId) : null;
@@ -1325,16 +1373,9 @@ export class CollabScheduler {
           || node.nodeRevision !== currentPending.nodeRevision
           || currentPending.grantVersion !== (node.grantVersion || 1)
         ) {
-          return {
-            state,
-            events: [],
-            receipt: rejected(
-              'authorize',
-              COLLAB_ERROR_CODES.STALE_TURN,
-              'permission approval no longer matches the current turn, node, or grant',
-              normalized.requestId,
-            ),
-          };
+          return fenceAfterProvider(
+            'permission approval no longer matches the current turn, node, or grant after the provider effect',
+          );
         }
         intent.status = 'completed';
         intent.completedAt = new Date(this.now()).toISOString();
@@ -1448,7 +1489,23 @@ export class CollabScheduler {
     );
   }
 
-  async run(runId) {
+  run(runId) {
+    const previous = this.runChains.get(runId) || Promise.resolve();
+    const current = previous
+      .catch(() => {})
+      .then(() => this.#runLoop(runId));
+    this.runChains.set(runId, current);
+    current
+      .finally(() => {
+        if (this.runChains.get(runId) === current) {
+          this.runChains.delete(runId);
+        }
+      })
+      .catch(() => {});
+    return current;
+  }
+
+  async #runLoop(runId) {
     await this.#reconcileOrphanedTurns(runId);
     const maxTurns = Math.max(1, this.limits.maxTurns);
     const maxConcurrent = Math.max(1, this.limits.maxConcurrent);

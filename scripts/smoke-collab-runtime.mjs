@@ -1631,6 +1631,78 @@ test('authorize_rejects_stale_and_expired_approval_before_provider_effect', asyn
   }
 });
 
+test('authorize_fences_provider_success_when_the_turn_changes_before_commit', async () => {
+  const runId = 'run-runtime-authorize-final-fence';
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    const turn = pending.run.turns[0];
+    assert.ok(approval);
+    harness.scheduler.runtime.authorizePendingApproval = async () => {
+      await harness.store.transact(runId, {}, (state) => {
+        state.run.turns[0].status = 'stale';
+        return {
+          state,
+          events: [{ type: 'turn_changed_during_authorization' }],
+        };
+      });
+      return {
+        ok: true,
+        status: 'resumed',
+        outcome: 'propose',
+        body: { mustNotBeAccepted: true },
+        waitingOn: [],
+        evidence: {
+          source: 'fixture provider continuation',
+        },
+        termination: {
+          completed: true,
+          reason: 'turn.completed',
+        },
+      };
+    };
+
+    const unknown = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-final-state-fence',
+    }, { identity: user });
+    assert.equal(unknown.status, 'effect_unknown', JSON.stringify(unknown));
+    assert.equal(unknown.code, 'effect_unknown');
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'effect_unknown');
+    assert.equal(after.run.nodes[0].status, 'effect_unknown');
+    assert.equal(
+      after.run.scheduler.authorizationIntents[approval.approvalId].status,
+      'effect_unknown',
+    );
+    assert.equal(after.run.blocked.code, 'effect_unknown');
+    assert.equal(after.run.turns[0].turnId, turn.turnId);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test('normalized_permission_action_digest_remains_bound_to_the_live_official_request', async () => {
   const runId = 'run-runtime-permission-normalized-action';
   const expiresAt = Date.now() + 30_000;
