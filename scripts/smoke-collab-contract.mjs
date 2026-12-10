@@ -2,7 +2,9 @@
 // P1 contract smoke: public tool compatibility, strict action validation,
 // trusted identity boundaries, collaboration graph checks, and replayable data.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
@@ -13,9 +15,34 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BASELINE = JSON.parse(
   readFileSync(path.join(ROOT, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json'), 'utf8'),
 );
+const LEGACY_RECEIPTS_PATH = path.join(ROOT, 'scripts', 'fixtures', 'collab', 'legacy-receipts-v1.json');
 const COLLAB_MODULE = new URL('../src/engines/collab/contract.mjs', import.meta.url);
 
 const loadCollab = () => import(COLLAB_MODULE);
+
+const canonicalForTest = (value) => {
+  if (Array.isArray(value)) return value.map(canonicalForTest);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .map((key) => [key, canonicalForTest(value[key])]),
+  );
+};
+
+const digestForTest = (value) =>
+  `sha256:${createHash('sha256').update(JSON.stringify(canonicalForTest(value))).digest('hex')}`;
+
+const FULL_ADAPTER_OPERATIONS = [
+  'probe',
+  'openSession',
+  'resumeSession',
+  'startTurn',
+  'readEvents',
+  'respondPermission',
+  'cancelTurn',
+  'closeSession',
+];
 
 const duties = () => ({
   version: 1,
@@ -132,6 +159,7 @@ const runContext = () => ({
     controlRoot: '/tmp/relay-collab-fixture',
     initiatorId: 'codex-backend',
     planRevision: 0,
+    currentCandidateId: 'candidate-1',
     constraints: duties(),
     candidates: [
       {
@@ -162,6 +190,48 @@ const userContext = (capabilities = {}) => ({
   capabilities,
 });
 
+const startRequest = () => ({
+  root: '/tmp/relay-collab-fixture',
+  action: 'start',
+  mode: 'result',
+  constraints: duties(),
+  requestId: 'request-start-grant',
+});
+
+const startGrantContext = ({
+  initiatorId = 'codex-backend',
+  controlRoot = '/tmp/relay-collab-fixture',
+  constraints = duties(),
+  expiresAt = 1_900_000_100_000,
+  generation = 7,
+  now = 1_900_000_000_000,
+} = {}) => ({
+  trustedChannel: true,
+  now,
+  identity: {
+    kind: 'initiator',
+    id: initiatorId,
+    authenticated: true,
+  },
+  startGrant: {
+    userId: 'user-1',
+    initiatorId,
+    controlRoot,
+    constraintsDigest: digestForTest(constraints),
+    constraints,
+    expiresAt,
+    generation,
+  },
+});
+
+const withNodeWriteScope = (scope, allowedScope = 'src/backend/**') => {
+  const args = planArgs();
+  const context = runContext();
+  args.nodes[1].writeScope = [scope];
+  context.run.constraints.participants[0].writeScope = [allowedScope];
+  return { args, context };
+};
+
 const parseToolReceipt = (result) => {
   const text = result?.content?.map((item) => item.text || '').join('\n') || '';
   return JSON.parse(text);
@@ -172,6 +242,102 @@ const assertRejected = (receipt, code) => {
   assert.equal(receipt.status, 'rejected');
   assert.equal(receipt.code, code);
   assert.equal(receipt.error?.code, code);
+};
+
+const receiptText = (result) =>
+  (result?.content || []).map((item) => item.text || '').join('\n');
+
+const realpathIfPresent = (target) => {
+  try {
+    return realpathSync(target);
+  } catch {
+    return null;
+  }
+};
+
+const normalizeLegacyReceipt = (result, { root, executionRoot }) => {
+  const replacements = [
+    [executionRoot, '<EXECUTION_ROOT>'],
+    [realpathIfPresent(executionRoot), '<EXECUTION_ROOT>'],
+    [root, '<ROOT>'],
+    [realpathIfPresent(root), '<ROOT>'],
+  ].filter(([actual]) => actual).sort((left, right) => right[0].length - left[0].length);
+  let normalizedText = receiptText(result);
+  const seen = new Set();
+  for (const [actual, marker] of replacements) {
+    if (!actual || seen.has(actual)) continue;
+    seen.add(actual);
+    normalizedText = normalizedText.split(actual).join(marker);
+  }
+  return {
+    isError: result?.isError === true,
+    text: normalizedText,
+  };
+};
+
+const collectLegacyReceiptCases = async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-legacy-receipts-'));
+  const executionRoot = path.join(root, '.relay', 'worktrees', 'T900');
+  const normalized = (result) => normalizeLegacyReceipt(result, { root, executionRoot });
+  try {
+    const initialized = await dispatch('relay_init', {
+      root,
+      name: 'legacy-receipts',
+      preset: 'node',
+    });
+    assert.ok(!initialized.isError, receiptText(initialized));
+
+    const cases = {
+      relay_rules: normalized(await dispatch('relay_rules', {})),
+      claim_parameter_error: normalized(
+        await dispatch('relay_claim', { root, task: 'T002', model: '' }),
+      ),
+      claim_unknown_task: normalized(
+        await dispatch('relay_claim', { root, task: 'T999', model: 'legacy-model' }),
+      ),
+      rescue_missing_card: normalized(
+        await dispatch('relay_rescue', { root, action: 'show', id: 'rs-missing' }),
+      ),
+    };
+
+    const tasksPath = path.join(root, 'TASKS.md');
+    const tasks = readFileSync(tasksPath, 'utf8').replace(
+      '## 待办\n',
+      '## 待办\n- [ ] T900 Legacy acceptance failure\n  验收: npm test\n',
+    );
+    writeFileSync(tasksPath, tasks);
+
+    const claimed = await dispatch('relay_claim', {
+      root,
+      task: 'T900',
+      model: 'legacy-model',
+    });
+    assert.ok(!claimed.isError, receiptText(claimed));
+
+    writeFileSync(
+      path.join(executionRoot, 'package.json'),
+      `${JSON.stringify(
+        {
+          name: 'legacy-acceptance-failure',
+          private: true,
+          scripts: { test: 'node -e "process.exit(1)"' },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    cases.session_end_acceptance_failure = normalized(
+      await dispatch('relay_session_end', {
+        root: executionRoot,
+        model: 'legacy-model',
+        summary: 'legacy acceptance failure baseline',
+        done_task: 'T900',
+      }),
+    );
+    return cases;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 };
 
 test('legacy_15_tools_unchanged_and_total_16', async () => {
@@ -201,6 +367,12 @@ test('legacy_15_tools_unchanged_and_total_16', async () => {
     else nonAscii += 1;
   }
   assert.ok(Math.ceil(ascii / 4 + nonAscii * 2) <= 4096, 'tools/list exceeds ~4096 tokens');
+});
+
+test('legacy_representative_receipts_match_c7db361_baseline', async () => {
+  const baseline = JSON.parse(readFileSync(LEGACY_RECEIPTS_PATH, 'utf8'));
+  assert.equal(baseline.sourceCommit, 'c7db361');
+  assert.deepEqual(await collectLegacyReceiptCases(), baseline.cases);
 });
 
 test('all_collab_actions_have_one_normalized_shape', async () => {
@@ -352,6 +524,52 @@ test('confirm_rejects_changed_candidate', async () => {
     participantContext,
   );
   assertRejected(participantConfirmation, 'unauthorized');
+
+  const frozenCurrent = validateCollabRequest(
+    {
+      root: '/tmp/relay-collab-fixture',
+      action: 'confirm',
+      runId: 'run-1',
+      candidateId: 'candidate-1',
+      evidenceDigest: 'sha256:new-candidate',
+      decision: 'accept',
+      requestId: 'request-confirm-frozen',
+    },
+    runContext(),
+  );
+  assert.equal(frozenCurrent.status, 'validated');
+
+  const draftContext = runContext();
+  draftContext.run.candidates[0].status = 'draft';
+  const draft = validateCollabRequest(
+    {
+      root: '/tmp/relay-collab-fixture',
+      action: 'confirm',
+      runId: 'run-1',
+      candidateId: 'candidate-1',
+      evidenceDigest: 'sha256:new-candidate',
+      decision: 'accept',
+      requestId: 'request-confirm-draft',
+    },
+    draftContext,
+  );
+  assertRejected(draft, 'candidate_not_frozen');
+
+  const staleCurrentContext = runContext();
+  staleCurrentContext.run.currentCandidateId = 'candidate-2';
+  const staleCurrent = validateCollabRequest(
+    {
+      root: '/tmp/relay-collab-fixture',
+      action: 'confirm',
+      runId: 'run-1',
+      candidateId: 'candidate-1',
+      evidenceDigest: 'sha256:new-candidate',
+      decision: 'accept',
+      requestId: 'request-confirm-not-current',
+    },
+    staleCurrentContext,
+  );
+  assertRejected(staleCurrent, 'candidate_changed');
 });
 
 test('same_name_participants_are_distinct_and_legal_plan_replays', async () => {
@@ -440,6 +658,43 @@ test('only_trusted_user_can_write_user_constraints', async () => {
   assertRejected(modelApproval, 'unauthorized');
 });
 
+test('initiator_start_requires_user_bound_grant_and_immutable_constraints', async () => {
+  const { validateCollabRequest } = await loadCollab();
+  const args = startRequest();
+
+  assertRejected(validateCollabRequest(args, runContext()), 'unauthorized');
+
+  const boundContext = startGrantContext();
+  const accepted = validateCollabRequest(args, boundContext);
+  assert.equal(accepted.status, 'validated');
+  assert.equal(accepted.code, null);
+
+  const changed = startRequest();
+  changed.constraints.participants[0].role = 'frontend';
+  assertRejected(validateCollabRequest(changed, boundContext), 'start_grant_invalid');
+
+  const expired = startGrantContext({
+    now: 1_900_000_100_001,
+    expiresAt: 1_900_000_100_000,
+  });
+  assertRejected(validateCollabRequest(args, expired), 'start_grant_expired');
+
+  assertRejected(
+    validateCollabRequest({ ...args, root: '/tmp/other-root' }, boundContext),
+    'start_grant_invalid',
+  );
+
+  const wrongInitiator = startGrantContext();
+  wrongInitiator.startGrant.initiatorId = 'kimi-frontend';
+  assertRejected(validateCollabRequest(args, wrongInitiator), 'start_grant_invalid');
+
+  assertRejected(
+    validateCollabRequest({ ...args, user: { id: 'user-1' } }, boundContext),
+    'extra_field',
+  );
+  assert.equal(validateCollabRequest(args, userContext()).status, 'validated');
+});
+
 test('unsupported_mode_and_action_extra_fields_are_rejected', async () => {
   const {
     COLLAB_STATUSES,
@@ -481,6 +736,56 @@ test('user_write_scope_override_is_rejected', async () => {
   assertRejected(receipt, 'user_constraint_violation');
 });
 
+test('write_scope_normalizes_safe_paths_and_rejects_containment_bypasses', async () => {
+  const { validateCollabRequest } = await loadCollab();
+
+  const subpath = withNodeWriteScope('src/backend/file.js');
+  const normalizedSubpath = validateCollabRequest(subpath.args, subpath.context);
+  assert.equal(normalizedSubpath.status, 'validated');
+  assert.equal(
+    normalizedSubpath.details.request.nodes[1].writeScope[0],
+    'src/backend/file.js',
+  );
+
+  const doubled = withNodeWriteScope('src/backend//file.js');
+  const normalizedDouble = validateCollabRequest(doubled.args, doubled.context);
+  assert.equal(normalizedDouble.status, 'validated');
+  assert.equal(
+    normalizedDouble.details.request.nodes[1].writeScope[0],
+    'src/backend/file.js',
+  );
+
+  const normalizedAllowed = withNodeWriteScope('src/backend/file.js', 'src//backend/**');
+  assert.equal(validateCollabRequest(normalizedAllowed.args, normalizedAllowed.context).status, 'validated');
+
+  const fileGlob = withNodeWriteScope('src/backend/file.js', 'src/backend/*.js');
+  fileGlob.args.participants[0].writeScope = ['src/backend/file.js'];
+  assert.equal(validateCollabRequest(fileGlob.args, fileGlob.context).status, 'validated');
+
+  const globEscape = withNodeWriteScope('src/backend/nested/file.js', 'src/backend/*.js');
+  globEscape.args.participants[0].writeScope = ['src/backend/nested/file.js'];
+  assertRejected(
+    validateCollabRequest(globEscape.args, globEscape.context),
+    'user_constraint_violation',
+  );
+
+  for (const invalidScope of [
+    'src/backend/../secret/**',
+    'src/backend/../../secret/**',
+    '/tmp/secret/**',
+    'C:\\secret\\**',
+  ]) {
+    const invalid = withNodeWriteScope(invalidScope);
+    assertRejected(validateCollabRequest(invalid.args, invalid.context), 'invalid_request');
+  }
+
+  const outOfBounds = withNodeWriteScope('src/frontend/file.js');
+  assertRejected(
+    validateCollabRequest(outOfBounds.args, outOfBounds.context),
+    'user_constraint_violation',
+  );
+});
+
 test('user_order_override_is_rejected', async () => {
   const { validateCollabRequest } = await loadCollab();
   const receipt = validateCollabRequest(planArgs({ missingUserOrder: true }), runContext());
@@ -513,6 +818,7 @@ test('node_model_override_cannot_bypass_user_constraint', async () => {
       verified: true,
       version: 'fixture',
       evidenceRef: 'fixture://verified-capability',
+      operations: [...FULL_ADAPTER_OPERATIONS],
       models: ['user-selected-model', 'node-override-model'],
       supportsEffort: true,
       efforts: ['high'],
@@ -588,6 +894,8 @@ test('kimi_effort_preserves_capability_unsupported', async () => {
       'kimi-code': {
         verified: true,
         version: '2.9.1',
+        evidenceRef: 'fixture://kimi-2.9.1-no-effort',
+        operations: [...FULL_ADAPTER_OPERATIONS],
         models: ['kimi-k2'],
         supportsEffort: false,
       },
@@ -617,7 +925,8 @@ test('mcp_and_cli_return_shared_machine_receipts_and_reject_extra_fields', async
     thatWasNotInTheContract: true,
   });
   assert.equal(extra.isError, true);
-  assertRejected(parseToolReceipt(extra), 'extra_field');
+  const extraReceipt = parseToolReceipt(extra);
+  assertRejected(extraReceipt, 'extra_field');
 
   const cli = spawnSync(
     process.execPath,
@@ -637,41 +946,131 @@ test('mcp_and_cli_return_shared_machine_receipts_and_reject_extra_fields', async
     ],
     { cwd: ROOT, encoding: 'utf8' },
   );
-  assert.equal(cliExtra.status, 2);
-  assert.match(cliExtra.stderr, /unknown parameter|未知参数/i);
-  assert.match(cliExtra.stderr, /thatWasNotInTheContract/);
+  assert.equal(cliExtra.status, 1, cliExtra.stderr);
+  assert.deepEqual(JSON.parse(cliExtra.stdout), extraReceipt);
+  assert.equal(cliExtra.stderr, '');
+
+  const legacyCliExtra = spawnSync(
+    process.execPath,
+    [
+      path.join(ROOT, 'src', 'cli.mjs'),
+      'relay_claim',
+      '--json',
+      '{"task":"T001","model":"fixture-model","thatWasNotInTheContract":true}',
+    ],
+    { cwd: ROOT, encoding: 'utf8' },
+  );
+  assert.equal(legacyCliExtra.status, 2);
+  assert.match(legacyCliExtra.stderr, /unknown parameter|未知参数/i);
 });
 
 test('adapter_operation_contract_is_explicit_and_fail_closed', async () => {
   const {
     ADAPTER_OPERATIONS,
+    REQUIRED_CAPABILITY_OPERATIONS,
     normalizeAdapterCapability,
   } = await loadCollab();
 
-  assert.deepEqual(ADAPTER_OPERATIONS, [
+  assert.deepEqual(ADAPTER_OPERATIONS, FULL_ADAPTER_OPERATIONS);
+  assert.deepEqual(REQUIRED_CAPABILITY_OPERATIONS, [
     'probe',
     'openSession',
-    'resumeSession',
     'startTurn',
     'readEvents',
-    'respondPermission',
-    'cancelTurn',
     'closeSession',
   ]);
   const accepted = normalizeAdapterCapability({
     adapterId: 'fixture',
     version: '1.0.0',
     verified: true,
-    operations: [...ADAPTER_OPERATIONS],
+    evidenceRef: 'fixture://capability-proof',
+    operations: [...FULL_ADAPTER_OPERATIONS],
+    models: ['fixture-model'],
+    supportsEffort: true,
+    efforts: ['low', 'high'],
   });
   assert.equal(accepted.ok, true);
   assert.equal(accepted.capability.verified, true);
-  const rejected = normalizeAdapterCapability({
+  assert.deepEqual(accepted.capability.efforts, ['low', 'high']);
+
+  const missingEvidence = normalizeAdapterCapability({
     adapterId: 'fixture',
     version: '1.0.0',
     verified: true,
+    operations: [...FULL_ADAPTER_OPERATIONS],
+  });
+  assertRejected(missingEvidence.receipt, 'invalid_request');
+  assert.match(missingEvidence.receipt.error.message, /evidenceRef/);
+
+  const missingOperation = normalizeAdapterCapability({
+    adapterId: 'fixture',
+    version: '1.0.0',
+    verified: true,
+    evidenceRef: 'fixture://capability-proof',
+    operations: ['openSession', 'startTurn'],
+  });
+  assertRejected(missingOperation.receipt, 'invalid_request');
+  assert.match(missingOperation.receipt.error.message, /probe/i);
+
+  const missingEfforts = normalizeAdapterCapability({
+    adapterId: 'fixture',
+    version: '1.0.0',
+    verified: true,
+    evidenceRef: 'fixture://capability-proof',
+    operations: [...FULL_ADAPTER_OPERATIONS],
+    supportsEffort: true,
+  });
+  assertRejected(missingEfforts.receipt, 'invalid_request');
+
+  const unknownOperation = normalizeAdapterCapability({
+    adapterId: 'fixture',
+    version: '1.0.0',
+    verified: true,
+    evidenceRef: 'fixture://capability-proof',
     operations: ['openSession', 'inventedOperation'],
   });
-  assertRejected(rejected.receipt, 'invalid_request');
-  assert.match(rejected.receipt.error.message, /inventedOperation/);
+  assertRejected(unknownOperation.receipt, 'invalid_request');
+  assert.match(unknownOperation.receipt.error.message, /inventedOperation/);
+});
+
+test('model_and_effort_require_measured_capability_enums', async () => {
+  const { validateCollabRequest } = await loadCollab();
+  const constraints = duties();
+  constraints.participants[1] = {
+    ...constraints.participants[1],
+    model: 'kimi-k2',
+    effort: 'high',
+  };
+  const profile = {
+    verified: true,
+    version: '2.9.1',
+    evidenceRef: 'fixture://kimi-capability',
+    operations: [...FULL_ADAPTER_OPERATIONS],
+    models: ['kimi-k2'],
+    supportsEffort: true,
+    efforts: ['low'],
+  };
+  const args = { ...startRequest(), constraints };
+
+  assertRejected(
+    validateCollabRequest(args, userContext({ 'kimi-code': profile })),
+    'capability_unsupported',
+  );
+  assert.equal(
+    validateCollabRequest(
+      args,
+      userContext({ 'kimi-code': { ...profile, efforts: ['low', 'high'] } }),
+    ).status,
+    'validated',
+  );
+
+  const unsupportedModel = structuredClone(args);
+  unsupportedModel.constraints.participants[1].model = 'unlisted-model';
+  assertRejected(
+    validateCollabRequest(
+      unsupportedModel,
+      userContext({ 'kimi-code': { ...profile, efforts: ['low', 'high'] } }),
+    ),
+    'capability_unsupported',
+  );
 });

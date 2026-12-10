@@ -34,6 +34,14 @@ export const ADAPTER_OPERATIONS = Object.freeze([
   'closeSession',
 ]);
 
+export const REQUIRED_CAPABILITY_OPERATIONS = Object.freeze([
+  'probe',
+  'openSession',
+  'startTurn',
+  'readEvents',
+  'closeSession',
+]);
+
 export const COLLAB_STATUSES = Object.freeze({
   VALIDATED: 'validated',
   ACCEPTED: 'accepted',
@@ -60,8 +68,11 @@ export const COLLAB_ERROR_CODES = Object.freeze({
   VERSION_CONFLICT: 'version_conflict',
   STALE_TURN: 'stale_turn',
   CANDIDATE_CHANGED: 'candidate_changed',
+  CANDIDATE_NOT_FROZEN: 'candidate_not_frozen',
   IDEMPOTENCY_CONFLICT: 'idempotency_conflict',
   NOT_FOUND: 'not_found',
+  START_GRANT_INVALID: 'start_grant_invalid',
+  START_GRANT_EXPIRED: 'start_grant_expired',
   COORDINATOR_UNAVAILABLE: 'coordinator_unavailable',
 });
 
@@ -147,10 +158,21 @@ const CAPABILITY_FIELDS = new Set([
   'adapterId',
   'version',
   'verified',
+  'evidenceRef',
   'operations',
   'models',
   'supportsEffort',
-  'evidenceRef',
+  'efforts',
+]);
+
+const START_GRANT_FIELDS = new Set([
+  'userId',
+  'initiatorId',
+  'controlRoot',
+  'constraintsDigest',
+  'constraints',
+  'expiresAt',
+  'generation',
 ]);
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -233,6 +255,64 @@ const assignStringArray = (target, source, key, label) => {
   return null;
 };
 
+const normalizeScopeEntry = (value, label) => {
+  const read = stringValue(value, label);
+  if (!read.ok) return read;
+  if (/[\u0000-\u001f\u007f]/.test(read.value)) {
+    return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, `${label} contains a control character`);
+  }
+  const portable = read.value.replaceAll('\\', '/');
+  if (
+    portable.startsWith('/')
+    || portable === '~'
+    || portable.startsWith('~/')
+    || /^[A-Za-z]:\//.test(portable)
+  ) {
+    return failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      `${label} must be a repository-relative scope`,
+    );
+  }
+  const segments = [];
+  for (const segment of portable.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') {
+      return failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        `${label} must not traverse outside its repository-relative scope`,
+      );
+    }
+    if (
+      segment.includes(':')
+      || (segment.includes('**') && segment !== '**')
+      || /[?[\]{}]/.test(segment)
+      || !/^[A-Za-z0-9._@+*~-]+$/.test(segment)
+    ) {
+      return failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        `${label} contains an unsupported path or glob segment: ${segment}`,
+      );
+    }
+    segments.push(segment);
+  }
+  if (segments.length === 0) {
+    return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, `${label} must not be empty`);
+  }
+  return { ok: true, value: segments.join('/') };
+};
+
+const normalizeScopeArray = (value, label) => {
+  const entries = stringArrayValue(value, label);
+  if (!entries.ok) return entries;
+  const normalized = [];
+  for (let index = 0; index < entries.value.length; index += 1) {
+    const scope = normalizeScopeEntry(entries.value[index], `${label}[${index}]`);
+    if (!scope.ok) return scope;
+    if (!normalized.includes(scope.value)) normalized.push(scope.value);
+  }
+  return { ok: true, value: normalized };
+};
+
 const normalizeParticipant = (value, label) => {
   if (!isObject(value)) {
     return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, `${label} must be an object`, { path: label });
@@ -254,8 +334,11 @@ const normalizeParticipant = (value, label) => {
     const error = assignString(participant, value, key, label);
     if (error) return error;
   }
-  const scopeError = assignStringArray(participant, value, 'writeScope', label);
-  if (scopeError) return scopeError;
+  if (Object.hasOwn(value, 'writeScope')) {
+    const scope = normalizeScopeArray(value.writeScope, `${label}.writeScope`);
+    if (!scope.ok) return scope;
+    participant.writeScope = scope.value;
+  }
   return { ok: true, value: participant };
 };
 
@@ -302,9 +385,14 @@ const normalizeNode = (value, label) => {
     const error = assignString(node, value, key, label);
     if (error) return error;
   }
-  for (const key of ['dependsOn', 'inputRefs', 'writeScope']) {
+  for (const key of ['dependsOn', 'inputRefs']) {
     const error = assignStringArray(node, value, key, label);
     if (error) return error;
+  }
+  if (Object.hasOwn(value, 'writeScope')) {
+    const scope = normalizeScopeArray(value.writeScope, `${label}.writeScope`);
+    if (!scope.ok) return scope;
+    node.writeScope = scope.value;
   }
   node.dependsOn ||= [];
   node.inputRefs ||= [];
@@ -577,6 +665,65 @@ const runState = (request, context) => {
   return { run, error: null };
 };
 
+const invalidStartGrant = (message) =>
+  failure(COLLAB_ERROR_CODES.START_GRANT_INVALID, message);
+
+const validateInitiatorStartGrant = (request, identity, context) => {
+  const grant = context?.startGrant;
+  if (!isObject(grant)) {
+    return failure(
+      COLLAB_ERROR_CODES.UNAUTHORIZED,
+      'initiator start requires a user-bound startGrant',
+    );
+  }
+  const extra = unknownFields(grant, START_GRANT_FIELDS, 'startGrant');
+  if (extra) return invalidStartGrant(extra.message);
+  for (const key of START_GRANT_FIELDS) {
+    const missing = requiredField(grant, key, 'startGrant');
+    if (missing) return invalidStartGrant(missing.message);
+  }
+
+  const userId = stringValue(grant.userId, 'startGrant.userId');
+  if (!userId.ok) return invalidStartGrant(userId.message);
+  const initiatorId = stringValue(grant.initiatorId, 'startGrant.initiatorId');
+  if (!initiatorId.ok) return invalidStartGrant(initiatorId.message);
+  const controlRoot = stringValue(grant.controlRoot, 'startGrant.controlRoot');
+  if (!controlRoot.ok) return invalidStartGrant(controlRoot.message);
+  const constraintsDigest = stringValue(
+    grant.constraintsDigest,
+    'startGrant.constraintsDigest',
+  );
+  if (!constraintsDigest.ok) return invalidStartGrant(constraintsDigest.message);
+  const expiresAt = integerValue(grant.expiresAt, 'startGrant.expiresAt', { min: 0 });
+  if (!expiresAt.ok) return invalidStartGrant(expiresAt.message);
+  const generation = integerValue(grant.generation, 'startGrant.generation', { min: 1 });
+  if (!generation.ok) return invalidStartGrant(generation.message);
+  const snapshot = normalizeConstraints(grant.constraints, 'startGrant.constraints');
+  if (!snapshot.ok) return invalidStartGrant(snapshot.message);
+
+  if (
+    initiatorId.value !== identity.id
+    || controlRoot.value !== request.root
+    || !request.constraints
+    || canonicalJson(snapshot.value) !== canonicalJson(request.constraints)
+  ) {
+    return invalidStartGrant(
+      'startGrant must bind the same user-approved initiator, controlRoot, and immutable constraints',
+    );
+  }
+  if (constraintsDigest.value !== collabConstraintsDigest(snapshot.value)) {
+    return invalidStartGrant('startGrant.constraintsDigest does not match its constraints snapshot');
+  }
+  const now = Number.isFinite(context?.now) ? context.now : Date.now();
+  if (now >= expiresAt.value) {
+    return failure(
+      COLLAB_ERROR_CODES.START_GRANT_EXPIRED,
+      'startGrant has expired; request fresh user authorization',
+    );
+  }
+  return null;
+};
+
 const initiatorIdOf = (run) => run.initiatorId || run.initiator?.id || null;
 
 const participantIdOf = (identity) => identity.participantId || identity.id;
@@ -602,13 +749,14 @@ const authorizeRequest = (request, context) => {
   }
 
   if (request.action === 'start') {
-    if (identity.kind !== 'user') {
-      return failure(
-        COLLAB_ERROR_CODES.UNAUTHORIZED,
-        'only the trusted user channel may write user constraints or approvals',
-      );
+    if (identity.kind === 'user') return null;
+    if (identity.kind === 'initiator') {
+      return validateInitiatorStartGrant(request, identity, context);
     }
-    return null;
+    return failure(
+      COLLAB_ERROR_CODES.UNAUTHORIZED,
+      'only a trusted user or a user-authorized initiator may start a collaboration run',
+    );
   }
 
   const { run, error } = runState(request, context);
@@ -675,23 +823,37 @@ const duplicateId = (items, key) => {
 const capabilityFor = (context, adapterId) => {
   const capabilities = context?.capabilities;
   if (Array.isArray(capabilities)) {
-    return capabilities.find((item) => item?.adapterId === adapterId) || null;
+    const capability = capabilities.find((item) => item?.adapterId === adapterId);
+    return capability || null;
   }
-  if (isObject(capabilities)) return capabilities[adapterId] || null;
+  if (isObject(capabilities) && capabilities[adapterId]) {
+    return {
+      ...capabilities[adapterId],
+      adapterId,
+    };
+  }
   return null;
 };
 
 const validateCapabilitySelection = (selection, context, label) => {
   if (!selection.model && !selection.effort) return null;
-  const capability = capabilityFor(context, selection.adapterId);
-  if (!capability || capability.verified !== true || !capability.version) {
+  const rawCapability = capabilityFor(context, selection.adapterId);
+  const normalized = normalizeAdapterCapability(rawCapability);
+  if (!normalized.ok) {
     return failure(
       COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
-      `${label} requests model/effort without a verified capability profile`,
+      `${label} requires a complete capability profile with evidence and required operations`,
+    );
+  }
+  const capability = normalized.capability;
+  if (capability.verified !== true) {
+    return failure(
+      COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
+      `${label} capability profile is not verified`,
     );
   }
   if (selection.model) {
-    const models = Array.isArray(capability.models) ? capability.models : [];
+    const models = capability.models || [];
     if (!models.includes(selection.model)) {
       return failure(
         COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
@@ -700,22 +862,49 @@ const validateCapabilitySelection = (selection, context, label) => {
     }
   }
   if (selection.effort) {
-    const efforts = Array.isArray(capability.efforts) ? capability.efforts : null;
-    if (capability.supportsEffort !== true || (efforts && !efforts.includes(selection.effort))) {
+    const efforts = capability.efforts || [];
+    if (capability.supportsEffort !== true || !efforts.includes(selection.effort)) {
       return failure(
         COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
-        `${label} effort is not supported by the verified adapter profile; pause instead of using an unverified value`,
+        `${label} effort is not in the measured adapter support enum; pause instead of using an unverified value`,
       );
     }
   }
   return null;
 };
 
+const segmentMatches = (pattern, value) => {
+  if (!pattern.includes('*')) return pattern === value;
+  const escaped = pattern
+    .split('*')
+    .map((part) => part.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&'))
+    .join('[^/]*');
+  return new RegExp(`^${escaped}$`).test(value);
+};
+
+const candidateSegmentWithin = (allowed, candidate) => {
+  if (candidate === allowed || allowed === '*') return candidate !== '**';
+  if (candidate.includes('*')) return false;
+  return segmentMatches(allowed, candidate);
+};
+
 const scopeWithin = (candidate, allowed) => {
-  if (candidate === allowed || allowed === '**') return true;
-  if (!allowed.endsWith('/**')) return false;
-  const prefix = allowed.slice(0, -2);
-  return candidate === prefix || candidate.startsWith(`${prefix}/`);
+  if (allowed === '**' || candidate === allowed) return true;
+  const allowedSegments = allowed.split('/');
+  const candidateSegments = candidate.split('/');
+  if (allowedSegments.at(-1) === '**') {
+    const prefix = allowedSegments.slice(0, -1);
+    if (candidateSegments.length < prefix.length) return false;
+    return prefix.every((segment, index) =>
+      candidateSegmentWithin(segment, candidateSegments[index]),
+    );
+  }
+  if (candidateSegments.includes('**') || candidateSegments.length !== allowedSegments.length) {
+    return false;
+  }
+  return allowedSegments.every((segment, index) =>
+    candidateSegmentWithin(segment, candidateSegments[index]),
+  );
 };
 
 const scopesWithin = (candidateScopes, allowedScopes) => {
@@ -1001,6 +1190,18 @@ const validateConfirm = (request, context) => {
       `candidate not found: ${request.candidateId}`,
     );
   }
+  if (run.currentCandidateId !== request.candidateId) {
+    return failure(
+      COLLAB_ERROR_CODES.CANDIDATE_CHANGED,
+      'candidate is no longer the current candidate for this run',
+    );
+  }
+  if (candidate.status !== 'frozen') {
+    return failure(
+      COLLAB_ERROR_CODES.CANDIDATE_NOT_FROZEN,
+      'confirm requires a candidate with status=frozen',
+    );
+  }
   if (candidate.evidenceDigest !== request.evidenceDigest) {
     return failure(
       COLLAB_ERROR_CODES.CANDIDATE_CHANGED,
@@ -1096,6 +1297,9 @@ const canonicalValue = (value) => {
 
 const canonicalJson = (value) => JSON.stringify(canonicalValue(value));
 
+export const collabConstraintsDigest = (constraints) =>
+  `sha256:${createHash('sha256').update(canonicalJson(constraints)).digest('hex')}`;
+
 export const collabIdempotencyKey = ({ controlRoot, identity, request }) => {
   const stableIdentity = identity
     ? {
@@ -1161,21 +1365,17 @@ export const normalizeAdapterCapability = (value) => {
 
   const adapterId = requiredField(value, 'adapterId', 'capability');
   const version = requiredField(value, 'version', 'capability');
+  const evidenceRef = requiredField(value, 'evidenceRef', 'capability');
   const operations = requiredField(value, 'operations', 'capability');
-  if (adapterId || version || operations) {
-    const error = adapterId || version || operations;
+  if (adapterId || version || evidenceRef || operations) {
+    const error = adapterId || version || evidenceRef || operations;
     return { ok: false, receipt: rejectedReceipt(null, error) };
   }
   const normalized = {};
-  for (const key of ['adapterId', 'version']) {
+  for (const key of ['adapterId', 'version', 'evidenceRef']) {
     const read = stringValue(value[key], `capability.${key}`);
     if (!read.ok) return { ok: false, receipt: rejectedReceipt(null, read) };
     normalized[key] = read.value;
-  }
-  if (Object.hasOwn(value, 'evidenceRef')) {
-    const read = stringValue(value.evidenceRef, 'capability.evidenceRef');
-    if (!read.ok) return { ok: false, receipt: rejectedReceipt(null, read) };
-    normalized.evidenceRef = read.value;
   }
   if (typeof value.verified !== 'boolean') {
     const error = failure(
@@ -1197,9 +1397,19 @@ export const normalizeAdapterCapability = (value) => {
     );
     return { ok: false, receipt: rejectedReceipt(null, error) };
   }
+  const missingRequiredOperation = REQUIRED_CAPABILITY_OPERATIONS.find(
+    (operation) => !readOperations.value.includes(operation),
+  );
+  if (missingRequiredOperation) {
+    const error = failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      `capability.operations is missing required operation: ${missingRequiredOperation}`,
+    );
+    return { ok: false, receipt: rejectedReceipt(null, error) };
+  }
   normalized.operations = readOperations.value;
   if (Object.hasOwn(value, 'models')) {
-    const models = stringArrayValue(value.models, 'capability.models');
+    const models = stringArrayValue(value.models, 'capability.models', { nonEmpty: true });
     if (!models.ok) return { ok: false, receipt: rejectedReceipt(null, models) };
     normalized.models = models.value;
   }
@@ -1212,6 +1422,25 @@ export const normalizeAdapterCapability = (value) => {
       return { ok: false, receipt: rejectedReceipt(null, error) };
     }
     normalized.supportsEffort = value.supportsEffort;
+  }
+  if (Object.hasOwn(value, 'efforts')) {
+    const efforts = stringArrayValue(value.efforts, 'capability.efforts', { nonEmpty: true });
+    if (!efforts.ok) return { ok: false, receipt: rejectedReceipt(null, efforts) };
+    normalized.efforts = efforts.value;
+  }
+  if (normalized.supportsEffort === true && !normalized.efforts) {
+    const error = failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      'capability.efforts is required when supportsEffort is true',
+    );
+    return { ok: false, receipt: rejectedReceipt(null, error) };
+  }
+  if (normalized.supportsEffort !== true && normalized.efforts) {
+    const error = failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      'capability.efforts must be absent unless supportsEffort is true',
+    );
+    return { ok: false, receipt: rejectedReceipt(null, error) };
   }
   return { ok: true, capability: normalized };
 };
