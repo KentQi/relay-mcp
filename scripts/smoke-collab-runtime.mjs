@@ -1,14 +1,27 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { execFile as execFileCallback } from 'node:child_process';
-import { access, mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import {
+  access,
+  mkdtemp,
+  mkdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { collabConstraintsDigest } from '../src/engines/collab/contract.mjs';
 import { createCollabWorktreeManager } from '../src/engines/collab/worktrees.mjs';
-import { CollabStore } from '../src/engines/collab/store.mjs';
+import {
+  CollabStore,
+  ensureBindingLedger,
+  publishRootBinding,
+  readClaimGeneration,
+} from '../src/engines/collab/store.mjs';
 import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
 import { CollabScheduler } from '../src/engines/collab/scheduler.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
@@ -106,6 +119,38 @@ const setupRuntimeHarness = async ({
   runtimeFactory = null,
 }) => {
   const fixture = await makeRuntimeRoot();
+  let executionRoot = fixture.root;
+  let executionBranch = 'main';
+  if (mode === 'worktree') {
+    const claimDir = path.join(fixture.root, '.relay', 'claims');
+    await mkdir(claimDir, { recursive: true });
+    await writeFile(
+      path.join(claimDir, `${task}.lock`),
+      `${JSON.stringify({
+        version: 2,
+        holder: 'runtime-fixture',
+        token: `${task}-claim-token`,
+        acquiredAt: new Date().toISOString(),
+        ttlMinutes: 240,
+      })}\n`,
+      'utf8',
+    );
+    executionRoot = path.join(fixture.root, '.relay', 'worktrees', task);
+    await mkdir(path.dirname(executionRoot), { recursive: true });
+    await execFile('git', [
+      '-C',
+      fixture.root,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      `relay/${task}`,
+      executionRoot,
+      fixture.head,
+    ]);
+    executionRoot = await realpath(executionRoot);
+    executionBranch = `relay/${task}`;
+  }
   const constraints = constraintsFor(workerParticipant, mode);
   const startGrant = withStartGrant
     ? {
@@ -119,15 +164,22 @@ const setupRuntimeHarness = async ({
       }
     : null;
   const store = new CollabStore({ controlRoot: fixture.root });
+  if (mode === 'worktree') {
+    await ensureBindingLedger(fixture.root);
+  }
   await store.initializeRun(runId, {
     run: {
       runId,
       controlRoot: fixture.root,
       mode,
       task,
+      baseSha: fixture.head,
+      branch: 'main',
+      expectedHead: fixture.head,
+      executionRoot,
+      executionBranch,
       initiatorId: 'initiator-1',
       initiator: { id: 'initiator-1', kind: 'initiator' },
-      baseSha: fixture.head,
       grantVersion: 1,
       planRevision: 0,
       currentCandidateId: null,
@@ -147,8 +199,22 @@ const setupRuntimeHarness = async ({
     acceptedCommands: {},
     cancelled: false,
   });
+  if (mode === 'worktree') {
+    await publishRootBinding({
+      controlRoot: fixture.root,
+      runId,
+      mode,
+      task,
+      initiatorId: 'initiator-1',
+      executionRoot,
+      executionBranch,
+      baseSha: fixture.head,
+      claimGeneration: await readClaimGeneration(fixture.root, task),
+    });
+  }
   const managerReceipt = await createCollabWorktreeManager({
     controlRoot: fixture.root,
+    captureAuthority: store.captureVerifier,
   });
   assert.equal(managerReceipt.ok, true, managerReceipt.message);
   const invocations = [];
@@ -187,6 +253,10 @@ const setupRuntimeHarness = async ({
     ...fixture,
     store,
     scheduler,
+    manager: managerReceipt.manager,
+    managerReceipt,
+    executionRoot,
+    executionBranch,
     adapter,
     invocations,
     startGrant,
@@ -276,6 +346,121 @@ test('scheduler_binds_real_p4_receipts_to_a_real_p5_workspace_and_fence', async 
     assert.equal(harness.invocations.length, 1);
     assert.equal(harness.invocations[0].cwd, turn.workspace.path);
   } finally {
+    await harness.cleanup();
+  }
+});
+
+test('worktree proposal is not accepted or delivered until durable capture completes', async () => {
+  const runId = 'run-runtime-capture-ordering';
+  let releaseCapture;
+  const captureRelease = new Promise((resolve) => {
+    releaseCapture = resolve;
+  });
+  let observeCapture;
+  const captureStarted = new Promise((resolve) => {
+    observeCapture = resolve;
+  });
+  let commandError = null;
+  const harness = await setupRuntimeHarness({
+    runId,
+    mode: 'worktree',
+    task: 'T088',
+    withStartGrant: true,
+    runCommand: async (invocation) => {
+      try {
+        const sourceDir = path.join(invocation.cwd, 'src');
+        await mkdir(sourceDir, { recursive: true });
+        await writeFile(path.join(sourceDir, 'captured.txt'), 'durable result\n');
+      } catch (error) {
+        commandError = error;
+        throw error;
+      }
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl(successfulEvents({ summary: 'durable worktree result' })),
+        stderr: '',
+      };
+    },
+  });
+  try {
+    const realCapture = harness.manager.captureTurnOutput.bind(harness.manager);
+    harness.manager.captureTurnOutput = async (input) => {
+      observeCapture();
+      await captureRelease;
+      return realCapture(input);
+    };
+
+    const running = harness.scheduler.run(runId);
+    const observed = await Promise.race([
+      captureStarted.then(() => ({ captureObserved: true, earlyResult: null })),
+      running.then(
+        (earlyResult) => ({ captureObserved: false, earlyResult }),
+        (error) => ({ captureObserved: false, earlyResult: { error: error.message } }),
+      ),
+    ]);
+    const { captureObserved } = observed;
+    let earlyResult = null;
+    if (!captureObserved) {
+      releaseCapture();
+      earlyResult = observed.earlyResult;
+    }
+    assert.equal(
+      captureObserved,
+      true,
+      `scheduler did not invoke durable capture: ${JSON.stringify({
+        earlyResult,
+        invocations: harness.invocations,
+        commandError: commandError ? {
+          message: commandError.message,
+          code: commandError.code,
+          stack: commandError.stack,
+        } : null,
+      })}`,
+    );
+
+    const pending = await harness.scheduler.status(runId);
+    assert.equal(
+      pending.run.results.some((result) => result.status === 'accepted'),
+      false,
+      JSON.stringify(pending.run.results),
+    );
+    const pendingInbox = await harness.scheduler.inbox({
+      root: harness.root,
+      action: 'inbox',
+      runId,
+      recipient: 'initiator-1',
+      limit: 10,
+    });
+    assert.equal(
+      pendingInbox.details.items.some((item) => item.kind === 'turn_result'),
+      false,
+      JSON.stringify(pendingInbox.details.items),
+    );
+
+    releaseCapture();
+    const completed = await running;
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+    const snapshot = await harness.scheduler.status(runId);
+    const accepted = snapshot.run.results.find((result) => result.status === 'accepted');
+    assert.ok(accepted, JSON.stringify(snapshot.run.results));
+    assert.match(accepted.artifactId, /^artifact-[0-9a-f]{24}$/);
+    const artifactState = JSON.parse(await readFile(
+      path.join(harness.root, '.relay', 'collab', runId, 'artifacts.json'),
+      'utf8',
+    ));
+    const artifact = artifactState.artifacts.find(
+      (item) => item.artifactId === accepted.artifactId,
+    );
+    assert.ok(artifact, JSON.stringify(artifactState.artifacts));
+    assert.equal(artifact.turnId, accepted.turnId);
+    assert.equal(artifact.ref.resultId, accepted.resultId);
+    assert.equal(artifact.ref.baseSha, harness.head);
+    assert.equal(artifact.ref.executionRoot, harness.executionRoot);
+    assert.equal(artifact.ref.executionBranch, harness.executionBranch);
+    assert.match(artifact.ref.resultDigest, /^sha256:[0-9a-f]{64}$/);
+  } finally {
+    releaseCapture();
     await harness.cleanup();
   }
 });

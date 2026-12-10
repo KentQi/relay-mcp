@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -731,6 +732,9 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
       `${JSON.stringify(originalLock)}\n`,
       'utf8',
     );
+    const executionRoot = path.join(root, '.relay', 'worktrees', task);
+    await mkdir(executionRoot, { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', `relay/${task}`, executionRoot]);
     const claimGeneration = await readClaimGeneration(root, task);
     await ensureBindingLedger(root);
     const store = new CollabStore({ controlRoot: root });
@@ -769,7 +773,8 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
       mode: 'worktree',
       task,
       initiatorId: 'initiator-1',
-      executionRoot: path.join(root, '.relay', 'worktrees', task),
+      executionRoot,
+      executionBranch: `relay/${task}`,
       baseSha: 'a'.repeat(40),
       claimGeneration,
     });
@@ -781,9 +786,99 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
         return { outcome: 'propose', body: { shouldNotRun: true } };
       },
     });
+    const openSession = adapter.openSession.bind(adapter);
+    adapter.openSession = async (context) => ({
+      ...await openSession(context),
+      cwd: context.cwd,
+      writeScope: context.writeScope,
+      executionFence: context.executionFence,
+      userId: context.userId,
+      grantVersion: context.grantVersion,
+    });
+    const workspacePath = path.join(
+      root,
+      '.relay',
+      'collab',
+      runId,
+      'worktrees',
+      'n1',
+    );
+    const worktreeManager = {
+      async createWriterWorktree(request) {
+        await mkdir(workspacePath, { recursive: true });
+        const executionFence = {
+          version: 1,
+          verified: true,
+          backend: 'sandbox-exec',
+          workspaceRoot: workspacePath,
+          writeScope: request.writeScope,
+          userId: request.userId,
+          grantVersion: request.grantVersion,
+          network: false,
+          networkPolicy: 'denied',
+        };
+        return {
+          ok: true,
+          status: 'ready',
+          worktree: {
+            runId: request.runId,
+            nodeId: request.nodeId,
+            mode: 'worktree',
+            path: workspacePath,
+            absolutePath: workspacePath,
+            baseSha: request.baseSha,
+            executionRoot: request.executionRoot,
+            executionBranch: request.executionBranch,
+            writeScope: request.writeScope,
+            executionFence,
+            status: 'active',
+          },
+        };
+      },
+      async captureTurnOutput({ capability }) {
+        const facts = store.captureVerifier.read(capability);
+        const artifactId = `artifact-${'b'.repeat(24)}`;
+        return {
+          ok: true,
+          artifactId,
+          artifact: {
+            artifactId,
+            runId: facts.runId,
+            nodeId: facts.nodeId,
+            turnId: facts.turnId,
+            ref: {
+              kind: 'git_tree',
+              source: 'output',
+              baseSha: facts.baseSha,
+              executionRoot: facts.executionRoot,
+              executionBranch: facts.executionBranch,
+              grantVersion: facts.grantVersion,
+              planRevision: facts.planRevision,
+              nodeRevision: facts.nodeRevision,
+              attempt: facts.attempt,
+              inputSnapshot: facts.inputSnapshot,
+              resultId: facts.resultId,
+              resultDigest: facts.resultDigest,
+              resolvedTree: 'c'.repeat(40),
+              durableRef: `refs/relay/collab/${runId}/artifacts/${artifactId}`,
+            },
+            sha256: `sha256:${'d'.repeat(64)}`,
+            bytes: 1,
+          },
+        };
+      },
+      async verifyArtifact({ artifactId }) {
+        return {
+          ok: true,
+          artifactId,
+          resolvedTree: 'c'.repeat(40),
+        };
+      },
+    };
     const scheduler = new CollabScheduler({
       store,
       adapters: { a: adapter },
+      worktreeManager,
     });
     const planned = await scheduler.plan({
       root: controlRoot,
