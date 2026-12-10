@@ -18,13 +18,16 @@ import {
   acquireRepoLock,
   assertNoSymlinkComponents,
   assertNotSymlinkFile,
+  gitRun,
   nowIso,
 } from '../../util.mjs';
 
 export const COLLAB_REL = '.relay/collab';
 export const COLLAB_BINDING_REL = path.join(COLLAB_REL, 'bindings.json');
+export const COLLAB_WRITERS_REL = path.join(COLLAB_REL, 'writers.json');
 export const COLLAB_BINDING_VERSION = 1;
 export const LEGACY_WRITER_GUARD_VERSION = 1;
+export const COLLAB_WRITER_REGISTRY_VERSION = 1;
 
 const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SHA256_RE = /^sha256:[a-f0-9]{64}$/;
@@ -317,6 +320,18 @@ const validateBindingRecord = (record) => {
   return true;
 };
 
+const validateWriterRecord = (record) => (
+  record
+  && typeof record === 'object'
+  && Number.isSafeInteger(record.pid)
+  && record.pid > 0
+  && typeof record.startToken === 'string'
+  && record.startToken.trim() !== ''
+  && record.startToken.length <= 512
+  && record.guardVersion === LEGACY_WRITER_GUARD_VERSION
+  && typeof record.registeredAt === 'string'
+);
+
 const readBindings = async (controlRoot, { missing = 'empty' } = {}) => {
   const root = await canonicalRoot(controlRoot);
   const target = path.join(root, COLLAB_BINDING_REL);
@@ -367,6 +382,110 @@ const writeBindings = async (controlRoot, bindings) => {
   return { controlRoot: root, version: COLLAB_BINDING_VERSION, bindings };
 };
 
+const readWriterRegistry = async (controlRoot) => {
+  const root = await canonicalRoot(controlRoot);
+  const target = path.join(root, COLLAB_WRITERS_REL);
+  await assertNoSymlinkComponents(root, COLLAB_REL, '协作 writer registry 目录');
+  const info = await lstat(target).catch((error) => {
+    if (error?.code === 'ENOENT') return null;
+    fail('writer_registry_corrupt', `cannot inspect collaboration writer registry: ${error?.message || String(error)}`);
+  });
+  if (!info) {
+    return {
+      controlRoot: root,
+      version: COLLAB_WRITER_REGISTRY_VERSION,
+      writers: [],
+    };
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    fail('writer_registry_corrupt', 'collaboration writer registry must be a regular file');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile(target, 'utf8'));
+  } catch (error) {
+    fail('writer_registry_corrupt', `collaboration writer registry is invalid: ${error?.message || String(error)}`);
+  }
+  if (
+    !parsed
+    || parsed.version !== COLLAB_WRITER_REGISTRY_VERSION
+    || !Array.isArray(parsed.writers)
+    || parsed.writers.some((record) => !validateWriterRecord(record))
+  ) {
+    fail('writer_registry_corrupt', 'collaboration writer registry has an invalid shape');
+  }
+  return {
+    controlRoot: root,
+    version: COLLAB_WRITER_REGISTRY_VERSION,
+    writers: parsed.writers,
+  };
+};
+
+const writeWriterRegistry = async (controlRoot, writers) => {
+  const root = await canonicalRoot(controlRoot);
+  const collabDir = path.join(root, COLLAB_REL);
+  await assertNoSymlinkComponents(root, COLLAB_REL, '协作 writer registry 目录');
+  await ensurePrivateDirectory(collabDir, 'collaboration record directory');
+  const target = path.join(root, COLLAB_WRITERS_REL);
+  await writePrivateFileAtomic(
+    target,
+    `${JSON.stringify({
+      version: COLLAB_WRITER_REGISTRY_VERSION,
+      writers,
+    }, null, 2)}\n`,
+    'collaboration writer registry',
+  );
+  return {
+    controlRoot: root,
+    version: COLLAB_WRITER_REGISTRY_VERSION,
+    writers,
+  };
+};
+
+const writerBelongsToRoot = async (writer, root) => {
+  if (!writer.controlRoot && !writer.cwd) return true;
+  const reported = path.resolve(String(writer.controlRoot || writer.cwd));
+  const canonicalReported = await realpath(reported).catch(() => reported);
+  if (canonicalReported === root) return true;
+  const common = await gitRun(canonicalReported, 'rev-parse', '--git-common-dir');
+  if (!common.ok || !common.stdout.trim()) return false;
+  const commonDir = await realpath(path.resolve(canonicalReported, common.stdout.trim()))
+    .catch(() => path.resolve(canonicalReported, common.stdout.trim()));
+  return path.basename(commonDir) === '.git' && path.dirname(commonDir) === root;
+};
+
+export const registerLegacyWriter = async (controlRoot, {
+  pid = process.pid,
+  startToken,
+} = {}) => {
+  const root = await canonicalRoot(controlRoot);
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    fail('invalid_writer_identity', 'writer pid must be a positive safe integer');
+  }
+  if (typeof startToken !== 'string' || !startToken.trim() || startToken.length > 512) {
+    fail('invalid_writer_identity', 'writer startToken must be a non-empty string of at most 512 characters');
+  }
+  const lock = await acquireRepoLock(root, `collab-writer-register:${pid}`);
+  if (!lock.ok) {
+    fail('writer_registry_busy', `repository write lock is held by ${lock.holder || 'another writer'}`);
+  }
+  try {
+    const current = await readWriterRegistry(root);
+    const record = {
+      pid,
+      startToken,
+      guardVersion: LEGACY_WRITER_GUARD_VERSION,
+      registeredAt: nowIso(),
+    };
+    const writers = current.writers.filter((writer) => writer.pid !== pid);
+    writers.push(record);
+    await writeWriterRegistry(root, writers);
+    return clone(record);
+  } finally {
+    await lock.release();
+  }
+};
+
 export const ensureBindingLedger = async (controlRoot) => {
   const root = await canonicalRoot(controlRoot);
   const lock = await acquireRepoLock(root, 'collab-binding-ledger');
@@ -406,7 +525,9 @@ export const ensureBindingLedger = async (controlRoot) => {
   }
 };
 
-export const assertLegacyWriterCoverage = async (controlRoot) => {
+export const assertLegacyWriterCoverage = async (controlRoot, {
+  writerInventory = null,
+} = {}) => {
   const root = await canonicalRoot(controlRoot);
   const cfg = await readManifestConfig(root);
   const version = cfg.manifest?.collab?.legacyWriterGuardVersion;
@@ -417,7 +538,63 @@ export const assertLegacyWriterCoverage = async (controlRoot) => {
       { retryable: false },
     );
   }
-  return { ok: true, version };
+  if (typeof writerInventory !== 'function') {
+    fail(
+      'writer_coverage_unknown',
+      'active writer inventory is required; manifest declaration alone cannot prove legacy writer coverage',
+      { retryable: false },
+    );
+  }
+  let activeWriters;
+  try {
+    activeWriters = await writerInventory({ controlRoot: root });
+  } catch (error) {
+    fail(
+      'writer_coverage_unknown',
+      `cannot inventory active legacy writers: ${error?.message || String(error)}`,
+      { retryable: false, cause: error },
+    );
+  }
+  if (!Array.isArray(activeWriters)) {
+    fail('writer_coverage_unknown', 'writerInventory must return an array', { retryable: false });
+  }
+  const sameRootWriters = [];
+  for (const writer of activeWriters) {
+    if (!writer || typeof writer !== 'object') {
+      fail('writer_coverage_unknown', 'writerInventory returned an invalid writer record', { retryable: false });
+    }
+    if (!Number.isSafeInteger(writer.pid) || writer.pid <= 0) {
+      fail('writer_coverage_unknown', 'active writer record has an invalid pid', { retryable: false });
+    }
+    if (!await writerBelongsToRoot(writer, root)) continue;
+    if (typeof writer.startToken !== 'string' || !writer.startToken.trim()) {
+      fail('writer_coverage_unknown', `active writer ${writer.pid} has no process start token`, { retryable: false });
+    }
+    sameRootWriters.push(writer);
+  }
+  const registry = await readWriterRegistry(root);
+  const registered = new Set(registry.writers.map((writer) => `${writer.pid}\0${writer.startToken}`));
+  const unregistered = sameRootWriters.filter((writer) => (
+    !registered.has(`${writer.pid}\0${writer.startToken}`)
+  ));
+  if (unregistered.length > 0) {
+    fail(
+      'writer_coverage_unknown',
+      `active relay writers without the current collaboration guard: ${unregistered.map((writer) => writer.pid).sort((a, b) => a - b).join(', ')}`,
+      {
+        retryable: false,
+        unregisteredWriters: unregistered.map((writer) => ({
+          pid: writer.pid,
+          command: String(writer.command || '').slice(0, 500),
+        })),
+      },
+    );
+  }
+  return {
+    ok: true,
+    version,
+    inventoriedWriters: sameRootWriters.length,
+  };
 };
 
 export const readClaimGeneration = async (controlRoot, task) => {

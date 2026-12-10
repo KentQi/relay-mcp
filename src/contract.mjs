@@ -601,9 +601,16 @@ export const dispatch = async (name, args) => {
   try {
     const writeTool = legacyProtocolWrite(name, callArgs);
     if (writeTool && existsSync(callArgs.root)) {
-      const { checkLegacyWriter } = await import('./engines/collab/store.mjs');
+      const [
+        { checkLegacyWriter },
+        { resolveRelayRoots },
+      ] = await Promise.all([
+        import('./engines/collab/store.mjs'),
+        import('./engines/worktree.mjs'),
+      ]);
+      const roots = await resolveRelayRoots(callArgs.root);
       const guard = await checkLegacyWriter({
-        controlRoot: callArgs.root,
+        controlRoot: roots.controlRoot,
         operation: 'legacy_protocol_write',
       });
       if (!guard.allowed) {

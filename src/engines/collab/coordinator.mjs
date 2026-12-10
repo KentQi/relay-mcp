@@ -6,6 +6,7 @@ import {
   mkdir,
   open,
   readFile,
+  readlink,
   realpath,
   rename,
   unlink,
@@ -28,6 +29,7 @@ import {
   assertLegacyWriterCoverage,
   ensureBindingLedger,
   publishRootBinding,
+  registerLegacyWriter,
 } from './store.mjs';
 import { deriveManagedWorktreeBinding } from '../worktree.mjs';
 
@@ -161,17 +163,86 @@ const processAlive = (pid) => {
   }
 };
 
+const spawnCapture = async (command, args, { timeoutMs = 5_000 } = {}) => new Promise((resolve) => {
+  const child = spawn(command, args, {
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  let output = '';
+  let settled = false;
+  const finish = (result) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolve(result);
+  };
+  const timer = setTimeout(() => {
+    child.kill('SIGKILL');
+    finish({ ok: false, output });
+  }, timeoutMs);
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.on('error', () => finish({ ok: false, output }));
+  child.on('close', (code) => finish({ ok: code === 0, output }));
+});
+
 const processStartToken = async (pid) => {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
-  return new Promise((resolve) => {
-    const child = spawn('ps', ['-o', 'lstart=', '-p', String(pid)], {
-      stdio: ['ignore', 'pipe', 'ignore'],
+  const result = await spawnCapture('ps', ['-o', 'lstart=', '-p', String(pid)]);
+  return result.ok ? result.output.trim() || null : null;
+};
+
+const processCwd = async (pid) => {
+  if (process.platform === 'linux') {
+    return readlink(`/proc/${pid}/cwd`).catch(() => null);
+  }
+  const result = await spawnCapture('lsof', ['-a', '-d', 'cwd', '-p', String(pid), '-Fn']);
+  if (!result.ok) return null;
+  const row = result.output.split('\n').find((line) => line.startsWith('n'));
+  return row ? row.slice(1) : null;
+};
+
+const isRelayWriterCommand = (command) => (
+  /(?:^|[\s/\\])src[/\\](?:index|cli)\.mjs(?:\s|$)/.test(command)
+);
+
+export const discoverLegacyWriterInventory = async () => {
+  const result = await spawnCapture('ps', ['-axo', 'pid=,command=']);
+  if (!result.ok) {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      'process inventory is unavailable; cannot prove all active relay writers are guarded',
+      { retryable: false },
+    );
+  }
+  const writers = [];
+  for (const line of result.output.split('\n')) {
+    const match = line.match(/^\s*(\d+)\s+(.+)$/);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const command = match[2];
+    if (pid === process.pid || !isRelayWriterCommand(command)) continue;
+    writers.push({
+      pid,
+      startToken: await processStartToken(pid),
+      cwd: await processCwd(pid),
+      command,
     });
-    let output = '';
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => { output += chunk; });
-    child.on('error', () => resolve(null));
-    child.on('close', (code) => resolve(code === 0 ? output.trim() || null : null));
+  }
+  return writers;
+};
+
+const registerCurrentWriter = async (controlRoot) => {
+  const startToken = await processStartToken(process.pid);
+  if (!startToken) {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      'current process start identity is unavailable; collaboration writes remain paused',
+      { retryable: false },
+    );
+  }
+  await registerLegacyWriter(controlRoot, {
+    pid: process.pid,
+    startToken,
   });
 };
 
@@ -455,7 +526,19 @@ const invokeStart = async ({
   const controlDigest = requestDigestOf(validated.details.request);
   const control = await store.recover(COORDINATOR_CONTROL_RUN);
   let intent = control.state.startIntents?.[idempotencyKey] || null;
-  if (intent?.receipt?.status === COLLAB_STATUSES.ACCEPTED) return clone(intent.receipt);
+  if (intent?.receipt?.status === COLLAB_STATUSES.ACCEPTED) {
+    const recoveredRun = await store.recover(intent.runId);
+    if (recoveredRun.state.run.status === 'preparing') {
+      await store.transact(intent.runId, {}, (state) => {
+        state.run.status = 'active';
+        return {
+          state,
+          events: [{ type: 'start_bound_recovered' }],
+        };
+      });
+    }
+    return clone(intent.receipt);
+  }
   if (intent && intent.requestDigest !== controlDigest) {
     return receiptRejected(
       'start',
@@ -574,6 +657,16 @@ const invokeStart = async ({
     }
   }
 
+  await store.transact(runId, {}, (state) => {
+    if (state.run.status === 'active') {
+      return { state, events: [] };
+    }
+    state.run.status = 'active';
+    return {
+      state,
+      events: [{ type: 'start_bound' }],
+    };
+  });
   const finalized = await store.transact(
     COORDINATOR_CONTROL_RUN,
     { idempotencyKey, requestDigest: controlDigest },
@@ -604,13 +697,6 @@ const invokeStart = async ({
       };
     },
   );
-  await store.transact(runId, {}, (state) => {
-    state.run.status = 'active';
-    return {
-      state,
-      events: [{ type: 'start_bound' }],
-    };
-  });
   return finalized;
 };
 
@@ -974,10 +1060,11 @@ export const startCoordinator = async ({
   brokers = [],
   adapters = {},
   schedulerLimits = {},
+  writerInventory = discoverLegacyWriterInventory,
 } = {}) => {
   const paths = await endpointPaths(controlRoot, runtimeBaseDir);
   const generation = randomUUID();
-  await assertLegacyWriterCoverage(paths.controlRoot);
+  await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
   await ensureBindingLedger(paths.controlRoot);
   const ownerStartToken = await acquireOwnership(paths, generation);
   await Promise.all([
@@ -1214,7 +1301,11 @@ export const ensureCoordinator = async (controlRoot, {
   timeoutMs = DEFAULT_WAIT_MS,
   autoStart = true,
   runtimeBaseDir = null,
+  writerInventory = discoverLegacyWriterInventory,
 } = {}) => {
+  const paths = await endpointPaths(controlRoot, runtimeBaseDir);
+  await registerCurrentWriter(paths.controlRoot);
+  await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
   const startedAt = Date.now();
   let lastError = null;
   try {
@@ -1229,8 +1320,6 @@ export const ensureCoordinator = async (controlRoot, {
     if (error?.ownerPid && await processIdentityMatches(error.ownerPid, error.ownerStartToken)) throw error;
   }
 
-  const paths = await endpointPaths(controlRoot, runtimeBaseDir);
-  await assertLegacyWriterCoverage(paths.controlRoot);
   const ownership = await readFile(paths.lockPath, 'utf8')
     .then(JSON.parse)
     .catch(() => null);

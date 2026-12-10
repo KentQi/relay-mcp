@@ -963,6 +963,104 @@ test('post_adapter_persistence_failure_is_recorded_as_effect_unknown_with_call_r
   }
 });
 
+test('committed_report_ack_loss_replays_receipt_without_unknown_or_duplicate_result', async () => {
+  let nextFault = null;
+  const faults = {
+    nextFault: () => {
+      const value = nextFault;
+      nextFault = null;
+      return value;
+    },
+  };
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async ({ attempt }) => {
+      if (attempt === 1) nextFault = 'afterBoundaryBeforeAck';
+      return {
+        outcome: 'propose',
+        body: { attempt },
+      };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-report-ack-loss',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    faults,
+  });
+  try {
+    const result = await fixture.scheduler.run(fixture.runId);
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+    assert.equal(adapter.calls, 1);
+    const completed = await fixture.scheduler.status(fixture.runId);
+    assert.equal(completed.run.turns[0].status, 'completed');
+    assert.equal(completed.run.results.filter((item) => item.status === 'accepted').length, 1);
+    assert.equal(completed.run.results[0].nodeRevision, 1);
+    assert.equal(completed.run.blocked, null);
+
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-after-committed-ack-loss',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 1);
+    const afterResume = await fixture.scheduler.status(fixture.runId);
+    assert.equal(afterResume.run.results.filter((item) => item.status === 'accepted').length, 1);
+    assert.deepEqual(
+      afterResume.run.turns.map((turn) => turn.status),
+      ['completed'],
+    );
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('resume_repairs_an_already_accepted_turn_before_probe_or_redispatch', async () => {
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => ({ outcome: 'propose', body: { once: true } }),
+  });
+  const fixture = await setupRun({
+    runId: 'run-resume-accepted-repair',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await fixture.scheduler.run(fixture.runId);
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      const run = state.run;
+      const scheduler = run.scheduler;
+      run.status = 'blocked';
+      run.blocked = {
+        code: 'effect_unknown',
+        message: 'legacy inconsistent state',
+        waitingOn: [],
+        continueCondition: 'resume',
+        since: new Date(0).toISOString(),
+      };
+      scheduler.blocked = structuredClone(run.blocked);
+      run.turns[0].status = 'effect_unknown';
+      run.nodes[0].status = 'effect_unknown';
+      return { state, events: [{ type: 'fixture_legacy_inconsistent_state' }] };
+    });
+
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-repair-accepted',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 1);
+    const repaired = await fixture.scheduler.status(fixture.runId);
+    assert.equal(repaired.run.turns[0].status, 'completed');
+    assert.equal(repaired.run.nodes[0].status, 'completed');
+    assert.equal(repaired.run.results.filter((item) => item.status === 'accepted').length, 1);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('input_refs_alone_invalidate_downstream_results_and_project_stale_inbox_results', async () => {
   const participants = [participant('a'), participant('b'), participant('c')];
   const adapters = {
@@ -1081,6 +1179,74 @@ test('relevant_messages_reset_no_progress_and_non_finite_limits_are_rejected', a
     }
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('resume_and_replan_reset_no_progress_budget_so_work_can_continue', async () => {
+  let now = 0;
+  const resumeAdapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async ({ attempt }) => attempt === 1
+      ? { outcome: 'wait' }
+      : { outcome: 'propose', body: { resumed: true } },
+  });
+  const resumeFixture = await setupRun({
+    runId: 'run-no-progress-resume',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: resumeAdapter },
+    limits: { noProgressMs: 10 },
+  });
+  const replanAdapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => ({ outcome: 'wait' }),
+  });
+  const replanFixture = await setupRun({
+    runId: 'run-no-progress-replan',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: replanAdapter },
+    limits: { noProgressMs: 10 },
+  });
+  resumeFixture.scheduler.now = () => now;
+  replanFixture.scheduler.now = () => now;
+  try {
+    assert.equal((await resumeFixture.scheduler.run(resumeFixture.runId)).status, 'waiting');
+    now = 20;
+    const blocked = await resumeFixture.scheduler.run(resumeFixture.runId);
+    assert.equal(blocked.status, 'blocked');
+    assert.equal(blocked.blocked.code, 'no_progress');
+    now = 100;
+    const resumed = await resumeFixture.scheduler.resume(resumeFixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-after-no-progress',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(resumeAdapter.calls, 2);
+
+    now = 0;
+    assert.equal((await replanFixture.scheduler.run(replanFixture.runId)).status, 'waiting');
+    now = 20;
+    const replanBlocked = await replanFixture.scheduler.run(replanFixture.runId);
+    assert.equal(replanBlocked.status, 'blocked');
+    assert.equal(replanBlocked.blocked.code, 'no_progress');
+    now = 100;
+    const revised = await replanFixture.scheduler.plan({
+      root: replanFixture.controlRoot,
+      action: 'plan',
+      runId: replanFixture.runId,
+      expectedPlanRevision: 1,
+      participants: [participant('a')],
+      nodes: [node('n1', 'a', { nodeRevision: 2 })],
+      requestId: 'replan-resets-no-progress',
+    });
+    assert.equal(revised.status, 'completed', JSON.stringify(revised));
+    const afterReplan = await replanFixture.scheduler.run(replanFixture.runId);
+    assert.notEqual(afterReplan.status, 'blocked', JSON.stringify(afterReplan));
+    assert.equal(replanAdapter.calls, 2);
+  } finally {
+    await rm(resumeFixture.root, { recursive: true, force: true });
+    await rm(replanFixture.root, { recursive: true, force: true });
   }
 });
 

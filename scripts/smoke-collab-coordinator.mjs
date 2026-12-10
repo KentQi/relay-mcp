@@ -1000,6 +1000,61 @@ test('public_broker_identity_ignores_self_reported_facade_and_replays_start_rece
   }
 });
 
+test('accepted_start_replay_repairs_preparing_run_after_commit_gap', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  try {
+    const { startCoordinator, invokeCoordinator } = await load(COORDINATOR_MODULE);
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+    });
+    const request = {
+      root: await realpath(root),
+      action: 'start',
+      mode: 'result',
+      constraints: {
+        version: 1,
+        participants: [{
+          participantId: 'worker-a',
+          adapterId: 'synthetic',
+          role: 'worker',
+          writeScope: [],
+        }],
+        allowedModes: ['result'],
+        returnTo: 'managed',
+        acceptance: 'fixture',
+      },
+      requestId: 'start-commit-gap-replay',
+    };
+    const first = await invokeCoordinator(root, {
+      request,
+      brokerToken: handle.brokerTokens.initiator,
+    });
+    assert.equal(first.receipt.status, 'accepted', JSON.stringify(first));
+    const runId = first.receipt.details.runId;
+    await store.transact(runId, {}, (state) => {
+      state.run.status = 'preparing';
+      return { state, events: [{ type: 'fixture_commit_gap' }] };
+    });
+
+    const replay = await invokeCoordinator(root, {
+      request,
+      brokerToken: handle.brokerTokens.initiator,
+    });
+    assert.equal(replay.receipt.status, 'accepted');
+    assert.deepEqual(replay.receipt, first.receipt);
+    const repaired = await store.recover(runId);
+    assert.equal(repaired.state.run.status, 'active');
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('public_worktree_start_publishes_derived_binding_before_accept_and_guards_legacy_writers', async () => {
   const root = await makeRoot();
   const managed = await makeManagedWorktreeFixture(root, { task: 'T930' });
@@ -1068,6 +1123,40 @@ test('public_worktree_start_publishes_derived_binding_before_accept_and_guards_l
     assert.match(legacyClaim.content[0].text, /协作绑定|collab/i);
 
     const { dispatch } = await load(path.join(ROOT, 'src', 'contract.mjs'));
+    const archiveFixture = [
+      '# 会话日志(最新在上)',
+      '',
+      ...Array.from({ length: 6 }, (_, index) => [
+        `## 2026-12-0${6 - index} 08:00 | model=fixture | task=T90${index} 完成`,
+        `- 摘要: archive ${index}`,
+        '',
+      ]).flat(),
+    ].join('\n');
+    const controlLogPath = path.join(root, 'LOG.md');
+    await writeFile(controlLogPath, archiveFixture, 'utf8');
+    const beforeArchive = await readFile(controlLogPath, 'utf8');
+    const linkedArchive = await dispatch('relay_archive_log', {
+      root: managed.executionRoot,
+      keep: 3,
+      confirm: true,
+    });
+    assert.equal(linkedArchive.isError, true);
+    assert.match(linkedArchive.content[0].text, /协作绑定|collab/i);
+    assert.equal(await readFile(controlLogPath, 'utf8'), beforeArchive);
+
+    const linkedSync = await dispatch('relay_sync', {
+      root: managed.executionRoot,
+    });
+    assert.equal(linkedSync.isError, true);
+    assert.match(linkedSync.content[0].text, /协作绑定|collab/i);
+
+    const linkedRestructure = await dispatch('relay_restructure', {
+      root: managed.executionRoot,
+      confirm: true,
+    });
+    assert.equal(linkedRestructure.isError, true);
+    assert.match(linkedRestructure.content[0].text, /协作绑定|collab/i);
+
     const legacySync = await dispatch('relay_sync', { root });
     assert.equal(legacySync.isError, true);
     assert.match(legacySync.content[0].text, /协作绑定|collab/i);
@@ -1363,6 +1452,87 @@ test('unknown_legacy_writer_coverage_pauses_collaboration_start', async () => {
       (error) => error?.code === 'writer_coverage_unknown',
     );
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_writer_inventory_blocks_unregistered_active_relay_processes', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  try {
+    const {
+      registerLegacyWriter,
+    } = await load(STORE_MODULE);
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async () => ([{
+      pid: 424242,
+      startToken: 'fixture-start-token',
+      cwd: root,
+      command: 'node relay-mcp/src/index.mjs',
+    }]);
+
+    const blockedStartup = await startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (blockedStartup && typeof blockedStartup.close === 'function') {
+      await blockedStartup.close();
+    }
+    assert.equal(blockedStartup?.code, 'writer_coverage_unknown');
+
+    await registerLegacyWriter(root, {
+      pid: 424242,
+      startToken: 'fixture-start-token',
+    });
+    handle = await startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    });
+    assert.ok(handle);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('default_runtime_inventory_detects_an_unregistered_same_repo_writer', async () => {
+  const root = await makeRoot();
+  let child = null;
+  let handle = null;
+  try {
+    const { registerLegacyWriter } = await load(STORE_MODULE);
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerDir = path.join(root, 'src');
+    const writerEntry = path.join(writerDir, 'index.mjs');
+    await mkdir(writerDir, { recursive: true });
+    await writeFile(writerEntry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [writerEntry], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+
+    const blockedStartup = await startCoordinator({ controlRoot: root })
+      .catch((error) => error);
+    if (blockedStartup && typeof blockedStartup.close === 'function') {
+      await blockedStartup.close();
+    }
+    assert.equal(blockedStartup?.code, 'writer_coverage_unknown');
+
+    const started = await execFile('ps', ['-o', 'lstart=', '-p', String(child.pid)]);
+    await registerLegacyWriter(root, {
+      pid: child.pid,
+      startToken: started.stdout.trim(),
+    });
+    handle = await startCoordinator({ controlRoot: root });
+    assert.ok(handle);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
     await rm(root, { recursive: true, force: true });
   }
 });

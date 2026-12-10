@@ -13,6 +13,8 @@ import {
   releaseRepoLock, stamp, templatesDir, toolError as err, toolOk as ok, writeFileAtomic,
 } from '../util.mjs';
 import { ensureGitignoreBaseline, readManifestConfig } from '../config.mjs';
+import { resolveRelayRoots } from './worktree.mjs';
+import { checkLegacyWriter } from './collab/store.mjs';
 
 const MARKER_PREFIX = '<!-- relay:generated';
 const MARKER = '<!-- relay:generated v1 -->';
@@ -21,6 +23,14 @@ const USER_END_PREFIX = '<!-- relay:user-rules-end';
 const USER_START_LINE = '<!-- relay:user-rules-start(本区为项目自定义规范,relay_sync 只保留不改写) -->';
 const USER_END_LINE = '<!-- relay:user-rules-end -->';
 const DEFAULT_ENTRY_FILES = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md'];
+
+const collabWriteBlocked = (guard) => err([
+  'relay_sync 被协作绑定阻止。',
+  guard?.message || 'active collaboration binding owns the control plane',
+  `runId: ${guard?.runId || '(未知)'}`,
+  `绑定任务: ${guard?.task || '(根级协议面)'}`,
+  '修复:由受管协作 run 完成该写入,或在 run 结算后重试。',
+].join('\n'));
 
 // 提取用户保留区(标记对及其内容,不含尾随换行);无标记返回 null
 const extractUserBlock = (text) => {
@@ -198,8 +208,14 @@ export const generateEntryFiles = async (root, ctx = {}) => {
 };
 
 export const relaySync = async (args = {}) => {
-  const root = resolve((args && args.root) || process.cwd());
+  const roots = await resolveRelayRoots((args && args.root) || process.cwd());
+  const root = roots.controlRoot;
   try {
+    const guard = await checkLegacyWriter({
+      controlRoot: root,
+      operation: 'legacy_protocol_write',
+    });
+    if (!guard.allowed) return collabWriteBlocked(guard);
     const { manifest, manifestCorrupt, manifestError } = await readManifestConfig(root);
     if (manifestCorrupt) return err(`${manifestError}。修复:恢复可读的 manifest JSON 后重跑 relay_sync。`);
     if (!manifest) {
@@ -218,6 +234,11 @@ export const relaySync = async (args = {}) => {
     const sLock = await acquireRepoLock(root, 'sync');
     if (!sLock.ok) return err(`另一会话(**${sLock.holder}**)正在本仓库出场/认领,请稍后重试。`);
     try {
+    const lockedGuard = await checkLegacyWriter({
+      controlRoot: root,
+      operation: 'legacy_protocol_write',
+    });
+    if (!lockedGuard.allowed) return collabWriteBlocked(lockedGuard);
     // 升级/修复入口的职责之一:旧项目(升级前接入)补齐 .gitignore 运行时基线,
     // 否则嵌套任务目录会被 controlRoot 的 git add -A 当成分离仓库(gitlink)或在护栏处误报。
     // 幂等:只追加缺失行,绝不删改用户条目。Fix2 起 claim 也会做同样的事作为双保险。

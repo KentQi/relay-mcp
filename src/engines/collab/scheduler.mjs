@@ -144,6 +144,70 @@ const acceptedResultFor = (run, nodeId, nodeRevision = null) =>
     && (nodeRevision == null || result.nodeRevision === nodeRevision)
   )) || null;
 
+const acceptedResultForTurn = (run, turn) =>
+  (run.results || []).find((result) => (
+    result.status === 'accepted'
+    && result.turnId === turn.turnId
+    && result.nodeId === turn.nodeId
+    && result.nodeRevision === turn.nodeRevision
+  )) || null;
+
+// A committed result is the authority over transient turn/node status. This also
+// repairs older ledgers which recorded effect_unknown after an ACK loss.
+const reconcileAcceptedTurnResults = (run, { turnId = null, nodeId = null } = {}) => {
+  const scheduler = ensureSchedulerState(run);
+  const repairedTurnIds = [];
+  for (const turn of run.turns || []) {
+    if (turnId && turn.turnId !== turnId) continue;
+    if (nodeId && turn.nodeId !== nodeId) continue;
+    const result = acceptedResultForTurn(run, turn);
+    if (!result) continue;
+    const node = nodeOf(run, turn.nodeId);
+    if (
+      turn.status !== 'completed'
+      || result.resultId !== turn.resultId
+      || (node && node.nodeRevision === turn.nodeRevision && node.status !== 'completed')
+    ) {
+      turn.status = 'completed';
+      turn.resultId = result.resultId;
+      turn.finishedAt = turn.finishedAt || new Date().toISOString();
+      releaseTurnSlot(run, turn);
+      repairedTurnIds.push(turn.turnId);
+    }
+    if (node && node.nodeRevision === turn.nodeRevision) {
+      node.status = 'completed';
+      node.wait = null;
+      node.wakePending = false;
+    }
+  }
+
+  const acceptedByRevision = new Map();
+  for (const result of run.results || []) {
+    if (result.status !== 'accepted') continue;
+    const key = `${result.nodeId}\0${result.nodeRevision}`;
+    const accepted = acceptedByRevision.get(key);
+    if (!accepted) {
+      acceptedByRevision.set(key, result);
+      continue;
+    }
+    result.status = 'invalidated';
+    result.invalidatedAt = new Date().toISOString();
+    result.invalidatedReason = 'duplicate accepted result reconciled by turn identity';
+  }
+
+  if (repairedTurnIds.length > 0) scheduler.noProgressSince = null;
+  const unresolvedUnknown = (run.turns || []).some((turn) => (
+    ['effect_unknown', 'cancelling'].includes(turn.status)
+  ));
+  if (
+    scheduler.blocked?.code === 'effect_unknown'
+    && !unresolvedUnknown
+  ) {
+    clearBlocked(run);
+  }
+  return repairedTurnIds;
+};
+
 const appendInbox = (state, item) => {
   state.sequence = (state.sequence || 0) + 1;
   const message = {
@@ -399,6 +463,9 @@ export class CollabScheduler {
         run.planRevision = normalized.expectedPlanRevision + 1;
         run.status = 'active';
         clearBlocked(run);
+        if (normalized.expectedPlanRevision > 0 || scheduler.noProgressSince) {
+          scheduler.noProgressSince = new Date(this.now()).toISOString();
+        }
         return {
           state,
           events: [{
@@ -939,9 +1006,35 @@ export class CollabScheduler {
     identity: suppliedIdentity = null,
   } = {}) {
     await this.#reconcileOrphanedTurns(runId);
-    const recovered = await this.store.recover(runId);
-    const run = recovered.state.run;
+    let recovered = await this.store.recover(runId);
+    let run = recovered.state.run;
     ensureSchedulerState(run);
+    const acceptedTurns = (run.turns || []).filter((turn) => {
+      if (nodeId && turn.nodeId !== nodeId) return false;
+      if (!acceptedResultForTurn(run, turn)) return false;
+      const node = nodeOf(run, turn.nodeId);
+      return (
+        turn.status !== 'completed'
+        || (
+          node?.nodeRevision === turn.nodeRevision
+          && node.status !== 'completed'
+        )
+      );
+    });
+    if (acceptedTurns.length > 0) {
+      await this.store.transact(runId, {}, (state) => {
+        const repaired = reconcileAcceptedTurnResults(state.run, { nodeId });
+        return {
+          state,
+          events: repaired.length
+            ? [{ type: 'accepted_turns_reconciled', turnIds: repaired }]
+            : [],
+        };
+      });
+      recovered = await this.store.recover(runId);
+      run = recovered.state.run;
+      ensureSchedulerState(run);
+    }
     const identity = suppliedIdentity || identityFor(run, run.initiatorId);
     const validated = validateCollabRequest(
       {
@@ -965,12 +1058,18 @@ export class CollabScheduler {
       await this.store.transact(runId, {}, (state) => {
         const scheduler = ensureSchedulerState(state.run);
         for (const node of state.run.nodes || []) {
-          if ((!nodeId || node.nodeId === nodeId) && node.status === 'blocked') {
+          if (
+            (!nodeId || node.nodeId === nodeId)
+            && ['blocked', 'waiting', 'effect_unknown'].includes(node.status)
+          ) {
             node.status = 'pending';
+            node.wait = null;
+            node.wakePending = false;
           }
         }
         state.cancelling = false;
         scheduler.blocked = null;
+        scheduler.noProgressSince = new Date(this.now()).toISOString();
         state.run.blocked = null;
         state.run.status = 'active';
         return {
@@ -1015,6 +1114,7 @@ export class CollabScheduler {
         if (turn.sessionKey) delete scheduler.executionSlots[turn.sessionKey];
       }
       scheduler.blocked = null;
+      scheduler.noProgressSince = new Date(this.now()).toISOString();
       state.run.blocked = null;
       state.run.status = 'active';
       return {
@@ -1345,6 +1445,22 @@ export class CollabScheduler {
           const run = state.run;
           const scheduler = ensureSchedulerState(run);
           const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
+          const committedResult = turn ? acceptedResultForTurn(run, turn) : null;
+          const repaired = reconcileAcceptedTurnResults(run, {
+            turnId: prepared.turn.turnId,
+            nodeId: prepared.node.nodeId,
+          });
+          if (committedResult) {
+            return {
+              state,
+              events: repaired.length
+                ? [{
+                    type: 'effect_unknown_reconciled_from_accepted_result',
+                    turnIds: repaired,
+                  }]
+                : [],
+            };
+          }
           const node = nodeOf(run, prepared.node.nodeId);
           if (turn) {
             turn.status = 'effect_unknown';
