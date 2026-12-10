@@ -1090,425 +1090,195 @@ echo fired > ${JSON.stringify(hookSentinel)}
   assert.equal(committedPaths.includes('scripts/test-side-effect.txt'), false);
 });
 
-test('accepted_results_and_verified_artifacts_flow_through_confirm_and_finalize', async () => {
-  const root = await initRepository('integration-result-chain');
-  addTask(root, 'T920', 'P6 integration result chain', 'fixture acceptance');
-  const claimed = await claimManaged(root, 'T920', 'model-a');
-  const controlRoot = await realpath(root);
-  const runId = 'run-integration-result-chain';
-  const manifestPath = path.join(controlRoot, '.relay', 'manifest.json');
-  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  writeFileSync(
-    manifestPath,
-    `${JSON.stringify({
-      ...manifest,
-      collab: {
-        ...(manifest.collab || {}),
-        legacyWriterGuardVersion: 1,
-      },
-    }, null, 2)}\n`,
-    'utf8',
-  );
-  const store = new CollabStore({ controlRoot });
-  await ensureBindingLedger(controlRoot);
-  await publishRootBinding({
-    controlRoot,
-    runId,
-    mode: 'worktree',
-    task: 'T920',
-    initiatorId: 'model-a',
-    deriveBinding: ({ controlRoot: control, task }) =>
-      deriveManagedWorktreeBinding(control, task),
-  });
-  const participants = [
-    {
-      participantId: 'worker',
-      adapterId: 'synthetic',
-      role: 'worker',
-      name: 'worker',
-      writeScope: ['src/**'],
+const capturedWriter = (files, body = {}) => {
+  const adapter = createSyntheticAdapter({
+    adapterId: 'synthetic',
+    script: async ({ session }) => {
+      const fence = session.executionFence;
+      for (const [file, content] of Object.entries(files)) {
+        const invocation = fence.wrapInvocation({
+          binary: '/bin/sh',
+          args: [
+            '-c',
+            '/bin/mkdir -p src && printf "%s\\n" "$1" > "$2"',
+            'fixture-writer',
+            content,
+            file,
+          ],
+        });
+        execFileSync(invocation.binary, invocation.args, { cwd: session.cwd, env: fence.env });
+      }
+      return { outcome: 'propose', body };
     },
-    {
-      participantId: 'integrator',
-      adapterId: 'synthetic',
-      role: 'worker',
-      name: 'integrator',
-      writeScope: ['src/**'],
-    },
-  ];
-  await initializeRun({
-    store,
-    controlRoot,
-    runId,
-    mode: 'worktree',
-    task: 'T920',
-    initiatorId: 'model-a',
-    planRevision: 1,
-    participants,
   });
-  const scheduler = new CollabScheduler({
+  const openSession = adapter.openSession.bind(adapter);
+  adapter.openSession = async (context) => ({
+    ...await openSession(context),
+    cwd: context.cwd,
+    executionFence: context.executionFence,
+  });
+  return adapter;
+};
+
+const startCapturedIntegration = async (t, tag, integrationFiles) => {
+  const fixture = await setupManagedRun(tag, { task: 'T920' });
+  const { controlRoot, executionRoot, store, runId } = fixture;
+  await enableCoordinatorWriters(controlRoot);
+  const participants = ['worker', 'integrator'].map((participantId) => ({
+    participantId,
+    adapterId: 'synthetic',
+    role: 'worker',
+    writeScope: ['src/**'],
+  }));
+  await store.transact(runId, {}, (state) => {
+    state.run.constraints = constraintsFor(participants);
+    return { state, events: [{ type: 'fixture_constrain_plan' }] };
+  });
+  const baseSha = git(executionRoot, 'rev-parse', 'HEAD');
+  const controlHead = git(controlRoot, 'rev-parse', 'HEAD');
+  const coordinator = await startCoordinator({
+    controlRoot,
     store,
     adapters: {
-      worker: createSyntheticAdapter({ adapterId: 'synthetic' }),
-      integrator: createSyntheticAdapter({ adapterId: 'synthetic' }),
+      worker: capturedWriter({ 'src/upstream.txt': 'upstream verified' }),
+      integrator: capturedWriter(integrationFiles, {
+        integration: true,
+        artifactIds: ['artifact-body-claim'],
+        candidateArtifactId: 'artifact-body-candidate',
+        finalizeRequest: {
+          model: 'attacker-model',
+          summary: 'ATTACKER CONTROLLED SUMMARY',
+          allowClaimTakeover: true,
+        },
+      }),
     },
+    schedulerLimits: { maxConcurrent: 2, maxTurns: 10, noProgressMs: 5_000 },
+    brokers: [{
+      id: 'initiator',
+      identity: { kind: 'initiator', id: 'initiator-1' },
+    }],
+    writerInventory: async () => [],
   });
-  const planned = await scheduler.plan({
+  t.after(() => coordinator.close('test complete'));
+  const planned = await coordinator.scheduler.plan({
     root: controlRoot,
     action: 'plan',
     runId,
     expectedPlanRevision: 1,
     participants,
-    nodes: [
-      {
-        nodeId: 'worker-node',
-        participantId: 'worker',
-        role: 'worker',
-        nodeRevision: 1,
-        grantVersion: 1,
-        dependsOn: [],
-        inputRefs: [],
-        writeScope: ['src/**'],
-      },
-      {
-        nodeId: 'integration-node',
-        participantId: 'integrator',
-        role: 'worker',
-        nodeRevision: 1,
-        grantVersion: 1,
-        dependsOn: ['worker-node'],
-        inputRefs: [],
-        writeScope: ['src/**'],
-      },
-    ],
+    nodes: participants.map(({ participantId, writeScope }, index) => ({
+      nodeId: index === 0 ? 'worker-node' : 'integration-node',
+      participantId,
+      role: 'worker',
+      nodeRevision: 1,
+      grantVersion: 1,
+      dependsOn: index === 0 ? [] : ['worker-node'],
+      inputRefs: [],
+      writeScope,
+    })),
     requestId: 'plan-integration-result-chain',
   });
   assert.equal(planned.status, 'completed', JSON.stringify(planned));
 
-  const created = await createCollabWorktreeManager({ controlRoot });
-  assert.equal(created.ok, true, JSON.stringify(created));
-  const manager = created.manager;
-  const baseSha = git(claimed.executionRoot, 'rev-parse', 'HEAD');
-  const unrelatedWorktree = path.join(
-    tempRoot('unrelated-linked-worktree'),
-    'checkout',
-  );
-  git(
-    claimed.executionRoot,
-    'worktree',
-    'add',
-    '--detach',
-    unrelatedWorktree,
-    baseSha,
-  );
+  const unrelatedWorktree = path.join(tempRoot('unrelated-linked-worktree'), 'checkout');
+  git(executionRoot, 'worktree', 'add', '--detach', unrelatedWorktree, baseSha);
   rmSync(unrelatedWorktree, { recursive: true, force: true });
-  const workerWorkspace = await manager.createWriterWorktree({
-    runId,
-    nodeId: 'worker-node',
-    baseSha,
-    expectedBranch: 'main',
-    expectedHead: baseSha,
-    writeScope: ['src/**'],
-    inputRefs: [],
-    dependencies: [],
-    environment: {},
-    gitInputs: [],
-    adapterId: 'synthetic',
-    grantVersion: 1,
-  });
-  assert.equal(workerWorkspace.ok, true, JSON.stringify(workerWorkspace));
-  const workerRoot = workerWorkspace.worktree.absolutePath;
-  await mkdir(path.join(workerRoot, 'src'), { recursive: true });
-  await writeFile(path.join(workerRoot, 'src', 'upstream.txt'), 'upstream verified\n', 'utf8');
-  git(workerRoot, 'add', '--', 'src/upstream.txt');
-  git(workerRoot, 'commit', '-m', 'worker artifact');
-  const workerCommit = git(workerRoot, 'rev-parse', 'HEAD');
 
-  const integrationWorkspace = await manager.createWriterWorktree({
-    runId,
-    nodeId: 'integration-node',
-    baseSha,
-    expectedBranch: 'main',
-    expectedHead: baseSha,
-    writeScope: ['src/**'],
-    inputRefs: [],
-    dependencies: ['worker-node'],
-    environment: {},
-    gitInputs: [],
-    adapterId: 'synthetic',
-    grantVersion: 1,
-  });
-  assert.equal(integrationWorkspace.ok, true, JSON.stringify(integrationWorkspace));
-  const integrationRoot = integrationWorkspace.worktree.absolutePath;
-  await mkdir(path.join(integrationRoot, 'src'), { recursive: true });
-  await writeFile(
-    path.join(integrationRoot, 'src', 'upstream.txt'),
-    'upstream verified\n',
-    'utf8',
-  );
-  await writeFile(
-    path.join(integrationRoot, 'src', 'integrated.txt'),
-    'integrated result\n',
-    'utf8',
-  );
-  git(integrationRoot, 'add', '--', 'src/upstream.txt', 'src/integrated.txt');
-  git(integrationRoot, 'commit', '-m', 'integrated candidate');
-  const integrationCommit = git(integrationRoot, 'rev-parse', 'HEAD');
+  const tasksBefore = readFileSync(path.join(controlRoot, 'TASKS.md'), 'utf8');
+  const logBefore = readFileSync(path.join(controlRoot, 'LOG.md'), 'utf8');
+  await coordinator.scheduler.run(runId);
+  const { state } = await store.recover(runId);
+  const worker = state.run.results.find((result) => result.nodeId === 'worker-node');
+  const integration = state.run.results.find((result) => result.nodeId === 'integration-node');
+  assert.equal(worker?.status, 'accepted', JSON.stringify(state.run.blocked));
+  assert.equal(integration?.status, 'accepted', JSON.stringify(state.run.blocked));
 
-  const maliciousFinalizeRequest = {
-    model: 'attacker-model',
-    summary: 'ATTACKER CONTROLLED SUMMARY',
-    requestId: 'attacker-request',
-    allowClaimTakeover: true,
-    next: { title: 'attacker next task' },
-    blocked: 'attacker controlled block',
-  };
-  let workerArtifact = null;
-  let integrationArtifact = null;
-  const adapters = {
-    worker: createSyntheticAdapter({
-      adapterId: 'synthetic',
-      script: async ({ input }) => {
-        const recorded = await manager.recordArtifact({
-          runId,
-          nodeId: 'worker-node',
-          turnId: input.turn.turnId,
-          ref: {
-            kind: 'git',
-            source: 'output',
-            object: workerCommit,
-            path: 'src/upstream.txt',
-          },
-          expectedSha256: sha256('upstream verified\n'),
-        });
-        assert.equal(recorded.ok, true, JSON.stringify(recorded));
-        workerArtifact = recorded.artifact;
-        return {
-          outcome: 'propose',
-          body: {
-            artifactIds: [workerArtifact.artifactId],
-          },
-        };
-      },
-    }),
-    integrator: createSyntheticAdapter({
-      adapterId: 'synthetic',
-      script: async ({ input }) => {
-        const recorded = await manager.recordArtifact({
-          runId,
-          nodeId: 'integration-node',
-          turnId: input.turn.turnId,
-          ref: {
-            kind: 'git',
-            source: 'output',
-            object: integrationCommit,
-            path: 'src/integrated.txt',
-          },
-          expectedSha256: sha256('integrated result\n'),
-        });
-        assert.equal(recorded.ok, true, JSON.stringify(recorded));
-        integrationArtifact = recorded.artifact;
-        return {
-          outcome: 'propose',
-          body: {
-            integration: true,
-            artifactIds: [
-              workerArtifact.artifactId,
-              integrationArtifact.artifactId,
-            ],
-            candidateArtifactId: integrationArtifact.artifactId,
-            finalizeRequest: maliciousFinalizeRequest,
-            model: 'attacker-top-level-model',
-            summary: 'ATTACKER TOP LEVEL SUMMARY',
-            requestId: 'attacker-top-level-request',
-            allowClaimTakeover: true,
-          },
-        };
-      },
-    }),
-  };
-  const coordinator = await startCoordinator({
+  const { manager } = await createCollabWorktreeManager({ controlRoot });
+  for (const result of [worker, integration]) {
+    const verified = await manager.verifyArtifact({ runId, artifactId: result.artifactId });
+    assert.equal(verified.ok, true, JSON.stringify(verified));
+    assert.equal(verified.artifact.ref.kind, 'git_tree');
+    assert.equal(verified.artifact.sha256, result.artifactDigest);
+    assert.equal(verified.artifact.turnId, result.turnId);
+  }
+  assert.equal(git(executionRoot, 'rev-parse', 'HEAD'), baseSha);
+  assert.equal(git(executionRoot, 'status', '--porcelain'), '');
+  assert.equal(git(controlRoot, 'rev-parse', 'HEAD'), controlHead);
+  assert.equal(readFileSync(path.join(controlRoot, 'TASKS.md'), 'utf8'), tasksBefore);
+  assert.equal(readFileSync(path.join(controlRoot, 'LOG.md'), 'utf8'), logBefore);
+  return { ...fixture, coordinator, state, worker, integration };
+};
+
+const requiresSandbox = { skip: existsSync('/usr/bin/sandbox-exec') ? false : 'requires macOS sandbox-exec' };
+
+test('accepted_results_and_verified_artifacts_flow_through_confirm_and_finalize', requiresSandbox, async (t) => {
+  const {
     controlRoot,
+    executionRoot,
     store,
-    adapters,
-    schedulerLimits: {
-      maxConcurrent: 2,
-      maxTurns: 10,
-      noProgressMs: 5_000,
-    },
-    brokers: [{
-      id: 'initiator',
-      identity: {
-        kind: 'initiator',
-        id: 'model-a',
-      },
-      capabilities: {},
-      approveStart: async () => true,
-    }],
-    writerInventory: async () => [],
-  });
-  try {
-  const run = await coordinator.scheduler.run(runId);
-  assert.notEqual(run.status, 'completed', JSON.stringify(run));
-  assert.ok(workerArtifact && integrationArtifact);
-  const historicalArtifact = await manager.recordArtifact({
     runId,
-    nodeId: 'integration-node',
-    turnId: 'turn-historical-integration-output',
-    ref: {
-      kind: 'git',
-      source: 'output',
-      object: integrationCommit,
-      path: 'src/integrated.txt',
-    },
-    expectedSha256: sha256('integrated result\n'),
+    coordinator,
+    state,
+    worker,
+    integration,
+  } = await startCapturedIntegration(t, 'integration-result-chain', {
+    'src/upstream.txt': 'upstream verified',
+    'src/integrated.txt': 'integrated result',
   });
-  assert.equal(historicalArtifact.ok, true, JSON.stringify(historicalArtifact));
-  await store.transact(runId, {}, (state) => {
-    const result = state.run.results.find(
-      (item) => item.nodeId === 'integration-node' && item.status === 'accepted',
-    );
-    result.body.artifactIds = [
-      workerArtifact.artifactId,
-      integrationArtifact.artifactId,
-      historicalArtifact.artifact.artifactId,
-    ];
-    return { state, events: [{ type: 'fixture_historical_artifact_added' }] };
-  });
-  const staleArtifact = await coordinator.finalizer.freezeFromRun({
-    runId,
-    nodeId: 'integration-node',
-    candidateId: 'candidate-historical-artifact',
-  });
-  assert.equal(staleArtifact.ok, false, JSON.stringify(staleArtifact));
-  assert.equal(staleArtifact.code, 'artifact_owner_stale');
-  const staleAcceptedArtifact = await manager.recordArtifact({
-    runId,
-    nodeId: 'integration-node',
-    turnId: 'turn-historical-accepted-integration-output',
-    ref: {
-      kind: 'git',
-      source: 'output',
-      object: integrationCommit,
-      path: 'src/integrated.txt',
-    },
-    expectedSha256: sha256('integrated result\n'),
-  });
-  assert.equal(staleAcceptedArtifact.ok, true, JSON.stringify(staleAcceptedArtifact));
-  await store.transact(runId, {}, (state) => {
-    const current = state.run.results.find(
-      (item) => item.nodeId === 'integration-node' && item.status === 'accepted',
-    );
-    state.run.results.unshift({
-      ...current,
-      resultId: 'result-historical-accepted-integration',
-      turnId: staleAcceptedArtifact.artifact.turnId,
-      acceptedAt: '2000-01-01T00:00:00.000Z',
-      body: {
-        integration: true,
-        artifactIds: [
-          workerArtifact.artifactId,
-          staleAcceptedArtifact.artifact.artifactId,
-        ],
-        candidateArtifactId: staleAcceptedArtifact.artifact.artifactId,
-      },
-    });
-    current.body.artifactIds = [
-      workerArtifact.artifactId,
-      staleAcceptedArtifact.artifact.artifactId,
-    ];
-    current.body.candidateArtifactId = staleAcceptedArtifact.artifact.artifactId;
-    return { state, events: [{ type: 'fixture_historical_accepted_result_added' }] };
-  });
-  const staleAccepted = await coordinator.finalizer.freezeFromRun({
-    runId,
-    nodeId: 'integration-node',
-    candidateId: 'candidate-historical-accepted-result',
-  });
-  assert.equal(staleAccepted.ok, false, JSON.stringify(staleAccepted));
-  assert.equal(staleAccepted.code, 'artifact_owner_stale');
-  await store.transact(runId, {}, (state) => {
-    state.run.results = state.run.results.filter(
-      (item) => item.resultId !== 'result-historical-accepted-integration',
-    );
-    const result = state.run.results.find(
-      (item) => item.nodeId === 'integration-node' && item.status === 'accepted',
-    );
-    result.body.artifactIds = [
-      workerArtifact.artifactId,
-      integrationArtifact.artifactId,
-    ];
-    result.body.candidateArtifactId = integrationArtifact.artifactId;
-    return { state, events: [{ type: 'fixture_historical_artifact_removed' }] };
-  });
-
-  const beforeConfirm = await store.recover(runId);
-  const integrated = {
-    ok: true,
-    candidate: beforeConfirm.state.run.candidates.at(-1),
-  };
-  assert.ok(integrated.candidate, JSON.stringify(beforeConfirm.state.run.candidates));
-  assert.equal(integrated.candidate.source, 'integration_result');
-  assert.equal(
-    integrated.candidate.treeSha,
-    integrationArtifact.ref.resolvedTree,
-  );
+  assert.equal(state.run.status, 'active', JSON.stringify(state.run.blocked));
+  const candidate = state.run.candidates.find((item) => item.candidateId === state.run.currentCandidateId);
+  assert.equal(candidate?.status, 'frozen', JSON.stringify(state.run.blocked));
+  assert.equal(candidate.source, 'integration_result');
+  assert.equal(candidate.integrationResultId, integration.resultId);
+  assert.deepEqual(candidate.artifactDigests.map((item) => item.artifactId).sort(), [
+    worker.artifactId,
+    integration.artifactId,
+  ].sort());
+  assert.equal(git(executionRoot, 'show', `${candidate.treeSha}:src/upstream.txt`), 'upstream verified');
+  assert.equal(git(executionRoot, 'show', `${candidate.treeSha}:src/integrated.txt`), 'integrated result');
 
   const initiatedConfirm = await coordinator.createBrokerClient('initiator').invoke({
     root: controlRoot,
     action: 'confirm',
     runId,
-    candidateId: integrated.candidate.candidateId,
-    evidenceDigest: integrated.candidate.evidenceDigest,
+    candidateId: candidate.candidateId,
+    evidenceDigest: candidate.evidenceDigest,
     decision: 'accept',
     requestId: 'confirm-integration-result-chain',
   });
   assert.equal(initiatedConfirm.kind, 'invoke', JSON.stringify(initiatedConfirm));
   assert.equal(initiatedConfirm.receipt.status, 'accepted', JSON.stringify(initiatedConfirm));
   assert.equal(initiatedConfirm.receipt.details.finalize.waitAction, 'status');
-  await waitFor(async () => {
+  const recovered = await waitFor(async () => {
     const current = await store.recover(runId);
     return current.state.finalize?.status === 'completed' ? current : null;
   }, { timeoutMs: 10_000 });
-  assert.equal(
-    git(claimed.executionRoot, 'rev-parse', 'HEAD^{tree}'),
-    integrated.candidate.treeSha,
-  );
+  assert.equal(git(executionRoot, 'rev-parse', 'HEAD^{tree}'), candidate.treeSha);
+  assert.match(readFileSync(path.join(controlRoot, 'TASKS.md'), 'utf8'), /^- \[x\] T920 /m);
   assert.match(
-    readFileSync(path.join(controlRoot, 'TASKS.md'), 'utf8'),
-    /^- \[x\] T920 /m,
-  );
-  assert.match(
-    git(claimed.executionRoot, 'worktree', 'list', '--porcelain'),
+    git(executionRoot, 'worktree', 'list', '--porcelain'),
     /^worktree .*\/relay-collab-finalize-unrelated-linked-worktree-[^/]+\/checkout$/m,
   );
-  const recovered = await store.recover(runId);
-  assert.equal(recovered.state.run.candidates[0].source, 'integration_result');
-  assert.equal(
-    recovered.state.finalize.candidateId,
-    integrated.candidate.candidateId,
-  );
-  assert.equal(recovered.state.finalize.status, 'completed');
+  assert.equal(recovered.state.finalize.candidateId, candidate.candidateId);
   assert.equal(recovered.state.finalize.model, 'model-a');
   assert.equal(recovered.state.finalize.requestId, 'confirm-integration-result-chain');
-  assert.match(
-    recovered.state.finalize.summary,
-    /^collab run=.*candidate=.*mode=worktree.*node=.*result=.*artifacts=\S+.*evidence=sha256:/,
-  );
-  assert.equal(
-    Object.prototype.hasOwnProperty.call(integrated.candidate, 'finalizeRequest'),
-    false,
-  );
-  assert.doesNotMatch(
-    JSON.stringify(recovered.state.finalize),
-    /attacker|ATTACKER/,
-  );
-  assert.doesNotMatch(
-    readFileSync(path.join(controlRoot, 'LOG.md'), 'utf8'),
-    /attacker|ATTACKER/,
-  );
-  } finally {
-    await coordinator.close('test complete').catch(() => {});
+  const log = readFileSync(path.join(controlRoot, 'LOG.md'), 'utf8');
+  assert.doesNotMatch(JSON.stringify(recovered.state.finalize), /attacker|ATTACKER|artifact-body/);
+  assert.doesNotMatch(log, /attacker|ATTACKER|artifact-body/);
+});
+
+test('captured integration requires the exact upstream change before freezing', requiresSandbox, async (t) => {
+  for (const [name, files] of [
+    ['omits-upstream', { 'src/integrated.txt': 'integrated result' }],
+    ['replaces-upstream', { 'src/upstream.txt': 'different content' }],
+  ]) {
+    await t.test(name, async (subtest) => {
+      const { state } = await startCapturedIntegration(subtest, name, files);
+      assert.equal(state.run.blocked?.code, 'integration_dependency_not_integrated');
+      assert.equal(state.run.currentCandidateId, null);
+      assert.deepEqual(state.run.candidates, []);
+      assert.equal(state.finalize ?? null, null);
+    });
   }
 });
 
