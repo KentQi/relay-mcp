@@ -454,6 +454,8 @@ test('worktree proposal is not accepted or delivered until durable capture compl
     );
     assert.ok(artifact, JSON.stringify(artifactState.artifacts));
     assert.equal(artifact.turnId, accepted.turnId);
+    assert.deepEqual(accepted.artifactIds, [accepted.artifactId]);
+    assert.equal(accepted.artifactDigest, artifact.sha256);
     assert.equal(artifact.ref.resultId, accepted.resultId);
     assert.equal(artifact.ref.baseSha, harness.head);
     assert.equal(artifact.ref.executionRoot, harness.executionRoot);

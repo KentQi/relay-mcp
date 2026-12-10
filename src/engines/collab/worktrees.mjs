@@ -711,6 +711,29 @@ const registerArtifactRecord = async ({
   artifact,
   pinObject = null,
 }) => {
+  const ensureDurableRef = async (durableRef) => {
+    const existing = await gitRun(root, 'rev-parse', '--verify', '--quiet', durableRef);
+    if (existing.ok) {
+      if (existing.stdout.trim() !== pinObject) {
+        return failure('paused', 'artifact_ref_conflict', 'durable artifact ref points to another object');
+      }
+      return success('existing', { created: false, recovered: true });
+    }
+    const expectedOld = '0'.repeat(pinObject.length);
+    const updated = await gitRun(root, 'update-ref', durableRef, pinObject, expectedOld);
+    if (!updated.ok) {
+      const raced = await gitRun(root, 'rev-parse', '--verify', '--quiet', durableRef);
+      if (raced.ok && raced.stdout.trim() === pinObject) {
+        return success('existing', { created: false, recovered: true });
+      }
+      return failure(
+        'effect_unknown',
+        'artifact_ref_cas_failed',
+        updated.stderr || updated.stdout || 'durable artifact ref CAS failed',
+      );
+    }
+    return success('created', { created: true, recovered: false });
+  };
   const artifactState = readArtifacts.state;
   artifact.artifactId = artifactIdentity(artifact);
   const previous = artifactState.artifacts.find(
@@ -729,35 +752,26 @@ const registerArtifactRecord = async ({
           'registered artifact durable ref metadata is invalid',
         );
       }
-      const existing = await gitRun(root, 'rev-parse', '--verify', '--quiet', expectedRef);
-      if (existing.ok && existing.stdout.trim() !== pinObject) {
-        return failure('paused', 'artifact_ref_conflict', 'durable artifact ref points to another object');
-      }
-      if (!existing.ok) {
-        const repinned = await gitRun(root, 'update-ref', expectedRef, pinObject);
-        if (!repinned.ok) {
-          return failure('error', 'git_ref_failed', repinned.stderr || repinned.stdout);
-        }
-      }
+      const ensured = await ensureDurableRef(expectedRef);
+      if (!ensured.ok) return ensured;
+      return success('registered', {
+        artifact: structuredClone(previous),
+        replayed: true,
+        recoveredFromRef: ensured.recovered,
+      });
     }
     return success('registered', { artifact: structuredClone(previous), replayed: true });
   }
 
   let durableRef = null;
   let createdDurableRef = false;
+  let recoveredFromRef = false;
   if (pinObject) {
     durableRef = `refs/relay/collab/${artifact.runId}/artifacts/${artifact.artifactId}`;
-    const existing = await gitRun(root, 'rev-parse', '--verify', '--quiet', durableRef);
-    if (existing.ok && existing.stdout.trim() !== pinObject) {
-      return failure('paused', 'artifact_ref_conflict', 'durable artifact ref points to another object');
-    }
-    if (!existing.ok) {
-      const updated = await gitRun(root, 'update-ref', durableRef, pinObject);
-      if (!updated.ok) {
-        return failure('error', 'git_ref_failed', updated.stderr || updated.stdout);
-      }
-      createdDurableRef = true;
-    }
+    const ensured = await ensureDurableRef(durableRef);
+    if (!ensured.ok) return ensured;
+    createdDurableRef = ensured.created;
+    recoveredFromRef = ensured.recovered;
     artifact.ref.durableRef = durableRef;
   }
   artifactState.artifacts.push(artifact);
@@ -766,10 +780,16 @@ const registerArtifactRecord = async ({
       expectedHash: readArtifacts.hash,
     });
   } catch (error) {
-    if (createdDurableRef) await gitRun(root, 'update-ref', '-d', durableRef);
+    if (createdDurableRef) {
+      await gitRun(root, 'update-ref', '-d', durableRef, pinObject);
+    }
     return failure('paused', 'registry_cas_failed', error?.message || String(error));
   }
-  return success('registered', { artifact: structuredClone(artifact), replayed: false });
+  return success('registered', {
+    artifact: structuredClone(artifact),
+    replayed: false,
+    recoveredFromRef,
+  });
 };
 
 const publicWorktree = (record, executionFence = null) => ({
@@ -2523,6 +2543,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
           grantVersion: registered.artifact.ref.grantVersion,
           changedPaths: captured.changedPaths,
           replayed: true,
+          recoveredFromRef: registered.recoveredFromRef === true,
         });
       }
 
@@ -2585,6 +2606,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
         grantVersion: registered.artifact.ref.grantVersion,
         changedPaths: captured.changedPaths,
         replayed: registered.replayed,
+        recoveredFromRef: registered.recoveredFromRef === true,
       });
     });
   };
