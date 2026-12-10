@@ -892,6 +892,84 @@ test('host launch isolates credentials and keeps a fail-closed daemon boundary',
   }
 });
 
+test('a hosted start automatically runs the configured initiator and consumes a result', async () => {
+  const root = await makeRoot('relay-collab-managed-host-');
+  const fixture = await makeHostFixture({
+    root,
+    participantAdapterId: 'synthetic',
+    participantAdapter: null,
+  });
+  fixture.config.bindings.find((binding) => binding.role === 'initiator').managedParticipantId = 'worker-a';
+  await writeFile(fixture.configPath, JSON.stringify(fixture.config));
+  const adapter = createSyntheticAdapter({
+    adapterId: 'synthetic',
+    script: async ({ input }) => {
+      if (input.role !== 'initiator') return { outcome: 'propose', body: { worked: 1 } };
+      const action = input.inputSnapshot.planRevision === 0 ? {
+        action: 'plan',
+        expectedPlanRevision: 0,
+        participants: fixture.fixedConstraints.participants,
+        nodes: [{
+          nodeId: 'only-worker',
+          participantId: 'worker-a',
+          title: 'Work on the managed fixture',
+          acceptance: 'Return a count of one',
+        }],
+      } : null;
+      return { body: { action, processedMessageIds: input.inputSnapshot.messageIds } };
+    },
+  });
+  const startTurn = adapter.startTurn.bind(adapter);
+  adapter.startTurn = async (session, input) => {
+    const result = await startTurn(session, input);
+    return {
+      ok: true,
+      status: 'completed',
+      turn: { turnId: input.turnId, callRef: result.callRef, status: 'completed' },
+      result: { outcome: result.outcome || 'propose', body: result.body },
+    };
+  };
+  let handle;
+  try {
+    const { startConfiguredCoordinator } = await import(HOST_PATH);
+    handle = await startConfiguredCoordinator({
+      configPath: fixture.configPath,
+      controlRoot: root,
+      adapters: { 'worker-a': adapter },
+    });
+    const auth = { configPath: fixture.configPath, broker: 'codex-initiator' };
+    const started = await runHostedCli({
+      root,
+      action: 'start',
+      mode: 'result',
+      task: 'T910',
+      constraints: fixture.fixedConstraints,
+      requestId: 'host-managed-start',
+    }, auth);
+    assert.equal(started.receipt?.status, 'accepted', started.stderr || started.stdout);
+    assert.equal(started.receipt.details.returnTo.kind, 'managed');
+    const runId = started.receipt.details.runId;
+    const { CollabStore } = await import(path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs'));
+    const store = new CollabStore({ controlRoot: root });
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const { run } = (await store.recover(runId)).state;
+      if (run.messages.some((message) => message.processedByTurn)) break;
+      await sleep(20);
+    }
+    const status = await runHostedMcp({ root, action: 'status', runId }, auth);
+    const { details } = JSON.parse(status.response.result.content[0].text);
+    assert.equal(details.run.planRevision, 1);
+    assert.equal(details.run.results[0].body.worked, 1);
+    assert.ok(details.run.messages[0].processedByTurn);
+    assert.equal(adapter.openCount, 2);
+    assert.equal(adapter.resumeCount, 1);
+  } finally {
+    await handle?.close('test-cleanup');
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
 test('official adapter factory pauses an unverified profile', async () => {
   const root = await makeRoot('relay-collab-host-factory-');
   const profiles = officialHostProfiles(root);

@@ -396,6 +396,7 @@ const normalizeBinding = (binding, index, configVersion) => {
         'role',
         'userId',
         'preAuthorizedStarts',
+        'managedParticipantId',
       ]),
       label,
     );
@@ -408,6 +409,9 @@ const normalizeBinding = (binding, index, configVersion) => {
         binding.preAuthorizedStarts,
         `${label}.preAuthorizedStarts`,
       ),
+      ...(Object.hasOwn(binding, 'managedParticipantId') ? {
+        managedParticipantId: assertString(binding.managedParticipantId, `${label}.managedParticipantId`),
+      } : {}),
     };
   }
 
@@ -480,6 +484,11 @@ const normalizeConfig = (value) => {
     participantIds.add(binding.participantId);
   }
   const installsByAdapterId = new Map();
+  for (const binding of bindings) {
+    if (binding.managedParticipantId && !participantIds.has(binding.managedParticipantId)) {
+      hostFailure('invalid_host_config', `initiator ${binding.id} references an unknown managed participant`);
+    }
+  }
   for (const binding of bindings.filter((item) => item.role === 'participant' && item.adapter)) {
     const previous = installsByAdapterId.get(binding.adapterId);
     const current = canonicalJson(binding.adapter);
@@ -810,6 +819,9 @@ export const loadConfiguredCoordinatorOptions = async ({
       : binding.role === 'initiator'
         ? allCapabilities
         : {};
+    const managed = binding.managedParticipantId
+      ? state.config.bindings.find((item) => item.participantId === binding.managedParticipantId)
+      : null;
     return {
       ...brokerForBinding(
         binding,
@@ -818,6 +830,9 @@ export const loadConfiguredCoordinatorOptions = async ({
         capabilities,
       ),
       brokerToken: state.tokens.get(binding.id),
+      ...(managed ? {
+        managedInitiator: { adapterId: managed.adapterId, adapterBinding: managed.participantId },
+      } : {}),
     };
   });
   return {

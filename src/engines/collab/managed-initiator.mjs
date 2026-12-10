@@ -6,6 +6,31 @@ const ACTIONS = new Set(['plan', 'send', 'confirm']);
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+export const createManagedInitiator = (runId, binding, constraints) => {
+  if (!binding) return null;
+  const id = `control-${runId}`;
+  const selected = constraints.participants.find((item) => item.participantId === binding.adapterBinding);
+  return {
+    participant: {
+      participantId: id,
+      adapterId: binding.adapterId,
+      adapterBinding: binding.adapterBinding,
+      role: 'initiator',
+      ...(selected?.model ? { model: selected.model } : {}),
+      ...(selected?.effort ? { effort: selected.effort } : {}),
+    },
+    node: {
+      nodeId: id,
+      participantId: id,
+      role: 'initiator',
+      status: 'waiting',
+      nodeRevision: 1,
+      grantVersion: 1,
+      writeScope: [],
+    },
+  };
+};
+
 export const managedInitiatorInput = (run) => {
   const initiator = run.managedInitiator;
   if (!initiator) return null;

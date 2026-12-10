@@ -1878,6 +1878,7 @@ export class CollabScheduler {
             initiatorId: run.initiatorId,
             mode: run.mode,
             task: run.task,
+            taskTitle: state.startScope?.taskTitle || null,
             constraints: clone(run.constraints),
             planRevision: run.planRevision,
             candidate: clone(delivery.candidate),

@@ -24,6 +24,7 @@ import {
   normalizeCollabRequest,
   validateCollabRequest,
 } from './contract.mjs';
+import { createManagedInitiator } from './managed-initiator.mjs';
 import { CollabScheduler } from './scheduler.mjs';
 import {
   COLLAB_REL,
@@ -641,6 +642,14 @@ const invokeStart = async ({
       canonicalRequest.requestId,
     );
   }
+  if (canonicalRequest.constraints.returnTo === 'origin_chat') {
+    return receiptRejected(
+      'start',
+      COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
+      'this coordinator has no verified continuation for the initiating chat',
+      canonicalRequest.requestId,
+    );
+  }
   const validated = validateCollabRequest(canonicalRequest, {
     trustedChannel: true,
     identity: connection.identity,
@@ -694,6 +703,11 @@ const invokeStart = async ({
         },
         startGrant: clone(approval.startGrant || null),
         userId: approval.startGrant?.userId || null,
+        managedInitiator: createManagedInitiator(
+          runId,
+          connection.managedInitiator,
+          canonicalRequest.constraints,
+        ),
         preparedAt: new Date().toISOString(),
       };
       state.startIntents = {
@@ -771,6 +785,7 @@ const invokeStart = async ({
       blocked: null,
       capabilities: connection.capabilities || null,
       claimGeneration: null,
+      ...(intent.managedInitiator ? { managedInitiator: clone(intent.managedInitiator) } : {}),
     },
     startGrant,
     userId: startGrant?.userId || null,
@@ -857,6 +872,13 @@ const invokeStart = async ({
       }
       const accepted = startReceipt(canonicalRequest, runId);
       accepted.details.statusLocation = path.join(controlRoot, COLLAB_REL, runId);
+      if (current?.managedInitiator) {
+        accepted.details.returnTo = {
+          kind: 'managed',
+          recipient: connection.identity.id,
+          adapterId: current.managedInitiator.participant.adapterId,
+        };
+      }
       state.startIntents = {
         ...(state.startIntents || {}),
         [idempotencyKey]: {
@@ -893,13 +915,17 @@ const invokeReceipt = async ({
   if (!normalized.ok) return normalized.receipt;
   const canonicalRequest = normalized.request;
   if (canonicalRequest.action === 'start') {
-    return invokeStart({
+    const receipt = await invokeStart({
       store,
       controlRoot,
       request,
       connection,
       authorizeStart,
     });
+    if (receipt?.status === COLLAB_STATUSES.ACCEPTED && receipt.details.returnTo?.kind === 'managed') {
+      scheduleRun(receipt.details.runId);
+    }
+    return receipt;
   }
   const identity = connection.identity;
   let receipt;
@@ -1027,6 +1053,7 @@ const dispatchRequest = async ({
       brokerId: broker.id,
       identity: clone(broker.identity),
       capabilities: clone(broker.capabilities),
+      managedInitiator: clone(broker.managedInitiator || null),
       pid: request.auth.pid,
       createdAt: Date.now(),
       expiresAt: Date.now() + 10 * 60_000,
@@ -1269,6 +1296,14 @@ export const startCoordinator = async ({
     store: collabStore,
     adapters,
     limits: schedulerLimits,
+    invokeInitiatorAction: (request, identity) => invokeReceipt({
+      store: collabStore,
+      scheduler,
+      controlRoot: paths.controlRoot,
+      request,
+      connection: { identity },
+      scheduleRun: () => {},
+    }),
   });
   const pendingSchedulerRuns = new Set();
   const scheduleRun = (runId) => kickScheduler(
