@@ -44,6 +44,19 @@ const success = (status, details = {}) => ({
   ...details,
 });
 
+export const resolveAdapterBinary = ({ binary, envKey, command } = {}) => {
+  const explicit = typeof binary === 'string' ? binary.trim() : '';
+  if (explicit) return explicit;
+  const selected = envKey && typeof process.env[envKey] === 'string'
+    ? process.env[envKey].trim()
+    : '';
+  if (selected) return selected;
+  if (typeof command !== 'string' || command.trim() === '') {
+    throw new Error('adapter binary command is required');
+  }
+  return command;
+};
+
 export const collabAdapterCapability = (adapterId, profile = {}, defaults = {}) => {
   const operations = profile.operations || defaults.operations || [...ADAPTER_OPERATIONS];
   const raw = {
@@ -53,6 +66,25 @@ export const collabAdapterCapability = (adapterId, profile = {}, defaults = {}) 
     evidenceRef: profile.evidenceRef || defaults.evidenceRef,
     operations,
     ...(profile.models ? { models: profile.models } : {}),
+    ...(profile.transport || defaults.transport
+      ? { transport: profile.transport || defaults.transport }
+      : {}),
+    ...(profile.authentication ? { authentication: profile.authentication } : {}),
+    ...(profile.catalogEvidenceRef || defaults.catalogEvidenceRef
+      ? {
+          catalogEvidenceRef:
+            profile.catalogEvidenceRef || defaults.catalogEvidenceRef,
+        }
+      : {}),
+    ...(profile.modelEfforts ? { modelEfforts: profile.modelEfforts } : {}),
+    ...(profile.defaultModel ? { defaultModel: profile.defaultModel } : {}),
+    ...(profile.defaultEffort ? { defaultEffort: profile.defaultEffort } : {}),
+    ...(profile.effectiveConfigurations
+      ? { effectiveConfigurations: profile.effectiveConfigurations }
+      : {}),
+    ...(profile.configurationEvidenceRef
+      ? { configurationEvidenceRef: profile.configurationEvidenceRef }
+      : {}),
     ...(profile.supportsEffort !== undefined
       ? { supportsEffort: profile.supportsEffort }
       : defaults.supportsEffort !== undefined
@@ -400,6 +432,103 @@ const normalizeEvents = (parsed, { turnId, adapterId }) => {
   return { events, officialRef, result, termination, permissionRequests };
 };
 
+const extractVersion = (value) => {
+  const text = String(value || '').trim();
+  const semantic = text.match(/\b\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\b/);
+  if (semantic) return semantic[0];
+  const token = text.match(/[^\s()]+/);
+  return token ? token[0] : null;
+};
+
+const authenticationStatus = (authentication) => {
+  if (typeof authentication === 'string') return authentication.trim().toLowerCase();
+  if (authentication && typeof authentication === 'object') {
+    return String(authentication.status || '').trim().toLowerCase();
+  }
+  return '';
+};
+
+const effectiveConfigurationMatches = (configurations, model, effort) =>
+  Array.isArray(configurations)
+  && configurations.some(
+    (configuration) =>
+      configuration?.model === model
+      && (configuration?.effort ?? null) === (effort ?? null)
+      && typeof configuration?.evidenceRef === 'string'
+      && configuration.evidenceRef.trim() !== '',
+  );
+
+const validateMeasuredProfile = (
+  measured,
+  { actualVersion, expectedTransport, supportsEffort },
+) => {
+  if (!measured || typeof measured !== 'object' || measured.ok !== true) {
+    return 'measured provider verification was not proven';
+  }
+  if (measured.status !== 'ready' || measured.verified !== true) {
+    return 'measured provider verification did not prove readiness';
+  }
+  if (!actualVersion) {
+    return 'version verification did not expose a comparable current version';
+  }
+  const measuredVersion = extractVersion(measured.version || measured.versionOutput);
+  if (measuredVersion !== actualVersion) {
+    return 'measured provider version does not match the currently executed binary';
+  }
+  if (!['authenticated', 'ready', 'ok'].includes(authenticationStatus(measured.authentication))) {
+    return 'measured provider verification did not prove current authentication';
+  }
+  if (
+    expectedTransport
+    && measured.transport !== expectedTransport
+  ) {
+    return `measured evidence transport ${measured.transport || '(missing)'} does not match ${expectedTransport}`;
+  }
+  if (typeof measured.evidenceRef !== 'string' || measured.evidenceRef.trim() === '') {
+    return 'measured provider verification did not identify its evidence';
+  }
+  if (
+    typeof measured.catalogEvidenceRef !== 'string'
+    || measured.catalogEvidenceRef.trim() === ''
+  ) {
+    return 'model catalog evidence is missing';
+  }
+  if (
+    !measured.modelEfforts
+    || typeof measured.modelEfforts !== 'object'
+    || Object.keys(measured.modelEfforts).length === 0
+  ) {
+    return 'model-specific effort mapping is missing';
+  }
+  if (
+    typeof measured.defaultModel !== 'string'
+    || !Object.hasOwn(measured.modelEfforts, measured.defaultModel)
+  ) {
+    return 'trusted effective default model is missing from the measured catalog';
+  }
+  const defaultEfforts = measured.modelEfforts[measured.defaultModel] || [];
+  if (
+    supportsEffort
+    && (
+      typeof measured.defaultEffort !== 'string'
+      || !defaultEfforts.includes(measured.defaultEffort)
+    )
+  ) {
+    return 'trusted effective default effort is missing from the model-supported effort map';
+  }
+  const defaultConfigurationEffort = supportsEffort ? measured.defaultEffort : null;
+  if (
+    !effectiveConfigurationMatches(
+      measured.effectiveConfigurations,
+      measured.defaultModel,
+      defaultConfigurationEffort,
+    )
+  ) {
+    return 'effective configuration evidence is missing for the trusted official default';
+  }
+  return null;
+};
+
 const capabilityFailure = (adapterId, message) =>
   failure(
     'capability_unavailable',
@@ -445,12 +574,18 @@ export const createCliAdapter = (spec) => {
   const binary = String(spec.binary || '');
   if (!binary) throw new Error(`${adapterId}: binary is required`);
   const runCommand = spec.runCommand || defaultCommandRunner;
+  const transport = spec.transport || spec.profile?.transport || null;
+  const configuredOperations =
+    spec.profile?.operations
+    || spec.operations
+    || [...ADAPTER_OPERATIONS];
   let capabilityResult = collabAdapterCapability(adapterId, spec.profile, {
     version: spec.version,
     evidenceRef: spec.evidenceRef,
-    operations: spec.operations,
+    operations: configuredOperations,
     supportsEffort: spec.supportsEffort,
     efforts: spec.efforts,
+    transport,
   });
   let capability = capabilityResult.ok ? capabilityResult.capability : null;
   let capabilityError = capabilityResult.ok ? null : capabilityResult.receipt;
@@ -458,6 +593,156 @@ export const createCliAdapter = (spec) => {
   const officialPermissions = new Map();
 
   const profileStatus = () => currentProfile.status || 'ready';
+  const revokeCapability = (reason) => {
+    currentProfile = {
+      ...currentProfile,
+      status: 'capability_unavailable',
+      verified: false,
+      message: reason,
+    };
+    capability = capability
+      ? {
+          ...capability,
+          verified: false,
+          operations: ['probe'],
+        }
+      : null;
+    capabilityError = capabilityFailure(adapterId, reason);
+  };
+  const bindingDigest = (binding) =>
+    collabConstraintsDigest({
+      adapterId: binding.adapterId,
+      version: binding.version,
+      evidenceRef: binding.evidenceRef,
+      configurationEvidenceRef: binding.configurationEvidenceRef || null,
+      transport: binding.transport || null,
+      model: binding.model || null,
+      effort: binding.effort || null,
+    });
+  const currentCapabilityBinding = (model, effort) => {
+    const effectiveConfiguration = capability?.effectiveConfigurations?.find(
+      (configuration) =>
+        configuration.model === (model || null)
+        && (configuration.effort ?? null) === (effort || null),
+    );
+    const binding = {
+      adapterId,
+      version: capability?.version || 'unknown',
+      evidenceRef: capability?.evidenceRef || null,
+      configurationEvidenceRef:
+        effectiveConfiguration?.evidenceRef
+        || capability?.configurationEvidenceRef
+        || null,
+      transport: capability?.transport || transport,
+      model: model || null,
+      effort: effort || null,
+    };
+    binding.configurationDigest = bindingDigest(binding);
+    return binding;
+  };
+  const sessionBindingError = (session) => {
+    if (!capability || capability.verified !== true) {
+      return capabilityFailure(adapterId, 'verified capability is not available');
+    }
+    const binding = session?.capabilityBinding;
+    if (!binding) {
+      return failure(
+        'invalid_request',
+        'capability_binding_changed',
+        'managed session is not bound to the current adapter capability and configuration',
+      );
+    }
+    const expected = currentCapabilityBinding(
+      session.model,
+      session.effort,
+    );
+    if (
+      binding.adapterId !== expected.adapterId
+      || binding.version !== expected.version
+      || binding.evidenceRef !== expected.evidenceRef
+      || binding.configurationEvidenceRef !== expected.configurationEvidenceRef
+      || (binding.transport || null) !== (expected.transport || null)
+      || binding.configurationDigest !== expected.configurationDigest
+    ) {
+      return failure(
+        'invalid_request',
+        'capability_binding_changed',
+        'managed session capability, version, evidence, or configuration changed',
+      );
+    }
+    return null;
+  };
+  const resolveSessionConfiguration = (context) => {
+    const requestedModel = context.model || null;
+    const requestedEffort = context.effort || null;
+    if (requestedEffort && capability.supportsEffort !== true) {
+      return capabilityFailure(adapterId, 'effort is not supported by this profile');
+    }
+    const model = requestedModel || capability.defaultModel || null;
+    if (!model) {
+      return capabilityFailure(
+        adapterId,
+        'model is not specified and no trusted effective default model is available',
+      );
+    }
+    if (!capability.models || !capability.models.includes(model)) {
+      return capabilityFailure(adapterId, `model is not in the measured profile enum: ${model}`);
+    }
+    let effort = requestedEffort;
+    if (capability.supportsEffort === true && !effort) {
+      if (model === capability.defaultModel && capability.defaultEffort) {
+        effort = capability.defaultEffort;
+      } else {
+        return capabilityFailure(
+          adapterId,
+          'effort is not specified and this model has no trusted effective default',
+        );
+      }
+    }
+    if (capability.supportsEffort !== true) effort = null;
+    if (effort) {
+      const efforts = capability.modelEfforts?.[model] || capability.efforts || [];
+      if (!efforts.includes(effort)) {
+        return capabilityFailure(
+          adapterId,
+          `effort is not supported by model ${model}: ${effort}`,
+        );
+      }
+      if (
+        Array.isArray(capability.effectiveConfigurations)
+        && !effectiveConfigurationMatches(capability.effectiveConfigurations, model, effort)
+      ) {
+        return capabilityFailure(
+          adapterId,
+          `effective configuration was not measured for model ${model} at ${effort}`,
+        );
+      }
+    } else if (
+      Array.isArray(capability.effectiveConfigurations)
+      && capability.effectiveConfigurations.length > 0
+      && !effectiveConfigurationMatches(capability.effectiveConfigurations, model, null)
+    ) {
+      return capabilityFailure(
+        adapterId,
+        `effective configuration was not measured for model ${model}`,
+      );
+    }
+    const effectiveConfiguration = capability.effectiveConfigurations?.find(
+      (configuration) =>
+        configuration.model === model
+        && (configuration.effort ?? null) === (effort ?? null),
+    );
+    return {
+      ok: true,
+      configuration: {
+        model,
+        effort,
+        modelSource: requestedModel ? 'requested' : 'official_default',
+        effortSource: requestedEffort ? 'requested' : 'official_default',
+        evidenceRef: effectiveConfiguration?.evidenceRef || null,
+      },
+    };
+  };
   const adapter = {
     adapterId,
     binary,
@@ -468,6 +753,7 @@ export const createCliAdapter = (spec) => {
       const runVerification = input?.runVerification === true;
       const env = minimalAdapterEnvironment(spec.env);
       const argv = [binary, '--version'];
+      const cwd = spec.cwd || process.cwd();
       let response = {
         exitCode: 0,
         signal: null,
@@ -477,25 +763,34 @@ export const createCliAdapter = (spec) => {
       let executed = false;
       if (profileStatus() === 'ready' || runVerification) {
         executed = true;
-        response = await runCommand({
-          binary,
-          args: ['--version'],
-          argv,
-          cwd: spec.cwd || process.cwd(),
-          env,
-          input: null,
-          signal: null,
-          audit: {
+        try {
+          response = await runCommand({
+            binary,
+            args: ['--version'],
             argv,
-            cwd: spec.cwd || process.cwd(),
+            cwd,
             env,
-            inputSha256: null,
-          },
-        });
+            input: null,
+            signal: null,
+            audit: {
+              argv,
+              cwd,
+              env,
+              inputSha256: null,
+            },
+          });
+        } catch (error) {
+          response = {
+            exitCode: null,
+            signal: null,
+            stdout: '',
+            stderr: safeMessage(error),
+          };
+        }
       }
       const audit = {
         argv,
-        cwd: spec.cwd || process.cwd(),
+        cwd,
         env,
         executed,
         exitCode: response.exitCode,
@@ -505,33 +800,63 @@ export const createCliAdapter = (spec) => {
       };
       if (runVerification) {
         if (typeof spec.probeVerifier !== 'function') {
+          const reason = 'no measured provider verifier is configured';
+          revokeCapability(reason);
           return {
-            ...capabilityFailure(adapterId, 'no measured provider verifier is configured'),
+            ...capabilityFailure(adapterId, reason),
             capability,
             audit,
           };
         }
         if (response.exitCode !== 0 || !String(response.stdout || '').trim()) {
+          const reason = 'version verification did not produce successful evidence';
+          revokeCapability(reason);
           return {
-            ...capabilityFailure(adapterId, 'version verification did not produce successful evidence'),
+            ...capabilityFailure(adapterId, reason),
             capability,
             audit,
           };
         }
-        const verified = await spec.probeVerifier({
-          versionOutput: String(response.stdout || '').trim(),
-          profile: input.profile || {},
-        });
-        if (
-          !verified
-          || verified.ok !== true
-          || verified.status !== 'ready'
-          || verified.verified !== true
-          || !Array.isArray(verified.models)
-          || verified.models.length === 0
-        ) {
+        const versionOutput = String(response.stdout || '').trim();
+        let verified;
+        try {
+          verified = await spec.probeVerifier({
+            versionOutput,
+            profile: input.profile || {},
+          });
+        } catch (error) {
+          const reason = `measured provider verification failed: ${safeMessage(error)}`;
+          revokeCapability(reason);
           return {
-            ...capabilityFailure(adapterId, 'measured provider verification was not proven'),
+            ...capabilityFailure(adapterId, reason),
+            capability,
+            audit,
+          };
+        }
+        const actualVersion = extractVersion(versionOutput);
+        const measurementError = validateMeasuredProfile(verified, {
+          actualVersion,
+          expectedTransport: transport,
+          supportsEffort: verified?.supportsEffort ?? currentProfile.supportsEffort ?? spec.supportsEffort,
+        });
+        if (measurementError) {
+          revokeCapability(measurementError);
+          return {
+            ...capabilityFailure(adapterId, measurementError),
+            capability,
+            audit,
+          };
+        }
+        if (
+          capability?.verified === true
+          && actualVersion !== capability.version
+          && verified.evidenceRef === capability.evidenceRef
+        ) {
+          const reason =
+            'official version changed and the previous capability evidence cannot be reused';
+          revokeCapability(reason);
+          return {
+            ...capabilityFailure(adapterId, reason),
             capability,
             audit,
           };
@@ -539,25 +864,33 @@ export const createCliAdapter = (spec) => {
         currentProfile = {
           ...currentProfile,
           ...verified,
+          adapterId,
+          version: actualVersion,
+          transport: transport || verified.transport,
           status: 'ready',
           verified: true,
         };
         capabilityResult = collabAdapterCapability(adapterId, currentProfile, {
-          version: spec.version,
-          evidenceRef: spec.evidenceRef,
-          operations: spec.operations,
+          version: actualVersion,
+          evidenceRef: verified.evidenceRef,
+          operations: configuredOperations,
           supportsEffort: spec.supportsEffort,
           efforts: spec.efforts,
+          transport,
         });
         capability = capabilityResult.ok ? capabilityResult.capability : null;
         capabilityError = capabilityResult.ok ? null : capabilityResult.receipt;
         if (!capability) {
+          const reason =
+            capabilityError?.error?.message || 'measured capability profile is invalid';
+          revokeCapability(reason);
           return {
             ...failure(
               'unsupported',
               capabilityError?.code || 'invalid_capability',
-              capabilityError?.error?.message || 'measured capability profile is invalid',
+              reason,
             ),
+            capability,
             audit,
           };
         }
@@ -587,18 +920,20 @@ export const createCliAdapter = (spec) => {
         };
       }
       if (response.exitCode !== 0) {
+        const reason = `version probe failed: ${response.stderr || response.stdout}`;
+        revokeCapability(reason);
         return {
-          ...capabilityFailure(adapterId, `version probe failed: ${response.stderr || response.stdout}`),
+          ...capabilityFailure(adapterId, reason),
           capability,
           audit,
         };
       }
-      if (
-        capability.version !== 'unknown'
-        && !String(response.stdout || '').includes(capability.version)
-      ) {
+      const actualVersion = extractVersion(response.stdout);
+      if (capability.version !== 'unknown' && actualVersion !== capability.version) {
+        const reason = 'version evidence does not match the declared profile';
+        revokeCapability(reason);
         return {
-          ...capabilityFailure(adapterId, 'version evidence does not match the declared profile'),
+          ...capabilityFailure(adapterId, reason),
           capability,
           audit,
         };
@@ -613,7 +948,12 @@ export const createCliAdapter = (spec) => {
         return unsupported(adapterId, 'openSession', 'adapter capability is invalid');
       }
       if (capability.verified !== true || profileStatus() !== 'ready') {
-        return capabilityFailure(adapterId, 'verified capability is not available');
+        return capabilityFailure(
+          adapterId,
+          context.model
+            ? `verified capability is not available for requested model ${context.model}`
+            : 'verified capability is not available',
+        );
       }
       if (typeof context.participantId !== 'string' || typeof context.role !== 'string') {
         return failure('invalid_request', 'invalid_request', 'openSession requires participantId and role');
@@ -627,15 +967,8 @@ export const createCliAdapter = (spec) => {
       } catch (error) {
         return failure('invalid_request', 'invalid_request', safeMessage(error));
       }
-      if (context.effort && capability.supportsEffort !== true) {
-        return capabilityFailure(adapterId, 'effort is not supported by this profile');
-      }
-      if (context.model && (!capability.models || !capability.models.includes(context.model))) {
-        return capabilityFailure(adapterId, `model is not in the measured profile enum: ${context.model}`);
-      }
-      if (context.effort && (!capability.efforts || !capability.efforts.includes(context.effort))) {
-        return capabilityFailure(adapterId, `effort is not in the measured profile enum: ${context.effort}`);
-      }
+      const resolvedConfiguration = resolveSessionConfiguration(context);
+      if (!resolvedConfiguration.ok) return resolvedConfiguration;
       let executionFence = null;
       if (spec.requiresExecutionFence !== false) {
         const candidate = context.executionFence;
@@ -698,6 +1031,11 @@ export const createCliAdapter = (spec) => {
       if (officialRef && !normalizedOfficialRef) {
         return failure('invalid_request', 'invalid_request', 'officialRef is invalid for this official interface');
       }
+      const configuration = resolvedConfiguration.configuration;
+      const capabilityBinding = currentCapabilityBinding(
+        configuration.model,
+        configuration.effort,
+      );
       const session = {
         adapterId,
         relaySessionId: normalizedSessionId || null,
@@ -706,8 +1044,14 @@ export const createCliAdapter = (spec) => {
         cwd,
         participantId: context.participantId,
         role: context.role,
-        model: context.model || null,
-        effort: context.effort || null,
+        model: configuration.model,
+        effort: configuration.effort,
+        configurationSource: {
+          model: configuration.modelSource,
+          effort: configuration.effortSource,
+          evidenceRef: configuration.evidenceRef,
+        },
+        capabilityBinding,
         writeScope: [...(context.writeScope || [])],
         executionFence,
         userId: context.userId || executionFence?.userId || null,
@@ -777,6 +1121,14 @@ export const createCliAdapter = (spec) => {
           return failure('invalid_request', 'configuration_mismatch', 'cwd does not match the managed session');
         }
       }
+      const bindingError = sessionBindingError(session);
+      if (bindingError) {
+        invalidateOfficialSession(session);
+        return {
+          ...bindingError,
+          session,
+        };
+      }
       if (spec.nativeResumeAvailable === false) {
         invalidateOfficialSession(session);
         return success('rebuild_required', {
@@ -794,7 +1146,19 @@ export const createCliAdapter = (spec) => {
           session,
         });
       }
-      return success('resumed', { mode: 'native', session });
+      session.historyMode = 'native_pending';
+      session.resumeIntent = {
+        ...session.capabilityBinding,
+        officialRef: session.officialRef,
+        preparedAt: new Date().toISOString(),
+      };
+      return success('resume_required', {
+        mode: 'native',
+        officialRef: session.officialRef,
+        binding: session.capabilityBinding,
+        session,
+        reason: 'native resume is prepared but no official continuation event has been observed',
+      });
     },
 
     async startTurn(session, input) {
@@ -825,11 +1189,19 @@ export const createCliAdapter = (spec) => {
       if (capability?.verified !== true || profileStatus() !== 'ready') {
         return capabilityFailure(adapterId, 'verified capability is not available');
       }
+      const bindingError = sessionBindingError(session);
+      if (bindingError) return bindingError;
       if (session.model && (!capability.models || !capability.models.includes(session.model))) {
         return capabilityFailure(adapterId, `model is not in the measured profile enum: ${session.model}`);
       }
-      if (session.effort && (!capability.efforts || !capability.efforts.includes(session.effort))) {
-        return capabilityFailure(adapterId, `effort is not in the measured profile enum: ${session.effort}`);
+      if (
+        session.effort
+        && !(capability.modelEfforts?.[session.model] || capability.efforts || []).includes(session.effort)
+      ) {
+        return capabilityFailure(
+          adapterId,
+          `effort is not supported by model ${session.model}: ${session.effort}`,
+        );
       }
       if (spec.requiresExecutionFence !== false && session.executionFence?.verified !== true) {
         return capabilityFailure(adapterId, 'verified execution fence is not attached to the session');
@@ -866,17 +1238,18 @@ export const createCliAdapter = (spec) => {
       }
 
       const prompt = buildPrompt(input, session);
-      const resumed = Boolean(session.officialRef);
+      const expectedOfficialRef = session.officialRef;
+      const resumed = Boolean(expectedOfficialRef);
       const args = resumed
         ? spec.buildResumeArgs({
             session,
             input,
             prompt,
-            officialRef: session.officialRef,
+            officialRef: expectedOfficialRef,
           })
         : spec.buildStartArgs({ session, input, prompt });
-      const finalArgs = resumed && !args.includes(session.officialRef)
-        ? [session.officialRef, ...args]
+      const finalArgs = resumed && !args.includes(expectedOfficialRef)
+        ? [expectedOfficialRef, ...args]
         : args;
       const cwd = session.cwd;
       const env = minimalAdapterEnvironment({
@@ -920,11 +1293,13 @@ export const createCliAdapter = (spec) => {
         adapterId,
         turnId: input.turnId,
         sessionId: session.relaySessionId,
-        officialRef: session.officialRef,
+        officialRef: expectedOfficialRef,
         status: 'running',
         events: [],
         result: null,
         permissionRequests: [],
+        capabilityBinding: structuredClone(session.capabilityBinding),
+        resumeEvidence: null,
         audit,
         controller,
         processDone,
@@ -977,6 +1352,17 @@ export const createCliAdapter = (spec) => {
       turn.events = normalized.events;
       turn.result = normalized.result;
       turn.permissionRequests = normalized.permissionRequests;
+      const matchingContinuation = resumed
+        ? normalized.events.find(
+            (event) =>
+              event.type === 'session'
+              && event.data?.officialRef === expectedOfficialRef,
+          ) || null
+        : null;
+      const resumeEventMismatch =
+        resumed
+        && normalized.officialRef
+        && normalized.officialRef !== expectedOfficialRef;
       for (const request of normalized.permissionRequests) {
         if (request.officialRequestId) {
           const event = turn.events.find(
@@ -996,7 +1382,10 @@ export const createCliAdapter = (spec) => {
           }
         }
       }
-      if (normalized.officialRef) {
+      if (
+        normalized.officialRef
+        && (!resumed || normalized.officialRef === expectedOfficialRef)
+      ) {
         turn.officialRef = normalized.officialRef;
         session.officialRef = normalized.officialRef;
         session.events = [...(session.events || []), ...normalized.events];
@@ -1015,10 +1404,19 @@ export const createCliAdapter = (spec) => {
       }
       if (response.exitCode !== 0) {
         const processFailure = adapterFailureFromProcess(adapterId, { audit }, response);
+        if (processFailure.status === 'capability_unavailable') {
+          revokeCapability(processFailure.message);
+        }
         turn.status = processFailure.status;
         session.activeTurn = null;
         session.turns.push(turn);
-        return { ...processFailure, turn, events: turn.events, audit };
+        return {
+          ...processFailure,
+          ...(capability ? { capability } : {}),
+          turn,
+          events: turn.events,
+          audit,
+        };
       }
       const failedResult = normalized.events.find(
         (event) => event.type === 'result' && event.data?.isError === true,
@@ -1028,10 +1426,47 @@ export const createCliAdapter = (spec) => {
         const failed = /429|rate.?limit|quota/i.test(message)
           ? capabilityFailure(adapterId, 'official provider reported a rate limit or exhausted quota')
           : failure('error', 'official_result_error', message, { audit });
+        if (failed.status === 'capability_unavailable') {
+          revokeCapability(failed.message);
+        }
         turn.status = failed.status;
         session.activeTurn = null;
         session.turns.push(turn);
-        return { ...failed, turn, events: turn.events, audit };
+        return {
+          ...failed,
+          ...(capability ? { capability } : {}),
+          turn,
+          events: turn.events,
+          audit,
+        };
+      }
+      if (resumed && (!matchingContinuation || resumeEventMismatch)) {
+        turn.status = 'effect_unknown';
+        turn.resumeEvidence = {
+          adapterId,
+          version: session.capabilityBinding?.version || null,
+          evidenceRef: session.capabilityBinding?.evidenceRef || null,
+          configurationEvidenceRef:
+            session.capabilityBinding?.configurationEvidenceRef || null,
+          configurationDigest: session.capabilityBinding?.configurationDigest || null,
+          expectedOfficialRef,
+          observedOfficialRef: normalized.officialRef || null,
+        };
+        session.activeTurn = null;
+        session.turns.push(turn);
+        return {
+          ...failure(
+            'effect_unknown',
+            resumeEventMismatch ? 'resume_evidence_mismatch' : 'missing_resume_evidence',
+            resumeEventMismatch
+              ? 'official session event does not match the expected native continuation'
+              : 'native resume produced no official continuation event',
+            { audit },
+          ),
+          turn,
+          events: turn.events,
+          audit,
+        };
       }
       session.turns.push(turn);
       session.activeTurn = null;
@@ -1059,6 +1494,21 @@ export const createCliAdapter = (spec) => {
         };
       }
       turn.status = 'completed';
+      if (resumed) {
+        turn.resumeEvidence = {
+          adapterId,
+          version: session.capabilityBinding?.version || null,
+          evidenceRef: session.capabilityBinding?.evidenceRef || null,
+          configurationEvidenceRef:
+            session.capabilityBinding?.configurationEvidenceRef || null,
+          configurationDigest: session.capabilityBinding?.configurationDigest || null,
+          officialRef: expectedOfficialRef,
+          eventSeq: matchingContinuation.seq,
+          rawType: matchingContinuation.rawType,
+        };
+        session.historyMode = 'native_resumed';
+        delete session.resumeIntent;
+      }
       session.officialRef = turn.officialRef || session.officialRef;
       return success('completed', {
         turn,
@@ -1160,7 +1610,7 @@ export const createCliAdapter = (spec) => {
       if (decision.grantVersion !== pending.grantVersion) {
         return failure('stale_turn', 'grant_version_changed', 'permission grantVersion is stale');
       }
-      if (decision.actionDigest !== pending.actionDigest) {
+      if (permissionDigest(request) !== pending.actionDigest) {
         return failure('invalid_request', 'action_changed', 'permission action changed after approval');
       }
       if (request.respondedAt) {

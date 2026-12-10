@@ -1,0 +1,1355 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { execFile as execFileCallback } from 'node:child_process';
+import { access, mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import { collabConstraintsDigest } from '../src/engines/collab/contract.mjs';
+import { createCollabWorktreeManager } from '../src/engines/collab/worktrees.mjs';
+import { CollabStore } from '../src/engines/collab/store.mjs';
+import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
+import { CollabScheduler } from '../src/engines/collab/scheduler.mjs';
+import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
+
+const execFile = promisify(execFileCallback);
+
+const jsonl = (events) => `${events.map((event) => JSON.stringify(event)).join('\n')}\n`;
+
+const makeRuntimeRoot = async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-runtime-'));
+  await mkdir(path.join(root, '.relay'), { recursive: true });
+  await writeFile(
+    path.join(root, '.gitignore'),
+    '.relay/collab/\n.relay/worktrees/\n',
+    'utf8',
+  );
+  await writeFile(path.join(root, 'START.md'), '# runtime fixture\n', 'utf8');
+  await writeFile(
+    path.join(root, '.relay', 'manifest.json'),
+    `${JSON.stringify({
+      version: 1,
+      projectName: 'runtime-fixture',
+      entryFiles: ['AGENTS.md'],
+      allowedTopLevel: ['.relay', 'AGENTS.md', 'START.md', 'src'],
+      worktree: {
+        enabled: true,
+        cacheDir: '.relay/worktrees',
+      },
+      collab: {
+        legacyWriterGuardVersion: 1,
+      },
+    }, null, 2)}\n`,
+    'utf8',
+  );
+  await writeFile(path.join(root, 'AGENTS.md'), '<!-- relay:generated v1 -->\n# fixture\n', 'utf8');
+  await execFile('git', ['init', '-q', '-b', 'main', root]);
+  await execFile('git', ['-C', root, 'config', 'user.name', 'Relay Runtime Fixture']);
+  await execFile('git', ['-C', root, 'config', 'user.email', 'relay@example.invalid']);
+  await execFile('git', ['-C', root, 'add', '.']);
+  await execFile('git', ['-C', root, 'commit', '-qm', 'runtime fixture baseline']);
+  const head = (await execFile('git', ['-C', root, 'rev-parse', 'HEAD'])).stdout.trim();
+  return {
+    root: await realpath(root),
+    head,
+  };
+};
+
+const workerParticipant = {
+  participantId: 'worker-a',
+  adapterId: 'synthetic',
+  role: 'worker',
+  name: 'Worker A',
+  writeScope: ['src/**'],
+};
+
+const constraintsFor = (participant, mode = 'result') => ({
+  version: 1,
+  participants: [participant],
+  dependencies: [],
+  allowedModes: [mode],
+  returnTo: 'managed',
+  acceptance: 'runtime fixture acceptance',
+});
+
+const planRequest = (root, runId, participant) => ({
+  root,
+  action: 'plan',
+  runId,
+  expectedPlanRevision: 0,
+  participants: [participant],
+  nodes: [{
+    nodeId: 'node-a',
+    participantId: participant.participantId,
+    role: participant.role,
+    nodeRevision: 1,
+    grantVersion: 1,
+    dependsOn: [],
+    inputRefs: [],
+    writeScope: ['src/**'],
+  }],
+  requestId: `${runId}-plan`,
+});
+
+const setupRuntimeHarness = async ({
+  runId,
+  runCommand,
+  withStartGrant = false,
+  permissionResponder = undefined,
+  adapterOptions = {},
+  adapters = null,
+  planShouldComplete = true,
+  mode = 'result',
+  task = null,
+  now = () => Date.now(),
+  runtimeFactory = null,
+}) => {
+  const fixture = await makeRuntimeRoot();
+  const constraints = constraintsFor(workerParticipant, mode);
+  const startGrant = withStartGrant
+    ? {
+        userId: 'user-1',
+        initiatorId: 'initiator-1',
+        controlRoot: fixture.root,
+        constraintsDigest: collabConstraintsDigest(constraints),
+        constraints,
+        expiresAt: now() + 60 * 60_000,
+        generation: 1,
+      }
+    : null;
+  const store = new CollabStore({ controlRoot: fixture.root });
+  await store.initializeRun(runId, {
+    run: {
+      runId,
+      controlRoot: fixture.root,
+      mode,
+      task,
+      initiatorId: 'initiator-1',
+      initiator: { id: 'initiator-1', kind: 'initiator' },
+      baseSha: fixture.head,
+      grantVersion: 1,
+      planRevision: 0,
+      currentCandidateId: null,
+      constraints,
+      participants: [],
+      nodes: [],
+      turns: [],
+      messages: [],
+      results: [],
+      candidates: [],
+      status: 'active',
+      blocked: null,
+    },
+    startGrant,
+    userId: startGrant?.userId || null,
+    sequence: 0,
+    acceptedCommands: {},
+    cancelled: false,
+  });
+  const managerReceipt = await createCollabWorktreeManager({
+    controlRoot: fixture.root,
+  });
+  assert.equal(managerReceipt.ok, true, managerReceipt.message);
+  const invocations = [];
+  const adapter = createSyntheticAdapter({
+    ...adapterOptions,
+    runCommand: async (invocation) => {
+      invocations.push(invocation);
+      return runCommand(invocation, invocations.length);
+    },
+    permissionResponder,
+  });
+  const scheduler = new CollabScheduler({
+    store,
+    adapters: adapters || { [workerParticipant.participantId]: adapter },
+    worktreeManager: managerReceipt.manager,
+    now,
+    ...(runtimeFactory
+      ? {
+          runtime: runtimeFactory({
+            controlRoot: fixture.root,
+            worktreeManager: managerReceipt.manager,
+            now,
+          }),
+        }
+      : {}),
+  });
+  const planned = await scheduler.plan(planRequest(
+    fixture.root,
+    runId,
+    workerParticipant,
+  ));
+  if (planShouldComplete) {
+    assert.equal(planned.status, 'completed', JSON.stringify(planned));
+  }
+  return {
+    ...fixture,
+    store,
+    scheduler,
+    adapter,
+    invocations,
+    startGrant,
+    planned,
+    cleanup: () => rm(fixture.root, { recursive: true, force: true }),
+  };
+};
+
+const pathExists = async (target) => {
+  try {
+    await access(target);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const successfulEvents = (
+  body = { summary: 'adapter-bound result' },
+  sessionId = 'official-session-1',
+) => [
+  { type: 'session.started', session_id: sessionId },
+  {
+    type: 'result',
+    subtype: 'success',
+    result: JSON.stringify({
+      outcome: 'propose',
+      body,
+    }),
+  },
+  { type: 'turn.completed' },
+];
+
+const permissionEvents = (expiresAt) => [
+  { type: 'session.started', session_id: 'official-session-permission' },
+  {
+    type: 'permission.request',
+    request_id: 'official-request-1',
+    action: {
+      kind: 'file_write',
+      path: 'src/permission-result.txt',
+    },
+    expiresAt,
+  },
+];
+
+test('scheduler_binds_real_p4_receipts_to_a_real_p5_workspace_and_fence', async () => {
+  const runId = 'run-runtime-success';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(successfulEvents()),
+      stderr: '',
+    }),
+  });
+  try {
+    const { scheduler } = harness;
+
+    const run = await scheduler.run(runId);
+    const snapshot = await scheduler.status(runId);
+    assert.equal(
+      run.status,
+      'completed',
+      JSON.stringify({
+        run,
+        turns: snapshot.run.turns,
+        results: snapshot.run.results,
+      }),
+    );
+    const accepted = snapshot.run.results.find((result) => (
+      result.nodeId === 'node-a' && result.status === 'accepted'
+    ));
+    assert.ok(accepted, JSON.stringify(snapshot.run.results));
+    assert.deepEqual(accepted.body, { summary: 'adapter-bound result' });
+
+    const turn = snapshot.run.turns.find((item) => item.turnId === accepted.turnId);
+    assert.equal(turn.adapterStatus, 'completed');
+    assert.equal(turn.sessionBinding.participantId, workerParticipant.participantId);
+    assert.equal(turn.sessionBinding.cwd, turn.workspace.path);
+    assert.equal(turn.executionFence.verified, true);
+    assert.equal(
+      path.dirname(path.dirname(turn.workspace.path)),
+      path.join(harness.root, '.relay', 'collab', runId),
+    );
+    assert.equal(harness.invocations.length, 1);
+    assert.equal(harness.invocations[0].cwd, turn.workspace.path);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('runtime_passes_the_current_mode_and_task_to_the_approval_store_factory', async () => {
+  const runId = 'run-runtime-approval-store-binding';
+  let captured = null;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    task: 'T088',
+    runtimeFactory: ({ worktreeManager, now }) => new CollabRuntime({
+      worktreeManager,
+      now,
+      async approvalStoreFactory(options) {
+        captured = options;
+        return {
+          ok: true,
+          status: 'ready',
+          store: {
+            adapterId: options.adapterId,
+            getApproval() {
+              return null;
+            },
+            async consumePermissionApproval() {
+              return { ok: false, code: 'not_used' };
+            },
+          },
+        };
+      },
+    }),
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(successfulEvents({ summary: 'worktree approval binding' })),
+      stderr: '',
+    }),
+  });
+  try {
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+    assert.ok(captured);
+    assert.equal(captured.adapterId, workerParticipant.adapterId);
+    assert.equal(captured.mode, 'result');
+    assert.equal(captured.task, 'T088');
+    assert.equal(captured.startGrant.generation, harness.startGrant.generation);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('plan_rejects_a_participant_without_a_bound_adapter_before_creating_execution_state', async () => {
+  const runId = 'run-runtime-plan-missing-adapter';
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapters: {},
+    planShouldComplete: false,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    assert.equal(harness.planned.status, 'rejected', JSON.stringify(harness.planned));
+    assert.equal(harness.planned.code, 'capability_unsupported');
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.planRevision, 0);
+    assert.equal(snapshot.run.nodes.length, 0);
+    assert.equal(snapshot.run.turns.length, 0);
+    assert.equal(
+      await pathExists(path.join(harness.root, '.relay', 'collab', runId, 'results')),
+      false,
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('plan_rejects_an_unverified_adapter_capability_before_creating_execution_state', async () => {
+  const runId = 'run-runtime-plan-unverified-adapter';
+  const unverified = createSyntheticAdapter({
+    profile: {
+      status: 'ready',
+      verified: false,
+      models: ['fixture-model'],
+    },
+  });
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapters: { synthetic: unverified },
+    planShouldComplete: false,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    assert.equal(harness.planned.status, 'rejected', JSON.stringify(harness.planned));
+    assert.equal(harness.planned.code, 'capability_unsupported');
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.planRevision, 0);
+    assert.equal(snapshot.run.nodes.length, 0);
+    assert.equal(snapshot.run.turns.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('plan_rejects_an_ambiguous_adapter_id_profile_for_a_generic_participant', async () => {
+  const runId = 'run-runtime-plan-ambiguous-adapter';
+  const first = createSyntheticAdapter({
+    profile: {
+      status: 'ready',
+      verified: true,
+      models: ['fixture-model-a'],
+    },
+  });
+  const second = createSyntheticAdapter({
+    profile: {
+      status: 'ready',
+      verified: true,
+      models: ['fixture-model-b'],
+    },
+  });
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapters: {
+      'profile-a': first,
+      'profile-b': second,
+    },
+    planShouldComplete: false,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    assert.equal(harness.planned.status, 'rejected', JSON.stringify(harness.planned));
+    assert.equal(harness.planned.code, 'capability_unsupported');
+    assert.match(harness.planned.error?.message || '', /ambiguous/i);
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.planRevision, 0);
+    assert.equal(snapshot.run.nodes.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('plan_rejects_a_verified_capability_profile_for_a_different_adapter_id', async () => {
+  const runId = 'run-runtime-plan-mismatched-capability-adapter';
+  const base = createSyntheticAdapter();
+  const mismatched = {
+    ...base,
+    getCapability() {
+      return {
+        ...base.getCapability(),
+        adapterId: 'another-adapter',
+      };
+    },
+  };
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapters: { synthetic: mismatched },
+    planShouldComplete: false,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    assert.equal(harness.planned.status, 'rejected', JSON.stringify(harness.planned));
+    assert.equal(harness.planned.code, 'capability_unsupported');
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.planRevision, 0);
+    assert.equal(snapshot.run.nodes.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('plan_prefers_a_participant_specific_adapter_over_shared_adapter_id_profiles', async () => {
+  const runId = 'run-runtime-plan-participant-specific-adapter';
+  const baseSpecific = createSyntheticAdapter({
+    profile: {
+      status: 'ready',
+      verified: true,
+      models: ['fixture-model-a'],
+    },
+  });
+  let capabilityReads = 0;
+  const specific = {
+    ...baseSpecific,
+    getCapability() {
+      capabilityReads += 1;
+      return baseSpecific.getCapability();
+    },
+  };
+  const other = createSyntheticAdapter({
+    profile: {
+      status: 'ready',
+      verified: true,
+      models: ['fixture-model-b'],
+    },
+  });
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapters: {
+      [workerParticipant.participantId]: specific,
+      'other-profile': other,
+    },
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    assert.equal(harness.planned.status, 'completed', JSON.stringify(harness.planned));
+    assert.ok(capabilityReads > 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('dispatch_revalidates_a_missing_adapter_before_dispatch_intent_or_workspace_effect', async () => {
+  const runId = 'run-runtime-dispatch-missing-adapter';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    harness.scheduler.adapters[workerParticipant.participantId] = null;
+    harness.scheduler.adapters[workerParticipant.adapterId] = null;
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked.code, 'capability_unsupported');
+    assert.match(result.blocked.message, /adapter/i);
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.turns.length, 0);
+    assert.equal(snapshot.run.scheduler?.dispatchIntents?.length || 0, 0);
+    assert.equal(harness.invocations.length, 0);
+    assert.equal(
+      await pathExists(path.join(harness.root, '.relay', 'collab', runId, 'results')),
+      false,
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('dispatch_revalidates_capability_before_dispatch_intent_or_workspace_effect', async () => {
+  const runId = 'run-runtime-dispatch-unverified-adapter';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  const unverified = createSyntheticAdapter({
+    profile: {
+      status: 'ready',
+      verified: false,
+      models: ['fixture-model'],
+    },
+  });
+  try {
+    harness.scheduler.adapters[workerParticipant.participantId] = unverified;
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked.code, 'capability_unsupported');
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.turns.length, 0);
+    assert.equal(snapshot.run.scheduler?.dispatchIntents?.length || 0, 0);
+    assert.equal(harness.invocations.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('p4_success_without_a_current_result_fails_with_the_adapter_reason', async () => {
+  const runId = 'run-runtime-missing-result';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-missing' },
+        { type: 'turn.completed' },
+      ]),
+      stderr: '',
+    }),
+  });
+  try {
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked.code, 'node_failed');
+    assert.match(result.blocked.message, /without a current-turn result/i);
+
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.results.length, 0);
+    assert.equal(snapshot.run.turns[0].status, 'failed');
+    assert.equal(snapshot.run.turns[0].failure.code, 'missing_result');
+    assert.match(snapshot.run.turns[0].failure.message, /without a current-turn result/i);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('p4_structured_failure_is_persisted_as_failure_not_a_proposed_result', async () => {
+  const runId = 'run-runtime-failure';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-failure' },
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'fail',
+            code: 'provider_quota_exhausted',
+            message: 'provider quota is exhausted',
+          }),
+        },
+        { type: 'turn.completed' },
+      ]),
+      stderr: '',
+    }),
+  });
+  try {
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.match(result.blocked.message, /provider quota is exhausted/i);
+    assert.equal(result.blocked.failureCode, 'provider_quota_exhausted');
+
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.results.length, 0);
+    assert.equal(snapshot.run.turns[0].status, 'failed');
+    assert.equal(snapshot.run.turns[0].failure.code, 'provider_quota_exhausted');
+    assert.equal(snapshot.run.turns[0].failure.message, 'provider quota is exhausted');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('runtime_rejects_a_negative_receipt_without_status_instead_of_accepting_an_empty_result', async () => {
+  const runtime = new CollabRuntime();
+  const adapter = {
+    ...createSyntheticAdapter(),
+    async startTurn() {
+      return {
+        ok: false,
+        code: 'provider_unavailable',
+        message: 'official provider did not start',
+      };
+    },
+  };
+  const result = await runtime.startTurn(adapter, {}, {
+    runId: 'run-negative-receipt',
+    participantId: workerParticipant.participantId,
+    turnId: 'turn-negative-receipt',
+  });
+  assert.equal(result.kind, 'failure', JSON.stringify(result));
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.code, 'provider_unavailable');
+});
+
+test('p4_wait_releases_the_turn_without_accepting_a_result', async () => {
+  const runId = 'run-runtime-wait';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-wait' },
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'wait',
+            waitingOn: ['worker-b'],
+          }),
+        },
+        { type: 'turn.completed' },
+      ]),
+      stderr: '',
+    }),
+  });
+  try {
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'waiting', JSON.stringify(result));
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.results.length, 0);
+    assert.equal(snapshot.run.turns[0].status, 'waiting');
+    assert.deepEqual(snapshot.run.turns[0].waitingOn, ['worker-b']);
+    assert.equal(snapshot.run.scheduler.executionSlots['worker-a'], undefined);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('p4_wait_then_mailbox_reply_resumes_the_same_official_session', async () => {
+  const runId = 'run-runtime-native-resume';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async (_invocation, call) => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(call === 1
+        ? [
+            { type: 'session.started', session_id: 'official-session-resume' },
+            {
+              type: 'result',
+              subtype: 'success',
+              result: JSON.stringify({
+                outcome: 'wait',
+                waitingOn: ['initiator-1'],
+              }),
+            },
+            { type: 'turn.completed' },
+          ]
+        : successfulEvents(
+            { summary: 'native same-session reply' },
+            'official-session-resume',
+          )),
+      stderr: '',
+    }),
+  });
+  try {
+    const waiting = await harness.scheduler.run(runId);
+    assert.equal(waiting.status, 'waiting', JSON.stringify(waiting));
+    const sent = await harness.scheduler.send({
+      root: harness.root,
+      action: 'send',
+      runId,
+      to: workerParticipant.participantId,
+      body: 'explicit mailbox evidence',
+      requestId: 'send-native-resume',
+    });
+    assert.equal(sent.status, 'completed', JSON.stringify(sent));
+
+    const completed = await harness.scheduler.run(runId);
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+    assert.equal(harness.invocations.length, 2);
+    assert.equal(harness.invocations[1].args.includes('resume'), true);
+    assert.equal(
+      harness.invocations[1].args.includes('official-session-resume'),
+      true,
+    );
+    const prompt = harness.invocations[1].args.at(-1);
+    const encoded = prompt
+      .split('<relay_collab_data encoding="base64">')[1]
+      .split('</relay_collab_data>')[0]
+      .trim();
+    const envelope = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+    assert.equal(envelope.turnId, 'turn-node-a-r1-a2');
+    assert.deepEqual(envelope.messages.map((message) => message.body), [
+      'explicit mailbox evidence',
+    ]);
+    const snapshot = await harness.scheduler.status(runId);
+    const resumedTurn = snapshot.run.turns.find((turn) => turn.attempt === 2);
+    assert.equal(resumedTurn.sessionMode, 'resume');
+    assert.equal(resumedTurn.historyMode, 'native');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('permission_request_without_a_durable_trusted_grant_fails_closed', async () => {
+  const runId = 'run-runtime-permission-untrusted';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+  });
+  try {
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked.code, 'permission_binding_unavailable');
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.results.length, 0);
+    assert.equal(snapshot.run.turns[0].status, 'permission_required');
+    assert.equal(snapshot.run.turns[0].permissionStatus, 'unverifiable');
+    assert.equal(harness.invocations.length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('official_permission_request_binds_exact_user_turn_action_and_is_consumed_once', async () => {
+  const runId = 'run-runtime-permission';
+  const expiresAt = Date.now() + 30_000;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(expiresAt)),
+      stderr: '',
+    }),
+    permissionResponder: async () => ({
+      ok: true,
+      events: [
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'propose',
+            body: { summary: 'approved continuation' },
+          }),
+        },
+        { type: 'turn.completed' },
+      ],
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    const fake = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: 'approval-forged',
+      decision: 'allow',
+      requestId: 'authorize-forged',
+    }, { identity: user });
+    assert.equal(fake.status, 'rejected', JSON.stringify(fake));
+    const before = await harness.scheduler.status(runId);
+    assert.equal(before.run.approvals?.['approval-forged'], undefined);
+
+    const requested = await harness.scheduler.run(runId);
+    assert.equal(requested.status, 'blocked', JSON.stringify(requested));
+    assert.equal(requested.blocked.code, 'permission_required');
+    const pending = await harness.scheduler.status(runId);
+    const approvals = Object.values(pending.run.pendingApprovals || {});
+    assert.equal(approvals.length, 1);
+    const approval = approvals[0];
+    assert.equal(approval.runId, runId);
+    assert.equal(approval.nodeId, 'node-a');
+    assert.equal(approval.turnId, pending.run.turns[0].turnId);
+    assert.equal(approval.userId, 'user-1');
+    assert.equal(approval.grantVersion, 1);
+    assert.equal(approval.officialRequestId, 'official-request-1');
+    assert.equal(approval.expiresAt, expiresAt);
+    assert.deepEqual(approval.action, {
+      kind: 'file_write',
+      path: 'src/permission-result.txt',
+    });
+
+    const wrongUser = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-wrong-user',
+    }, {
+      identity: {
+        kind: 'user',
+        id: 'user-2',
+        authenticated: true,
+      },
+    });
+    assert.equal(wrongUser.status, 'rejected', JSON.stringify(wrongUser));
+    const afterWrongUser = await harness.scheduler.status(runId);
+    assert.equal(afterWrongUser.run.pendingApprovals[approval.approvalId].status, 'pending');
+
+    const allowed = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-official-allow',
+    }, { identity: user });
+    assert.equal(allowed.status, 'completed', JSON.stringify(allowed));
+    const completed = await harness.scheduler.status(runId);
+    assert.equal(completed.run.results.length, 1);
+    assert.deepEqual(completed.run.results[0].body, {
+      summary: 'approved continuation',
+    });
+    assert.equal(completed.run.turns[0].status, 'completed');
+
+    const replay = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-official-allow',
+    }, { identity: user });
+    assert.equal(replay.status, 'completed', JSON.stringify(replay));
+    assert.equal(replay.requestId, 'authorize-official-allow');
+
+    const retry = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-official-replay-with-new-request',
+    }, { identity: user });
+    assert.equal(retry.status, 'rejected', JSON.stringify(retry));
+    assert.equal(retry.code, 'approval_consumed');
+    const afterRetry = await harness.scheduler.status(runId);
+    assert.equal(afterRetry.run.results.length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('normalized_permission_action_digest_remains_bound_to_the_live_official_request', async () => {
+  const runId = 'run-runtime-permission-normalized-action';
+  const expiresAt = Date.now() + 30_000;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-normalized-permission' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-normalized',
+          action: {
+            kind: 'file_write',
+            path: 'src\\permission-result.txt',
+          },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async () => ({
+      ok: true,
+      events: [
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'propose',
+            body: { summary: 'normalized action approved' },
+          }),
+        },
+        { type: 'turn.completed' },
+      ],
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+    assert.deepEqual(approval.action, {
+      kind: 'file_write',
+      path: 'src/permission-result.txt',
+    });
+
+    const authorized = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-normalized-action',
+    }, { identity: user });
+    assert.equal(authorized.status, 'completed', JSON.stringify(authorized));
+    const completed = await harness.scheduler.status(runId);
+    assert.equal(completed.run.results.length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('denied_permission_converges_after_terminal_evidence_and_is_consumed_once', async () => {
+  const runId = 'run-runtime-permission-denied';
+  let responderCalls = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      responderCalls += 1;
+      return {
+        ok: true,
+        events: [
+          { type: 'turn.failed', reason: 'permission denied' },
+        ],
+      };
+    },
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+
+    const denied = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'deny',
+      requestId: 'authorize-official-deny',
+    }, { identity: user });
+    assert.equal(denied.status, 'completed', JSON.stringify(denied));
+    assert.equal(responderCalls, 1);
+
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'denied');
+    assert.equal(after.run.pendingApprovals[approval.approvalId].status, 'consumed');
+    assert.equal(after.run.blocked.code, 'permission_denied');
+
+    const retry = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'deny',
+      requestId: 'authorize-official-deny-retry',
+    }, { identity: user });
+    assert.equal(retry.status, 'rejected', JSON.stringify(retry));
+    assert.equal(retry.code, 'approval_consumed');
+    assert.equal(responderCalls, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('permission_allow_without_a_verifiable_provider_continuation_writes_no_result', async () => {
+  const runId = 'run-runtime-permission-unavailable';
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+    permissionResponder: async () => ({
+      ok: false,
+      status: 'capability_unavailable',
+      code: 'capability_unavailable',
+      message: 'official permission continuation transport is unavailable',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+
+    const allowed = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-with-unavailable-transport',
+    }, { identity: user });
+    assert.equal(allowed.status, 'rejected', JSON.stringify(allowed));
+    assert.equal(allowed.code, 'capability_unavailable');
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.approvals?.[approval.approvalId], undefined);
+    assert.equal(after.run.turns[0].status, 'permission_required');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('expired_permission_request_is_rejected_without_consuming_a_result', async () => {
+  const runId = 'run-runtime-permission-expired';
+  let clock = Date.now();
+  const expiresAt = clock + 1_000;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    now: () => clock,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(expiresAt)),
+      stderr: '',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+
+    clock = expiresAt;
+    const authorized = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-after-expiry',
+    }, { identity: user });
+    assert.equal(authorized.status, 'rejected', JSON.stringify(authorized));
+    assert.equal(authorized.code, 'approval_expired');
+
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'permission_required');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('permission_authorization_rejects_a_live_request_bound_to_another_turn', async () => {
+  const runId = 'run-runtime-permission-stale-live-turn';
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+    permissionResponder: async () => ({
+      ok: true,
+      events: [
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'propose',
+            body: { summary: 'must not be accepted' },
+          }),
+        },
+        { type: 'turn.completed' },
+      ],
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+
+    const live = harness.scheduler.runtime.pendingPermissions.get(
+      `${runId}\0official-request-1`,
+    );
+    assert.ok(live);
+    live.turnId = 'turn-from-another-round';
+
+    const authorized = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-stale-live-turn',
+    }, { identity: user });
+    assert.equal(authorized.status, 'rejected', JSON.stringify(authorized));
+    assert.equal(authorized.code, 'permission_binding_unavailable');
+
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.pendingApprovals[approval.approvalId].status, 'pending');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('cancel_requires_live_p4_termination_evidence_before_resume_redispatches', async () => {
+  const runId = 'run-runtime-cancel-resume';
+  let releaseStart;
+  let markStarted;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async (invocation, call) => {
+      if (call === 1) {
+        markStarted();
+        return new Promise((resolve) => {
+          const finish = () => {
+            releaseStart = null;
+            resolve({
+              exitCode: null,
+              signal: 'SIGTERM',
+              stdout: '',
+              stderr: '',
+              termination: {
+                signals: ['SIGTERM'],
+                exited: true,
+                exitCode: null,
+                signal: 'SIGTERM',
+              },
+            });
+          };
+          releaseStart = finish;
+          if (invocation.signal?.aborted) finish();
+          else invocation.signal?.addEventListener('abort', finish, { once: true });
+        });
+      }
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl(successfulEvents({ summary: 'resumed after cancel' })),
+        stderr: '',
+      };
+    },
+  });
+  let running = null;
+  try {
+    running = harness.scheduler.run(runId);
+    await started;
+    const cancelled = await harness.scheduler.cancel(runId, {
+      nodeId: 'node-a',
+      requestId: 'cancel-live-p4-turn',
+    });
+    assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+    await running;
+    assert.equal(harness.invocations.length, 1);
+
+    const afterCancel = await harness.scheduler.status(runId);
+    assert.equal(afterCancel.run.turns[0].status, 'cancelled');
+    assert.equal(afterCancel.run.turns[0].terminationEvidence.status, 'terminated');
+    assert.equal(afterCancel.run.turns[0].terminationEvidence.termination.exited, true);
+
+    const resumed = await harness.scheduler.resume(runId, {
+      nodeId: 'node-a',
+      requestId: 'resume-after-live-p4-cancel',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(harness.invocations.length, 2);
+    const completed = await harness.scheduler.status(runId);
+    assert.equal(completed.run.results.length, 1);
+    assert.equal(completed.run.results[0].attempt, 2);
+    assert.deepEqual(completed.run.results[0].body, {
+      summary: 'resumed after cancel',
+    });
+  } finally {
+    if (releaseStart) releaseStart();
+    if (running) await running.catch(() => {});
+    await harness.cleanup();
+  }
+});
+
+test('unknown_p4_cancel_waits_for_real_exit_evidence_before_redispatch', async () => {
+  const runId = 'run-runtime-cancel-unknown';
+  let markStarted;
+  let releaseFirst;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const firstResponse = new Promise((resolve) => {
+    releaseFirst = () => resolve({
+      exitCode: null,
+      signal: 'SIGTERM',
+      stdout: '',
+      stderr: '',
+      termination: {
+        signals: ['SIGTERM'],
+        exited: true,
+        exitCode: null,
+        signal: 'SIGTERM',
+      },
+    });
+  });
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapterOptions: {
+      terminationGraceMs: 25,
+    },
+    runCommand: async (_invocation, call) => {
+      if (call === 1) {
+        markStarted();
+        return firstResponse;
+      }
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl(successfulEvents({ summary: 'resumed after isolated exit' })),
+        stderr: '',
+      };
+    },
+  });
+  let running = null;
+  try {
+    running = harness.scheduler.run(runId);
+    await started;
+    const cancelled = await harness.scheduler.cancel(runId, {
+      nodeId: 'node-a',
+      requestId: 'cancel-with-unknown-p4-evidence',
+    });
+    assert.equal(cancelled.status, 'blocked', JSON.stringify(cancelled));
+    assert.equal(cancelled.blocked.code, 'effect_unknown');
+
+    const unresolved = await harness.scheduler.resume(runId, {
+      nodeId: 'node-a',
+      requestId: 'resume-before-exit-evidence',
+    });
+    assert.notEqual(unresolved.status, 'completed', JSON.stringify(unresolved));
+    assert.equal(unresolved.blocked?.code || unresolved.status, 'effect_unknown');
+    assert.equal(harness.invocations.length, 1);
+
+    releaseFirst();
+    await running;
+    const liveTurn = harness.scheduler.runtime.liveTurns.get(
+      `${runId}\0${workerParticipant.participantId}`,
+    );
+    assert.equal(liveTurn?.status, 'cancelled', JSON.stringify(liveTurn));
+    const probe = await harness.scheduler.runtime.probeTurn(
+      harness.adapter,
+      { callRef: liveTurn?.callRef || null },
+      { runId, participantId: workerParticipant.participantId },
+    );
+    assert.equal(probe.status, 'terminated', JSON.stringify(probe));
+    const converged = await harness.scheduler.resume(runId, {
+      nodeId: 'node-a',
+      requestId: 'resume-after-exit-evidence',
+    });
+    assert.equal(converged.status, 'completed', JSON.stringify(converged));
+    assert.equal(harness.invocations.length, 2);
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(
+      snapshot.run.turns.find((turn) => turn.attempt === 1).status,
+      'cancelled',
+    );
+    assert.deepEqual(snapshot.run.results[0].body, {
+      summary: 'resumed after isolated exit',
+    });
+  } finally {
+    releaseFirst();
+    if (running) await running.catch(() => {});
+    await harness.cleanup();
+  }
+});

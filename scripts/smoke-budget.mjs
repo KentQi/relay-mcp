@@ -4,8 +4,16 @@
 // 预算按近似 token 计,不引入 tokenizer 依赖。超了要么压缩描述,要么把内容搬进资源。
 import { TOOLS, RESOURCES, PROMPTS, dispatch } from '../src/contract.mjs';
 import { renderCommitMessage, evidenceSummary, commitTemplateUsesAnchors } from '../src/engines/session.mjs';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const BUDGET_TOKENS = 4096;
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const LEGACY_TOOLS = JSON.parse(
+  readFileSync(path.join(ROOT, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json'), 'utf8'),
+);
+const LEGACY_NAMES = LEGACY_TOOLS.tools.map((tool) => tool.name);
 const EXPECTED_TOOLS = [
   'relay_init', 'relay_onboard', 'relay_sync', 'relay_session_start', 'relay_session_end',
   'relay_verify', 'relay_restructure', 'relay_claim', 'relay_worktree_cleanup', 'relay_archive_log',
@@ -47,7 +55,15 @@ try {
   ok(!/W1 pending|W3\/W4 并行开发|relay relay/.test(JSON.stringify({ tools: TOOLS, prompts: PROMPTS })), '用户可见契约无过时工作包标记/重复 relay 文案');
 
   console.log('\n== 形状与完整性(压缩不得伤可用性)==');
-  ok(TOOLS.length === EXPECTED_TOOLS.length, `工具数 = ${EXPECTED_TOOLS.length}`, String(TOOLS.length));
+  ok(TOOLS.length === 16, '工具数 = 16', String(TOOLS.length));
+  ok(
+    JSON.stringify(TOOLS.slice(0, 15)) === JSON.stringify(LEGACY_TOOLS.tools),
+    '旧 15 个工具名称与 schema 保持 P0 基线',
+  );
+  ok(
+    JSON.stringify(TOOLS.map((tool) => tool.name)) === JSON.stringify([...LEGACY_NAMES, 'relay_collab']),
+    '新增工具只有 relay_collab 且顺序稳定',
+  );
   for (const name of EXPECTED_TOOLS) ok(TOOLS.some((t) => t.name === name), `工具在册: ${name}`);
   ok(TOOLS.every((t) => typeof t.description === 'string' && t.description.trim().length > 0), '每个工具描述非空');
   ok(TOOLS.every((t) => t.inputSchema && t.inputSchema.type === 'object'), '每个工具 inputSchema 是 object');

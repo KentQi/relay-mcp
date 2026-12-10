@@ -10,6 +10,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const LEGACY_TOOLS = JSON.parse(
+  readFileSync(path.join(RELAY, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json'), 'utf8'),
+);
 const proc = spawn('node', ['src/index.mjs'], { cwd: RELAY, stdio: ['pipe', 'pipe', 'pipe'] });
 proc.stderr.on('data', d => process.stderr.write(`[srv] ${d}`));
 
@@ -51,8 +54,13 @@ try {
   const init = await call('initialize', { protocolVersion: '2025-06-18' });
   ok(init.result?.serverInfo?.name === 'relay-mcp', 'initialize 握手');
   const tools = await call('tools/list');
-  const names = (tools.result?.tools ?? []).map(t => t.name);
+  const exposedTools = tools.result?.tools ?? [];
+  const names = exposedTools.map(t => t.name);
   ok(names.length === 16 && names.includes('relay_worktree_cleanup') && names.includes('relay_doctor') && names.includes('relay_recall') && names.includes('relay_get') && names.includes('relay_archive_log') && names.includes('relay_rescue') && names.includes('relay_collab'), 'tools/list = 16 个工具(含 worktree 清理、doctor、recall/get、归档、抢救、协作)', `got ${names.length}`);
+  ok(
+    JSON.stringify(exposedTools.slice(0, 15)) === JSON.stringify(LEGACY_TOOLS.tools),
+    '旧 15 个工具名称与 schema 逐项保持基线',
+  );
 
   // ---------- 场景 A: 0→1 ----------
   console.log('\n== 场景 A: relay_init (0→1) ==');
@@ -73,7 +81,13 @@ try {
   // 骨架是否真的按 node 生成由上面的 package.json / node --test 断言覆盖。
   ok(!('preset' in mfA), 'manifest 不再写死配置 preset(死键清理)');
   const giA = readFileSync(path.join(tmpA, '.gitignore'), 'utf8');
-  ok(giA.includes('.relay/claims/') && giA.includes('.env') && giA.includes('*.pem'), 'H3: gitignore 基线(密钥/认领锁/私钥)');
+  ok(
+    giA.includes('.relay/claims/')
+      && giA.includes('.relay/collab/')
+      && giA.includes('.env')
+      && giA.includes('*.pem'),
+    'H3: gitignore 基线(密钥/认领锁/协作运行时/私钥)',
+  );
   const stTxt = readFileSync(path.join(tmpA, 'START.md'), 'utf8');
   ok(!stTxt.includes('./verify.sh'), 'H2: START 不再引用不存在的 verify.sh');
   // Windows 无 shebang 执行语义(MinGW spawnSync('./sh-script') 报 EFTYPE),经 shell 拉起等价验证
