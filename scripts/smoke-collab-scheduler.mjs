@@ -654,6 +654,57 @@ test('one_official_session_never_runs_two_turns_at_once', async () => {
   }
 });
 
+test('concurrent_run_requests_for_one_run_are_serialized', async () => {
+  const started = deferred();
+  const release = deferred();
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async ({ attempt }) => {
+      if (attempt === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return {
+        outcome: 'propose',
+        body: { attempt },
+      };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-concurrent-run-requests',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    const first = fixture.scheduler.run(fixture.runId);
+    await started.promise;
+    let secondResolved = false;
+    const second = fixture.scheduler.run(fixture.runId).then((result) => {
+      secondResolved = true;
+      return result;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+      secondResolved,
+      false,
+      'a second scheduler run resolved while the first still held the adapter turn',
+    );
+
+    release.resolve();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    assert.equal(firstResult.status, 'completed', JSON.stringify(firstResult));
+    assert.equal(secondResult.status, 'completed', JSON.stringify(secondResult));
+    assert.equal(adapter.calls, 1);
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    assert.equal(snapshot.run.turns.length, 1);
+    assert.equal(snapshot.run.results.length, 1);
+  } finally {
+    release.resolve();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('permission_required_turn_is_included_in_cancel_termination', async () => {
   let cancellationCalls = 0;
   const adapter = createSyntheticAdapter({
