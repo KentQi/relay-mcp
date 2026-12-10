@@ -62,7 +62,20 @@ const makeRoot = async (prefix = 'relay-collab-host-') => {
   );
   await writeFile(path.join(root, 'AGENTS.md'), '<!-- relay:generated v1 -->\n# fixture\n', 'utf8');
   await writeFile(path.join(root, 'LOG.md'), '# fixture log\n', 'utf8');
-  await writeFile(path.join(root, 'TASKS.md'), '# fixture tasks\n', 'utf8');
+  await writeFile(
+    path.join(root, 'TASKS.md'),
+    [
+      '# fixture tasks',
+      '',
+      '## 待办',
+      '- [ ] T910 host primary task',
+      '  验收: node --test fixture.mjs',
+      '- [ ] T911 host other task',
+      '  验收: node --test fixture.mjs',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
   await execFile('git', ['init', '-q', root]);
   await execFile('git', ['-C', root, 'config', 'user.name', 'Relay Fixture']);
   await execFile('git', ['-C', root, 'config', 'user.email', 'relay@example.invalid']);
@@ -79,13 +92,14 @@ const constraints = () => ({
     role: 'worker',
     writeScope: [],
   }],
-  allowedModes: ['result'],
+  allowedModes: ['result', 'worktree'],
   returnTo: 'managed',
   acceptance: 'fixture',
 });
 
 const makeHostFixture = async ({
   root,
+  adapter = null,
 } = {}) => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-host-config-'));
   const configPath = path.join(home, 'collab-host.json');
@@ -104,7 +118,12 @@ const makeHostFixture = async ({
         version: 1,
         role: 'initiator',
         userId: 'local-user',
-        preAuthorizedStartDigests: [digestForTest(fixedConstraints)],
+        preAuthorizedStarts: [{
+          mode: 'result',
+          task: 'T910',
+          taskTitle: 'host primary task',
+          constraints: fixedConstraints,
+        }],
       },
       {
         id: 'worker-a',
@@ -112,21 +131,7 @@ const makeHostFixture = async ({
         role: 'participant',
         participantId: 'worker-a',
         adapterId: 'synthetic',
-        capabilities: {
-          synthetic: {
-            version: 'fixture-1',
-            verified: true,
-            evidenceRef: 'fixture://synthetic',
-            operations: [
-              'probe',
-              'openSession',
-              'resumeSession',
-              'startTurn',
-              'readEvents',
-              'closeSession',
-            ],
-          },
-        },
+        ...(adapter ? { adapter } : {}),
       },
     ],
   };
@@ -140,12 +145,12 @@ const makeHostFixture = async ({
   };
 };
 
-const runHosted = (kind, args, {
+const runHostedArgv = (argv, {
   configPath,
   broker,
   input = '',
+  env = {},
 } = {}) => new Promise((resolve, reject) => {
-  const script = kind === 'mcp' ? MCP_PATH : CLI_PATH;
   const childArgs = [
     'run',
     '--config',
@@ -154,13 +159,14 @@ const runHosted = (kind, args, {
     broker,
     '--',
     process.execPath,
-    script,
-    ...(kind === 'cli'
-      ? ['relay_collab', '--json', JSON.stringify(args)]
-      : []),
+    ...argv,
   ];
   const child = fork(HOST_PATH, childArgs, {
     cwd: ROOT,
+    env: {
+      ...process.env,
+      ...env,
+    },
     stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
   });
   let stdout = '';
@@ -173,6 +179,16 @@ const runHosted = (kind, args, {
   child.on('close', (code) => resolve({ code, stdout, stderr }));
   child.stdin.end(input);
 });
+
+const runHosted = (kind, args, options = {}) => {
+  const script = kind === 'mcp' ? MCP_PATH : CLI_PATH;
+  return runHostedArgv([
+    script,
+    ...(kind === 'cli'
+      ? ['relay_collab', '--json', JSON.stringify(args)]
+      : []),
+  ], options);
+};
 
 const parseCliReceipt = (result) => {
   try {
@@ -235,6 +251,7 @@ test('installed host config survives daemon restart and rejects unbound starts',
     root,
     action: 'start',
     mode: 'result',
+    task: 'T910',
     constraints: fixture.fixedConstraints,
     requestId: 'host-start-1',
   };
@@ -277,6 +294,12 @@ test('installed host config survives daemon restart and rejects unbound starts',
       recoveredStart.state.startGrant.expiresAt
         > recoveredStart.state.startApprovalExpiresAt,
     );
+    assert.deepEqual(recoveredStart.state.startScope, {
+      mode: 'result',
+      task: 'T910',
+      taskTitle: 'host primary task',
+      constraintsDigest: digestForTest(fixture.fixedConstraints),
+    });
 
     const status = await runHostedMcp({
       root,
@@ -306,6 +329,48 @@ test('installed host config survives daemon restart and rejects unbound starts',
     assert.equal(unboundStart.code, 1);
     assert.equal(unboundStart.receipt?.status, 'rejected');
     assert.equal(unboundStart.receipt?.code, 'unauthorized');
+
+    const differentTask = await runHostedCli({
+      ...startRequest,
+      requestId: 'host-start-different-task',
+      task: 'T911',
+    }, {
+      configPath: fixture.configPath,
+      broker: 'codex-initiator',
+    });
+    assert.equal(differentTask.code, 1);
+    assert.equal(differentTask.receipt?.status, 'rejected');
+    assert.equal(differentTask.receipt?.code, 'unauthorized');
+
+    const differentMode = await runHostedCli({
+      ...startRequest,
+      requestId: 'host-start-different-mode',
+      mode: 'worktree',
+    }, {
+      configPath: fixture.configPath,
+      broker: 'codex-initiator',
+    });
+    assert.equal(differentMode.code, 1);
+    assert.equal(differentMode.receipt?.status, 'rejected');
+    assert.equal(differentMode.receipt?.code, 'unauthorized');
+
+    const tasksPath = path.join(root, 'TASKS.md');
+    const tasksText = await readFile(tasksPath, 'utf8');
+    await writeFile(
+      tasksPath,
+      tasksText.replace('T910 host primary task', 'T910 changed trusted title'),
+      'utf8',
+    );
+    const changedTitle = await runHostedCli({
+      ...startRequest,
+      requestId: 'host-start-changed-title',
+    }, {
+      configPath: fixture.configPath,
+      broker: 'codex-initiator',
+    });
+    assert.equal(changedTitle.code, 1);
+    assert.equal(changedTitle.receipt?.status, 'rejected');
+    assert.equal(changedTitle.receipt?.code, 'unauthorized');
 
     const participantStart = await runHostedCli({
       ...startRequest,
@@ -390,6 +455,7 @@ test('same host runtime entry serves configured synthetic adapters through CLI a
       root,
       action: 'start',
       mode: 'result',
+      task: 'T910',
       constraints: fixture.fixedConstraints,
       requestId: 'host-runtime-start',
     }, {
@@ -454,6 +520,66 @@ test('same host runtime entry serves configured synthetic adapters through CLI a
   } finally {
     releaseTurn.resolve();
     if (handle) await handle.close('test-cleanup').catch(() => {});
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('participant launcher does not inherit the user environment', async () => {
+  const root = await makeRoot('relay-collab-host-env-');
+  const fixture = await makeHostFixture({ root });
+  const probe = [
+    "-e",
+    "console.log(JSON.stringify({sentinel:Boolean(process.env.RELAY_HOST_TEST_PRIVATE),"
+      + "token:Boolean(process.env.RELAY_COLLAB_BROKER_TOKEN),"
+      + "config:Boolean(process.env.RELAY_COLLAB_HOST_CONFIG)}))",
+  ];
+  try {
+    const result = await runHostedArgv(probe, {
+      configPath: fixture.configPath,
+      broker: 'worker-a',
+      env: {
+        RELAY_HOST_TEST_PRIVATE: 'fixture-sentinel',
+      },
+    });
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout.trim()), {
+      sentinel: false,
+      token: true,
+      config: true,
+    });
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('official adapter factory pauses an unverified profile', async () => {
+  const root = await makeRoot('relay-collab-host-factory-');
+  const fixture = await makeHostFixture({
+    root,
+    adapter: {
+      factory: 'kimi-code',
+      binary: '/fixture/kimi',
+      expected: {
+        version: 'config-expectation-only',
+        models: ['config-expectation-only'],
+      },
+    },
+  });
+  try {
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: fixture.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'adapter_capability_unavailable'
+        && /kimi-code/.test(error.message),
+    );
+  } finally {
     await stopDaemon(root);
     await rm(root, { recursive: true, force: true });
     await rm(fixture.home, { recursive: true, force: true });

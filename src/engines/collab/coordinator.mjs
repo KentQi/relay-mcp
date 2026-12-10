@@ -599,6 +599,26 @@ const invokeStart = async ({
       ? approval.startGrant.generation
       : 1,
   };
+  const startScope = approval.startScope
+    ? clone(approval.startScope)
+    : {
+        mode: canonicalRequest.mode,
+        task: canonicalRequest.task || null,
+        taskTitle: null,
+        constraintsDigest: startGrant.constraintsDigest,
+      };
+  if (
+    startScope.mode !== canonicalRequest.mode
+    || (startScope.task || null) !== (canonicalRequest.task || null)
+    || startScope.constraintsDigest !== startGrant.constraintsDigest
+  ) {
+    return receiptRejected(
+      'start',
+      COLLAB_ERROR_CODES.UNAUTHORIZED,
+      'protected broker approved a different collaboration scope',
+      canonicalRequest.requestId,
+    );
+  }
   await store.initializeRun(runId, {
     run: {
       runId,
@@ -623,6 +643,7 @@ const invokeStart = async ({
       claimGeneration: null,
     },
     startGrant,
+    startScope,
     startApprovalExpiresAt: approvalExpiresAt,
     acceptedCommands: {},
     sequence: 0,
@@ -1161,6 +1182,7 @@ export const startCoordinator = async ({
       return {
         approved: true,
         startGrant: grant,
+        startScope: verdict?.startScope || null,
       };
     }
     const proof = randomBytes(32).toString('hex');
@@ -1178,6 +1200,7 @@ export const startCoordinator = async ({
     return {
       approved: true,
       startGrant: grant,
+      startScope: verdict?.startScope || null,
       verifyStartGrant: ({ request: verifiedRequest, identity: verifiedIdentity }) => {
         const record = grantProofs.get(proof);
         if (!record || record.used || Date.now() >= record.expiresAt) return false;

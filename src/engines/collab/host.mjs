@@ -9,7 +9,15 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { collabConstraintsDigest } from './contract.mjs';
+import {
+  collabConstraintsDigest,
+  normalizeAdapterCapability,
+} from './contract.mjs';
+import { createClaudeAdapter } from './adapters/claude.mjs';
+import { createCodexAdapter } from './adapters/codex.mjs';
+import { createKimiAdapter } from './adapters/kimi.mjs';
+import { minimalAdapterEnvironment } from './adapters/registry.mjs';
+import { TASK_LINE_RE } from '../verify.mjs';
 
 const COLLAB_HOST_CONFIG_ENV = 'RELAY_COLLAB_HOST_CONFIG';
 
@@ -18,9 +26,14 @@ const COLLAB_HOST_KEY_SUFFIX = '.key';
 const COLLAB_HOST_KEY_BYTES = 32;
 const MAX_CONFIG_BYTES = 1024 * 1024;
 const BROKER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
 const ROLES = new Set(['user', 'initiator', 'participant']);
+const START_MODES = new Set(['result', 'worktree']);
 const MODULE_PATH = fileURLToPath(import.meta.url);
+const OFFICIAL_ADAPTER_FACTORIES = Object.freeze({
+  codex: createCodexAdapter,
+  'kimi-code': createKimiAdapter,
+  'claude-code': createClaudeAdapter,
+});
 
 const currentUid = () => process.getuid?.() ?? 0;
 
@@ -83,28 +96,88 @@ const assertExactFields = (value, allowed, label) => {
   }
 };
 
-const normalizeCapabilities = (value, label) => {
-  if (value === undefined) return {};
+const normalizeStartScope = (value, index, label) => {
   if (!isPlainObject(value)) {
-    hostFailure('invalid_host_config', `${label} must be an object`);
+    hostFailure('invalid_host_config', `${label}[${index}] must be an object`);
   }
-  return structuredClone(value);
+  assertExactFields(
+    value,
+    new Set(['mode', 'task', 'taskTitle', 'constraints']),
+    `${label}[${index}]`,
+  );
+  if (!START_MODES.has(value.mode)) {
+    hostFailure('invalid_host_config', `${label}[${index}].mode must be result or worktree`);
+  }
+  const task = value.task === undefined || value.task === null
+    ? null
+    : assertString(value.task, `${label}[${index}].task`);
+  if (task !== null && !/^T\d+$/.test(task)) {
+    hostFailure('invalid_host_config', `${label}[${index}].task must use the T### form`);
+  }
+  if (value.mode === 'worktree' && task === null) {
+    hostFailure('invalid_host_config', `${label}[${index}].task is required for worktree starts`);
+  }
+  const taskTitle = task === null
+    ? null
+    : assertString(value.taskTitle, `${label}[${index}].taskTitle`);
+  if (!isPlainObject(value.constraints)) {
+    hostFailure('invalid_host_config', `${label}[${index}].constraints must be an object`);
+  }
+  return {
+    mode: value.mode,
+    task,
+    taskTitle,
+    constraints: structuredClone(value.constraints),
+  };
 };
 
-const normalizeDigests = (value, label) => {
-  if (value === undefined) return new Set();
+const normalizeStartScopes = (value, label) => {
+  if (value === undefined) return [];
   if (!Array.isArray(value)) {
     hostFailure('invalid_host_config', `${label} must be an array`);
   }
-  const digests = new Set();
-  for (let index = 0; index < value.length; index += 1) {
-    const digest = assertString(value[index], `${label}[${index}]`);
-    if (!DIGEST_RE.test(digest)) {
-      hostFailure('invalid_host_config', `${label}[${index}] must be a sha256 digest`);
-    }
-    digests.add(digest);
+  return value.map((scope, index) => normalizeStartScope(scope, index, label));
+};
+
+const normalizeExpectedAdapterProfile = (value, label) => {
+  if (value === undefined) return null;
+  if (!isPlainObject(value)) {
+    hostFailure('invalid_host_config', `${label} must be an object`);
   }
-  return digests;
+  assertExactFields(value, new Set(['version', 'models', 'efforts']), label);
+  const expected = {};
+  if (value.version !== undefined) {
+    expected.version = assertString(value.version, `${label}.version`);
+  }
+  for (const key of ['models', 'efforts']) {
+    if (value[key] === undefined) continue;
+    if (!Array.isArray(value[key]) || value[key].length === 0) {
+      hostFailure('invalid_host_config', `${label}.${key} must be a non-empty array`);
+    }
+    expected[key] = value[key].map((item, index) =>
+      assertString(item, `${label}.${key}[${index}]`));
+  }
+  return expected;
+};
+
+const normalizeAdapterInstall = (value, label) => {
+  if (value === undefined) return null;
+  if (!isPlainObject(value)) {
+    hostFailure('invalid_host_config', `${label} must be an object`);
+  }
+  assertExactFields(value, new Set(['factory', 'binary', 'expected']), label);
+  const factory = assertString(value.factory, `${label}.factory`);
+  if (!Object.hasOwn(OFFICIAL_ADAPTER_FACTORIES, factory)) {
+    hostFailure(
+      'invalid_host_config',
+      `${label}.factory must name a known official adapter factory`,
+    );
+  }
+  return {
+    factory,
+    binary: assertString(value.binary, `${label}.binary`),
+    expected: normalizeExpectedAdapterProfile(value.expected, `${label}.expected`),
+  };
 };
 
 const normalizeBinding = (binding, index, configVersion) => {
@@ -140,8 +213,7 @@ const normalizeBinding = (binding, index, configVersion) => {
         'version',
         'role',
         'userId',
-        'preAuthorizedStartDigests',
-        'capabilities',
+        'preAuthorizedStarts',
       ]),
       label,
     );
@@ -150,17 +222,16 @@ const normalizeBinding = (binding, index, configVersion) => {
       version: configVersion,
       role: 'initiator',
       userId: assertString(binding.userId, `${label}.userId`),
-      preAuthorizedStartDigests: normalizeDigests(
-        binding.preAuthorizedStartDigests,
-        `${label}.preAuthorizedStartDigests`,
+      preAuthorizedStarts: normalizeStartScopes(
+        binding.preAuthorizedStarts,
+        `${label}.preAuthorizedStarts`,
       ),
-      capabilities: normalizeCapabilities(binding.capabilities, `${label}.capabilities`),
     };
   }
 
   assertExactFields(
     binding,
-    new Set(['id', 'version', 'role', 'participantId', 'adapterId', 'capabilities']),
+    new Set(['id', 'version', 'role', 'participantId', 'adapterId', 'adapter']),
     label,
   );
   return {
@@ -169,7 +240,7 @@ const normalizeBinding = (binding, index, configVersion) => {
     role: 'participant',
     participantId: assertString(binding.participantId, `${label}.participantId`),
     adapterId: assertString(binding.adapterId, `${label}.adapterId`),
-    capabilities: normalizeCapabilities(binding.capabilities, `${label}.capabilities`),
+    adapter: normalizeAdapterInstall(binding.adapter, `${label}.adapter`),
   };
 };
 
@@ -258,7 +329,40 @@ const brokerToken = (key, configVersion, controlRoot, binding) =>
     }))
     .digest('hex');
 
-const brokerForBinding = (binding, userId) => {
+const taskTitleFromTasks = async (controlRoot, task) => {
+  try {
+    const lines = (await readFile(path.join(controlRoot, 'TASKS.md'), 'utf8')).split(/\r?\n/);
+    for (const line of lines) {
+      const match = line.match(TASK_LINE_RE);
+      if (match?.[2] === task) return match[3].trim();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
+
+const approvedStartScope = async (binding, controlRoot, request) => {
+  if (request?.action !== 'start') return null;
+  const task = request.task || null;
+  const taskTitle = task ? await taskTitleFromTasks(controlRoot, task) : null;
+  if (task && taskTitle === null) return null;
+  const requestConstraints = canonicalJson(request.constraints);
+  const matched = binding.preAuthorizedStarts.find((scope) =>
+    scope.mode === request.mode
+    && scope.task === task
+    && scope.taskTitle === taskTitle
+    && canonicalJson(scope.constraints) === requestConstraints);
+  if (!matched) return null;
+  return {
+    mode: matched.mode,
+    task: matched.task,
+    taskTitle: matched.taskTitle,
+    constraintsDigest: collabConstraintsDigest(matched.constraints),
+  };
+};
+
+const brokerForBinding = (binding, userId, controlRoot, capabilities = {}) => {
   if (binding.role === 'user') {
     return {
       id: binding.id,
@@ -276,11 +380,12 @@ const brokerForBinding = (binding, userId) => {
         kind: 'initiator',
         id: binding.id,
       },
-      capabilities: binding.capabilities,
+      capabilities,
       userId,
-      approveStart: async ({ request }) =>
-        request?.action === 'start'
-        && binding.preAuthorizedStartDigests.has(collabConstraintsDigest(request.constraints)),
+      approveStart: async ({ request }) => {
+        const startScope = await approvedStartScope(binding, controlRoot, request);
+        return startScope ? { approved: true, startScope } : { approved: false };
+      },
     };
   }
   return {
@@ -291,7 +396,7 @@ const brokerForBinding = (binding, userId) => {
       participantId: binding.participantId,
       adapterId: binding.adapterId,
     },
-    capabilities: binding.capabilities,
+    capabilities,
   };
 };
 
@@ -323,24 +428,15 @@ const loadInstalledHostState = async ({ configPath, controlRoot = null } = {}) =
   }
 
   const key = await ensureHostKey(configRealPath);
-  const userByInitiator = new Map();
-  for (const binding of config.bindings) {
-    if (binding.role === 'initiator') userByInitiator.set(binding.id, binding.userId);
-  }
   const tokens = new Map();
-  const brokers = config.bindings.map((binding) => {
+  for (const binding of config.bindings) {
     const token = brokerToken(key, config.version, canonicalRoot, binding);
     tokens.set(binding.id, token);
-    return {
-      ...brokerForBinding(binding, userByInitiator.get(binding.id)),
-      brokerToken: token,
-    };
-  });
+  }
   return {
     config,
     configPath: configRealPath,
     controlRoot: canonicalRoot,
-    brokers,
     tokens,
   };
 };
@@ -373,10 +469,71 @@ export const loadConfiguredCoordinatorOptions = async ({
       hostFailure('invalid_host_config', `adapter ${adapterId} is not a configured participant`);
     }
   }
+  const installedAdapters = {};
+  const capabilityByParticipant = new Map();
+  for (const binding of state.config.bindings.filter((item) => item.role === 'participant')) {
+    let adapter = adapters[binding.id]
+      || adapters[binding.participantId]
+      || adapters[binding.adapterId]
+      || null;
+    if (!adapter && binding.adapter) {
+      const factory = OFFICIAL_ADAPTER_FACTORIES[binding.adapter.factory];
+      adapter = factory({ binary: binding.adapter.binary });
+    }
+    if (!adapter) continue;
+    let probe;
+    try {
+      probe = typeof adapter.probe === 'function'
+        ? await adapter.probe()
+        : { status: 'capability_unavailable', message: 'adapter probe is unavailable' };
+    } catch (error) {
+      probe = {
+        status: 'capability_unavailable',
+        message: error?.message || String(error),
+      };
+    }
+    const rawCapability = probe?.capability || probe;
+    const normalized = normalizeAdapterCapability(rawCapability);
+    const ready = probe?.status === 'ready' || probe?.verified === true;
+    if (!ready || !normalized.ok || normalized.capability.verified !== true) {
+      hostFailure(
+        'adapter_capability_unavailable',
+        `${binding.adapterId}: ${probe?.message || 'measured capability verification is not ready'}`,
+      );
+    }
+    installedAdapters[binding.participantId] = adapter;
+    capabilityByParticipant.set(binding.participantId, {
+      [binding.adapterId]: normalized.capability,
+    });
+  }
+  const allCapabilities = Object.assign(
+    {},
+    ...capabilityByParticipant.values(),
+  );
+  const userByInitiator = new Map();
+  for (const binding of state.config.bindings) {
+    if (binding.role === 'initiator') userByInitiator.set(binding.id, binding.userId);
+  }
+  const brokers = state.config.bindings.map((binding) => {
+    const capabilities = binding.role === 'participant'
+      ? capabilityByParticipant.get(binding.participantId) || {}
+      : binding.role === 'initiator'
+        ? allCapabilities
+        : {};
+    return {
+      ...brokerForBinding(
+        binding,
+        userByInitiator.get(binding.id),
+        state.controlRoot,
+        capabilities,
+      ),
+      brokerToken: state.tokens.get(binding.id),
+    };
+  });
   return {
     controlRoot: state.controlRoot,
-    brokers: state.brokers,
-    adapters,
+    brokers,
+    adapters: installedAdapters,
     schedulerLimits,
   };
 };
@@ -406,9 +563,13 @@ const runBrokerCommand = async ({ configPath, brokerId, command }) => {
     hostFailure('invalid_request', 'a command is required after --');
   }
   const state = await resolveBrokerToken({ configPath, brokerId });
+  const binding = state.config.bindings.find((item) => item.id === brokerId);
+  const childEnv = binding.role === 'participant'
+    ? minimalAdapterEnvironment()
+    : { ...process.env };
   const child = spawn(command[0], command.slice(1), {
     env: {
-      ...process.env,
+      ...childEnv,
       [COLLAB_HOST_CONFIG_ENV]: state.configPath,
       RELAY_COLLAB_BROKER_TOKEN: state.token,
     },
