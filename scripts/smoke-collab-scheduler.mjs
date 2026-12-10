@@ -531,6 +531,111 @@ test('revision_invalidates_downstream_results_and_candidates_but_preserves_unrel
   }
 });
 
+test('revision_invalidates_an_integration_candidate_through_its_integration_node', async () => {
+  const fixture = await setupRun({
+    runId: 'run-integration-candidate-revision',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: {
+      a: createSyntheticAdapter({
+        adapterId: 'a',
+        script: async () => ({ outcome: 'propose', body: { integrated: true } }),
+      }),
+    },
+  });
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.run.candidates.push({
+        candidateId: 'candidate-integration',
+        status: 'frozen',
+        source: 'integration_result',
+        integrationNodeId: 'n1',
+        planRevision: 1,
+        evidenceDigest: `sha256:${'a'.repeat(64)}`,
+        scopeDigest: `sha256:${'b'.repeat(64)}`,
+        approvalDigest: `sha256:${'c'.repeat(64)}`,
+      });
+      state.run.currentCandidateId = 'candidate-integration';
+      return { state, events: [{ type: 'fixture_integration_candidate' }] };
+    });
+
+    const revised = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId: fixture.runId,
+      expectedPlanRevision: 1,
+      participants: [participant('a')],
+      nodes: [node('n1', 'a', { nodeRevision: 2 })],
+      requestId: 'revision-invalidates-integration-candidate',
+    });
+    assert.equal(revised.status, 'completed', JSON.stringify(revised));
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(
+      recovered.state.run.candidates.find(
+        (candidate) => candidate.candidateId === 'candidate-integration',
+      ).status,
+      'invalidated',
+    );
+    assert.equal(recovered.state.run.currentCandidateId, null);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('confirmation_replay_requires_the_same_scope_and_approval_digests', async () => {
+  const fixture = await setupRun({
+    runId: 'run-confirm-digest-replay',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: {
+      a: createSyntheticAdapter({
+        adapterId: 'a',
+        script: async () => ({ outcome: 'propose', body: { value: true } }),
+      }),
+    },
+  });
+  try {
+    const evidenceDigest = `sha256:${'a'.repeat(64)}`;
+    const scopeDigest = `sha256:${'b'.repeat(64)}`;
+    const approvalDigest = `sha256:${'c'.repeat(64)}`;
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.run.candidates.push({
+        candidateId: 'candidate-confirmed',
+        status: 'confirmed',
+        planRevision: state.run.planRevision,
+        evidenceDigest,
+        scopeDigest,
+        approvalDigest,
+      });
+      state.run.currentCandidateId = 'candidate-confirmed';
+      state.confirmation = {
+        candidateId: 'candidate-confirmed',
+        evidenceDigest,
+        decision: 'accept',
+        planRevision: state.run.planRevision,
+        scopeDigest: `sha256:${'d'.repeat(64)}`,
+        approvalDigest,
+        confirmedAt: new Date().toISOString(),
+      };
+      return { state, events: [{ type: 'fixture_mismatched_confirmation' }] };
+    });
+
+    const replayed = await fixture.scheduler.confirm({
+      root: fixture.controlRoot,
+      action: 'confirm',
+      runId: fixture.runId,
+      candidateId: 'candidate-confirmed',
+      evidenceDigest,
+      decision: 'accept',
+      requestId: 'confirm-digest-replay',
+    });
+    assert.equal(replayed.status, 'rejected', JSON.stringify(replayed));
+    assert.equal(replayed.code, 'candidate_changed', JSON.stringify(replayed));
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('unknown_side_effect_pauses_then_requires_termination_evidence_before_native_resume', async () => {
   const adapter = createSyntheticAdapter({
     adapterId: 'a',

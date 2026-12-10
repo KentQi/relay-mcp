@@ -493,7 +493,7 @@ export class CollabScheduler {
             }
           }
           for (const candidate of run.candidates || []) {
-            if (affected.has(candidate.nodeId)) {
+            if (affected.has(candidate.nodeId || candidate.integrationNodeId)) {
               candidate.status = 'invalidated';
               candidate.invalidatedAt = new Date(this.now()).toISOString();
             }
@@ -899,6 +899,8 @@ export class CollabScheduler {
           && existingConfirmation.evidenceDigest === candidate.evidenceDigest
           && existingConfirmation.planRevision === run.planRevision
           && existingConfirmation.decision === normalized.decision
+          && existingConfirmation.scopeDigest === candidate.scopeDigest
+          && existingConfirmation.approvalDigest === candidate.approvalDigest
         ) {
           return {
             state,
