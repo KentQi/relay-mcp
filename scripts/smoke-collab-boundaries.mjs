@@ -1,0 +1,781 @@
+#!/usr/bin/env node
+// P5 offline boundaries: user-bound approvals, one-use execution checks,
+// P1 writeScope reuse, independent writer worktrees, and artifact hashes.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import test from 'node:test';
+import { collabConstraintsDigest } from '../src/engines/collab/contract.mjs';
+import {
+  createApprovalStore,
+  executionPolicyForProfile,
+  validateCollabWrite,
+} from '../src/engines/collab/permissions.mjs';
+import { createCollabWorktreeManager } from '../src/engines/collab/worktrees.mjs';
+
+const sha256 = (value) =>
+  `sha256:${createHash('sha256').update(value).digest('hex')}`;
+
+const git = (cwd, ...args) => {
+  const result = spawnSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Relay Test',
+      GIT_AUTHOR_EMAIL: 'relay-test@example.invalid',
+      GIT_COMMITTER_NAME: 'Relay Test',
+      GIT_COMMITTER_EMAIL: 'relay-test@example.invalid',
+    },
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  return result.stdout.trim();
+};
+
+const createRepository = () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-collab-boundaries-'));
+  git(root, 'init', '-b', 'main');
+  mkdirSync(path.join(root, 'src', 'a'), { recursive: true });
+  mkdirSync(path.join(root, 'src', 'b'), { recursive: true });
+  writeFileSync(path.join(root, 'README.md'), '# fixture\n');
+  writeFileSync(path.join(root, 'src', 'a', 'base.txt'), 'base-a\n');
+  writeFileSync(path.join(root, 'src', 'b', 'base.txt'), 'base-b\n');
+  git(root, 'add', '.');
+  git(root, 'commit', '-m', 'fixture baseline');
+  return { root, baseSha: git(root, 'rev-parse', 'HEAD') };
+};
+
+const constraints = (profile = 'codex', scope = ['src/a/**']) => ({
+  version: 1,
+  participants: [
+    {
+      participantId: 'participant-a',
+      adapterId: profile,
+      role: 'backend',
+      writeScope: scope,
+    },
+  ],
+});
+
+const startGrant = ({
+  controlRoot,
+  profile = 'codex',
+  scope = ['src/a/**'],
+  expiresAt = 2_000_000_000_000,
+} = {}) => {
+  const fixed = constraints(profile, scope);
+  return {
+    userId: 'user-1',
+    initiatorId: 'initiator-1',
+    controlRoot,
+    constraintsDigest: collabConstraintsDigest(fixed),
+    constraints: fixed,
+    expiresAt,
+    generation: 1,
+  };
+};
+
+const userDecision = (overrides = {}) => ({
+  trustedChannel: true,
+  actor: { kind: 'user', id: 'user-1', authenticated: true },
+  decision: 'allow',
+  requestId: 'decision-1',
+  ...overrides,
+});
+
+const participantRequest = ({
+  runId = 'run-1',
+  nodeId = 'node-a',
+  turnId = 'turn-1',
+  grantVersion = 1,
+  action,
+  writeScope = ['src/a/**'],
+  officialRequestId = 'official-permission-1',
+  expiresAt = 1_900_000_000_500,
+} = {}) => ({
+  trustedChannel: true,
+  actor: {
+    kind: 'participant',
+    id: 'participant-a',
+    participantId: 'participant-a',
+    authenticated: true,
+  },
+  officialRequestId,
+  runId,
+  nodeId,
+  turnId,
+  grantVersion,
+  writeScope,
+  expiresAt,
+  action,
+});
+
+const binding = ({
+  runId = 'run-1',
+  nodeId = 'node-a',
+  turnId = 'turn-1',
+  grantVersion = 1,
+  action,
+  writeScope = ['src/a/**'],
+} = {}) => ({
+  participantId: 'participant-a',
+  runId,
+  nodeId,
+  turnId,
+  grantVersion,
+  writeScope,
+  action,
+});
+
+const makeStore = async (repo, {
+  profile = 'codex',
+  scope = ['src/a/**'],
+  now = () => 1_900_000_000_000,
+} = {}) => {
+  const grant = startGrant({
+    controlRoot: repo.root || repo,
+    profile,
+    scope,
+  });
+  const created = await createApprovalStore({
+    adapterId: profile,
+    startGrant: grant,
+    now,
+  });
+  assert.equal(created.ok, true, created.message);
+  return created.store;
+};
+
+test('out_of_scope_write_pauses_before_effect', async () => {
+  const repo = createRepository();
+  const store = await makeStore(repo);
+  let effects = 0;
+  try {
+    const outside = await store.requestApproval(participantRequest({
+      action: { kind: 'file_write', path: 'src/b/escape.txt', contentSha256: sha256('escape') },
+    }));
+    const outsideDecision = await store.authorizeApproval(userDecision({
+      approvalId: outside.approval.approvalId,
+    }));
+    assert.equal(outsideDecision.ok, true, outsideDecision.message);
+    const blocked = await store.executeApproval({
+      approvalId: outside.approval.approvalId,
+      binding: binding({
+        action: { kind: 'file_write', path: 'src/b/escape.txt', contentSha256: sha256('escape') },
+      }),
+      execute: async () => {
+        effects += 1;
+        writeFileSync(path.join(repo.root, 'src', 'b', 'escape.txt'), 'escape');
+      },
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.status, 'paused');
+    assert.equal(blocked.code, 'user_constraint_violation');
+    assert.equal(effects, 0);
+    assert.equal(existsSync(path.join(repo.root, 'src', 'b', 'escape.txt')), false);
+
+    const outsideRoot = mkdtempSync(path.join(tmpdir(), 'relay-collab-outside-'));
+    symlinkSync(outsideRoot, path.join(repo.root, 'src', 'a', 'linked'));
+    const linked = await store.requestApproval(participantRequest({
+      officialRequestId: 'official-link',
+      action: { kind: 'file_write', path: 'src/a/linked/escape.txt', contentSha256: sha256('link') },
+    }));
+    await store.authorizeApproval(userDecision({ approvalId: linked.approval.approvalId }));
+    const linkedBlocked = await store.executeApproval({
+      approvalId: linked.approval.approvalId,
+      binding: binding({
+        action: { kind: 'file_write', path: 'src/a/linked/escape.txt', contentSha256: sha256('link') },
+      }),
+      execute: async () => {
+        effects += 1;
+      },
+    });
+    assert.equal(linkedBlocked.ok, false);
+    assert.equal(linkedBlocked.status, 'paused');
+    assert.match(linkedBlocked.message, /symbolic|symlink|符号链接/i);
+    assert.equal(effects, 0);
+    assert.equal(existsSync(path.join(outsideRoot, 'escape.txt')), false);
+
+    const hardlinkTarget = path.join(outsideRoot, 'hardlink-target.txt');
+    writeFileSync(hardlinkTarget, 'outside-original\n');
+    linkSync(hardlinkTarget, path.join(repo.root, 'src', 'a', 'hardlink.txt'));
+    const hardlinkAction = {
+      kind: 'file_write',
+      path: 'src/a/hardlink.txt',
+      contentSha256: sha256('outside-overwrite'),
+    };
+    const hardlink = await store.requestApproval(participantRequest({
+      officialRequestId: 'official-hardlink',
+      action: hardlinkAction,
+    }));
+    await store.authorizeApproval(userDecision({ approvalId: hardlink.approval.approvalId }));
+    const hardlinkBlocked = await store.executeApproval({
+      approvalId: hardlink.approval.approvalId,
+      binding: binding({ action: hardlinkAction }),
+      execute: async () => {
+        effects += 1;
+      },
+    });
+    assert.equal(hardlinkBlocked.ok, false);
+    assert.equal(hardlinkBlocked.code, 'hardlink_target');
+    assert.equal(effects, 0);
+    assert.equal(readFileSync(hardlinkTarget, 'utf8'), 'outside-original\n');
+
+    for (const invalidPath of ['.relay/manifest.json', '.git/config', '.env', '.npmrc', '.ssh/id_rsa']) {
+      const checked = await validateCollabWrite({
+        repositoryRoot: repo.root,
+        adapterId: 'codex',
+        participantId: 'participant-a',
+        role: 'backend',
+        participantWriteScope: ['**'],
+        nodeWriteScope: ['**'],
+        path: invalidPath,
+      });
+      assert.equal(checked.ok, false, invalidPath);
+      assert.equal(checked.status, 'paused', invalidPath);
+      assert.match(checked.message, /control|git|secret|credential|write|path/i, invalidPath);
+    }
+    rmSync(outsideRoot, { recursive: true, force: true });
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('participant_cannot_authorize', async () => {
+  const repo = createRepository();
+  const store = await makeStore(repo);
+  try {
+    const action = { kind: 'file_write', path: 'src/a/output.txt', contentSha256: sha256('ok') };
+    const requested = await store.requestApproval(participantRequest({ action }));
+    const denied = await store.authorizeApproval({
+      trustedChannel: true,
+      actor: {
+        kind: 'participant',
+        id: 'participant-a',
+        participantId: 'participant-a',
+        authenticated: true,
+      },
+      approvalId: requested.approval.approvalId,
+      decision: 'allow',
+      requestId: 'participant-self-approval',
+    });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.status, 'unauthorized');
+    assert.equal(denied.code, 'unauthorized');
+
+    const unrelatedUser = await store.authorizeApproval(userDecision({
+      approvalId: requested.approval.approvalId,
+      actor: { kind: 'user', id: 'user-2', authenticated: true },
+    }));
+    assert.equal(unrelatedUser.ok, false);
+    assert.equal(unrelatedUser.status, 'unauthorized');
+
+    const allowed = await store.authorizeApproval(userDecision({
+      approvalId: requested.approval.approvalId,
+    }));
+    assert.equal(allowed.ok, true, allowed.message);
+
+    const secondAction = {
+      kind: 'file_write',
+      path: 'src/a/output-2.txt',
+      contentSha256: sha256('ok-2'),
+    };
+    const second = await store.requestApproval(participantRequest({
+      officialRequestId: 'official-permission-2',
+      action: secondAction,
+    }));
+    const missingRequestId = await store.authorizeApproval(userDecision({
+      approvalId: second.approval.approvalId,
+      requestId: '',
+    }));
+    assert.equal(missingRequestId.ok, false);
+    assert.equal(missingRequestId.code, 'invalid_request');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('stale_approval_is_rejected_before_execution_and_is_once_only', async () => {
+  const repo = createRepository();
+  let now = 1_900_000_000_000;
+  const store = await makeStore(repo, { now: () => now });
+  try {
+    const action = { kind: 'file_write', path: 'src/a/output.txt', contentSha256: sha256('ok') };
+    const requested = await store.requestApproval(participantRequest({ action }));
+    await store.authorizeApproval(userDecision({ approvalId: requested.approval.approvalId }));
+
+    const wrongVersion = await store.executeApproval({
+      approvalId: requested.approval.approvalId,
+      binding: binding({ action, grantVersion: 2 }),
+      execute: async () => assert.fail('changed grant must not execute'),
+    });
+    assert.equal(wrongVersion.ok, false);
+    assert.equal(wrongVersion.status, 'paused');
+    assert.equal(wrongVersion.code, 'grant_version_changed');
+
+    const wrongAction = await store.executeApproval({
+      approvalId: requested.approval.approvalId,
+      binding: binding({
+        action: { kind: 'file_write', path: 'src/a/other.txt', contentSha256: sha256('other') },
+      }),
+      execute: async () => assert.fail('changed action must not execute'),
+    });
+    assert.equal(wrongAction.ok, false);
+    assert.equal(wrongAction.code, 'action_changed');
+
+    now = requested.approval.expiresAt;
+    const expired = await store.executeApproval({
+      approvalId: requested.approval.approvalId,
+      binding: binding({ action }),
+      execute: async () => assert.fail('expired approval must not execute'),
+    });
+    assert.equal(expired.ok, false);
+    assert.equal(expired.code, 'approval_expired');
+
+    now = 1_900_000_000_000;
+    let effects = 0;
+    const fresh = await store.requestApproval(participantRequest({
+      officialRequestId: 'official-fresh',
+      action,
+    }));
+    await store.authorizeApproval(userDecision({
+      approvalId: fresh.approval.approvalId,
+      requestId: 'decision-fresh',
+      actor: { kind: 'user', id: 'user-1', authenticated: true },
+    }));
+    const executed = await store.executeApproval({
+      approvalId: fresh.approval.approvalId,
+      binding: binding({ action }),
+      execute: async () => {
+        effects += 1;
+      },
+    });
+    assert.equal(executed.ok, true, executed.message);
+    assert.equal(executed.status, 'executed');
+    assert.equal(effects, 1);
+    const reused = await store.executeApproval({
+      approvalId: fresh.approval.approvalId,
+      binding: binding({ action }),
+      execute: async () => {
+        effects += 1;
+      },
+    });
+    assert.equal(reused.ok, false);
+    assert.equal(reused.code, 'approval_consumed');
+    assert.equal(effects, 1);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_approval_cannot_outlive_start_grant_or_use_wildcard_write_target', async () => {
+  const repo = createRepository();
+  const store = await makeStore(repo);
+  try {
+    const tooLong = await store.requestApproval(participantRequest({
+      officialRequestId: 'official-too-long',
+      expiresAt: 2_000_000_000_001,
+      action: { kind: 'file_write', path: 'src/a/output.txt', contentSha256: sha256('long') },
+    }));
+    assert.equal(tooLong.ok, false);
+    assert.equal(tooLong.code, 'invalid_request');
+
+    const malformedDigest = await store.requestApproval(participantRequest({
+      officialRequestId: 'official-malformed-digest',
+      action: {
+        kind: 'file_write',
+        path: 'src/a/output.txt',
+        contentSha256: 'not-a-sha256',
+      },
+    }));
+    assert.equal(malformedDigest.ok, false);
+    assert.equal(malformedDigest.code, 'invalid_request');
+
+    const wildcardAction = { kind: 'file_write', path: 'src/a/*.txt', contentSha256: sha256('glob') };
+    const wildcard = await store.requestApproval(participantRequest({
+      officialRequestId: 'official-wildcard',
+      action: wildcardAction,
+    }));
+    await store.authorizeApproval(userDecision({ approvalId: wildcard.approval.approvalId }));
+    let effects = 0;
+    const blocked = await store.executeApproval({
+      approvalId: wildcard.approval.approvalId,
+      binding: binding({ action: wildcardAction }),
+      execute: async () => {
+        effects += 1;
+      },
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.status, 'paused');
+    assert.match(blocked.message, /concrete|glob|wildcard|路径/i);
+    assert.equal(effects, 0);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('p0_profile_limits_fail_closed_until_official_transport_is_verified', async () => {
+  assert.equal(executionPolicyForProfile('kimi-code').available, false);
+  assert.equal(executionPolicyForProfile('claude-code').available, false);
+  assert.equal(executionPolicyForProfile('codex').fileWrite, true);
+
+  for (const profile of ['kimi-code', 'claude-code']) {
+    const repo = createRepository();
+    const store = await makeStore(repo, { profile });
+    try {
+      const action = { kind: 'file_write', path: 'src/a/output.txt', contentSha256: sha256(profile) };
+      const requested = await store.requestApproval(participantRequest({
+        action,
+        officialRequestId: `official-${profile}`,
+      }));
+      await store.authorizeApproval(userDecision({
+        approvalId: requested.approval.approvalId,
+      }));
+      let effects = 0;
+      const blocked = await store.executeApproval({
+        approvalId: requested.approval.approvalId,
+        binding: binding({ action }),
+        execute: async () => {
+          effects += 1;
+        },
+      });
+      assert.equal(blocked.ok, false, profile);
+      assert.equal(blocked.status, 'capability_unavailable', profile);
+      assert.equal(effects, 0, profile);
+    } finally {
+      rmSync(repo.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('_run_and_node_ids_cannot_traverse_collaboration_runtime_root', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const store = await makeStore(repo);
+  try {
+    const invalidWorktree = await manager.manager.createWriterWorktree({
+      runId: '..',
+      nodeId: 'node-a',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+    });
+    assert.equal(invalidWorktree.ok, false);
+    assert.equal(invalidWorktree.code, 'invalid_request');
+
+    const invalidApproval = await store.requestApproval(participantRequest({
+      runId: '..',
+      action: { kind: 'file_write', path: 'src/a/output.txt', contentSha256: sha256('no') },
+    }));
+    assert.equal(invalidApproval.ok, false);
+    assert.equal(invalidApproval.code, 'invalid_request');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('result_mode_uses_isolated_workspace_and_can_register_git_input_hash', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const resultSpace = await manager.manager.createResultWorkspace({
+      runId: 'run-result',
+      nodeId: 'node-result',
+    });
+    assert.equal(resultSpace.ok, true, resultSpace.message);
+    assert.match(resultSpace.workspace.path, /\.relay\/collab\/run-result\/results\/node-result$/);
+    writeFileSync(path.join(resultSpace.workspace.path, 'report.json'), '{"status":"ok"}\n');
+    const artifact = await manager.manager.recordArtifact({
+      runId: 'run-result',
+      nodeId: 'node-result',
+      turnId: 'turn-result',
+      ref: { kind: 'file', path: 'report.json' },
+      expectedSha256: sha256('{"status":"ok"}\n'),
+    });
+    assert.equal(artifact.ok, true, artifact.message);
+    assert.equal(artifact.artifact.sha256, sha256('{"status":"ok"}\n'));
+
+    const gitInput = await manager.manager.recordArtifact({
+      runId: 'run-result',
+      nodeId: 'node-result',
+      turnId: 'turn-result',
+      ref: { kind: 'git', object: repo.baseSha, path: 'README.md' },
+    });
+    assert.equal(gitInput.ok, true, gitInput.message);
+    assert.equal(gitInput.artifact.sha256, sha256('# fixture\n'));
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_artifact_runtime_state_rejects_parent_symlink', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const created = await manager.manager.createWriterWorktree({
+    runId: 'run-link-state',
+    nodeId: 'node-a',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/a/**'],
+  });
+  assert.equal(created.ok, true, created.message);
+  const runDir = path.join(repo.root, '.relay', 'collab', 'run-link-state');
+  const outside = mkdtempSync(path.join(tmpdir(), 'relay-collab-state-outside-'));
+  try {
+    renameSync(runDir, path.join(outside, 'moved-run'));
+    symlinkSync(path.join(outside, 'moved-run'), runDir);
+    writeFileSync(path.join(created.worktree.path, 'artifact.txt'), 'content\n');
+    const blocked = await manager.manager.recordArtifact({
+      runId: 'run-link-state',
+      nodeId: 'node-a',
+      turnId: 'turn-link-state',
+      ref: { kind: 'file', path: 'artifact.txt' },
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'symlink_escape');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('_artifact_runtime_state_corruption_fails_closed', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const created = await manager.manager.createWriterWorktree({
+    runId: 'run-corrupt-state',
+    nodeId: 'node-a',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/a/**'],
+  });
+  assert.equal(created.ok, true, created.message);
+  try {
+    writeFileSync(path.join(created.worktree.path, 'artifact.txt'), 'content\n');
+    writeFileSync(
+      path.join(repo.root, '.relay', 'collab', 'run-corrupt-state', 'artifacts.json'),
+      '{not-json',
+    );
+    const blocked = await manager.manager.recordArtifact({
+      runId: 'run-corrupt-state',
+      nodeId: 'node-a',
+      turnId: 'turn-corrupt',
+      ref: { kind: 'file', path: 'artifact.txt' },
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'runtime_state_corrupt');
+
+    writeFileSync(
+      path.join(repo.root, '.relay', 'collab', 'run-corrupt-state', 'artifacts.json'),
+      `${JSON.stringify({ version: 1, runId: 'run-corrupt-state', artifacts: 'invalid' })}\n`,
+    );
+    const badShape = await manager.manager.recordArtifact({
+      runId: 'run-corrupt-state',
+      nodeId: 'node-a',
+      turnId: 'turn-corrupt',
+      ref: { kind: 'file', path: 'artifact.txt' },
+    });
+    assert.equal(badShape.ok, false);
+    assert.equal(badShape.code, 'runtime_state_corrupt');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_worktree_runtime_record_path_tampering_fails_closed', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const created = await manager.manager.createWriterWorktree({
+    runId: 'run-path-state',
+    nodeId: 'node-a',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/a/**'],
+  });
+  assert.equal(created.ok, true, created.message);
+  writeFileSync(path.join(created.worktree.path, 'artifact.txt'), 'content\n');
+  try {
+    const statePath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      'run-path-state',
+      'worktrees.json',
+    );
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    state.worktrees[0].path = '../../outside-worktree';
+    writeFileSync(statePath, `${JSON.stringify(state)}\n`);
+    const blocked = await manager.manager.recordArtifact({
+      runId: 'run-path-state',
+      nodeId: 'node-a',
+      turnId: 'turn-path-state',
+      ref: { kind: 'file', path: 'artifact.txt' },
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'runtime_state_corrupt');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_reusing_a_tampered_writer_worktree_is_rejected', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const request = {
+    runId: 'run-reuse',
+    nodeId: 'node-a',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/a/**'],
+  };
+  const created = await manager.manager.createWriterWorktree(request);
+  assert.equal(created.ok, true, created.message);
+  try {
+    writeFileSync(path.join(created.worktree.path, 'src', 'a', 'node.txt'), 'node change\n');
+    git(created.worktree.path, 'add', 'src/a/node.txt');
+    git(created.worktree.path, 'commit', '-m', 'node change');
+    const reused = await manager.manager.createWriterWorktree(request);
+    assert.equal(reused.ok, false);
+    assert.equal(reused.code, 'worktree_state_mismatch');
+    const released = await manager.manager.releaseWriterWorktree({
+      runId: 'run-reuse',
+      nodeId: 'node-a',
+    });
+    assert.equal(released.ok, true, released.message);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('two_writers_get_distinct_worktrees_and_artifact_hash_is_recomputable', async () => {
+  const repo = createRepository();
+  writeFileSync(path.join(repo.root, 'user-local-sentinel.txt'), 'keep me\n');
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  assert.equal(manager.ok, true, manager.message);
+  try {
+    const common = {
+      runId: 'run-1',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+    };
+    const first = await manager.manager.createWriterWorktree({
+      ...common,
+      nodeId: 'node-a',
+      writeScope: ['src/a/**'],
+    });
+    const second = await manager.manager.createWriterWorktree({
+      ...common,
+      nodeId: 'node-b',
+      writeScope: ['src/b/**'],
+    });
+    assert.equal(first.ok, true, first.message);
+    assert.equal(second.ok, true, second.message);
+    assert.notEqual(first.worktree.path, second.worktree.path);
+    assert.equal(
+      git(repo.root, 'check-ignore', '.relay/collab/run-1/worktrees/node-a'),
+      '.relay/collab/run-1/worktrees/node-a',
+    );
+    assert.equal(existsSync(path.join(first.worktree.path, '.git')), true);
+    assert.equal(existsSync(path.join(second.worktree.path, '.git')), true);
+    assert.equal(git(first.worktree.path, 'rev-parse', 'HEAD'), repo.baseSha);
+    assert.equal(git(second.worktree.path, 'rev-parse', 'HEAD'), repo.baseSha);
+    assert.equal(readFileSync(path.join(repo.root, 'user-local-sentinel.txt'), 'utf8'), 'keep me\n');
+
+    mkdirSync(path.join(first.worktree.path, 'dist'), { recursive: true });
+    writeFileSync(path.join(first.worktree.path, 'dist', 'out.txt'), 'artifact-a\n');
+    const expected = sha256('artifact-a\n');
+    const recorded = await manager.manager.recordArtifact({
+      runId: 'run-1',
+      nodeId: 'node-a',
+      turnId: 'turn-artifact',
+      ref: { kind: 'file', path: 'dist/out.txt' },
+      expectedSha256: expected,
+    });
+    assert.equal(recorded.ok, true, recorded.message);
+    assert.equal(recorded.artifact.runId, 'run-1');
+    assert.equal(recorded.artifact.turnId, 'turn-artifact');
+    assert.deepEqual(recorded.artifact.ref, { kind: 'file', path: 'dist/out.txt' });
+    assert.equal(recorded.artifact.sha256, expected);
+
+    const gitArtifact = await manager.manager.recordArtifact({
+      runId: 'run-1',
+      nodeId: 'node-a',
+      turnId: 'turn-artifact',
+      ref: { kind: 'git', object: repo.baseSha, path: 'README.md' },
+    });
+    assert.equal(gitArtifact.ok, true, gitArtifact.message);
+    assert.equal(gitArtifact.artifact.sha256, sha256('# fixture\n'));
+
+    const crossNode = await manager.manager.recordArtifact({
+      runId: 'run-1',
+      nodeId: 'node-b',
+      turnId: 'turn-artifact',
+      ref: { kind: 'file', path: path.join(first.worktree.path, 'dist', 'out.txt') },
+    });
+    assert.equal(crossNode.ok, false);
+    assert.equal(crossNode.code, 'invalid_request');
+
+    writeFileSync(path.join(first.worktree.path, 'dist', 'out.txt'), 'tampered\n');
+    const verified = await manager.manager.verifyArtifact({
+      runId: 'run-1',
+      artifactId: recorded.artifact.artifactId,
+    });
+    assert.equal(verified.ok, false);
+    assert.equal(verified.code, 'artifact_hash_mismatch');
+
+    writeFileSync(path.join(second.worktree.path, '.env'), 'TOKEN=local-only\n');
+    const preserved = await manager.manager.releaseWriterWorktree({
+      runId: 'run-1',
+      nodeId: 'node-b',
+    });
+    assert.equal(preserved.ok, false);
+    assert.equal(preserved.status, 'preserved');
+    assert.match(preserved.message, /untracked|ignored|dirty|local/i);
+    assert.equal(existsSync(second.worktree.path), true);
+
+    const outside = mkdtempSync(path.join(tmpdir(), 'relay-collab-artifact-outside-'));
+    writeFileSync(path.join(outside, 'secret.txt'), 'outside\n');
+    symlinkSync(path.join(outside, 'secret.txt'), path.join(first.worktree.path, 'linked-secret.txt'));
+    const linked = await manager.manager.recordArtifact({
+      runId: 'run-1',
+      nodeId: 'node-a',
+      turnId: 'turn-link',
+      ref: { kind: 'file', path: 'linked-secret.txt' },
+    });
+    assert.equal(linked.ok, false);
+    assert.match(linked.message, /symbolic|symlink|符号链接/i);
+
+    const hardTarget = path.join(outside, 'hard-target.txt');
+    writeFileSync(hardTarget, 'outside\n');
+    linkSync(hardTarget, path.join(first.worktree.path, 'hard-linked.txt'));
+    const hardArtifact = await manager.manager.recordArtifact({
+      runId: 'run-1',
+      nodeId: 'node-a',
+      turnId: 'turn-hardlink',
+      ref: { kind: 'file', path: 'hard-linked.txt' },
+    });
+    assert.equal(hardArtifact.ok, false);
+    assert.equal(hardArtifact.code, 'hardlink_target');
+    rmSync(outside, { recursive: true, force: true });
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
