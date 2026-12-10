@@ -3761,6 +3761,20 @@ export class CollabScheduler {
       adapterId: prepared.participant.adapterId,
     });
 
+    const dependencyVersions = Array.isArray(prepared.inputSnapshot?.dependencyVersions)
+      ? prepared.inputSnapshot.dependencyVersions
+      : [];
+    const acceptedArtifacts = prepared.managed
+      ? null
+      : dependencyVersions
+          .filter((dependency) => dependency?.artifact?.artifactId && dependency?.artifact?.digest)
+          .map((dependency) => ({
+            nodeId: dependency.nodeId,
+            nodeRevision: dependency.nodeRevision,
+            resultId: dependency.resultId,
+            artifactId: dependency.artifact.artifactId,
+            artifactDigest: dependency.artifact.digest,
+          }));
     let workspaceReceipt;
     try {
       workspaceReceipt = await this.runtime.prepareWorkspace({
@@ -3768,6 +3782,7 @@ export class CollabScheduler {
         node: prepared.node,
         participant: prepared.participant,
         turn: prepared.turn,
+        ...(acceptedArtifacts ? { acceptedArtifacts } : {}),
       });
     } catch (error) {
       workspaceReceipt = {
@@ -3888,7 +3903,7 @@ export class CollabScheduler {
       inputRefs: prepared.node.inputRefs || [],
       sessionMode,
       managedInitiator: prepared.managed,
-    });
+    }, { artifactInput: workspaceReceipt.artifactInput || null });
     const afterAdapter = await this.store.recover(runId);
     const afterAdapterTurn = afterAdapter.state.run.turns.find(
       (turn) => turn.turnId === prepared.turn.turnId,

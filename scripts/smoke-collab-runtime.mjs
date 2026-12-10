@@ -362,15 +362,25 @@ test('worktree result and its peer message are delivered only after durable capt
   });
   let commandError = null;
   let reviewInputs = null;
+  let reviewArtifacts = null;
+  let reviewArtifactInput = null;
   const harness = await setupRuntimeHarness({
     runId,
     mode: 'worktree',
     task: 'T088',
     withStartGrant: true,
     runtimeFactory: (options) => new class extends CollabRuntime {
-      async startTurn(adapter, session, input) {
-        if (input.node.nodeId === 'review') reviewInputs = structuredClone(input.authorizedInputs);
-        return super.startTurn(adapter, session, input);
+      async prepareWorkspace(input) {
+        if (input.node.nodeId === 'review') reviewArtifacts = structuredClone(input.acceptedArtifacts);
+        return super.prepareWorkspace(input);
+      }
+
+      async startTurn(adapter, session, input, runtimeOptions) {
+        if (input.node.nodeId === 'review') {
+          reviewInputs = structuredClone(input.authorizedInputs);
+          reviewArtifactInput = structuredClone(runtimeOptions?.artifactInput ?? null);
+        }
+        return super.startTurn(adapter, session, input, runtimeOptions);
       }
     }(options),
     runCommand: async (invocation) => {
@@ -494,12 +504,169 @@ test('worktree result and its peer message are delivered only after durable capt
       digest: accepted.artifactDigest,
       turnId: accepted.turnId,
     });
+    assert.deepEqual(reviewArtifacts, [{
+      nodeId: accepted.nodeId,
+      nodeRevision: accepted.nodeRevision,
+      resultId: accepted.resultId,
+      artifactId: accepted.artifactId,
+      artifactDigest: accepted.artifactDigest,
+    }]);
+    const reviewInputRoot = path.join(
+      harness.root,
+      '.relay',
+      'collab',
+      runId,
+      'inputs',
+      'review',
+    );
+    assert.deepEqual(reviewArtifactInput, {
+      root: reviewInputRoot,
+      manifestPath: path.join(reviewInputRoot, '.artifacts.json'),
+    });
     const review = snapshot.run.turns.find((item) => item.nodeId === 'review');
     assert.deepEqual(review.inputSnapshot.dependencyVersions[0].artifact, reviewInputs.results[0].artifact);
   } finally {
     releaseCapture();
     await harness.cleanup();
   }
+});
+
+test('runtime exposes the accepted upstream delta manifest in the successor prompt', async (t) => {
+  const runId = 'run-runtime-accepted-tree-input';
+  const harness = await setupRuntimeHarness({
+    runId,
+    mode: 'worktree',
+    task: 'T088',
+    withStartGrant: true,
+    runCommand: async (invocation) => {
+      const source = path.join(invocation.cwd, 'src');
+      await mkdir(source, { recursive: true });
+      await writeFile(path.join(source, 'upstream.txt'), 'upstream fixture\n');
+      return { exitCode: 0, signal: null, stdout: jsonl(successfulEvents()), stderr: '' };
+    },
+  });
+  t.after(harness.cleanup);
+  const completed = await harness.scheduler.run(runId);
+  assert.equal(completed.status, 'completed', JSON.stringify(completed));
+  const { run } = await harness.scheduler.status(runId);
+  const accepted = run.results.find((result) => result.status === 'accepted');
+  assert.ok(accepted);
+  const { artifactId, artifactDigest } = accepted;
+  const upstreamVersion = {
+    nodeId: accepted.nodeId,
+    nodeRevision: accepted.nodeRevision,
+    resultId: accepted.resultId,
+    artifact: {
+      artifactId,
+      digest: artifactDigest,
+      turnId: accepted.turnId,
+    },
+  };
+  const readOnlyVersion = {
+    nodeId: 'review-node',
+    nodeRevision: 1,
+    resultId: 'result-readonly',
+    artifact: null,
+  };
+  const participant = { ...workerParticipant, participantId: 'worker-b' };
+  const node = {
+    nodeId: 'node-b',
+    participantId: participant.participantId,
+    role: 'worker',
+    dependsOn: [upstreamVersion.nodeId, readOnlyVersion.nodeId],
+    inputRefs: [],
+    writeScope: ['src/**'],
+  };
+  const turn = {
+    turnId: 'turn-b',
+    inputSnapshot: { dependencyVersions: [upstreamVersion, readOnlyVersion] },
+  };
+  const runtime = new CollabRuntime({ worktreeManager: harness.manager });
+  const request = {
+    run,
+    node,
+    participant,
+    turn,
+    acceptedArtifacts: [{ ...upstreamVersion, artifactId, artifactDigest }],
+  };
+  const foreign = await runtime.prepareWorkspace({
+    ...request,
+    acceptedArtifacts: [{ ...request.acceptedArtifacts[0], nodeId: 'foreign-node' }],
+  });
+  assert.equal(foreign.ok, false);
+  assert.equal(foreign.code, 'artifact_input_mismatch');
+  const missing = await runtime.prepareWorkspace({
+    ...request,
+    acceptedArtifacts: [],
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, 'artifact_input_mismatch');
+  const readOnlyInjected = await runtime.prepareWorkspace({
+    ...request,
+    acceptedArtifacts: [{ ...readOnlyVersion, artifactId, artifactDigest }],
+  });
+  assert.equal(readOnlyInjected.ok, false);
+  assert.equal(readOnlyInjected.code, 'artifact_input_mismatch');
+  const mismatchedArtifact = await runtime.prepareWorkspace({
+    ...request,
+    acceptedArtifacts: [{
+      ...request.acceptedArtifacts[0],
+      artifactId: `artifact-${'0'.repeat(24)}`,
+    }],
+  });
+  assert.equal(mismatchedArtifact.ok, false);
+  assert.equal(mismatchedArtifact.code, 'artifact_input_mismatch');
+  const mismatchedDigest = await runtime.prepareWorkspace({
+    ...request,
+    acceptedArtifacts: [{
+      ...request.acceptedArtifacts[0],
+      artifactDigest: `sha256:${'0'.repeat(64)}`,
+    }],
+  });
+  assert.equal(mismatchedDigest.ok, false);
+  assert.equal(mismatchedDigest.code, 'artifact_input_mismatch');
+  const prepared = await runtime.prepareWorkspace(request);
+  assert.equal(prepared.ok, true, prepared.message);
+  const inputRoot = path.join(harness.root, '.relay', 'collab', runId, 'inputs', 'node-b');
+  const manifestPath = path.join(inputRoot, '.artifacts.json');
+  assert.deepEqual(prepared.artifactInput, { root: inputRoot, manifestPath });
+  let envelope;
+  const adapter = createSyntheticAdapter({
+    runCommand: async (invocation) => {
+      const encoded = invocation.args.at(-1)
+        .split('<relay_collab_data encoding="base64">')[1]
+        .split('</relay_collab_data>')[0]
+        .trim();
+      envelope = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+      return { exitCode: 0, signal: null, stdout: jsonl(successfulEvents()), stderr: '' };
+    },
+  });
+  const opened = await runtime.openSession(adapter, runtime.sessionContext({
+    run,
+    node,
+    participant,
+    workspace: prepared.workspace,
+    executionFence: prepared.executionFence,
+  }));
+  assert.equal(opened.ok, true, opened.message);
+  const messages = [{ sender: 'operator', body: 'Use the upstream result.' }];
+  const result = await runtime.startTurn(adapter, opened.session, {
+    runId,
+    node,
+    participantId: participant.participantId,
+    turnId: turn.turnId,
+    messages,
+  }, { artifactInput: prepared.artifactInput });
+  assert.equal(result.ok, true, result.message);
+  assert.deepEqual(messages, [{ sender: 'operator', body: 'Use the upstream result.' }]);
+  assert.deepEqual(envelope.messages[0], messages[0]);
+  assert.ok(envelope.messages[1].body.includes(manifestPath));
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  assert.deepEqual(manifest.artifacts[0].files, [{ path: 'src/upstream.txt', mode: '100644' }]);
+  assert.equal(
+    await readFile(path.join(inputRoot, artifactId, 'src/upstream.txt'), 'utf8'),
+    'upstream fixture\n',
+  );
 });
 
 test('a read-only worktree node can report its review without producing a writer artifact', async () => {
