@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import {
   chmod,
@@ -26,9 +26,12 @@ import {
 } from './adapters/kimi-acp.mjs';
 import { minimalAdapterEnvironment } from './adapters/registry.mjs';
 import { TASK_LINE_RE } from '../verify.mjs';
+import { scanSecrets } from '../../util.mjs';
 
 const COLLAB_HOST_CONFIG_ENV = 'RELAY_COLLAB_HOST_CONFIG';
 const COLLAB_HOST_MANAGED_ENV = 'RELAY_COLLAB_HOST_MANAGED';
+const COLLAB_HOST_CONFIG_GENERATION_ENV =
+  'RELAY_COLLAB_HOST_CONFIG_GENERATION';
 
 const COLLAB_HOST_PROTOCOL_VERSION = 1;
 const COLLAB_HOST_KEY_SUFFIX = '.key';
@@ -105,6 +108,7 @@ const SENSITIVE_FIELD_PARTS = Object.freeze([
   'secret',
   'token',
 ]);
+const PRIVATE_FILE_MODE = 0o600;
 
 const currentUid = () => process.getuid?.() ?? 0;
 
@@ -142,8 +146,8 @@ const assertPrivateFile = async (target, label) => {
   if (typeof process.getuid === 'function' && info.uid !== currentUid()) {
     hostFailure('invalid_host_config', `${label} must be owned by the current user`);
   }
-  if ((info.mode & 0o077) !== 0) {
-    hostFailure('invalid_host_config', `${label} must not be accessible by group or other users`);
+  if ((info.mode & 0o777) !== PRIVATE_FILE_MODE) {
+    hostFailure('invalid_host_config', `${label} must have mode 0600`);
   }
   return info;
 };
@@ -175,9 +179,18 @@ const sensitiveField = (key) => {
 const assertJsonValue = (value, label, ancestors = new WeakSet()) => {
   if (
     value === null
-    || typeof value === 'string'
     || typeof value === 'boolean'
   ) {
+    return;
+  }
+  if (typeof value === 'string') {
+    const hits = scanSecrets(value);
+    if (hits.length > 0) {
+      hostFailure(
+        'invalid_host_config',
+        `${label} contains secret-like content (${hits[0].rule})`,
+      );
+    }
     return;
   }
   if (typeof value === 'number') {
@@ -248,6 +261,74 @@ const expectedInstallCapability = (profile, definition, label) => {
     );
   }
   return normalized.capability;
+};
+
+const assertOfficialEvidenceRef = (value, label) => {
+  const evidence = assertString(value, label);
+  let parsed;
+  try {
+    parsed = new URL(evidence);
+  } catch {
+    hostFailure('invalid_host_config', `${label} must be an official HTTPS evidence URL`);
+  }
+  if (parsed.protocol !== 'https:') {
+    hostFailure('invalid_host_config', `${label} must be an official HTTPS evidence URL`);
+  }
+};
+
+const assertProfileEvidence = (profile, label) => {
+  assertOfficialEvidenceRef(profile.evidenceRef, `${label}.evidenceRef`);
+  assertOfficialEvidenceRef(
+    profile.authentication?.evidenceRef,
+    `${label}.authentication.evidenceRef`,
+  );
+  for (const field of ['catalogEvidenceRef', 'configurationEvidenceRef']) {
+    if (profile[field] !== undefined) {
+      assertOfficialEvidenceRef(profile[field], `${label}.${field}`);
+    }
+  }
+  for (const [index, configuration] of (
+    Array.isArray(profile.effectiveConfigurations)
+      ? profile.effectiveConfigurations
+      : []
+  ).entries()) {
+    assertOfficialEvidenceRef(
+      configuration?.evidenceRef,
+      `${label}.effectiveConfigurations[${index}].evidenceRef`,
+    );
+  }
+};
+
+const assertMeasuredCapabilityMatches = (measured, expected, label) => {
+  if (measured.adapterId !== expected.adapterId) {
+    hostFailure(
+      'adapter_capability_unavailable',
+      `${label}: measured adapterId ${
+        measured.adapterId || 'missing'
+      } does not match ${expected.adapterId}`,
+    );
+  }
+  for (const key of [
+    'version',
+    'transport',
+    'operations',
+    'models',
+    'supportsEffort',
+    'efforts',
+    'modelEfforts',
+    'defaultModel',
+    'defaultEffort',
+  ]) {
+    if (
+      Object.hasOwn(expected, key)
+      && canonicalJson(measured[key]) !== canonicalJson(expected[key])
+    ) {
+      hostFailure(
+        'adapter_capability_unavailable',
+        `${label}: measured ${key} does not match the trusted configured profile`,
+      );
+    }
+  }
 };
 
 const normalizeStartScope = (value, index, label) => {
@@ -325,6 +406,7 @@ const normalizeAdapterInstall = (value, label) => {
     'transport',
     'models',
     'supportsEffort',
+    'authentication',
   ]) {
     if (!Object.hasOwn(profile, field)) {
       hostFailure(
@@ -333,6 +415,7 @@ const normalizeAdapterInstall = (value, label) => {
       );
     }
   }
+  assertProfileEvidence(profile, `${label}.profile`);
   const workspaceRoot = assertString(value.workspaceRoot, `${label}.workspaceRoot`);
   if (!path.isAbsolute(workspaceRoot)) {
     hostFailure('invalid_host_config', `${label}.workspaceRoot must be an absolute path`);
@@ -602,6 +685,45 @@ const brokerForBinding = (binding, userId, controlRoot, capabilities = {}) => {
   };
 };
 
+const canonicalizeAdapterBinary = async (binding) => {
+  const configured = binding.adapter?.binary;
+  if (!configured) return;
+  if (!path.isAbsolute(configured)) {
+    hostFailure(
+      'invalid_host_config',
+      `${binding.id}.adapter.binary must be an absolute path`,
+    );
+  }
+  const canonical = await realpath(configured).catch((error) => hostFailure(
+    'invalid_host_config',
+    `cannot resolve ${binding.id}.adapter.binary: ${error?.message || String(error)}`,
+  ));
+  const metadata = await stat(canonical);
+  if (!metadata.isFile() || (metadata.mode & 0o111) === 0) {
+    hostFailure(
+      'invalid_host_config',
+      `${binding.id}.adapter.binary must resolve to an executable regular file`,
+    );
+  }
+  if (
+    typeof process.getuid === 'function'
+    && metadata.uid !== currentUid()
+    && metadata.uid !== 0
+  ) {
+    hostFailure(
+      'invalid_host_config',
+      `${binding.id}.adapter.binary must be owned by the current user or root`,
+    );
+  }
+  if ((metadata.mode & 0o002) !== 0) {
+    hostFailure(
+      'invalid_host_config',
+      `${binding.id}.adapter.binary must not be world-writable`,
+    );
+  }
+  binding.adapter.binary = canonical;
+};
+
 const loadInstalledHostState = async ({ configPath, controlRoot = null } = {}) => {
   const requestedConfigPath = path.resolve(assertString(configPath, 'configPath'));
   const configInfo = await assertPrivateFile(requestedConfigPath, 'host config');
@@ -610,8 +732,10 @@ const loadInstalledHostState = async ({ configPath, controlRoot = null } = {}) =
   }
   const configRealPath = await realpath(requestedConfigPath);
   let parsed;
+  let rawConfig;
   try {
-    parsed = JSON.parse(await readFile(configRealPath, 'utf8'));
+    rawConfig = await readFile(configRealPath, 'utf8');
+    parsed = JSON.parse(rawConfig);
   } catch (error) {
     if (error instanceof CollabHostError) throw error;
     hostFailure('invalid_host_config', `cannot parse host config: ${error?.message || String(error)}`);
@@ -624,6 +748,7 @@ const loadInstalledHostState = async ({ configPath, controlRoot = null } = {}) =
     ));
   for (const binding of config.bindings) {
     if (!binding.adapter) continue;
+    await canonicalizeAdapterBinary(binding);
     const workspaceRoot = await realpath(path.resolve(binding.adapter.workspaceRoot))
       .catch((error) => hostFailure(
         'invalid_host_config',
@@ -646,6 +771,12 @@ const loadInstalledHostState = async ({ configPath, controlRoot = null } = {}) =
   }
 
   const key = await ensureHostKey(configRealPath);
+  const configGeneration = `sha256:${createHash('sha256')
+    .update('relay-collab-host-generation-v1\0')
+    .update(rawConfig)
+    .update('\0')
+    .update(key)
+    .digest('hex')}`;
   const tokens = new Map();
   for (const binding of config.bindings) {
     const token = brokerToken(key, config.version, canonicalRoot, binding);
@@ -654,6 +785,7 @@ const loadInstalledHostState = async ({ configPath, controlRoot = null } = {}) =
   return {
     config,
     configPath: configRealPath,
+    configGeneration,
     controlRoot: canonicalRoot,
     tokens,
   };
@@ -783,13 +915,11 @@ export const loadConfiguredCoordinatorOptions = async ({
       );
     }
     if (factoryInstall) {
-      const expected = binding.adapter.expectedCapability;
-      if (canonicalJson(normalized.capability) !== canonicalJson(expected)) {
-        hostFailure(
-          'adapter_capability_unavailable',
-          `${binding.adapterId}: measured capability does not exactly match the trusted profile`,
-        );
-      }
+      assertMeasuredCapabilityMatches(
+        normalized.capability,
+        binding.adapter.expectedCapability,
+        binding.adapterId,
+      );
     }
     installedAdapters[binding.participantId] = adapter;
     capabilityByParticipant.set(binding.participantId, {
@@ -822,6 +952,7 @@ export const loadConfiguredCoordinatorOptions = async ({
   });
   return {
     controlRoot: state.controlRoot,
+    hostConfigGeneration: state.configGeneration,
     brokers,
     adapters: installedAdapters,
     schedulerLimits,
@@ -873,11 +1004,18 @@ const runBrokerCommand = async ({
     const broker = await callCoordinator(state.controlRoot, {
       kind: 'broker_connect',
       brokerToken: state.token,
+      hostConfigGeneration: state.configGeneration,
     }, {
       runtimeBaseDir,
       timeoutMs: 2_000,
     });
     if (!broker.ok) {
+      if (broker.code === 'host_config_generation_mismatch') {
+        hostFailure(
+          broker.code,
+          `${broker.message}; the active daemon was left running. Restart it explicitly before loading the rotated Host config.`,
+        );
+      }
       hostFailure(
         'configured_daemon_unavailable',
         `configured daemon rejected broker binding ${brokerId}`,
@@ -900,6 +1038,7 @@ const runBrokerCommand = async ({
     env: {
       ...baseEnv,
       RELAY_COLLAB_BROKER_TOKEN: state.token,
+      [COLLAB_HOST_CONFIG_GENERATION_ENV]: state.configGeneration,
       [COLLAB_HOST_MANAGED_ENV]: '1',
     },
     shell: false,

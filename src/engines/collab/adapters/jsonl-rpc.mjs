@@ -5,6 +5,7 @@ const DEFAULT_MAX_LINE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 2_000;
 const DEFAULT_MAX_STDERR_BYTES = 64 * 1024;
+const DEFAULT_MAX_PENDING_NOTIFICATIONS = 256;
 
 export class JsonlRpcError extends Error {
   constructor(code, message, details = null) {
@@ -57,6 +58,12 @@ export const spawnJsonlRpc = (options = {}) => {
     DEFAULT_MAX_STDERR_BYTES,
     1,
   );
+  const orderedNotifications = options.orderedNotifications === true;
+  const maxPendingNotifications = boundedInteger(
+    options.maxPendingNotifications,
+    DEFAULT_MAX_PENDING_NOTIFICATIONS,
+    1,
+  );
 
   const child = spawn(command, args, {
     cwd: options.cwd,
@@ -78,6 +85,8 @@ export const spawnJsonlRpc = (options = {}) => {
   let protocolError = null;
   let closePromise = null;
   let exitEvidence = null;
+  let notificationActive = false;
+  const notificationQueue = [];
   let resolveExit;
   const exitPromise = new Promise((resolve) => {
     resolveExit = resolve;
@@ -179,6 +188,26 @@ export const spawnJsonlRpc = (options = {}) => {
     }
   };
 
+  const drainNotifications = async () => {
+    if (notificationActive || closing || closed) return;
+    notificationActive = true;
+    try {
+      while (!closing && !closed && notificationQueue.length > 0) {
+        const notification = notificationQueue.shift();
+        try {
+          await options.onNotification(notification);
+        } catch (error) {
+          options.onError?.(asError(error));
+        }
+      }
+    } finally {
+      notificationActive = false;
+      if (!closing && !closed && notificationQueue.length > 0) {
+        void drainNotifications();
+      }
+    }
+  };
+
   const dispatchMessage = (message) => {
     if (!message || typeof message !== 'object' || Array.isArray(message)) {
       throw new JsonlRpcError('invalid_message', 'JSONL RPC message must be an object');
@@ -209,6 +238,18 @@ export const spawnJsonlRpc = (options = {}) => {
       throw new JsonlRpcError('invalid_message', 'JSONL RPC message has neither result nor method');
     }
     if (typeof options.onNotification === 'function') {
+      if (orderedNotifications) {
+        if (notificationQueue.length >= maxPendingNotifications) {
+          protocolFailure(
+            'notification_backpressure',
+            `JSONL RPC notification backlog exceeds maxPendingNotifications=${maxPendingNotifications}`,
+          );
+          return;
+        }
+        notificationQueue.push(message);
+        void drainNotifications();
+        return;
+      }
       Promise.resolve(options.onNotification(message)).catch((error) => {
         options.onError?.(asError(error));
       });
@@ -303,6 +344,7 @@ export const spawnJsonlRpc = (options = {}) => {
   const close = ({ force = false } = {}) => {
     if (closePromise) return closePromise;
     closing = true;
+    notificationQueue.length = 0;
     rejectPending('rpc_closed', 'JSONL RPC process is closing');
     closePromise = (async () => {
       if (exitEvidence) return exitEvidence;

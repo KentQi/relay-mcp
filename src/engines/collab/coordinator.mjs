@@ -965,6 +965,7 @@ const dispatchRequest = async ({
   connections,
   authorizeStart,
   testMode,
+  hostConfigGeneration,
   close,
 }) => {
   if (request?.protocol !== PROTOCOL || request?.version !== PROTOCOL_VERSION) {
@@ -988,11 +989,25 @@ const dispatchRequest = async ({
       controlRoot: endpoint.controlRoot,
       ownerPid: endpoint.ownerPid,
       generation: endpoint.generation,
+      ...(hostConfigGeneration
+        ? { hostConfigGeneration }
+        : {}),
       uid: currentUid(),
       now: new Date().toISOString(),
     };
   }
   if (request.kind === 'broker_connect') {
+    if (
+      hostConfigGeneration
+      && request.hostConfigGeneration !== hostConfigGeneration
+    ) {
+      return {
+        ok: false,
+        code: 'host_config_generation_mismatch',
+        message: 'Host config generation changed while the daemon is running; the active daemon was not stopped',
+        expectedHostConfigGeneration: hostConfigGeneration,
+      };
+    }
     const broker = brokerByToken.get(String(request.brokerToken || ''));
     if (!broker) {
       return { ok: false, code: 'unauthorized', message: 'broker credential is invalid' };
@@ -1212,6 +1227,7 @@ const removeEndpointFiles = async (paths) => {
 export const startCoordinator = async ({
   controlRoot,
   runtimeBaseDir = null,
+  hostConfigGeneration = null,
   store = null,
   testMode = false,
   onClose = null,
@@ -1389,6 +1405,7 @@ export const startCoordinator = async ({
           connections,
           authorizeStart,
           testMode,
+          hostConfigGeneration,
           close,
         });
       } catch (error) {
@@ -1520,6 +1537,7 @@ export const ensureCoordinator = async (controlRoot, {
   const daemonEnv = { ...process.env };
   delete daemonEnv.RELAY_COLLAB_BROKER_TOKEN;
   delete daemonEnv.RELAY_COLLAB_HOST_CONFIG;
+  delete daemonEnv.RELAY_COLLAB_HOST_CONFIG_GENERATION;
   const child = spawn(process.execPath, args, {
     detached: true,
     stdio: 'ignore',
@@ -1575,6 +1593,12 @@ export const invokeCoordinator = async (controlRoot, {
   const brokerConnection = await callCoordinator(controlRoot, {
     kind: 'broker_connect',
     brokerToken,
+    ...(process.env.RELAY_COLLAB_HOST_CONFIG_GENERATION
+      ? {
+          hostConfigGeneration:
+            process.env.RELAY_COLLAB_HOST_CONFIG_GENERATION,
+        }
+      : {}),
   }, {
     timeoutMs,
     runtimeBaseDir,
