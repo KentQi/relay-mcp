@@ -1548,6 +1548,145 @@ test('permission_request_without_a_durable_trusted_grant_fails_closed', async ()
   }
 });
 
+for (const verifyMismatch of [false, true]) {
+  test(verifyMismatch
+    ? 'permission continuation rejects a capture whose verified digest differs'
+    : 'permission continuation captures worktree output before publishing messages and results', async () => {
+    const runId = verifyMismatch ? 'run-authorize-capture-mismatch' : 'run-authorize-capture';
+    let providerCalls = 0;
+    let captureCalls = 0;
+    let verifyCalls = 0;
+    let reportCapture;
+    const captureStarted = new Promise((resolve) => { reportCapture = resolve; });
+    let releaseCapture;
+    const captureReleased = new Promise((resolve) => { releaseCapture = resolve; });
+    let authorization;
+    const harness = await setupRuntimeHarness({
+      runId,
+      mode: 'worktree',
+      task: 'T088',
+      withStartGrant: true,
+      runCommand: async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+        stderr: '',
+      }),
+      permissionResponder: async () => {
+        providerCalls += 1;
+        const workspace = harness.invocations[0].cwd;
+        await mkdir(path.join(workspace, 'src'), { recursive: true });
+        await writeFile(path.join(workspace, 'src', 'permission-result.txt'), 'approved fixture output\n');
+        return {
+          ok: true,
+          events: successfulEvents({
+            result: { summary: 'captured after approval' },
+            relayMessage: { to: 'initiator-1', body: 'approved output ready' },
+          }).slice(1),
+        };
+      },
+    });
+    try {
+      const updated = planRequest(harness.root, runId, workerParticipant);
+      updated.expectedPlanRevision = 1;
+      updated.requestId = `${runId}-assign`;
+      updated.nodes[0].title = 'Write the approved artifact';
+      updated.nodes[0].acceptance = 'Register the approved output tree';
+      assert.equal((await harness.scheduler.plan(updated)).status, 'completed');
+      assert.equal((await harness.scheduler.send({
+        root: harness.root,
+        action: 'send',
+        runId,
+        to: workerParticipant.participantId,
+        body: 'Use this pinned input',
+        requestId: `${runId}-input`,
+      })).status, 'completed');
+
+      const pending = await harness.scheduler.run(runId);
+      assert.equal(pending.blocked.code, 'permission_required');
+      const before = (await harness.store.recover(runId)).state.run;
+      const [approval] = Object.values(before.pendingApprovals);
+      const [turn] = before.turns;
+      const [inputId] = turn.inputSnapshot.messageIds;
+      assert.ok(inputId);
+
+      const capture = harness.manager.captureTurnOutput.bind(harness.manager);
+      harness.manager.captureTurnOutput = async (input) => {
+        captureCalls += 1;
+        reportCapture();
+        await captureReleased;
+        const captured = await capture(input);
+        return captured.ok && !verifyMismatch
+          ? { ...captured, artifact: { ...captured.artifact, nodeId: 'unverified-capture-metadata' } }
+          : captured;
+      };
+      const verify = harness.manager.verifyArtifact.bind(harness.manager);
+      harness.manager.verifyArtifact = async (input) => {
+        verifyCalls += 1;
+        const verified = await verify(input);
+        return verifyMismatch ? { ...verified, actual: `sha256:${'0'.repeat(64)}` } : verified;
+      };
+
+      const request = {
+        root: harness.root,
+        action: 'authorize',
+        runId,
+        approvalId: approval.approvalId,
+        decision: 'allow',
+        requestId: `${runId}-allow`,
+      };
+      const identity = { kind: 'user', id: 'user-1', authenticated: true };
+      authorization = harness.scheduler.authorize(request, { identity });
+      assert.equal(await Promise.race([
+        captureStarted.then(() => true), authorization.then(() => false),
+      ]), true, 'authorize returned without starting durable capture');
+      const capturing = (await harness.store.recover(runId)).state.run;
+      assert.equal(capturing.turns[0].status, 'capturing');
+      assert.equal(capturing.results[0].status, 'capturing');
+      assert.equal(capturing.messages.length, 1);
+      assert.equal(capturing.messages[0].processedByTurn, null);
+      assert.equal(capturing.scheduler.authorizationIntents[approval.approvalId].status, 'completed');
+
+      releaseCapture();
+      const receipt = await authorization;
+      assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+      assert.deepEqual(await harness.scheduler.authorize(request, { identity }), receipt);
+      assert.equal(providerCalls, 1);
+      assert.equal(captureCalls, 1);
+      assert.equal(verifyCalls, 1);
+      assert.equal(harness.invocations.length, 1);
+
+      const after = (await harness.store.recover(runId)).state.run;
+      const [result] = after.results;
+      if (verifyMismatch) {
+        assert.equal(after.blocked.code, 'capture_failed');
+        assert.equal(after.blocked.failureCode, 'artifact_hash_mismatch');
+        assert.equal(result.status, 'failed');
+        assert.equal(after.messages.length, 1);
+        assert.equal(after.messages[0].processedByTurn, null);
+      } else {
+        assert.equal(result.status, 'accepted');
+        assert.equal(result.turnId, approval.turnId);
+        assert.equal(receipt.details.resultId, result.resultId);
+        assert.deepEqual(result.inputSnapshot, turn.inputSnapshot);
+        assert.deepEqual(result.body, { summary: 'captured after approval' });
+        assert.match(result.artifactId, /^artifact-[0-9a-f]{24}$/);
+        assert.equal(after.messages.find((message) => message.messageId === inputId).processedByTurn, turn.turnId);
+        assert.equal(after.messages.find((message) => message.body === 'approved output ready').sentFromTurn,
+          turn.turnId);
+        assert.equal(after.messages.find((message) => message.kind === 'turn_result').resultId, result.resultId);
+        const verified = await verify({ runId, artifactId: result.artifactId });
+        assert.equal(result.artifactDigest, verified.actual);
+        assert.equal(verified.artifact.nodeId, turn.nodeId);
+      }
+    } finally {
+      releaseCapture();
+      await authorization?.catch(() => {});
+      await harness.cleanup();
+    }
+  });
+}
+
 test('official_permission_request_binds_exact_user_turn_action_and_is_consumed_once', async () => {
   const runId = 'run-runtime-permission';
   const expiresAt = Date.now() + 30_000;
