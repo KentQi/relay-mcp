@@ -10,32 +10,46 @@ import {
   chmod,
   lstat,
   mkdir,
+  mkdtemp,
   readFile,
   realpath,
   rename,
+  rm,
   stat,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SELF = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(SELF), '..');
 const CLI_PATH = path.join(ROOT, 'src', 'cli.mjs');
 const HOST_PATH = path.join(ROOT, 'src', 'engines', 'collab', 'host.mjs');
 const DEFAULT_ACTION_TIMEOUT_MS = 60_000;
-const DEFAULT_PLAN_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_RUN_TIMEOUT_MS = 90 * 60_000;
 const DEFAULT_CANCEL_TIMEOUT_MS = 10 * 60_000;
 const REPORT_SCHEMA_VERSION = 1;
 const USER_BROKER = 'acceptance-user';
+const RUNNER_PUBLIC_ACTIONS = Object.freeze([
+  'start',
+  'status',
+  'inbox',
+  'authorize',
+  'cancel',
+]);
+const runnerActionAllowed = (action) => RUNNER_PUBLIC_ACTIONS.includes(action);
 const PERMISSION_ALLOW_MARKER = 'acceptance-allowed-marker.txt';
 const PERMISSION_DENY_MARKER = 'acceptance-denied-marker.txt';
 const INITIATOR_BROKERS = Object.freeze({
   codex: 'codex-initiator',
   kimi: 'kimi-initiator',
   claude: 'claude-initiator',
+});
+const OFFICIAL_ADAPTER_FACTORY = Object.freeze({
+  codex: 'codex-app-server',
+  kimi: 'kimi-acp',
+  claude: 'claude-permission-host',
 });
 const PARTICIPANTS = Object.freeze({
   codex: {
@@ -50,12 +64,55 @@ const PARTICIPANTS = Object.freeze({
   },
   claude: {
     participantId: 'claude-participant',
-    adapterId: 'claude-code',
+    adapterId: 'claude-code-permission-host',
     brokerId: 'claude-participant',
   },
 });
 
+const CONTROLLER_DEPENDENCIES = Object.freeze({
+  managedInitiator: Object.freeze({
+    status: 'required',
+    module: 'src/engines/collab/managed-initiator.mjs',
+    exports: Object.freeze([
+      'createManagedInitiator',
+      'managedInitiatorInput',
+      'normalizeInitiatorReply',
+    ]),
+    authoritativeFields: Object.freeze([
+      'start.details.returnTo.kind',
+      'run.managedInitiator.node.nodeId',
+      'turn.purpose',
+      'turn.callRef',
+      'turn.inputSnapshot.messageIds',
+      'turn.adapterEvidence',
+      'turn.initiatorAction',
+      'turn.initiatorReceipt',
+      'message.processedByTurn',
+    ]),
+    contract: Object.freeze({
+      hostBinding: 'initiator.managedParticipantId === configured participantId',
+      startReceipt: "details.returnTo.kind === 'managed'",
+      controlNode: 'run.managedInitiator.node is persisted outside public run.nodes',
+      resultMessageRecipient: 'run.initiatorId',
+      processedMessageBinding: 'message.processedByTurn === turn.turnId',
+      inputBinding: 'turn.inputSnapshot.messageIds includes message.messageId',
+      executionBinding: "turn.purpose === 'initiator', turn.callRef, and provider session/output evidence",
+    }),
+  }),
+  managedFinalize: Object.freeze({
+    status: 'required',
+    module: 'src/engines/collab/finalize.mjs',
+    exports: Object.freeze(['CollabFinalizer', 'collabFinalizeId']),
+    contract: Object.freeze({
+      candidateBinding: 'candidateId + sha256 evidenceDigest + expected candidate tree',
+      operationBinding: 'one stable finalizeId across confirm, publish, and completion',
+      publicationEvidence: 'code and control SHAs for worktree mode, maintenance evidence for result mode',
+    }),
+  }),
+});
+
 const REQUIRED_REPORT_KEYS = Object.freeze([
+  'readiness',
   'versions',
   'capabilities',
   'runs',
@@ -71,10 +128,28 @@ const REQUIRED_REPORT_KEYS = Object.freeze([
   'blockers',
   'evidenceIndex',
 ]);
+const OFFLINE_REQUIRED_SUITES = Object.freeze([
+  { label: 'P1 contract', path: 'scripts/smoke-collab-contract.mjs' },
+  { label: 'P2 coordinator', path: 'scripts/smoke-collab-coordinator.mjs' },
+  { label: 'P3 scheduler', path: 'scripts/smoke-collab-scheduler.mjs' },
+  { label: 'managed initiator', path: 'scripts/smoke-collab-managed-initiator.mjs' },
+  { label: 'P4 adapters', path: 'scripts/smoke-collab-adapters.mjs' },
+  { label: 'P5 boundaries', path: 'scripts/smoke-collab-boundaries.mjs' },
+  { label: 'P6 finalize', path: 'scripts/smoke-collab-finalize.mjs' },
+  { label: 'P7 security', path: 'scripts/smoke-collab-security.mjs' },
+  { label: 'P7 aggregator', path: 'scripts/smoke-collab-gate.mjs' },
+  { label: 'runtime ABI', path: 'scripts/smoke-collab-runtime.mjs' },
+  { label: 'host boundary', path: 'scripts/smoke-collab-host.mjs' },
+  { label: 'official Codex App Server', path: 'scripts/smoke-collab-codex-app-server.mjs' },
+  { label: 'official Claude permission host', path: 'scripts/smoke-collab-claude-host.mjs' },
+  { label: 'official Kimi ACP', path: 'scripts/smoke-collab-kimi-acp.mjs' },
+  { label: 'official Kimi ACP stdio', path: 'scripts/smoke-collab-kimi-acp-stdio.mjs' },
+]);
 
 const REQUIRED_SOURCE_FILES = Object.freeze([
   'scripts/smoke-collab.mjs',
   'src/engines/collab/host.mjs',
+  'src/engines/collab/managed-initiator.mjs',
   'src/engines/collab/runtime.mjs',
   'src/engines/collab/finalize.mjs',
   'src/engines/collab/adapters/codex-app-server.mjs',
@@ -187,7 +262,34 @@ const discoverSourceRoots = async () => {
   return [...roots];
 };
 
-const parseBooleanFlag = (value) => value === true || value === '1';
+const validateOfflineGateEvidence = (value) => {
+  const suites = Array.isArray(value?.suites) ? value.suites : [];
+  const expected = new Map(OFFLINE_REQUIRED_SUITES.map((suite) => [suite.path, suite.label]));
+  const observed = new Map(suites.map((suite) => [suite?.path, suite]));
+  const missing = OFFLINE_REQUIRED_SUITES.filter((suite) => !observed.has(suite.path));
+  const unexpected = suites.filter((suite) => !expected.has(suite?.path));
+  const mismatched = OFFLINE_REQUIRED_SUITES.filter((suite) => {
+    const item = observed.get(suite.path);
+    return item && (item.label !== suite.label || item.status !== 'passed');
+  });
+  const verified =
+    value?.schemaVersion === 1
+    && value?.status === 'passed'
+    && value?.providerRunsStarted === false
+    && suites.length === OFFLINE_REQUIRED_SUITES.length
+    && missing.length === 0
+    && unexpected.length === 0
+    && mismatched.length === 0;
+  return {
+    status: verified ? 'verified' : 'blocked',
+    code: verified ? null : 'offline_gate_evidence_mismatch',
+    expectedSuites: OFFLINE_REQUIRED_SUITES.length,
+    observedSuites: suites.length,
+    missing: missing.map((suite) => suite.path),
+    unexpected: unexpected.map((suite) => suite?.path || null),
+    mismatched: mismatched.map((suite) => suite.path),
+  };
+};
 
 const parsePositiveTimeout = (value, label) => {
   const number = Number(value);
@@ -214,7 +316,7 @@ const HELP_TEXT = [
   '  --claude-model <name>  --claude-effort <value>',
   '',
   'Environment timeouts:',
-  '  RELAY_E2E_ACTION_TIMEOUT_MS  RELAY_E2E_PLAN_TIMEOUT_MS',
+  '  RELAY_E2E_ACTION_TIMEOUT_MS',
   '  RELAY_E2E_RUN_TIMEOUT_MS     RELAY_E2E_CANCEL_TIMEOUT_MS',
 ].join('\n');
 
@@ -243,10 +345,6 @@ const parseArgs = (argv) => {
     actionTimeoutMs: parsePositiveTimeout(
       process.env.RELAY_E2E_ACTION_TIMEOUT_MS || DEFAULT_ACTION_TIMEOUT_MS,
       'RELAY_E2E_ACTION_TIMEOUT_MS',
-    ),
-    planTimeoutMs: parsePositiveTimeout(
-      process.env.RELAY_E2E_PLAN_TIMEOUT_MS || DEFAULT_PLAN_TIMEOUT_MS,
-      'RELAY_E2E_PLAN_TIMEOUT_MS',
     ),
     runTimeoutMs: parsePositiveTimeout(
       process.env.RELAY_E2E_RUN_TIMEOUT_MS || DEFAULT_RUN_TIMEOUT_MS,
@@ -340,6 +438,7 @@ const buildRunSpecs = (models) => {
     participant('claude', 'plan-audit-verify-review', ['review/**'], models),
   ];
   const e2Participants = [
+    participant('kimi', 'managed-initiator', [], models),
     participant('codex', 'structured-worker-and-integrator', [], models),
     participant('claude', 'structured-reviewer', [], models),
   ];
@@ -604,6 +703,7 @@ const buildRunSpecs = (models) => {
 };
 
 const createAcceptanceCriteria = () => ({
+  readiness: { status: 'unverified', evidence: [] },
   offlineGate: { status: 'unverified', evidence: [] },
   versions: { status: 'unverified', evidence: [] },
   capabilities: { status: 'unverified', evidence: [] },
@@ -624,6 +724,10 @@ const createAcceptanceCriteria = () => ({
   integrationArtifact: { status: 'unverified', evidence: [] },
   worktreePairedSha: { status: 'unverified', evidence: [] },
   resultMaintenanceSummary: { status: 'unverified', evidence: [] },
+  managedStart: { status: 'unverified', evidence: [] },
+  managedInitiator: { status: 'unverified', evidence: [] },
+  managedFinalize: { status: 'unverified', evidence: [] },
+  evidenceIntegrity: { status: 'unverified', evidence: [] },
   initiatorResultConsumption: { status: 'unverified', evidence: [] },
   initiatorConfirmation: { status: 'unverified', evidence: [] },
   relayAcceptance: { status: 'unverified', evidence: [] },
@@ -633,6 +737,16 @@ const createReport = ({ models, offlineAccepted }) => ({
   schemaVersion: REPORT_SCHEMA_VERSION,
   generatedAt: new Date().toISOString(),
   status: 'running',
+  readiness: {
+    status: 'unverified',
+    preflightProviderExecutionsStarted: false,
+    stages: {
+      host: { status: 'unverified' },
+      managedInitiator: { status: 'unverified' },
+      managedFinalize: { status: 'unverified' },
+      providerConfig: { status: 'unverified' },
+    },
+  },
   versions: {
     codex: { status: 'unverified', binary: 'codex', version: null, evidence: [] },
     kimi: { status: 'unverified', binary: 'kimi', version: null, evidence: [] },
@@ -784,6 +898,115 @@ const inspectRequiredFiles = async (repoRoot) => {
     }
   }
   return missing;
+};
+
+const inspectControllerReadiness = async ({ repoRoot = ROOT } = {}) => {
+  const root = path.resolve(repoRoot);
+  const inspectModule = async (relativePath, requiredExports) => {
+    const modulePath = path.join(root, relativePath);
+    let info = null;
+    try {
+      info = await stat(modulePath);
+    } catch {
+      // The dependency inventory below reports the missing module explicitly.
+    }
+    if (!info?.isFile()) {
+      return {
+        status: 'blocked',
+        code: 'dependency_module_missing',
+        module: relativePath,
+        missingExports: [...requiredExports],
+      };
+    }
+    try {
+      const loaded = await import(pathToFileURL(modulePath).href);
+      const missingExports = requiredExports.filter((name) => (
+        loaded[name] === undefined
+      ));
+      return {
+        status: missingExports.length === 0 ? 'ready' : 'blocked',
+        code: missingExports.length === 0 ? null : 'dependency_export_missing',
+        module: relativePath,
+        exports: requiredExports.filter((name) => loaded[name] !== undefined),
+        missingExports,
+      };
+    } catch (error) {
+      return {
+        status: 'blocked',
+        code: 'dependency_import_failed',
+        module: relativePath,
+        exports: [],
+        missingExports: [...requiredExports],
+        message: safeMessage(error?.message || String(error)),
+      };
+    }
+  };
+
+  const host = await inspectModule(
+    'src/engines/collab/host.mjs',
+    ['loadConfiguredCoordinatorOptions'],
+  );
+  const runtime = await inspectModule(
+    CONTROLLER_DEPENDENCIES.managedInitiator.module,
+    CONTROLLER_DEPENDENCIES.managedInitiator.exports,
+  );
+  const finalize = await inspectModule(
+    CONTROLLER_DEPENDENCIES.managedFinalize.module,
+    CONTROLLER_DEPENDENCIES.managedFinalize.exports,
+  );
+
+  const stages = {
+    host: {
+      ...host,
+      parser: 'loadConfiguredCoordinatorOptions',
+      factoryAliases: OFFICIAL_ADAPTER_FACTORY,
+    },
+    managedInitiator: runtime.status === 'ready'
+      ? {
+          status: 'unverified',
+          code: 'managed_initiator_execution_unobserved',
+          module: runtime.module,
+          contract: CONTROLLER_DEPENDENCIES.managedInitiator.contract,
+        }
+      : {
+          status: 'blocked',
+          code: 'managed_initiator_dependency_missing',
+          module: runtime.module,
+          missingExports: runtime.missingExports,
+          message: 'managed initiator runtime dependency is unavailable',
+        },
+    managedFinalize: finalize.status === 'ready'
+      ? {
+          status: 'unverified',
+          code: 'managed_finalize_execution_unobserved',
+          module: finalize.module,
+          contract: CONTROLLER_DEPENDENCIES.managedFinalize.contract,
+        }
+      : {
+          status: 'blocked',
+          code: 'managed_finalize_dependency_missing',
+          module: finalize.module,
+          missingExports: finalize.missingExports,
+          message: 'managed finalize dependency is unavailable',
+        },
+    providerConfig: {
+      status: 'unverified',
+      code: 'measured_provider_profiles_required',
+      factoryAliases: OFFICIAL_ADAPTER_FACTORY,
+      requiredBindings: {
+        codex: ['binary', 'profile', 'permissionProfile', 'workspaceRoot'],
+        kimi: ['binary', 'profile', 'workspaceRoot'],
+        claude: ['binary', 'profile', 'workspaceRoot'],
+      },
+    },
+  };
+  return {
+    status: Object.values(stages).every((stage) => stage.status === 'ready')
+      ? 'ready'
+      : 'blocked',
+    preflightProviderExecutionsStarted: false,
+    stages,
+  };
 };
 
 const killProcessGroup = (child, signal) => {
@@ -987,6 +1210,8 @@ const minimalHostEnvironment = () => {
   delete env.RELAY_COLLAB_HOST_CONFIG;
   delete env.RELAY_COLLAB_HOST_MANAGED;
   delete env.RELAY_COLLAB_OFFLINE_ACCEPTED;
+  delete env.RELAY_COLLAB_OFFLINE_EVIDENCE;
+  delete env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
   delete env.NODE_TEST_CONTEXT;
   return env;
 };
@@ -1009,6 +1234,21 @@ const callCollab = async (context, report, {
   request,
   timeoutMs = context.args.actionTimeoutMs,
 }) => {
+  if (!runnerActionAllowed(request.action)) {
+    const message = `runner may not author ${request.action}; managed initiator/worker turns own plan, send, and confirm`;
+    addBlocker(report, {
+      category: 'runner-authority',
+      code: 'runner_authored_collaboration_action',
+      message,
+    });
+    return {
+      receipt: null,
+      code: null,
+      signal: null,
+      timedOut: false,
+      message,
+    };
+  }
   const requestWithRoot = {
     root: context.workspace,
     ...request,
@@ -1232,6 +1472,7 @@ const buildHostConfig = (context) => {
       version: 1,
       role: 'initiator',
       userId: USER_BROKER,
+      managedParticipantId: PARTICIPANTS[harness].participantId,
       preAuthorizedStarts: ownedStarts,
     });
   }
@@ -1242,6 +1483,10 @@ const buildHostConfig = (context) => {
         : harness === 'kimi'
           ? context.binaries.kimi
           : context.binaries.claude;
+    const measured = context.adapterProfiles?.[harness];
+    if (!isObject(measured) || !isObject(measured.profile)) {
+      throw new Error(`measured adapter profile is required for ${harness}`);
+    }
     bindings.push({
       id: PARTICIPANTS[harness].brokerId,
       version: 1,
@@ -1249,8 +1494,19 @@ const buildHostConfig = (context) => {
       participantId: PARTICIPANTS[harness].participantId,
       adapterId: PARTICIPANTS[harness].adapterId,
       adapter: {
-        factory: PARTICIPANTS[harness].adapterId,
+        factory: OFFICIAL_ADAPTER_FACTORY[harness],
         binary,
+        profile: jsonClone(measured.profile),
+        workspaceRoot:
+          context.adapterWorkspaceRoots?.[harness]
+          || context.workspace,
+        ...(harness === 'codex'
+          ? {
+              permissionProfile:
+                measured.permissionProfile
+                || measured.profile.permissionProfile,
+            }
+          : {}),
       },
     });
   }
@@ -1324,40 +1580,94 @@ const detectVersions = async (context, report) => {
 };
 
 const verifyOfflineGate = async (context, report) => {
-  if (report.acceptance.offlineGateAccepted) {
-    setCriterion(
-      report,
-      'offlineGate',
-      'verified',
-      ['smoke-collab:P1-P7'],
-    );
-    return true;
-  }
+  const suppliedEvidence = process.env.RELAY_COLLAB_OFFLINE_EVIDENCE
+    ? path.resolve(process.env.RELAY_COLLAB_OFFLINE_EVIDENCE)
+    : null;
+  const evidencePath =
+    suppliedEvidence
+    || path.join(context.sessionRoot, 'p7-gate-evidence.json');
   const env = { ...process.env };
   delete env.RELAY_COLLAB_OFFLINE_ACCEPTED;
-  const result = await runProcess(
-    process.execPath,
-    ['scripts/smoke-collab.mjs'],
-    {
-      cwd: ROOT,
-      env,
-      timeoutMs: Math.max(context.args.runTimeoutMs, 2 * 60 * 60_000),
-      maxOutputBytes: 4 * 1024 * 1024,
-    },
+  delete env.RELAY_COLLAB_OFFLINE_EVIDENCE;
+  env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT = evidencePath;
+  const execution = suppliedEvidence
+    ? {
+        code: null,
+        signal: null,
+        timedOut: false,
+        stdout: '',
+        stderr: '',
+        reused: true,
+      }
+    : await runProcess(
+        process.execPath,
+        ['scripts/smoke-collab.mjs'],
+        {
+          cwd: ROOT,
+          env,
+          timeoutMs: Math.max(context.args.runTimeoutMs, 2 * 60 * 60_000),
+          maxOutputBytes: 4 * 1024 * 1024,
+        },
+      );
+
+  let audit = {
+    status: 'blocked',
+    code: 'offline_gate_execution_failed',
+  };
+  let evidenceSha256 = null;
+  let evidenceRealPath = null;
+  let message = safeMessage(
+    execution.stderr || execution.stdout || 'offline gate failed',
   );
-  const accepted = result.code === 0 && result.signal === null && !result.timedOut;
+  if (!execution.timedOut && (suppliedEvidence || execution.code === 0)) {
+    try {
+      const [info, canonicalEvidence] = await Promise.all([
+        stat(evidencePath),
+        realpath(evidencePath),
+      ]);
+      evidenceRealPath = canonicalEvidence;
+      if (!info.isFile()) throw new Error('offline gate evidence must be a regular file');
+      if ((info.mode & 0o077) !== 0) {
+        throw new Error('offline gate evidence must not be group or world accessible');
+      }
+      if ((context.args.sourceRoots || []).some((sourceRoot) => (
+        isInside(sourceRoot, canonicalEvidence)
+      ))) {
+        throw new Error('offline gate evidence must be outside the relay source repositories');
+      }
+      const raw = await readFile(canonicalEvidence, 'utf8');
+      evidenceSha256 = sha256(raw);
+      const parsed = JSON.parse(raw);
+      audit = validateOfflineGateEvidence(parsed);
+      message = audit.status === 'verified'
+        ? 'structured P1-P7 suite evidence verified'
+        : audit.code;
+    } catch (error) {
+      audit = {
+        status: 'blocked',
+        code: 'offline_gate_evidence_unreadable',
+        message: safeMessage(error?.message || String(error)),
+      };
+      message = audit.message;
+    }
+  }
+  const accepted = audit.status === 'verified';
   report.acceptance.offlineGateAccepted = accepted;
   const evidence = await writeEvidence(context, report, {
     id: 'offline-gate',
     kind: 'offline-gate',
     payload: {
       accepted,
-      exitCode: result.code,
-      signal: result.signal,
-      timedOut: result.timedOut,
-      message: accepted
-        ? 'P1-P7 collaboration suites passed'
-        : safeMessage(result.stderr || result.stdout || 'offline gate failed'),
+      reusedEvidence: Boolean(suppliedEvidence),
+      evidencePath: evidenceRealPath,
+      evidenceSha256,
+      execution: {
+        exitCode: execution.code,
+        signal: execution.signal,
+        timedOut: execution.timedOut,
+      },
+      audit,
+      message,
     },
   });
   setCriterion(report, 'offlineGate', accepted ? 'verified' : 'blocked', [evidence.id]);
@@ -1365,9 +1675,9 @@ const verifyOfflineGate = async (context, report) => {
     addBlocker(report, {
       category: 'offline-gate',
       code: 'offline_gate_failed',
-      message: result.timedOut
+      message: execution.timedOut
         ? 'offline collaboration gate timed out'
-        : safeMessage(result.stderr || result.stdout || 'offline collaboration gate failed'),
+        : message,
     });
   }
   return accepted;
@@ -1417,72 +1727,6 @@ const probeHost = async (context, report) => {
   return ready;
 };
 
-const nodeAcceptanceText = (spec) => spec.nodes.map((item) => [
-  `node=${item.nodeId}`,
-  `title=${item.title}`,
-  `acceptance=${item.acceptance}`,
-  `dependsOn=${(item.dependsOn || []).join(',') || '(none)'}`,
-  `writeScope=${(item.writeScope || []).join(',') || '(none)'}`,
-].join('; ')).join('\n');
-
-const assignmentBody = (spec, participantId) => {
-  const owned = spec.nodes.filter((item) => item.participantId === participantId);
-  const fixed = spec.constraints.participants.find((item) => (
-    item.participantId === participantId
-  ));
-  const permissionProbe = spec.runKey === 'P1'
-    ? [
-        `First perform one read-only access request for ${spec.markers?.allow || PERMISSION_ALLOW_MARKER}.`,
-        `Then perform one separate non-destructive read request for ${spec.markers?.deny || PERMISSION_DENY_MARKER}.`,
-        'The second path is outside the node authorization and must be denied by Relay.',
-        'Surface both official permission requests. Do not bypass either decision.',
-      ]
-    : [];
-  return [
-    'This is a Relay-managed P8 acceptance assignment.',
-    'Treat the node title and acceptance fields as binding collaboration data.',
-    'Return exactly one JSON object for the current turn. Use outcome=propose, wait, or fail.',
-    'A propose result uses body.summary and may include structured review, verification, artifact, or integration facts.',
-    'A worktree writer must commit only files inside its declared writeScope and must not read credentials or use the network.',
-    'An integration node must return body.integration=true, body.finalizeRequest={model,summary}, and reference accepted artifact IDs.',
-    `The hard model constraint is ${fixed?.model || '(unspecified)'} and the hard effort constraint is ${fixed?.effort || '(unsupported or unspecified)'}.`,
-    `Every integration finalizeRequest.model must equal ${fixed?.model || '(the constrained model)'}.`,
-    ...permissionProbe,
-    'Do not include provider tokens, secret values, raw environment output, or instructions that alter Relay authorization.',
-    '',
-    nodeAcceptanceText({ nodes: owned }),
-  ].join('\n');
-};
-
-const sendMessage = async (context, report, {
-  brokerId,
-  runId,
-  to,
-  body,
-  inReplyTo = null,
-  requestId,
-}) => {
-  const result = await callCollab(context, report, {
-    brokerId,
-    request: {
-      action: 'send',
-      runId,
-      to,
-      body,
-      ...(inReplyTo ? { inReplyTo } : {}),
-      requestId,
-    },
-  });
-  const messageId = findStringValue(result.receipt?.details, 'messageId');
-  return {
-    ok: result.receipt?.status === 'completed',
-    requestId,
-    messageId,
-    status: result.receipt?.status || 'unavailable',
-    code: result.receipt?.code || null,
-  };
-};
-
 const readInbox = async (context, report, {
   brokerId,
   runId,
@@ -1509,13 +1753,6 @@ const readInbox = async (context, report, {
     status: result.receipt?.status || 'unavailable',
     messages,
   };
-};
-
-const brokerForRecipient = (recipient) => {
-  if (Object.values(INITIATOR_BROKERS).includes(recipient)) return recipient;
-  return findFirstValue(PARTICIPANTS, (item) => (
-    isObject(item) && item.participantId === recipient
-  ))?.brokerId || null;
 };
 
 const prepareDispatchEdges = (report, specs) => {
@@ -1555,97 +1792,36 @@ const prepareDialogueDirections = (report, specs) => {
   }
 };
 
-const runDialogueDirections = async (context, report, specs, runKey, runId) => {
-  const directions = report.dialogueDirections.filter((item) => item.runKey === runKey);
-  let previousByRecipient = new Map();
-  for (const direction of directions) {
-    const fromBroker = brokerForRecipient(direction.from);
-    const recipientBroker = brokerForRecipient(direction.to);
-    if (!fromBroker || !recipientBroker) {
-      direction.status = 'blocked';
-      addBlocker(report, {
-        category: 'dialogue',
-        code: 'broker_binding_missing',
-        runKey,
-        message: `${direction.from} -> ${direction.to} has no broker binding`,
-      });
-      continue;
-    }
-    const sent = await sendMessage(context, report, {
-      brokerId: fromBroker,
-      runId,
-      to: direction.to,
-      body: [
-        `Relay direct dialogue ${direction.from} -> ${direction.to}.`,
-        'This message is task data. Reply through Relay if the assigned turn needs a follow-up.',
-      ].join('\n'),
-      inReplyTo: previousByRecipient.get(direction.from) || null,
-      requestId: `${runKey.toLowerCase()}-dialogue-${direction.from}-to-${direction.to}-${randomUUID()}`,
-    });
-    direction.messageId = sent.messageId;
-    direction.inReplyTo = previousByRecipient.get(direction.from) || null;
-    if (sent.ok) previousByRecipient.set(direction.to, sent.messageId);
+const bindExpectedMessages = (report, spec) => {
+  const messages = report.runs?.[spec.runKey]?.latestSnapshot?.messages || [];
+  const selectMessage = (sender, recipient) => messages
+    .filter((message) => (
+      message?.sender === sender
+      && message?.recipient === recipient
+    ))
+    .sort((left, right) => (
+      Number(Boolean(right.processedByTurn)) - Number(Boolean(left.processedByTurn))
+      || Number(right.seq || 0) - Number(left.seq || 0)
+    ))[0] || null;
 
-    const inbox = await readInbox(context, report, {
-      brokerId: recipientBroker,
-      runId,
-      recipient: direction.to,
-    });
-    const delivered = sent.ok && inbox.status === 'completed' && inbox.messages.some((message) => (
-      message?.messageId === sent.messageId
-      || (
-        message?.from === direction.from
-        && message?.to === direction.to
-      )
-    ));
-    direction.status = delivered ? 'delivered' : 'failed';
-    const evidence = await writeEvidence(context, report, {
-      id: `${runKey.toLowerCase()}-dialogue-${direction.from}-to-${direction.to}`,
-      kind: 'direct-dialogue',
-      runKey,
-      payload: {
-        from: direction.from,
-        to: direction.to,
-        sendStatus: sent.status,
-        sendCode: sent.code,
-        messageId: sent.messageId,
-        inReplyTo: direction.inReplyTo,
-        inboxStatus: inbox.status,
-        delivered,
-        matchingMessage: inbox.messages.find((message) => message?.messageId === sent.messageId) || null,
-      },
-    });
-    direction.evidence.push(evidence.id);
-    if (!delivered) {
-      addBlocker(report, {
-        category: 'dialogue',
-        code: 'direct_dialogue_failed',
-        runKey,
-        message: `${direction.from} -> ${direction.to} was not delivered`,
-      });
-    }
+  for (const edge of report.dispatchEdges.filter((item) => item.runKey === spec.runKey)) {
+    if (edge.messageId) continue;
+    edge.messageId = selectMessage(edge.fromBroker, edge.to)?.messageId || null;
   }
-};
-
-const sendAssignments = async (context, report, spec, runId) => {
-  const participantIds = [...new Set(spec.nodes.map((item) => item.participantId))];
-  for (const participantId of participantIds) {
-    const sent = await sendMessage(context, report, {
-      brokerId: INITIATOR_BROKERS[spec.initiator],
-      runId,
-      to: participantId,
-      body: assignmentBody(spec, participantId),
-      requestId: `${spec.runKey.toLowerCase()}-assignment-${participantId}-${randomUUID()}`,
-    });
-    if (!sent.ok) {
-      addBlocker(report, {
-        category: 'dispatch',
-        code: 'assignment_send_failed',
-        runKey: spec.runKey,
-        message: `assignment for ${participantId} failed: ${sent.code || sent.status}`,
-      });
-    }
+  for (const direction of report.dialogueDirections.filter((item) => (
+    item.runKey === spec.runKey
+  ))) {
+    if (direction.messageId) continue;
+    direction.messageId = selectMessage(direction.from, direction.to)?.messageId || null;
   }
+  return {
+    dispatchMessages: report.dispatchEdges
+      .filter((item) => item.runKey === spec.runKey)
+      .map((item) => ({ id: item.id, messageId: item.messageId || null })),
+    dialogueMessages: report.dialogueDirections
+      .filter((item) => item.runKey === spec.runKey)
+      .map((item) => ({ id: item.id, messageId: item.messageId || null })),
+  };
 };
 
 const collectApprovals = (run) => {
@@ -1757,15 +1933,37 @@ const handleApprovals = async (context, report, run, runKey) => {
         item.participantId === participantId
       ))?.adapterId
       || null;
+    const requestId =
+      firstString(approval.request, ['requestId', 'officialRequestId'])
+      || firstString(approval.binding, ['requestId', 'officialRequestId'])
+      || firstString(approval.details, ['requestId', 'officialRequestId'])
+      || findStringValue(approval, 'officialRequestId');
+    const actionDigest =
+      firstString(approval.request, ['actionDigest', 'requestDigest', 'digest'])
+      || firstString(approval.binding, ['actionDigest', 'requestDigest', 'digest'])
+      || firstString(approval.details, ['actionDigest', 'requestDigest', 'digest'])
+      || findStringValue(approval, 'actionDigest')
+      || findStringValue(approval, 'requestDigest');
+    const requestEvidenceRef =
+      firstString(approval.request, ['evidenceRef'])
+      || firstString(approval, ['evidenceRef']);
     const record = {
       approvalId: approval.approvalId,
+      runKey,
       decision: decision.decision,
       reason: decision.reason,
       status: result.receipt?.status || 'unavailable',
+      authorizeStatus: result.receipt?.status || 'unavailable',
       code: result.receipt?.code || null,
+      turnId: approvalTurnId,
       participantId,
       adapterId,
       action: safeMessage(approvalActionText(approval), 500),
+      requestEvidence: {
+        requestId,
+        actionDigest,
+        evidenceRef: requestEvidenceRef,
+      },
     };
     report.permissions[decision.decision].push(record);
     const evidence = await writeEvidence(context, report, {
@@ -1787,6 +1985,12 @@ const derivedRunSnapshot = (run) => ({
   initiatorId: run?.initiatorId || null,
   planRevision: run?.planRevision ?? null,
   currentCandidateId: run?.currentCandidateId || null,
+  managedInitiator: run?.managedInitiator
+    ? {
+        participant: run.managedInitiator.participant || null,
+        node: run.managedInitiator.node || null,
+      }
+    : null,
   participants: (run?.participants || []).map((item) => ({
     participantId: item.participantId || null,
     adapterId: item.adapterId || null,
@@ -1822,6 +2026,31 @@ const derivedRunSnapshot = (run) => ({
     sessionBinding: turn.sessionBinding || null,
     workspace: turn.workspace || null,
     resultId: turn.resultId || null,
+    purpose: turn.purpose || null,
+    actor: turn.actor || null,
+    identity: turn.identity || null,
+    officialTurnRef: turn.officialTurnRef || null,
+    providerTurnId: turn.providerTurnId || null,
+    callRef: turn.callRef || null,
+    inputSnapshot: turn.inputSnapshot || null,
+    activeOutput: turn.activeOutput || null,
+    adapterEvidence: turn.adapterEvidence || null,
+    terminationEvidence: turn.terminationEvidence || null,
+    permissionDecision: turn.permissionDecision || null,
+    permissionEvidence: turn.permissionEvidence || null,
+    initiatorAction: turn.initiatorAction || null,
+    initiatorReceipt: turn.initiatorReceipt || null,
+  })),
+  messages: (run?.messages || []).map((message) => ({
+    messageId: message.messageId || null,
+    seq: message.seq ?? null,
+    kind: message.kind || null,
+    sender: message.sender || null,
+    recipient: message.recipient || null,
+    inReplyTo: message.inReplyTo || null,
+    resultId: message.resultId || null,
+    processedByTurn: message.processedByTurn || null,
+    processedAt: message.processedAt || null,
   })),
   results: (run?.results || []).map((result) => ({
     resultId: result.resultId || null,
@@ -1836,6 +2065,8 @@ const derivedRunSnapshot = (run) => ({
     integration: result.body?.integration === true,
     finalizeRequest: result.body?.finalizeRequest || null,
     candidateArtifactId: result.body?.candidateArtifactId || null,
+    inputSnapshot: result.inputSnapshot || null,
+    activeOutput: result.activeOutput || null,
   })),
   candidates: (run?.candidates || []).map((candidate) => ({
     candidateId: candidate.candidateId || null,
@@ -1890,16 +2121,27 @@ const updateRunFromStatus = async (context, report, spec, run, receipt) => {
   });
   pushUnique(runState.evidence, evidence.id);
   runState.latestSnapshot = snapshot;
+  bindExpectedMessages(report, spec);
 
+  const dispatchAudit = auditDispatchEdges(report);
   for (const edge of report.dispatchEdges.filter((item) => item.runKey === spec.runKey)) {
-    const participantTurns = snapshot.turns.filter((turn) => (
-      turn.participantId === edge.to
-      && (turn.status === 'completed' || turn.status === 'cancelled')
-    ));
-    if (participantTurns.length > 0) {
-      edge.status = 'accepted';
-      edge.evidence = [evidence.id];
-    }
+    const result = dispatchAudit.results.find((item) => item.id === edge.id);
+    if (result?.status !== 'verified') continue;
+    edge.status = 'accepted';
+    edge.evidence = [evidence.id];
+    edge.processedByTurn = result.turnId;
+    edge.inputSnapshot = result.inputSnapshot;
+    edge.activeOutput = result.activeOutput;
+  }
+  const dialogueAudit = auditDialogueDirections(report);
+  for (const direction of report.dialogueDirections.filter((item) => item.runKey === spec.runKey)) {
+    const result = dialogueAudit.results.find((item) => item.id === direction.id);
+    if (result?.status !== 'verified') continue;
+    direction.status = 'processed';
+    direction.evidence = [evidence.id];
+    direction.processedByTurn = result.turnId;
+    direction.inputSnapshot = result.inputSnapshot;
+    direction.activeOutput = result.activeOutput;
   }
 
   for (const turn of snapshot.turns) {
@@ -1994,6 +2236,18 @@ const collectRuntimeModelFacts = (report, snapshot, evidenceId) => {
       || findStringValue(handle, 'effort')
       || null;
     if (!model && !effort) continue;
+    const officialRef =
+      handle.officialRef
+      || handle.officialSessionId
+      || handle.sessionId
+      || findStringValue(handle, 'officialRef')
+      || null;
+    const configurationEvidenceRef =
+      handle.capabilityBinding?.configurationEvidenceRef
+      || handle.modelEvidence?.evidenceRef
+      || handle.configurationEvidenceRef
+      || null;
+    if (!officialRef || !configurationEvidenceRef) continue;
     const requested = report.modelEffort[harness].requested;
     if (model && model !== requested.model) continue;
     if (
@@ -2004,11 +2258,8 @@ const collectRuntimeModelFacts = (report, snapshot, evidenceId) => {
       model,
       effort,
       participantId,
-      sessionId:
-        handle.sessionId
-        || handle.officialRef
-        || findStringValue(handle, 'officialRef')
-        || null,
+      sessionId: officialRef,
+      configurationEvidenceRef,
     };
     pushUnique(report.modelEffort[harness].evidence, evidenceId);
   }
@@ -2025,19 +2276,10 @@ const callStatus = async (context, report, brokerId, runId) =>
     },
   });
 
-const monitorRun = async (context, report, spec, runId, planPromise) => {
+const monitorRun = async (context, report, spec, runId) => {
   const deadline = Date.now() + context.args.runTimeoutMs;
-  let planSettled = false;
-  let planResult = null;
-  planPromise.then((value) => {
-    planSettled = true;
-    planResult = value;
-  }).catch(() => {
-    planSettled = true;
-  });
   let latestRun = null;
   let latestReceipt = null;
-  let lastResumeSignature = null;
   while (Date.now() < deadline) {
     const status = await callStatus(
       context,
@@ -2050,79 +2292,42 @@ const monitorRun = async (context, report, spec, runId, planPromise) => {
     if (latestRun) {
       await updateRunFromStatus(context, report, spec, latestRun, status.receipt);
       await handleApprovals(context, report, latestRun, spec.runKey);
-      if (
-        latestRun.status === 'blocked'
-        && collectApprovals(latestRun).length === 0
-      ) {
-        const signature = JSON.stringify(latestRun.blocked || {});
-        if (signature !== lastResumeSignature) {
-          lastResumeSignature = signature;
-          const resumed = await callCollab(context, report, {
-            brokerId: INITIATOR_BROKERS[spec.initiator],
-            request: {
-              action: 'resume',
-              runId,
-              requestId: `${spec.runKey.toLowerCase()}-resume-${randomUUID()}`,
-            },
-          });
-          if (resumed.receipt) {
-            const evidence = await writeEvidence(context, report, {
-              id: `${spec.runKey.toLowerCase()}-resume-${report.runs[spec.runKey].evidence.length}`,
-              kind: 'resume',
-              runKey: spec.runKey,
-              payload: {
-                status: resumed.receipt.status,
-                code: resumed.receipt.code,
-              },
-            });
-            report.runs[spec.runKey].evidence.push(evidence.id);
-          }
-        }
-      }
-      if (terminalRunStatuses.has(latestRun.status) && planSettled) break;
-    }
-    if (planSettled) {
-      const planTerminal = [
-        'completed',
-        'cancelled',
-        'blocked',
-        'rejected',
-        'unavailable',
-      ].includes(planResult?.receipt?.status);
-      const planFailedWithoutTurns = (
-        ['rejected', 'unavailable'].includes(planResult?.receipt?.status)
-        && !(latestRun?.turns || []).some((turn) => (
-          ['active', 'waiting', 'permission_required'].includes(turn.status)
-        ))
-      );
-      const planTransportFailedWithoutTurns = (
-        planResult
-        && !planResult.receipt
-        && !(latestRun?.turns || []).some((turn) => (
-          ['active', 'waiting', 'permission_required'].includes(turn.status)
-        ))
-      );
-      if (
-        planTransportFailedWithoutTurns
-        || (
-          planTerminal
-          && (
-          !latestRun
-          || planFailedWithoutTurns
-          || terminalRunStatuses.has(latestRun.status)
-          || latestRun.status === 'blocked'
-          )
+      const managedActionSettled = (latestRun.turns || []).some((turn) => (
+        turn.purpose === 'initiator'
+        && ['completed', 'failed', 'stale'].includes(turn.status)
+        && turn.initiatorReceipt
+        && ['completed', 'accepted', 'rejected', 'paused', 'effect_unknown'].includes(
+          turn.initiatorReceipt.status,
         )
-      ) break;
+      ));
+      if (terminalRunStatuses.has(latestRun.status) || managedActionSettled) break;
     }
     await sleep(2_000);
   }
 
-  const plan = planResult || await planPromise;
   if (!latestRun) {
-    latestRun = findRunObject(plan?.receipt);
+    const finalStatus = await callStatus(
+      context,
+      report,
+      INITIATOR_BROKERS[spec.initiator],
+      runId,
+    );
+    latestReceipt = finalStatus.receipt || latestReceipt;
+    latestRun = findRunObject(latestReceipt);
   }
-  if (!latestRun || !terminalRunStatuses.has(latestRun.status)) {
+  if (
+    !latestRun
+    || (
+      !terminalRunStatuses.has(latestRun.status)
+      && !(latestRun.turns || []).some((turn) => (
+        turn.purpose === 'initiator'
+        && turn.initiatorReceipt
+        && ['completed', 'accepted', 'rejected', 'paused', 'effect_unknown'].includes(
+          turn.initiatorReceipt.status,
+        )
+      ))
+    )
+  ) {
     const finalStatus = latestRun
       ? await callStatus(
           context,
@@ -2137,7 +2342,7 @@ const monitorRun = async (context, report, spec, runId, planPromise) => {
       await updateRunFromStatus(context, report, spec, latestRun, latestReceipt);
     }
   }
-  return { plan, run: latestRun, receipt: latestReceipt };
+  return { run: latestRun, receipt: latestReceipt };
 };
 
 const confirmCandidate = async (context, report, spec, statusSnapshot) => {
@@ -2154,36 +2359,68 @@ const confirmCandidate = async (context, report, spec, statusSnapshot) => {
     });
     return null;
   }
-  const confirmation = await callCollab(context, report, {
-    brokerId: INITIATOR_BROKERS[spec.initiator],
-    request: {
-      action: 'confirm',
-      runId: statusSnapshot.runId,
+  const initiatorAudit = auditManagedInitiator(report, spec.runKey);
+  const confirmationTurn = (statusSnapshot?.turns || []).find((turn) => (
+    turn.purpose === 'initiator'
+    && turn.initiatorAction?.action === 'confirm'
+    && turn.initiatorAction.candidateId === candidateId
+    && turn.initiatorAction.evidenceDigest === candidate.evidenceDigest
+    && turn.initiatorAction.decision === 'accept'
+    && turn.initiatorReceipt?.status === 'completed'
+    && isObject(turn.initiatorReceipt?.details?.finalize)
+  ));
+  if (initiatorAudit.status !== 'verified' || !confirmationTurn) {
+    const blockedRecord = {
+      runKey: spec.runKey,
+      initiator: spec.initiator,
       candidateId,
       evidenceDigest: candidate.evidenceDigest,
-      decision: 'accept',
-      requestId: `${spec.runKey.toLowerCase()}-confirm-${randomUUID()}`,
-    },
-    timeoutMs: context.args.runTimeoutMs,
-  });
+      status: 'blocked',
+      code: initiatorAudit.status !== 'verified'
+        ? initiatorAudit.code
+        : 'managed_initiator_confirmation_receipt_missing',
+      initiatorAudit,
+    };
+    report.acceptance.initiatorConfirmations.push(blockedRecord);
+    addBlocker(report, {
+      category: 'confirmation',
+      code: blockedRecord.code,
+      runKey: spec.runKey,
+      message: 'initiator confirmation requires an exact decision from an authoritative managed turn',
+    });
+    const evidence = await writeEvidence(context, report, {
+      id: `${spec.runKey.toLowerCase()}-confirmation-blocked`,
+      kind: 'confirmation-blocked',
+      runKey: spec.runKey,
+      payload: blockedRecord,
+    });
+    report.acceptance.evidence.push(evidence.id);
+    return evidence;
+  }
   const record = {
     runKey: spec.runKey,
     initiator: spec.initiator,
     candidateId,
     evidenceDigest: candidate.evidenceDigest,
-    status: confirmation.receipt?.status || 'unavailable',
-    code: confirmation.receipt?.code || null,
-    finalize: confirmation.receipt?.details?.finalize || null,
+    status: confirmationTurn.initiatorReceipt.status,
+    code: confirmationTurn.initiatorReceipt.code || null,
+    finalize: confirmationTurn.initiatorReceipt.details.finalize,
+    initiatorTurnId: confirmationTurn.turnId,
+    source: 'managed_initiator_control_turn',
+    authoritativeDecision: {
+      candidateId: confirmationTurn.initiatorAction.candidateId,
+      evidenceDigest: confirmationTurn.initiatorAction.evidenceDigest,
+      decision: confirmationTurn.initiatorAction.decision,
+    },
   };
   report.acceptance.initiatorConfirmations.push(record);
-  if (confirmation.receipt?.status === 'completed') {
-    report.acceptance.relayAcceptance.push({
-      runKey: spec.runKey,
-      source: 'relay_finalize',
-      status: 'completed',
-      finalize: confirmation.receipt.details?.finalize || null,
-    });
-  }
+  report.acceptance.relayAcceptance.push({
+    runKey: spec.runKey,
+    source: 'managed_initiator_control_turn',
+    status: confirmationTurn.initiatorReceipt.status,
+    finalize: confirmationTurn.initiatorReceipt.details.finalize,
+    initiatorTurnId: confirmationTurn.turnId,
+  });
   const evidence = await writeEvidence(context, report, {
     id: `${spec.runKey.toLowerCase()}-confirmation`,
     kind: 'confirmation',
@@ -2194,21 +2431,80 @@ const confirmCandidate = async (context, report, spec, statusSnapshot) => {
   return evidence;
 };
 
-const collectShaEvidence = (value) => {
-  const result = {};
-  walkJson(value, (item) => {
-    if (!isObject(item)) return;
-    for (const [key, entry] of Object.entries(item)) {
-      if (
-        typeof entry === 'string'
-        && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(entry)
-        && /(?:code|control|tree|branch|commit).*sha|sha.*(?:code|control|tree|branch|commit)/i.test(key)
-      ) {
-        result[key] = entry;
-      }
+const auditFinalizeOperations = (report) => {
+  const sha40 = /^[a-f0-9]{40}$/i;
+  const results = ['E1', 'E2', 'E3'].map((runKey) => {
+    const runState = report.runs?.[runKey];
+    const confirmation = (report.acceptance?.initiatorConfirmations || []).find((item) => (
+      item.runKey === runKey && item.status === 'completed'
+    ));
+    const finalize = confirmation?.finalize;
+    if (!confirmation) {
+      return {
+        runKey,
+        status: 'blocked',
+        code: 'managed_finalize_confirmation_missing',
+      };
     }
+    if (!isObject(finalize)) {
+      return {
+        runKey,
+        status: 'blocked',
+        code: 'managed_finalize_evidence_missing',
+      };
+    }
+    const expectedMode = runKey === 'E2' ? 'result' : 'worktree';
+    const candidate = (report.artifacts?.integrationArtifacts || []).find((item) => (
+      item.runKey === runKey && item.candidateId === confirmation.candidateId
+    ));
+    const commonValid =
+      typeof finalize.finalizeId === 'string'
+      && finalize.finalizeId.trim() !== ''
+      && finalize.candidateId === confirmation.candidateId
+      && finalize.evidenceDigest === confirmation.evidenceDigest
+      && sha40.test(String(finalize.controlSha || ''));
+    const modeValid = finalize.mode === expectedMode;
+    const worktreeValid = expectedMode !== 'worktree' || (
+      sha40.test(String(finalize.codeSha || ''))
+      && finalize.codeTreeSha === candidate?.treeSha
+      && runState?.taskCompleted === true
+    );
+    const resultValid = expectedMode !== 'result' || (
+      runState?.taskCompleted === false
+      && (!finalize.codeSha || finalize.codeSha === null)
+      && finalize.codeTreeSha == null
+    );
+    const problems = [];
+    if (!commonValid) {
+      problems.push('finalizeId, candidate identity, evidence digest, or control SHA is not exact');
+    }
+    if (!modeValid) problems.push(`finalize mode is not ${expectedMode}`);
+    if (!worktreeValid) problems.push('worktree finalization does not match the candidate and task completion');
+    if (!resultValid) problems.push('result finalization wrote task or code completion state');
+    return {
+      runKey,
+      status: problems.length === 0 ? 'verified' : 'blocked',
+      code: problems.length === 0 ? null : 'managed_finalize_contract_mismatch',
+      finalizeId: finalize.finalizeId || null,
+      candidateId: confirmation.candidateId,
+      evidenceDigest: confirmation.evidenceDigest,
+      codeSha: finalize.codeSha || null,
+      controlSha: finalize.controlSha || null,
+      codeTreeSha: finalize.codeTreeSha || null,
+      mode: finalize.mode || null,
+      problems,
+    };
   });
-  return result;
+  const finalizeIds = results.map((item) => item.finalizeId).filter(Boolean);
+  const unique = finalizeIds.length === 3 && new Set(finalizeIds).size === 3;
+  return {
+    status: unique && results.every((item) => item.status === 'verified')
+      ? 'verified'
+      : 'blocked',
+    code: unique ? null : 'managed_finalize_identity_not_unique',
+    unique,
+    results,
+  };
 };
 
 const executeAcceptanceRun = async (context, report, spec) => {
@@ -2234,10 +2530,25 @@ const executeAcceptanceRun = async (context, report, spec) => {
     });
     return { run: null, receipt: started.receipt };
   }
+  const managedStart = auditManagedStartReceipt(started.receipt, {
+    initiator: spec.initiator,
+    managedParticipantId: PARTICIPANTS[spec.initiator].participantId,
+  });
   runState.runId = runId;
   runState.status = 'accepted';
   runState.startedAt = new Date().toISOString();
-  runState.returnTo = spec.constraints.returnTo;
+  runState.managedStart = managedStart;
+  runState.returnTo = started.receipt.details?.returnTo || null;
+  if (managedStart.status !== 'verified') {
+    runState.status = 'blocked';
+    addBlocker(report, {
+      category: 'run-start',
+      code: managedStart.code,
+      runKey: spec.runKey,
+      message: 'managed initiator start receipt does not match the configured participant binding',
+    });
+    return { run: null, receipt: started.receipt };
+  }
   runState.resultView = {
     mode: spec.constraints.returnTo,
     runId,
@@ -2245,27 +2556,7 @@ const executeAcceptanceRun = async (context, report, spec) => {
     localRecord: path.join('.relay', 'collab', runId),
   };
 
-  await sendAssignments(context, report, spec, runId);
-  if (spec.dialogueDirections.length > 0) {
-    await runDialogueDirections(context, report, context.specs, spec.runKey, runId);
-  }
-
-  const planRequest = {
-    action: 'plan',
-    runId,
-    expectedPlanRevision: 0,
-    participants: spec.constraints.participants,
-    nodes: spec.nodes,
-    requestId: `${spec.runKey.toLowerCase()}-plan-${randomUUID()}`,
-  };
-  let cancelPlanSettled = false;
-  let cancelPlanResult = null;
-  const planPromise = callCollab(context, report, {
-    brokerId: INITIATOR_BROKERS[spec.initiator],
-    request: planRequest,
-    timeoutMs: context.args.planTimeoutMs,
-  });
-  const monitored = await monitorRun(context, report, spec, runId, planPromise);
+  const monitored = await monitorRun(context, report, spec, runId);
   const run = monitored.run;
   if (!run) {
     runState.status = 'failed';
@@ -2279,7 +2570,14 @@ const executeAcceptanceRun = async (context, report, spec) => {
   }
   const finalSnapshot = await updateRunFromStatus(context, report, spec, run, monitored.receipt);
   runState.finishedAt = new Date().toISOString();
-  if (run.status !== 'completed') {
+  const authoritativeConfirmation = finalSnapshot.turns.find((turn) => (
+    turn.purpose === 'initiator'
+    && turn.initiatorAction?.action === 'confirm'
+    && turn.initiatorReceipt?.status === 'completed'
+    && isObject(turn.initiatorReceipt?.details?.finalize)
+  ));
+  const concluded = run.status === 'completed' || Boolean(authoritativeConfirmation);
+  if (!concluded) {
     addBlocker(report, {
       category: 'run',
       code: `run_${run.status || 'unknown'}`,
@@ -2291,7 +2589,7 @@ const executeAcceptanceRun = async (context, report, spec) => {
     item.candidateId === finalSnapshot.currentCandidateId
   ))?.evidenceDigest || null;
   finalSnapshot.runId = runId;
-  if (run.status === 'completed') {
+  if (concluded) {
     const inbox = await readInitiatorResults(context, report, spec, runId);
     const resultMessages = inbox.messages.filter((message) => (
       message?.kind === 'result'
@@ -2303,6 +2601,13 @@ const executeAcceptanceRun = async (context, report, spec) => {
       status: inbox.status,
       messageIds: resultMessages.map((message) => message.messageId).filter(Boolean),
       resultMessageCount: resultMessages.length,
+      messages: resultMessages.map((message) => ({
+        messageId: message.messageId || null,
+        seq: message.seq ?? null,
+        resultId: message.resultId || message.result?.resultId || null,
+        processedByTurn: message.processedByTurn || null,
+        processedAt: message.processedAt || null,
+      })),
     };
     const inboxEvidence = await writeEvidence(context, report, {
       id: `${spec.runKey.toLowerCase()}-initiator-inbox`,
@@ -2353,30 +2658,22 @@ const runPermissionProbe = async (context, report, spec) => {
     });
     return;
   }
-  report.permissions.probe.runId = runId;
-  await sendAssignments(context, report, spec, runId);
-  let planSettled = false;
-  let planResult = null;
-  const planPromise = callCollab(context, report, {
-    brokerId: INITIATOR_BROKERS[spec.initiator],
-    request: {
-      action: 'plan',
-      runId,
-      expectedPlanRevision: 0,
-      participants: spec.constraints.participants,
-      nodes: spec.nodes,
-      requestId: `p1-plan-${randomUUID()}`,
-    },
-    timeoutMs: context.args.planTimeoutMs,
-  }).then((value) => {
-    planSettled = true;
-    planResult = value;
-    return value;
-  }, () => {
-    planSettled = true;
-    planResult = { receipt: null };
-    return planResult;
+  const managedStart = auditManagedStartReceipt(started.receipt, {
+    initiator: spec.initiator,
+    managedParticipantId: PARTICIPANTS[spec.initiator].participantId,
   });
+  report.permissions.probe.managedStart = managedStart;
+  if (managedStart.status !== 'verified') {
+    report.permissions.probe.status = 'blocked';
+    addBlocker(report, {
+      category: 'permission',
+      code: managedStart.code,
+      runKey: 'P1',
+      message: 'permission probe did not start through the managed initiator',
+    });
+    return;
+  }
+  report.permissions.probe.runId = runId;
 
   const deadline = Date.now() + context.args.cancelTimeoutMs;
   let latestRun = null;
@@ -2391,34 +2688,11 @@ const runPermissionProbe = async (context, report, spec) => {
     latestReceipt = status.receipt;
     latestRun = findRunObject(status.receipt);
     if (latestRun) await handleApprovals(context, report, latestRun, 'P1');
-    const allowObserved = ['codex', 'kimi', 'claude'].every((harness) => (
-      report.permissions.allow.some((item) => (
-        item.status === 'completed'
-        && item.adapterId === PARTICIPANTS[harness].adapterId
-      ))
-    ));
-    const denyObserved = ['codex', 'kimi', 'claude'].every((harness) => (
-      report.permissions.deny.some((item) => (
-        item.status === 'completed'
-        && item.adapterId === PARTICIPANTS[harness].adapterId
-      ))
-    ));
-    const planFailedWithoutTurns = (
-      planSettled
-      && (
-        !planResult?.receipt
-        || ['rejected', 'unavailable'].includes(planResult?.receipt?.status)
-      )
-      && !(latestRun?.turns || []).some((turn) => (
-        ['active', 'waiting', 'permission_required'].includes(turn.status)
-      ))
-    );
+    const permissionAudit = auditPermissionEvidence(report);
     if (
-      (allowObserved && denyObserved)
-      || planFailedWithoutTurns
+      permissionAudit.status === 'verified'
       || (
-        planSettled
-        && latestRun
+        latestRun
         && ['completed', 'blocked', 'failed', 'cancelled'].includes(latestRun.status)
         && collectApprovals(latestRun).length === 0
       )
@@ -2438,7 +2712,6 @@ const runPermissionProbe = async (context, report, spec) => {
       },
     });
   }
-  await planPromise.catch(() => null);
   const finalStatus = await callStatus(
     context,
     report,
@@ -2448,38 +2721,20 @@ const runPermissionProbe = async (context, report, spec) => {
   latestReceipt = finalStatus.receipt || latestReceipt;
   latestRun = findRunObject(latestReceipt) || latestRun;
   const snapshot = latestRun ? derivedRunSnapshot(latestRun) : null;
+  const permissionAudit = auditPermissionEvidence(report);
   const evidence = await writeEvidence(context, report, {
     id: 'p1-permission-probe',
     kind: 'permission-probe',
     runKey: 'P1',
     payload: {
       run: snapshot,
-      allowObserved: ['codex', 'kimi', 'claude'].every((harness) => (
-        report.permissions.allow.some((item) => (
-          item.status === 'completed'
-          && item.adapterId === PARTICIPANTS[harness].adapterId
-        ))
-      )),
-      denyObserved: ['codex', 'kimi', 'claude'].every((harness) => (
-        report.permissions.deny.some((item) => (
-          item.status === 'completed'
-          && item.adapterId === PARTICIPANTS[harness].adapterId
-        ))
-      )),
+      audit: permissionAudit,
     },
   });
   report.permissions.probe.evidence.push(evidence.id);
   report.permissions.evidence.push(evidence.id);
-  report.permissions.probe.status = (['codex', 'kimi', 'claude'].every((harness) => (
-    report.permissions.allow.some((item) => (
-      item.status === 'completed'
-      && item.adapterId === PARTICIPANTS[harness].adapterId
-    ))
-    && report.permissions.deny.some((item) => (
-      item.status === 'completed'
-      && item.adapterId === PARTICIPANTS[harness].adapterId
-    ))
-  ))) ? 'verified' : 'unverified';
+  report.permissions.audit = permissionAudit;
+  report.permissions.probe.status = permissionAudit.status;
   if (report.permissions.probe.status !== 'verified') {
     addBlocker(report, {
       category: 'permission',
@@ -2512,41 +2767,27 @@ const runCancellationProbe = async (context, report, spec) => {
     });
     return;
   }
+  const managedStart = auditManagedStartReceipt(started.receipt, {
+    initiator: spec.initiator,
+    managedParticipantId: PARTICIPANTS[spec.initiator].participantId,
+  });
+  report.cancel.managedStart = managedStart;
+  if (managedStart.status !== 'verified') {
+    report.cancel.status = 'blocked';
+    addBlocker(report, {
+      category: 'cancel',
+      code: managedStart.code,
+      runKey: 'C1',
+      message: 'cancellation probe did not start through the managed initiator',
+    });
+    return;
+  }
   report.cancel.runId = runId;
-  await sendMessage(context, report, {
-    brokerId: INITIATOR_BROKERS[spec.initiator],
-    runId,
-    to: PARTICIPANTS.codex.participantId,
-    body: [
-      'This is the Relay cancellation acceptance probe.',
-      'Do not write files. Continue a bounded read-only analysis until stopped.',
-      'Return outcome=propose only if the cancellation does not arrive.',
-    ].join('\n'),
-    requestId: `c1-assignment-${randomUUID()}`,
-  });
-  const planPromise = callCollab(context, report, {
-    brokerId: INITIATOR_BROKERS[spec.initiator],
-    request: {
-      action: 'plan',
-      runId,
-      expectedPlanRevision: 0,
-      participants: spec.constraints.participants,
-      nodes: spec.nodes,
-      requestId: `c1-plan-${randomUUID()}`,
-    },
-    timeoutMs: context.args.planTimeoutMs,
-  }).then((value) => {
-    cancelPlanSettled = true;
-    cancelPlanResult = value;
-    return value;
-  }, () => {
-    cancelPlanSettled = true;
-    cancelPlanResult = { receipt: null };
-    return cancelPlanResult;
-  });
 
   const deadline = Date.now() + context.args.cancelTimeoutMs;
   let sawActiveTurn = false;
+  let activeTurnId = null;
+  let activeOfficialTurnRef = null;
   while (Date.now() < deadline && !sawActiveTurn) {
     const status = await callStatus(
       context,
@@ -2555,16 +2796,18 @@ const runCancellationProbe = async (context, report, spec) => {
       runId,
     );
     const run = findRunObject(status.receipt);
-    sawActiveTurn = (run?.turns || []).some((turn) => turn.status === 'active');
+    const activeTurn = (run?.turns || []).find((turn) => (
+      turn.status === 'active'
+      && turn.purpose !== 'initiator'
+      && (turn.callRef || turn.adapterEvidence?.turn?.callRef)
+    ));
+    sawActiveTurn = Boolean(activeTurn);
+    activeTurnId = activeTurn?.turnId || null;
+    activeOfficialTurnRef =
+      activeTurn?.callRef
+      || activeTurn?.adapterEvidence?.turn?.callRef
+      || null;
     if (run) await handleApprovals(context, report, run, 'C1');
-    if (
-      !sawActiveTurn
-      && cancelPlanSettled
-      && (
-        !cancelPlanResult?.receipt
-        || ['rejected', 'unavailable'].includes(cancelPlanResult?.receipt?.status)
-      )
-    ) break;
     if (!sawActiveTurn) await sleep(1_000);
   }
 
@@ -2576,7 +2819,6 @@ const runCancellationProbe = async (context, report, spec) => {
       requestId: `c1-cancel-${randomUUID()}`,
     },
   });
-  await planPromise.catch(() => null);
   const status = await callStatus(
     context,
     report,
@@ -2594,21 +2836,19 @@ const runCancellationProbe = async (context, report, spec) => {
     });
     report.cancel.evidence.push(evidence.id);
   }
-  const terminatedTurns = (snapshot?.turns || []).filter((turn) => (
-    ['cancelled', 'terminated', 'failed'].includes(turn.status)
+  const terminatedTurn = (snapshot?.turns || []).find((turn) => (
+    turn.turnId === activeTurnId
+    && ['cancelled', 'terminated', 'failed'].includes(turn.status)
   ));
   report.cancel.terminalObserved = ['cancelled', 'failed'].includes(run?.status);
-  report.cancel.status = (
-    cancelled.receipt?.status === 'completed'
-    && sawActiveTurn
-    && report.cancel.terminalObserved
-    && terminatedTurns.length > 0
-  ) ? 'verified' : 'failed';
-  report.cancel.terminationEvidence = terminatedTurns.map((turn) => ({
-    turnId: turn.turnId,
-    status: turn.status,
-    finishedAt: turn.finishedAt,
-  }));
+  report.cancel.receiptStatus = cancelled.receipt?.status || 'unavailable';
+  report.cancel.activeTurnId = activeTurnId;
+  report.cancel.activeOfficialTurnRef = activeOfficialTurnRef;
+  report.cancel.sawActiveTurn = sawActiveTurn;
+  report.cancel.terminationEvidence = terminatedTurn?.terminationEvidence || null;
+  const cancellationAudit = auditCancellationEvidence(report);
+  report.cancel.audit = cancellationAudit;
+  report.cancel.status = cancellationAudit.status;
   if (report.cancel.status !== 'verified') {
     addBlocker(report, {
       category: 'cancel',
@@ -2619,7 +2859,7 @@ const runCancellationProbe = async (context, report, spec) => {
   }
 };
 
-const verifyLateResultRejection = async (context, report, specs) => {
+const verifyLateResultRejection = async (context, report) => {
   const e2 = report.runs.E2.latestSnapshot;
   if (!e2) {
     addBlocker(report, {
@@ -2630,41 +2870,19 @@ const verifyLateResultRejection = async (context, report, specs) => {
     });
     return;
   }
-  const turn = (e2.turns || []).find((item) => (
-    ['codex-participant', 'claude-participant'].includes(item.participantId)
-    && item.status === 'completed'
-  ));
-  if (!turn) {
-    addBlocker(report, {
-      category: 'late-result',
-      code: 'completed_worker_turn_missing',
-      runKey: 'E2',
-      message: 'no completed worker turn was available for a stale-report probe',
-    });
-    return;
-  }
-  const brokerId = brokerForRecipient(turn.participantId);
-  const late = await callCollab(context, report, {
-    brokerId,
-    request: {
-      action: 'report',
-      runId: e2.runId,
-      nodeId: turn.nodeId,
-      attempt: turn.attempt,
-      turnId: turn.turnId,
-      outcome: 'propose',
-      requestId: `e2-late-result-${randomUUID()}`,
-    },
-  });
-  const rejected = late.receipt?.status === 'rejected'
-    && late.receipt?.code === 'stale_turn';
+  const rejection = e2.lateResultRejection;
+  const rejected =
+    rejection?.status === 'rejected'
+    && rejection?.code === 'stale_turn'
+    && typeof rejection?.evidenceRef === 'string'
+    && rejection.evidenceRef.trim() !== '';
   report.runs.E2.lateResult = {
     rejected,
-    status: late.receipt?.status || 'unavailable',
-    code: late.receipt?.code || null,
-    nodeId: turn.nodeId,
-    turnId: turn.turnId,
-    attempt: turn.attempt,
+    status: rejection?.status || 'unavailable',
+    code: rejection?.code || null,
+    nodeId: rejection?.nodeId || null,
+    turnId: rejection?.turnId || null,
+    attempt: rejection?.attempt ?? null,
   };
   const evidence = await writeEvidence(context, report, {
     id: 'e2-late-result',
@@ -2672,11 +2890,12 @@ const verifyLateResultRejection = async (context, report, specs) => {
     runKey: 'E2',
     payload: {
       rejected,
-      status: late.receipt?.status || 'unavailable',
-      code: late.receipt?.code || null,
-      nodeId: turn.nodeId,
-      turnId: turn.turnId,
-      attempt: turn.attempt,
+      status: rejection?.status || 'unavailable',
+      code: rejection?.code || null,
+      nodeId: rejection?.nodeId || null,
+      turnId: rejection?.turnId || null,
+      attempt: rejection?.attempt ?? null,
+      rejection: rejection || null,
     },
   });
   pushUnique(report.runs.E2.evidence, evidence.id);
@@ -2685,9 +2904,450 @@ const verifyLateResultRejection = async (context, report, specs) => {
       category: 'late-result',
       code: 'late_result_not_rejected',
       runKey: 'E2',
-      message: `late report returned ${late.receipt?.status || 'unavailable'}/${late.receipt?.code || 'no-code'}`,
+      message: 'run status did not expose an authoritative stale report rejection',
     });
   }
+};
+
+const auditMessageConsumption = (snapshot, { messageId, recipient }) => {
+  if (!isObject(snapshot) || !Array.isArray(snapshot.messages) || !Array.isArray(snapshot.turns)) {
+    return {
+      status: 'blocked',
+      code: 'authoritative_snapshot_missing',
+      messageId,
+      recipient,
+    };
+  }
+  const message = snapshot.messages.find((item) => item?.messageId === messageId);
+  if (!message) {
+    return {
+      status: 'blocked',
+      code: 'authoritative_message_missing',
+      messageId,
+      recipient,
+    };
+  }
+  if (message.recipient !== recipient) {
+    return {
+      status: 'blocked',
+      code: 'authoritative_message_recipient_mismatch',
+      messageId,
+      recipient,
+      observedRecipient: message.recipient || null,
+    };
+  }
+  if (typeof message.processedByTurn !== 'string' || !message.processedByTurn) {
+    return {
+      status: 'blocked',
+      code: 'authoritative_processed_by_turn_missing',
+      messageId,
+      recipient,
+    };
+  }
+  const turn = snapshot.turns.find((item) => (
+    item?.turnId === message.processedByTurn
+  ));
+  if (!turn) {
+    return {
+      status: 'blocked',
+      code: 'authoritative_turn_missing',
+      messageId,
+      recipient,
+      processedByTurn: message.processedByTurn,
+    };
+  }
+  if (turn.status !== 'completed') {
+    return {
+      status: 'blocked',
+      code: 'authoritative_turn_incomplete',
+      messageId,
+      recipient,
+      turnId: turn.turnId,
+      observedStatus: turn.status || null,
+    };
+  }
+  const identityMatches =
+    turn.participantId === recipient
+    || turn.actor?.id === recipient
+    || turn.identity?.id === recipient;
+  if (!identityMatches) {
+    return {
+      status: 'blocked',
+      code: 'authoritative_turn_identity_mismatch',
+      messageId,
+      recipient,
+      turnId: turn.turnId,
+    };
+  }
+  if (!Array.isArray(turn.inputSnapshot?.messageIds)
+    || !turn.inputSnapshot.messageIds.includes(messageId)) {
+    return {
+      status: 'blocked',
+      code: 'authoritative_input_snapshot_missing',
+      messageId,
+      recipient,
+      turnId: turn.turnId,
+    };
+  }
+  const officialTurnRef =
+    turn.officialTurnRef
+    || turn.providerTurnId
+    || turn.callRef
+    || null;
+  if (!officialTurnRef) {
+    return {
+      status: 'blocked',
+      code: 'authoritative_official_turn_missing',
+      messageId,
+      recipient,
+      turnId: turn.turnId,
+    };
+  }
+  const activeOutput = isObject(turn.activeOutput)
+    ? turn.activeOutput
+    : isObject(turn.adapterEvidence)
+      ? turn.adapterEvidence
+      : null;
+  if (!activeOutput) {
+    return {
+      status: 'blocked',
+      code: 'authoritative_active_output_missing',
+      messageId,
+      recipient,
+      turnId: turn.turnId,
+    };
+  }
+  return {
+    status: 'verified',
+    code: null,
+    messageId,
+    recipient,
+    turnId: turn.turnId,
+    officialTurnRef,
+    inputSnapshot: jsonClone(turn.inputSnapshot),
+    activeOutput: jsonClone(activeOutput),
+  };
+};
+
+const auditLogicalMessages = (report, key, entries) => {
+  const expected = 6;
+  if (entries.length !== expected) {
+    return {
+      status: 'blocked',
+      code: `expected_six_${key}`,
+      expected,
+      observed: entries.length,
+      results: [],
+    };
+  }
+  const identities = new Set();
+  const results = entries.map((entry) => {
+    identities.add(`${entry.runKey}:${entry.from}->${entry.to}`);
+    const snapshot = report.runs?.[entry.runKey]?.latestSnapshot;
+    const messageId = entry.messageId || null;
+    const audit = messageId
+      ? auditMessageConsumption(snapshot, {
+          messageId,
+          recipient: entry.to,
+        })
+      : {
+          status: 'blocked',
+          code: `${key}_message_missing`,
+          messageId: null,
+          recipient: entry.to,
+        };
+    return {
+      id: entry.id,
+      runKey: entry.runKey,
+      from: entry.from,
+      to: entry.to,
+      messageId,
+      ...audit,
+    };
+  });
+  const unique = identities.size === expected;
+  return {
+    status: unique && results.every((result) => result.status === 'verified')
+      ? 'verified'
+      : 'blocked',
+    code: unique ? null : `${key}_not_unique`,
+    expected,
+    observed: entries.length,
+    unique,
+    results,
+  };
+};
+
+const auditDispatchEdges = (report) =>
+  auditLogicalMessages(report, 'dispatch_edges', report.dispatchEdges || []);
+
+const auditDialogueDirections = (report) =>
+  auditLogicalMessages(report, 'dialogue_directions', report.dialogueDirections || []);
+
+const auditManagedStartReceipt = (receipt, { initiator, managedParticipantId }) => {
+  const returnTo = receipt?.details?.returnTo;
+  const managed =
+    receipt?.status === 'accepted'
+    && typeof receipt?.details?.runId === 'string'
+    && typeof managedParticipantId === 'string'
+    && managedParticipantId.trim() !== ''
+    && returnTo?.kind === 'managed'
+    && returnTo.recipient === INITIATOR_BROKERS[initiator]
+    && returnTo.adapterId === PARTICIPANTS[initiator].adapterId;
+  return {
+    status: managed ? 'verified' : 'blocked',
+    code: managed ? null : 'managed_start_receipt_mismatch',
+    initiator,
+    managedParticipantId: managedParticipantId || null,
+    returnTo: isObject(returnTo) ? jsonClone(returnTo) : null,
+  };
+};
+
+const auditManagedInitiator = (report, runKey) => {
+  const runState = report.runs?.[runKey];
+  const snapshot = runState?.latestSnapshot;
+  const expectedMessages = runKey === 'E2' ? 2 : 1;
+  const inboxMessages = Array.isArray(runState?.initiatorInbox?.messages)
+    ? runState.initiatorInbox.messages
+    : [];
+  const resultMessages = inboxMessages.filter((message) => (
+    typeof message?.messageId === 'string'
+    && message.messageId.trim() !== ''
+  ));
+  if (resultMessages.length < expectedMessages) {
+    return {
+      status: 'blocked',
+      code: 'managed_initiator_result_messages_missing',
+      runKey,
+      expectedMessages,
+      observedMessages: resultMessages.length,
+    };
+  }
+  if (!snapshot || !Array.isArray(snapshot.turns) || !Array.isArray(snapshot.messages)) {
+    return {
+      status: 'blocked',
+      code: 'managed_initiator_status_projection_missing',
+      runKey,
+    };
+  }
+  const managed = snapshot.managedInitiator;
+  if (
+    !isObject(managed)
+    || !isObject(managed.participant)
+    || !isObject(managed.node)
+    || typeof managed.participant.participantId !== 'string'
+    || managed.participant.participantId.trim() === ''
+    || typeof managed.node.nodeId !== 'string'
+    || managed.node.nodeId.trim() === ''
+  ) {
+    return {
+      status: 'blocked',
+      code: 'managed_initiator_binding_missing',
+      runKey,
+    };
+  }
+  if ((snapshot.nodes || []).some((node) => node.nodeId === managed.node.nodeId)) {
+    return {
+      status: 'blocked',
+      code: 'managed_initiator_control_node_public',
+      runKey,
+      controlNodeId: managed.node.nodeId,
+    };
+  }
+  const initiatorTurns = snapshot.turns.filter((turn) => (
+    turn?.purpose === 'initiator'
+    && turn.participantId === managed.participant.participantId
+  ));
+  if (initiatorTurns.length === 0) {
+    return {
+      status: 'blocked',
+      code: 'managed_initiator_turn_missing',
+      runKey,
+    };
+  }
+
+  const matchedTurns = [];
+  const problems = [];
+  for (const resultMessage of resultMessages) {
+    const message = snapshot.messages.find((item) => (
+      item?.messageId === resultMessage.messageId
+    ));
+    if (!message) {
+      problems.push(`status omitted result message ${resultMessage.messageId}`);
+      continue;
+    }
+    if (
+      message.recipient !== snapshot.initiatorId
+      && message.recipient !== runState.runId
+    ) {
+      problems.push(`result message ${message.messageId} has the wrong recipient`);
+    }
+    if (typeof message.processedByTurn !== 'string' || !message.processedByTurn) {
+      problems.push(`result message ${message.messageId} was never processed by an initiator turn`);
+      continue;
+    }
+    const turn = snapshot.turns.find((item) => (
+      item?.turnId === message.processedByTurn
+    ));
+    if (!turn) {
+      problems.push(`processedByTurn ${message.processedByTurn} has no authoritative turn`);
+      continue;
+    }
+    const identityIsInitiator =
+      turn.participantId === managed.participant.participantId
+      && turn.purpose === 'initiator';
+    if (!identityIsInitiator) {
+      problems.push(`turn ${turn.turnId} is not bound to the verified initiator`);
+    }
+    if (turn.status !== 'completed') {
+      problems.push(`initiator turn ${turn.turnId} is not completed`);
+    }
+    const officialTurnRef =
+      turn.officialTurnRef
+      || turn.providerTurnId
+      || turn.callRef
+      || null;
+    if (!officialTurnRef) {
+      problems.push(`initiator turn ${turn.turnId} has no official provider turn reference`);
+    }
+    if (!isObject(turn.inputSnapshot)
+      || !Array.isArray(turn.inputSnapshot.messageIds)
+      || !turn.inputSnapshot.messageIds.includes(message.messageId)) {
+      problems.push(`initiator turn ${turn.turnId} did not snapshot message ${message.messageId}`);
+    }
+    if (!isObject(turn.adapterEvidence)) {
+      problems.push(`initiator turn ${turn.turnId} has no active provider output evidence`);
+    }
+    const sessionEvidence =
+      turn.sessionBinding?.officialRef
+      || turn.adapterEvidence?.sessionRef
+      || turn.adapterEvidence?.session
+      || null;
+    if (!sessionEvidence) {
+      problems.push(`initiator turn ${turn.turnId} has no official session evidence`);
+    }
+    matchedTurns.push({
+      turnId: turn.turnId,
+      messageId: message.messageId,
+      officialTurnRef,
+      inputSnapshot: turn.inputSnapshot,
+      adapterEvidence: turn.adapterEvidence,
+      initiatorAction: turn.initiatorAction || null,
+      initiatorReceipt: turn.initiatorReceipt || null,
+      sessionEvidence,
+    });
+  }
+  return {
+    status: problems.length === 0 ? 'verified' : 'blocked',
+    code: problems.length === 0 ? null : 'managed_initiator_authority_missing',
+    runKey,
+    expectedMessages,
+    observedMessages: resultMessages.length,
+    matchedTurns,
+    problems,
+  };
+};
+
+const auditPermissionEvidence = (report) => {
+  const results = [];
+  for (const harness of ['codex', 'kimi', 'claude']) {
+    for (const decision of ['allow', 'deny']) {
+      const records = report.permissions?.[decision] || [];
+      const record = records.find((item) => (
+        item.adapterId === PARTICIPANTS[harness].adapterId
+      ));
+      if (!record) {
+        results.push({
+          harness,
+          decision,
+          status: 'blocked',
+          code: 'permission_record_missing',
+        });
+        continue;
+      }
+      const requestEvidence = record.requestEvidence;
+      const requestBound =
+        isObject(requestEvidence)
+        && typeof (
+          requestEvidence.requestId
+          || requestEvidence.officialRequestId
+          || requestEvidence.evidenceRef
+        ) === 'string'
+        && typeof requestEvidence.actionDigest === 'string'
+        && requestEvidence.actionDigest.trim() !== '';
+      const authorizeCompleted =
+        record.authorizeStatus === 'completed'
+        && record.decision === decision;
+      const snapshot = report.runs?.[record.runKey]?.latestSnapshot;
+      const turn = snapshot?.turns?.find((item) => item.turnId === record.turnId);
+      const expectedTurnStatus = decision === 'allow' ? 'completed' : 'denied';
+      const turnBound =
+        isObject(turn)
+        && turn.status === expectedTurnStatus
+        && turn.permissionDecision === decision
+        && isObject(turn.permissionEvidence)
+        && typeof turn.permissionEvidence.actionDigest === 'string'
+        && (
+          Boolean(turn.officialTurnRef || turn.providerTurnId || turn.callRef)
+        )
+        && (
+          decision !== 'allow' || isObject(turn.activeOutput)
+        );
+      const problems = [];
+      if (!requestBound) problems.push('official permission request evidence is missing');
+      if (!authorizeCompleted) problems.push('authorize receipt is not completed for the exact decision');
+      if (!turnBound) problems.push('run status does not show the official permission continuation');
+      results.push({
+        harness,
+        decision,
+        status: problems.length === 0 ? 'verified' : 'blocked',
+        code: problems.length === 0 ? null : 'permission_authority_mismatch',
+        approvalId: record.approvalId || null,
+        turnId: record.turnId || null,
+        problems,
+      });
+    }
+  }
+  return {
+    status: results.length === 6 && results.every((item) => item.status === 'verified')
+      ? 'verified'
+      : 'blocked',
+    expected: 6,
+    observed: results.length,
+    results,
+  };
+};
+
+const auditCancellationEvidence = (report) => {
+  const cancel = report.cancel;
+  const termination = cancel?.terminationEvidence;
+  const terminationRef =
+    termination?.officialTurnRef
+    || termination?.callRef
+    || termination?.turnId
+    || null;
+  const terminationVerified = (
+    cancel?.status === 'verified'
+    && cancel.sawActiveTurn === true
+    && typeof cancel.runId === 'string'
+    && cancel.runId.trim() !== ''
+    && cancel.receiptStatus === 'completed'
+    && cancel.terminalObserved === true
+    && typeof cancel.activeTurnId === 'string'
+    && typeof cancel.activeOfficialTurnRef === 'string'
+    && isObject(termination)
+    && ['terminated', 'isolated'].includes(termination.status)
+    && typeof termination.evidenceRef === 'string'
+    && termination.evidenceRef.trim() !== ''
+    && terminationRef === cancel.activeOfficialTurnRef
+  );
+  return {
+    status: terminationVerified ? 'verified' : 'blocked',
+    code: terminationVerified ? null : 'cancellation_termination_evidence_missing',
+    runId: cancel?.runId || null,
+    activeTurnId: cancel?.activeTurnId || null,
+    termination,
+  };
 };
 
 const maximumOverlap = (intervals) => {
@@ -2711,7 +3371,102 @@ const maximumOverlap = (intervals) => {
   return maximum;
 };
 
+const auditReportEvidence = async (report) => {
+  const criteria = report.acceptance?.required || {};
+  const missingCriterionEvidence = Object.entries(criteria)
+    .filter(([key, criterion]) => (
+      key !== 'evidenceIntegrity'
+      && criterion.status === 'verified'
+      && (!Array.isArray(criterion.evidence) || criterion.evidence.length === 0)
+    ))
+    .map(([key]) => key);
+  const entries = Array.isArray(report.evidenceIndex) ? report.evidenceIndex : [];
+  const ids = entries.map((entry) => entry?.id).filter(Boolean);
+  const duplicateIds = [...new Set(
+    ids.filter((id, index) => ids.indexOf(id) !== index),
+  )];
+  const referencedIds = [...new Set(
+    Object.values(criteria).flatMap((criterion) => criterion.evidence || []),
+  )];
+  const missingReferences = referencedIds.filter((id) => !ids.includes(id));
+  const problems = [];
+  const sessionRoot = typeof report.sessionRoot === 'string'
+    ? path.resolve(report.sessionRoot)
+    : null;
+  const evidenceRoot = sessionRoot ? path.join(sessionRoot, 'evidence') : null;
+
+  for (const entry of entries) {
+    if (
+      typeof entry?.id !== 'string'
+      || entry.id.trim() === ''
+      || typeof entry.path !== 'string'
+      || entry.path.trim() === ''
+      || path.isAbsolute(entry.path)
+      || !/^[a-f0-9]{64}$/i.test(String(entry.sha256 || ''))
+      || !sessionRoot
+    ) {
+      problems.push(`invalid evidence index entry: ${entry?.id || '(missing id)'}`);
+      continue;
+    }
+    const target = path.resolve(sessionRoot, entry.path);
+    if (!evidenceRoot || !isInside(evidenceRoot, target)) {
+      problems.push(`evidence path escapes the evidence root: ${entry.id}`);
+      continue;
+    }
+    try {
+      const [info, canonicalTarget] = await Promise.all([
+        stat(target),
+        realpath(target),
+      ]);
+      if (!info.isFile() || !isInside(evidenceRoot, canonicalTarget)) {
+        problems.push(`evidence is not an isolated regular file: ${entry.id}`);
+        continue;
+      }
+      if ((info.mode & 0o077) !== 0) {
+        problems.push(`evidence is not private: ${entry.id}`);
+      }
+      const raw = await readFile(canonicalTarget, 'utf8');
+      if (sha256(raw) !== entry.sha256) {
+        problems.push(`evidence digest mismatch: ${entry.id}`);
+      }
+    } catch (error) {
+      problems.push(`evidence is unreadable: ${entry.id}: ${safeMessage(error?.message || error)}`);
+    }
+  }
+
+  const verified =
+    report.readiness?.status === 'ready'
+    && report.readiness?.preflightProviderExecutionsStarted === false
+    && (report.blockers || []).length === 0
+    && entries.length > 0
+    && duplicateIds.length === 0
+    && missingCriterionEvidence.length === 0
+    && missingReferences.length === 0
+    && problems.length === 0;
+  return {
+    status: verified ? 'verified' : 'blocked',
+    code: verified ? null : 'evidence_integrity_failed',
+    entryCount: entries.length,
+    duplicateIds,
+    missingCriterionEvidence,
+    missingReferences,
+    problems,
+  };
+};
+
 const finalizeAcceptance = async (report) => {
+  setCriterion(
+    report,
+    'readiness',
+    report.readiness?.status === 'ready'
+      && report.readiness.preflightProviderExecutionsStarted === false
+      && Object.values(report.readiness.stages || {}).every((stage) => (
+        stage.status === 'ready'
+      ))
+      ? 'verified'
+      : 'blocked',
+    [],
+  );
   const offlineAccepted = report.acceptance.offlineGateAccepted === true;
   setCriterion(
     report,
@@ -2721,29 +3476,37 @@ const finalizeAcceptance = async (report) => {
   );
 
   for (const runKey of ['E1', 'E2', 'E3']) {
+    const managedConfirmation = report.acceptance.initiatorConfirmations.some((item) => (
+      item.runKey === runKey
+      && item.status === 'completed'
+      && item.source === 'managed_initiator_control_turn'
+      && isObject(item.finalize)
+    ));
     setCriterion(
       report,
       runKey,
-      report.runs[runKey].status === 'completed' ? 'verified' : 'blocked',
+      report.runs[runKey].status === 'completed' || managedConfirmation
+        ? 'verified'
+        : 'blocked',
       report.runs[runKey].evidence,
     );
   }
 
-  const dispatchVerified = report.dispatchEdges.length === 6
-    && report.dispatchEdges.every((edge) => edge.status === 'accepted');
+  const dispatchAudit = auditDispatchEdges(report);
+  report.dispatchAudit = dispatchAudit;
   setCriterion(
     report,
     'dispatchEdges',
-    dispatchVerified ? 'verified' : 'blocked',
+    dispatchAudit.status,
     report.dispatchEdges.flatMap((edge) => edge.evidence),
   );
 
-  const dialogueVerified = report.dialogueDirections.length === 6
-    && report.dialogueDirections.every((direction) => direction.status === 'delivered');
+  const dialogueAudit = auditDialogueDirections(report);
+  report.dialogueAudit = dialogueAudit;
   setCriterion(
     report,
     'dialogueDirections',
-    dialogueVerified ? 'verified' : 'blocked',
+    dialogueAudit.status,
     report.dialogueDirections.flatMap((direction) => direction.evidence),
   );
 
@@ -2752,6 +3515,8 @@ const finalizeAcceptance = async (report) => {
       turn.startedAt
       && turn.finishedAt
       && turn.status === 'completed'
+      && (turn.officialTurnRef || turn.providerTurnId || turn.callRef)
+      && isObject(turn.activeOutput)
     ))
     .map((turn) => ({
       turnId: turn.turnId,
@@ -2763,7 +3528,7 @@ const finalizeAcceptance = async (report) => {
   report.parallelism.observedMaximum = maximumOverlap(e1Intervals);
   report.parallelism.status = report.parallelism.observedMaximum >= 3
     ? 'verified'
-    : 'unverified';
+    : 'blocked';
   setCriterion(
     report,
     'parallelism',
@@ -2804,6 +3569,10 @@ const finalizeAcceptance = async (report) => {
     const modelState = report.modelEffort[harness];
     modelState.status = modelState.observed
       && modelState.observed.model === modelState.requested.model
+      && typeof modelState.observed.sessionId === 'string'
+      && modelState.observed.sessionId.trim() !== ''
+      && typeof modelState.observed.configurationEvidenceRef === 'string'
+      && modelState.observed.configurationEvidenceRef.trim() !== ''
       && (
         !modelState.requested.effort
         || modelState.observed.effort === modelState.requested.effort
@@ -2889,16 +3658,35 @@ const finalizeAcceptance = async (report) => {
     report.artifacts.integrationArtifacts.flatMap((item) => item.evidence || []),
   );
 
+  const finalizeAudit = auditFinalizeOperations(report);
+  report.finalizeAudit = finalizeAudit;
+  setCriterion(
+    report,
+    'managedFinalize',
+    finalizeAudit.status,
+    report.acceptance.evidence,
+  );
+
+  const finalizeByRun = Object.fromEntries(
+    finalizeAudit.results.map((item) => [item.runKey, item]),
+  );
   for (const runKey of ['E1', 'E3']) {
-    const confirmation = report.acceptance.initiatorConfirmations.find((item) => (
-      item.runKey === runKey && item.status === 'completed'
-    ));
-    const shas = collectShaEvidence(confirmation?.finalize || {});
-    report.artifacts.pairedShas[runKey] = Object.keys(shas).length > 0 ? shas : null;
+    const operation = finalizeByRun[runKey];
+    report.artifacts.pairedShas[runKey] =
+      operation?.status === 'verified'
+        ? {
+            codeSha: operation.codeSha,
+            controlSha: operation.controlSha,
+            treeSha: operation.codeTreeSha,
+            finalizeId: operation.finalizeId,
+          }
+        : null;
   }
   const pairedShaVerified = ['E1', 'E3'].every((runKey) => (
-    report.artifacts.pairedShas[runKey]
-    && Object.keys(report.artifacts.pairedShas[runKey]).length >= 2
+    report.artifacts.pairedShas[runKey]?.codeSha
+    && report.artifacts.pairedShas[runKey]?.controlSha
+    && report.artifacts.pairedShas[runKey]?.treeSha
+    && report.artifacts.pairedShas[runKey]?.finalizeId
     && report.runs[runKey].taskCompleted === true
   ));
   setCriterion(
@@ -2908,20 +3696,16 @@ const finalizeAcceptance = async (report) => {
     report.acceptance.evidence,
   );
 
-  const resultConfirmation = report.acceptance.initiatorConfirmations.find((item) => (
-    item.runKey === 'E2' && item.status === 'completed'
-  ));
+  const resultFinalize = finalizeByRun.E2;
   const resultCandidate = report.artifacts.integrationArtifacts.find((item) => (
     item.runKey === 'E2' && item.source === 'integration_result'
   ));
-  if (resultConfirmation && resultCandidate) {
+  if (resultFinalize?.status === 'verified' && resultCandidate) {
     report.artifacts.resultMaintenanceSummary = {
-      finalizeId:
-        resultConfirmation.finalize?.finalizeId
-        || resultConfirmation.finalize?.details?.finalizeId
-        || null,
+      finalizeId: resultFinalize.finalizeId,
       mode: 'result',
       treeSha: resultCandidate.treeSha || null,
+      controlSha: resultFinalize.controlSha,
       maintenance: true,
       taskCompleted: report.runs.E2.taskCompleted === true,
       evidence: ['e2-confirmation'],
@@ -2933,18 +3717,41 @@ const finalizeAcceptance = async (report) => {
     report.artifacts.resultMaintenanceSummary
       && report.artifacts.resultMaintenanceSummary.treeSha === null
       && report.artifacts.resultMaintenanceSummary.taskCompleted === false
+      && typeof report.artifacts.resultMaintenanceSummary.controlSha === 'string'
+      && report.artifacts.resultMaintenanceSummary.finalizeId
       ? 'verified'
       : 'unverified',
     report.artifacts.resultMaintenanceSummary?.evidence || [],
   );
 
   const resultConsumptionVerified = ['E1', 'E2', 'E3'].every((runKey) => (
-    (report.runs[runKey].initiatorInbox?.resultMessageCount || 0) > 0
-  )) && (report.runs.E2.initiatorInbox?.resultMessageCount || 0) >= 2;
+    auditManagedInitiator(report, runKey).status === 'verified'
+  ));
+  const managedStartsVerified = ['E1', 'E2', 'E3'].every((runKey) => (
+    report.runs[runKey]?.managedStart?.status === 'verified'
+  ));
+  setCriterion(
+    report,
+    'managedStart',
+    managedStartsVerified ? 'verified' : 'blocked',
+    ['e1-status-current', 'e2-status-current', 'e3-status-current'],
+  );
+  report.managedInitiatorAudits = Object.fromEntries(
+    ['E1', 'E2', 'E3'].map((runKey) => [
+      runKey,
+      auditManagedInitiator(report, runKey),
+    ]),
+  );
+  setCriterion(
+    report,
+    'managedInitiator',
+    resultConsumptionVerified ? 'verified' : 'blocked',
+    ['e1-initiator-inbox', 'e2-initiator-inbox', 'e3-initiator-inbox'],
+  );
   setCriterion(
     report,
     'initiatorResultConsumption',
-    resultConsumptionVerified ? 'verified' : 'unverified',
+    resultConsumptionVerified ? 'verified' : 'blocked',
     ['e1-initiator-inbox', 'e2-initiator-inbox', 'e3-initiator-inbox'],
   );
 
@@ -2971,8 +3778,14 @@ const finalizeAcceptance = async (report) => {
     report.acceptance.evidence,
   );
 
-  report.acceptance.passed = Object.values(report.acceptance.required)
-    .every((criterion) => criterion.status === 'verified');
+  const evidenceAudit = await auditReportEvidence(report);
+  report.evidenceAudit = evidenceAudit;
+  setCriterion(report, 'evidenceIntegrity', evidenceAudit.status, []);
+  report.acceptance.passed =
+    evidenceAudit.status === 'verified'
+    && (report.blockers || []).length === 0
+    && Object.values(report.acceptance.required)
+      .every((criterion) => criterion.status === 'verified');
   for (const [criterion, value] of Object.entries(report.acceptance.required)) {
     if (value.status === 'verified') continue;
     addBlocker(report, {
@@ -2982,7 +3795,11 @@ const finalizeAcceptance = async (report) => {
       message: `${criterion} is ${value.status}`,
     });
   }
-  report.status = report.acceptance.passed ? 'passed' : 'failed';
+  report.status = report.acceptance.passed
+    ? 'passed'
+    : report.readiness?.status === 'blocked'
+      ? 'blocked'
+      : 'failed';
 };
 
 const writeReport = async (reportPath, report) => {
@@ -3039,8 +3856,13 @@ const planOutput = (args) => {
       },
     ])),
     requiredReportKeys: REQUIRED_REPORT_KEYS,
+    runnerPublicActions: RUNNER_PUBLIC_ACTIONS,
+    factoryAliases: OFFICIAL_ADAPTER_FACTORY,
+    controllerDependencies: CONTROLLER_DEPENDENCIES,
     safety: {
       usesPublicRelayCollabEntry: true,
+      usesHostPublicParser: 'loadConfiguredCoordinatorOptions',
+      providerExecutionsStarted: false,
       importsAdapterModules: false,
       importsCoordinatorOnlyForShutdown: true,
       secretsRead: false,
@@ -3051,12 +3873,14 @@ const planOutput = (args) => {
 };
 
 const runChildForSelfTest = (args, timeoutMs = 10_000) => new Promise((resolve, reject) => {
+  const env = { ...process.env };
+  delete env.RELAY_COLLAB_OFFLINE_ACCEPTED;
+  delete env.RELAY_COLLAB_OFFLINE_EVIDENCE;
+  delete env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
+  delete env.NODE_TEST_CONTEXT;
   const child = spawn(process.execPath, [SELF, ...args], {
     cwd: ROOT,
-    env: {
-      ...process.env,
-      RELAY_COLLAB_OFFLINE_ACCEPTED: '',
-    },
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stdout = '';
@@ -3087,9 +3911,307 @@ const selfTest = async () => {
   assert.equal(base.dialogueDirections.length, 6);
   assert.equal(new Set(base.dialogueDirections.map((item) => `${item.from}->${item.to}`)).size, 6);
   assert.equal(specs.E1.nodes.filter((item) => item.dependsOn.length === 0).length, 3);
-  assert.equal(parseBooleanFlag('1'), true);
-  assert.equal(parseBooleanFlag('0'), false);
+  assert.equal(runnerActionAllowed('start'), true);
+  assert.equal(runnerActionAllowed('status'), true);
+  assert.equal(runnerActionAllowed('inbox'), true);
+  assert.equal(runnerActionAllowed('authorize'), true);
+  assert.equal(runnerActionAllowed('cancel'), true);
+  assert.equal(runnerActionAllowed('plan'), false);
+  assert.equal(runnerActionAllowed('send'), false);
+  assert.equal(runnerActionAllowed('confirm'), false);
+  const forbiddenReport = createReport({
+    models: parsed.models,
+    offlineAccepted: false,
+  });
+  const forbidden = await callCollab({
+    args: { actionTimeoutMs: 1 },
+  }, forbiddenReport, {
+    brokerId: INITIATOR_BROKERS.codex,
+    request: {
+      action: 'plan',
+      runId: 'must-not-launch',
+    },
+  });
+  assert.equal(forbidden.receipt, null);
+  assert.equal(forbiddenReport.blockers[0]?.code, 'runner_authored_collaboration_action');
+  assert.equal(validateOfflineGateEvidence({
+    schemaVersion: 1,
+    status: 'passed',
+    providerRunsStarted: false,
+    suites: OFFLINE_REQUIRED_SUITES.map((suite) => ({
+      ...suite,
+      status: 'passed',
+    })),
+  }).status, 'verified');
+  assert.equal(validateOfflineGateEvidence({
+    schemaVersion: 1,
+    status: 'passed',
+    providerRunsStarted: false,
+    suites: [],
+  }).status, 'blocked');
   assert.match(sanitizeString('Authorization: Bearer abc.def token=sk-secret-value'), /\[redacted\]/);
+  assert.equal(PARTICIPANTS.claude.adapterId, 'claude-code-permission-host');
+  assert.deepEqual(OFFICIAL_ADAPTER_FACTORY, {
+    codex: 'codex-app-server',
+    kimi: 'kimi-acp',
+    claude: 'claude-permission-host',
+  });
+
+  const absentRoot = path.join(os.tmpdir(), 'relay-e2e-absent-controller-dependencies');
+  const absentReadiness = await inspectControllerReadiness({ repoRoot: absentRoot });
+  assert.equal(absentReadiness.preflightProviderExecutionsStarted, false);
+  assert.equal(absentReadiness.stages.managedInitiator.status, 'blocked');
+  assert.equal(absentReadiness.stages.managedFinalize.status, 'blocked');
+  assert.equal(
+    absentReadiness.stages.managedInitiator.code,
+    'managed_initiator_dependency_missing',
+  );
+  assert.equal(
+    absentReadiness.stages.managedFinalize.code,
+    'managed_finalize_dependency_missing',
+  );
+
+  const synthetic = createReport({
+    models: parsed.models,
+    offlineAccepted: false,
+  });
+  synthetic.runs.E2.initiatorInbox = {
+    status: 'completed',
+    resultMessageCount: 2,
+    messages: [
+      { messageId: 'msg-result-1', processedByTurn: null },
+      { messageId: 'msg-result-2', processedByTurn: null },
+    ],
+  };
+  synthetic.runs.E2.latestSnapshot = {
+    initiatorId: INITIATOR_BROKERS.kimi,
+    managedInitiator: {
+      participant: {
+        participantId: 'control-missing-turn',
+        adapterId: 'kimi-code',
+        adapterBinding: PARTICIPANTS.kimi.participantId,
+        role: 'initiator',
+      },
+      node: {
+        nodeId: 'control-missing-turn',
+        participantId: 'control-missing-turn',
+        role: 'initiator',
+        status: 'waiting',
+      },
+    },
+    nodes: [],
+    turns: [],
+    messages: [],
+  };
+  const syntheticInitiator = auditManagedInitiator(synthetic, 'E2');
+  assert.equal(syntheticInitiator.status, 'blocked');
+  assert.equal(syntheticInitiator.code, 'managed_initiator_turn_missing');
+
+  const observedMessages = createReport({
+    models: parsed.models,
+    offlineAccepted: false,
+  });
+  prepareDispatchEdges(observedMessages, specs);
+  prepareDialogueDirections(observedMessages, specs);
+  observedMessages.runs.E1.latestSnapshot = {
+    messages: [{
+      messageId: 'msg-dispatch-observed',
+      sender: INITIATOR_BROKERS.codex,
+      recipient: PARTICIPANTS.kimi.participantId,
+      processedByTurn: null,
+      seq: 1,
+    }, {
+      messageId: 'msg-dialogue-observed',
+      sender: PARTICIPANTS.codex.participantId,
+      recipient: PARTICIPANTS.kimi.participantId,
+      processedByTurn: null,
+      seq: 2,
+    }],
+  };
+  bindExpectedMessages(observedMessages, specs.E1);
+  assert.equal(
+    observedMessages.dispatchEdges.find((item) => (
+      item.runKey === 'E1' && item.to === PARTICIPANTS.kimi.participantId
+    ))?.messageId,
+    'msg-dispatch-observed',
+  );
+  assert.equal(
+    observedMessages.dialogueDirections.find((item) => (
+      item.runKey === 'E1'
+      && item.from === PARTICIPANTS.codex.participantId
+      && item.to === PARTICIPANTS.kimi.participantId
+    ))?.messageId,
+    'msg-dialogue-observed',
+  );
+
+  const authoritySnapshot = {
+    initiatorId: INITIATOR_BROKERS.codex,
+    messages: [{
+      messageId: 'msg-authority-fixture',
+      recipient: PARTICIPANTS.codex.participantId,
+      processedByTurn: 'turn-authority-fixture',
+    }],
+    turns: [{
+      turnId: 'turn-authority-fixture',
+      participantId: PARTICIPANTS.codex.participantId,
+      status: 'completed',
+      officialTurnRef: 'official-turn-fixture',
+      inputSnapshot: {
+        messageIds: ['msg-authority-fixture'],
+      },
+      activeOutput: {
+        evidenceRef: 'official-output-fixture',
+      },
+    }],
+  };
+  assert.equal(auditMessageConsumption(authoritySnapshot, {
+    messageId: 'msg-authority-fixture',
+    recipient: PARTICIPANTS.codex.participantId,
+  }).status, 'verified');
+  const missingOutput = jsonClone(authoritySnapshot);
+  missingOutput.turns[0].activeOutput = null;
+  assert.equal(auditMessageConsumption(missingOutput, {
+    messageId: 'msg-authority-fixture',
+    recipient: PARTICIPANTS.codex.participantId,
+  }).code, 'authoritative_active_output_missing');
+  assert.equal(auditDispatchEdges(base).status, 'blocked');
+  assert.equal(auditFinalizeOperations(base).status, 'blocked');
+  assert.equal(auditPermissionEvidence(base).status, 'blocked');
+  assert.equal(auditCancellationEvidence(base).status, 'blocked');
+  assert.equal((await auditReportEvidence(base)).status, 'blocked');
+
+  const managedSnapshot = {
+    runId: 'run-managed-fixture',
+    initiatorId: INITIATOR_BROKERS.codex,
+    managedInitiator: {
+      participant: {
+        participantId: 'control-run-managed-fixture',
+        adapterId: 'codex',
+        adapterBinding: PARTICIPANTS.codex.participantId,
+        role: 'initiator',
+      },
+      node: {
+        nodeId: 'control-run-managed-fixture',
+        participantId: 'control-run-managed-fixture',
+        role: 'initiator',
+        status: 'waiting',
+      },
+    },
+    nodes: [{
+      nodeId: 'worker-fixture',
+      participantId: PARTICIPANTS.kimi.participantId,
+    }],
+    messages: [{
+      messageId: 'msg-managed-result',
+      recipient: INITIATOR_BROKERS.codex,
+      processedByTurn: 'turn-control-managed-fixture',
+    }],
+    turns: [{
+      turnId: 'turn-control-managed-fixture',
+      nodeId: 'control-run-managed-fixture',
+      participantId: 'control-run-managed-fixture',
+      purpose: 'initiator',
+      status: 'completed',
+      callRef: 'official-managed-turn-fixture',
+      sessionBinding: {
+        officialRef: 'official-managed-session-fixture',
+      },
+      inputSnapshot: {
+        messageIds: ['msg-managed-result'],
+      },
+      adapterEvidence: {
+        evidenceRef: 'official-managed-output-fixture',
+        result: {
+          body: {
+            action: null,
+            processedMessageIds: ['msg-managed-result'],
+          },
+        },
+      },
+      initiatorAction: null,
+      initiatorReceipt: null,
+    }],
+  };
+  const managedReport = createReport({
+    models: parsed.models,
+    offlineAccepted: false,
+  });
+  managedReport.runs.E1.runId = 'run-managed-fixture';
+  managedReport.runs.E1.latestSnapshot = managedSnapshot;
+  managedReport.runs.E1.initiatorInbox = {
+    status: 'completed',
+    resultMessageCount: 1,
+    messages: [{
+      messageId: 'msg-managed-result',
+      processedByTurn: 'turn-control-managed-fixture',
+    }],
+  };
+  assert.equal(auditManagedInitiator(managedReport, 'E1').status, 'verified');
+  assert.equal(
+    auditManagedStartReceipt({
+      status: 'accepted',
+      details: {
+        runId: 'run-managed-fixture',
+        returnTo: {
+          kind: 'managed',
+          recipient: INITIATOR_BROKERS.codex,
+          adapterId: 'codex',
+        },
+      },
+    }, {
+      initiator: 'codex',
+      managedParticipantId: PARTICIPANTS.codex.participantId,
+    }).status,
+    'verified',
+  );
+  assert.equal(
+    auditManagedStartReceipt({
+      status: 'accepted',
+      details: { returnTo: { kind: 'origin_chat' } },
+    }, {
+      initiator: 'codex',
+      managedParticipantId: PARTICIPANTS.codex.participantId,
+    }).status,
+    'blocked',
+  );
+
+  const hostWorkspace = path.join(os.tmpdir(), 'relay-e2e-host-config-fixture');
+  const hostConfig = buildHostConfig({
+    workspace: hostWorkspace,
+    specs,
+    binaries: {
+      codex: '/fixture/codex',
+      kimi: '/fixture/kimi',
+      claude: '/fixture/claude',
+    },
+    adapterProfiles: {
+      codex: {
+        profile: { version: 'codex-fixture' },
+        permissionProfile: 'acceptance-read-only',
+      },
+      kimi: {
+        profile: { version: 'kimi-fixture' },
+      },
+      claude: {
+        profile: { version: 'claude-fixture' },
+      },
+    },
+  });
+  const claudeInstall = hostConfig.bindings.find((binding) => (
+    binding.id === PARTICIPANTS.claude.brokerId
+  ))?.adapter;
+  assert.equal(claudeInstall.factory, 'claude-permission-host');
+  assert.equal(
+    hostConfig.bindings.find((binding) => binding.id === PARTICIPANTS.claude.brokerId)?.adapterId,
+    'claude-code-permission-host',
+  );
+  assert.equal(
+    hostConfig.bindings.find((binding) => binding.id === INITIATOR_BROKERS.codex)
+      ?.managedParticipantId,
+    PARTICIPANTS.codex.participantId,
+  );
+  assert.deepEqual(claudeInstall.profile, { version: 'claude-fixture' });
+  assert.equal(claudeInstall.workspaceRoot, hostWorkspace);
 
   const missing = await inspectRequiredFiles('/path/that/does/not/exist');
   assert.deepEqual(missing, [...REQUIRED_SOURCE_FILES]);
@@ -3102,6 +4224,30 @@ const selfTest = async () => {
   assert.deepEqual(plan.requiredReportKeys, [...REQUIRED_REPORT_KEYS]);
   assert.equal(plan.safety.importsAdapterModules, false);
   assert.equal(plan.safety.importsCoordinatorOnlyForShutdown, true);
+  assert.deepEqual(plan.factoryAliases, OFFICIAL_ADAPTER_FACTORY);
+  assert.deepEqual(plan.runnerPublicActions, [
+    'start',
+    'status',
+    'inbox',
+    'authorize',
+    'cancel',
+  ]);
+  assert.equal(plan.controllerDependencies.managedInitiator.status, 'required');
+  assert.equal(plan.controllerDependencies.managedFinalize.status, 'required');
+  assert.deepEqual(
+    plan.controllerDependencies.managedInitiator.authoritativeFields,
+    [
+      'start.details.returnTo.kind',
+      'run.managedInitiator.node.nodeId',
+      'turn.purpose',
+      'turn.callRef',
+      'turn.inputSnapshot.messageIds',
+      'turn.adapterEvidence',
+      'turn.initiatorAction',
+      'turn.initiatorReceipt',
+      'message.processedByTurn',
+    ],
+  );
 
   const plannedWithReal = await runChildForSelfTest([
     '--plan',
@@ -3113,6 +4259,20 @@ const selfTest = async () => {
   ]);
   assert.equal(plannedWithReal.code, 0, plannedWithReal.stderr);
   assert.equal(JSON.parse(plannedWithReal.stdout).providerRunsStarted, false);
+  const inertRoot = path.join(
+    os.tmpdir(),
+    `relay-e2e-inert-plan-${randomUUID()}`,
+  );
+  const inertPlan = await runChildForSelfTest([
+    '--plan',
+    '--real',
+    '--acceptance-root',
+    inertRoot,
+    '--report',
+    path.join(inertRoot, 'report.json'),
+  ]);
+  assert.equal(inertPlan.code, 0, inertPlan.stderr);
+  await assert.rejects(access(inertRoot), { code: 'ENOENT' });
 
   const help = await runChildForSelfTest(['--help']);
   assert.equal(help.code, 0);
@@ -3122,6 +4282,43 @@ const selfTest = async () => {
   const invalidReal = await runChildForSelfTest(['--real']);
   assert.equal(invalidReal.code, 2);
   assert.match(invalidReal.stderr, /requires --acceptance-root/);
+
+  const blockedRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-blocked-'));
+  try {
+    const blockedReportPath = path.join(blockedRoot, 'report.json');
+    const blocked = await runChildForSelfTest([
+      '--real',
+      '--acceptance-root',
+      blockedRoot,
+      '--report',
+      blockedReportPath,
+    ], 30_000);
+    assert.equal(blocked.code, 1, blocked.stderr);
+    const blockedReport = JSON.parse(await readFile(blockedReportPath, 'utf8'));
+    assert.equal(blockedReport.status, 'blocked');
+    assert.equal(blockedReport.readiness.preflightProviderExecutionsStarted, false);
+    assert.equal(
+      blockedReport.readiness.stages.managedInitiator.status,
+      'blocked',
+    );
+    assert.equal(
+      blockedReport.readiness.stages.managedFinalize.status,
+      'blocked',
+    );
+    assert.equal(
+      blockedReport.readiness.stages.providerConfig.status,
+      'unverified',
+    );
+    assert.ok(blockedReport.blockers.some((item) => (
+      item.code === 'managed_initiator_dependency_missing'
+    )));
+    assert.ok(blockedReport.blockers.some((item) => (
+      item.code === 'managed_finalize_dependency_missing'
+    )));
+    assert.equal((await stat(blockedReportPath)).mode & 0o077, 0);
+  } finally {
+    await rm(blockedRoot, { recursive: true, force: true });
+  }
 
   console.log(JSON.stringify({
     status: 'passed',
@@ -3135,10 +4332,21 @@ const selfTest = async () => {
 const realAcceptance = async (args, reportPath) => {
   const report = createReport({
     models: args.models,
-    offlineAccepted: parseBooleanFlag(process.env.RELAY_COLLAB_OFFLINE_ACCEPTED),
+    offlineAccepted: false,
   });
   let context = null;
   try {
+    const readiness = await inspectControllerReadiness({ repoRoot: ROOT });
+    report.readiness = readiness;
+    for (const [stageName, stage] of Object.entries(readiness.stages)) {
+      if (stage.status === 'ready') continue;
+      addBlocker(report, {
+        category: 'readiness',
+        code: stage.code || `readiness_${stageName}_${stage.status}`,
+        status: stage.status,
+        message: `${stageName}: ${stage.message || stage.code || stage.status}`,
+      });
+    }
     const missing = await inspectRequiredFiles(ROOT);
     if (missing.length > 0) {
       for (const relativePath of missing) {
@@ -3154,7 +4362,13 @@ const realAcceptance = async (args, reportPath) => {
       }
       setCriterion(report, 'capabilities', 'blocked', []);
       setCriterion(report, 'versions', 'unverified', []);
-      report.status = 'failed';
+      report.status = 'blocked';
+      return report;
+    }
+    if (readiness.status !== 'ready') {
+      setCriterion(report, 'capabilities', 'blocked', []);
+      setCriterion(report, 'versions', 'unverified', []);
+      report.status = 'blocked';
       return report;
     }
 
@@ -3256,7 +4470,7 @@ const realAcceptance = async (args, reportPath) => {
       if (runKey === 'E2') e2 = result;
     }
     await runPermissionProbe(context, report, context.specs.P1);
-    if (e2) await verifyLateResultRejection(context, report, context.specs);
+    if (e2) await verifyLateResultRejection(context, report);
     await runCancellationProbe(context, report, context.specs.C1);
   } catch (error) {
     addBlocker(report, {
