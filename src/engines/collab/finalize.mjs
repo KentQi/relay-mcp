@@ -15,7 +15,11 @@ import {
 } from './store.mjs';
 import { createCollabWorktreeManager } from './worktrees.mjs';
 import { claimLockExpiry, gitRun, parseLockContent } from '../../util.mjs';
-import { relayClaim, relaySessionEnd } from '../session.mjs';
+import {
+  COLLAB_INTERNAL,
+  relayClaim,
+  relaySessionEnd,
+} from '../session.mjs';
 
 const FINALIZE_VERSION = 1;
 const SHA_RE = /^[0-9a-f]{40}$/;
@@ -76,14 +80,18 @@ const candidateOf = (run, candidateId) =>
   || null;
 
 const acceptedResultForNode = (run, nodeId, nodeRevision = null) =>
-  (run.results || []).find((result) => (
-    result.nodeId === nodeId
-    && result.status === 'accepted'
-    && (
-      nodeRevision == null
-      || result.nodeRevision === nodeRevision
-    )
-  )) || null;
+  (run.results || [])
+    .filter((result) => (
+      result.nodeId === nodeId
+      && result.status === 'accepted'
+      && (
+        nodeRevision == null
+        || result.nodeRevision === nodeRevision
+      )
+    ))
+    .sort((left, right) => (
+      String(right.acceptedAt || '').localeCompare(String(left.acceptedAt || ''))
+    ))[0] || null;
 
 const artifactIdsFromResult = (result) => {
   const body = result?.body;
@@ -93,18 +101,6 @@ const artifactIdsFromResult = (result) => {
         fail('invalid_integration_result', 'artifactIds must contain non-empty strings');
       }
       return item;
-    });
-  }
-  if (Array.isArray(body?.artifacts)) {
-    return body.artifacts.map((item, index) => {
-      const artifactId = typeof item === 'string' ? item : item?.artifactId;
-      if (typeof artifactId !== 'string' || !artifactId.trim()) {
-        fail(
-          'invalid_integration_result',
-          `artifacts[${index}] requires artifactId`,
-        );
-      }
-      return artifactId;
     });
   }
   return [];
@@ -124,8 +120,38 @@ const validateResultRefs = (resultRefs) => {
     if (!DIGEST_RE.test(identity)) {
       fail('invalid_request', `resultRefs[${index}] is not a sha256 digest`);
     }
-    return clone(item);
+    return {
+      ...(typeof item.ref === 'string' ? { ref: item.ref } : {}),
+      ...(typeof item.digest === 'string' ? { digest: item.digest } : {}),
+    };
   });
+};
+
+const publicationSummaryFor = (run, candidate, actor) => {
+  const artifactFacts = (candidate.artifactDigests || [])
+    .map((item) => `${item.artifactId}@${item.digest}`)
+    .sort();
+  const resultFacts = (candidate.resultRefs || [])
+    .map((item) => item.digest || item.ref)
+    .filter(Boolean)
+    .sort();
+  return [
+    'collab',
+    `run=${run.runId}`,
+    `candidate=${candidate.candidateId}`,
+    `mode=${run.mode}`,
+    ...(run.task ? [`task=${run.task}`] : []),
+    ...(candidate.integrationNodeId
+      ? [`node=${candidate.integrationNodeId}`]
+      : []),
+    ...(candidate.integrationResultId
+      ? [`result=${candidate.integrationResultId}`]
+      : []),
+    `actor=${actor.kind}:${actor.id}`,
+    `artifacts=${artifactFacts.length ? artifactFacts.join(',') : '-'}`,
+    `results=${resultFacts.length ? resultFacts.join(',') : '-'}`,
+    `evidence=${candidate.evidenceDigest}`,
+  ].join(' ');
 };
 
 const validateArtifactDigests = (artifactDigests) => {
@@ -143,7 +169,10 @@ const validateArtifactDigests = (artifactDigests) => {
     if (!DIGEST_RE.test(String(item.digest || ''))) {
       fail('invalid_request', `artifactDigests[${index}].digest must be sha256`);
     }
-    return clone(item);
+    return {
+      artifactId: item.artifactId,
+      digest: item.digest,
+    };
   });
 };
 
@@ -331,6 +360,42 @@ export class CollabFinalizer {
     }
   }
 
+  async #actorForRun(run, { requireActiveClaim = true } = {}) {
+    if (run.mode === 'worktree') {
+      const claim = await claimForTask(this.controlRoot, run.task, { now: this.now() });
+      if (requireActiveClaim && claim.expiry.expired) {
+        fail(
+          'claim_expired',
+          `${run.task} claim expired after ${claim.expiry.ageMinutes} minutes; complete TTL takeover before publishing`,
+          { retryable: true },
+        );
+      }
+      return { kind: 'claim', id: claim.info.holder };
+    }
+    if (typeof run.initiatorId !== 'string' || !run.initiatorId.trim()) {
+      fail('invalid_run_identity', 'verified run initiator identity is missing');
+    }
+    return { kind: 'initiator', id: run.initiatorId };
+  }
+
+  async #publicationFor(run, candidate, {
+    model = null,
+    allowExpiredClaim = false,
+  } = {}) {
+    const storedActor = await this.#actorForRun(run, {
+      requireActiveClaim: !allowExpiredClaim,
+    });
+    const actor = {
+      ...storedActor,
+      ...(model ? { id: model } : {}),
+    };
+    return {
+      actor,
+      model: actor.id,
+      summary: publicationSummaryFor(run, candidate, actor),
+    };
+  }
+
   async #assertClaim({
     runId,
     state,
@@ -345,17 +410,22 @@ export class CollabFinalizer {
       && allowClaimTakeover
       && claim.expiry.expired
     ) {
-      const takeover = await relayClaim({
-        root: this.controlRoot,
-        task,
-        model,
-        worktree: true,
-        _collabTakeover: {
-          allow: true,
-          runId,
+      const takeover = await relayClaim(
+        {
+          root: this.controlRoot,
           task,
+          model,
+          worktree: true,
         },
-      });
+        {
+          capability: COLLAB_INTERNAL.CLAIM_TAKEOVER,
+          takeover: {
+            allow: true,
+            runId,
+            task,
+          },
+        },
+      );
       if (takeover.isError) {
         fail(
           'claim_takeover_failed',
@@ -457,7 +527,7 @@ export class CollabFinalizer {
     runId,
     candidateId,
     evidenceDigest,
-    finalizeRequest = null,
+    publication = null,
     allowClaimTakeover = false,
     requireCleanHead = true,
   }) {
@@ -495,14 +565,14 @@ export class CollabFinalizer {
     }
     let binding = null;
     if (run.mode === 'worktree') {
-      if (!finalizeRequest?.model) {
+      if (!publication?.model) {
         fail('claim_not_owned', 'model is required for worktree publication');
       }
       binding = await this.#assertClaim({
         runId,
         state: recovered.state,
         task: run.task,
-        model: finalizeRequest.model,
+        model: publication.model,
         allowClaimTakeover,
       });
       const head = await gitOrFail(binding.executionRoot, 'rev-parse', 'HEAD');
@@ -573,7 +643,6 @@ export class CollabFinalizer {
     artifactDigests = [],
     acceptanceDigest,
     resultRefs = [],
-    finalizeRequest = null,
   } = {}) {
     if (typeof runId !== 'string' || typeof candidateId !== 'string' || !runId || !candidateId) {
       fail('invalid_request', 'runId and candidateId are required');
@@ -593,6 +662,7 @@ export class CollabFinalizer {
       if (run.status === 'cancelled' || recovered.state.cancelled) {
         fail('run_cancelled', 'cannot freeze a candidate for a cancelled run');
       }
+      await this.#actorForRun(run, { requireActiveClaim: false });
       let binding = null;
       let expectedHead = null;
       let treeSha = null;
@@ -630,7 +700,6 @@ export class CollabFinalizer {
           artifactDigests: artifacts,
           acceptanceDigest,
           resultRefs: results,
-          finalizeRequest: finalizeRequest ? clone(finalizeRequest) : null,
           treeSha,
           expectedHead,
           codeBranch: binding?.branch || null,
@@ -674,7 +743,6 @@ export class CollabFinalizer {
     resultId = null,
     candidateId = null,
     acceptanceDigest = null,
-    finalizeRequest = null,
   } = {}) {
     if (
       typeof runId !== 'string'
@@ -694,6 +762,7 @@ export class CollabFinalizer {
       if (run.status === 'cancelled' || recovered.state.cancelled) {
         fail('run_cancelled', 'cannot integrate a candidate for a cancelled run');
       }
+      const actor = await this.#actorForRun(run, { requireActiveClaim: false });
       const node = (run.nodes || []).find((item) => item.nodeId === nodeId);
       if (!node) fail('not_found', `integration node not found: ${nodeId}`);
       if (node.status !== 'completed') {
@@ -737,17 +806,11 @@ export class CollabFinalizer {
       let treeSha = null;
       let verifiedArtifacts = [];
       if (run.mode === 'worktree') {
-        if (!finalizeRequest?.model || !finalizeRequest?.summary) {
-          fail(
-            'invalid_request',
-            'worktree integration requires finalizeRequest.model and finalizeRequest.summary',
-          );
-        }
         binding = await this.#assertClaim({
           runId,
           state: recovered.state,
           task: run.task,
-          model: finalizeRequest.model,
+          model: actor.id,
           allowClaimTakeover: false,
         });
         expectedHead = await gitOrFail(binding.executionRoot, 'rev-parse', 'HEAD');
@@ -882,7 +945,6 @@ export class CollabFinalizer {
       const acceptance = acceptanceDigest || digestOf({
         task: run.task || null,
         acceptance: run.constraints?.acceptance || null,
-        finalizeRequest: finalizeRequest || null,
       });
       if (!DIGEST_RE.test(String(acceptance || ''))) {
         fail('invalid_request', 'acceptanceDigest must be sha256');
@@ -944,7 +1006,6 @@ export class CollabFinalizer {
           artifactDigests,
           acceptanceDigest: acceptance,
           resultRefs,
-          finalizeRequest: finalizeRequest ? clone(finalizeRequest) : null,
           treeSha,
           expectedHead,
           codeBranch: binding?.branch || null,
@@ -993,11 +1054,22 @@ export class CollabFinalizer {
     } = request;
     const before = await this.store.recover(runId);
     const existing = before.state.finalize;
+    const candidate = candidateOf(before.state.run, candidateId);
+    if (!candidate) fail('candidate_changed', 'candidate is no longer current');
+    const publication = await this.#publicationFor(before.state.run, candidate, {
+      model,
+      allowExpiredClaim: allowClaimTakeover,
+    });
+    const effectiveRequest = {
+      ...request,
+      model: model || publication.model,
+      summary: summary || publication.summary,
+    };
     const checked = await this.#assertCandidate({
       runId,
       candidateId,
       evidenceDigest,
-      finalizeRequest: request,
+      publication: { model: effectiveRequest.model },
       allowClaimTakeover,
       requireCleanHead: !(existing?.attempts > 0),
     });
@@ -1030,9 +1102,9 @@ export class CollabFinalizer {
         mode: state.run.mode,
         task: state.run.task || null,
         requestId: requestId || null,
-        requestDigest: digestOf(request),
-        model: model || null,
-        summary: summary || null,
+        requestDigest: digestOf(effectiveRequest),
+        model: effectiveRequest.model,
+        summary: effectiveRequest.summary,
         status: 'prepared',
         attempts: 0,
         preparedAt: new Date(this.now()).toISOString(),
@@ -1052,7 +1124,11 @@ export class CollabFinalizer {
     if (prepared.finalizeId !== finalizeId) {
       fail('finalize_conflict', 'run already owns a different finalize operation');
     }
-    return { checked, state: { ...checked.recovered.state, finalize: prepared }, completed: false };
+    return {
+      checked,
+      state: { ...checked.recovered.state, finalize: prepared },
+      completed: false,
+    };
   }
 
   async #recordAcceptance(runId, finalizeId, acceptance) {
@@ -1399,7 +1475,7 @@ export class CollabFinalizer {
           runId,
           candidateId,
           evidenceDigest,
-          finalizeRequest: { ...options, model, summary },
+          publication: { model },
           allowClaimTakeover: options.allowClaimTakeover === true,
           requireCleanHead: (initialOperation.attempts || 0) === 0,
         });
@@ -1431,10 +1507,26 @@ export class CollabFinalizer {
             runId,
             candidateId,
             evidenceDigest,
-            finalizeRequest: { ...options, model, summary },
+            publication: { model },
             allowClaimTakeover: options.allowClaimTakeover === true,
             requireCleanHead: (initialOperation.attempts || 0) === 0,
           });
+        };
+        const collabFinalize = {
+          version: 1,
+          runId,
+          finalizeId,
+          candidateId,
+          mode: checked.run.mode,
+          task: checked.run.mode === 'worktree' ? checked.run.task : null,
+          treeSha: checked.run.mode === 'worktree' ? checked.candidate.treeSha : null,
+          expectedHead: checked.run.mode === 'worktree' ? checked.candidate.expectedHead : null,
+          acceptanceRoot: checked.run.mode === 'worktree' ? candidateRoot.path : this.controlRoot,
+          resultOnly: checked.run.mode === 'result',
+          preflight,
+          precommitCheck: preflight,
+          onAcceptance: async (acceptance) =>
+            this.#recordAcceptance(runId, finalizeId, acceptance),
         };
         const args = checked.run.mode === 'worktree'
           ? {
@@ -1447,21 +1539,6 @@ export class CollabFinalizer {
                 : {}),
               ...(options.next ? { next: options.next } : {}),
               ...(options.blocked ? { blocked: options.blocked } : {}),
-              _collabFinalize: {
-                version: 1,
-                runId,
-                finalizeId,
-                candidateId,
-                mode: 'worktree',
-                task: checked.run.task,
-                treeSha: checked.candidate.treeSha,
-                expectedHead: checked.candidate.expectedHead,
-                acceptanceRoot: candidateRoot.path,
-                preflight,
-                precommitCheck: preflight,
-                onAcceptance: async (acceptance) =>
-                  this.#recordAcceptance(runId, finalizeId, acceptance),
-              },
             }
           : {
               root: this.controlRoot,
@@ -1471,27 +1548,14 @@ export class CollabFinalizer {
               ...(Array.isArray(options.negative_results)
                 ? { negative_results: options.negative_results }
                 : {}),
-              _collabFinalize: {
-                version: 1,
-                runId,
-                finalizeId,
-                candidateId,
-                mode: 'result',
-                task: null,
-                treeSha: null,
-                expectedHead: null,
-                acceptanceRoot: this.controlRoot,
-                resultOnly: true,
-                preflight,
-                precommitCheck: preflight,
-                onAcceptance: async (acceptance) =>
-                  this.#recordAcceptance(runId, finalizeId, acceptance),
-              },
             };
 
         let published;
         try {
-          published = await this.sessionEnd(args);
+          published = await this.sessionEnd(args, {
+            capability: COLLAB_INTERNAL.FINALIZE,
+            finalize: collabFinalize,
+          });
         } catch (error) {
           published = {
             content: [{ type: 'text', text: error?.message || String(error) }],

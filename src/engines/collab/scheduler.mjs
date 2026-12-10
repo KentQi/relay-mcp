@@ -391,6 +391,8 @@ export class CollabScheduler {
     ensureSchedulerState(recovered.state.run);
     return {
       run: clone(recovered.state.run),
+      confirmation: clone(recovered.state.confirmation || null),
+      finalize: clone(recovered.state.finalize || null),
       boundary: clone(recovered.boundary),
       eventSeq: recovered.boundary.seq,
     };

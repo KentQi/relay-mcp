@@ -777,45 +777,46 @@ const invokeReceipt = async ({
         const candidate = (recovered.state.run.candidates || []).find(
           (item) => item.candidateId === canonicalRequest.candidateId,
         );
-        if (candidate?.finalizeRequest) {
-          const finalization = await finalizer.finalize({
+        if (candidate?.source === 'integration_result') {
+          const finalization = finalizer.finalize({
             runId: canonicalRequest.runId,
             candidateId: canonicalRequest.candidateId,
             evidenceDigest: canonicalRequest.evidenceDigest,
-            ...candidate.finalizeRequest,
-            requestId: candidate.finalizeRequest.requestId || canonicalRequest.requestId,
+            requestId: canonicalRequest.requestId,
           });
-          if (!finalization.ok) {
-            const finalStatus = finalization.status !== 'paused'
-              ? finalization.status
-              : (finalization.code === 'publish_failed'
-                ? COLLAB_STATUSES.EFFECT_UNKNOWN
-                : (
-                    ['claim_expired', 'stale_claim_generation', 'claim_not_owned']
-                      .includes(finalization.code)
-                      ? COLLAB_STATUSES.WAITING
-                      : COLLAB_STATUSES.REJECTED
-                  ));
-            receipt = makeCollabReceipt({
-              action: 'confirm',
-              status: finalStatus,
-              code: finalization.code,
-              message: finalization.error?.message || null,
-              requestId: canonicalRequest.requestId,
-              details: {
-                confirmation: receipt.details,
-                finalize: finalization,
+          finalization.catch(async (error) => {
+            await store.transact(canonicalRequest.runId, {}, (state) => {
+              if (state.finalize?.candidateId === canonicalRequest.candidateId) {
+                state.finalize.lastError = {
+                  code: error?.code || 'finalize_background_failed',
+                  message: error?.message || String(error),
+                  at: new Date().toISOString(),
+                };
+              }
+              return {
+                state,
+                events: [{
+                  type: 'finalize_background_failed',
+                  candidateId: canonicalRequest.candidateId,
+                }],
+              };
+            }).catch(() => {});
+          });
+          receipt = makeCollabReceipt({
+            action: 'confirm',
+            status: COLLAB_STATUSES.ACCEPTED,
+            requestId: canonicalRequest.requestId,
+            details: {
+              confirmation: receipt.details,
+              candidateId: canonicalRequest.candidateId,
+              evidenceDigest: canonicalRequest.evidenceDigest,
+              finalize: {
+                status: COLLAB_STATUSES.ACCEPTED,
+                waitAction: 'status',
               },
-            });
-          } else {
-            receipt = {
-              ...receipt,
-              details: {
-                ...(receipt.details || {}),
-                finalize: finalization,
-              },
-            };
-          }
+              statusLocation: path.join(controlRoot, COLLAB_REL, canonicalRequest.runId),
+            },
+          });
         }
       }
       break;
@@ -829,28 +830,52 @@ const invokeReceipt = async ({
         identity,
       }));
       break;
-    case 'cancel':
-      {
-        const recovered = await store.recover(canonicalRequest.runId);
-        const finalizeStatus = recovered.state.finalize?.status || null;
-        if (['publishing', 'published', 'completed'].includes(finalizeStatus)) {
-          receipt = await finalizer.cancel(canonicalRequest.runId, {
-            requestId: canonicalRequest.requestId,
-            reason: 'cancel requested while finalize owns publication',
-          });
-          break;
-        }
+    case 'cancel': {
+      const recovered = await store.recover(canonicalRequest.runId);
+      const validation = validateCollabRequest(canonicalRequest, {
+        trustedChannel: true,
+        identity,
+        capabilities: connection.capabilities,
+        confirmation: recovered.state.confirmation || null,
+        run: recovered.state.run,
+        now: Date.now(),
+      });
+      if (validation.status !== COLLAB_STATUSES.VALIDATED) {
+        receipt = validation;
+        break;
       }
-      receipt = schedulerLifecycleReceipt('cancel', canonicalRequest, await scheduler.cancel(canonicalRequest.runId, {
+      const finalizeStatus = recovered.state.finalize?.status || null;
+      if (
+        !canonicalRequest.nodeId
+        && ['publishing', 'published', 'completed'].includes(finalizeStatus)
+      ) {
+        receipt = await finalizer.cancel(canonicalRequest.runId, {
+          requestId: canonicalRequest.requestId,
+          reason: 'cancel requested while finalize owns publication',
+        });
+        break;
+      }
+      const schedulerResult = await scheduler.cancel(canonicalRequest.runId, {
         nodeId: canonicalRequest.nodeId || null,
         requestId: canonicalRequest.requestId,
         identity,
-      }));
-      await finalizer.cancel(canonicalRequest.runId, {
-        requestId: canonicalRequest.requestId,
-        reason: 'cancel committed by collaboration scheduler',
-      }).catch(() => null);
+      });
+      receipt = schedulerLifecycleReceipt('cancel', canonicalRequest, schedulerResult);
+      if (!canonicalRequest.nodeId && schedulerResult?.status === COLLAB_STATUSES.COMPLETED) {
+        const cancelled = await store.recover(canonicalRequest.runId);
+        if (
+          cancelled.state.cancelled === true
+          && cancelled.state.run.status === 'cancelled'
+          && cancelled.state.finalize
+        ) {
+          await finalizer.cancel(canonicalRequest.runId, {
+            requestId: canonicalRequest.requestId,
+            reason: 'cancel committed by collaboration scheduler',
+          }).catch(() => null);
+        }
+      }
       break;
+    }
     default:
       receipt = receiptRejected(
         canonicalRequest.action,
@@ -937,6 +962,8 @@ const dispatchRequest = async ({
         ok: true,
         kind: 'status',
         run: snapshot.run,
+        confirmation: snapshot.confirmation,
+        finalize: snapshot.finalize,
         boundary: snapshot.boundary,
         eventSeq: snapshot.eventSeq,
       };
@@ -1169,7 +1196,6 @@ export const startCoordinator = async ({
       ))[0];
     if (
       !result?.body?.integration
-      || !result.body.finalizeRequest
     ) {
       return {};
     }
@@ -1177,8 +1203,6 @@ export const startCoordinator = async ({
       runId,
       nodeId,
       resultId: result.resultId,
-      candidateId: result.body.candidateId || null,
-      finalizeRequest: result.body.finalizeRequest,
     });
     return { integration: integrated };
   };

@@ -30,6 +30,10 @@ import {
 import { checkLegacyWriter } from './collab/store.mjs';
 
 const SECTION_ORDER = ['进行中', '待办', '已完成'];
+export const COLLAB_INTERNAL = Object.freeze({
+  CLAIM_TAKEOVER: Symbol('relay-collab-claim-takeover'),
+  FINALIZE: Symbol('relay-collab-session-finalize'),
+});
 
 // —— 小助手(一切读取走 readFileSafe,缺文件全部防御)——
 const readLines = async (p) => {
@@ -835,18 +839,24 @@ export const relaySessionStart = async (args = {}) => {
 // ============================================================
 // relay_claim — 并行模式任务认领
 // ============================================================
-export const relayClaim = async (args = {}) => {
+export const relayClaim = async (args = {}, internal = null) => {
   const task = String(args.task ?? '').trim();
   const model = String(args.model ?? '').trim();
-  const collabTakeoverActive = !!(
-    args._collabTakeover?.allow === true
-    && args._collabTakeover.task === task
-    && typeof args._collabTakeover.runId === 'string'
-  );
   const fail = (msg, extra = []) => ({
     content: [{ type: 'text', text: [`# 任务认领 — ${task || '(空)'}`, '', msg, ...extra].join('\n') }],
     isError: true,
   });
+  if (Object.prototype.hasOwnProperty.call(args, '_collabTakeover')) {
+    return fail('公开 `_collabTakeover` 参数不受支持:协作认领接管只能由受信模块通过不可 JSON 构造的内部能力调用。');
+  }
+  const collabTakeover = internal?.capability === COLLAB_INTERNAL.CLAIM_TAKEOVER
+    ? internal?.takeover
+    : null;
+  const collabTakeoverActive = !!(
+    collabTakeover?.allow === true
+    && collabTakeover.task === task
+    && typeof collabTakeover.runId === 'string'
+  );
   if (!task || !model) {
     return fail('`task` 与 `model` 均必填:task 形如 "T004",model 为你的模型标识(认领即署名)。');
   }
@@ -1241,7 +1251,7 @@ const clearFailureMark = async (root) => {
   } catch { /* 缺失/被替换/不可读都不清理,运行时诊断宁留不误删 */ }
 };
 
-export const relaySessionEnd = async (args = {}) => {
+export const relaySessionEnd = async (args = {}, internal = null) => {
   const startedAt = Date.now(); // 事实行的「耗时」:从进场到出场的墙钟时间
   const roots = await resolveRelayRoots(args.root || process.cwd());
   const root = roots.controlRoot;
@@ -1250,8 +1260,11 @@ export const relaySessionEnd = async (args = {}) => {
   const linkedWorktree = roots.linkedWorktree === true;
   const registryState = roots.registryState || 'not-applicable';
   const model = String(args.model ?? '').trim().replace(/\|/g, '/') || 'unknown';
-  const collabFinalize = args._collabFinalize && typeof args._collabFinalize === 'object'
-    ? args._collabFinalize
+  const forgedCollabFinalize = Object.prototype.hasOwnProperty.call(args, '_collabFinalize');
+  const collabFinalize = internal?.capability === COLLAB_INTERNAL.FINALIZE
+    && internal?.finalize
+    && typeof internal.finalize === 'object'
+    ? internal.finalize
     : null;
   const collabFinalizeActive = !!(
     collabFinalize
@@ -1275,6 +1288,12 @@ export const relaySessionEnd = async (args = {}) => {
   out.push(`- 模式: ${managed ? 'managed(受管任务 worktree,registry 已登记)' : linkedWorktree ? `linked worktree 未登记(registryState=${registryState})` : '单根(controlRoot == executionRoot)'}`);
 
   // 1. 参数校验(summary 必填 / 结构字段净化)
+  if (forgedCollabFinalize) {
+    out.push('## 协作候选校验失败 — 未提交', '',
+      '公开 `_collabFinalize` 参数不受支持:协作出场只能由受信模块通过不可 JSON 构造的内部能力调用。', '',
+      '本次未执行验收、未更新 TASKS/LOG、未提交、未释放认领。');
+    return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+  }
   if (hasControlChars(model)) {
     out.push('## 参数校验失败', '', controlCharError('model'));
     return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
