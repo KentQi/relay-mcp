@@ -3,6 +3,7 @@ import {
   COLLAB_ERROR_CODES,
   COLLAB_STATUSES,
   makeCollabReceipt,
+  normalizeAdapterCapability,
   validateCollabRequest,
 } from './contract.mjs';
 import { CollabRuntime } from './runtime.mjs';
@@ -236,6 +237,7 @@ const releaseTurnSlot = (run, turn) => {
 const setBlocked = (run, code, message, {
   waitingOn = [],
   continueCondition = '',
+  failureCode = null,
   now = Date.now(),
 } = {}) => {
   const scheduler = ensureSchedulerState(run);
@@ -245,6 +247,7 @@ const setBlocked = (run, code, message, {
       message,
       waitingOn: [...waitingOn].sort(),
       continueCondition,
+      ...(failureCode ? { failureCode } : {}),
       since: new Date(now).toISOString(),
     };
   }
@@ -413,6 +416,17 @@ export class CollabScheduler {
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const normalized = validated.details.request;
     const idempotencyKey = validated.details.idempotencyKey;
+    const replay = await this.store.readReceipt(request.runId, idempotencyKey);
+    if (replay) return clone(replay);
+    const adapterError = await this.#validatePlanAdapters(normalized);
+    if (adapterError) {
+      return rejected(
+        'plan',
+        adapterError.code,
+        adapterError.message,
+        normalized.requestId,
+      );
+    }
     return this.store.transact(
       request.runId,
       { idempotencyKey, requestDigest: requestDigest(normalized) },
@@ -739,10 +753,28 @@ export class CollabScheduler {
           activeTurn.status = 'failed';
           node.status = 'failed';
           node.wait = null;
-          setBlocked(run, 'node_failed', `node ${node.nodeId} reported failure`, {
-            continueCondition: 'revise the plan, resume the node, or cancel the run',
-            now: this.now(),
-          });
+          const failure = clone(
+            adapterResult?.failure
+            || adapterResult?.body?.error
+            || {
+              code: 'adapter_failure',
+              message: `node ${node.nodeId} reported failure`,
+            },
+          );
+          activeTurn.failure = failure;
+          activeTurn.adapterStatus = adapterResult?.adapterStatus || null;
+          activeTurn.adapterEvidence = clone(adapterResult?.adapterEvidence || null);
+          node.failure = clone(failure);
+          setBlocked(
+            run,
+            'node_failed',
+            `node ${node.nodeId} failed: ${failure.message || failure.code || 'adapter failure'}`,
+            {
+              continueCondition: 'revise the plan, resume the node, or cancel the run',
+              failureCode: failure.code || null,
+              now: this.now(),
+            },
+          );
           receipt = completed('report', normalized.requestId, {
             accepted: true,
             outcome: 'fail',
@@ -834,16 +866,54 @@ export class CollabScheduler {
 
   async authorize(request, { identity: suppliedIdentity = null } = {}) {
     const recovered = await this.store.recover(request.runId);
-    const identity = suppliedIdentity || identityFor(
-      recovered.state.run,
-      recovered.state.run.initiatorId,
-    );
+    this.runtime.captureTrustedState(recovered.state);
+    const identity = suppliedIdentity;
     const validated = validateCollabRequest(
       request,
       contextFor(recovered.state, identity),
     );
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const normalized = validated.details.request;
+    const replay = await this.store.readReceipt(
+      request.runId,
+      validated.details.idempotencyKey,
+    );
+    if (replay) return clone(replay);
+    const pendingApproval = recovered.state.run.pendingApprovals?.[normalized.approvalId];
+    if (!pendingApproval) {
+      return rejected(
+        'authorize',
+        COLLAB_ERROR_CODES.NOT_FOUND,
+        'approvalId does not match an official pending permission request',
+        normalized.requestId,
+      );
+    }
+    if (
+      pendingApproval.status === 'consumed'
+      || recovered.state.run.approvals?.[normalized.approvalId]
+    ) {
+      return rejected(
+        'authorize',
+        'approval_consumed',
+        'permission approval was already consumed',
+        normalized.requestId,
+      );
+    }
+    const authorized = await this.runtime.authorizePendingApproval({
+      run: recovered.state.run,
+      pendingApproval,
+      identity,
+      decision: normalized.decision,
+      requestId: normalized.requestId,
+    });
+    if (!authorized?.ok) {
+      return rejected(
+        'authorize',
+        authorized?.code || 'permission_transport_unavailable',
+        authorized?.message || 'permission continuation could not be verified',
+        normalized.requestId,
+      );
+    }
     return this.store.transact(
       request.runId,
       {
@@ -851,16 +921,141 @@ export class CollabScheduler {
         requestDigest: requestDigest(normalized),
       },
       (state) => {
-        const approvals = { ...(state.approvals || {}) };
-        approvals[normalized.approvalId] = {
-          decision: normalized.decision,
-          decidedAt: new Date(this.now()).toISOString(),
+        const run = state.run;
+        const scheduler = ensureSchedulerState(run);
+        const currentPending = run.pendingApprovals?.[normalized.approvalId];
+        if (!currentPending || currentPending.status === 'consumed') {
+          return {
+            state,
+            events: [],
+            receipt: rejected(
+              'authorize',
+              'approval_consumed',
+              'permission approval was already consumed',
+              normalized.requestId,
+            ),
+          };
+        }
+        const turn = run.turns.find((item) => item.turnId === currentPending.turnId);
+        const node = turn ? nodeOf(run, turn.nodeId) : null;
+        if (
+          !turn
+          || !node
+          || turn.status !== 'permission_required'
+          || turn.nodeRevision !== currentPending.nodeRevision
+          || node.nodeRevision !== currentPending.nodeRevision
+          || currentPending.grantVersion !== (node.grantVersion || 1)
+        ) {
+          return {
+            state,
+            events: [],
+            receipt: rejected(
+              'authorize',
+              COLLAB_ERROR_CODES.STALE_TURN,
+              'permission approval no longer matches the current turn, node, or grant',
+              normalized.requestId,
+            ),
+          };
+        }
+        releaseTurnSlot(run, turn);
+        currentPending.status = 'consumed';
+        currentPending.usedAt = new Date(this.now()).toISOString();
+        run.approvals = {
+          ...(run.approvals || {}),
+          [normalized.approvalId]: {
+            approvalId: normalized.approvalId,
+            decision: normalized.decision,
+            decidedAt: currentPending.usedAt,
+            turnId: turn.turnId,
+            nodeId: node.nodeId,
+            userId: currentPending.userId,
+            officialRequestId: currentPending.officialRequestId,
+            actionDigest: currentPending.actionDigest,
+            grantVersion: currentPending.grantVersion,
+            expiresAt: currentPending.expiresAt,
+            usedAt: currentPending.usedAt,
+            continuation: clone(authorized.evidence || null),
+          },
         };
-        state.approvals = approvals;
+        turn.permissionStatus = 'consumed';
+        turn.permissionDecision = normalized.decision;
+        turn.permissionEvidence = clone(authorized.evidence || null);
+        scheduler.blocked = null;
+        if (normalized.decision === 'deny' || authorized.outcome === 'fail') {
+          turn.status = 'denied';
+          node.status = 'failed';
+          node.wait = null;
+          const blocked = setBlocked(
+            run,
+            normalized.decision === 'deny' ? 'permission_denied' : 'node_failed',
+            normalized.decision === 'deny'
+              ? `user denied permission for node ${node.nodeId}`
+              : `node ${node.nodeId} failed after permission continuation`,
+            {
+              continueCondition: 'revise the plan, resume with a new official request, or cancel the run',
+              now: this.now(),
+            },
+          );
+          scheduler.blocked = clone(blocked);
+        } else if (authorized.outcome === 'wait') {
+          turn.status = 'waiting';
+          turn.waitingOn = clone(authorized.waitingOn || []);
+          node.status = 'waiting';
+          node.wait = {
+            turnId: turn.turnId,
+            attempt: turn.attempt,
+            waitingOn: clone(authorized.waitingOn || []),
+            since: new Date(this.now()).toISOString(),
+          };
+          run.status = 'waiting';
+        } else {
+          turn.status = 'completed';
+          turn.finishedAt = new Date(this.now()).toISOString();
+          node.status = 'completed';
+          node.wait = null;
+          node.wakePending = false;
+          const result = {
+            resultId: `result-${randomUUID()}`,
+            runId: run.runId,
+            nodeId: node.nodeId,
+            nodeRevision: node.nodeRevision,
+            participantId: turn.participantId,
+            attempt: turn.attempt,
+            turnId: turn.turnId,
+            inputSnapshot: clone(turn.inputSnapshot),
+            body: clone(authorized.body ?? null),
+            status: 'accepted',
+            acceptedAt: new Date(this.now()).toISOString(),
+          };
+          run.results.push(result);
+          turn.resultId = result.resultId;
+          const delivery = appendInbox(state, {
+            kind: 'turn_result',
+            sender: turn.participantId,
+            recipient: run.initiatorId,
+            resultId: result.resultId,
+            body: '',
+          });
+          result.resultMessageId = delivery.messageId;
+          run.status = allNodesComplete(run) ? 'completed' : 'active';
+          run.blocked = null;
+          scheduler.blocked = null;
+          scheduler.noProgressSince = null;
+        }
         return {
           state,
-          events: [{ type: 'authorization_recorded', approvalId: normalized.approvalId }],
-          receipt: completed('authorize', normalized.requestId, approvals[normalized.approvalId]),
+          events: [{
+            type: 'permission_authorized',
+            approvalId: normalized.approvalId,
+            decision: normalized.decision,
+            turnId: turn.turnId,
+          }],
+          receipt: completed('authorize', normalized.requestId, {
+            approvalId: normalized.approvalId,
+            decision: normalized.decision,
+            turnId: turn.turnId,
+            resultId: turn.resultId || null,
+          }),
         };
       },
     );
@@ -885,6 +1080,11 @@ export class CollabScheduler {
         run.status = 'blocked';
         run.blocked = clone(scheduler.blocked);
         return clone(run);
+      }
+      if (scheduler.blocked) {
+        run.status = 'blocked';
+        run.blocked = clone(scheduler.blocked);
+        return blockedResult(scheduler.blocked);
       }
       if (allNodesComplete(run)) {
         if (run.status !== 'completed' || run.blocked) {
@@ -1016,6 +1216,25 @@ export class CollabScheduler {
         return blockedResult(blocked);
       }
 
+      for (const node of ready) {
+        const participant = participantOf(run, node.participantId);
+        const selection = participant
+          ? await this.#selectAdapter(participant, { node })
+          : {
+              ok: false,
+              code: COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
+              message: `node ${node.nodeId} has no bound participant`,
+            };
+        if (!selection.ok) {
+          const blocked = await this.#blockAdapterUnavailable(
+            runId,
+            node.nodeId,
+            participant,
+            selection,
+          );
+          return blockedResult(blocked);
+        }
+      }
       await Promise.all(ready.map((node) => this.#dispatchNode(runId, node.nodeId)));
     }
     const recovered = await this.store.recover(runId);
@@ -1098,9 +1317,17 @@ export class CollabScheduler {
       await this.store.transact(runId, {}, (state) => {
         const scheduler = ensureSchedulerState(state.run);
         for (const node of state.run.nodes || []) {
+          const terminatedCancellation = state.run.turns.some((turn) => (
+            turn.nodeId === node.nodeId
+            && turn.status === 'cancelled'
+            && ['terminated', 'isolated'].includes(turn.terminationEvidence?.status)
+          ));
           if (
             (!nodeId || node.nodeId === nodeId)
-            && ['blocked', 'waiting', 'effect_unknown'].includes(node.status)
+            && (
+              ['blocked', 'waiting', 'effect_unknown'].includes(node.status)
+              || (node.status === 'cancelled' && terminatedCancellation)
+            )
           ) {
             node.status = 'pending';
             node.wait = null;
@@ -1124,9 +1351,10 @@ export class CollabScheduler {
       const node = nodeOf(run, turn.nodeId);
       const participant = participantOf(run, node.participantId);
       const adapter = this.#adapter(participant);
-      const probe = typeof adapter?.probeTurn === 'function'
-        ? await adapter.probeTurn(turn.callRef || null)
-        : { status: 'unknown' };
+      const probe = await this.runtime.probeTurn(adapter, turn, {
+        runId,
+        participantId: participant.participantId,
+      });
       evidence.push({ turnId: turn.turnId, probe });
       if (!['terminated', 'isolated'].includes(probe?.status)) {
         await this.store.transact(runId, {}, (state) => {
@@ -1216,9 +1444,10 @@ export class CollabScheduler {
       const adapter = this.#adapter(participant);
       let cancellation;
       try {
-        cancellation = typeof adapter?.cancelTurn === 'function'
-          ? await adapter.cancelTurn(turn)
-          : { status: 'unknown' };
+        cancellation = await this.runtime.cancelTurn(adapter, turn, {
+          runId,
+          participantId: participant.participantId,
+        });
       } catch (error) {
         cancellation = {
           status: ['terminated', 'isolated'].includes(error?.status) ? error.status : 'unknown',
@@ -1309,6 +1538,115 @@ export class CollabScheduler {
         };
       },
     );
+  }
+
+  async #validatePlanAdapters(plan) {
+    for (const participant of plan.participants || []) {
+      const participantSelection = await this.#selectAdapter(participant);
+      if (!participantSelection.ok) return participantSelection;
+      const participantNodes = (plan.nodes || []).filter(
+        (node) => node.participantId === participant.participantId,
+      );
+      for (const node of participantNodes) {
+        const nodeSelection = await this.#selectAdapter(participant, { node });
+        if (!nodeSelection.ok) return nodeSelection;
+      }
+    }
+    return null;
+  }
+
+  async #selectAdapter(participant, { node = null } = {}) {
+    const failed = (message) => ({
+      ok: false,
+      code: COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
+      message,
+    });
+    if (
+      typeof participant?.participantId !== 'string'
+      || participant.participantId === ''
+      || typeof participant?.adapterId !== 'string'
+      || participant.adapterId === ''
+    ) {
+      return failed('participant requires participantId and adapterId before dispatch');
+    }
+    const entries = Object.entries(this.adapters || {})
+      .filter(([, adapter]) => adapter && typeof adapter === 'object');
+    const participantSpecific = entries.find(
+      ([key]) => key === participant.participantId,
+    );
+    let selected = participantSpecific || null;
+    if (!selected) {
+      const matching = entries.filter(([key, adapter]) => (
+        key === participant.adapterId
+        || adapter.adapterId === participant.adapterId
+      ));
+      if (matching.length > 1) {
+        return failed(
+          `adapterId ${participant.adapterId} is ambiguous for participant ${participant.participantId}`,
+        );
+      }
+      selected = matching[0] || null;
+    }
+    if (!selected) {
+      return failed(
+        `no adapter is bound for participant ${participant.participantId} (${participant.adapterId})`,
+      );
+    }
+    const adapter = selected[1];
+    if (adapter.adapterId !== participant.adapterId) {
+      return failed(
+        `participant ${participant.participantId} is bound to adapter ${adapter.adapterId || '(missing)'} instead of ${participant.adapterId}`,
+      );
+    }
+    if (typeof adapter.getCapability !== 'function') {
+      return failed(
+        `adapter ${participant.adapterId} has no verified capability profile`,
+      );
+    }
+    let rawCapability;
+    try {
+      rawCapability = await adapter.getCapability();
+    } catch (error) {
+      return failed(
+        `adapter ${participant.adapterId} capability is unavailable: ${error?.message || String(error)}`,
+      );
+    }
+    const normalized = normalizeAdapterCapability(rawCapability);
+    if (!normalized.ok) {
+      return failed(
+        `adapter ${participant.adapterId} capability is incomplete or invalid`,
+      );
+    }
+    const capability = normalized.capability;
+    if (capability.verified !== true) {
+      return failed(`adapter ${participant.adapterId} capability is not verified`);
+    }
+    const missingOperation = capability.operations.find(
+      (operation) => typeof adapter[operation] !== 'function',
+    );
+    if (missingOperation) {
+      return failed(
+        `adapter ${participant.adapterId} does not implement verified operation ${missingOperation}`,
+      );
+    }
+    const model = node?.model || participant.model || null;
+    if (model && !(capability.models || []).includes(model)) {
+      return failed(
+        `adapter ${participant.adapterId} capability does not verify model ${model}`,
+      );
+    }
+    const effort = node?.effort || participant.effort || null;
+    if (effort && !(capability.efforts || []).includes(effort)) {
+      return failed(
+        `adapter ${participant.adapterId} capability does not verify effort ${effort}`,
+      );
+    }
+    return {
+      ok: true,
+      adapter,
+      capability,
+      source: participantSpecific ? 'participant' : 'adapter',
+    };
   }
 
   #adapter(participant) {
@@ -1631,6 +1969,8 @@ export class CollabScheduler {
             },
           },
           failure: clone(failure),
+          adapterStatus: failure.status || null,
+          adapterEvidence: clone(failure.evidence || null),
         },
       });
       if (receipt.status === COLLAB_STATUSES.REJECTED) {
@@ -1648,6 +1988,91 @@ export class CollabScheduler {
     }
   }
 
+  async #persistPermissionRequired(runId, prepared, {
+    adapterResult,
+    approvalReceipt,
+    session,
+    sessionFacts,
+  }) {
+    const approvals = approvalReceipt?.ok ? approvalReceipt.approvals || [] : [];
+    const permissionError = approvalReceipt?.ok
+      ? null
+      : {
+          code: approvalReceipt?.code || 'permission_binding_unavailable',
+          message: approvalReceipt?.message || 'permission binding is unavailable',
+        };
+    await this.store.transact(runId, {}, (state) => {
+      const run = state.run;
+      const scheduler = ensureSchedulerState(run);
+      const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
+      const node = nodeOf(run, prepared.node.nodeId);
+      if (scheduler.sessionHandles[prepared.sessionKey] && session) {
+        scheduler.sessionHandles[prepared.sessionKey] = clone(
+          this.runtime.sessionRecord(session),
+        );
+      }
+      if (turn) {
+        releaseTurnSlot(run, turn);
+        turn.status = 'permission_required';
+        turn.permissionStatus = approvals.length > 0 ? 'pending' : 'unverifiable';
+        turn.permissionRequests = clone(adapterResult.permissionRequests || []);
+        turn.permissionError = permissionError ? clone(permissionError) : null;
+        turn.adapterStatus = adapterResult.status || null;
+        turn.adapterCallRef = adapterResult.callRef || null;
+        turn.adapterEvidence = clone(adapterResult.evidence || null);
+        Object.assign(turn, clone(sessionFacts || {}));
+      }
+      if (node) {
+        node.status = 'permission_required';
+        node.wait = {
+          turnId: prepared.turn.turnId,
+          attempt: prepared.turn.attempt,
+          waitingOn: ['user'],
+          since: new Date(this.now()).toISOString(),
+        };
+      }
+      if (approvals.length > 0) {
+        run.pendingApprovals = {
+          ...(run.pendingApprovals || {}),
+          ...Object.fromEntries(
+            approvals.map((approval) => [approval.approvalId, clone(approval)]),
+          ),
+        };
+      }
+      const blocked = setBlocked(
+        run,
+        approvalReceipt?.ok ? 'permission_required' : 'permission_binding_unavailable',
+        approvalReceipt?.ok
+          ? `node ${prepared.node.nodeId} is waiting for exact user approval`
+          : permissionError.message,
+        {
+          approvalIds: approvals.map((approval) => approval.approvalId),
+          continueCondition: approvalReceipt?.ok
+            ? 'authorize the exact official request before the provider can continue'
+            : 'restore trusted durable startGrant/userId and a verifiable provider permission transport',
+          now: this.now(),
+        },
+      );
+      scheduler.blocked = clone(blocked);
+      return {
+        state,
+        events: [{
+          type: 'permission_required',
+          turnId: prepared.turn.turnId,
+          approvalIds: approvals.map((approval) => approval.approvalId),
+          code: blocked.code,
+        }],
+      };
+    });
+    return blockedResult({
+      code: approvalReceipt?.ok ? 'permission_required' : 'permission_binding_unavailable',
+      message: approvalReceipt?.ok
+        ? `node ${prepared.node.nodeId} is waiting for exact user approval`
+        : permissionError.message,
+      approvalIds: approvals.map((approval) => approval.approvalId),
+    });
+  }
+
   async #guardDispatch(runId, prepared) {
     const recovered = await this.store.recover(runId);
     const run = recovered.state.run;
@@ -1657,6 +2082,21 @@ export class CollabScheduler {
         runId,
         task: run.task,
       });
+    }
+    const participant = participantOf(run, prepared.node.participantId);
+    const node = nodeOf(run, prepared.node.nodeId);
+    const selection = participant
+      ? await this.#selectAdapter(participant, { node })
+      : {
+          ok: false,
+          code: COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
+          message: `node ${prepared.node.nodeId} has no bound participant`,
+        };
+    if (!selection.ok) {
+      throw Object.assign(
+        new Error(selection.message),
+        { code: selection.code },
+      );
     }
     if (typeof this.authorizeDispatch === 'function') {
       const verdict = await this.authorizeDispatch({
@@ -1671,7 +2111,38 @@ export class CollabScheduler {
         throw error;
       }
     }
-    return run;
+    return { run, state: recovered.state, adapterSelection: selection };
+  }
+
+  async #blockAdapterUnavailable(runId, nodeId, participant, failure) {
+    let blocked = null;
+    await this.store.transact(runId, {}, (state) => {
+      const run = state.run;
+      const scheduler = ensureSchedulerState(run);
+      const node = nodeOf(run, nodeId);
+      if (node) node.wait = null;
+      blocked = setBlocked(
+        run,
+        COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
+        failure?.message || `no verified adapter is available for node ${nodeId}`,
+        {
+          continueCondition: 'bind a unique verified adapter capability to the participant, then replan or resume',
+          now: this.now(),
+        },
+      );
+      scheduler.blocked = clone(blocked);
+      return {
+        state,
+        events: [{
+          type: 'dispatch_capability_blocked',
+          nodeId,
+          participantId: participant?.participantId || null,
+          adapterId: participant?.adapterId || null,
+          code: COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
+        }],
+      };
+    });
+    return blocked;
   }
 
   async #markBindingGuardFailure(runId, prepared, error) {
@@ -1690,7 +2161,9 @@ export class CollabScheduler {
         error?.code || 'dispatch_unauthorized',
         error?.message || String(error),
         {
-          continueCondition: 'verify the current root-task binding generation, then resume or revise the plan',
+          continueCondition: error?.code === COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED
+            ? 'bind a unique verified adapter capability to the participant, then replan or resume'
+            : 'verify the current root-task binding generation, then resume or revise the plan',
           now: this.now(),
         },
       );
@@ -1707,16 +2180,33 @@ export class CollabScheduler {
   }
 
   async #dispatchNode(runId, nodeId) {
+    const recovered = await this.store.recover(runId);
+    const node = nodeOf(recovered.state.run, nodeId);
+    const participant = node ? participantOf(recovered.state.run, node.participantId) : null;
+    let adapterSelection = participant
+      ? await this.#selectAdapter(participant, { node })
+      : {
+          ok: false,
+          code: COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
+          message: `node ${nodeId} has no bound participant`,
+        };
+    if (!adapterSelection.ok) {
+      await this.#blockAdapterUnavailable(runId, nodeId, participant, adapterSelection);
+      return null;
+    }
     const prepared = await this.#prepareDispatch(runId, nodeId);
     if (!prepared) return null;
     let guardedRun = null;
     try {
-      guardedRun = await this.#guardDispatch(runId, prepared);
+      const guarded = await this.#guardDispatch(runId, prepared);
+      guardedRun = guarded.run;
+      adapterSelection = guarded.adapterSelection;
+      this.runtime.captureTrustedState(guarded.state);
     } catch (error) {
       await this.#markBindingGuardFailure(runId, prepared, error);
       return null;
     }
-    const adapter = this.#adapter(prepared.participant);
+    const adapter = adapterSelection.adapter;
     if (!adapter || typeof adapter.startTurn !== 'function') {
       await this.#markEffectUnknown(
         runId,
@@ -1725,6 +2215,10 @@ export class CollabScheduler {
       );
       return null;
     }
+    await this.runtime.ensureApprovalStore({
+      run: guardedRun,
+      adapterId: prepared.participant.adapterId,
+    });
 
     let workspaceReceipt;
     try {
@@ -1851,6 +2345,13 @@ export class CollabScheduler {
       inputRefs: prepared.node.inputRefs || [],
       sessionMode,
     });
+    const afterAdapter = await this.store.recover(runId);
+    const afterAdapterTurn = afterAdapter.state.run.turns.find(
+      (turn) => turn.turnId === prepared.turn.turnId,
+    );
+    if (afterAdapterTurn?.status !== 'active') {
+      return null;
+    }
 
     if (adapterResult?.kind === 'effect_unknown' || adapterResult?.status === 'effect_unknown') {
       await this.#markEffectUnknown(runId, prepared, null, adapterResult);
@@ -1861,10 +2362,29 @@ export class CollabScheduler {
       return null;
     }
     if (adapterResult?.kind === 'permission_required') {
-      await this.#persistAdapterFailure(runId, prepared, {
-        ...adapterResult,
-        code: 'permission_required',
-        message: 'adapter requires permission handling before a turn result can be accepted',
+      const approvalReceipt = await this.runtime.createPermissionApprovals({
+        run: guardedRun,
+        node: prepared.node,
+        turn: prepared.turn,
+        participant: prepared.participant,
+        session,
+        executionFence: workspaceReceipt.executionFence,
+        permissionRequests: adapterResult.permissionRequests || [],
+      });
+      await this.#persistPermissionRequired(runId, prepared, {
+        adapterResult,
+        approvalReceipt,
+        session,
+        sessionFacts: {
+          sessionMode,
+          historyMode,
+          historyOwner,
+          sessionEvidence,
+          adapterStatus: adapterResult.status,
+          adapterCallRef: adapterResult.callRef || null,
+          adapterEvidence: clone(adapterResult.evidence || null),
+          permissionApprovals: this.runtime.sessionRecord(session)?.permissionApprovals || [],
+        },
       });
       return null;
     }

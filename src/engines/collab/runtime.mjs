@@ -1,5 +1,6 @@
 import { realpath } from 'node:fs/promises';
 import { collabConstraintsDigest } from './contract.mjs';
+import { createApprovalStore } from './permissions.mjs';
 
 const clone = (value) => structuredClone(value);
 
@@ -10,7 +11,6 @@ const receiptLike = (value) => (
   && typeof value === 'object'
   && !Array.isArray(value)
   && own(value, 'ok')
-  && typeof value.status === 'string'
 );
 
 const normalizedFailure = (receipt, operation, fallbackCode = 'adapter_error') => ({
@@ -19,11 +19,11 @@ const normalizedFailure = (receipt, operation, fallbackCode = 'adapter_error') =
   status: receipt?.status || 'error',
   code: receipt?.code || fallbackCode,
   message: receipt?.message || `${operation} failed`,
-  details: receipt?.details ?? null,
+  details: sanitize(receipt?.details ?? null),
   callRef: receipt?.callRef || receipt?.turn?.callRef || null,
-  turn: receipt?.turn ?? null,
-  events: Array.isArray(receipt?.events) ? receipt.events : [],
-  audit: receipt?.audit ?? null,
+  turn: sanitize(receipt?.turn ?? null),
+  events: Array.isArray(receipt?.events) ? sanitize(receipt.events) : [],
+  audit: sanitize(receipt?.audit ?? null),
   evidence: {
     receipt: sanitize(receipt || null),
     turn: sanitize(receipt?.turn || null),
@@ -103,6 +103,7 @@ export class CollabRuntime {
     controlRoot = null,
     worktreeManager = null,
     startGrants = new Map(),
+    approvalStoreFactory = createApprovalStore,
     now = () => Date.now(),
   } = {}) {
     this.controlRoot = controlRoot;
@@ -110,7 +111,30 @@ export class CollabRuntime {
     this.startGrants = startGrants instanceof Map
       ? startGrants
       : new Map(Object.entries(startGrants || {}));
+    this.approvalStoreFactory = approvalStoreFactory;
+    this.approvalStores = new Map();
+    this.pendingPermissions = new Map();
+    this.liveSessions = new Map();
+    this.liveTurns = new Map();
+    this.trustedStates = new Map();
     this.now = now;
+  }
+
+  captureTrustedState(state) {
+    if (!state?.run?.runId) {
+      return failure('invalid_request', 'invalid_request', 'run state is required');
+    }
+    const runId = state.run.runId;
+    if (state.startGrant) {
+      this.startGrants.set(runId, sanitize(state.startGrant));
+    } else {
+      this.startGrants.delete(runId);
+    }
+    this.trustedStates.set(runId, {
+      userId: state.userId || state.startGrant?.userId || null,
+      startGrant: state.startGrant ? sanitize(state.startGrant) : null,
+    });
+    return success('captured', { runId });
   }
 
   registerStartGrant(runId, startGrant) {
@@ -127,6 +151,54 @@ export class CollabRuntime {
   startGrantFor(runId) {
     const grant = this.startGrants.get(runId);
     return grant ? clone(grant) : null;
+  }
+
+  trustedStateFor(runId) {
+    const state = this.trustedStates.get(runId);
+    return state ? clone(state) : null;
+  }
+
+  approvalStoreKey(runId, adapterId) {
+    return `${runId}\0${adapterId}`;
+  }
+
+  async ensureApprovalStore({ run, adapterId }) {
+    if (!run?.runId || !adapterId) {
+      return failure('invalid_request', 'invalid_request', 'run and adapterId are required');
+    }
+    const key = this.approvalStoreKey(run.runId, adapterId);
+    const existing = this.approvalStores.get(key);
+    if (existing) return success('ready', { store: existing.store });
+    const trusted = this.trustedStateFor(run.runId);
+    const startGrant = trusted?.startGrant || this.startGrantFor(run.runId);
+    if (
+      !startGrant
+      || !trusted?.userId
+      || startGrant.userId !== trusted.userId
+      || startGrant.controlRoot !== run.controlRoot
+    ) {
+      return failure(
+        'permission_binding_unavailable',
+        'permission_binding_unavailable',
+        'durable trusted startGrant/userId are required for permission handling',
+      );
+    }
+    const created = await this.approvalStoreFactory({
+      adapterId,
+      startGrant: clone(startGrant),
+      mode: run.mode,
+      task: run.task || null,
+      now: this.now,
+    });
+    if (!created?.ok || !created.store) {
+      return normalizedFailure(created, 'createApprovalStore', 'permission_binding_unavailable');
+    }
+    this.approvalStores.set(key, {
+      adapterId,
+      runId: run.runId,
+      store: created.store,
+    });
+    return success('ready', { store: created.store });
   }
 
   async prepareWorkspace({ run, node, participant, turn }) {
@@ -198,8 +270,25 @@ export class CollabRuntime {
     return session ? sanitize(session) : null;
   }
 
+  rememberLiveSession(runId, participantId, session) {
+    if (runId && participantId && session) {
+      this.liveSessions.set(`${runId}\0${participantId}`, session);
+    }
+    return session;
+  }
+
+  rememberLiveTurn(runId, participantId, turn) {
+    if (runId && participantId && turn) {
+      this.liveTurns.set(`${runId}\0${participantId}`, turn);
+    }
+    return turn;
+  }
+
   sessionContext({ run, node, participant, workspace, executionFence }) {
     const startGrant = this.startGrantFor(run.runId);
+    const approval = this.approvalStores.get(
+      this.approvalStoreKey(run.runId, participant.adapterId),
+    );
     return {
       controlRoot: run.controlRoot,
       runId: run.runId,
@@ -215,6 +304,12 @@ export class CollabRuntime {
       userId: startGrant?.userId || run.userId || null,
       grantVersion: node.grantVersion || run.grantVersion || 1,
       sessionId: participant.sessionRef || null,
+      permissionApprovals: approval
+        ? (this.liveSessions.get(`${run.runId}\0${participant.participantId}`)?.permissionApprovals || [])
+        : [],
+      permissionApprovalConsumer: approval
+        ? (decision) => approval.store.consumePermissionApproval(decision)
+        : null,
     };
   }
 
@@ -264,7 +359,7 @@ export class CollabRuntime {
     try {
       const receipt = await adapter.openSession(context);
       if (!receiptLike(receipt)) {
-        return this.#validateSession(receipt, {
+        const bound = await this.#validateSession(receipt, {
           adapter,
           participant: {
             participantId: context.participantId,
@@ -273,18 +368,22 @@ export class CollabRuntime {
           workspace: context.cwd ? { path: context.cwd } : null,
           executionFence: context.executionFence,
         });
+        if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, bound.session);
+        return bound;
       }
       if (receipt.ok !== true) return normalizedFailure(receipt, 'openSession');
       if (!receipt.session || !['ready', 'opened'].includes(receipt.status)) {
         return normalizedFailure(receipt, 'openSession', 'invalid_session');
       }
-      return this.#validateSession(receipt.session, {
+      const bound = await this.#validateSession(receipt.session, {
         adapter,
         participant: { participantId: context.participantId },
         node: { role: context.role },
         workspace: context.cwd ? { path: context.cwd } : null,
         executionFence: context.executionFence,
       });
+      if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, bound.session);
+      return bound;
     } catch (error) {
       return failure(
         'error',
@@ -323,6 +422,7 @@ export class CollabRuntime {
           workspace: { path: context.cwd },
           executionFence: context.executionFence,
         });
+        if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, bound.session);
         return bound.ok
           ? success('native', { session: bound.session, mode: 'resume-handle' })
           : bound;
@@ -351,6 +451,7 @@ export class CollabRuntime {
         workspace: { path: context.cwd },
         executionFence: context.executionFence,
       });
+      if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, bound.session);
       return bound.ok
         ? success('native', { session: bound.session, mode: receipt.mode || 'native' })
         : bound;
@@ -388,6 +489,16 @@ export class CollabRuntime {
         sideEffect: error?.sideEffect || 'unknown',
       };
     }
+    const adapterTurn = receiptLike(receipt)
+      ? (receipt.turn || receipt.details?.turn || null)
+      : null;
+    if (adapterTurn) {
+      this.rememberLiveTurn(
+        input.runId,
+        input.participantId,
+        adapterTurn,
+      );
+    }
     if (!receiptLike(receipt)) {
       return {
         kind: 'outcome',
@@ -407,6 +518,27 @@ export class CollabRuntime {
         : normalized;
     }
     if (receipt.status === 'permission_required') {
+      for (const request of receipt.permissionRequests || []) {
+        if (!request?.officialRequestId) continue;
+        const event = receipt.turn?.events?.find(
+          (item) => item.type === 'permission_request' && item.data === request,
+        ) || null;
+        this.pendingPermissions.set(
+          `${input.runId}\0${request.officialRequestId}`,
+          {
+            runId: input.runId,
+            nodeId: input.node?.nodeId || null,
+            turnId: input.turnId,
+            adapterId: adapter.adapterId || null,
+            adapter,
+            session,
+            officialTurn: receipt.turn || null,
+            event,
+            actionDigest: collabConstraintsDigest(request.action),
+            request: sanitize(request),
+          },
+        );
+      }
       return {
         kind: 'permission_required',
         ok: true,
@@ -452,6 +584,280 @@ export class CollabRuntime {
       code: outcome === 'fail' ? (payload.code || 'turn_failed') : null,
       message: outcome === 'fail' ? (payload.message || 'adapter reported failure') : null,
     };
+  }
+
+  async createPermissionApprovals({
+    run,
+    node,
+    turn,
+    participant,
+    session,
+    executionFence,
+    permissionRequests = [],
+  }) {
+    const storeReceipt = await this.ensureApprovalStore({
+      run,
+      adapterId: participant.adapterId,
+    });
+    if (!storeReceipt.ok) return storeReceipt;
+    const grant = this.startGrantFor(run.runId);
+    const now = this.now();
+    const approvals = [];
+    for (const request of permissionRequests) {
+      const officialRequestId = request?.officialRequestId;
+      const live = this.pendingPermissions.get(`${run.runId}\0${officialRequestId}`);
+      if (
+        !officialRequestId
+        || !live?.event
+        || !request.action
+        || live.runId !== run.runId
+        || live.nodeId !== node.nodeId
+        || live.turnId !== turn.turnId
+        || live.adapterId !== participant.adapterId
+        || live.actionDigest !== collabConstraintsDigest(request.action)
+      ) {
+        return failure(
+          'permission_binding_unavailable',
+          'permission_binding_unavailable',
+          'official permission request must match the current run, node, turn, adapter, and action',
+        );
+      }
+      const requestedExpiry = Number.isFinite(request.expiresAt)
+        ? request.expiresAt
+        : Math.min(now + 5 * 60_000, grant.expiresAt);
+      const expiresAt = Math.min(requestedExpiry, grant.expiresAt);
+      if (expiresAt <= now) {
+        return failure('paused', 'approval_expired', 'official permission request has expired');
+      }
+      const requested = await storeReceipt.store.requestApproval({
+        trustedChannel: true,
+        actor: {
+          kind: 'participant',
+          id: node.participantId,
+          participantId: node.participantId,
+          authenticated: true,
+        },
+        officialRequestId,
+        runId: run.runId,
+        nodeId: node.nodeId,
+        turnId: turn.turnId,
+        grantVersion: node.grantVersion || 1,
+        writeScope: executionFence?.writeScope || node.writeScope || [],
+        action: request.action,
+        expiresAt,
+      });
+      if (!requested?.ok || !requested.approval) {
+        return normalizedFailure(
+          requested,
+          'requestApproval',
+          'permission_binding_unavailable',
+        );
+      }
+      const approval = {
+        ...sanitize(requested.approval),
+        nodeRevision: turn.nodeRevision,
+      };
+      session.permissionApprovals ||= [];
+      if (
+        !session.permissionApprovals.some(
+          (item) => item.approvalId === approval.approvalId,
+        )
+      ) {
+        session.permissionApprovals.push(clone(approval));
+      }
+      approvals.push(approval);
+    }
+    return success('pending', { approvals });
+  }
+
+  async authorizePendingApproval({
+    run,
+    pendingApproval,
+    identity,
+    decision,
+    requestId,
+  }) {
+    const storeReceipt = await this.ensureApprovalStore({
+      run,
+      adapterId: pendingApproval.adapterId,
+    });
+    if (!storeReceipt.ok) return storeReceipt;
+    const live = this.pendingPermissions.get(
+      `${run.runId}\0${pendingApproval.officialRequestId}`,
+    );
+    if (!live?.event || !live.adapter) {
+      return failure(
+        'permission_transport_unavailable',
+        'permission_transport_unavailable',
+        'the official permission request is not live in this scheduler process',
+      );
+    }
+    if (
+      live.runId !== run.runId
+      || live.nodeId !== pendingApproval.nodeId
+      || live.turnId !== pendingApproval.turnId
+      || live.adapterId !== pendingApproval.adapterId
+      || live.actionDigest !== pendingApproval.actionDigest
+    ) {
+      return failure(
+        'permission_binding_unavailable',
+        'permission_binding_unavailable',
+        'live official request no longer matches the pending approval binding',
+      );
+    }
+    const current = storeReceipt.store.getApproval(pendingApproval.approvalId);
+    if (
+      !current
+      || current.runId !== pendingApproval.runId
+      || current.nodeId !== pendingApproval.nodeId
+      || current.turnId !== pendingApproval.turnId
+      || current.participantId !== pendingApproval.participantId
+      || current.userId !== identity?.id
+      || current.grantVersion !== pendingApproval.grantVersion
+      || current.actionDigest !== pendingApproval.actionDigest
+      || current.expiresAt !== pendingApproval.expiresAt
+    ) {
+      return failure(
+        'paused',
+        'approval_mismatch',
+        'approval no longer matches the official request, user, turn, action, grant, or TTL',
+      );
+    }
+    const authorized = await storeReceipt.store.authorizeApproval({
+      trustedChannel: true,
+      actor: identity,
+      approvalId: pendingApproval.approvalId,
+      decision,
+      requestId,
+    });
+    if (!authorized?.ok) {
+      return normalizedFailure(authorized, 'authorizeApproval');
+    }
+    const responded = await live.adapter.respondPermission(live.event, {
+      trustedChannel: true,
+      actor: identity,
+      decision,
+      turnId: pendingApproval.turnId,
+      approvalId: pendingApproval.approvalId,
+      actionDigest: pendingApproval.actionDigest,
+      grantVersion: pendingApproval.grantVersion,
+      expiresAt: pendingApproval.expiresAt,
+    });
+    if (!responded?.ok) {
+      return normalizedFailure(responded, 'respondPermission');
+    }
+    if (decision === 'deny') {
+      return success('denied', {
+        decision,
+        evidence: sanitize(responded),
+      });
+    }
+    const resultEvent = [...(responded.events || [])].reverse().find(
+      (event) => event.type === 'result',
+    );
+    const payload = parseStructuredResult(resultEvent?.data || null);
+    if (!payload) {
+      return failure(
+        'error',
+        'missing_result',
+        'allowed permission did not produce a current-turn result',
+      );
+    }
+    return success('resumed', {
+      decision,
+      outcome: ['wait', 'propose', 'fail'].includes(payload.outcome)
+        ? payload.outcome
+        : 'propose',
+      body: clone(payload.body ?? null),
+      waitingOn: clone(payload.waitingOn || []),
+      evidence: sanitize(responded),
+    });
+  }
+
+  async probeTurn(adapter, turn, { runId, participantId } = {}) {
+    if (typeof adapter?.probeTurn === 'function') {
+      return this.normalizeProbe(await adapter.probeTurn(turn?.callRef || null));
+    }
+    const liveTurn = this.liveTurns.get(`${runId}\0${participantId}`)
+      || this.liveSessions.get(`${runId}\0${participantId}`)?.activeTurn
+      || null;
+    if (liveTurn?.status === 'cancelled') {
+      return {
+        status: 'terminated',
+        callRef: liveTurn.callRef || turn?.callRef || null,
+        evidence: sanitize(liveTurn),
+      };
+    }
+    if (liveTurn?.processEvidence?.exited === true) {
+      return {
+        status: 'terminated',
+        callRef: liveTurn.callRef || turn?.callRef || null,
+        evidence: sanitize(liveTurn),
+      };
+    }
+    return {
+      status: 'unknown',
+      callRef: liveTurn?.callRef || turn?.callRef || null,
+      evidence: liveTurn ? sanitize(liveTurn) : null,
+    };
+  }
+
+  normalizeProbe(receipt) {
+    if (!receiptLike(receipt)) {
+      return receipt?.status ? receipt : { status: 'unknown' };
+    }
+    if (receipt.ok === true && ['terminated', 'isolated'].includes(receipt.status)) {
+      return clone(receipt);
+    }
+    if (
+      receipt.ok === true
+      && ['cancel_requested', 'cancelled', 'already_terminated'].includes(receipt.status)
+      && receipt.termination?.exited === true
+    ) {
+      return {
+        status: 'terminated',
+        callRef: receipt.turn?.callRef || receipt.callRef || null,
+        evidence: sanitize(receipt),
+        termination: clone(receipt.termination),
+      };
+    }
+    return {
+      status: 'unknown',
+      message: receipt.message || 'adapter turn state is unknown',
+      evidence: sanitize(receipt),
+    };
+  }
+
+  async cancelTurn(adapter, persistedTurn, {
+    runId,
+    participantId,
+  } = {}) {
+    if (typeof adapter?.cancelTurn !== 'function') {
+      return {
+        status: 'unknown',
+        message: 'adapter does not implement cancelTurn',
+      };
+    }
+    const liveTurn = this.liveSessions.get(`${runId}\0${participantId}`)?.activeTurn
+      || this.liveTurns.get(`${runId}\0${participantId}`)
+      || persistedTurn;
+    try {
+      const receipt = await adapter.cancelTurn(liveTurn);
+      const evidenceTurn = receipt?.turn || receipt?.details?.turn || null;
+      if (evidenceTurn) {
+        this.rememberLiveTurn(runId, participantId, evidenceTurn);
+      }
+      return this.normalizeCancel(receipt);
+    } catch (error) {
+      return {
+        status: ['terminated', 'isolated'].includes(error?.status)
+          ? error.status
+          : 'unknown',
+        message: error?.message || String(error),
+        evidence: error?.evidence || null,
+        callRef: error?.callRef || liveTurn?.callRef || null,
+      };
+    }
   }
 
   normalizeCancel(receipt) {

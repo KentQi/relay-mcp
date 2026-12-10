@@ -50,6 +50,15 @@ export const createSyntheticAdapter = ({
     get active() { return active; },
     get maxActive() { return maxActive; },
     get events() { return [...events]; },
+    getCapability() {
+      return {
+        adapterId,
+        version: 'fixture-1',
+        evidenceRef: `fixture://${adapterId}`,
+        verified: true,
+        operations: ['probe', 'openSession', 'startTurn', 'readEvents', 'closeSession'],
+      };
+    },
     setStateProbe(probe) { stateProbe = probe; },
     setResumeError(error) { resumeError = error; },
     async probe() {
