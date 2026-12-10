@@ -362,15 +362,25 @@ test('worktree result and its peer message are delivered only after durable capt
   });
   let commandError = null;
   let reviewInputs = null;
+  let reviewArtifacts = null;
+  let reviewArtifactInput = null;
   const harness = await setupRuntimeHarness({
     runId,
     mode: 'worktree',
     task: 'T088',
     withStartGrant: true,
     runtimeFactory: (options) => new class extends CollabRuntime {
-      async startTurn(adapter, session, input) {
-        if (input.node.nodeId === 'review') reviewInputs = structuredClone(input.authorizedInputs);
-        return super.startTurn(adapter, session, input);
+      async prepareWorkspace(input) {
+        if (input.node.nodeId === 'review') reviewArtifacts = structuredClone(input.acceptedArtifacts);
+        return super.prepareWorkspace(input);
+      }
+
+      async startTurn(adapter, session, input, runtimeOptions) {
+        if (input.node.nodeId === 'review') {
+          reviewInputs = structuredClone(input.authorizedInputs);
+          reviewArtifactInput = structuredClone(runtimeOptions?.artifactInput ?? null);
+        }
+        return super.startTurn(adapter, session, input, runtimeOptions);
       }
     }(options),
     runCommand: async (invocation) => {
@@ -493,6 +503,25 @@ test('worktree result and its peer message are delivered only after durable capt
       artifactId: accepted.artifactId,
       digest: accepted.artifactDigest,
       turnId: accepted.turnId,
+    });
+    assert.deepEqual(reviewArtifacts, [{
+      nodeId: accepted.nodeId,
+      nodeRevision: accepted.nodeRevision,
+      resultId: accepted.resultId,
+      artifactId: accepted.artifactId,
+      artifactDigest: accepted.artifactDigest,
+    }]);
+    const reviewInputRoot = path.join(
+      harness.root,
+      '.relay',
+      'collab',
+      runId,
+      'inputs',
+      'review',
+    );
+    assert.deepEqual(reviewArtifactInput, {
+      root: reviewInputRoot,
+      manifestPath: path.join(reviewInputRoot, '.artifacts.json'),
     });
     const review = snapshot.run.turns.find((item) => item.nodeId === 'review');
     assert.deepEqual(review.inputSnapshot.dependencyVersions[0].artifact, reviewInputs.results[0].artifact);
