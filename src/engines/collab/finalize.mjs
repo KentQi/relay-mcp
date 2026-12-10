@@ -668,7 +668,7 @@ export class CollabFinalizer {
     }
   }
 
-  async integrateCandidate({
+  async freezeFromRun({
     runId,
     nodeId,
     resultId = null,

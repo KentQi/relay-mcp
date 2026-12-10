@@ -704,6 +704,48 @@ test('accepted_results_and_verified_artifacts_flow_through_confirm_and_finalize'
   const run = await coordinator.scheduler.run(runId);
   assert.equal(run.status, 'completed', JSON.stringify(run));
   assert.ok(workerArtifact && integrationArtifact);
+  const historicalArtifact = await manager.recordArtifact({
+    runId,
+    nodeId: 'integration-node',
+    turnId: 'turn-historical-integration-output',
+    ref: {
+      kind: 'git',
+      source: 'output',
+      object: integrationCommit,
+      path: 'src/integrated.txt',
+    },
+    expectedSha256: sha256('integrated result\n'),
+  });
+  assert.equal(historicalArtifact.ok, true, JSON.stringify(historicalArtifact));
+  await store.transact(runId, {}, (state) => {
+    const result = state.run.results.find(
+      (item) => item.nodeId === 'integration-node' && item.status === 'accepted',
+    );
+    result.body.artifactIds = [
+      workerArtifact.artifactId,
+      integrationArtifact.artifactId,
+      historicalArtifact.artifact.artifactId,
+    ];
+    return { state, events: [{ type: 'fixture_historical_artifact_added' }] };
+  });
+  const staleArtifact = await coordinator.finalizer.freezeFromRun({
+    runId,
+    nodeId: 'integration-node',
+    candidateId: 'candidate-historical-artifact',
+    finalizeRequest,
+  });
+  assert.equal(staleArtifact.ok, false, JSON.stringify(staleArtifact));
+  assert.equal(staleArtifact.code, 'artifact_owner_stale');
+  await store.transact(runId, {}, (state) => {
+    const result = state.run.results.find(
+      (item) => item.nodeId === 'integration-node' && item.status === 'accepted',
+    );
+    result.body.artifactIds = [
+      workerArtifact.artifactId,
+      integrationArtifact.artifactId,
+    ];
+    return { state, events: [{ type: 'fixture_historical_artifact_removed' }] };
+  });
 
   const beforeConfirm = await store.recover(runId);
   const integrated = {
@@ -1009,7 +1051,7 @@ test('result_mode_writes_only_one_replayable_maintenance_summary', async () => {
         (item) => item.nodeId === nodeId && item.status === 'accepted',
       );
       return {
-        integration: await finalizer.integrateCandidate({
+        integration: await finalizer.freezeFromRun({
           runId,
           nodeId,
           resultId: result.resultId,

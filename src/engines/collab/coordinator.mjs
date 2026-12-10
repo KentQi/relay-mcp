@@ -1173,7 +1173,7 @@ export const startCoordinator = async ({
     ) {
       return {};
     }
-    const integrated = await collabFinalizer.integrateCandidate({
+    const integrated = await collabFinalizer.freezeFromRun({
       runId,
       nodeId,
       resultId: result.resultId,
