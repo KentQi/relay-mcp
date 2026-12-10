@@ -93,7 +93,17 @@ const allowRule = (workspaceRoot, scope) => {
   return `(allow file-write* (literal ${sbplString(absolute)}))`;
 };
 
-const validateFenceProfile = ({ workspaceRoot, writeScope, network = false }) => {
+const validateFenceProfile = ({
+  workspaceRoot,
+  writeScope,
+  denyReadRoots = [],
+  readPaths = [],
+  readMode = 'workspace',
+  stateRoot = null,
+  env = {},
+  network = false,
+  networkPolicy = network ? 'explicit' : 'denied',
+}) => {
   if (!existsSync(SANDBOX_EXEC)) {
     return failure(
       'capability_unavailable',
@@ -111,10 +121,36 @@ const validateFenceProfile = ({ workspaceRoot, writeScope, network = false }) =>
       `execution write scope crosses a protected path: ${protectedEntry}`,
     );
   }
+  if (
+    !['workspace', 'approved-inputs'].includes(readMode)
+    || !Array.isArray(denyReadRoots)
+    || denyReadRoots.some((item) => typeof item !== 'string' || !path.isAbsolute(item))
+    || !Array.isArray(readPaths)
+    || readPaths.some((item) => typeof item !== 'string' || !path.isAbsolute(item))
+    || (stateRoot !== null && (typeof stateRoot !== 'string' || !path.isAbsolute(stateRoot)))
+    || !env
+    || typeof env !== 'object'
+    || Array.isArray(env)
+    || Object.values(env).some((item) => typeof item !== 'string')
+    || !['denied', 'explicit', 'official-provider'].includes(networkPolicy)
+    || (network === true && networkPolicy === 'denied')
+  ) {
+    return failure(
+      'invalid_request',
+      'invalid_request',
+      'execution read mode and absolute read paths are required',
+    );
+  }
   return success('ready', {
     backend: 'sandbox-exec',
     writeScope: scopes.writeScope,
+    denyReadRoots: [...new Set(denyReadRoots)],
+    readMode,
+    readPaths: [...new Set(readPaths)],
+    stateRoot,
+    env: { ...env },
     network: network === true,
+    networkPolicy,
   });
 };
 
@@ -127,9 +163,25 @@ export const createCollabExecutionFence = async ({
   tempRoot,
   userId = null,
   grantVersion = null,
+  denyReadRoots = [],
+  readPaths = [],
+  readMode = 'workspace',
+  stateRoot = null,
+  env = {},
   network = false,
+  networkPolicy = network ? 'explicit' : 'denied',
 }) => {
-  const profileCheck = validateFenceProfile({ workspaceRoot, writeScope, network });
+  const profileCheck = validateFenceProfile({
+    workspaceRoot,
+    writeScope,
+    denyReadRoots,
+    readPaths,
+    readMode,
+    stateRoot,
+    env,
+    network,
+    networkPolicy,
+  });
   if (!profileCheck.ok) return profileCheck;
   let root;
   try {
@@ -147,19 +199,83 @@ export const createCollabExecutionFence = async ({
     return failure('paused', 'invalid_request', 'execution temp root must be pre-created');
   }
   const tempReal = await realpath(temp);
+  const normalizedDenyReadRoots = [];
+  for (const requested of profileCheck.denyReadRoots) {
+    const actual = await realpath(requested).catch(() => null);
+    if (!actual) {
+      return failure('paused', 'invalid_request', `execution denied read root is unavailable: ${requested}`);
+    }
+    normalizedDenyReadRoots.push(actual);
+  }
+  const normalizedReadPaths = [];
+  for (const requested of profileCheck.readPaths) {
+    const actual = await realpath(requested).catch(() => null);
+    if (!actual) {
+      return failure('paused', 'invalid_request', `execution read path is unavailable: ${requested}`);
+    }
+    const itemStat = await lstat(actual);
+    if (!itemStat.isFile() && !itemStat.isDirectory()) {
+      return failure('paused', 'invalid_request', `execution read path is unsupported: ${requested}`);
+    }
+    normalizedReadPaths.push({
+      path: actual,
+      directory: itemStat.isDirectory(),
+    });
+  }
+  const stateReal = stateRoot ? await realpath(stateRoot).catch(() => null) : null;
+  if (stateRoot && !stateReal) {
+    return failure('paused', 'invalid_request', 'execution harness state root is unavailable');
+  }
+  const fenceEnv = {
+    ...profileCheck.env,
+    TMPDIR: profileCheck.env.TMPDIR || tempReal,
+  };
 
-  const profileLines = [
-    '(version 1)',
-    '(allow default)',
-    ...(network ? [] : ['(deny network*)']),
-    '(deny file-write*)',
+  const writeRules = [
     `(allow file-write* (subpath ${sbplString(tempReal)}))`,
+    ...(stateReal
+      ? [`(allow file-write* (subpath ${sbplString(stateReal)}))`]
+      : []),
     `(allow file-write* (literal ${sbplString('/dev/null')}))`,
     ...normalizedScope.map((scope) => allowRule(root, scope)),
+  ];
+  const readRules = [
+    `(allow file-read-data (subpath ${sbplString(root)}))`,
+    `(allow file-read-data (subpath ${sbplString(tempReal)}))`,
+    ...(stateReal
+      ? [`(allow file-read-data (subpath ${sbplString(stateReal)}))`]
+      : []),
+    ...normalizedReadPaths.map((item) =>
+      `(allow file-read-data (${item.directory ? 'subpath' : 'literal'} ${sbplString(item.path)}))`),
+  ];
+  const protectedWriteRules = [
     `(deny file-write* (subpath ${sbplString(path.join(root, '.git'))}))`,
     `(deny file-write* (subpath ${sbplString(path.join(root, '.relay'))}))`,
     `(deny file-write* (subpath ${sbplString(path.join(root, 'node_modules'))}))`,
   ];
+  const profileLines = readMode === 'approved-inputs'
+    ? [
+        '(version 1)',
+        '(import "system.sb")',
+        '(allow process*)',
+        '(allow file-read-metadata (subpath "/"))',
+        network ? '(allow network-outbound)' : '(deny network*)',
+        '(deny file-write*)',
+        ...writeRules,
+        ...readRules,
+        ...protectedWriteRules,
+      ]
+    : [
+        '(version 1)',
+        '(allow default)',
+        ...(network ? [] : ['(deny network*)']),
+        '(deny file-write*)',
+        ...normalizedDenyReadRoots.map((candidate) =>
+          `(deny file-read-data (subpath ${sbplString(candidate)}))`),
+        ...writeRules,
+        ...readRules,
+        ...protectedWriteRules,
+      ];
   const profile = profileLines.join('\n');
   try {
     await execFileAsync(SANDBOX_EXEC, ['-p', profile, '--', '/usr/bin/true'], {
@@ -183,11 +299,14 @@ export const createCollabExecutionFence = async ({
     tempRoot: tempReal,
     userId,
     grantVersion,
+    denyReadRoots: normalizedDenyReadRoots,
+    readMode,
+    readPaths: normalizedReadPaths,
+    stateRoot: stateReal,
     network: network === true,
+    networkPolicy,
     profile,
-    env: {
-      TMPDIR: tempReal,
-    },
+    env: fenceEnv,
     wrapInvocation({ binary, args }) {
       const wrappedArgs = ['-p', profile, '--', binary, ...args];
       return {
@@ -206,7 +325,13 @@ export const createCollabExecutionFence = async ({
         tempRoot: tempReal,
         userId,
         grantVersion,
+        denyReadRoots: normalizedDenyReadRoots,
+        readMode,
+        readPaths: normalizedReadPaths,
+        stateRoot: stateReal,
+        env: fenceEnv,
         network: network === true,
+        networkPolicy,
       };
     },
   };

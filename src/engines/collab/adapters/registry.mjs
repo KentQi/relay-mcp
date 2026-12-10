@@ -247,6 +247,18 @@ const buildPrompt = (input, session) => {
   ].join('\n');
 };
 
+const invalidateOfficialSession = (session) => {
+  const historicalRef = session.officialRef || session.officialSessionSeed;
+  if (!historicalRef) return;
+  session.historyRefs ||= [];
+  if (!session.historyRefs.includes(historicalRef)) {
+    session.historyRefs.push(historicalRef);
+  }
+  session.rebuiltFrom = historicalRef;
+  session.officialRef = null;
+  session.officialSessionSeed = null;
+};
+
 const parseJsonLines = (stdout) => {
   const events = [];
   const errors = [];
@@ -766,15 +778,7 @@ export const createCliAdapter = (spec) => {
         }
       }
       if (spec.nativeResumeAvailable === false) {
-        if (session.officialRef) {
-          session.historyRefs ||= [];
-          if (!session.historyRefs.includes(session.officialRef)) {
-            session.historyRefs.push(session.officialRef);
-          }
-          session.rebuiltFrom = session.officialRef;
-          session.officialRef = null;
-          session.officialSessionSeed = null;
-        }
+        invalidateOfficialSession(session);
         return success('rebuild_required', {
           mode: 'rebuild',
           reason: 'native resume is explicitly unavailable for this official interface',
@@ -782,14 +786,7 @@ export const createCliAdapter = (spec) => {
         });
       }
       if (!session.officialRef) {
-        if (session.officialSessionSeed) {
-          session.historyRefs ||= [];
-          if (!session.historyRefs.includes(session.officialSessionSeed)) {
-            session.historyRefs.push(session.officialSessionSeed);
-          }
-          session.rebuiltFrom = session.officialSessionSeed;
-          session.officialSessionSeed = null;
-        }
+        invalidateOfficialSession(session);
         session.rebuiltFrom ||= session.historyRefs?.at(-1) || null;
         return success('rebuild_required', {
           mode: 'rebuild',
@@ -1176,6 +1173,10 @@ export const createCliAdapter = (spec) => {
           'this one-shot CLI path does not expose a host permission transport',
         );
       }
+      if (pending.session.permissionApprovalConsumer) {
+        const consumed = await pending.session.permissionApprovalConsumer(decision);
+        if (!consumed?.ok) return consumed;
+      }
       const answered = await spec.permissionResponder({ request, decision: decision.decision });
       if (!answered?.ok) return answered;
       if (!Array.isArray(answered.events) || answered.events.length === 0) {
@@ -1226,10 +1227,6 @@ export const createCliAdapter = (spec) => {
       pending.turn.result = continuation.result || pending.turn.result;
       pending.turn.continuationTermination = continuation.termination;
       pending.turn.continuationRequestId = request.data.officialRequestId;
-      if (pending.session.permissionApprovalConsumer) {
-        const consumed = await pending.session.permissionApprovalConsumer(decision);
-        if (!consumed?.ok) return consumed;
-      }
       approval.usedAt = new Date().toISOString();
       request.respondedAt = new Date().toISOString();
       request.decision = decision.decision;

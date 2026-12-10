@@ -579,6 +579,46 @@ test('rebuild_after_native_reference_loss_also_invalidates_the_seeded_session', 
   assert.notEqual(invocations[1].argv[seedIndex + 1], oldId);
 });
 
+test('disabled_native_resume_without_official_ref_still_invalidates_the_claude_seed', async () => {
+  const oldId = '7fbb2f00-bf9b-468f-a7bb-44a9ac62b0fc';
+  const newId = '8fbb2f00-bf9b-468f-a7bb-44a9ac62b0fd';
+  const invocations = [];
+  const adapter = createClaudeAdapter({
+    binary: '/fixture/claude',
+    nativeResumeAvailable: false,
+    profile: profile({ models: ['sonnet'] }),
+    runCommand: queuedRunner([[
+      { type: 'system', subtype: 'init', session_id: newId, cwd: ROOT },
+      { type: 'result', subtype: 'success', result: 'fresh replacement result' },
+      { type: 'turn.completed' },
+    ]], invocations),
+  });
+  const { session } = await openFixtureSession(adapter, oldId, { model: 'sonnet' });
+  assert.equal(session.officialRef, null);
+  assert.equal(session.officialSessionSeed, oldId);
+
+  const resumed = await adapter.resumeSession(session, {
+    cwd: session.cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'sonnet',
+    effort: 'low',
+  });
+  assert.equal(resumed.status, 'rebuild_required');
+  assert.equal(session.officialSessionSeed, null);
+  assert.deepEqual(session.historyRefs, [oldId]);
+
+  const rebuilt = await adapter.startTurn(session, inputFor('turn-disabled-native-seed'));
+  assert.equal(rebuilt.ok, true, rebuilt.message);
+  const seedIndex = invocations[0].argv.indexOf('--session-id');
+  assert.ok(seedIndex > 0);
+  assert.notEqual(invocations[0].argv[seedIndex + 1], oldId);
+  assert.match(
+    invocations[0].argv[seedIndex + 1],
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+  );
+});
+
 test('synthetic_adapter_exercises_permission_follow_up_cancel_and_close', async () => {
   const action = { kind: 'file_write', path: 'src/output.txt' };
   const digest = collabConstraintsDigest(action);

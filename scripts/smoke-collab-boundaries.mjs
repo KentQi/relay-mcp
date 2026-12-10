@@ -17,7 +17,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import test from 'node:test';
 import { collabConstraintsDigest } from '../src/engines/collab/contract.mjs';
 import {
@@ -568,7 +569,7 @@ test('_approval_workspace_and_adapter_enforce_write_scope_before_effect', async 
   }
 });
 
-test('_store_approval_is_consumed_only_after_same_turn_permission_continuation', async () => {
+test('_authoritative_approval_is_consumed_before_responder_and_blocks_a_second_session', async () => {
   const repo = createRepository();
   const store = await makeStore(repo, { profile: 'synthetic' });
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
@@ -598,6 +599,8 @@ test('_store_approval_is_consumed_only_after_same_turn_permission_continuation',
       expiresAt: 1_900_000_060_000,
     }));
     await store.authorizeApproval(userDecision({ approvalId: requested.approval.approvalId }));
+    const responderCalls = [];
+    const responderObservedStatuses = [];
     const events = [
       { type: 'session.started', session_id: 'synthetic-permission-store' },
       {
@@ -625,8 +628,20 @@ test('_store_approval_is_consumed_only_after_same_turn_permission_continuation',
         stdout: `${events.map((event) => JSON.stringify(event)).join('\n')}\n`,
         stderr: '',
       }),
+      permissionResponder: async () => {
+        responderCalls.push({});
+        responderObservedStatuses.push(store.getApproval(requested.approval.approvalId).status);
+        return {
+          ok: true,
+          events: [
+            { type: 'assistant.message', content: 'authorized continuation' },
+            { type: 'result', subtype: 'success', result: 'authorized result' },
+            { type: 'turn.completed' },
+          ],
+        };
+      },
     });
-    const opened = await adapter.openSession({
+    const sessionContext = {
       cwd: made.worktree.path,
       participantId: 'participant-a',
       role: 'backend',
@@ -638,15 +653,18 @@ test('_store_approval_is_consumed_only_after_same_turn_permission_continuation',
       grantVersion: 1,
       permissionApprovals: [requested.approval],
       permissionApprovalConsumer: store.consumePermissionApproval,
-    });
-    assert.equal(opened.ok, true, opened.message);
-    const pending = await adapter.startTurn(opened.session, {
+    };
+    const firstOpened = await adapter.openSession(sessionContext);
+    const secondOpened = await adapter.openSession(sessionContext);
+    assert.equal(firstOpened.ok, true, firstOpened.message);
+    assert.equal(secondOpened.ok, true, secondOpened.message);
+    const firstPending = await adapter.startTurn(firstOpened.session, {
       turnId: 'turn-permission-store',
       messages: [{ messageId: 'permission-message', body: 'data only' }],
       inputRefs: [],
     });
-    const permission = pending.events.find((event) => event.type === 'permission_request');
-    const responded = await adapter.respondPermission(permission, {
+    const firstPermission = firstPending.events.find((event) => event.type === 'permission_request');
+    const responded = await adapter.respondPermission(firstPermission, {
       decision: 'allow',
       actor: { kind: 'user', id: 'user-1', authenticated: true },
       trustedChannel: true,
@@ -657,19 +675,31 @@ test('_store_approval_is_consumed_only_after_same_turn_permission_continuation',
       expiresAt: requested.approval.expiresAt,
     });
     assert.equal(responded.ok, true, responded.message);
+    assert.deepEqual(responderObservedStatuses, ['consumed']);
     assert.equal(store.getApproval(requested.approval.approvalId).status, 'consumed');
-    const replay = await store.consumePermissionApproval({
-      approvalId: requested.approval.approvalId,
+    const secondPending = await adapter.startTurn(secondOpened.session, {
+      turnId: 'turn-permission-store',
+      messages: [{ messageId: 'permission-message', body: 'data only' }],
+      inputRefs: [],
+    });
+    const secondPermission = secondPending.events.find((event) => event.type === 'permission_request');
+    const secondEventsBefore = secondPending.turn.events.length;
+    const replay = await adapter.respondPermission(secondPermission, {
       decision: 'allow',
       actor: { kind: 'user', id: 'user-1', authenticated: true },
       trustedChannel: true,
       turnId: 'turn-permission-store',
+      approvalId: requested.approval.approvalId,
       actionDigest: collabConstraintsDigest(action),
       grantVersion: 1,
       expiresAt: requested.approval.expiresAt,
     });
     assert.equal(replay.ok, false);
     assert.equal(replay.code, 'approval_consumed');
+    assert.equal(responderCalls.length, 1);
+    assert.equal(secondPending.turn.events.length, secondEventsBefore);
+    assert.equal(secondPending.turn.result, null);
+    assert.equal(secondPending.turn.status, 'permission_required');
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }
@@ -901,6 +931,120 @@ test('_git_artifacts_require_registered_input_and_survive_owner_release', async 
   }
 });
 
+test('_node_output_git_artifact_requires_base_descended_current_head_and_survives_release', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const first = await manager.manager.createWriterWorktree({
+      runId: 'run-output-git',
+      nodeId: 'node-a',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+    });
+    const second = await manager.manager.createWriterWorktree({
+      runId: 'run-output-git',
+      nodeId: 'node-b',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/b/**'],
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+    });
+    assert.equal(first.ok, true, first.message);
+    assert.equal(second.ok, true, second.message);
+
+    writeFileSync(path.join(first.worktree.path, 'src', 'a', 'generated.txt'), 'node-a output\n');
+    git(first.worktree.path, 'add', 'src/a/generated.txt');
+    git(first.worktree.path, 'commit', '-m', 'node-a generated output');
+    const outputCommit = git(first.worktree.path, 'rev-parse', 'HEAD');
+    assert.notEqual(outputCommit, repo.baseSha);
+
+    const foreignBranch = 'relay-foreign-output-test';
+    git(repo.root, 'checkout', '-b', foreignBranch, repo.baseSha);
+    writeFileSync(path.join(repo.root, 'src', 'a', 'foreign.txt'), 'foreign output\n');
+    git(repo.root, 'add', 'src/a/foreign.txt');
+    git(repo.root, 'commit', '-m', 'foreign sibling output');
+    const foreignCommit = git(repo.root, 'rev-parse', 'HEAD');
+    git(repo.root, 'checkout', 'main');
+
+    const recorded = await manager.manager.recordArtifact({
+      runId: 'run-output-git',
+      nodeId: 'node-a',
+      turnId: 'turn-output',
+      ref: {
+        kind: 'git',
+        source: 'output',
+        object: outputCommit,
+        path: 'src/a/generated.txt',
+      },
+    });
+    assert.equal(recorded.ok, true, recorded.message);
+    assert.equal(recorded.artifact.ref.source, 'output');
+    assert.equal(recorded.artifact.ref.resolvedCommit, outputCommit);
+    assert.equal(
+      recorded.artifact.ref.resolvedTree,
+      git(first.worktree.path, 'rev-parse', `${outputCommit}^{tree}`),
+    );
+
+    const crossNode = await manager.manager.recordArtifact({
+      runId: 'run-output-git',
+      nodeId: 'node-b',
+      turnId: 'turn-output',
+      ref: {
+        kind: 'git',
+        source: 'output',
+        object: outputCommit,
+        path: 'src/a/generated.txt',
+      },
+    });
+    assert.equal(crossNode.ok, false);
+    assert.equal(crossNode.code, 'unapproved_git_output');
+
+    const siblingObject = await manager.manager.recordArtifact({
+      runId: 'run-output-git',
+      nodeId: 'node-a',
+      turnId: 'turn-output',
+      ref: {
+        kind: 'git',
+        source: 'output',
+        object: foreignCommit,
+        path: 'src/a/foreign.txt',
+      },
+    });
+    assert.equal(siblingObject.ok, false);
+    assert.equal(siblingObject.code, 'unapproved_git_output');
+
+    const released = await manager.manager.releaseWriterWorktree({
+      runId: 'run-output-git',
+      nodeId: 'node-a',
+    });
+    assert.equal(released.ok, true, released.message);
+    assert.equal(existsSync(first.worktree.path), false);
+
+    const verified = await manager.manager.verifyArtifact({
+      runId: 'run-output-git',
+      artifactId: recorded.artifact.artifactId,
+    });
+    assert.equal(verified.ok, true, verified.message);
+    assert.equal(verified.actual, sha256('node-a output\n'));
+    assert.equal(
+      git(repo.root, 'rev-parse', recorded.artifact.ref.durableRef),
+      outputCommit,
+    );
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
 test('_run_and_node_ids_cannot_traverse_collaboration_runtime_root', async () => {
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
@@ -970,6 +1114,163 @@ test('result_mode_uses_isolated_workspace_and_can_register_git_input_hash', asyn
     assert.equal(gitInput.artifact.sha256, sha256('# fixture\n'));
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_result_fence_reads_registered_inputs_but_denies_unapproved_repository_files', async () => {
+  if (!existsSync('/usr/bin/sandbox-exec')) {
+    return;
+  }
+  const repo = createRepository();
+  mkdirSync(path.join(repo.root, 'private'), { recursive: true });
+  writeFileSync(path.join(repo.root, 'private', 'unapproved.txt'), 'unapproved-secret-data\n');
+  const outsideRoot = mkdtempSync(path.join(tmpdir(), 'relay-result-unapproved-outside-'));
+  writeFileSync(path.join(outsideRoot, 'secret.txt'), 'outside-secret-data\n');
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const resultSpace = await manager.manager.createResultWorkspace({
+      runId: 'run-result-read-fence',
+      nodeId: 'node-result-read-fence',
+      inputRefs: ['approved-readme'],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [{
+        inputRef: 'approved-readme',
+        object: repo.baseSha,
+        path: 'README.md',
+      }],
+    });
+    assert.equal(resultSpace.ok, true, resultSpace.message);
+    const approved = path.join(repo.root, 'README.md');
+    const unapproved = path.join(repo.root, 'private', 'unapproved.txt');
+    const outsideUnapproved = path.join(outsideRoot, 'secret.txt');
+    const script = [
+      "const fs = require('node:fs');",
+      "const output = { approved: null, approvedError: null, unapproved: null, unapprovedError: null, outside: null, outsideError: null };",
+      "try { output.approved = fs.readFileSync(process.argv[1], 'utf8'); } catch (error) { output.approvedError = error.code; }",
+      "try { output.unapproved = fs.readFileSync(process.argv[2], 'utf8'); } catch (error) { output.unapprovedError = error.code; }",
+      "try { output.outside = fs.readFileSync(process.argv[3], 'utf8'); } catch (error) { output.outsideError = error.code; }",
+      'process.stdout.write(JSON.stringify(output));',
+    ].join('');
+    const wrapped = resultSpace.workspace.executionFence.wrapInvocation({
+      binary: process.execPath,
+      args: ['-e', script, approved, unapproved, outsideUnapproved],
+      cwd: resultSpace.workspace.path,
+    });
+    const child = spawnSync(wrapped.binary, wrapped.args, {
+      cwd: resultSpace.workspace.path,
+      encoding: 'utf8',
+    });
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+    const observed = JSON.parse(child.stdout);
+    assert.equal(observed.approved, '# fixture\n');
+    assert.equal(observed.approvedError, null);
+    assert.equal(observed.unapproved, null);
+    assert.match(observed.unapprovedError, /^(EPERM|EACCES)$/);
+    assert.equal(observed.outside, null);
+    assert.match(observed.outsideError, /^(EPERM|EACCES)$/);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+    rmSync(outsideRoot, { recursive: true, force: true });
+  }
+});
+
+test('_codex_writer_fence_has_provider_network_and_isolated_harness_state', async () => {
+  if (!existsSync('/usr/bin/sandbox-exec')) {
+    return;
+  }
+  const repo = createRepository();
+  const harnessSource = mkdtempSync(path.join(tmpdir(), 'relay-codex-harness-source-'));
+  mkdirSync(path.join(harnessSource, 'codex'), { recursive: true });
+  writeFileSync(path.join(harnessSource, 'codex', 'auth.json'), '{"fixture":"auth"}\n');
+  writeFileSync(path.join(harnessSource, 'codex', 'config.toml'), 'model = "fixture"\n');
+  chmodSync(path.join(harnessSource, 'codex', 'auth.json'), 0o600);
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const server = createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/plain' });
+    response.end('network-ok');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  try {
+    const made = await manager.manager.createWriterWorktree({
+      runId: 'run-codex-fence',
+      nodeId: 'node-codex',
+      adapterId: 'codex',
+      harnessStateSource: path.join(harnessSource, 'codex'),
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+    });
+    assert.equal(made.ok, true, made.message);
+    assert.equal(made.worktree.executionFence.network, true);
+    assert.equal(made.worktree.executionFence.networkPolicy, 'official-provider');
+    assert.match(
+      made.worktree.executionFence.stateRoot,
+      /\.relay\/collab\/run-codex-fence\/harness\/node-codex$/,
+    );
+    assert.equal(
+      readFileSync(path.join(made.worktree.executionFence.stateRoot, 'codex', 'auth.json'), 'utf8'),
+      '{"fixture":"auth"}\n',
+    );
+    assert.equal(
+      made.worktree.executionFence.env.CODEX_HOME,
+      path.join(made.worktree.executionFence.stateRoot, 'codex'),
+    );
+
+    const script = [
+      "const http = require('node:http');",
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      `const url = ${JSON.stringify(`http://127.0.0.1:${address.port}/`)};`,
+      "http.get(url, (response) => { let body = ''; response.on('data', (chunk) => { body += chunk; }); response.on('end', () => {",
+      "fs.writeFileSync(path.join(process.env.CODEX_HOME, 'network-proof.txt'), body);",
+      "process.stdout.write(body);",
+      "}); }).on('error', (error) => { process.stderr.write(error.message); process.exitCode = 1; });",
+    ].join('');
+    const wrapped = made.worktree.executionFence.wrapInvocation({
+      binary: process.execPath,
+      args: ['-e', script],
+      cwd: made.worktree.path,
+    });
+    const child = await new Promise((resolve) => {
+      const processHandle = spawn(wrapped.binary, wrapped.args, {
+        cwd: made.worktree.path,
+        env: {
+          ...process.env,
+          ...made.worktree.executionFence.env,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      processHandle.stdout.on('data', (chunk) => {
+        stdout += chunk.toString('utf8');
+      });
+      processHandle.stderr.on('data', (chunk) => {
+        stderr += chunk.toString('utf8');
+      });
+      processHandle.on('close', (status) => {
+        resolve({ status, stdout, stderr });
+      });
+    });
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+    assert.equal(child.stdout, 'network-ok');
+    assert.equal(
+      readFileSync(path.join(made.worktree.executionFence.stateRoot, 'codex', 'network-proof.txt'), 'utf8'),
+      'network-ok',
+    );
+  } finally {
+    const closed = new Promise((resolve) => server.close(resolve));
+    server.closeAllConnections?.();
+    await closed;
+    rmSync(repo.root, { recursive: true, force: true });
+    rmSync(harnessSource, { recursive: true, force: true });
   }
 });
 
