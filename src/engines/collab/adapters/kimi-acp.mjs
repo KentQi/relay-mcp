@@ -1,17 +1,35 @@
 import { createHash } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
+import {
+  chmod,
+  lstat,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  stat,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   ADAPTER_OPERATIONS,
   collabConstraintsDigest,
 } from '../contract.mjs';
-import { collabAdapterCapability } from './registry.mjs';
+import { createKimiAcpStdioTransport } from './kimi-acp-stdio.mjs';
+import {
+  collabAdapterCapability,
+  resolveAdapterBinary,
+} from './registry.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 
 export const KIMI_ACP_ADAPTER_ID = 'kimi-code';
 export const KIMI_ACP_TRANSPORT = 'kimi-acp-jsonl';
 export const KIMI_ACP_PROTOCOL_VERSION = 1;
 export const KIMI_ACP_EXPECTED_VERSION = '2.9.1';
+export const KIMI_ACP_DEFAULT_BINARY = 'kimi';
+const DEFAULT_CONTROL_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000;
+const MAX_CONTROL_TIMEOUT_MS = 5 * 60_000;
+const MAX_PROMPT_TIMEOUT_MS = 4 * 60 * 60_000;
 
 const REVERSE_DENIED_METHODS = new Set([
   'fs/read_text_file',
@@ -45,6 +63,11 @@ const errorCode = (error) =>
 const isTimeout = (error) =>
   errorCode(error) === 'rpc_timeout'
   || /time(?:d)?\s*out|timeout/i.test(safeMessage(error));
+
+const boundedTimeout = (value, fallback, maximum) =>
+  Number.isSafeInteger(value) && value > 0
+    ? Math.min(value, maximum)
+    : fallback;
 
 const rpcError = (rpcCode, message) => {
   const error = new Error(message);
@@ -95,6 +118,33 @@ const resolveCwd = async (cwd) => {
   const metadata = await stat(actual);
   if (!metadata.isDirectory()) {
     throw new Error('session cwd must be a directory');
+  }
+  return actual;
+};
+
+const createPrivateProbeWorkspace = async (baseDir) => {
+  const root = path.resolve(
+    typeof baseDir === 'string' && baseDir.trim() !== ''
+      ? baseDir
+      : tmpdir(),
+  );
+  const created = await mkdtemp(path.join(root, 'relay-kimi-probe-'));
+  await chmod(created, 0o700);
+  const actual = await realpath(created);
+  const metadata = await lstat(actual);
+  if (
+    metadata.isSymbolicLink()
+    || !metadata.isDirectory()
+    || (metadata.mode & 0o777) !== 0o700
+    || (
+      typeof process.getuid === 'function'
+      && metadata.uid !== process.getuid()
+    )
+  ) {
+    throw new Error('Kimi probe scratch directory is not private');
+  }
+  if ((await readdir(actual)).length !== 0) {
+    throw new Error('Kimi probe scratch directory is not empty');
   }
   return actual;
 };
@@ -238,6 +288,11 @@ const receiptFromOutcome = (outcome, session, turn) => {
  */
 export const createKimiAcpAdapter = (options = {}) => {
   const profile = options.profile || {};
+  const binary = resolveAdapterBinary({
+    binary: options.binary,
+    envKey: 'RELAY_KIMI_BIN',
+    command: KIMI_ACP_DEFAULT_BINARY,
+  });
   const authentication = profile.authentication || { status: 'unverified' };
   const verified = (
     profile.verified === true
@@ -252,6 +307,16 @@ export const createKimiAcpAdapter = (options = {}) => {
   const evidenceRef = String(
     profile.evidenceRef
     || `unverified:${KIMI_ACP_ADAPTER_ID}:${version}:initialize`,
+  );
+  const controlTimeoutMs = boundedTimeout(
+    options.controlTimeoutMs ?? options.requestTimeoutMs,
+    DEFAULT_CONTROL_TIMEOUT_MS,
+    MAX_CONTROL_TIMEOUT_MS,
+  );
+  const promptTimeoutMs = boundedTimeout(
+    options.promptTimeoutMs,
+    DEFAULT_PROMPT_TIMEOUT_MS,
+    MAX_PROMPT_TIMEOUT_MS,
   );
   const capabilityResult = collabAdapterCapability(
     KIMI_ACP_ADAPTER_ID,
@@ -292,6 +357,7 @@ export const createKimiAcpAdapter = (options = {}) => {
   let initialized = false;
   let initializePromise = null;
   let initializeResult = null;
+  let verifiedWorkspaceRoot = options.workspaceRoot || profile.workspaceRoot || null;
   let protocolFailure = null;
   const sessions = new Map();
   const turns = new Map();
@@ -418,42 +484,93 @@ export const createKimiAcpAdapter = (options = {}) => {
     }
   };
 
+  const createTransport = async ({
+    cwd = verifiedWorkspaceRoot || options.workspaceRoot,
+    purpose = 'session',
+  } = {}) => {
+    const transportFactory = options.transportFactory || ((handlers) =>
+      createKimiAcpStdioTransport({
+        ...handlers,
+        binary,
+        cwd,
+        env: options.env,
+        maxLineBytes: options.maxLineBytes,
+        maxStderrBytes: options.maxStderrBytes,
+        requestTimeoutMs: controlTimeoutMs,
+        closeTimeoutMs: options.closeTimeoutMs,
+        maxPendingNotifications: options.maxPendingNotifications,
+      }));
+    const probe = purpose === 'probe';
+    const candidate = await transportFactory({
+      onRequest: probe
+        ? async () => {
+            throw rpcError(
+              -32601,
+              'reverse requests are unavailable during the ephemeral probe',
+            );
+          }
+        : handleRequest,
+      onNotification: probe
+        ? async () => ({ ok: true, status: 'probe_ignored' })
+        : handleNotification,
+      onProtocolError: probe ? () => {} : handleProtocolError,
+      onError: probe
+        ? () => {}
+        : (error) => {
+            revoked('transport_error', safeMessage(error));
+          },
+      cwd,
+      purpose,
+    });
+    if (
+      !candidate
+      || typeof candidate.request !== 'function'
+      || typeof candidate.notify !== 'function'
+      || typeof candidate.close !== 'function'
+    ) {
+      await candidate?.close?.().catch?.(() => {});
+      throw capabilityError(
+        'transport_contract_invalid',
+        'Kimi ACP transport must expose request, notify, and close',
+      );
+    }
+    return candidate;
+  };
+
   const ensureTransport = async () => {
     if (transport) return transport;
     if (protocolFailure) throw protocolFailure;
     if (transportPromise) return transportPromise;
-    if (typeof options.transportFactory !== 'function') {
-      throw capabilityError(
-        'transport_unavailable',
-        'an injected Kimi ACP transportFactory is required',
-      );
-    }
-    transportPromise = (async () => {
-      const candidate = await options.transportFactory({
-        onRequest: handleRequest,
-        onNotification: handleNotification,
-        onProtocolError: handleProtocolError,
-      });
-      if (
-        !candidate
-        || typeof candidate.request !== 'function'
-        || typeof candidate.notify !== 'function'
-        || typeof candidate.close !== 'function'
-      ) {
-        throw capabilityError(
-          'transport_contract_invalid',
-          'Kimi ACP transport must expose request, notify, and close',
-        );
-      }
-      transport = candidate;
-      return transport;
-    })();
+    transportPromise = createTransport();
     try {
-      return await transportPromise;
+      transport = await transportPromise;
+      return transport;
     } catch (error) {
       transportPromise = null;
       throw error;
     }
+  };
+
+  const initializeTransport = async (rpc) => {
+    const response = await rpc.request('initialize', {
+      protocolVersion: KIMI_ACP_PROTOCOL_VERSION,
+      clientCapabilities: {
+        fs: {
+          readTextFile: false,
+          writeTextFile: false,
+        },
+        terminal: false,
+        auth: {
+          terminal: false,
+        },
+      },
+      clientInfo: {
+        name: 'relay-mcp',
+        version: '2.1.3',
+      },
+    });
+    validateInitialize(response);
+    return response;
   };
 
   const ensureInitialized = async () => {
@@ -461,24 +578,7 @@ export const createKimiAcpAdapter = (options = {}) => {
     if (initializePromise) return initializePromise;
     initializePromise = (async () => {
       const rpc = await ensureTransport();
-      const response = await rpc.request('initialize', {
-        protocolVersion: KIMI_ACP_PROTOCOL_VERSION,
-        clientCapabilities: {
-          fs: {
-            readTextFile: false,
-            writeTextFile: false,
-          },
-          terminal: false,
-          auth: {
-            terminal: false,
-          },
-        },
-        clientInfo: {
-          name: 'relay-mcp',
-          version: '2.1.3',
-        },
-      });
-      validateInitialize(response);
+      const response = await initializeTransport(rpc);
       initializeResult = response;
       initialized = true;
       return response;
@@ -623,6 +723,145 @@ export const createKimiAcpAdapter = (options = {}) => {
       models: [...confirmed.models],
       evidenceRef: confirmed.evidenceRef,
       configId: confirmed.option.id,
+    };
+  };
+
+  const verifyProviderSession = async (input, {
+    rpc,
+    response,
+    workspace,
+  }) => {
+    if (capability.verified !== true) {
+      throw capabilityError(
+        'authentication_unverified',
+        'trusted Kimi ACP profile is not authenticated and verified',
+      );
+    }
+    let created;
+    try {
+      created = await rpc.request('session/new', {
+        cwd: workspace,
+        additionalDirectories: [],
+        mcpServers: [],
+      });
+    } catch (error) {
+      revoked('provider_unavailable', safeMessage(error));
+      throw capabilityError(
+        'provider_unavailable',
+        `Kimi ACP provider/session is unavailable: ${safeMessage(error)}`,
+      );
+    }
+    if (typeof created?.sessionId !== 'string' || created.sessionId === '') {
+      revoked('provider_unavailable', 'session/new did not return a sessionId');
+      throw capabilityError(
+        'provider_unavailable',
+        'Kimi ACP session/new did not return a sessionId',
+      );
+    }
+    const selected = await selectModel(
+      created.sessionId,
+      created.configOptions,
+      input.model || profile.defaultModel || null,
+    );
+    if (!selected.ok) {
+      revoked(
+        selected.code || 'model_config_unavailable',
+        selected.message || 'session/new did not expose a usable model',
+      );
+      throw capabilityError(
+        selected.code || 'model_config_unavailable',
+        selected.message || 'Kimi ACP session model configuration is unavailable',
+      );
+    }
+    if (
+      Array.isArray(profile.models)
+      && JSON.stringify(profile.models) !== JSON.stringify(selected.models)
+    ) {
+      revoked(
+        'capability_mismatch',
+        'session/new model catalog does not match the trusted profile',
+      );
+      throw capabilityError(
+        'capability_mismatch',
+        'Kimi ACP session model catalog does not match the trusted profile',
+      );
+    }
+    if (
+      profile.defaultModel
+      && profile.defaultModel !== selected.model
+    ) {
+      revoked(
+        'capability_mismatch',
+        `session/new effective model ${selected.model} does not match configured model ${profile.defaultModel}`,
+      );
+      throw capabilityError(
+        'capability_mismatch',
+        'Kimi ACP effective model does not match the trusted profile',
+      );
+    }
+    let sessionClosed = false;
+    if (response.agentCapabilities?.sessionCapabilities?.close) {
+      await rpc.request('session/close', {
+        sessionId: created.sessionId,
+      });
+      sessionClosed = true;
+    }
+    const measuredEvidenceRef =
+      `acp-session-new:${collabConstraintsDigest({
+        agentInfo: response.agentInfo,
+        protocolVersion: response.protocolVersion,
+        providerSessionId: created.sessionId,
+        model: selected.model,
+        models: selected.models,
+        modelEvidenceRef: selected.evidenceRef,
+      })}`;
+    const measuredAuthentication = {
+      status: 'provider_session_accepted',
+      evidenceRef: measuredEvidenceRef,
+    };
+    const measured = collabAdapterCapability(
+      KIMI_ACP_ADAPTER_ID,
+      {
+        version: response.agentInfo.version,
+        evidenceRef: measuredEvidenceRef,
+        verified: true,
+        transport: KIMI_ACP_TRANSPORT,
+        operations: profile.operations || [...ADAPTER_OPERATIONS],
+        models: [...selected.models],
+        defaultModel: selected.model,
+        supportsEffort: false,
+        authentication: measuredAuthentication,
+        catalogEvidenceRef: selected.evidenceRef,
+        configurationEvidenceRef: selected.evidenceRef,
+      },
+      {
+        transport: KIMI_ACP_TRANSPORT,
+        operations: profile.operations || [...ADAPTER_OPERATIONS],
+        supportsEffort: false,
+      },
+    );
+    if (!measured.ok) {
+      revoked(
+        'capability_invalid',
+        measured.receipt?.error?.message || 'measured Kimi capability is invalid',
+      );
+      throw capabilityError(
+        'capability_invalid',
+        measured.receipt?.error?.message || 'measured Kimi capability is invalid',
+      );
+    }
+    capability = measured.capability;
+    capabilityErrorValue = null;
+    return {
+      response,
+      workspace,
+      sessionId: created.sessionId,
+      sessionClosed,
+      model: selected.model,
+      models: [...selected.models],
+      modelEvidenceRef: selected.evidenceRef,
+      measuredEvidenceRef,
+      measuredAuthentication,
     };
   };
 
@@ -964,36 +1203,144 @@ export const createKimiAcpAdapter = (options = {}) => {
     getCapability: () => clone(capability),
     getCapabilityError: () => clone(capabilityErrorValue),
 
-    async probe() {
+    async probe(input = {}) {
+      let probeTransport = null;
+      let probeWorkspace = null;
+      let outcome;
       try {
-        const response = await ensureInitialized();
-        return success('initialized', {
-          result: {
-            protocolVersion: response.protocolVersion,
-            agentInfo: {
-              name: response.agentInfo.name,
-              version: response.agentInfo.version,
-            },
-            agentCapabilities: clone(response.agentCapabilities || {}),
-          },
-          capability: clone(capability),
-          authentication: {
-            status: verified
-              ? authenticationStatus(authentication)
-              : 'unverified',
-          },
+        probeWorkspace = await createPrivateProbeWorkspace(
+          options.probeScratchRoot,
+        );
+        probeTransport = await createTransport({
+          cwd: probeWorkspace,
+          purpose: 'probe',
         });
+        const response = await initializeTransport(probeTransport);
+        if (input.runVerification === true) {
+          try {
+            const verifiedSession = await verifyProviderSession(input, {
+              rpc: probeTransport,
+              response,
+              workspace: probeWorkspace,
+            });
+            outcome = success('ready', {
+              result: {
+                protocolVersion: verifiedSession.response.protocolVersion,
+                agentInfo: {
+                  name: verifiedSession.response.agentInfo.name,
+                  version: verifiedSession.response.agentInfo.version,
+                },
+                agentCapabilities: clone(
+                  verifiedSession.response.agentCapabilities || {},
+                ),
+                workspace: verifiedSession.workspace,
+                providerSessionAvailable: true,
+                providerSessionClosed: verifiedSession.sessionClosed,
+                model: verifiedSession.model,
+                models: verifiedSession.models,
+                modelEvidenceRef: verifiedSession.modelEvidenceRef,
+                transport: KIMI_ACP_TRANSPORT,
+                configured: {
+                  version: profile.version || null,
+                  models: clone(profile.models || null),
+                  defaultModel: profile.defaultModel || null,
+                  authentication: clone(authentication),
+                  evidenceRef: profile.evidenceRef || null,
+                  operations: clone(profile.operations || null),
+                },
+                measured: {
+                  version: verifiedSession.response.agentInfo.version,
+                  models: [...verifiedSession.models],
+                  defaultModel: verifiedSession.model,
+                  authentication: clone(verifiedSession.measuredAuthentication),
+                  evidenceRef: verifiedSession.measuredEvidenceRef,
+                  languageEffort: null,
+                },
+              },
+              capability: clone(capability),
+              authentication: clone(verifiedSession.measuredAuthentication),
+            });
+          } catch (error) {
+            if (error?.capabilityFailure === true) {
+              revoked(error.adapterCode, safeMessage(error));
+              outcome = failure(
+                'capability_unavailable',
+                error.adapterCode,
+                `${KIMI_ACP_ADAPTER_ID}: ${safeMessage(error)}`,
+              );
+            } else {
+              outcome = transportFailure(error, 'provider session verification');
+            }
+          }
+        } else {
+          outcome = success('initialized', {
+            result: {
+              protocolVersion: response.protocolVersion,
+              agentInfo: {
+                name: response.agentInfo.name,
+                version: response.agentInfo.version,
+              },
+              agentCapabilities: clone(response.agentCapabilities || {}),
+            },
+            capability: clone(capability),
+            authentication: {
+              status: verified
+                ? authenticationStatus(authentication)
+                : 'unverified',
+            },
+          });
+        }
       } catch (error) {
         if (error?.capabilityFailure === true) {
           revoked(error.adapterCode, safeMessage(error));
-          return failure(
+          outcome = failure(
             'capability_unavailable',
             error.adapterCode,
             `${KIMI_ACP_ADAPTER_ID}: ${safeMessage(error)}`,
           );
+        } else {
+          outcome = transportFailure(error, 'initialize');
         }
-        return transportFailure(error, 'initialize');
       }
+      let cleanupError = null;
+      if (probeTransport) {
+        try {
+          const transportEvidence = await probeTransport.close();
+          if (
+            transportEvidence
+            && (
+              transportEvidence.exited === false
+              || transportEvidence.running === true
+            )
+          ) {
+            cleanupError = new Error('Kimi probe transport did not exit');
+          } else if (outcome?.ok === true) {
+            outcome.result = {
+              ...(outcome.result || {}),
+              probeTransportEvidence: transportEvidence,
+            };
+          }
+        } catch (error) {
+          cleanupError = error;
+        }
+      }
+      if (probeWorkspace) {
+        try {
+          await rm(probeWorkspace, { recursive: true, force: true });
+        } catch (error) {
+          cleanupError ||= error;
+        }
+      }
+      if (cleanupError) {
+        const message = `Kimi probe cleanup failed: ${safeMessage(cleanupError)}`;
+        revoked('probe_cleanup_failed', message);
+        return failure(
+          'capability_unavailable',
+          'probe_cleanup_failed',
+          `${KIMI_ACP_ADAPTER_ID}: ${message}`,
+        );
+      }
+      return outcome;
     },
 
     async openSession(context = {}) {
@@ -1315,6 +1662,8 @@ export const createKimiAcpAdapter = (options = {}) => {
               type: 'text',
               text: promptText,
             }],
+          }, {
+            timeoutMs: promptTimeoutMs,
           })
         ));
         runtime.finalizePromise = promptPromise.then(

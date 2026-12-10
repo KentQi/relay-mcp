@@ -53,6 +53,7 @@ const suites = [
   'scripts/smoke-collab-coordinator.mjs',
   'scripts/smoke-collab-scheduler.mjs',
   'scripts/smoke-collab-adapters.mjs',
+  'scripts/smoke-collab-kimi-acp-stdio.mjs',
   'scripts/smoke-collab-boundaries.mjs',
 ];
 

@@ -506,6 +506,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     version: profile.version,
     verified,
     evidenceRef: profile.evidenceRef,
+    transport: 'permission-host-stream-json',
     operations: [...ADAPTER_OPERATIONS],
     models: [...profile.models],
     supportsEffort: profile.supportsEffort === true,
@@ -859,9 +860,9 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       return clone(currentCapability);
     },
 
-    async probe() {
+    async probe({ workspaceRoot } = {}) {
       const cwd = await realpath(
-        options.cwd || profile.workspaceRoot || process.cwd(),
+        workspaceRoot || options.workspaceRoot || options.cwd || profile.workspaceRoot || process.cwd(),
       ).catch(() => null);
       if (!cwd) {
         return failure(
@@ -921,9 +922,10 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       }
       const verifiedCapability = measuredCapability(true);
       currentCapability = verifiedCapability.capability;
-      return success('ready', {
+      const capability = clone(currentCapability);
+      const ready = success('ready', {
         result: {
-          capability: clone(currentCapability),
+          capability,
           version: actualVersion,
           versionEvidence,
           versionOutput: versionRun.stdout.trim(),
@@ -937,6 +939,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           },
         },
       });
+      return { ...ready, capability };
     },
 
     async openSession(context = {}) {

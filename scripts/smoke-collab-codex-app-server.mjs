@@ -958,3 +958,88 @@ test('legacy_read_only_access_and_caller_sandbox_fields_are_rejected_before_thre
     false,
   );
 });
+
+test('runtime_session_fence_contract_is_persisted_and_revalidated_before_each_turn', async (t) => {
+  const fixture = makeAppServerFixture(t);
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+  const executionFence = {
+    version: 1,
+    verified: true,
+    backend: 'sandbox-exec',
+    workspaceRoot: fixture.workspace,
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 7,
+  };
+  const opened = await adapter.openSession({
+    sessionId: 'session-runtime-fence',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 7,
+    executionFence,
+  });
+  t.after(() => adapter.closeSession(opened.session).catch(() => null));
+  assert.equal(opened.ok, true, opened.message);
+  assert.deepEqual(opened.session.executionFence, executionFence);
+  assert.equal(opened.session.userId, 'user-1');
+  assert.equal(opened.session.grantVersion, 7);
+  assert.deepEqual(opened.session.writeScope, ['src/**']);
+
+  const fenceRoot = realpathSync(opened.session.executionFence.workspaceRoot);
+  assert.equal(fenceRoot, fixture.workspace);
+  assert.equal(opened.session.executionFence.backend, 'sandbox-exec');
+
+  opened.session.executionFence.grantVersion = 8;
+  const grantChanged = await adapter.startTurn(
+    opened.session,
+    inputFor('runtime-fence-grant'),
+  );
+  assert.equal(grantChanged.ok, false);
+  assert.equal(grantChanged.code, 'grant_version_changed');
+  assert.equal(
+    fixture.log().some((entry) =>
+      entry.kind === 'received'
+      && entry.message?.method === 'turn/start'),
+    false,
+  );
+
+  opened.session.executionFence.grantVersion = 7;
+  opened.session.executionFence.userId = 'user-2';
+  const userChanged = await adapter.startTurn(
+    opened.session,
+    inputFor('runtime-fence-user'),
+  );
+  assert.equal(userChanged.ok, false);
+  assert.equal(userChanged.code, 'user_constraint_violation');
+
+  opened.session.executionFence.userId = 'user-1';
+  opened.session.executionFence.writeScope = ['test/**'];
+  const scopeChanged = await adapter.startTurn(
+    opened.session,
+    inputFor('runtime-fence-scope'),
+  );
+  assert.equal(scopeChanged.ok, false);
+  assert.equal(scopeChanged.code, 'write_scope_changed');
+
+  opened.session.executionFence.writeScope = ['src/**'];
+  opened.session.executionFence.backend = 'changed-backend';
+  const backendChanged = await adapter.startTurn(
+    opened.session,
+    inputFor('runtime-fence-backend'),
+  );
+  assert.equal(backendChanged.ok, false);
+  assert.equal(backendChanged.code, 'execution_fence_mismatch');
+  assert.equal(
+    fixture.log().some((entry) =>
+      entry.kind === 'received'
+      && entry.message?.method === 'turn/start'),
+    false,
+  );
+});
