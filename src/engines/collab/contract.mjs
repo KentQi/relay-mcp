@@ -721,6 +721,23 @@ const validateInitiatorStartGrant = (request, identity, context) => {
       'startGrant has expired; request fresh user authorization',
     );
   }
+  if (
+    context?.requireStartGrantProof === true
+    && (
+      typeof context.verifyStartGrant !== 'function'
+      || context.verifyStartGrant({
+        grant,
+        identity,
+        request,
+        controlRoot: request.root,
+      }) !== true
+    )
+  ) {
+    return failure(
+      COLLAB_ERROR_CODES.UNAUTHORIZED,
+      'startGrant was not issued by the protected broker channel',
+    );
+  }
   return null;
 };
 
@@ -1448,80 +1465,57 @@ export const normalizeAdapterCapability = (value) => {
 const toToolResult = (receipt) =>
   toolText(JSON.stringify(receipt, null, 2), receipt.status === COLLAB_STATUSES.REJECTED || receipt.code !== null);
 
-/**
- * Public engine entry. Without a verified facade context it only validates action
- * shape and reports that the P2 coordinator is not attached. Later stages call
- * validateCollabRequest with the trusted binding + run snapshot.
- */
-export const relayCollab = async (args, trustedContext = null) => {
-  if (trustedContext !== null) return toToolResult(validateCollabRequest(args, trustedContext));
-
+export const relayCollab = async (args) => {
   const normalized = normalizeCollabRequest(args);
   if (!normalized.ok) return toToolResult(normalized.receipt);
-  const facadeJson = process.env.RELAY_COLLAB_FACADE_JSON;
-  if (facadeJson) {
-    let facade;
-    try {
-      facade = JSON.parse(facadeJson);
-    } catch {
-      return toToolResult(
-        rejectedReceipt(
-          normalized.action,
-          failure(
-            COLLAB_ERROR_CODES.INVALID_REQUEST,
-            'RELAY_COLLAB_FACADE_JSON must contain valid JSON',
-          ),
-          normalized.requestId,
-        ),
-      );
-    }
-    try {
-      const { invokeCoordinator } = await import('./coordinator.mjs');
-      const response = await invokeCoordinator(normalized.request.root, {
-        request: normalized.request,
-        identity: facade.identity,
-        startGrant: facade.startGrant || null,
-        capabilities: facade.capabilities || null,
-      }, {
-        timeoutMs: facade.timeoutMs,
-        runtimeBaseDir: facade.runtimeBaseDir || null,
-        autoStart: facade.autoStart !== false,
-      });
-      if (response?.receipt) return toToolResult(response.receipt);
-      return toToolResult(
-        makeCollabReceipt({
-          action: normalized.action,
-          status: COLLAB_STATUSES.UNAVAILABLE,
-          code: COLLAB_ERROR_CODES.COORDINATOR_UNAVAILABLE,
-          message: response?.message || 'local collaboration coordinator is unavailable',
-          requestId: normalized.requestId,
-          details: {
-            retryable: response?.code === COLLAB_ERROR_CODES.COORDINATOR_UNAVAILABLE,
-          },
-        }),
-      );
-    } catch (error) {
-      return toToolResult(
-        makeCollabReceipt({
-          action: normalized.action,
-          status: COLLAB_STATUSES.UNAVAILABLE,
-          code: COLLAB_ERROR_CODES.COORDINATOR_UNAVAILABLE,
-          message: error?.message || String(error),
-          requestId: normalized.requestId,
-          details: {
-            retryable: true,
-          },
-        }),
-      );
-    }
+  const brokerToken = process.env.RELAY_COLLAB_BROKER_TOKEN || '';
+  if (!/^[a-f0-9]{64}$/.test(brokerToken)) {
+    return toToolResult(
+      makeCollabReceipt({
+        action: normalized.action,
+        status: COLLAB_STATUSES.UNAVAILABLE,
+        code: COLLAB_ERROR_CODES.COORDINATOR_UNAVAILABLE,
+        message: 'protected broker connection is unavailable; relay_collab is not attached',
+        requestId: normalized.requestId,
+      }),
+    );
   }
-  return toToolResult(
-    makeCollabReceipt({
-      action: normalized.action,
-      status: COLLAB_STATUSES.UNAVAILABLE,
-      code: COLLAB_ERROR_CODES.COORDINATOR_UNAVAILABLE,
-      message: 'relay_collab request is valid, but the local collaboration coordinator is not attached',
-      requestId: normalized.requestId,
-    }),
-  );
+  try {
+    const { invokeCoordinator } = await import('./coordinator.mjs');
+    const response = await invokeCoordinator(
+      normalized.request.root || process.cwd(),
+      {
+        request: normalized.request,
+        brokerToken,
+      },
+    );
+    if (response?.receipt) return toToolResult(response.receipt);
+    return toToolResult(
+      makeCollabReceipt({
+        action: normalized.action,
+        status: response?.code === COLLAB_ERROR_CODES.UNAUTHORIZED
+          ? COLLAB_STATUSES.REJECTED
+          : COLLAB_STATUSES.UNAVAILABLE,
+        code: response?.code || COLLAB_ERROR_CODES.COORDINATOR_UNAVAILABLE,
+        message: response?.message || 'local collaboration coordinator is unavailable',
+        requestId: normalized.requestId,
+        details: {
+          retryable: response?.code === COLLAB_ERROR_CODES.COORDINATOR_UNAVAILABLE,
+        },
+      }),
+    );
+  } catch (error) {
+    return toToolResult(
+      makeCollabReceipt({
+        action: normalized.action,
+        status: COLLAB_STATUSES.UNAVAILABLE,
+        code: COLLAB_ERROR_CODES.COORDINATOR_UNAVAILABLE,
+        message: error?.message || String(error),
+        requestId: normalized.requestId,
+        details: {
+          retryable: true,
+        },
+      }),
+    );
+  }
 };

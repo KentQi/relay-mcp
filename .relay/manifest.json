@@ -51,6 +51,9 @@
     "ttlHours": 24,
     "autoCleanup": true
   },
+  "collab": {
+    "legacyWriterGuardVersion": 1
+  },
   "facts": {
     "enabled": true,
     "since": "2026-11-01 14:07",

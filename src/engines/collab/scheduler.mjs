@@ -8,8 +8,28 @@ import {
 import { assertRootBindingCurrent } from './store.mjs';
 
 const clone = (value) => structuredClone(value);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const structuralJson = (value) => JSON.stringify(value ?? null);
+
+const normalizeSchedulerLimits = (limits = {}) => {
+  const normalized = {
+    maxConcurrent: 4,
+    maxTurns: 200,
+    noProgressMs: 60_000,
+    ...limits,
+  };
+  if (!Number.isSafeInteger(normalized.maxConcurrent) || normalized.maxConcurrent < 1) {
+    throw new TypeError('maxConcurrent must be a positive safe integer');
+  }
+  if (!Number.isSafeInteger(normalized.maxTurns) || normalized.maxTurns < 1) {
+    throw new TypeError('maxTurns must be a positive safe integer');
+  }
+  if (!Number.isFinite(normalized.noProgressMs) || normalized.noProgressMs < 0) {
+    throw new TypeError('noProgressMs must be a finite non-negative number');
+  }
+  return normalized;
+};
 
 const rejected = (action, code, message, requestId = null) =>
   makeCollabReceipt({
@@ -29,6 +49,12 @@ const completed = (action, requestId, details) =>
   });
 
 const ensureSchedulerState = (run) => {
+  run.participants = Array.isArray(run.participants) ? run.participants : [];
+  run.nodes = Array.isArray(run.nodes) ? run.nodes : [];
+  run.turns = Array.isArray(run.turns) ? run.turns : [];
+  run.messages = Array.isArray(run.messages) ? run.messages : [];
+  run.results = Array.isArray(run.results) ? run.results : [];
+  run.candidates = Array.isArray(run.candidates) ? run.candidates : [];
   const scheduler = run.scheduler && typeof run.scheduler === 'object'
     ? run.scheduler
     : {};
@@ -84,6 +110,8 @@ const participantIdentityFor = (run, id) => {
     authenticated: true,
   };
 };
+
+const participantIdOf = (identity) => identity?.participantId || identity?.id || null;
 
 const blockedResult = (blocked) => ({
   status: 'blocked',
@@ -241,7 +269,8 @@ const nodeComparable = (node) => ({
 const descendantsOf = (nodes, roots) => {
   const downstream = new Map(nodes.map((node) => [node.nodeId, []]));
   for (const node of nodes) {
-    for (const dependency of node.dependsOn || []) {
+    const references = new Set([...(node.dependsOn || []), ...(node.inputRefs || [])]);
+    for (const dependency of references) {
       downstream.get(dependency)?.push(node.nodeId);
     }
   }
@@ -256,6 +285,17 @@ const descendantsOf = (nodes, roots) => {
   return affected;
 };
 
+const projectInboxMessage = (run, message) => {
+  const projected = clone(message);
+  if (projected.kind !== 'turn_result') return projected;
+  if (!projected.resultId) return projected;
+  const current = (run.results || []).find(
+    (result) => result.resultId === projected.resultId,
+  );
+  projected.result = current ? clone(current) : null;
+  return projected;
+};
+
 export class CollabScheduler {
   constructor({
     store,
@@ -267,18 +307,16 @@ export class CollabScheduler {
     if (!store) throw new TypeError('CollabScheduler requires a durable CollabStore transaction interface');
     this.store = store;
     this.adapters = adapters instanceof Map ? Object.fromEntries(adapters) : adapters;
-    this.limits = {
-      maxConcurrent: 4,
-      maxTurns: 200,
-      noProgressMs: 60_000,
-      ...limits,
-    };
+    this.limits = normalizeSchedulerLimits(limits);
     this.now = now;
     this.authorizeDispatch = authorizeDispatch;
+    this.runnerId = `scheduler-${randomUUID()}`;
+    this.effectUnknownPending = new Set();
   }
 
   async status(runId) {
     const recovered = await this.store.recover(runId);
+    ensureSchedulerState(recovered.state.run);
     return {
       run: clone(recovered.state.run),
       boundary: clone(recovered.boundary),
@@ -286,10 +324,13 @@ export class CollabScheduler {
     };
   }
 
-  async plan(request) {
+  async plan(request, { identity: suppliedIdentity = null } = {}) {
     const action = request.action || 'plan';
     let recovered = await this.store.recover(request.runId);
-    const identity = identityFor(recovered.state.run, recovered.state.run.initiatorId);
+    const identity = suppliedIdentity || identityFor(
+      recovered.state.run,
+      recovered.state.run.initiatorId,
+    );
     const validated = validateCollabRequest(request, contextFor(recovered.state, identity));
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const normalized = validated.details.request;
@@ -376,10 +417,10 @@ export class CollabScheduler {
     );
   }
 
-  async send(request, { from = null } = {}) {
+  async send(request, { from = null, identity: suppliedIdentity = null } = {}) {
     let recovered = await this.store.recover(request.runId);
-    const senderId = from || recovered.state.run.initiatorId;
-    const identity = identityFor(recovered.state.run, senderId);
+    const senderId = suppliedIdentity?.id || from || recovered.state.run.initiatorId;
+    const identity = suppliedIdentity || identityFor(recovered.state.run, senderId);
     if (!identity) {
       return rejected(
         'send',
@@ -409,6 +450,7 @@ export class CollabScheduler {
         if (waiting.length) {
           clearBlocked(run);
           run.status = 'active';
+          scheduler.noProgressSince = new Date(this.now()).toISOString();
         }
         const message = appendInbox(state, {
           kind: 'message',
@@ -435,9 +477,9 @@ export class CollabScheduler {
     );
   }
 
-  async inbox(request, { from = null } = {}) {
+  async inbox(request, { from = null, identity: suppliedIdentity = null } = {}) {
     const recovered = await this.store.recover(request.runId);
-    const identity = identityFor(
+    const identity = suppliedIdentity || identityFor(
       recovered.state.run,
       from || recovered.state.run.initiatorId,
     );
@@ -458,7 +500,9 @@ export class CollabScheduler {
     const available = (recovered.state.run.messages || [])
       .filter((message) => message.recipient === normalized.recipient && message.seq > cursor)
       .sort((left, right) => left.seq - right.seq);
-    const items = available.slice(0, limit).map((message) => clone(message));
+    const items = available
+      .slice(0, limit)
+      .map((message) => projectInboxMessage(recovered.state.run, message));
     return completed('inbox', null, {
       items,
       nextCursor: String(items.length ? items.at(-1).seq : cursor),
@@ -466,7 +510,7 @@ export class CollabScheduler {
     });
   }
 
-  async report(request, { adapterResult = null } = {}) {
+  async report(request, { adapterResult = null, identity: suppliedIdentity = null } = {}) {
     let recovered = await this.store.recover(request.runId);
     const turn = (recovered.state.run.turns || []).find((item) => item.turnId === request.turnId);
     if (!turn) {
@@ -477,7 +521,10 @@ export class CollabScheduler {
         request.requestId || null,
       );
     }
-    const identity = participantIdentityFor(recovered.state.run, turn.participantId);
+    const identity = suppliedIdentity || participantIdentityFor(
+      recovered.state.run,
+      turn.participantId,
+    );
     const validated = validateCollabRequest(request, contextFor(recovered.state, identity));
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const normalized = validated.details.request;
@@ -491,7 +538,19 @@ export class CollabScheduler {
         const run = state.run;
         const scheduler = ensureSchedulerState(run);
         const activeTurn = run.turns.find((item) => item.turnId === normalized.turnId);
-        if (!activeTurn || activeTurn.status !== 'active') {
+        const node = nodeOf(run, normalized.nodeId);
+        const participant = node ? participantOf(run, node.participantId) : null;
+        const stale =
+          state.cancelling === true
+          || run.status === 'cancelling'
+          || !activeTurn
+          || activeTurn.status !== 'active'
+          || activeTurn.nodeId !== normalized.nodeId
+          || activeTurn.attempt !== normalized.attempt
+          || activeTurn.nodeRevision !== node?.nodeRevision
+          || activeTurn.inputSnapshot?.planRevision !== run.planRevision
+          || participantIdOf(identity) !== activeTurn.participantId;
+        if (stale) {
           return {
             state,
             events: [],
@@ -509,6 +568,7 @@ export class CollabScheduler {
             ),
           };
         }
+        if (adapterResult?.callRef) activeTurn.callRef = adapterResult.callRef;
         const executedMessageIds = new Set(activeTurn.inputSnapshot?.messageIds || []);
         for (const message of run.messages || []) {
           if (executedMessageIds.has(message.messageId) && !message.processedByTurn) {
@@ -516,8 +576,6 @@ export class CollabScheduler {
             message.processedAt = new Date(this.now()).toISOString();
           }
         }
-        const node = nodeOf(run, normalized.nodeId);
-        const participant = participantOf(run, node.participantId);
         releaseTurnSlot(run, activeTurn);
         activeTurn.finishedAt = new Date(this.now()).toISOString();
         let receipt;
@@ -571,7 +629,7 @@ export class CollabScheduler {
             kind: 'turn_result',
             sender: participant.participantId,
             recipient: run.initiatorId,
-            result: clone(result),
+            resultId: result.resultId,
             body: '',
           });
           result.resultMessageId = delivery.messageId;
@@ -608,7 +666,101 @@ export class CollabScheduler {
     );
   }
 
+  async confirm(request, { identity: suppliedIdentity = null } = {}) {
+    const recovered = await this.store.recover(request.runId);
+    const identity = suppliedIdentity || identityFor(
+      recovered.state.run,
+      recovered.state.run.initiatorId,
+    );
+    const validated = validateCollabRequest(
+      request,
+      contextFor(recovered.state, identity),
+    );
+    if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
+    const normalized = validated.details.request;
+    return this.store.transact(
+      request.runId,
+      {
+        idempotencyKey: validated.details.idempotencyKey,
+        requestDigest: requestDigest(normalized),
+      },
+      (state) => {
+        const run = state.run;
+        const candidate = run.candidates.find(
+          (item) => item.candidateId === normalized.candidateId,
+        );
+        if (
+          !candidate
+          || run.currentCandidateId !== normalized.candidateId
+          || candidate.status !== 'frozen'
+          || candidate.evidenceDigest !== normalized.evidenceDigest
+          || candidate.planRevision !== run.planRevision
+        ) {
+          return {
+            state,
+            events: [],
+            receipt: rejected(
+              'confirm',
+              COLLAB_ERROR_CODES.CANDIDATE_CHANGED,
+              'candidate changed before confirmation was committed',
+              normalized.requestId,
+            ),
+          };
+        }
+        const confirmation = {
+          candidateId: candidate.candidateId,
+          evidenceDigest: candidate.evidenceDigest,
+          decision: normalized.decision,
+          planRevision: run.planRevision,
+          confirmedAt: new Date(this.now()).toISOString(),
+        };
+        state.confirmation = confirmation;
+        candidate.status = normalized.decision === 'accept' ? 'confirmed' : 'revising';
+        return {
+          state,
+          events: [{ type: 'candidate_confirmed', candidateId: candidate.candidateId }],
+          receipt: completed('confirm', normalized.requestId, clone(confirmation)),
+        };
+      },
+    );
+  }
+
+  async authorize(request, { identity: suppliedIdentity = null } = {}) {
+    const recovered = await this.store.recover(request.runId);
+    const identity = suppliedIdentity || identityFor(
+      recovered.state.run,
+      recovered.state.run.initiatorId,
+    );
+    const validated = validateCollabRequest(
+      request,
+      contextFor(recovered.state, identity),
+    );
+    if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
+    const normalized = validated.details.request;
+    return this.store.transact(
+      request.runId,
+      {
+        idempotencyKey: validated.details.idempotencyKey,
+        requestDigest: requestDigest(normalized),
+      },
+      (state) => {
+        const approvals = { ...(state.approvals || {}) };
+        approvals[normalized.approvalId] = {
+          decision: normalized.decision,
+          decidedAt: new Date(this.now()).toISOString(),
+        };
+        state.approvals = approvals;
+        return {
+          state,
+          events: [{ type: 'authorization_recorded', approvalId: normalized.approvalId }],
+          receipt: completed('authorize', normalized.requestId, approvals[normalized.approvalId]),
+        };
+      },
+    );
+  }
+
   async run(runId) {
+    await this.#reconcileOrphanedTurns(runId);
     const maxTurns = Math.max(1, this.limits.maxTurns);
     const maxConcurrent = Math.max(1, this.limits.maxConcurrent);
     for (let iteration = 0; iteration < maxTurns + 2; iteration += 1) {
@@ -649,15 +801,17 @@ export class CollabScheduler {
         .filter(([, turnId]) => !!turnId)
         .map(([sessionKey]) => sessionKey));
       const ready = [];
-      for (const node of run.nodes || []) {
-        if (!isNodeReady(run, node)) continue;
-        const participant = participantOf(run, node.participantId);
-        if (!participant) continue;
-        const sessionKey = sessionKeyOf(participant);
-        if (usedSessions.has(sessionKey)) continue;
-        usedSessions.add(sessionKey);
-        ready.push(node);
-        if (ready.length >= available) break;
+      if (available > 0) {
+        for (const node of run.nodes || []) {
+          if (!isNodeReady(run, node)) continue;
+          const participant = participantOf(run, node.participantId);
+          if (!participant) continue;
+          const sessionKey = sessionKeyOf(participant);
+          if (usedSessions.has(sessionKey)) continue;
+          usedSessions.add(sessionKey);
+          ready.push(node);
+          if (ready.length >= available) break;
+        }
       }
 
       if (ready.length === 0) {
@@ -779,10 +933,16 @@ export class CollabScheduler {
     return blockedResult(blocked);
   }
 
-  async resume(runId, { nodeId = null, requestId = null } = {}) {
+  async resume(runId, {
+    nodeId = null,
+    requestId = null,
+    identity: suppliedIdentity = null,
+  } = {}) {
+    await this.#reconcileOrphanedTurns(runId);
     const recovered = await this.store.recover(runId);
     const run = recovered.state.run;
-    const identity = identityFor(run, run.initiatorId);
+    ensureSchedulerState(run);
+    const identity = suppliedIdentity || identityFor(run, run.initiatorId);
     const validated = validateCollabRequest(
       {
         root: run.controlRoot,
@@ -795,7 +955,10 @@ export class CollabScheduler {
     );
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const unknownTurns = run.turns.filter((turn) => (
-      turn.status === 'effect_unknown'
+      (
+        turn.status === 'effect_unknown'
+        || (recovered.state.cancelling === true && turn.status === 'cancelling')
+      )
       && (!nodeId || turn.nodeId === nodeId)
     ));
     if (!unknownTurns.length) {
@@ -827,6 +990,14 @@ export class CollabScheduler {
         : { status: 'unknown' };
       evidence.push({ turnId: turn.turnId, probe });
       if (!['terminated', 'isolated'].includes(probe?.status)) {
+        await this.store.transact(runId, {}, (state) => {
+          const current = state.run.turns.find((item) => item.turnId === turn.turnId);
+          if (current) current.terminationEvidence = clone(probe || { status: 'unknown' });
+          return {
+            state,
+            events: [{ type: 'effect_unknown_probe_unresolved', turnId: turn.turnId }],
+          };
+        });
         return clone(run);
       }
     }
@@ -854,10 +1025,15 @@ export class CollabScheduler {
     return this.run(runId);
   }
 
-  async cancel(runId, { nodeId = null, requestId = null } = {}) {
+  async cancel(runId, {
+    nodeId = null,
+    requestId = null,
+    identity: suppliedIdentity = null,
+  } = {}) {
     const recovered = await this.store.recover(runId);
     const run = recovered.state.run;
-    const identity = identityFor(run, run.initiatorId);
+    ensureSchedulerState(run);
+    const identity = suppliedIdentity || identityFor(run, run.initiatorId);
     const normalizedRequest = {
       root: run.controlRoot,
       action: 'cancel',
@@ -871,22 +1047,30 @@ export class CollabScheduler {
       ['active', 'waiting', 'effect_unknown'].includes(turn.status)
       && (!nodeId || turn.nodeId === nodeId)
     ));
-    await this.store.transact(runId, {}, (state) => {
+    const requested = await this.store.transact(runId, {}, (state) => {
       state.cancelling = true;
       state.run.status = 'cancelling';
       const scheduler = ensureSchedulerState(state.run);
-      if (nodeId) {
-        const node = nodeOf(state.run, nodeId);
+      const requestedTurns = state.run.turns.filter((turn) => (
+        ['active', 'waiting', 'effect_unknown'].includes(turn.status)
+        && (!nodeId || turn.nodeId === nodeId)
+      ));
+      for (const turn of requestedTurns) {
+        turn.cancelRequestedFromStatus = turn.status;
+        turn.status = 'cancelling';
+        turn.cancelRequestedAt = new Date(this.now()).toISOString();
+        const node = nodeOf(state.run, turn.nodeId);
         if (node) node.status = 'cancelling';
+        if (turn.sessionKey) delete scheduler.executionSlots[turn.sessionKey];
       }
-      scheduler.executionSlots = {};
       return {
         state,
         events: [{ type: 'cancel_requested', nodeId }],
+        result: clone(requestedTurns),
       };
     });
     const evidence = [];
-    for (const turn of turnsToCancel) {
+    for (const turn of requested.length ? requested : turnsToCancel) {
       const node = nodeOf(run, turn.nodeId);
       const participant = participantOf(run, node.participantId);
       const adapter = this.#adapter(participant);
@@ -905,6 +1089,20 @@ export class CollabScheduler {
       if (!['terminated', 'isolated'].includes(cancellation?.status)) {
         const blocked = await this.store.transact(runId, {}, (state) => {
           const scheduler = ensureSchedulerState(state.run);
+          const currentTurn = state.run.turns.find((item) => item.turnId === turn.turnId);
+          const currentNode = currentTurn ? nodeOf(state.run, currentTurn.nodeId) : null;
+          if (currentTurn) {
+            currentTurn.status = 'effect_unknown';
+            currentTurn.callRef = cancellation?.callRef || currentTurn.callRef || null;
+            const cancellationReason = cancellation?.message
+              || `cancellation of ${turn.turnId} did not provide termination evidence`;
+            currentTurn.unknownReason = cancellation?.evidence
+              ? `${cancellationReason}: ${cancellation.evidence}`
+              : cancellationReason;
+            currentTurn.terminationEvidence = clone(cancellation);
+            if (currentTurn.sessionKey) delete scheduler.executionSlots[currentTurn.sessionKey];
+          }
+          if (currentNode) currentNode.status = 'effect_unknown';
           const blockedValue = setBlocked(
             state.run,
             'effect_unknown',
@@ -937,7 +1135,7 @@ export class CollabScheduler {
           const node = nodeOf(state.run, nodeId);
           if (node) node.status = 'cancelled';
           for (const turn of state.run.turns) {
-            if (turn.nodeId === nodeId && ['active', 'waiting', 'effect_unknown'].includes(turn.status)) {
+            if (turn.nodeId === nodeId && ['active', 'waiting', 'effect_unknown', 'cancelling'].includes(turn.status)) {
               turn.status = 'cancelled';
               turn.terminationEvidence = clone(
                 evidence.find((item) => item.turnId === turn.turnId)?.cancellation || null,
@@ -950,7 +1148,7 @@ export class CollabScheduler {
           state.run.status = 'cancelled';
           scheduler.executionSlots = {};
           for (const turn of state.run.turns) {
-            if (['active', 'waiting', 'effect_unknown'].includes(turn.status)) {
+            if (['active', 'waiting', 'effect_unknown', 'cancelling'].includes(turn.status)) {
               turn.status = 'cancelled';
               turn.terminationEvidence = clone(
                 evidence.find((item) => item.turnId === turn.turnId)?.cancellation || null,
@@ -977,6 +1175,60 @@ export class CollabScheduler {
     return this.adapters[participant?.participantId]
       || this.adapters[participant?.adapterId]
       || null;
+  }
+
+  async #reconcileOrphanedTurns(runId) {
+    const recovered = await this.store.recover(runId);
+    const run = recovered.state.run;
+    const scheduler = ensureSchedulerState(run);
+    const orphans = run.turns.filter((turn) => {
+      if (turn.status !== 'active') return false;
+      const intent = scheduler.dispatchIntents.find((item) => item.turnId === turn.turnId);
+      return (
+        this.effectUnknownPending.has(turn.turnId)
+        ||
+        (turn.runnerId && turn.runnerId !== this.runnerId)
+        || (!turn.runnerId && !!intent && intent.runnerId !== this.runnerId)
+      );
+    });
+    if (!orphans.length) return false;
+    await this.store.transact(runId, {}, (state) => {
+      const currentScheduler = ensureSchedulerState(state.run);
+      for (const orphan of orphans) {
+        const turn = state.run.turns.find((item) => item.turnId === orphan.turnId);
+        if (!turn || turn.status !== 'active') continue;
+        const intent = currentScheduler.dispatchIntents.find(
+          (item) => item.turnId === turn.turnId,
+        );
+        turn.status = 'effect_unknown';
+        turn.callRef = turn.callRef || intent?.callRef || null;
+        turn.unknownReason = 'scheduler process changed after the dispatch intent was committed';
+        const node = nodeOf(state.run, turn.nodeId);
+        if (node) {
+          node.status = 'effect_unknown';
+          node.wait = null;
+        }
+        if (turn.sessionKey) delete currentScheduler.executionSlots[turn.sessionKey];
+      }
+      const blocked = setBlocked(
+        state.run,
+        'effect_unknown',
+        'an orphaned active turn requires termination or isolation evidence before redispatch',
+        {
+          continueCondition: 'resume after probing the previous adapter turn and confirming termination or isolation',
+          now: this.now(),
+        },
+      );
+      currentScheduler.blocked = clone(blocked);
+      return {
+        state,
+        events: [{
+          type: 'orphaned_turns_paused',
+          turnIds: orphans.map((turn) => turn.turnId),
+        }],
+      };
+    });
+    return true;
   }
 
   async #prepareDispatch(runId, nodeId) {
@@ -1011,6 +1263,7 @@ export class CollabScheduler {
         participantId: participant.participantId,
         attempt,
         sessionKey,
+        runnerId: this.runnerId,
         inputSnapshot,
         status: 'active',
         startedAt: new Date(this.now()).toISOString(),
@@ -1030,6 +1283,7 @@ export class CollabScheduler {
         nodeId: node.nodeId,
         participantId: participant.participantId,
         attempt,
+        runnerId: this.runnerId,
         inputSnapshot: clone(inputSnapshot),
         sessionMode: scheduler.sessionHandles[sessionKey] ? 'resume' : 'open',
         intendedAt: new Date(this.now()).toISOString(),
@@ -1059,13 +1313,24 @@ export class CollabScheduler {
     });
   }
 
-  async #persistSessionHandle(runId, sessionKey, sessionHandle) {
+  async #persistSessionHandle(runId, sessionKey, sessionHandle, turnId, sessionFacts) {
     await this.store.transact(runId, {}, (state) => {
       const scheduler = ensureSchedulerState(state.run);
       scheduler.sessionHandles[sessionKey] = clone(sessionHandle);
+      const turn = state.run.turns.find((item) => item.turnId === turnId);
+      const intent = scheduler.dispatchIntents.find((item) => item.turnId === turnId);
+      if (turn) Object.assign(turn, clone(sessionFacts));
+      if (intent) Object.assign(intent, clone(sessionFacts));
       return {
         state,
-        events: [{ type: 'session_handle_bound', sessionKey }],
+        events: [{
+          type: 'session_handle_bound',
+          sessionKey,
+          turnId,
+          sessionMode: sessionFacts.sessionMode,
+          historyMode: sessionFacts.historyMode,
+          historyOwner: sessionFacts.historyOwner,
+        }],
       };
     });
   }
@@ -1073,39 +1338,62 @@ export class CollabScheduler {
   async #markEffectUnknown(runId, prepared, error, returned = null) {
     const callRef = error?.callRef || returned?.callRef || null;
     const message = error?.message || 'adapter returned an unknown side-effect state';
-    await this.store.transact(runId, {}, (state) => {
-      const run = state.run;
-      const scheduler = ensureSchedulerState(run);
-      const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
-      const node = nodeOf(run, prepared.node.nodeId);
-      if (turn) {
-        turn.status = 'effect_unknown';
-        turn.callRef = callRef;
-        turn.unknownReason = message;
-        releaseTurnSlot(run, turn);
+    let lastError = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        await this.store.transact(runId, {}, (state) => {
+          const run = state.run;
+          const scheduler = ensureSchedulerState(run);
+          const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
+          const node = nodeOf(run, prepared.node.nodeId);
+          if (turn) {
+            turn.status = 'effect_unknown';
+            turn.callRef = callRef || turn.callRef || null;
+            turn.unknownReason = message;
+            turn.terminationEvidence = clone(returned || error?.evidence || null);
+            releaseTurnSlot(run, turn);
+          }
+          const intent = scheduler.dispatchIntents.find(
+            (item) => item.turnId === prepared.turn.turnId,
+          );
+          if (intent) intent.callRef = callRef || intent.callRef || null;
+          if (node) {
+            node.status = 'effect_unknown';
+            node.wait = null;
+          }
+          const blocked = setBlocked(
+            run,
+            'effect_unknown',
+            `side effect for ${prepared.node.nodeId} is unknown: ${message}`,
+            {
+              continueCondition: 'resume after confirming the old turn terminated or isolating its side effects',
+              now: this.now(),
+            },
+          );
+          scheduler.blocked = clone(blocked);
+          return {
+            state,
+            events: [{
+              type: 'effect_unknown_paused',
+              turnId: prepared.turn.turnId,
+              callRef,
+            }],
+          };
+        });
+        this.effectUnknownPending.delete(prepared.turn.turnId);
+        return;
+      } catch (markError) {
+        lastError = markError;
+        if (attempt < 3) await sleep(10 * attempt);
       }
-      if (node) {
-        node.status = 'effect_unknown';
-        node.wait = null;
-      }
-      const blocked = setBlocked(
-        run,
-        'effect_unknown',
-        `side effect for ${prepared.node.nodeId} is unknown: ${message}`,
-        {
-          continueCondition: 'resume after confirming the old turn terminated or isolating its side effects',
-          now: this.now(),
-        },
-      );
-      scheduler.blocked = clone(blocked);
-      return {
-        state,
-        events: [{
-          type: 'effect_unknown_paused',
-          turnId: prepared.turn.turnId,
-          callRef,
-        }],
-      };
+    }
+    this.effectUnknownPending.add(prepared.turn.turnId);
+    throw Object.assign(new Error(
+      `failed to persist effect_unknown for ${prepared.turn.turnId}: ${lastError?.message || String(lastError)}`,
+    ), {
+      code: 'effect_unknown_persist_failed',
+      cause: lastError,
+      callRef,
     });
   }
 
@@ -1187,6 +1475,9 @@ export class CollabScheduler {
 
     let session = prepared.existingSession;
     let sessionMode = session ? 'resume' : 'open';
+    let historyMode = session ? 'native' : 'authorized-current';
+    let historyOwner = prepared.participant.participantId;
+    let sessionEvidence = null;
     if (session && typeof adapter.resumeSession === 'function') {
       try {
         session = await adapter.resumeSession(session, {
@@ -1198,6 +1489,9 @@ export class CollabScheduler {
           inputSnapshot: prepared.inputSnapshot,
           authorizedInputs: prepared.authorizedInputs,
         });
+        historyMode = session?.historyMode || 'native';
+        historyOwner = session?.historyOwner || historyOwner;
+        sessionEvidence = session?.evidenceRef || session?.evidence || null;
       } catch (error) {
         if (
           error?.sideEffect === 'unknown'
@@ -1207,10 +1501,16 @@ export class CollabScheduler {
           return null;
         }
         sessionMode = 'rebuild';
+        historyMode = 'authorized-current';
         session = null;
       }
     } else if (session) {
       sessionMode = 'resume-handle';
+      historyMode = session?.historyMode || 'resume-handle';
+      historyOwner = session?.historyOwner || historyOwner;
+    } else {
+      sessionMode = 'open';
+      historyMode = 'authorized-current';
     }
     if (!session) {
       try {
@@ -1223,12 +1523,31 @@ export class CollabScheduler {
           inputSnapshot: prepared.inputSnapshot,
           authorizedInputs: prepared.authorizedInputs,
         });
+        historyMode = session?.historyMode || 'authorized-current';
+        historyOwner = session?.historyOwner || historyOwner;
+        sessionEvidence = session?.evidenceRef || session?.evidence || null;
       } catch (error) {
         await this.#markEffectUnknown(runId, prepared, error);
         return null;
       }
     }
-    await this.#persistSessionHandle(runId, prepared.sessionKey, session);
+    try {
+      await this.#persistSessionHandle(
+        runId,
+        prepared.sessionKey,
+        session,
+        prepared.turn.turnId,
+        {
+          sessionMode,
+          historyMode,
+          historyOwner,
+          sessionEvidence,
+        },
+      );
+    } catch (error) {
+      await this.#markEffectUnknown(runId, prepared, error);
+      return null;
+    }
 
     let adapterResult;
     try {
@@ -1247,23 +1566,32 @@ export class CollabScheduler {
         sessionMode,
       });
     } catch (error) {
-      if (error?.sideEffect === 'unknown' || error?.code === 'turn_timeout') {
+      if (
+        error?.sideEffect === 'unknown'
+        || error?.code === 'turn_timeout'
+        || error?.sideEffect !== 'none'
+      ) {
         await this.#markEffectUnknown(runId, prepared, error);
       } else {
-        await this.report({
-          root: prepared.node.controlRoot || '',
-          action: 'report',
-          runId,
-          nodeId: prepared.node.nodeId,
-          attempt: prepared.turn.attempt,
-          turnId: prepared.turn.turnId,
-          outcome: 'fail',
-          requestId: `adapter-fail-${prepared.turn.turnId}`,
-        }, {
-          adapterResult: {
-            body: { error: error?.message || String(error) },
-          },
-        });
+        try {
+          await this.report({
+            root: prepared.controlRoot,
+            action: 'report',
+            runId,
+            nodeId: prepared.node.nodeId,
+            attempt: prepared.turn.attempt,
+            turnId: prepared.turn.turnId,
+            outcome: 'fail',
+            requestId: `adapter-fail-${prepared.turn.turnId}`,
+          }, {
+            adapterResult: {
+              callRef: error?.callRef || null,
+              body: { error: error?.message || String(error) },
+            },
+          });
+        } catch (persistenceError) {
+          await this.#markEffectUnknown(runId, prepared, persistenceError, error);
+        }
       }
       return null;
     }
@@ -1272,37 +1600,43 @@ export class CollabScheduler {
       await this.#markEffectUnknown(runId, prepared, null, adapterResult);
       return null;
     }
-    const outcome = adapterResult?.outcome || 'propose';
-    const current = await this.store.recover(runId);
-    const currentTurn = current.state.run.turns.find(
-      (turn) => turn.turnId === prepared.turn.turnId,
-    );
-    if (currentTurn?.status !== 'active') {
+    try {
+      const outcome = adapterResult?.outcome || 'propose';
+      const current = await this.store.recover(runId);
+      const currentTurn = current.state.run.turns.find(
+        (turn) => turn.turnId === prepared.turn.turnId,
+      );
+      if (currentTurn?.status !== 'active') {
+        return null;
+      }
+      const reportReceipt = await this.report({
+        root: prepared.controlRoot,
+        action: 'report',
+        runId,
+        nodeId: prepared.node.nodeId,
+        attempt: prepared.turn.attempt,
+        turnId: prepared.turn.turnId,
+        outcome,
+        requestId: `adapter-report-${prepared.turn.turnId}`,
+      }, {
+        adapterResult: {
+          callRef: adapterResult?.callRef || null,
+          body: adapterResult?.body ?? null,
+          waitingOn: adapterResult?.waitingOn || [],
+        },
+      });
+      if (reportReceipt.status === COLLAB_STATUSES.REJECTED) {
+        await this.#markEffectUnknown(
+          runId,
+          prepared,
+          new Error(`adapter result was rejected: ${reportReceipt.code}`),
+          adapterResult,
+        );
+      }
+      return reportReceipt;
+    } catch (error) {
+      await this.#markEffectUnknown(runId, prepared, error, adapterResult);
       return null;
     }
-    const reportReceipt = await this.report({
-      root: prepared.controlRoot,
-      action: 'report',
-      runId,
-      nodeId: prepared.node.nodeId,
-      attempt: prepared.turn.attempt,
-      turnId: prepared.turn.turnId,
-      outcome,
-      requestId: `adapter-report-${prepared.turn.turnId}`,
-    }, {
-      adapterResult: {
-        body: adapterResult?.body ?? null,
-        waitingOn: adapterResult?.waitingOn || [],
-      },
-    });
-    if (reportReceipt.status === COLLAB_STATUSES.REJECTED) {
-      await this.#markEffectUnknown(
-        runId,
-        prepared,
-        new Error(`adapter result was rejected: ${reportReceipt.code}`),
-        adapterResult,
-      );
-    }
-    return reportReceipt;
   }
 }

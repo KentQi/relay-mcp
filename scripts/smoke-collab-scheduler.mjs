@@ -69,11 +69,12 @@ const setupRun = async ({
   adapters,
   limits = {},
   dependencies = [],
+  faults = null,
 }) => {
   const root = await makeRoot();
   const { CollabStore } = await load(STORE_MODULE);
   const { CollabScheduler } = await load(SCHEDULER_MODULE);
-  const store = new CollabStore({ controlRoot: root });
+  const store = new CollabStore({ controlRoot: root, faults });
   const controlRoot = await realpath(root);
   const constraints = constraintsFor(participants, dependencies);
   await store.initializeRun(runId, {
@@ -710,7 +711,12 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
   const runId = 'run-stale-binding';
   const task = 'T910';
   try {
-    const { CollabStore, publishRootBinding, readClaimGeneration } = await load(STORE_MODULE);
+    const {
+      CollabStore,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+    } = await load(STORE_MODULE);
     const { CollabScheduler } = await load(SCHEDULER_MODULE);
     await mkdir(path.join(root, '.relay', 'claims'), { recursive: true });
     const originalLock = {
@@ -726,6 +732,7 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
       'utf8',
     );
     const claimGeneration = await readClaimGeneration(root, task);
+    await ensureBindingLedger(root);
     const store = new CollabStore({ controlRoot: root });
     const controlRoot = await realpath(root);
     const participants = [participant('a')];
@@ -812,5 +819,390 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
     assert.equal(calls, 1);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('concurrent_report_and_unknown_cancel_converge_on_effect_unknown', async () => {
+  const started = deferred();
+  const turnRelease = deferred();
+  const cancelStarted = deferred();
+  const cancelRelease = deferred();
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => {
+      started.resolve();
+      await turnRelease.promise;
+      return { outcome: 'propose', body: { late: true } };
+    },
+  });
+  adapter.cancelTurn = async (turn) => {
+    adapter.events.push({ type: 'cancelTurn', callRef: turn.callRef || null });
+    cancelStarted.resolve();
+    await cancelRelease.promise;
+    return {
+      status: 'unknown',
+      callRef: turn.callRef || 'call-a-1',
+      evidence: 'process state unavailable',
+    };
+  };
+  const fixture = await setupRun({
+    runId: 'run-report-cancel-race',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    const running = fixture.scheduler.run(fixture.runId);
+    await started.promise;
+    const beforeCancel = await fixture.scheduler.status(fixture.runId);
+    const turn = beforeCancel.run.turns.find((item) => item.status === 'active');
+    assert.ok(turn);
+    const cancelling = fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-unknown-race',
+    });
+    await cancelStarted.promise;
+    const racedReport = await fixture.scheduler.report({
+      root: fixture.controlRoot,
+      action: 'report',
+      runId: fixture.runId,
+      nodeId: 'n1',
+      attempt: turn.attempt,
+      turnId: turn.turnId,
+      outcome: 'propose',
+      requestId: 'report-during-cancel',
+    });
+    assert.equal(racedReport.status, 'rejected');
+    assert.equal(racedReport.code, 'stale_turn');
+    cancelRelease.resolve();
+    const cancelled = await cancelling;
+    assert.equal(cancelled.status, 'blocked');
+    assert.equal(cancelled.blocked.code, 'effect_unknown');
+    turnRelease.resolve();
+    await running;
+
+    const paused = await fixture.scheduler.status(fixture.runId);
+    const unknownTurn = paused.run.turns.find((item) => item.turnId === turn.turnId);
+    assert.equal(unknownTurn.status, 'effect_unknown');
+    assert.equal(
+      unknownTurn.unknownReason.includes('cancellation'),
+      true,
+      JSON.stringify(unknownTurn),
+    );
+    assert.equal(unknownTurn.terminationEvidence.status, 'unknown');
+    assert.equal(paused.run.results.length, 0);
+
+    adapter.setStateProbe(() => ({ status: 'terminated', evidence: 'fixture terminated' }));
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-after-unknown-cancel',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 2);
+    assert.equal(
+      adapter.events.filter((event) => event.type === 'probeTurn').length,
+      1,
+    );
+  } finally {
+    cancelRelease.resolve();
+    turnRelease.resolve();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('post_adapter_persistence_failure_is_recorded_as_effect_unknown_with_call_ref', async () => {
+  let nextFault = null;
+  const faults = {
+    nextFault: () => {
+      const value = nextFault;
+      nextFault = null;
+      return value;
+    },
+  };
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async ({ attempt }) => {
+      if (attempt === 1) nextFault = 'afterLedgerSync';
+      return {
+        outcome: 'propose',
+        body: { persisted: false },
+      };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-post-effect-persistence-failure',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    faults,
+  });
+  try {
+    const result = await fixture.scheduler.run(fixture.runId);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked.code, 'effect_unknown');
+    assert.equal(adapter.calls, 1);
+    const paused = await fixture.scheduler.status(fixture.runId);
+    const turn = paused.run.turns.find((item) => item.nodeId === 'n1');
+    assert.equal(turn.status, 'effect_unknown');
+    assert.equal(turn.callRef, 'call-a-1');
+    assert.match(turn.unknownReason, /ledger|boundary|persist/i);
+    assert.equal(paused.run.results.length, 0);
+
+    adapter.setStateProbe(() => ({ status: 'terminated', callRef: 'call-a-1' }));
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-after-persistence-failure',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 2);
+    assert.equal(
+      (await fixture.scheduler.status(fixture.runId)).run.results.length,
+      1,
+    );
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('input_refs_alone_invalidate_downstream_results_and_project_stale_inbox_results', async () => {
+  const participants = [participant('a'), participant('b'), participant('c')];
+  const adapters = {
+    a: createSyntheticAdapter({
+      adapterId: 'a',
+      script: async () => ({ outcome: 'propose', body: { stage: 'upstream' } }),
+    }),
+    b: createSyntheticAdapter({
+      adapterId: 'b',
+      script: async () => ({ outcome: 'propose', body: { stage: 'input-ref-only' } }),
+    }),
+    c: createSyntheticAdapter({
+      adapterId: 'c',
+      script: async () => ({ outcome: 'propose', body: { stage: 'unrelated' } }),
+    }),
+  };
+  const nodes = [
+    node('n1', 'a'),
+    node('n2', 'b', { dependsOn: [], inputRefs: ['n1'] }),
+    node('n3', 'c'),
+  ];
+  const fixture = await setupRun({
+    runId: 'run-input-refs-only',
+    participants,
+    nodes,
+    adapters,
+  });
+  try {
+    await fixture.scheduler.run(fixture.runId);
+    const revised = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId: fixture.runId,
+      expectedPlanRevision: 1,
+      participants,
+      nodes: [
+        node('n1', 'a', { nodeRevision: 2 }),
+        node('n2', 'b', { dependsOn: [], inputRefs: ['n1'] }),
+        node('n3', 'c'),
+      ],
+      requestId: 'input-refs-only-revision',
+    });
+    assert.equal(revised.status, 'completed', JSON.stringify(revised));
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    assert.equal(snapshot.run.results.find((item) => item.nodeId === 'n1').status, 'invalidated');
+    assert.equal(snapshot.run.results.find((item) => item.nodeId === 'n2').status, 'invalidated');
+    assert.equal(snapshot.run.results.find((item) => item.nodeId === 'n3').status, 'accepted');
+    const inbox = await fixture.scheduler.inbox({
+      root: fixture.controlRoot,
+      action: 'inbox',
+      runId: fixture.runId,
+      recipient: 'initiator-1',
+      limit: 20,
+    });
+    const n2Delivery = inbox.details.items.find((item) => (
+      item.kind === 'turn_result' && item.resultId === snapshot.run.results.find(
+        (result) => result.nodeId === 'n2',
+      ).resultId
+    ));
+    assert.ok(n2Delivery, JSON.stringify(inbox));
+    assert.equal(n2Delivery.result.status, 'invalidated');
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('relevant_messages_reset_no_progress_and_non_finite_limits_are_rejected', async () => {
+  let now = 0;
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async ({ attempt }) => attempt === 1
+      ? { outcome: 'wait' }
+      : { outcome: 'propose', body: { woke: true } },
+  });
+  const fixture = await setupRun({
+    runId: 'run-relevant-wake-budget',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    limits: { noProgressMs: 1_000 },
+  });
+  fixture.scheduler.now = () => now;
+  try {
+    await fixture.scheduler.run(fixture.runId);
+    now = 900;
+    await fixture.scheduler.send({
+      root: fixture.controlRoot,
+      action: 'send',
+      runId: fixture.runId,
+      to: 'a',
+      body: JSON.stringify({ relevant: true }),
+      requestId: 'relevant-message-resets-budget',
+    }, { from: 'initiator-1' });
+    const afterWake = await fixture.scheduler.status(fixture.runId);
+    assert.equal(
+      Date.parse(afterWake.run.scheduler.noProgressSince),
+      now,
+      JSON.stringify(afterWake.run.scheduler),
+    );
+    now = 1_000;
+    const result = await fixture.scheduler.run(fixture.runId);
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+
+    for (const limits of [
+      { maxConcurrent: Number.NaN },
+      { maxTurns: Number.POSITIVE_INFINITY },
+      { noProgressMs: -1 },
+    ]) {
+      assert.throws(
+        () => new fixture.scheduler.constructor({
+          store: fixture.store,
+          limits,
+        }),
+        /maxConcurrent|maxTurns|noProgressMs/,
+      );
+    }
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('rebuild_mode_history_owner_and_actual_dispatch_mode_are_persisted', async () => {
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    resumeSupported: false,
+    script: async ({ attempt }) => {
+      if (attempt === 1) {
+        const error = new Error('dispatch result was persisted ambiguously');
+        error.sideEffect = 'unknown';
+        error.callRef = 'call-a-1';
+        throw error;
+      }
+      return { outcome: 'propose', body: { rebuilt: true } };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-rebuild-history',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await fixture.scheduler.run(fixture.runId);
+    adapter.setStateProbe(() => ({ status: 'terminated', callRef: 'call-a-1' }));
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-with-rebuild',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    const rebuiltTurn = snapshot.run.turns.find((item) => item.attempt === 2);
+    const rebuiltIntent = snapshot.run.scheduler.dispatchIntents.find(
+      (item) => item.turnId === rebuiltTurn.turnId,
+    );
+    assert.equal(rebuiltTurn.sessionMode, 'rebuild');
+    assert.equal(rebuiltTurn.historyMode, 'authorized-current');
+    assert.equal(rebuiltTurn.historyOwner, 'a');
+    assert.equal(rebuiltIntent.sessionMode, 'rebuild');
+    assert.equal(rebuiltIntent.historyMode, 'authorized-current');
+    assert.equal(rebuiltIntent.historyOwner, 'a');
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('new_scheduler_process_pauses_orphaned_active_dispatch_before_redispatch', async () => {
+  let calls = 0;
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => {
+      calls += 1;
+      return { outcome: 'propose', body: { resumed: true } };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-orphaned-active-dispatch',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      const run = state.run;
+      const schedulerState = run.scheduler;
+      const activeTurn = {
+        turnId: 'turn-orphaned-active',
+        nodeId: 'n1',
+        nodeRevision: 1,
+        participantId: 'a',
+        attempt: 1,
+        sessionKey: 'a',
+        runnerId: 'dead-scheduler-process',
+        inputSnapshot: {
+          planRevision: 1,
+          nodeRevision: 1,
+          grantVersion: 1,
+          dependencyVersions: [],
+          messageIds: [],
+        },
+        status: 'active',
+        startedAt: new Date().toISOString(),
+        callRef: 'call-orphaned',
+      };
+      run.turns.push(activeTurn);
+      run.nodes[0].status = 'running';
+      run.nodes[0].attempt = 1;
+      schedulerState.executionSlots.a = activeTurn.turnId;
+      schedulerState.dispatchIntents.push({
+        dispatchId: 'dispatch-orphaned',
+        turnId: activeTurn.turnId,
+        nodeId: 'n1',
+        participantId: 'a',
+        attempt: 1,
+        sessionMode: 'open',
+        callRef: activeTurn.callRef,
+      });
+      return { state, events: [{ type: 'fixture_orphan_created' }] };
+    });
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const nextProcess = new CollabScheduler({
+      store: new fixture.store.constructor({ controlRoot: fixture.root }),
+      adapters: { a: adapter },
+    });
+    const paused = await nextProcess.run(fixture.runId);
+    assert.equal(paused.status, 'blocked', JSON.stringify(paused));
+    assert.equal(paused.blocked.code, 'effect_unknown');
+    assert.equal(calls, 0);
+    const state = await nextProcess.status(fixture.runId);
+    const orphan = state.run.turns.find((item) => item.turnId === 'turn-orphaned-active');
+    assert.equal(orphan.status, 'effect_unknown');
+    assert.equal(orphan.callRef, 'call-orphaned');
+
+    adapter.setStateProbe(() => ({ status: 'terminated', callRef: 'call-orphaned' }));
+    const resumed = await nextProcess.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-orphaned-active',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(calls, 1);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
   }
 });

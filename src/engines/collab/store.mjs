@@ -5,6 +5,7 @@ import {
   mkdir,
   open,
   readFile,
+  readdir,
   realpath,
   rename,
   stat,
@@ -12,17 +13,18 @@ import {
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
+import { readManifestConfig } from '../../config.mjs';
 import {
   acquireRepoLock,
   assertNoSymlinkComponents,
   assertNotSymlinkFile,
   nowIso,
-  writeFileAtomic,
 } from '../../util.mjs';
 
 export const COLLAB_REL = '.relay/collab';
 export const COLLAB_BINDING_REL = path.join(COLLAB_REL, 'bindings.json');
 export const COLLAB_BINDING_VERSION = 1;
+export const LEGACY_WRITER_GUARD_VERSION = 1;
 
 const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SHA256_RE = /^sha256:[a-f0-9]{64}$/;
@@ -99,8 +101,16 @@ const assertPrivateDirectory = async (dir, label) => {
 };
 
 const ensurePrivateDirectory = async (dir, label) => {
-  await mkdir(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
-  await chmod(dir, PRIVATE_DIR_MODE);
+  const existing = await lstat(dir).catch((error) => {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!existing) {
+    await mkdir(dir, { mode: PRIVATE_DIR_MODE });
+    await chmod(dir, PRIVATE_DIR_MODE);
+    await syncDirectory(path.dirname(dir));
+    await syncDirectory(dir);
+  }
   return assertPrivateDirectory(dir, label);
 };
 
@@ -110,6 +120,30 @@ const syncDirectory = async (dir) => {
     await handle.sync();
   } finally {
     await handle.close();
+  }
+};
+
+const writePrivateFileAtomic = async (target, content, label) => {
+  const dir = path.dirname(target);
+  const temp = path.join(dir, `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`);
+  let handle = null;
+  try {
+    handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
+    await handle.writeFile(content, 'utf8');
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    await rename(temp, target);
+    await chmod(target, PRIVATE_FILE_MODE);
+    await syncDirectory(dir);
+  } catch (error) {
+    throw fail(
+      'filesystem_sync_failed',
+      `${label} publication failed: ${error?.message || String(error)}`,
+    );
+  } finally {
+    await handle?.close().catch(() => {});
+    await unlink(temp).catch(() => {});
   }
 };
 
@@ -283,7 +317,7 @@ const validateBindingRecord = (record) => {
   return true;
 };
 
-const readBindings = async (controlRoot) => {
+const readBindings = async (controlRoot, { missing = 'empty' } = {}) => {
   const root = await canonicalRoot(controlRoot);
   const target = path.join(root, COLLAB_BINDING_REL);
   await assertNoSymlinkComponents(root, COLLAB_REL, '协作绑定目录');
@@ -291,7 +325,12 @@ const readBindings = async (controlRoot) => {
   try {
     info = await lstat(target);
   } catch (error) {
-    if (error?.code === 'ENOENT') return { controlRoot: root, version: COLLAB_BINDING_VERSION, bindings: [] };
+    if (error?.code === 'ENOENT') {
+      if (missing === 'error') {
+        fail('binding_store_missing', 'collaboration binding ledger is missing');
+      }
+      return { controlRoot: root, version: COLLAB_BINDING_VERSION, bindings: [] };
+    }
     fail('binding_store_corrupt', `cannot inspect collaboration binding ledger: ${error?.message || String(error)}`);
   }
   if (info.isSymbolicLink() || !info.isFile()) {
@@ -320,14 +359,65 @@ const writeBindings = async (controlRoot, bindings) => {
   await assertNoSymlinkComponents(root, COLLAB_REL, '协作绑定目录');
   await ensurePrivateDirectory(collabDir, 'collaboration record directory');
   const target = path.join(root, COLLAB_BINDING_REL);
-  await writeFileAtomic(
+  await writePrivateFileAtomic(
     target,
     `${JSON.stringify({ version: COLLAB_BINDING_VERSION, bindings }, null, 2)}\n`,
-    { mode: PRIVATE_FILE_MODE, label: 'collaboration binding ledger' },
+    'collaboration binding ledger',
   );
-  await chmod(target, PRIVATE_FILE_MODE);
-  await syncDirectory(collabDir);
   return { controlRoot: root, version: COLLAB_BINDING_VERSION, bindings };
+};
+
+export const ensureBindingLedger = async (controlRoot) => {
+  const root = await canonicalRoot(controlRoot);
+  const lock = await acquireRepoLock(root, 'collab-binding-ledger');
+  if (!lock.ok) {
+    fail('binding_busy', `repository write lock is held by ${lock.holder || 'another writer'}`);
+  }
+  try {
+    const collabDir = path.join(root, COLLAB_REL);
+    await assertNoSymlinkComponents(root, COLLAB_REL, '协作绑定目录');
+    await ensurePrivateDirectory(collabDir, 'collaboration record directory');
+    const current = await readBindings(root);
+    const target = path.join(root, COLLAB_BINDING_REL);
+    const exists = await lstat(target).then(() => true).catch((error) => {
+      if (error?.code === 'ENOENT') return false;
+      throw error;
+    });
+    if (!exists) {
+      const entries = await readdir(collabDir, { withFileTypes: true });
+      const durableRuns = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory() || ['.locks', 'artifacts'].includes(entry.name)) continue;
+        const ledger = path.join(collabDir, entry.name, 'ledger.log');
+        const ledgerExists = await lstat(ledger).then(() => true).catch(() => false);
+        if (ledgerExists) durableRuns.push(entry.name);
+      }
+      if (durableRuns.length > 0) {
+        fail(
+          'binding_store_missing',
+          `collaboration binding ledger is missing while durable runs exist: ${durableRuns.sort().join(', ')}`,
+        );
+      }
+      await writeBindings(root, current.bindings);
+    }
+    return { controlRoot: root, version: COLLAB_BINDING_VERSION, bindings: current.bindings };
+  } finally {
+    await lock.release();
+  }
+};
+
+export const assertLegacyWriterCoverage = async (controlRoot) => {
+  const root = await canonicalRoot(controlRoot);
+  const cfg = await readManifestConfig(root);
+  const version = cfg.manifest?.collab?.legacyWriterGuardVersion;
+  if (cfg.manifestCorrupt || version !== LEGACY_WRITER_GUARD_VERSION) {
+    fail(
+      'writer_coverage_unknown',
+      `legacy writer guard coverage is unknown; manifest collab.legacyWriterGuardVersion must be ${LEGACY_WRITER_GUARD_VERSION}`,
+      { retryable: false },
+    );
+  }
+  return { ok: true, version };
 };
 
 export const readClaimGeneration = async (controlRoot, task) => {
@@ -376,6 +466,7 @@ export const publishRootBinding = async ({
   executionRoot = '',
   baseSha = '',
   claimGeneration = '',
+  deriveBinding = null,
 }) => {
   const root = await canonicalRoot(controlRoot);
   ensureRunId(runId);
@@ -387,13 +478,6 @@ export const publishRootBinding = async ({
   }
   if (mode === 'worktree') {
     if (!/^T\d+$/.test(String(task || ''))) fail('invalid_binding', 'worktree binding requires task');
-    if (!/^[a-f0-9]{40,64}$/.test(String(baseSha || ''))) {
-      fail('invalid_binding', 'worktree binding requires a full baseSha');
-    }
-    const actualGeneration = await readClaimGeneration(root, task);
-    if (claimGeneration !== actualGeneration) {
-      fail('stale_claim_generation', `binding for ${task} was not published from the current claim generation`);
-    }
   }
 
   const lock = await acquireRepoLock(root, `collab-binding:${runId}`);
@@ -402,23 +486,55 @@ export const publishRootBinding = async ({
   }
   try {
     if (mode === 'worktree') {
+      if (typeof deriveBinding === 'function') {
+        const derived = await deriveBinding({ controlRoot: root, task });
+        executionRoot = derived?.executionRoot || '';
+        baseSha = derived?.baseSha || '';
+        claimGeneration = derived?.claimGeneration || '';
+      }
+      if (!/^[a-f0-9]{40,64}$/.test(String(baseSha || ''))) {
+        fail('binding_derivation_failed', 'worktree binding requires a full baseSha');
+      }
+      if (!path.isAbsolute(String(executionRoot || ''))) {
+        fail('binding_derivation_failed', 'worktree binding requires an absolute executionRoot');
+      }
       const actualGeneration = await readClaimGeneration(root, task);
-      if (claimGeneration !== actualGeneration) {
+      if (claimGeneration && claimGeneration !== actualGeneration) {
         fail('stale_claim_generation', `claim generation changed before ${task} binding publication`);
       }
+      if (!/^claim:[a-f0-9]{64}$/.test(String(claimGeneration || ''))) {
+        fail('binding_derivation_failed', 'worktree binding requires a current claim generation');
+      }
     }
-    const current = await readBindings(root);
+    const current = await readBindings(root, { missing: 'error' });
+    const sameRun = current.bindings.find(
+      (record) => record.status === 'active' && record.runId === runId,
+    );
+    if (sameRun) {
+      const same =
+        sameRun.mode === mode
+        && sameRun.task === (mode === 'worktree' ? task : null)
+        && (
+          mode !== 'worktree'
+          || (
+            sameRun.executionRoot === path.resolve(executionRoot)
+            && sameRun.baseSha === baseSha
+            && sameRun.claimGeneration === claimGeneration
+          )
+        );
+      if (same) return clone(sameRun);
+      fail('binding_conflict', `run ${runId} already has a different active root binding`);
+    }
     const activeConflict = current.bindings.find((record) => (
       record.status === 'active'
-      && (
-        record.runId === runId
-        || (mode === 'worktree' && record.mode === 'worktree' && record.task === task)
-      )
+      && mode === 'worktree'
+      && record.mode === 'worktree'
+      && record.task === task
     ));
     if (activeConflict) {
       fail(
         'binding_conflict',
-        `active collaboration binding already owns ${mode === 'worktree' ? task : runId}: ${activeConflict.runId}`,
+        `active collaboration binding already owns ${task}: ${activeConflict.runId}`,
         { existingRunId: activeConflict.runId },
       );
     }
@@ -484,7 +600,7 @@ export const assertRootBindingCurrent = async ({
   task = '',
 }) => {
   const root = await canonicalRoot(controlRoot);
-  const current = await readBindings(root);
+  const current = await readBindings(root, { missing: 'error' });
   const binding = current.bindings.find((record) => (
     record.runId === runId
     && record.status === 'active'
@@ -506,23 +622,44 @@ export const checkLegacyWriter = async ({
   operation = '',
 }) => {
   let current;
+  let root;
   try {
-    const root = await canonicalRoot(controlRoot);
-    current = await readBindings(root);
+    root = await canonicalRoot(controlRoot);
+    const collabDir = await lstat(path.join(root, COLLAB_REL)).catch((error) => {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!collabDir) {
+      current = { controlRoot: root, version: COLLAB_BINDING_VERSION, bindings: [] };
+    } else {
+      if (collabDir.isSymbolicLink() || !collabDir.isDirectory()) {
+        fail('binding_store_corrupt', 'collaboration record directory must be a real directory');
+      }
+      current = await readBindings(root, { missing: 'error' });
+    }
   } catch (error) {
     return {
       allowed: false,
-      code: 'binding_store_corrupt',
+      code: error?.code || 'binding_store_corrupt',
       message: error?.message || String(error),
     };
   }
-  const rootOperations = new Set(['maintenance', 'cleanup']);
+  const rootOperations = new Set([
+    'maintenance',
+    'cleanup',
+    'legacy_protocol_write',
+    'rescue_capture',
+    'rescue_checkpoint',
+  ]);
   const taskOperations = new Set([
     'claim',
     'session_end',
     'batch_session_end',
     'rescue_takeover',
+    'rescue_report',
     'rescue_drop',
+    'rescue_capture',
+    'rescue_checkpoint',
   ]);
   if (!rootOperations.has(operation) && !taskOperations.has(operation)) {
     return {

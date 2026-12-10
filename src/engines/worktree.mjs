@@ -10,7 +10,7 @@ import {
 } from '../util.mjs';
 import { DEFAULT_WORKTREE_CONFIG, ensureGitignoreBaseline, readManifestConfig } from '../config.mjs';
 import { TASK_LINE_RE } from './verify.mjs';
-import { checkLegacyWriter } from './collab/store.mjs';
+import { checkLegacyWriter, readClaimGeneration } from './collab/store.mjs';
 
 export const WORKTREE_REGISTRY_REL = '.relay/worktrees.json';
 
@@ -118,6 +118,60 @@ export const managedRecordBaseError = async (controlRoot, executionRoot, record)
     return `baseSha ${String(record?.baseSha || '(空)').slice(0, 12)} 不是 controlRoot/任务分支的真实 merge-base ${expected.slice(0, 12)}`;
   }
   return '';
+};
+
+export const deriveManagedWorktreeBinding = async (controlRoot, task) => {
+  const cfg = await readWorktreeConfig(controlRoot);
+  const { state, registry, error } = await readWorktreeRegistryState(controlRoot);
+  if (state !== 'ok') {
+    const failure = new Error(
+      state === 'missing'
+        ? `worktree registry is missing for ${task}; claim with worktree:true before collaboration start`
+        : `worktree registry is unusable for ${task}: ${error || state}`,
+    );
+    failure.code = 'binding_registry_unavailable';
+    throw failure;
+  }
+  const records = registry.worktrees.filter((record) => record.task === task);
+  if (records.length !== 1) {
+    const failure = new Error(`worktree registry must contain exactly one record for ${task}`);
+    failure.code = 'binding_registry_unavailable';
+    throw failure;
+  }
+  const record = records[0];
+  const shapeError = managedRecordShapeError(record, cfg.cacheDir);
+  if (shapeError) {
+    const failure = new Error(shapeError);
+    failure.code = 'binding_registry_unavailable';
+    throw failure;
+  }
+  if (record.status !== 'active') {
+    const failure = new Error(`worktree registry record for ${task} is not active`);
+    failure.code = 'binding_registry_unavailable';
+    throw failure;
+  }
+  await assertNoSymlinkComponents(controlRoot, record.path, `${task} worktree`);
+  const executionRoot = await realPath(path.resolve(controlRoot, record.path));
+  const branch = await gitRun(executionRoot, 'symbolic-ref', '-q', '--short', 'HEAD');
+  if (!branch.ok || branch.stdout.trim() !== record.branch) {
+    const failure = new Error(
+      `executionRoot branch ${branch.stdout.trim() || '(detached)'} does not match registry ${record.branch}`,
+    );
+    failure.code = 'binding_registry_unavailable';
+    throw failure;
+  }
+  const baseError = await managedRecordBaseError(controlRoot, executionRoot, record);
+  if (baseError) {
+    const failure = new Error(baseError);
+    failure.code = 'binding_registry_unavailable';
+    throw failure;
+  }
+  return {
+    executionRoot,
+    baseSha: record.baseSha,
+    claimGeneration: await readClaimGeneration(controlRoot, task),
+    branch: record.branch,
+  };
 };
 
 // R-07:worktree 启用时幂等补 .gitignore(实际 cacheDir + 注册表 + 锁),

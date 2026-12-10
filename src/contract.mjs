@@ -1,5 +1,6 @@
 // relay-mcp — src/contract.mjs: tool/resource/prompt definitions and dispatch.
 // Definitions use English descriptions; engines are lazy-loaded so integration failures stay isolated.
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { templatesDir, readFileSafe, toolText } from './util.mjs';
 import {
@@ -548,6 +549,20 @@ const loadEngineModule = async (specifier) => {
 
 const textResult = toolText;
 
+const legacyProtocolWrite = (name, args) => {
+  if (['relay_init', 'relay_onboard', 'relay_sync', 'relay_restructure', 'relay_session_end', 'relay_claim'].includes(name)) {
+    return name;
+  }
+  if (name === 'relay_worktree_cleanup') return args.confirm === true ? name : null;
+  if (name === 'relay_archive_log') return args.confirm === true ? name : null;
+  if (name === 'relay_rescue') {
+    return ['capture', 'checkpoint', 'takeover', 'report', 'drop'].includes(args.action)
+      ? name
+      : null;
+  }
+  return null;
+};
+
 const engineUnavailable = (name, spec, err) => {
   const why = err && err.code === 'ERR_MODULE_NOT_FOUND'
     ? `engine 模块缺失:${spec.module}`
@@ -584,6 +599,25 @@ export const dispatch = async (name, args) => {
   }
 
   try {
+    const writeTool = legacyProtocolWrite(name, callArgs);
+    if (writeTool && existsSync(callArgs.root)) {
+      const { checkLegacyWriter } = await import('./engines/collab/store.mjs');
+      const guard = await checkLegacyWriter({
+        controlRoot: callArgs.root,
+        operation: 'legacy_protocol_write',
+      });
+      if (!guard.allowed) {
+        return textResult([
+          `**${name} 被协作绑定阻止**`,
+          '',
+          guard.message,
+          '',
+          `- runId: ${guard.runId || '(未知)'}`,
+          `- 绑定任务: ${guard.task || '(根级协议面)'}`,
+          '修复:由受管协作 run 完成该写入,或在 run 结算后重试。',
+        ].join('\n'), true);
+      }
+    }
     const mod = await loadEngineModule(spec.module);
     const fn = mod[spec.fn];
     if (typeof fn !== 'function') {

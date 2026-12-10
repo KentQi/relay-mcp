@@ -2933,7 +2933,7 @@ const actReport = async ({ controlRoot, args }) => {
   const collabGuard = await checkLegacyWriter({
     controlRoot,
     task: String(state.task?.id || state.task || '').trim(),
-    operation: 'rescue_takeover',
+    operation: 'rescue_report',
   });
   if (!collabGuard.allowed) {
     return fail('relay rescue — report', collabGuard.message, [
@@ -2997,7 +2997,7 @@ const actReport = async ({ controlRoot, args }) => {
         const finalGuard = await checkLegacyWriter({
           controlRoot,
           task: String(state.task?.id || state.task || '').trim(),
-          operation: 'rescue_takeover',
+          operation: 'rescue_report',
         });
         if (!finalGuard.allowed) return { ok: false, warning: finalGuard.message };
         if (!heldToken) return { ok: true };
@@ -3211,6 +3211,21 @@ export const relayRescue = async (args = {}) => {
   const roots = await resolveRelayRoots(inputRoot);
   const controlRoot = roots.controlRoot;
   const executionRoot = roots.executionRoot;
+  if (['capture', 'checkpoint'].includes(action)) {
+    const collabGuard = await checkLegacyWriter({
+      controlRoot,
+      task: String(args.task || '').trim(),
+      operation: `rescue_${action}`,
+    });
+    if (!collabGuard.allowed) {
+      return fail(`relay rescue — ${action}`, collabGuard.message, [
+        '',
+        `- runId: ${collabGuard.runId || '(未知)'}`,
+        `- 绑定任务: ${collabGuard.task || args.task || '(根级 rescue 写入)'}`,
+        '修复:由该协作 run 的受管路径处理,或在 run 结算后重试。',
+      ]);
+    }
+  }
   const cfg = await readManifestConfig(controlRoot);
   // 来源格式描述符:内置参考描述 + 项目/用户自定义描述符(manifest.rescue.profiles)。
   // 核心不认识任何具体 harness;未声明 sources 时**不扫描任何目录**。
