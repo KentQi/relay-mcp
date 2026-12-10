@@ -163,6 +163,20 @@ const CAPABILITY_FIELDS = new Set([
   'models',
   'supportsEffort',
   'efforts',
+  'transport',
+  'authentication',
+  'catalogEvidenceRef',
+  'modelEfforts',
+  'defaultModel',
+  'defaultEffort',
+  'effectiveConfigurations',
+  'configurationEvidenceRef',
+]);
+
+const EFFECTIVE_CONFIGURATION_FIELDS = new Set([
+  'model',
+  'effort',
+  'evidenceRef',
 ]);
 
 const START_GRANT_FIELDS = new Set([
@@ -210,6 +224,16 @@ const stringValue = (value, label, { allowEmpty = false } = {}) => {
     return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, `${label} must not be empty`, { path: label });
   }
   return { ok: true, value: normalized };
+};
+
+const messageBodyValue = (value, label) => {
+  if (typeof value !== 'string') {
+    return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, `${label} must be a string`, { path: label });
+  }
+  if (value.length === 0) {
+    return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, `${label} must not be empty`, { path: label });
+  }
+  return { ok: true, value };
 };
 
 const integerValue = (value, label, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) => {
@@ -397,6 +421,8 @@ const normalizeNode = (value, label) => {
   node.dependsOn ||= [];
   node.inputRefs ||= [];
   node.writeScope ||= [];
+  node.nodeRevision ||= 1;
+  node.grantVersion ||= 1;
   return { ok: true, value: node };
 };
 
@@ -537,7 +563,7 @@ const normalizeActionField = (action, field, value) => {
     case 'limit':
       return integerValue(value, field, { min: 1, max: 100 });
     case 'body':
-      return stringValue(value, 'body', { allowEmpty: false });
+      return messageBodyValue(value, 'body');
     default:
       return stringValue(value, field);
   }
@@ -869,6 +895,7 @@ const validateCapabilitySelection = (selection, context, label) => {
       `${label} capability profile is not verified`,
     );
   }
+  const selectedModel = selection.model || capability.defaultModel;
   if (selection.model) {
     const models = capability.models || [];
     if (!models.includes(selection.model)) {
@@ -878,12 +905,31 @@ const validateCapabilitySelection = (selection, context, label) => {
       );
     }
   }
+  if (selection.effort && !selectedModel) {
+    return failure(
+      COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
+      `${label} effort requires a trusted effective default model`,
+    );
+  }
   if (selection.effort) {
-    const efforts = capability.efforts || [];
+    const efforts = capability.modelEfforts?.[selectedModel] || capability.efforts || [];
     if (capability.supportsEffort !== true || !efforts.includes(selection.effort)) {
       return failure(
         COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
-        `${label} effort is not in the measured adapter support enum; pause instead of using an unverified value`,
+        `${label} effort is not supported by the selected model; pause instead of using an unverified value`,
+      );
+    }
+    if (
+      Array.isArray(capability.effectiveConfigurations)
+      && !capability.effectiveConfigurations.some(
+        (configuration) =>
+          configuration.model === selectedModel
+          && configuration.effort === selection.effort,
+      )
+    ) {
+      return failure(
+        COLLAB_ERROR_CODES.CAPABILITY_UNSUPPORTED,
+        `${label} model/effort combination has no measured effective-configuration evidence`,
       );
     }
   }
@@ -936,7 +982,7 @@ const findCycle = (nodes) => {
   const outgoing = new Map(nodes.map((node) => [node.nodeId, []]));
   for (const node of nodes) indegree.set(node.nodeId, 0);
   for (const node of nodes) {
-    for (const dependency of node.dependsOn || []) {
+    for (const dependency of new Set([...(node.dependsOn || []), ...(node.inputRefs || [])])) {
       if (!outgoing.has(dependency)) continue;
       outgoing.get(dependency).push(node.nodeId);
       indegree.set(node.nodeId, indegree.get(node.nodeId) + 1);
@@ -1005,7 +1051,7 @@ const hasParticipantDependencyPath = (nodes, before, after) => {
   const byId = new Map(nodes.map((node) => [node.nodeId, node]));
   const downstream = new Map(nodes.map((node) => [node.nodeId, []]));
   for (const node of nodes) {
-    for (const dependency of node.dependsOn || []) {
+    for (const dependency of new Set([...(node.dependsOn || []), ...(node.inputRefs || [])])) {
       downstream.get(dependency)?.push(node.nodeId);
     }
   }
@@ -1317,8 +1363,11 @@ const canonicalJson = (value) => JSON.stringify(canonicalValue(value));
 export const collabConstraintsDigest = (constraints) =>
   `sha256:${createHash('sha256').update(canonicalJson(constraints)).digest('hex')}`;
 
+export const collabRequestDigest = (request) =>
+  `sha256:${createHash('sha256').update(canonicalJson(request)).digest('hex')}`;
+
 export const collabIdempotencyKey = ({ controlRoot, identity, request }) => {
-  const stableIdentity = identity
+  const stableIdentity = identity?.authenticated === true
     ? {
         kind: identity.kind || null,
         id: identity.id || null,
@@ -1326,30 +1375,35 @@ export const collabIdempotencyKey = ({ controlRoot, identity, request }) => {
         adapterId: identity.adapterId || null,
       }
     : null;
+  const scope = request?.action === 'start'
+    ? {
+        mode: request.mode || null,
+        task: request.task || null,
+      }
+    : {
+        runId: request?.runId || null,
+      };
   return createHash('sha256')
     .update(
       canonicalJson({
         schemaVersion: COLLAB_SCHEMA_VERSION,
         controlRoot,
         identity: stableIdentity,
-        request,
+        action: request?.action || null,
+        scope,
+        requestId: request?.requestId || null,
       }),
     )
     .digest('hex');
 };
 
-export const validateCollabRequest = (args, context = {}) => {
+export const validateCollabRequestAuthorization = (args, context = {}) => {
   const normalized = normalizeCollabRequest(args);
   if (!normalized.ok) return normalized.receipt;
 
   const authorizationError = authorizeRequest(normalized.request, context);
   if (authorizationError) {
     return rejectedReceipt(normalized.action, authorizationError, normalized.requestId);
-  }
-
-  const semanticError = validateSemantics(normalized.request, context);
-  if (semanticError) {
-    return rejectedReceipt(normalized.action, semanticError, normalized.requestId);
   }
 
   const run = isObject(context.run) ? context.run : null;
@@ -1367,6 +1421,18 @@ export const validateCollabRequest = (args, context = {}) => {
       idempotencyKey,
     },
   });
+};
+
+export const validateCollabRequest = (args, context = {}) => {
+  const authorized = validateCollabRequestAuthorization(args, context);
+  if (authorized.status !== COLLAB_STATUSES.VALIDATED) return authorized;
+
+  const request = authorized.details.request;
+  const semanticError = validateSemantics(request, context);
+  if (semanticError) {
+    return rejectedReceipt(request.action, semanticError, request.requestId);
+  }
+  return authorized;
 };
 
 export const normalizeAdapterCapability = (value) => {
@@ -1417,7 +1483,14 @@ export const normalizeAdapterCapability = (value) => {
   const missingRequiredOperation = REQUIRED_CAPABILITY_OPERATIONS.find(
     (operation) => !readOperations.value.includes(operation),
   );
-  if (missingRequiredOperation) {
+  if (!readOperations.value.includes('probe')) {
+    const error = failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      'capability.operations is missing required operation: probe',
+    );
+    return { ok: false, receipt: rejectedReceipt(null, error) };
+  }
+  if (normalized.verified === true && missingRequiredOperation) {
     const error = failure(
       COLLAB_ERROR_CODES.INVALID_REQUEST,
       `capability.operations is missing required operation: ${missingRequiredOperation}`,
@@ -1425,6 +1498,62 @@ export const normalizeAdapterCapability = (value) => {
     return { ok: false, receipt: rejectedReceipt(null, error) };
   }
   normalized.operations = readOperations.value;
+  for (const key of ['transport', 'catalogEvidenceRef', 'configurationEvidenceRef']) {
+    if (!Object.hasOwn(value, key)) continue;
+    const read = stringValue(value[key], `capability.${key}`);
+    if (!read.ok) return { ok: false, receipt: rejectedReceipt(null, read) };
+    normalized[key] = read.value;
+  }
+  if (normalized.verified === true && normalized.version === 'unknown') {
+    const error = failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      'verified capability.version must identify the measured official version',
+    );
+    return { ok: false, receipt: rejectedReceipt(null, error) };
+  }
+  if (Object.hasOwn(value, 'authentication')) {
+    const authentication = value.authentication;
+    if (typeof authentication === 'string') {
+      const read = stringValue(authentication, 'capability.authentication');
+      if (!read.ok) return { ok: false, receipt: rejectedReceipt(null, read) };
+      normalized.authentication = { status: read.value };
+    } else if (isObject(authentication)) {
+      const allowedAuthenticationFields = new Set(['status', 'evidenceRef']);
+      const extraAuthentication = unknownFields(
+        authentication,
+        allowedAuthenticationFields,
+        'capability.authentication',
+      );
+      if (extraAuthentication) {
+        return { ok: false, receipt: rejectedReceipt(null, extraAuthentication) };
+      }
+      const status = stringValue(
+        authentication.status,
+        'capability.authentication.status',
+      );
+      if (!status.ok) {
+        return { ok: false, receipt: rejectedReceipt(null, status) };
+      }
+      const normalizedAuthentication = { status: status.value };
+      if (Object.hasOwn(authentication, 'evidenceRef')) {
+        const authenticationEvidence = stringValue(
+          authentication.evidenceRef,
+          'capability.authentication.evidenceRef',
+        );
+        if (!authenticationEvidence.ok) {
+          return { ok: false, receipt: rejectedReceipt(null, authenticationEvidence) };
+        }
+        normalizedAuthentication.evidenceRef = authenticationEvidence.value;
+      }
+      normalized.authentication = normalizedAuthentication;
+    } else {
+      const error = failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        'capability.authentication must be a non-empty string or object',
+      );
+      return { ok: false, receipt: rejectedReceipt(null, error) };
+    }
+  }
   if (Object.hasOwn(value, 'models')) {
     const models = stringArrayValue(value.models, 'capability.models', { nonEmpty: true });
     if (!models.ok) return { ok: false, receipt: rejectedReceipt(null, models) };
@@ -1445,10 +1574,106 @@ export const normalizeAdapterCapability = (value) => {
     if (!efforts.ok) return { ok: false, receipt: rejectedReceipt(null, efforts) };
     normalized.efforts = efforts.value;
   }
-  if (normalized.supportsEffort === true && !normalized.efforts) {
+  if (Object.hasOwn(value, 'modelEfforts')) {
+    if (!isObject(value.modelEfforts) || Object.keys(value.modelEfforts).length === 0) {
+      const error = failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        'capability.modelEfforts must be a non-empty object',
+      );
+      return { ok: false, receipt: rejectedReceipt(null, error) };
+    }
+    const modelEfforts = {};
+    for (const [model, efforts] of Object.entries(value.modelEfforts)) {
+      const readModel = stringValue(model, 'capability.modelEfforts model');
+      if (!readModel.ok) {
+        return { ok: false, receipt: rejectedReceipt(null, readModel) };
+      }
+      const readEfforts = stringArrayValue(
+        efforts,
+        `capability.modelEfforts.${readModel.value}`,
+      );
+      if (!readEfforts.ok) {
+        return { ok: false, receipt: rejectedReceipt(null, readEfforts) };
+      }
+      modelEfforts[readModel.value] = readEfforts.value;
+    }
+    normalized.modelEfforts = modelEfforts;
+    normalized.models ||= Object.keys(modelEfforts);
+  }
+  if (Object.hasOwn(value, 'defaultModel')) {
+    const defaultModel = stringValue(value.defaultModel, 'capability.defaultModel');
+    if (!defaultModel.ok) {
+      return { ok: false, receipt: rejectedReceipt(null, defaultModel) };
+    }
+    normalized.defaultModel = defaultModel.value;
+  }
+  if (value.defaultEffort !== undefined && value.defaultEffort !== null) {
+    const defaultEffort = stringValue(value.defaultEffort, 'capability.defaultEffort');
+    if (!defaultEffort.ok) {
+      return { ok: false, receipt: rejectedReceipt(null, defaultEffort) };
+    }
+    normalized.defaultEffort = defaultEffort.value;
+  }
+  if (Object.hasOwn(value, 'effectiveConfigurations')) {
+    if (!Array.isArray(value.effectiveConfigurations)) {
+      const error = failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        'capability.effectiveConfigurations must be an array',
+      );
+      return { ok: false, receipt: rejectedReceipt(null, error) };
+    }
+    const effectiveConfigurations = [];
+    for (let index = 0; index < value.effectiveConfigurations.length; index += 1) {
+      const configuration = value.effectiveConfigurations[index];
+      const label = `capability.effectiveConfigurations[${index}]`;
+      if (!isObject(configuration)) {
+        const error = failure(
+          COLLAB_ERROR_CODES.INVALID_REQUEST,
+          `${label} must be an object`,
+        );
+        return { ok: false, receipt: rejectedReceipt(null, error) };
+      }
+      const extraConfiguration = unknownFields(
+        configuration,
+        EFFECTIVE_CONFIGURATION_FIELDS,
+        label,
+      );
+      if (extraConfiguration) {
+        return { ok: false, receipt: rejectedReceipt(null, extraConfiguration) };
+      }
+      const model = stringValue(configuration.model, `${label}.model`);
+      if (!model.ok) return { ok: false, receipt: rejectedReceipt(null, model) };
+      let effort = null;
+      if (configuration.effort !== undefined && configuration.effort !== null) {
+        const readEffort = stringValue(configuration.effort, `${label}.effort`);
+        if (!readEffort.ok) {
+          return { ok: false, receipt: rejectedReceipt(null, readEffort) };
+        }
+        effort = readEffort.value;
+      }
+      const evidence = stringValue(configuration.evidenceRef, `${label}.evidenceRef`);
+      if (!evidence.ok) {
+        return { ok: false, receipt: rejectedReceipt(null, evidence) };
+      }
+      effectiveConfigurations.push({
+        model: model.value,
+        effort,
+        evidenceRef: evidence.value,
+      });
+    }
+    normalized.effectiveConfigurations = effectiveConfigurations;
+    if (!normalized.configurationEvidenceRef && effectiveConfigurations.length === 1) {
+      normalized.configurationEvidenceRef = effectiveConfigurations[0].evidenceRef;
+    }
+  }
+  if (
+    normalized.supportsEffort === true
+    && !normalized.efforts
+    && !normalized.modelEfforts
+  ) {
     const error = failure(
       COLLAB_ERROR_CODES.INVALID_REQUEST,
-      'capability.efforts is required when supportsEffort is true',
+      'capability.efforts or capability.modelEfforts is required when supportsEffort is true',
     );
     return { ok: false, receipt: rejectedReceipt(null, error) };
   }
@@ -1458,6 +1683,81 @@ export const normalizeAdapterCapability = (value) => {
       'capability.efforts must be absent unless supportsEffort is true',
     );
     return { ok: false, receipt: rejectedReceipt(null, error) };
+  }
+  if (normalized.supportsEffort !== true && normalized.defaultEffort) {
+    const error = failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      'capability.defaultEffort must be absent unless supportsEffort is true',
+    );
+    return { ok: false, receipt: rejectedReceipt(null, error) };
+  }
+  if (
+    normalized.defaultModel
+    && !(normalized.models || []).includes(normalized.defaultModel)
+  ) {
+    const error = failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      'capability.defaultModel must appear in the measured model catalog',
+    );
+    return { ok: false, receipt: rejectedReceipt(null, error) };
+  }
+  if (normalized.defaultEffort) {
+    const efforts =
+      normalized.modelEfforts?.[normalized.defaultModel]
+      || normalized.efforts
+      || [];
+    if (!normalized.defaultModel || !efforts.includes(normalized.defaultEffort)) {
+      const error = failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        'capability.defaultEffort must be supported by capability.defaultModel',
+      );
+      return { ok: false, receipt: rejectedReceipt(null, error) };
+    }
+  }
+  for (const [index, configuration] of (normalized.effectiveConfigurations || []).entries()) {
+    if (!(normalized.models || []).includes(configuration.model)) {
+      const error = failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        `capability.effectiveConfigurations[${index}].model is not in the measured catalog`,
+      );
+      return { ok: false, receipt: rejectedReceipt(null, error) };
+    }
+    if (configuration.effort) {
+      const efforts =
+        normalized.modelEfforts?.[configuration.model]
+        || normalized.efforts
+        || [];
+      if (normalized.supportsEffort !== true || !efforts.includes(configuration.effort)) {
+        const error = failure(
+          COLLAB_ERROR_CODES.INVALID_REQUEST,
+          `capability.effectiveConfigurations[${index}].effort is not supported by its model`,
+        );
+        return { ok: false, receipt: rejectedReceipt(null, error) };
+      }
+    }
+  }
+  if (normalized.verified === true && normalized.modelEfforts) {
+    if (!normalized.catalogEvidenceRef) {
+      const error = failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        'verified capability.modelEfforts requires capability.catalogEvidenceRef',
+      );
+      return { ok: false, receipt: rejectedReceipt(null, error) };
+    }
+    if (!normalized.defaultModel) {
+      const error = failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        'verified capability.modelEfforts requires capability.defaultModel',
+      );
+      return { ok: false, receipt: rejectedReceipt(null, error) };
+    }
+    if (!normalized.effectiveConfigurations?.length) {
+      const error = failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        'verified capability.modelEfforts requires capability.effectiveConfigurations',
+      );
+      return { ok: false, receipt: rejectedReceipt(null, error) };
+    }
   }
   return { ok: true, capability: normalized };
 };

@@ -1,9 +1,10 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
   lstat,
   readFile,
+  readdir,
   realpath,
   rm,
   stat,
@@ -30,6 +31,7 @@ import {
 const execFileAsync = promisify(execFile);
 const COLLAB_ROOT = '.relay/collab';
 const MAX_ARTIFACT_BYTES = 64 * 1024 * 1024;
+const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 
 const failure = (status, code, message, details = null) => ({
   ok: false,
@@ -108,15 +110,17 @@ const readJsonState = async (target, fallback) => {
 const writeJsonState = async (target, value, { expectedHash = null } = {}) => {
   await assertNotSymlinkFile(target, 'collaboration runtime state');
   await ensureDir(path.dirname(target));
+  const serialized = `${JSON.stringify(value, null, 2)}\n`;
   await writeFileAtomic(
     target,
-    `${JSON.stringify(value, null, 2)}\n`,
+    serialized,
     {
       label: path.basename(target),
       mode: 0o600,
       expectedHash,
     },
   );
+  return sha256Hex(serialized);
 };
 
 const readRuntimeState = async (target, fallback) => {
@@ -138,6 +142,7 @@ const runtimePaths = (controlRoot, runId) => {
     worktrees: path.join(base, 'worktrees.json'),
     artifacts: path.join(base, 'artifacts.json'),
     checkouts: path.join(base, 'worktrees'),
+    inputs: path.join(base, 'inputs'),
     results: path.join(base, 'results'),
   };
 };
@@ -331,34 +336,519 @@ const normalizeGitInputs = async ({
   return success('ready', { value: normalized });
 };
 
-const resolveRegisteredReadPaths = async (root, gitInputs) => {
-  const resolved = [];
-  for (const input of gitInputs) {
-    const absolute = path.resolve(root, ...input.path.split('/'));
-    const parentRelative = path.posix.dirname(input.path);
-    try {
-      if (parentRelative !== '.') {
-        await assertNoSymlinkComponents(root, parentRelative, 'registered input path');
-      }
-      await assertNotSymlinkFile(absolute, 'registered input');
-    } catch (error) {
-      return failure('paused', 'symlink_escape', error?.message || String(error));
-    }
-    const itemStat = await lstat(absolute).catch(() => null);
-    if (!itemStat || (!itemStat.isFile() && !itemStat.isDirectory())) {
+const gitInputBlobEntries = async (root, input) => {
+  let stdout;
+  try {
+    ({ stdout } = await execFileAsync(
+      'git',
+      [
+        '-C',
+        root,
+        'ls-tree',
+        '-r',
+        '-z',
+        '--full-tree',
+        input.resolvedCommit,
+        '--',
+        input.path,
+      ],
+      {
+        encoding: 'buffer',
+        maxBuffer: MAX_ARTIFACT_BYTES,
+      },
+    ));
+  } catch (error) {
+    return failure(
+      'paused',
+      'git_input_unreadable',
+      `registered input tree is unreadable: ${error?.message || String(error)}`,
+    );
+  }
+  const output = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+  const entries = [];
+  for (const record of output.toString('utf8').split('\0')) {
+    if (!record) continue;
+    const match = record.match(/^([0-7]{6}) ([a-z]+) ([0-9a-f]{40})\t(.+)$/s);
+    if (!match) {
       return failure(
         'paused',
-        'input_not_materialized',
-        `registered input is not present in the control root: ${input.path}`,
+        'git_input_invalid',
+        'registered input contains an unsupported Git tree entry',
       );
     }
-    const actual = await realpath(absolute);
-    if (!contained(root, actual, actual === root)) {
-      return failure('paused', 'path_escape', 'registered input realpath escapes the control root');
+    const [, mode, type, object, rawPath] = match;
+    const entryPath = relativePath(rawPath);
+    if (
+      !entryPath
+      || (
+        entryPath !== input.path
+        && !entryPath.startsWith(`${input.path}/`)
+      )
+    ) {
+      return failure(
+        'paused',
+        'git_input_path_escape',
+        'registered input tree escaped its declared path',
+      );
     }
-    resolved.push(actual);
+    if (type !== 'blob' || !['100644', '100755'].includes(mode)) {
+      return failure(
+        'paused',
+        'git_input_unsupported',
+        `registered input contains unsupported Git entry mode/type: ${mode} ${type}`,
+      );
+    }
+    entries.push({ mode, object, path: entryPath });
   }
-  return success('ready', { value: [...new Set(resolved)] });
+  if (entries.length === 0) {
+    return failure(
+      'paused',
+      'git_input_empty',
+      `registered input has no regular files: ${input.path}`,
+    );
+  }
+  return success('ready', { entries });
+};
+
+const gitBlobBatch = (root, objectIds, { includeBytes = false } = {}) =>
+  new Promise((resolve) => {
+    const ids = [...new Set(objectIds)];
+    if (ids.length === 0) {
+      resolve(success('ready', { blobs: new Map(), totalBytes: 0 }));
+      return;
+    }
+    const child = spawn('git', ['-C', root, 'cat-file', '--batch'], {
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const chunks = [];
+    let outputBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let overflow = false;
+    const limit = MAX_INPUT_BYTES + 4 * 1024 * 1024;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    child.stdout.on('data', (chunk) => {
+      outputBytes += chunk.length;
+      if (outputBytes > limit) {
+        overflow = true;
+        child.kill('SIGKILL');
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderrBytes += chunk.length;
+    });
+    child.on('error', (error) => {
+      finish(failure(
+        'paused',
+        'git_input_unreadable',
+        `Git batch reader failed: ${error?.code || 'spawn_error'}`,
+      ));
+    });
+    child.on('close', (exitCode, signal) => {
+      if (overflow) {
+        finish(failure(
+          'paused',
+          'input_too_large',
+          `registered Git inputs exceed the ${MAX_INPUT_BYTES}-byte limit`,
+        ));
+        return;
+      }
+      if (exitCode !== 0) {
+        finish(failure(
+          'paused',
+          'git_input_unreadable',
+          `Git batch reader failed with exit=${exitCode} signal=${signal || 'none'} stderr_bytes=${stderrBytes}`,
+        ));
+        return;
+      }
+      const output = Buffer.concat(chunks, outputBytes);
+      let offset = 0;
+      let totalBytes = 0;
+      const blobs = new Map();
+      for (const id of ids) {
+        const headerEnd = output.indexOf(0x0a, offset);
+        if (headerEnd < 0) {
+          finish(failure('paused', 'git_input_invalid', 'Git batch reader returned a truncated header'));
+          return;
+        }
+        const header = output.subarray(offset, headerEnd).toString('utf8');
+        offset = headerEnd + 1;
+        const match = header.match(/^([0-9a-f]{40}) blob (\d+)$/);
+        if (!match || match[1] !== id) {
+          finish(failure('paused', 'git_input_invalid', 'Git batch reader returned a non-blob object'));
+          return;
+        }
+        const size = Number(match[2]);
+        if (
+          !Number.isSafeInteger(size)
+          || size < 0
+          || offset + size + 1 > output.length
+          || output[offset + size] !== 0x0a
+        ) {
+          finish(failure('paused', 'git_input_invalid', 'Git batch reader returned truncated blob data'));
+          return;
+        }
+        totalBytes += size;
+        if (totalBytes > MAX_INPUT_BYTES) {
+          finish(failure(
+            'paused',
+            'input_too_large',
+            `registered Git inputs exceed the ${MAX_INPUT_BYTES}-byte limit`,
+          ));
+          return;
+        }
+        const bytes = output.subarray(offset, offset + size);
+        blobs.set(id, {
+          bytes: includeBytes ? Buffer.from(bytes) : null,
+          size,
+          sha256: sha256(bytes),
+        });
+        offset += size + 1;
+      }
+      if (offset !== output.length) {
+        finish(failure('paused', 'git_input_invalid', 'Git batch reader returned trailing data'));
+        return;
+      }
+      finish(success('ready', { blobs, totalBytes }));
+    });
+    child.stdin.on('error', () => {
+      // Close/error evidence decides the result.
+    });
+    child.stdin.end(`${ids.join('\n')}\n`);
+  });
+
+const buildGitInputSnapshot = async ({ root, gitInputs, includeBytes = false }) => {
+  const pending = [];
+  const storagePaths = new Set();
+  for (const input of gitInputs) {
+    const entries = await gitInputBlobEntries(root, input);
+    if (!entries.ok) return entries;
+    for (const entry of entries.entries) {
+      const storagePath = path.posix.join(input.inputRef, entry.path);
+      if (storagePaths.has(storagePath)) {
+        return failure(
+          'paused',
+          'git_input_invalid',
+          `duplicate materialized input path: ${storagePath}`,
+        );
+      }
+      storagePaths.add(storagePath);
+      pending.push({ input, entry, storagePath });
+    }
+  }
+  const batch = await gitBlobBatch(
+    root,
+    pending.map((item) => item.entry.object),
+    { includeBytes },
+  );
+  if (!batch.ok) return batch;
+  const files = pending.map(({ input, entry, storagePath }) => {
+    const blob = batch.blobs.get(entry.object);
+    return {
+      inputRef: input.inputRef,
+      path: entry.path,
+      storagePath,
+      gitObject: entry.object,
+      mode: entry.mode,
+      bytes: blob.size,
+      sha256: blob.sha256,
+    };
+  });
+  files.sort((left, right) => left.storagePath.localeCompare(right.storagePath));
+  const materializedBytes = files.reduce((sum, file) => sum + file.bytes, 0);
+  if (materializedBytes > MAX_INPUT_BYTES) {
+    return failure(
+      'paused',
+      'input_too_large',
+      `registered Git inputs exceed the ${MAX_INPUT_BYTES}-byte materialized limit`,
+    );
+  }
+  return success('ready', {
+    files,
+    blobs: batch.blobs,
+  });
+};
+
+const listMaterializedFiles = async (root, current = root, output = []) => {
+  for (const entry of await readdir(current, { withFileTypes: true })) {
+    const absolute = path.join(current, entry.name);
+    const itemStat = await lstat(absolute);
+    if (itemStat.isSymbolicLink()) {
+      throw new Error(`materialized input contains a symbolic link: ${absolute}`);
+    }
+    if (itemStat.isDirectory()) {
+      await listMaterializedFiles(root, absolute, output);
+      continue;
+    }
+    if (!itemStat.isFile()) {
+      throw new Error(`materialized input contains an unsupported file: ${absolute}`);
+    }
+    output.push(path.relative(root, absolute).split(path.sep).join('/'));
+  }
+  return output.sort();
+};
+
+const verifyMaterializedInputs = async ({ root, runId, nodeId, record }) => {
+  const materialized = record?.materializedInputs;
+  const expectedRelative = path.posix.join(
+    COLLAB_ROOT,
+    runId,
+    'inputs',
+    nodeId,
+  );
+  if (
+    !materialized
+    || materialized.version !== 1
+    || materialized.path !== expectedRelative
+    || typeof materialized.root !== 'string'
+    || !Array.isArray(materialized.files)
+    || !/^sha256:[0-9a-f]{64}$/.test(String(materialized.digest || ''))
+  ) {
+    return failure(
+      'paused',
+      'runtime_state_corrupt',
+      'materialized input snapshot metadata is incomplete or invalid',
+    );
+  }
+  let actual;
+  try {
+    actual = await realpath(path.resolve(root, ...expectedRelative.split('/')));
+  } catch {
+    return failure(
+      'paused',
+      'runtime_state_corrupt',
+      'materialized input snapshot is missing',
+    );
+  }
+  if (materialized.root !== actual) {
+    return failure(
+      'paused',
+      'runtime_state_corrupt',
+      'materialized input root no longer matches its registered path',
+    );
+  }
+  const runBase = await realpath(path.resolve(root, ...COLLAB_ROOT.split('/'), runId));
+  if (!contained(runBase, actual)) {
+    return failure(
+      'paused',
+      'runtime_state_corrupt',
+      'materialized input root escapes its collaboration run',
+    );
+  }
+  const expectedFiles = new Map();
+  for (const file of materialized.files) {
+    const filePath = relativePath(file?.path);
+    if (
+      !safeId(file?.inputRef)
+      || !filePath
+      || file.path !== filePath
+      || file.storagePath !== path.posix.join(file.inputRef, filePath)
+      || !/^[0-9a-f]{40}$/.test(String(file.gitObject || ''))
+      || !/^sha256:[0-9a-f]{64}$/.test(String(file.sha256 || ''))
+      || !Number.isSafeInteger(file.bytes)
+      || file.bytes < 0
+      || expectedFiles.has(file.storagePath)
+    ) {
+      return failure(
+        'paused',
+        'runtime_state_corrupt',
+        'materialized input file metadata is invalid',
+      );
+    }
+    const absolute = path.resolve(actual, ...file.storagePath.split('/'));
+    if (!contained(actual, absolute)) {
+      return failure(
+        'paused',
+        'runtime_state_corrupt',
+        'materialized input file escapes its snapshot root',
+      );
+    }
+    const itemStat = await lstat(absolute).catch(() => null);
+    if (!itemStat?.isFile() || itemStat.isSymbolicLink() || itemStat.size !== file.bytes) {
+      return failure(
+        'paused',
+        'runtime_state_corrupt',
+        `materialized input file is missing or changed: ${file.storagePath}`,
+      );
+    }
+    if ((itemStat.mode & 0o222) !== 0) {
+      return failure(
+        'paused',
+        'runtime_state_corrupt',
+        `materialized input file is writable: ${file.storagePath}`,
+      );
+    }
+    const digest = sha256(await readFile(absolute));
+    if (digest !== file.sha256) {
+      return failure(
+        'paused',
+        'runtime_state_corrupt',
+        `materialized input file hash changed: ${file.storagePath}`,
+      );
+    }
+    expectedFiles.set(file.storagePath, file);
+  }
+  const expectedDigest = `sha256:${createHash('sha256')
+    .update(JSON.stringify(materialized.files))
+    .digest('hex')}`;
+  if (materialized.digest !== expectedDigest) {
+    return failure(
+      'paused',
+      'runtime_state_corrupt',
+      'materialized input snapshot digest changed',
+    );
+  }
+  let listed;
+  try {
+    listed = await listMaterializedFiles(actual);
+  } catch (error) {
+    return failure('paused', 'runtime_state_corrupt', error?.message || String(error));
+  }
+  const expectedPaths = [...expectedFiles.keys()].sort();
+  if (
+    listed.length !== expectedPaths.length
+    || listed.some((item, index) => item !== expectedPaths[index])
+  ) {
+    return failure(
+      'paused',
+      'runtime_state_corrupt',
+      'materialized input snapshot contains unregistered files',
+    );
+  }
+  return success('ready', { root: actual });
+};
+
+const materializedReadPaths = (materializedInputs) =>
+  materializedInputs.files.map((file) =>
+    path.resolve(
+      materializedInputs.root,
+      ...file.storagePath.split('/'),
+    ));
+
+const materializeGitInputs = async ({ root, runId, nodeId, gitInputs }) => {
+  const relativeRoot = path.posix.join(COLLAB_ROOT, runId, 'inputs', nodeId);
+  const inputRoot = path.resolve(root, ...relativeRoot.split('/'));
+  const runBase = path.resolve(root, ...COLLAB_ROOT.split('/'), runId);
+  if (!contained(runBase, inputRoot)) {
+    return failure(
+      'invalid_request',
+      'path_escape',
+      'materialized input path escapes its collaboration run',
+    );
+  }
+  try {
+    await assertNoSymlinkComponents(root, relativeRoot, 'materialized collaboration input');
+  } catch (error) {
+    return failure('paused', 'symlink_escape', error?.message || String(error));
+  }
+  const existed = existsSync(inputRoot);
+  const snapshot = await buildGitInputSnapshot({
+    root,
+    gitInputs,
+    includeBytes: !existed,
+  });
+  if (!snapshot.ok) return snapshot;
+  if (existed) {
+    let actualRoot;
+    try {
+      actualRoot = await realpath(inputRoot);
+    } catch (error) {
+      return failure(
+        'paused',
+        'input_snapshot_mismatch',
+        `materialized input snapshot is unreadable and was preserved: ${error?.message || error}`,
+      );
+    }
+    const materializedInputs = {
+      version: 1,
+      path: relativeRoot,
+      root: actualRoot,
+      digest: `sha256:${createHash('sha256')
+        .update(JSON.stringify(snapshot.files))
+        .digest('hex')}`,
+      files: snapshot.files,
+    };
+    const verified = await verifyMaterializedInputs({
+      root,
+      runId,
+      nodeId,
+      record: { gitInputs, materializedInputs },
+    });
+    if (!verified.ok) {
+      return failure(
+        'paused',
+        'input_snapshot_mismatch',
+        `unregistered materialized input snapshot was preserved: ${verified.message}`,
+        { root: actualRoot },
+      );
+    }
+    return success('ready', {
+      materializedInputs,
+      created: false,
+      adopted: true,
+    });
+  }
+  try {
+    await ensureDir(inputRoot);
+    const actualRoot = await realpath(inputRoot);
+    const actualRunBase = await realpath(runBase);
+    if (!contained(actualRunBase, actualRoot)) {
+      throw new Error('materialized input realpath escaped its collaboration run');
+    }
+    for (const file of snapshot.files) {
+      const blob = snapshot.blobs.get(file.gitObject);
+      if (!blob?.bytes) {
+        throw new Error(`materialized Git blob is unavailable: ${file.gitObject}`);
+      }
+      const target = path.resolve(actualRoot, ...file.storagePath.split('/'));
+      if (!contained(actualRoot, target)) {
+        throw new Error(`materialized input path escaped its snapshot: ${file.storagePath}`);
+      }
+      await ensureDir(path.dirname(target));
+      await writeFileAtomic(target, blob.bytes, {
+        label: 'materialized collaboration input',
+        mode: 0o400,
+      });
+    }
+    const materializedInputs = {
+      version: 1,
+      path: relativeRoot,
+      root: actualRoot,
+      digest: `sha256:${createHash('sha256')
+        .update(JSON.stringify(snapshot.files))
+        .digest('hex')}`,
+      files: snapshot.files,
+    };
+    const verified = await verifyMaterializedInputs({
+      root,
+      runId,
+      nodeId,
+      record: {
+        gitInputs,
+        materializedInputs,
+      },
+    });
+    if (!verified.ok) throw new Error(verified.message);
+    return success('ready', {
+      materializedInputs,
+      created: true,
+      adopted: false,
+    });
+  } catch (error) {
+    await rm(inputRoot, { recursive: true, force: true }).catch(() => {});
+    return failure(
+      'paused',
+      'input_materialization_failed',
+      error?.message || String(error),
+    );
+  }
 };
 
 const withRepoLock = async (root, holder, callback) => {
@@ -401,6 +891,8 @@ const validateWorkspaceRecord = async ({
   nodeId,
   record,
   requireBaseHead = true,
+  allowMissing = false,
+  allowedStatuses = ['active'],
 }) => {
   const mode = record?.mode === 'result' ? 'result' : 'worktree';
   const expected = expectedWorkspaceRelative(runId, nodeId, mode);
@@ -408,7 +900,7 @@ const validateWorkspaceRecord = async ({
     !record
     || record.runId !== runId
     || record.nodeId !== nodeId
-    || record.status !== 'active'
+    || !allowedStatuses.includes(record.status)
     || record.path !== expected
     || !record.executionFence
     || record.executionFence.verified !== true
@@ -432,11 +924,19 @@ const validateWorkspaceRecord = async ({
       'node workspace record escapes its collaboration run directory',
     );
   }
+  const runBaseReal = await realpath(runBase);
   if (!existsSync(absolute)) {
+    if (allowMissing) {
+      return success('valid', {
+        absolute,
+        mode,
+        missing: true,
+        status: record.status,
+      });
+    }
     return failure('not_found', 'unknown_worktree', 'artifact owner worktree is missing');
   }
   const actual = await realpath(absolute);
-  const runBaseReal = await realpath(runBase);
   if (!contained(runBaseReal, actual)) {
     return failure(
       'paused',
@@ -825,8 +1325,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
       gitInputs,
     });
     if (!gitInputsRead.ok) return gitInputsRead;
-    const readPathsRead = await resolveRegisteredReadPaths(root, gitInputsRead.value);
-    if (!readPathsRead.ok) return readPathsRead;
     const initialStatus = await userStatusSnapshot(root);
     if (!initialStatus.ok) return initialStatus;
     const paths = runtimePaths(root, runId);
@@ -840,7 +1338,7 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
       workspaceRoot: target,
       writeScope: ['**'],
       denyReadRoots: [root],
-      readPaths: readPathsRead.value,
+      readPaths: [],
       readMode: 'approved-inputs',
     });
     if (!fencePreflight.ok) return fencePreflight;
@@ -901,6 +1399,18 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
         if (previous.mode !== 'result') {
           return failure('paused', 'workspace_conflict', 'node already owns an active worktree');
         }
+        if (
+          JSON.stringify(previous.inputRefs || []) !== JSON.stringify(inputRefsRead.value)
+          || JSON.stringify(previous.gitInputs || []) !== JSON.stringify(gitInputsRead.value)
+          || JSON.stringify(previous.dependencies || []) !== JSON.stringify(dependenciesRead.value)
+          || JSON.stringify(previous.environment || {}) !== JSON.stringify(environmentRead.value)
+        ) {
+          return failure(
+            'paused',
+            'inputs_changed',
+            'active result workspace was created with another registered input set',
+          );
+        }
         const valid = await validateWorkspaceRecord({
           root,
           runId,
@@ -909,8 +1419,15 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           requireBaseHead: false,
         });
         if (!valid.ok) return valid;
-        const previousReadPaths = await resolveRegisteredReadPaths(root, previous.gitInputs || []);
-        if (!previousReadPaths.ok) return previousReadPaths;
+        const gitInputsValid = await validateRegisteredGitInputs(root, previous);
+        if (!gitInputsValid.ok) return gitInputsValid;
+        const materialized = await verifyMaterializedInputs({
+          root,
+          runId,
+          nodeId,
+          record: previous,
+        });
+        if (!materialized.ok) return materialized;
         const restored = await createCollabExecutionFence({
           workspaceRoot: valid.absolute,
           writeScope: previous.writeScope,
@@ -918,7 +1435,7 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           userId: previous.executionFence?.userId || null,
           grantVersion: previous.executionFence?.grantVersion || null,
           denyReadRoots: [root],
-          readPaths: previousReadPaths.value,
+          readPaths: materializedReadPaths(previous.materializedInputs),
           readMode: 'approved-inputs',
         });
         if (!restored.ok) return restored;
@@ -934,10 +1451,19 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           'result workspace exists without a matching active runtime record',
         );
       }
-      await ensureDir(target);
-      const tempRoot = path.join(target, '.tmp');
-      await ensureDir(tempRoot);
+      const materialized = await materializeGitInputs({
+        root,
+        runId,
+        nodeId,
+        gitInputs: gitInputsRead.value,
+      });
+      if (!materialized.ok) return materialized;
+      const materializedInputs = materialized.materializedInputs;
+      let tempRoot = null;
       try {
+        await ensureDir(target);
+        tempRoot = path.join(target, '.tmp');
+        await ensureDir(tempRoot);
         const actual = await realpath(target);
         const runBase = await realpath(path.join(root, ...COLLAB_ROOT.split('/'), runId));
         if (!contained(runBase, actual)) throw new Error('result workspace realpath escaped its run directory');
@@ -945,7 +1471,7 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           workspaceRoot: actual,
           writeScope: ['**'],
           denyReadRoots: [root],
-          readPaths: readPathsRead.value,
+          readPaths: materializedReadPaths(materializedInputs),
           readMode: 'approved-inputs',
           tempRoot,
           userId,
@@ -970,6 +1496,7 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           dependencies: dependenciesRead.value,
           environment: environmentRead.value,
           gitInputs: gitInputsRead.value,
+          materializedInputs,
           adapterId: adapterId || previous?.adapterId || null,
           localChangesFingerprint: beforeStatus.sha256,
           executionFence: fenced.fence.toRecord(),
@@ -984,8 +1511,11 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           reused: false,
         });
       } catch (error) {
-        await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+        if (tempRoot) await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
         await rm(target, { recursive: true, force: true }).catch(() => {});
+        if (materialized.created === true) {
+          await rm(materializedInputs.root, { recursive: true, force: true }).catch(() => {});
+        }
         return failure('error', 'result_workspace_failed', error?.message || String(error));
       }
     });
@@ -1195,23 +1725,23 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
     if (!safeId(runId) || !safeId(nodeId) || !safeId(turnId)) {
       return failure('invalid_request', 'invalid_request', 'runId, nodeId, and turnId must be safe ids');
     }
-    const owned = await artifactBytes({ runId, nodeId, ref });
-    if (!owned.ok) return owned;
-    const digest = sha256(owned.bytes);
     const expected = normalizeExpectedDigest(expectedSha256);
     if (expected === '') {
       return failure('invalid_request', 'invalid_request', 'expectedSha256 must be a non-empty digest');
     }
-    if (expected && expected !== digest) {
-      return failure(
-        'paused',
-        'artifact_hash_mismatch',
-        'artifact bytes do not match the registered hash',
-        { expected, actual: digest },
-      );
-    }
     const root = await resolveRoot();
     return withRepoLock(root, `collab-artifact:${runId}:${nodeId}`, async () => {
+      const owned = await artifactBytes({ runId, nodeId, ref });
+      if (!owned.ok) return owned;
+      const digest = sha256(owned.bytes);
+      if (expected && expected !== digest) {
+        return failure(
+          'paused',
+          'artifact_hash_mismatch',
+          'artifact bytes do not match the registered hash',
+          { expected, actual: digest },
+        );
+      }
       const paths = runtimePaths(root, runId);
       const readArtifacts = await readRuntimeState(paths.artifacts, emptyArtifactState(runId));
       if (!readArtifacts.ok) return readArtifacts;
@@ -1369,69 +1899,132 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
     } catch (error) {
       return failure('paused', 'symlink_escape', error?.message || String(error));
     }
-    const paths = runtimePaths(root, runId);
-    const readWorktrees = await readRuntimeState(paths.worktrees, emptyWorktreeState(runId));
-    if (!readWorktrees.ok) return readWorktrees;
-    const worktreeState = readWorktrees.state;
-    const worktree = worktreeState.worktrees.find((entry) => entry.nodeId === nodeId);
-    if (!worktree) return failure('not_found', 'not_found', 'node worktree is not registered');
-    if (worktree.status === 'released') return success('released', { worktree: structuredClone(worktree) });
-    const workspace = await validateWorkspaceRecord({
-      root,
-      runId,
-      nodeId,
-      record: worktree,
-      requireBaseHead: false,
-    });
-    if (!workspace.ok) return workspace;
-    const readArtifacts = await readRuntimeState(paths.artifacts, emptyArtifactState(runId));
-    if (!readArtifacts.ok) return readArtifacts;
-    const artifactState = readArtifacts.state;
-    if (artifactState.artifacts.some((artifact) => artifact.nodeId === nodeId && artifact.ref.kind === 'file')) {
-      return failure(
-        'preserved',
-        'artifact_referenced',
-        'node worktree still backs a registered file artifact',
-      );
-    }
-    const absolute = workspace.absolute;
-    const status = await gitRun(
-      absolute,
-      '-c',
-      'core.quotePath=false',
-      'status',
-      '--porcelain',
-      '-uall',
-      '--ignored=matching',
-    );
-    if (!status.ok) {
-      return failure('paused', 'worktree_status_unavailable', status.stderr || status.stdout);
-    }
-    if (status.stdout.trim() !== '') {
-      return failure(
-        'preserved',
-        'worktree_not_clean',
-        'worktree has untracked, ignored, or modified local content and was preserved',
-      );
-    }
-    const removed = await gitRun(root, 'worktree', 'remove', absolute);
-    if (!removed.ok) {
-      return failure('preserved', 'worktree_remove_failed', removed.stderr || removed.stdout);
-    }
-    worktree.status = 'released';
-    worktree.releasedAt = new Date().toISOString();
-    try {
-      await writeJsonState(paths.worktrees, worktreeState, {
-        expectedHash: readWorktrees.hash,
+    return withRepoLock(root, `collab-release:${runId}:${nodeId}`, async () => {
+      const paths = runtimePaths(root, runId);
+      const readWorktrees = await readRuntimeState(paths.worktrees, emptyWorktreeState(runId));
+      if (!readWorktrees.ok) return readWorktrees;
+      const worktreeState = readWorktrees.state;
+      let stateHash = readWorktrees.hash;
+      const worktree = worktreeState.worktrees.find((entry) => entry.nodeId === nodeId);
+      if (!worktree) return failure('not_found', 'not_found', 'node worktree is not registered');
+      if (worktree.status === 'released') {
+        return success('released', { worktree: structuredClone(worktree) });
+      }
+      if (!['active', 'releasing'].includes(worktree.status)) {
+        return failure(
+          'paused',
+          'runtime_state_corrupt',
+          'node worktree has an unsupported release status',
+        );
+      }
+
+      const workspace = await validateWorkspaceRecord({
+        root,
+        runId,
+        nodeId,
+        record: worktree,
+        requireBaseHead: false,
+        allowedStatuses: ['active', 'releasing'],
+        allowMissing: worktree.status === 'releasing',
       });
-    } catch (error) {
-      return failure(
-        'effect_unknown',
-        'effect_unknown',
-        `worktree was removed but release state CAS failed: ${error?.message || error}`,
-      );
-    }
-    return success('released', { worktree: structuredClone(worktree) });
+      if (!workspace.ok) return workspace;
+
+      const restoreActive = async (message, code) => {
+        if (worktree.status === 'releasing') {
+          worktree.status = 'active';
+          delete worktree.releaseIntent;
+          try {
+            stateHash = await writeJsonState(paths.worktrees, worktreeState, {
+              expectedHash: stateHash,
+            });
+          } catch (error) {
+            return failure(
+              'paused',
+              'registry_cas_failed',
+              `worktree was preserved but release intent could not be cleared: ${error?.message || error}`,
+            );
+          }
+        }
+        return failure('preserved', code, message);
+      };
+
+      if (!workspace.missing) {
+        const readArtifacts = await readRuntimeState(paths.artifacts, emptyArtifactState(runId));
+        if (!readArtifacts.ok) return readArtifacts;
+        if (
+          readArtifacts.state.artifacts.some(
+            (artifact) => artifact.nodeId === nodeId && artifact.ref.kind === 'file',
+          )
+        ) {
+          return restoreActive(
+            'node worktree still backs a registered file artifact',
+            'artifact_referenced',
+          );
+        }
+        const status = await gitRun(
+          workspace.absolute,
+          '-c',
+          'core.quotePath=false',
+          'status',
+          '--porcelain',
+          '-uall',
+          '--ignored=matching',
+        );
+        if (!status.ok) {
+          return restoreActive(
+            status.stderr || status.stdout || 'cannot inspect node worktree status',
+            'worktree_status_unavailable',
+          );
+        }
+        if (status.stdout.trim() !== '') {
+          return restoreActive(
+            'worktree has untracked, ignored, or modified local content and was preserved',
+            'worktree_not_clean',
+          );
+        }
+        if (worktree.status === 'active') {
+          worktree.status = 'releasing';
+          worktree.releaseIntent = {
+            path: worktree.path,
+            recordedAt: new Date().toISOString(),
+          };
+          try {
+            stateHash = await writeJsonState(paths.worktrees, worktreeState, {
+              expectedHash: stateHash,
+            });
+          } catch (error) {
+            return failure(
+              'paused',
+              'registry_cas_failed',
+              `release intent could not be persisted: ${error?.message || error}`,
+            );
+          }
+        }
+        const removed = await gitRun(root, 'worktree', 'remove', workspace.absolute);
+        if (!removed.ok) {
+          return failure(
+            'preserved',
+            'worktree_remove_failed',
+            removed.stderr || removed.stdout,
+          );
+        }
+      }
+
+      worktree.status = 'released';
+      worktree.releasedAt = new Date().toISOString();
+      try {
+        await writeJsonState(paths.worktrees, worktreeState, {
+          expectedHash: stateHash,
+        });
+      } catch (error) {
+        return failure(
+          'effect_unknown',
+          'effect_unknown',
+          `worktree was removed but release state CAS failed: ${error?.message || error}`,
+        );
+      }
+      return success('released', { worktree: structuredClone(worktree) });
+    });
   };
 
   return success('ready', {

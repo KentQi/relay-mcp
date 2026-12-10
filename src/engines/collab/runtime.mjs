@@ -187,7 +187,7 @@ export class CollabRuntime {
       adapterId,
       startGrant: clone(startGrant),
       mode: run.mode,
-      task: run.task || null,
+      task: run.task ?? undefined,
       now: this.now,
     });
     if (!created?.ok || !created.store) {
@@ -408,8 +408,8 @@ export class CollabRuntime {
         participantId: context.participantId,
         role: context.role,
         cwd: context.cwd,
-        model: context.model,
-        effort: context.effort,
+        model: context.model ?? undefined,
+        effort: context.effort ?? undefined,
         writeScope: context.writeScope,
         userId: context.userId,
         grantVersion: context.grantVersion,

@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto';
 import {
   COLLAB_ERROR_CODES,
   COLLAB_STATUSES,
+  collabRequestDigest,
   makeCollabReceipt,
   normalizeAdapterCapability,
   validateCollabRequest,
+  validateCollabRequestAuthorization,
 } from './contract.mjs';
 import { CollabRuntime } from './runtime.mjs';
 import { assertRootBindingCurrent } from './store.mjs';
@@ -131,8 +133,7 @@ const contextFor = (state, identity) => ({
   now: Date.now(),
 });
 
-const requestDigest = (request) =>
-  structuralJson(request);
+const requestDigest = collabRequestDigest;
 
 const messageForParticipant = (run, participantId) =>
   (run.messages || []).filter((message) => (
@@ -412,7 +413,25 @@ export class CollabScheduler {
       recovered.state.run,
       recovered.state.run.initiatorId,
     );
-    const validated = validateCollabRequest(request, contextFor(recovered.state, identity));
+    const context = contextFor(recovered.state, identity);
+    const authorized = validateCollabRequestAuthorization(request, context);
+    if (authorized.status !== COLLAB_STATUSES.VALIDATED) return authorized;
+    const authorizedRequest = authorized.details.request;
+    const authorizedDigest = requestDigest(authorizedRequest);
+    const committed = recovered.receipts.get(authorized.details.idempotencyKey);
+    if (committed) {
+      if (committed.requestDigest !== authorizedDigest) {
+        return rejected(
+          'plan',
+          COLLAB_ERROR_CODES.IDEMPOTENCY_CONFLICT,
+          'plan idempotency key was reused with a different request',
+          authorized.requestId,
+        );
+      }
+      return clone(committed.receipt);
+    }
+
+    const validated = validateCollabRequest(request, context);
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const normalized = validated.details.request;
     const idempotencyKey = validated.details.idempotencyKey;
@@ -1541,16 +1560,15 @@ export class CollabScheduler {
   }
 
   async #validatePlanAdapters(plan) {
-    for (const participant of plan.participants || []) {
-      const participantSelection = await this.#selectAdapter(participant);
-      if (!participantSelection.ok) return participantSelection;
-      const participantNodes = (plan.nodes || []).filter(
-        (node) => node.participantId === participant.participantId,
-      );
-      for (const node of participantNodes) {
-        const nodeSelection = await this.#selectAdapter(participant, { node });
-        if (!nodeSelection.ok) return nodeSelection;
-      }
+    const participants = new Map(
+      (plan.participants || []).map(
+        (participant) => [participant.participantId, participant],
+      ),
+    );
+    for (const node of plan.nodes || []) {
+      const participant = participants.get(node.participantId);
+      const selection = await this.#selectAdapter(participant, { node });
+      if (!selection.ok) return selection;
     }
     return null;
   }
@@ -2289,7 +2307,9 @@ export class CollabScheduler {
       } else {
         session = resumed.session;
         sessionMode = resumed.mode === 'resume-handle' ? 'resume-handle' : 'resume';
-        historyMode = session?.historyMode || 'native';
+        historyMode = ['native_pending', 'native_resumed'].includes(session?.historyMode)
+          ? 'native'
+          : session?.historyMode || 'native';
         historyOwner = session?.historyOwner || historyOwner;
         sessionEvidence = session?.evidenceRef || session?.evidence || resumed.evidence || null;
       }

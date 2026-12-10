@@ -204,8 +204,11 @@ const pathExists = async (target) => {
   }
 };
 
-const successfulEvents = (body = { summary: 'adapter-bound result' }) => [
-  { type: 'session.started', session_id: 'official-session-1' },
+const successfulEvents = (
+  body = { summary: 'adapter-bound result' },
+  sessionId = 'official-session-1',
+) => [
+  { type: 'session.started', session_id: sessionId },
   {
     type: 'result',
     subtype: 'success',
@@ -694,7 +697,10 @@ test('p4_wait_then_mailbox_reply_resumes_the_same_official_session', async () =>
             },
             { type: 'turn.completed' },
           ]
-        : successfulEvents({ summary: 'native same-session reply' })),
+        : successfulEvents(
+            { summary: 'native same-session reply' },
+            'official-session-resume',
+          )),
       stderr: '',
     }),
   });
