@@ -2,16 +2,12 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
-  chmod,
-  copyFile,
   lstat,
-  mkdir,
   readFile,
   realpath,
   rm,
   stat,
 } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -34,12 +30,6 @@ import {
 const execFileAsync = promisify(execFile);
 const COLLAB_ROOT = '.relay/collab';
 const MAX_ARTIFACT_BYTES = 64 * 1024 * 1024;
-const CODEX_HARNESS_FILES = Object.freeze([
-  'auth.json',
-  'config.toml',
-  'models_cache.json',
-  'installation_id',
-]);
 
 const failure = (status, code, message, details = null) => ({
   ok: false,
@@ -371,139 +361,6 @@ const resolveRegisteredReadPaths = async (root, gitInputs) => {
   return success('ready', { value: [...new Set(resolved)] });
 };
 
-const codexHarnessRoot = (runRoot, nodeId) =>
-  path.join(runRoot, 'harness', nodeId);
-
-const preflightCodexHarnessState = async ({
-  root,
-  runId,
-  nodeId,
-  adapterId,
-  harnessStateSource,
-}) => {
-  if (adapterId !== 'codex') {
-    return success('ready', {
-      value: {
-        enabled: false,
-        network: false,
-        networkPolicy: 'denied',
-      },
-    });
-  }
-  const source = harnessStateSource
-    || process.env.CODEX_HOME
-    || path.join(homedir(), '.codex');
-  let sourceActual;
-  try {
-    const sourceStat = await lstat(source);
-    if (sourceStat.isSymbolicLink() || !sourceStat.isDirectory()) {
-      return failure(
-        'capability_unavailable',
-        'capability_unavailable',
-        'Codex harness state source must be a real directory',
-      );
-    }
-    sourceActual = await realpath(source);
-  } catch (error) {
-    return failure(
-      'capability_unavailable',
-      'capability_unavailable',
-      `Codex harness state source is unavailable: ${error?.message || String(error)}`,
-    );
-  }
-  const files = [];
-  for (const name of CODEX_HARNESS_FILES) {
-    const sourceFile = path.join(sourceActual, name);
-    const itemStat = await lstat(sourceFile).catch(() => null);
-    if (!itemStat) {
-      if (name === 'auth.json') {
-        return failure(
-          'capability_unavailable',
-          'capability_unavailable',
-          'Codex harness state source does not contain auth.json',
-        );
-      }
-      continue;
-    }
-    if (itemStat.isSymbolicLink() || !itemStat.isFile()) {
-      return failure(
-        'paused',
-        'invalid_request',
-        `Codex harness state file is not a regular file: ${name}`,
-      );
-    }
-    files.push({ name, source: sourceFile });
-  }
-  const runRoot = path.join(root, ...COLLAB_ROOT.split('/'), runId);
-  const stateRoot = codexHarnessRoot(runRoot, nodeId);
-  if (existsSync(stateRoot)) {
-    return failure(
-      'paused',
-      'orphan_harness_state',
-      'Codex harness state exists without an active workspace record',
-    );
-  }
-  return success('ready', {
-    value: {
-      enabled: true,
-      sourceRoot: sourceActual,
-      files,
-      stateRoot,
-      network: true,
-      networkPolicy: 'official-provider',
-    },
-  });
-};
-
-const prepareCodexHarnessState = async (plan) => {
-  if (!plan?.enabled) {
-    return success('ready', { value: null });
-  }
-  const home = path.join(plan.stateRoot, 'home');
-  const codexHome = path.join(plan.stateRoot, 'codex');
-  const temp = path.join(plan.stateRoot, 'tmp');
-  try {
-    await ensureDir(path.dirname(plan.stateRoot));
-    await mkdir(plan.stateRoot, { mode: 0o700 });
-    await chmod(plan.stateRoot, 0o700);
-    await mkdir(home, { mode: 0o700 });
-    await mkdir(codexHome, { mode: 0o700 });
-    await mkdir(temp, { mode: 0o700 });
-    for (const file of plan.files) {
-      const target = path.join(codexHome, file.name);
-      await copyFile(file.source, target);
-      await chmod(target, 0o600);
-    }
-  } catch (error) {
-    await rm(plan.stateRoot, { recursive: true, force: true }).catch(() => {});
-    return failure(
-      'error',
-      'harness_state_failed',
-      `Codex harness state could not be prepared: ${error?.message || String(error)}`,
-    );
-  }
-  return success('ready', {
-    value: {
-      ...plan,
-      home,
-      codexHome,
-      temp,
-      env: {
-        HOME: home,
-        CODEX_HOME: codexHome,
-        TMPDIR: temp,
-        XDG_CONFIG_HOME: path.join(home, '.config'),
-        XDG_CACHE_HOME: path.join(home, '.cache'),
-      },
-    },
-  });
-};
-
-const removePreparedCodexHarnessState = async (state) => {
-  if (!state?.stateRoot) return;
-  await rm(state.stateRoot, { recursive: true, force: true }).catch(() => {});
-};
-
 const withRepoLock = async (root, holder, callback) => {
   const lock = await acquireRepoLock(root, holder, { waitMs: 30_000 });
   if (!lock.ok) {
@@ -553,6 +410,12 @@ const validateWorkspaceRecord = async ({
     || record.nodeId !== nodeId
     || record.status !== 'active'
     || record.path !== expected
+    || !record.executionFence
+    || record.executionFence.verified !== true
+    || record.executionFence.backend !== 'sandbox-exec'
+    || record.executionFence.network !== false
+    || record.executionFence.networkPolicy !== 'denied'
+    || Object.hasOwn(record.executionFence, 'stateRoot')
   ) {
     return failure(
       'paused',
@@ -656,12 +519,18 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
     environment,
     gitInputs,
     adapterId = null,
-    harnessStateSource = null,
     userId = null,
     grantVersion = 1,
   } = {}) => {
     if (!safeId(runId) || !safeId(nodeId)) {
       return failure('invalid_request', 'invalid_request', 'runId and nodeId must be safe ids');
+    }
+    if (adapterId === 'codex') {
+      return failure(
+        'capability_unavailable',
+        'capability_unavailable',
+        'Codex official-provider execution requires a sandbox-external credential and destination broker',
+      );
     }
     if (typeof baseSha !== 'string' || !/^[0-9a-f]{40}$/.test(baseSha)) {
       return failure('invalid_request', 'invalid_request', 'baseSha must be a full 40-hex commit SHA');
@@ -728,6 +597,13 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
     const preflightRecord = preflightState.state.worktrees.find(
       (entry) => entry.nodeId === nodeId,
     );
+    if (preflightRecord?.adapterId === 'codex') {
+      return failure(
+        'capability_unavailable',
+        'capability_unavailable',
+        'Codex official-provider execution requires a sandbox-external credential and destination broker',
+      );
+    }
     if (
       preflightRecord?.status === 'active'
       && preflightRecord.adapterId
@@ -735,22 +611,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
       && preflightRecord.adapterId !== adapterId
     ) {
       return failure('paused', 'adapter_changed', 'active node worktree belongs to another adapter');
-    }
-    let harnessPlan = {
-      enabled: false,
-      network: false,
-      networkPolicy: 'denied',
-    };
-    if (preflightRecord?.status !== 'active') {
-      const harnessRead = await preflightCodexHarnessState({
-        root,
-        runId,
-        nodeId,
-        adapterId,
-        harnessStateSource,
-      });
-      if (!harnessRead.ok) return harnessRead;
-      harnessPlan = harnessRead.value;
     }
     if (preflightRecord?.status !== 'active' && existsSync(target)) {
       return failure(
@@ -782,6 +642,13 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
       const worktreeState = readWorktrees.state;
       const previous = worktreeState.worktrees.find((entry) => entry.nodeId === nodeId);
       if (previous?.status === 'active') {
+        if (previous.adapterId === 'codex') {
+          return failure(
+            'capability_unavailable',
+            'capability_unavailable',
+            'unsafe Codex official-provider workspaces cannot be reused',
+          );
+        }
         if (previous.adapterId && adapterId && previous.adapterId !== adapterId) {
           return failure('paused', 'adapter_changed', 'active node worktree belongs to another adapter');
         }
@@ -805,10 +672,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           userId: previous.executionFence?.userId || null,
           grantVersion: previous.executionFence?.grantVersion || null,
           denyReadRoots: [root],
-          stateRoot: previous.executionFence?.stateRoot || null,
-          env: previous.executionFence?.env || {},
-          network: previous.executionFence?.network === true,
-          networkPolicy: previous.executionFence?.networkPolicy || 'denied',
         });
         if (!restored.ok) return restored;
         return success('ready', {
@@ -831,7 +694,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
         return failure('error', 'git_worktree_add_failed', added.stderr || added.stdout);
       }
       let fence = null;
-      let preparedHarness = null;
       try {
         const actual = await realpath(target);
         const runBase = await realpath(path.join(root, ...COLLAB_ROOT.split('/'), runId));
@@ -856,12 +718,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
               )
             : rollback;
         }
-        const harnessPrepared = await prepareCodexHarnessState(harnessPlan);
-        if (!harnessPrepared.ok) {
-          const rollback = await rollbackCreatedWorktree(root, target);
-          return rollback.ok ? harnessPrepared : rollback;
-        }
-        preparedHarness = harnessPrepared.value;
         const fenced = await createCollabExecutionFence({
           workspaceRoot: actual,
           writeScope,
@@ -869,14 +725,9 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           userId,
           grantVersion,
           denyReadRoots: [root],
-          stateRoot: preparedHarness?.stateRoot || null,
-          env: preparedHarness?.env || {},
-          network: preparedHarness?.network === true,
-          networkPolicy: preparedHarness?.networkPolicy || 'denied',
         });
         if (!fenced.ok) {
           const rollback = await rollbackCreatedWorktree(root, target);
-          await removePreparedCodexHarnessState(preparedHarness);
           return rollback.ok ? fenced : rollback;
         }
         fence = fenced.fence;
@@ -894,13 +745,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           environment: environmentRead.value,
           gitInputs: gitInputsRead.value,
           adapterId: adapterId || previous?.adapterId || null,
-          harnessState: preparedHarness
-            ? {
-                root: preparedHarness.stateRoot,
-                home: preparedHarness.home,
-                codexHome: preparedHarness.codexHome,
-              }
-            : null,
           localChangesFingerprint: beforeStatus.sha256,
           executionFence: fence.toRecord(),
           status: 'active',
@@ -914,7 +758,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           });
         } catch (error) {
           const rollback = await rollbackCreatedWorktree(root, target);
-          await removePreparedCodexHarnessState(preparedHarness);
           return rollback.ok
             ? failure('paused', 'registry_cas_failed', error?.message || String(error))
             : rollback;
@@ -925,7 +768,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
         });
       } catch (error) {
         const rollback = await rollbackCreatedWorktree(root, target);
-        await removePreparedCodexHarnessState(preparedHarness);
         return rollback.ok
           ? failure('error', 'worktree_materialization_failed', error?.message || String(error))
           : rollback;
@@ -942,12 +784,18 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
     environment,
     gitInputs,
     adapterId = null,
-    harnessStateSource = null,
     userId = null,
     grantVersion = 1,
   } = {}) => {
     if (!safeId(runId) || !safeId(nodeId)) {
       return failure('invalid_request', 'invalid_request', 'runId and nodeId must be safe ids');
+    }
+    if (adapterId === 'codex') {
+      return failure(
+        'capability_unavailable',
+        'capability_unavailable',
+        'Codex official-provider result execution requires a sandbox-external credential and destination broker',
+      );
     }
     if (userId !== null && (typeof userId !== 'string' || userId.trim() === '')) {
       return failure('invalid_request', 'invalid_request', 'userId must be a non-empty string');
@@ -1004,6 +852,13 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
     const preflightRecord = preflightState.state.worktrees.find(
       (entry) => entry.nodeId === nodeId,
     );
+    if (preflightRecord?.adapterId === 'codex') {
+      return failure(
+        'capability_unavailable',
+        'capability_unavailable',
+        'unsafe Codex official-provider result workspaces cannot be reused',
+      );
+    }
     if (
       preflightRecord?.status === 'active'
       && preflightRecord.adapterId
@@ -1011,22 +866,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
       && preflightRecord.adapterId !== adapterId
     ) {
       return failure('paused', 'adapter_changed', 'active result workspace belongs to another adapter');
-    }
-    let harnessPlan = {
-      enabled: false,
-      network: false,
-      networkPolicy: 'denied',
-    };
-    if (preflightRecord?.status !== 'active') {
-      const harnessRead = await preflightCodexHarnessState({
-        root,
-        runId,
-        nodeId,
-        adapterId,
-        harnessStateSource,
-      });
-      if (!harnessRead.ok) return harnessRead;
-      harnessPlan = harnessRead.value;
     }
     if (preflightRecord?.status !== 'active' && existsSync(target)) {
       return failure(
@@ -1049,6 +888,13 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
       const state = readWorktrees.state;
       const previous = state.worktrees.find((entry) => entry.nodeId === nodeId);
       if (previous?.status === 'active') {
+        if (previous.adapterId === 'codex') {
+          return failure(
+            'capability_unavailable',
+            'capability_unavailable',
+            'unsafe Codex official-provider result workspaces cannot be reused',
+          );
+        }
         if (previous.adapterId && adapterId && previous.adapterId !== adapterId) {
           return failure('paused', 'adapter_changed', 'active result workspace belongs to another adapter');
         }
@@ -1074,10 +920,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           denyReadRoots: [root],
           readPaths: previousReadPaths.value,
           readMode: 'approved-inputs',
-          stateRoot: previous.executionFence?.stateRoot || null,
-          env: previous.executionFence?.env || {},
-          network: previous.executionFence?.network === true,
-          networkPolicy: previous.executionFence?.networkPolicy || 'denied',
         });
         if (!restored.ok) return restored;
         return success('ready', {
@@ -1095,24 +937,16 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
       await ensureDir(target);
       const tempRoot = path.join(target, '.tmp');
       await ensureDir(tempRoot);
-      let preparedHarness = null;
       try {
         const actual = await realpath(target);
         const runBase = await realpath(path.join(root, ...COLLAB_ROOT.split('/'), runId));
         if (!contained(runBase, actual)) throw new Error('result workspace realpath escaped its run directory');
-        const harnessPrepared = await prepareCodexHarnessState(harnessPlan);
-        if (!harnessPrepared.ok) throw new Error(harnessPrepared.message);
-        preparedHarness = harnessPrepared.value;
         const fenced = await createCollabExecutionFence({
           workspaceRoot: actual,
           writeScope: ['**'],
           denyReadRoots: [root],
           readPaths: readPathsRead.value,
           readMode: 'approved-inputs',
-          stateRoot: preparedHarness?.stateRoot || null,
-          env: preparedHarness?.env || {},
-          network: preparedHarness?.network === true,
-          networkPolicy: preparedHarness?.networkPolicy || 'denied',
           tempRoot,
           userId,
           grantVersion,
@@ -1137,13 +971,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           environment: environmentRead.value,
           gitInputs: gitInputsRead.value,
           adapterId: adapterId || previous?.adapterId || null,
-          harnessState: preparedHarness
-            ? {
-                root: preparedHarness.stateRoot,
-                home: preparedHarness.home,
-                codexHome: preparedHarness.codexHome,
-              }
-            : null,
           localChangesFingerprint: beforeStatus.sha256,
           executionFence: fenced.fence.toRecord(),
           status: 'active',
@@ -1157,7 +984,6 @@ export const createCollabWorktreeManager = ({ controlRoot } = {}) => {
           reused: false,
         });
       } catch (error) {
-        await removePreparedCodexHarnessState(preparedHarness);
         await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
         await rm(target, { recursive: true, force: true }).catch(() => {});
         return failure('error', 'result_workspace_failed', error?.message || String(error));

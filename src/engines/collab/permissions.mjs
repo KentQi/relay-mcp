@@ -23,11 +23,11 @@ const ACTION_KINDS = Object.freeze([
 
 const EXECUTION_POLICIES = Object.freeze({
   codex: Object.freeze({
-    available: true,
-    fileWrite: true,
+    available: false,
+    fileWrite: false,
     network: false,
     subprocess: false,
-    basis: 'P0 codex exec workspace-write; host permission transport not verified',
+    basis: 'secure sandbox-external credential and destination broker unavailable',
   }),
   'kimi-code': Object.freeze({
     available: false,

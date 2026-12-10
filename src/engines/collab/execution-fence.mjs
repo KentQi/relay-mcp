@@ -99,11 +99,16 @@ const validateFenceProfile = ({
   denyReadRoots = [],
   readPaths = [],
   readMode = 'workspace',
-  stateRoot = null,
-  env = {},
   network = false,
   networkPolicy = network ? 'explicit' : 'denied',
 }) => {
+  if (network === true || networkPolicy !== 'denied') {
+    return failure(
+      'capability_unavailable',
+      'capability_unavailable',
+      'provider networking requires a sandbox-external destination broker; no verified broker is configured',
+    );
+  }
   if (!existsSync(SANDBOX_EXEC)) {
     return failure(
       'capability_unavailable',
@@ -127,13 +132,7 @@ const validateFenceProfile = ({
     || denyReadRoots.some((item) => typeof item !== 'string' || !path.isAbsolute(item))
     || !Array.isArray(readPaths)
     || readPaths.some((item) => typeof item !== 'string' || !path.isAbsolute(item))
-    || (stateRoot !== null && (typeof stateRoot !== 'string' || !path.isAbsolute(stateRoot)))
-    || !env
-    || typeof env !== 'object'
-    || Array.isArray(env)
-    || Object.values(env).some((item) => typeof item !== 'string')
-    || !['denied', 'explicit', 'official-provider'].includes(networkPolicy)
-    || (network === true && networkPolicy === 'denied')
+    || networkPolicy !== 'denied'
   ) {
     return failure(
       'invalid_request',
@@ -147,9 +146,7 @@ const validateFenceProfile = ({
     denyReadRoots: [...new Set(denyReadRoots)],
     readMode,
     readPaths: [...new Set(readPaths)],
-    stateRoot,
-    env: { ...env },
-    network: network === true,
+    network: false,
     networkPolicy,
   });
 };
@@ -166,8 +163,6 @@ export const createCollabExecutionFence = async ({
   denyReadRoots = [],
   readPaths = [],
   readMode = 'workspace',
-  stateRoot = null,
-  env = {},
   network = false,
   networkPolicy = network ? 'explicit' : 'denied',
 }) => {
@@ -177,8 +172,6 @@ export const createCollabExecutionFence = async ({
     denyReadRoots,
     readPaths,
     readMode,
-    stateRoot,
-    env,
     network,
     networkPolicy,
   });
@@ -222,29 +215,16 @@ export const createCollabExecutionFence = async ({
       directory: itemStat.isDirectory(),
     });
   }
-  const stateReal = stateRoot ? await realpath(stateRoot).catch(() => null) : null;
-  if (stateRoot && !stateReal) {
-    return failure('paused', 'invalid_request', 'execution harness state root is unavailable');
-  }
-  const fenceEnv = {
-    ...profileCheck.env,
-    TMPDIR: profileCheck.env.TMPDIR || tempReal,
-  };
+  const fenceEnv = { TMPDIR: tempReal };
 
   const writeRules = [
     `(allow file-write* (subpath ${sbplString(tempReal)}))`,
-    ...(stateReal
-      ? [`(allow file-write* (subpath ${sbplString(stateReal)}))`]
-      : []),
     `(allow file-write* (literal ${sbplString('/dev/null')}))`,
     ...normalizedScope.map((scope) => allowRule(root, scope)),
   ];
   const readRules = [
     `(allow file-read-data (subpath ${sbplString(root)}))`,
     `(allow file-read-data (subpath ${sbplString(tempReal)}))`,
-    ...(stateReal
-      ? [`(allow file-read-data (subpath ${sbplString(stateReal)}))`]
-      : []),
     ...normalizedReadPaths.map((item) =>
       `(allow file-read-data (${item.directory ? 'subpath' : 'literal'} ${sbplString(item.path)}))`),
   ];
@@ -253,29 +233,17 @@ export const createCollabExecutionFence = async ({
     `(deny file-write* (subpath ${sbplString(path.join(root, '.relay'))}))`,
     `(deny file-write* (subpath ${sbplString(path.join(root, 'node_modules'))}))`,
   ];
-  const profileLines = readMode === 'approved-inputs'
-    ? [
-        '(version 1)',
-        '(import "system.sb")',
-        '(allow process*)',
-        '(allow file-read-metadata (subpath "/"))',
-        network ? '(allow network-outbound)' : '(deny network*)',
-        '(deny file-write*)',
-        ...writeRules,
-        ...readRules,
-        ...protectedWriteRules,
-      ]
-    : [
-        '(version 1)',
-        '(allow default)',
-        ...(network ? [] : ['(deny network*)']),
-        '(deny file-write*)',
-        ...normalizedDenyReadRoots.map((candidate) =>
-          `(deny file-read-data (subpath ${sbplString(candidate)}))`),
-        ...writeRules,
-        ...readRules,
-        ...protectedWriteRules,
-      ];
+  const profileLines = [
+    '(version 1)',
+    '(import "system.sb")',
+    '(allow process*)',
+    '(allow file-read-metadata (subpath "/"))',
+    '(deny network*)',
+    '(deny file-write*)',
+    ...writeRules,
+    ...readRules,
+    ...protectedWriteRules,
+  ];
   const profile = profileLines.join('\n');
   try {
     await execFileAsync(SANDBOX_EXEC, ['-p', profile, '--', '/usr/bin/true'], {
@@ -302,9 +270,8 @@ export const createCollabExecutionFence = async ({
     denyReadRoots: normalizedDenyReadRoots,
     readMode,
     readPaths: normalizedReadPaths,
-    stateRoot: stateReal,
-    network: network === true,
-    networkPolicy,
+    network: false,
+    networkPolicy: 'denied',
     profile,
     env: fenceEnv,
     wrapInvocation({ binary, args }) {
@@ -328,10 +295,9 @@ export const createCollabExecutionFence = async ({
         denyReadRoots: normalizedDenyReadRoots,
         readMode,
         readPaths: normalizedReadPaths,
-        stateRoot: stateReal,
         env: fenceEnv,
-        network: network === true,
-        networkPolicy,
+        network: false,
+        networkPolicy: 'denied',
       };
     },
   };

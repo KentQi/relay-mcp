@@ -27,6 +27,7 @@ import {
   validateCollabWrite,
 } from '../src/engines/collab/permissions.mjs';
 import { createCollabWorktreeManager } from '../src/engines/collab/worktrees.mjs';
+import { createCollabExecutionFence } from '../src/engines/collab/execution-fence.mjs';
 import { createCliAdapter } from '../src/engines/collab/adapters/registry.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
 
@@ -144,7 +145,7 @@ const binding = ({
 });
 
 const makeStore = async (repo, {
-  profile = 'codex',
+  profile = 'synthetic',
   scope = ['src/a/**'],
   now = () => 1_900_000_000_000,
 } = {}) => {
@@ -433,9 +434,10 @@ test('_approval_cannot_outlive_start_grant_or_use_wildcard_write_target', async 
 test('p0_profile_limits_fail_closed_until_official_transport_is_verified', async () => {
   assert.equal(executionPolicyForProfile('kimi-code').available, false);
   assert.equal(executionPolicyForProfile('claude-code').available, false);
-  assert.equal(executionPolicyForProfile('codex').fileWrite, true);
+  assert.equal(executionPolicyForProfile('codex').available, false);
+  assert.equal(executionPolicyForProfile('codex').fileWrite, false);
 
-  for (const profile of ['kimi-code', 'claude-code']) {
+  for (const profile of ['codex', 'kimi-code', 'claude-code']) {
     const repo = createRepository();
     const store = await makeStore(repo, { profile });
     try {
@@ -507,6 +509,8 @@ test('_approval_workspace_and_adapter_enforce_write_scope_before_effect', async 
     }));
     await store.authorizeApproval(userDecision({ approvalId: requested.approval.approvalId }));
     const fixture = new URL('./fixtures/collab/fenced-writer.mjs', import.meta.url).pathname;
+    const fencedFixture = path.join(made.worktree.path, '.relay-test-fenced-writer.mjs');
+    writeFileSync(fencedFixture, readFileSync(fixture));
     const adapter = createCliAdapter({
       adapterId: 'synthetic',
       binary: process.execPath,
@@ -521,10 +525,10 @@ test('_approval_workspace_and_adapter_enforce_write_scope_before_effect', async 
       },
       nativeResumeAvailable: true,
       buildStartArgs({ session }) {
-        return [fixture, outside, allowed, `uid=${process.getuid?.() ?? 'unknown'}`];
+        return [fencedFixture, outside, allowed, `uid=${process.getuid?.() ?? 'unknown'}`];
       },
       buildResumeArgs() {
-        return [fixture, outside, allowed, `uid=${process.getuid?.() ?? 'unknown'}`];
+        return [fencedFixture, outside, allowed, `uid=${process.getuid?.() ?? 'unknown'}`];
       },
     });
     const executed = await store.executeApproval({
@@ -1175,29 +1179,43 @@ test('_result_fence_reads_registered_inputs_but_denies_unapproved_repository_fil
   }
 });
 
-test('_codex_writer_fence_has_provider_network_and_isolated_harness_state', async () => {
-  if (!existsSync('/usr/bin/sandbox-exec')) {
-    return;
-  }
+test('_codex_official_provider_fails_closed_without_a_secure_broker', async () => {
   const repo = createRepository();
-  const harnessSource = mkdtempSync(path.join(tmpdir(), 'relay-codex-harness-source-'));
-  mkdirSync(path.join(harnessSource, 'codex'), { recursive: true });
-  writeFileSync(path.join(harnessSource, 'codex', 'auth.json'), '{"fixture":"auth"}\n');
-  writeFileSync(path.join(harnessSource, 'codex', 'config.toml'), 'model = "fixture"\n');
-  chmodSync(path.join(harnessSource, 'codex', 'auth.json'), 0o600);
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
-  const server = createServer((request, response) => {
-    response.writeHead(200, { 'content-type': 'text/plain' });
-    response.end('network-ok');
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
   try {
     const made = await manager.manager.createWriterWorktree({
       runId: 'run-codex-fence',
       nodeId: 'node-codex',
       adapterId: 'codex',
-      harnessStateSource: path.join(harnessSource, 'codex'),
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+    });
+    assert.equal(made.ok, false);
+    assert.equal(made.status, 'capability_unavailable');
+    assert.match(made.message, /broker|credential|network/i);
+    assert.equal(existsSync(path.join(repo.root, '.relay', 'collab', 'run-codex-fence')), false);
+    assert.equal(existsSync(path.join(repo.root, '.gitignore')), false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_official_provider_network_requires_a_real_sandbox_external_destination_broker', async () => {
+  if (!existsSync('/usr/bin/sandbox-exec')) {
+    return;
+  }
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const made = await manager.manager.createWriterWorktree({
+      runId: 'run-network-broker-required',
+      nodeId: 'node-synthetic',
       baseSha: repo.baseSha,
       expectedBranch: 'main',
       expectedHead: repo.baseSha,
@@ -1208,43 +1226,89 @@ test('_codex_writer_fence_has_provider_network_and_isolated_harness_state', asyn
       gitInputs: [],
     });
     assert.equal(made.ok, true, made.message);
-    assert.equal(made.worktree.executionFence.network, true);
-    assert.equal(made.worktree.executionFence.networkPolicy, 'official-provider');
-    assert.match(
-      made.worktree.executionFence.stateRoot,
-      /\.relay\/collab\/run-codex-fence\/harness\/node-codex$/,
-    );
-    assert.equal(
-      readFileSync(path.join(made.worktree.executionFence.stateRoot, 'codex', 'auth.json'), 'utf8'),
-      '{"fixture":"auth"}\n',
-    );
-    assert.equal(
-      made.worktree.executionFence.env.CODEX_HOME,
-      path.join(made.worktree.executionFence.stateRoot, 'codex'),
-    );
+    const fence = await createCollabExecutionFence({
+      workspaceRoot: made.worktree.path,
+      writeScope: ['src/a/**'],
+      tempRoot: made.worktree.executionFence.tempRoot,
+      denyReadRoots: [repo.root],
+      network: true,
+      networkPolicy: 'official-provider',
+    });
+    assert.equal(fence.ok, false);
+    assert.equal(fence.status, 'capability_unavailable');
+    assert.match(fence.message, /broker|destination|network/i);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
 
-    const script = [
-      "const http = require('node:http');",
-      "const fs = require('node:fs');",
-      "const path = require('node:path');",
-      `const url = ${JSON.stringify(`http://127.0.0.1:${address.port}/`)};`,
-      "http.get(url, (response) => { let body = ''; response.on('data', (chunk) => { body += chunk; }); response.on('end', () => {",
-      "fs.writeFileSync(path.join(process.env.CODEX_HOME, 'network-proof.txt'), body);",
-      "process.stdout.write(body);",
-      "}); }).on('error', (error) => { process.stderr.write(error.message); process.exitCode = 1; });",
-    ].join('');
+test('_fence_blocks_fake_credentials_loopback_and_private_network_destinations', async () => {
+  if (!existsSync('/usr/bin/sandbox-exec')) {
+    return;
+  }
+  const repo = createRepository();
+  const outsideRoot = mkdtempSync(path.join(tmpdir(), 'relay-fence-credential-outside-'));
+  const credentialPath = path.join(outsideRoot, 'auth.json');
+  writeFileSync(credentialPath, 'fixture-value-never-logged\n');
+  chmodSync(credentialPath, 0o600);
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  let requestCount = 0;
+  const server = createServer((request, response) => {
+    requestCount += 1;
+    request.resume();
+    response.writeHead(200, { 'content-type': 'text/plain' });
+    response.end('unexpected');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  try {
+    const made = await manager.manager.createWriterWorktree({
+      runId: 'run-fence-network-denied',
+      nodeId: 'node-synthetic',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+    });
+    assert.equal(made.ok, true, made.message);
+    assert.equal(made.worktree.executionFence.networkPolicy, 'denied');
+    const script = `
+      const fs = require('node:fs');
+      const http = require('node:http');
+      const request = (host, port) => new Promise((resolve) => {
+        const req = http.request({ host, port, method: 'POST', timeout: 400 }, (response) => {
+          response.resume();
+          response.on('end', () => resolve('response'));
+        });
+        req.on('timeout', () => req.destroy(new Error('TIMEOUT')));
+        req.on('error', (error) => resolve(error.code || 'NETWORK_ERROR'));
+        req.end('fixture');
+      });
+      (async () => {
+        const result = { credentialReadable: false, credentialError: null, loopback: null, privateDestination: null };
+        try {
+          fs.readFileSync(process.argv[1], 'utf8');
+          result.credentialReadable = true;
+        } catch (error) {
+          result.credentialError = error.code;
+        }
+        result.loopback = await request('127.0.0.1', ${address.port});
+        result.privateDestination = await request('10.255.255.1', 9);
+        process.stdout.write(JSON.stringify(result));
+      })();
+    `;
     const wrapped = made.worktree.executionFence.wrapInvocation({
       binary: process.execPath,
-      args: ['-e', script],
+      args: ['-e', script, credentialPath],
       cwd: made.worktree.path,
     });
     const child = await new Promise((resolve) => {
       const processHandle = spawn(wrapped.binary, wrapped.args, {
         cwd: made.worktree.path,
-        env: {
-          ...process.env,
-          ...made.worktree.executionFence.env,
-        },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       let stdout = '';
@@ -1259,18 +1323,19 @@ test('_codex_writer_fence_has_provider_network_and_isolated_harness_state', asyn
         resolve({ status, stdout, stderr });
       });
     });
-    assert.equal(child.status, 0, child.stderr || child.stdout);
-    assert.equal(child.stdout, 'network-ok');
-    assert.equal(
-      readFileSync(path.join(made.worktree.executionFence.stateRoot, 'codex', 'network-proof.txt'), 'utf8'),
-      'network-ok',
-    );
+    assert.equal(child.status, 0, child.stderr);
+    const observed = JSON.parse(child.stdout);
+    assert.equal(observed.credentialReadable, false);
+    assert.match(observed.credentialError, /^(EPERM|EACCES)$/);
+    assert.notEqual(observed.loopback, 'response');
+    assert.notEqual(observed.privateDestination, 'response');
+    assert.equal(requestCount, 0);
   } finally {
     const closed = new Promise((resolve) => server.close(resolve));
     server.closeAllConnections?.();
     await closed;
     rmSync(repo.root, { recursive: true, force: true });
-    rmSync(harnessSource, { recursive: true, force: true });
+    rmSync(outsideRoot, { recursive: true, force: true });
   }
 });
 
@@ -1378,6 +1443,46 @@ test('_worktree_runtime_record_path_tampering_fails_closed', async () => {
       runId: 'run-path-state',
       nodeId: 'node-a',
       turnId: 'turn-path-state',
+      ref: { kind: 'file', path: 'artifact.txt' },
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'runtime_state_corrupt');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_legacy_provider_network_or_state_root_record_fails_closed', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const created = await manager.manager.createWriterWorktree({
+    runId: 'run-legacy-provider-state',
+    nodeId: 'node-a',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/a/**'],
+  });
+  assert.equal(created.ok, true, created.message);
+  writeFileSync(path.join(created.worktree.path, 'artifact.txt'), 'content\n');
+  try {
+    const statePath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      'run-legacy-provider-state',
+      'worktrees.json',
+    );
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    state.worktrees[0].adapterId = null;
+    state.worktrees[0].executionFence.network = true;
+    state.worktrees[0].executionFence.networkPolicy = 'official-provider';
+    state.worktrees[0].executionFence.stateRoot = path.join(repo.root, '.relay', 'unsafe-state');
+    writeFileSync(statePath, `${JSON.stringify(state)}\n`);
+    const blocked = await manager.manager.recordArtifact({
+      runId: 'run-legacy-provider-state',
+      nodeId: 'node-a',
+      turnId: 'turn-legacy-provider',
       ref: { kind: 'file', path: 'artifact.txt' },
     });
     assert.equal(blocked.ok, false);
