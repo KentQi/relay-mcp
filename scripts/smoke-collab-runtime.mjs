@@ -361,12 +361,22 @@ test('worktree result and its peer message are delivered only after durable capt
     observeCapture = resolve;
   });
   let commandError = null;
+  let reviewInputs = null;
   const harness = await setupRuntimeHarness({
     runId,
     mode: 'worktree',
     task: 'T088',
     withStartGrant: true,
+    runtimeFactory: (options) => new class extends CollabRuntime {
+      async startTurn(adapter, session, input) {
+        if (input.node.nodeId === 'review') reviewInputs = structuredClone(input.authorizedInputs);
+        return super.startTurn(adapter, session, input);
+      }
+    }(options),
     runCommand: async (invocation) => {
+      if (path.basename(invocation.cwd) === 'review') {
+        return { exitCode: 0, signal: null, stdout: jsonl(successfulEvents({ reviewed: true })), stderr: '' };
+      }
       try {
         const sourceDir = path.join(invocation.cwd, 'src');
         await mkdir(sourceDir, { recursive: true });
@@ -392,6 +402,14 @@ test('worktree result and its peer message are delivered only after durable capt
     updated.requestId = `${runId}-assigned`;
     updated.nodes[0].title = 'Write the fixture artifact';
     updated.nodes[0].acceptance = 'The artifact is ready for review';
+    updated.nodes.push({
+      nodeId: 'review',
+      participantId: workerParticipant.participantId,
+      title: 'Review the fixture artifact',
+      acceptance: 'Report a review without changes',
+      dependsOn: ['node-a'],
+      writeScope: [],
+    });
     assert.equal((await harness.scheduler.plan(updated)).status, 'completed');
 
     const realCapture = harness.manager.captureTurnOutput.bind(harness.manager);
@@ -471,6 +489,13 @@ test('worktree result and its peer message are delivered only after durable capt
     assert.equal(artifact.ref.executionRoot, harness.executionRoot);
     assert.equal(artifact.ref.executionBranch, harness.executionBranch);
     assert.match(artifact.ref.resultDigest, /^sha256:[0-9a-f]{64}$/);
+    assert.deepEqual(reviewInputs.results[0].artifact, {
+      artifactId: accepted.artifactId,
+      digest: accepted.artifactDigest,
+      turnId: accepted.turnId,
+    });
+    const review = snapshot.run.turns.find((item) => item.nodeId === 'review');
+    assert.deepEqual(review.inputSnapshot.dependencyVersions[0].artifact, reviewInputs.results[0].artifact);
   } finally {
     releaseCapture();
     await harness.cleanup();

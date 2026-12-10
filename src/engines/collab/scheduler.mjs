@@ -384,11 +384,19 @@ const inputSnapshotFor = (run, node, messages) => {
         nodeId: dependencyId,
         nodeRevision: dependency?.nodeRevision || 0,
         resultId: result?.resultId || null,
+        artifact: inputArtifactFor(result),
       };
     }),
     messageIds: messages.map((message) => message.messageId),
   };
 };
+
+// A downstream node may only read the exact capture that Relay accepted. The
+// same reference is recorded in the turn's input snapshot and handed to the
+// adapter, so both stay byte-identical.
+const inputArtifactFor = (result) => (result?.artifactId
+  ? { artifactId: result.artifactId, digest: result.artifactDigest, turnId: result.turnId }
+  : null);
 
 const authorizedInputsFor = (run, node, messages) => {
   const dependencies = [...new Set([...(node.dependsOn || []), ...(node.inputRefs || [])])];
@@ -401,6 +409,7 @@ const authorizedInputsFor = (run, node, messages) => {
         nodeRevision: dependency?.nodeRevision || 0,
         resultId: result?.resultId || null,
         body: result?.body ?? null,
+        artifact: inputArtifactFor(result),
       };
     }),
     messages: messages.map((message) => ({
@@ -2400,6 +2409,15 @@ export class CollabScheduler {
           result: null,
         };
       }
+      const sessionHandleKey = this.worktreeManager
+        ? JSON.stringify([sessionKey, nodeId])
+        : sessionKey;
+      const previous = this.worktreeManager
+        ? run.turns.findLast((turn) => turn.sessionKey === sessionKey && turn.sessionBinding)
+        : null;
+      const legacyHandle = scheduler.sessionHandles[sessionKey];
+      const existingSession = scheduler.sessionHandles[sessionHandleKey]
+        || (previous?.nodeId === nodeId && previous.sessionBinding.cwd === legacyHandle?.cwd ? legacyHandle : null);
       const attempt = (node.attempt || 0) + 1;
       const turnId = `turn-${node.nodeId}-r${node.nodeRevision}-a${attempt}`;
       const inputSnapshot = inputSnapshotFor(run, node, messages);
@@ -2414,6 +2432,7 @@ export class CollabScheduler {
         participantId: participant.participantId,
         attempt,
         sessionKey,
+        sessionHandleKey,
         runnerId: this.runnerId,
         inputSnapshot,
         ...(managed ? { purpose: 'initiator' } : {}),
@@ -2437,7 +2456,7 @@ export class CollabScheduler {
         attempt,
         runnerId: this.runnerId,
         inputSnapshot: clone(inputSnapshot),
-        sessionMode: scheduler.sessionHandles[sessionKey] ? 'resume' : 'open',
+        sessionMode: existingSession ? 'resume' : 'open',
         intendedAt: new Date(this.now()).toISOString(),
       });
       clearBlocked(run);
@@ -2455,8 +2474,8 @@ export class CollabScheduler {
           node: clone(node),
           participant: clone(participant),
           controlRoot: run.controlRoot,
-          sessionKey,
-          existingSession: clone(scheduler.sessionHandles[sessionKey] || null),
+          sessionKey: sessionHandleKey,
+          existingSession: clone(existingSession),
           inputSnapshot: clone(inputSnapshot),
           authorizedInputs: managed ? { results: clone(delivery.results) }
             : authorizedInputsFor(run, node, messages),
