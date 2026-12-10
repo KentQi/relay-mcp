@@ -286,6 +286,9 @@ const allNodesComplete = (run) =>
   (run.nodes || []).length > 0
   && run.nodes.every((node) => node.status === 'completed');
 
+const writesTaskTree = (run, node) =>
+  run.mode === 'worktree' && (node?.writeScope?.length || 0) > 0;
+
 const awaitingRelayAcceptance = (state) => {
   const run = state?.run;
   const candidate = (run?.candidates || []).find(
@@ -751,7 +754,7 @@ export class CollabScheduler {
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const normalized = validated.details.request;
     if (
-      recovered.state.run.mode === 'worktree'
+      writesTaskTree(recovered.state.run, nodeOf(recovered.state.run, normalized.nodeId))
       && normalized.outcome === 'propose'
     ) {
       return rejected(
@@ -2536,7 +2539,7 @@ export class CollabScheduler {
       const node = nodeOf(run, prepared.node.nodeId);
       const identity = turn ? identityFor(run, turn.participantId) : null;
       if (
-        run.mode !== 'worktree'
+        !writesTaskTree(run, node)
         || turn?.status !== 'active'
         || turn.purpose === 'initiator'
         || turn.nodeId !== prepared.node.nodeId
@@ -3434,7 +3437,7 @@ export class CollabScheduler {
     const reply = hasRelayMessage
       ? { ...adapterResult, body: body.result, relayMessage: body.relayMessage }
       : adapterResult;
-    if (!prepared.managed && guardedRun.mode === 'worktree' && outcome === 'propose') {
+    if (!prepared.managed && writesTaskTree(guardedRun, prepared.node) && outcome === 'propose') {
       if (
         !this.worktreeManager
         || typeof this.worktreeManager.captureTurnOutput !== 'function'

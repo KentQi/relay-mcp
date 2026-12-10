@@ -477,6 +477,37 @@ test('worktree result and its peer message are delivered only after durable capt
   }
 });
 
+test('a read-only worktree node can report its review without producing a writer artifact', async () => {
+  const runId = 'run-runtime-read-only-review';
+  const harness = await setupRuntimeHarness({
+    runId,
+    mode: 'worktree',
+    task: 'T088',
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(successfulEvents({ review: 'approved' })),
+      stderr: '',
+    }),
+  });
+  try {
+    const updated = planRequest(harness.root, runId, workerParticipant);
+    updated.expectedPlanRevision = 1;
+    updated.requestId = `${runId}-readonly`;
+    updated.nodes[0].writeScope = [];
+    assert.equal((await harness.scheduler.plan(updated)).status, 'completed');
+    await harness.scheduler.run(runId);
+    const { run } = (await harness.store.recover(runId)).state;
+    const result = run.results.find((item) => item.status === 'accepted');
+    assert.deepEqual(result?.body, { review: 'approved' });
+    assert.equal(result.artifactId, undefined);
+    assert.deepEqual(run.turns[0].executionFence.writeScope, []);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test('runtime_passes_the_current_mode_and_task_to_the_approval_store_factory', async () => {
   const runId = 'run-runtime-approval-store-binding';
   let captured = null;
