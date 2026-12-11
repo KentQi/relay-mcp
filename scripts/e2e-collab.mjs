@@ -274,25 +274,84 @@ const sanitizeStringScalar = (value) => String(value ?? '')
   .replace(/\b(?:ghp_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b/g, '[redacted]')
   .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, '[redacted]')
   .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[redacted]')
+  .replace(
+    /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)\b["']?\s*[:=]\s*)"(?:\\.|[^"\\])*"/gi,
+    '$1"[redacted]"',
+  )
+  .replace(
+    /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)\b["']?\s*[:=]\s*)'(?:\\.|[^'\\])*'/gi,
+    "$1'[redacted]'",
+  )
   .replace(/\b(api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)\b\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]');
+
+const matchingJsonEnd = (text, start) => {
+  const stack = [];
+  let quote = null;
+  let escaped = false;
+  for (let index = start; index < text.length; index += 1) {
+    const character = text[index];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (character === '\\') {
+        escaped = true;
+      } else if (character === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+      continue;
+    }
+    if (character === '{' || character === '[') {
+      stack.push(character === '{' ? '}' : ']');
+      continue;
+    }
+    if (character === '}' || character === ']') {
+      if (stack.pop() !== character) return null;
+      if (stack.length === 0) return index;
+    }
+  }
+  return null;
+};
+
+const sanitizeEmbeddedJsonContainers = (value) => {
+  const text = String(value ?? '');
+  let cursor = 0;
+  let index = 0;
+  const parts = [];
+  while (index < text.length) {
+    if (text[index] !== '{' && text[index] !== '[') {
+      index += 1;
+      continue;
+    }
+    const end = matchingJsonEnd(text, index);
+    if (end === null) {
+      index += 1;
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(text.slice(index, end + 1));
+      if (parsed !== null && typeof parsed === 'object') {
+        parts.push(text.slice(cursor, index));
+        parts.push(JSON.stringify(sanitizeDeep(parsed)));
+        cursor = end + 1;
+        index = end + 1;
+        continue;
+      }
+    } catch {
+      // Continue scanning after this candidate; diagnostics may contain several fragments.
+    }
+    index += 1;
+  }
+  parts.push(text.slice(cursor));
+  return parts.join('');
+};
 
 const sanitizeString = (value) => {
   const text = String(value ?? '');
-  const trimmed = text.trim();
-  if (
-    (trimmed.startsWith('{') && trimmed.endsWith('}'))
-    || (trimmed.startsWith('[') && trimmed.endsWith(']'))
-  ) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (parsed !== null && typeof parsed === 'object') {
-        return JSON.stringify(sanitizeDeep(parsed));
-      }
-    } catch {
-      // Preserve ordinary non-JSON diagnostic text.
-    }
-  }
-  return sanitizeStringScalar(text);
+  return sanitizeStringScalar(sanitizeEmbeddedJsonContainers(text));
 };
 
 const sanitizeDeep = (value, seen = new WeakSet()) => {
@@ -564,7 +623,7 @@ const inspectOfflineGateEvidencePreflight = async ({
     return {
       status: 'blocked',
       code: 'offline_gate_evidence_required',
-      message: 'RELAY_COLLAB_OFFLINE_EVIDENCE must point to strict P1-P7 suite evidence',
+      message: 'fresh P1-P7 gate evidence is required',
     };
   }
   if (
@@ -680,6 +739,104 @@ const inspectOfflineGateEvidencePreflight = async ({
   }
 };
 
+const runFreshOfflineGate = async ({
+  repoRoot = ROOT,
+  sourceRoots = [],
+  env = process.env,
+  runner = null,
+  timeoutMs = Math.max(DEFAULT_RUN_TIMEOUT_MS, 2 * 60 * 60_000),
+  now = Date.now(),
+} = {}) => {
+  const forbiddenEnvironment = [
+    'RELAY_COLLAB_OFFLINE_ACCEPTED',
+    'RELAY_COLLAB_OFFLINE_EVIDENCE',
+    'RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT',
+    'RELAY_COLLAB_OFFLINE_NONCE',
+  ].filter((name) => (
+    typeof env?.[name] === 'string' && env[name].trim() !== ''
+  ));
+  if (forbiddenEnvironment.length > 0) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_external_evidence_forbidden',
+      message:
+        `fresh offline gate evidence is required; remove ${forbiddenEnvironment.join(', ')}`,
+    };
+  }
+
+  const gateNonce = randomBytes(32).toString('hex');
+  const gateRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-offline-gate-'));
+  const evidencePath = path.join(gateRoot, 'evidence.json');
+  const childEnv = { ...env };
+  delete childEnv.RELAY_COLLAB_OFFLINE_ACCEPTED;
+  delete childEnv.RELAY_COLLAB_OFFLINE_EVIDENCE;
+  delete childEnv.RELAY_COLLAB_OFFLINE_NONCE;
+  delete childEnv.NODE_TEST_CONTEXT;
+  childEnv.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT = evidencePath;
+  childEnv.RELAY_COLLAB_OFFLINE_NONCE = gateNonce;
+  try {
+    const execute = runner || ((options) => runProcess(
+      process.execPath,
+      ['scripts/smoke-collab.mjs'],
+      {
+        cwd: ROOT,
+        env: options.env,
+        timeoutMs: options.timeoutMs,
+        maxOutputBytes: 4 * 1024 * 1024,
+      },
+    ));
+    const execution = await execute({
+      repoRoot,
+      sourceRoots,
+      evidencePath,
+      gateNonce,
+      env: childEnv,
+      timeoutMs,
+    });
+    if (execution.timedOut || execution.code !== 0) {
+      return {
+        status: 'blocked',
+        code: 'offline_gate_execution_failed',
+        message: safeMessage(
+          execution.timedOut
+            ? 'offline collaboration gate timed out'
+            : execution.stderr || execution.stdout || `offline gate exit ${execution.code ?? 1}`,
+        ),
+        execution: {
+          exitCode: execution.code,
+          signal: execution.signal,
+          timedOut: execution.timedOut,
+          reusedEvidence: false,
+        },
+      };
+    }
+    const preflight = await inspectOfflineGateEvidencePreflight({
+      evidencePath,
+      expectedNonce: gateNonce,
+      repoRoot,
+      sourceRoots,
+      now,
+    });
+    return {
+      ...preflight,
+      execution: {
+        exitCode: execution.code,
+        signal: execution.signal,
+        timedOut: execution.timedOut,
+        reusedEvidence: false,
+      },
+    };
+  } catch (error) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_execution_failed',
+      message: safeMessage(error?.message || String(error)),
+    };
+  } finally {
+    await rm(gateRoot, { recursive: true, force: true });
+  }
+};
+
 const parsePositiveTimeout = (value, label) => {
   const number = Number(value);
   if (!Number.isFinite(number) || number < 1) {
@@ -696,7 +853,8 @@ const HELP_TEXT = [
   '  node scripts/e2e-collab.mjs --self-test',
   '',
   'Without --real this command is read-only and starts no provider.',
-  '--real uses relay_collab through the local host/daemon and runs E1-E3 plus',
+  '--real first executes a fresh non-real P1-P7 gate, then uses relay_collab',
+  'through the local host/daemon and runs E1-E3 plus',
   'permission, cancellation, late-result, recovery, artifact, and result-mode checks.',
   '',
   'Optional model overrides:',
@@ -789,7 +947,7 @@ const parseArgs = (argv) => {
       parsed.models.claude.effort = valueAfter(index, flag);
       index += 1;
     } else {
-      throw new Error(`unknown argument: ${flag}`);
+      throw new Error(`unknown argument: ${safeMessage(flag, 500)}`);
     }
   }
   return parsed;
@@ -4745,6 +4903,9 @@ const planOutput = (args) => {
       outputAndResultSummaries: true,
       maxAgeMs: OFFLINE_GATE_MAX_AGE_MS,
     },
+    freshOfflineGateRequired: true,
+    externalOfflineEvidenceAccepted: false,
+    smokeRealDelegatesToE2e: true,
     runs: Object.fromEntries(Object.entries(specs).map(([runKey, spec]) => [
       runKey,
       {
@@ -4805,13 +4966,16 @@ const runChildForSelfTest = (args, timeoutMs = 10_000) => new Promise((resolve, 
   });
 });
 
-const buildOfflineGateFixtureForSelfTest = async (gateNonce) => {
-  const sourceRoot = await realpath(ROOT);
+const buildOfflineGateFixtureForSelfTest = async (
+  gateNonce,
+  { sourceRoot = ROOT } = {},
+) => {
+  const canonicalSourceRoot = await realpath(sourceRoot);
   const head = await runProcess(
     'git',
-    ['-C', sourceRoot, 'rev-parse', 'HEAD'],
+    ['-C', canonicalSourceRoot, 'rev-parse', 'HEAD'],
     {
-      cwd: sourceRoot,
+      cwd: canonicalSourceRoot,
       timeoutMs: DEFAULT_ACTION_TIMEOUT_MS,
     },
   );
@@ -4825,7 +4989,7 @@ const buildOfflineGateFixtureForSelfTest = async (gateNonce) => {
       label: suite.label,
       path: suite.path,
       status: 'passed',
-      fileSha256: sha256(await readFile(path.join(sourceRoot, suite.path))),
+      fileSha256: sha256(await readFile(path.join(canonicalSourceRoot, suite.path))),
       outputSha256: 'a'.repeat(64),
       outputBytes: 1,
       result: { exitCode: 0, signal: null, timedOut: false },
@@ -4841,7 +5005,7 @@ const buildOfflineGateFixtureForSelfTest = async (gateNonce) => {
     gateNonce,
     gateStartedAt,
     generatedAt: new Date().toISOString(),
-    sourceRoot,
+    sourceRoot: canonicalSourceRoot,
     sourceHead: head.stdout.trim(),
     status: 'passed',
     providerRunsStarted: false,
@@ -4871,26 +5035,73 @@ const selfTestPreflight = async (parsed) => {
     const launchMarker = path.join(root, 'provider-launched');
     const args = { ...parsed, acceptanceRoot, report: reportPath, sourceRoots: [repoRoot] };
     await mkdir(repoRoot);
-    const invalidEvidencePath = path.join(root, 'invalid-offline-evidence.json');
+    for (const suite of OFFLINE_REQUIRED_SUITES) {
+      const target = path.join(repoRoot, suite.path);
+      await mkdir(path.dirname(target), { recursive: true });
+      await symlink(path.join(ROOT, suite.path), target);
+    }
+    await git(repoRoot, ['init', '-q', '-b', 'main']).catch(async () => {
+      await git(repoRoot, ['init', '-q']);
+    });
+    await git(repoRoot, ['config', 'user.name', 'Relay Offline Fixture']);
+    await git(repoRoot, ['config', 'user.email', 'offline@example.invalid']);
+    await git(repoRoot, ['add', '.']);
+    await git(repoRoot, ['commit', '-qm', 'offline evidence fixture']);
+
+    const manualV2Path = path.join(root, 'manual-offline-v2.json');
     await writeFile(
-      invalidEvidencePath,
+      manualV2Path,
       `${JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: 2,
+        contract: OFFLINE_GATE_CONTRACT,
         status: 'passed',
         providerRunsStarted: false,
+        realAcceptanceStarted: false,
         suites: [],
       }, null, 2)}\n`,
       { mode: 0o600 },
     );
-    await chmod(invalidEvidencePath, 0o600);
+    await chmod(manualV2Path, 0o600);
+    let freshGateCalls = 0;
+    const freshGateFailure = await runFreshOfflineGate({
+      repoRoot,
+      sourceRoots: [repoRoot],
+      env: {},
+      runner: async () => {
+        freshGateCalls += 1;
+        return {
+          code: 1,
+          signal: null,
+          timedOut: false,
+          stdout: '',
+          stderr: 'simulated strict gate failure',
+        };
+      },
+    });
+    assert.equal(freshGateCalls, 1);
+    assert.equal(freshGateFailure.status, 'blocked');
+    assert.equal(freshGateFailure.code, 'offline_gate_execution_failed');
+
+    let manualGateRunnerCalls = 0;
     const invalidEvidence = await realAcceptance({
       ...args,
       real: true,
-      offlineEvidencePath: invalidEvidencePath,
-      offlineNonce: 'fixture-nonce',
-    }, reportPath, { repoRoot });
+    }, reportPath, {
+      repoRoot,
+      offlineGateEnv: {
+        RELAY_COLLAB_OFFLINE_EVIDENCE: manualV2Path,
+        RELAY_COLLAB_OFFLINE_NONCE: 'f'.repeat(64),
+      },
+      offlineGateRunner: async () => {
+        manualGateRunnerCalls += 1;
+        throw new Error('manual evidence must not reach the runner');
+      },
+    });
     assert.equal(invalidEvidence.status, 'blocked');
-    assert.ok(invalidEvidence.blockers.some(({ category }) => category === 'offline-gate'));
+    assert.equal(manualGateRunnerCalls, 0);
+    assert.ok(invalidEvidence.blockers.some(({ code }) => (
+      code === 'offline_gate_external_evidence_forbidden'
+    )));
     assert.ok(!invalidEvidence.blockers.some(({ code }) => code === 'provider_profiles_required'));
     await assert.rejects(access(acceptanceRoot), { code: 'ENOENT' });
 
@@ -5024,38 +5235,57 @@ const selfTestPreflight = async (parsed) => {
     assert.equal(wrongTransport.readiness.stages.providerConfig.code, 'provider_profiles_invalid');
     await writeFile(profiles, JSON.stringify(fixture));
 
-    const gateNonce = randomBytes(32).toString('hex');
-    const offlineEvidence = await buildOfflineGateFixtureForSelfTest(gateNonce);
-    const offlineEvidencePath = path.join(root, 'offline-gate-v2.json');
-    await writeFile(
-      offlineEvidencePath,
-      `${JSON.stringify(offlineEvidence, null, 2)}\n`,
-      { mode: 0o600 },
+    const makeSimulatedOfflineGateRunner = ({ nonceOverride = null } = {}) => (
+      async ({ evidencePath, gateNonce, repoRoot: evidenceRoot }) => {
+        const offlineEvidence = await buildOfflineGateFixtureForSelfTest(
+          nonceOverride || gateNonce,
+          { sourceRoot: evidenceRoot },
+        );
+        await writeFile(
+          evidencePath,
+          `${JSON.stringify(offlineEvidence, null, 2)}\n`,
+          { mode: 0o600 },
+        );
+        await chmod(evidencePath, 0o600);
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          stdout: 'simulated offline gate passed',
+          stderr: '',
+        };
+      }
     );
-    await chmod(offlineEvidencePath, 0o600);
-    const wrongBindingNonce = gateNonce === 'f'.repeat(gateNonce.length)
-      ? 'e'.repeat(gateNonce.length)
-      : 'f'.repeat(gateNonce.length);
+    const wrongBindingNonce = 'f'.repeat(64);
     const wrongBinding = await realAcceptance({
       ...args,
       profiles,
       real: true,
-      offlineEvidencePath,
-      offlineNonce: wrongBindingNonce,
-      offlineEvidenceRepoRoot: ROOT,
-    }, reportPath, { repoRoot });
+    }, reportPath, {
+      repoRoot,
+      offlineGateEnv: {},
+      offlineGateRunner: makeSimulatedOfflineGateRunner({
+        nonceOverride: wrongBindingNonce,
+      }),
+    });
     assert.equal(wrongBinding.status, 'blocked');
     assert.ok(wrongBinding.blockers.some(({ code }) => code === 'offline_gate_binding_invalid'));
     await assert.rejects(access(acceptanceRoot), { code: 'ENOENT' });
 
+    let freshSuccessCalls = 0;
     const blockedGate = await realAcceptance({
       ...args,
       profiles,
       real: true,
-      offlineEvidencePath,
-      offlineNonce: gateNonce,
-      offlineEvidenceRepoRoot: ROOT,
-    }, reportPath, { repoRoot });
+    }, reportPath, {
+      repoRoot,
+      offlineGateEnv: {},
+      offlineGateRunner: async (options) => {
+        freshSuccessCalls += 1;
+        return makeSimulatedOfflineGateRunner()(options);
+      },
+    });
+    assert.equal(freshSuccessCalls, 1);
     assert.equal(blockedGate.status, 'blocked', JSON.stringify(blockedGate.blockers));
     assert.equal(blockedGate.readiness.status, 'blocked');
     assert.ok(blockedGate.blockers.some(({ code }) => code === 'kimi_tool_isolation_unavailable'));
@@ -5252,6 +5482,20 @@ const selfTest = async () => {
   });
   assert.doesNotMatch(sanitized.url, /fixture-user|fixture-password/);
   assert.doesNotMatch(JSON.stringify(sanitized), /STRUCTURED_SECRET|NESTED_SECRET|JSON_SECRET/);
+  const embeddedProviderError = sanitizeString(
+    'provider failed: {"access_token":"EMBEDDED_DUMMY_SECRET"}',
+  );
+  assert.doesNotMatch(embeddedProviderError, /EMBEDDED_DUMMY_SECRET/);
+  assert.match(embeddedProviderError, /\[redacted\]/);
+  const nestedProviderError = sanitizeString(
+    'provider failed: {"outer":{"refresh_token":"NESTED_DUMMY_SECRET"},"url":"https://dummy-user:dummy-password@example.com"}',
+  );
+  assert.doesNotMatch(nestedProviderError, /NESTED_DUMMY_SECRET|dummy-user|dummy-password/);
+  assert.match(nestedProviderError, /\[redacted\]/);
+  const quotedProviderError = sanitizeString(
+    'provider failed: access_token="QUOTED_DUMMY_SECRET" password=\'PASSWORD_DUMMY_SECRET\'',
+  );
+  assert.doesNotMatch(quotedProviderError, /QUOTED_DUMMY_SECRET|PASSWORD_DUMMY_SECRET/);
   const p8Capabilities = await inspectP8Capabilities();
   assert.equal(p8Capabilities.status, 'blocked');
   assert.deepEqual(
@@ -5598,6 +5842,9 @@ const selfTest = async () => {
   assert.equal(plan.offlineEvidenceContract, OFFLINE_GATE_CONTRACT);
   assert.equal(plan.offlineEvidenceBinding.gateNonce, true);
   assert.equal(plan.offlineEvidenceBinding.sourceHead, true);
+  assert.equal(plan.freshOfflineGateRequired, true);
+  assert.equal(plan.externalOfflineEvidenceAccepted, false);
+  assert.equal(plan.smokeRealDelegatesToE2e, true);
   assert.deepEqual(Object.keys(plan.runs), ['E1', 'E2', 'E3', 'P1', 'C1']);
   assert.deepEqual(plan.requiredReportKeys, [...REQUIRED_REPORT_KEYS]);
   assert.equal(plan.safety.importsAdapterModules, false);
@@ -5659,6 +5906,13 @@ const selfTest = async () => {
   assert.equal(inertPlan.code, 0, inertPlan.stderr);
   await assert.rejects(access(inertRoot), { code: 'ENOENT' });
 
+  const parameterError = await runChildForSelfTest([
+    '--unknown=provider failed: {"access_token":"EMBEDDED_DUMMY_SECRET"}',
+  ]);
+  assert.equal(parameterError.code, 2);
+  assert.doesNotMatch(parameterError.stderr, /EMBEDDED_DUMMY_SECRET/);
+  assert.match(parameterError.stderr, /\[redacted\]/);
+
   const help = await runChildForSelfTest(['--help']);
   assert.equal(help.code, 0);
   assert.match(help.stdout, /--real/);
@@ -5700,7 +5954,12 @@ const selfTest = async () => {
   }, null, 2));
 };
 
-const realAcceptance = async (args, reportPath, { repoRoot = ROOT } = {}) => {
+const realAcceptance = async (args, reportPath, {
+  repoRoot = ROOT,
+  offlineGateRunner = null,
+  offlineGateEnv = process.env,
+  offlineGateNow = Date.now(),
+} = {}) => {
   const report = createReport({
     models: args.models,
     offlineAccepted: false,
@@ -5709,11 +5968,12 @@ const realAcceptance = async (args, reportPath, { repoRoot = ROOT } = {}) => {
   let offlinePreflight = null;
   try {
     if (args.preflight !== true) {
-      offlinePreflight = await inspectOfflineGateEvidencePreflight({
-        evidencePath: args.offlineEvidencePath || process.env.RELAY_COLLAB_OFFLINE_EVIDENCE,
-        expectedNonce: args.offlineNonce || process.env.RELAY_COLLAB_OFFLINE_NONCE,
-        repoRoot: args.offlineEvidenceRepoRoot || repoRoot,
+      offlinePreflight = await runFreshOfflineGate({
+        repoRoot,
         sourceRoots: args.sourceRoots || [],
+        env: offlineGateEnv,
+        runner: offlineGateRunner,
+        now: offlineGateNow,
       });
       if (offlinePreflight.status !== 'verified') {
         report.readiness = {
@@ -5950,7 +6210,7 @@ const main = async () => {
   try {
     args = parseArgs(process.argv.slice(2));
   } catch (error) {
-    console.error(error.message);
+    console.error(safeMessage(error?.message || String(error)));
     console.error('Run node scripts/e2e-collab.mjs --help for usage.');
     process.exitCode = 2;
     return;
@@ -5982,8 +6242,6 @@ const main = async () => {
     process.exitCode = 2;
     return;
   }
-  args.offlineEvidencePath = process.env.RELAY_COLLAB_OFFLINE_EVIDENCE || null;
-  args.offlineNonce = process.env.RELAY_COLLAB_OFFLINE_NONCE || null;
   try {
     args.sourceRoots = await discoverSourceRoots();
   } catch (error) {

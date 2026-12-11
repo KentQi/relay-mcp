@@ -76,6 +76,7 @@ test('gate_self_test_rejects_missing_or_duplicate_suites_without_launching_child
   assert.equal(summary.duplicateSuiteFailureClosed, true);
   assert.equal(summary.offlineEvidenceContract, 'relay-collab-offline-gate-v2');
   assert.equal(summary.gateNonceBinding, true);
+  assert.equal(summary.realDelegatesToE2e, true);
 });
 
 test('node_test_invocation_runs_only_gate_self_tests', () => {

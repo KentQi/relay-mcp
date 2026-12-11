@@ -163,6 +163,7 @@ const runGateSelfTest = () => {
     duplicateSuiteFailureClosed: duplicateFixture.ok === false,
     offlineEvidenceContract: 'relay-collab-offline-gate-v2',
     gateNonceBinding: true,
+    realDelegatesToE2e: true,
     requiredSuites: suiteManifest,
   };
 };
@@ -241,6 +242,7 @@ delete childEnv.NODE_TEST_CONTEXT;
 delete childEnv.RELAY_COLLAB_OFFLINE_ACCEPTED;
 delete childEnv.RELAY_COLLAB_OFFLINE_EVIDENCE;
 delete childEnv.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
+delete childEnv.RELAY_COLLAB_OFFLINE_NONCE;
 
 const signalProcessGroup = (child, signal) => {
   if (process.platform === 'win32') {
@@ -425,56 +427,15 @@ const writeOfflineEvidence = async (target, evidence) => {
 };
 
 if (!nodeTestMode) {
-  const requestedGateNonce = String(process.env.RELAY_COLLAB_OFFLINE_NONCE || '').trim();
-  if (requestedGateNonce && !/^[a-f0-9]{32,128}$/i.test(requestedGateNonce)) {
-    console.error('RELAY_COLLAB_OFFLINE_NONCE must be 32-128 hexadecimal characters.');
-    process.exit(2);
-  }
-  const gateNonce = requestedGateNonce || randomBytes(32).toString('hex');
-  const gateStartedAt = new Date().toISOString();
-  const suiteResults = [];
-  let offlineFailed = false;
-  for (const [label, suite] of requiredSuites) {
-    const result = await runNodeTest(label, suite);
-    suiteResults.push(result);
-    if (!result.ok) {
-      offlineFailed = true;
-      break;
+  if (argv.includes('--real')) {
+    const e2ePath = path.join(ROOT, 'scripts', 'e2e-collab.mjs');
+    if (!existsSync(e2ePath) || !statSync(e2ePath).isFile()) {
+      console.error('--real requested, but scripts/e2e-collab.mjs is missing.');
+      process.exit(1);
     }
-  }
 
-  if (offlineFailed) {
-    console.error('\nCollaboration P1-P7 gate failed. Real acceptance was not started.');
-    process.exit(1);
-  }
-
-  console.log('\nCollaboration P1-P7 offline gate passed.');
-  const offlineEvidence = await buildOfflineEvidence(suiteResults, {
-    gateNonce,
-    gateStartedAt,
-  });
-  const requestedEvidencePath = process.env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
-  if (requestedEvidencePath) {
-    await writeOfflineEvidence(path.resolve(requestedEvidencePath), offlineEvidence);
-  }
-
-  if (!argv.includes('--real')) {
-    process.exit(0);
-  }
-
-  const e2ePath = path.join(ROOT, 'scripts', 'e2e-collab.mjs');
-  if (!existsSync(e2ePath) || !statSync(e2ePath).isFile()) {
-    console.error('--real requested, but scripts/e2e-collab.mjs is missing.');
-    process.exit(1);
-  }
-
-  const acceptanceRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-p8-'));
-  const offlineEvidencePath = path.join(acceptanceRoot, 'p7-gate-evidence.json');
-  const reportPath = path.join(acceptanceRoot, 'report.json');
-  await writeOfflineEvidence(offlineEvidencePath, offlineEvidence);
-  childEnv.RELAY_COLLAB_OFFLINE_EVIDENCE = offlineEvidencePath;
-  childEnv.RELAY_COLLAB_OFFLINE_NONCE = offlineEvidence.gateNonce;
-  try {
+    const acceptanceRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-p8-'));
+    const reportPath = path.join(acceptanceRoot, 'report.json');
     console.log(`\n== P8 real acceptance ==\nAcceptance root: ${acceptanceRoot}`);
     const result = await runChild(
       'P8 real acceptance',
@@ -501,13 +462,44 @@ if (!nodeTestMode) {
             : `exit code ${result.code ?? 1}`;
       console.error(`P8 real acceptance failed (${reason}).`);
       console.error(`Local report: ${reportPath}`);
-      process.exitCode = 1;
-    } else {
-      console.log(`\nP8 real acceptance passed.\nLocal report: ${reportPath}`);
+      process.exit(1);
     }
-  } finally {
-    delete childEnv.RELAY_COLLAB_OFFLINE_EVIDENCE;
-    delete childEnv.RELAY_COLLAB_OFFLINE_NONCE;
+    console.log(`\nP8 real acceptance passed.\nLocal report: ${reportPath}`);
     console.log(`Acceptance artifacts retained for review: ${acceptanceRoot}`);
+  } else {
+    const requestedGateNonce = String(process.env.RELAY_COLLAB_OFFLINE_NONCE || '').trim();
+    if (requestedGateNonce && !/^[a-f0-9]{32,128}$/i.test(requestedGateNonce)) {
+      console.error('RELAY_COLLAB_OFFLINE_NONCE must be 32-128 hexadecimal characters.');
+      process.exit(2);
+    }
+    const gateNonce = requestedGateNonce || randomBytes(32).toString('hex');
+    const gateStartedAt = new Date().toISOString();
+    const suiteResults = [];
+    let offlineFailed = false;
+    for (const [label, suite] of requiredSuites) {
+      const result = await runNodeTest(label, suite);
+      suiteResults.push(result);
+      if (!result.ok) {
+        offlineFailed = true;
+        break;
+      }
+    }
+
+    if (offlineFailed) {
+      console.error('\nCollaboration P1-P7 gate failed. Real acceptance was not started.');
+      process.exit(1);
+    }
+
+    console.log('\nCollaboration P1-P7 offline gate passed.');
+    const offlineEvidence = await buildOfflineEvidence(suiteResults, {
+      gateNonce,
+      gateStartedAt,
+    });
+    const requestedEvidencePath = process.env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
+    if (requestedEvidencePath) {
+      await writeOfflineEvidence(path.resolve(requestedEvidencePath), offlineEvidence);
+    }
+
+    process.exit(0);
   }
 }
