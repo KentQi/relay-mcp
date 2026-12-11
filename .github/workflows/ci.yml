@@ -64,6 +64,9 @@ jobs:
         run: npm run test:core
       - name: Windows native core feasibility
         if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELAY_WINDOWS_FEASIBILITY_REQUIRE_NATIVE: '1'
         run: node --test scripts/smoke-windows-core-feasibility.mjs
       - name: Record W0 rule tier
         run: |

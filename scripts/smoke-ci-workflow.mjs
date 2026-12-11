@@ -154,6 +154,7 @@ test('standard CI uses explicit per-OS matrix rows without CI_RUNNER', () => {
   assert.match(core, /run: npm run test:core/);
   assert.match(core, /if: runner\.os == 'Windows'/);
   assert.match(core, /run: node --test scripts\/smoke-windows-core-feasibility\.mjs/);
+  assert.match(core, /shell: pwsh\s+env:\s+RELAY_WINDOWS_FEASIBILITY_REQUIRE_NATIVE: '1'/);
   assert.ok(existsSync(path.join(ROOT, 'scripts', 'smoke-windows-core-feasibility.mjs')));
 });
 
