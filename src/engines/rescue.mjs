@@ -1080,6 +1080,16 @@ const readStateWithRaw = async (controlRoot, id) => {
   }
 };
 const readState = async (controlRoot, id) => (await readStateWithRaw(controlRoot, id)).state;
+
+const checkRescueCardWriter = (controlRoot, state, operation) => {
+  const task = String(state.task?.id || state.task || '').trim();
+  return checkLegacyWriter({
+    controlRoot,
+    task,
+    operation: /^T\d+$/.test(task) ? operation : 'legacy_protocol_write',
+  });
+};
+
 const listStates = async (controlRoot) => {
   let ids = [];
   try { ids = await readdir(rescueRoot(controlRoot)); } catch { return []; }
@@ -2230,12 +2240,7 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
       '', '修复:保留该目录做取证;人工修复或删除损坏卡片后重新 capture。',
     ]);
   }
-  const rescueTask = String(state.task?.id || state.task || args.task || '').trim();
-  const collabGuard = await checkLegacyWriter({
-    controlRoot,
-    task: rescueTask,
-    operation: 'rescue_takeover',
-  });
+  const collabGuard = await checkRescueCardWriter(controlRoot, state, 'rescue_takeover');
   if (!collabGuard.allowed) {
     return fail('relay rescue — takeover', collabGuard.message, [
       '',
@@ -2473,11 +2478,7 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
         return fail('relay rescue — takeover', `仓库写锁被 ${repoLock.holder} 持有,稍后重试。`);
       }
       try {
-        const collabGuardLocked = await checkLegacyWriter({
-          controlRoot,
-          task: newTask || rescueTask,
-          operation: 'rescue_takeover',
-        });
+        const collabGuardLocked = await checkRescueCardWriter(controlRoot, state, 'rescue_takeover');
         if (!collabGuardLocked.allowed) {
           return fail('relay rescue — takeover', collabGuardLocked.message, [
             '',
@@ -2974,11 +2975,7 @@ const actReport = async ({ controlRoot, args }) => {
   if (args.confirm !== true) {
     return fail('relay rescue — report(dry-run)', `将回写结果并释放派发权,但未写盘:需要 \`confirm: true\`。`);
   }
-  const collabGuard = await checkLegacyWriter({
-    controlRoot,
-    task: String(state.task?.id || state.task || '').trim(),
-    operation: 'rescue_report',
-  });
+  const collabGuard = await checkRescueCardWriter(controlRoot, state, 'rescue_report');
   if (!collabGuard.allowed) {
     return fail('relay rescue — report', collabGuard.message, [
       '',
@@ -3021,11 +3018,7 @@ const actReport = async ({ controlRoot, args }) => {
       mode: 0o600,
       expectedHash: loaded.raw == null ? null : sha256Hex(loaded.raw),
       fencing: async () => {
-        const finalGuard = await checkLegacyWriter({
-          controlRoot,
-          task: String(state.task?.id || state.task || '').trim(),
-          operation: 'rescue_report',
-        });
+        const finalGuard = await checkRescueCardWriter(controlRoot, state, 'rescue_report');
         if (!finalGuard.allowed) return { ok: false, warning: finalGuard.message };
         if (!heldToken) return { ok: true };
         const raw = await readFileSafe(lockPath, null);
@@ -3149,11 +3142,7 @@ const actDrop = async ({ controlRoot, args }) => {
       `确认删除:《{"root":"${controlRoot}","action":"drop","id":"${id}","confirm":true}》`,
     ].join('\n'));
   }
-  const collabGuard = await checkLegacyWriter({
-    controlRoot,
-    task: String(state.task?.id || state.task || '').trim(),
-    operation: 'rescue_drop',
-  });
+  const collabGuard = await checkRescueCardWriter(controlRoot, state, 'rescue_drop');
   if (!collabGuard.allowed) {
     return fail('relay rescue — drop', collabGuard.message, [
       '',
@@ -3191,11 +3180,7 @@ const actDrop = async ({ controlRoot, args }) => {
     // rm 会把删除作用到仓库外的子树。
     await assertNoSymlinkComponents(controlRoot, '.relay', '.relay 目录');
     await assertNoSymlinkComponents(controlRoot, RESCUE_REL, '接力单目录');
-    const finalCollabGuard = await checkLegacyWriter({
-      controlRoot,
-      task: String(state.task?.id || state.task || '').trim(),
-      operation: 'rescue_drop',
-    });
+    const finalCollabGuard = await checkRescueCardWriter(controlRoot, latest, 'rescue_drop');
     if (!finalCollabGuard.allowed) {
       return fail('relay rescue — drop', finalCollabGuard.message, [
         '',
