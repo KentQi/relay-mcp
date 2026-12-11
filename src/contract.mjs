@@ -557,7 +557,7 @@ const legacyProtocolWrite = (name, args) => {
   if (name === 'relay_worktree_cleanup') return args.confirm === true ? name : null;
   if (name === 'relay_archive_log') return args.confirm === true ? name : null;
   if (name === 'relay_rescue') {
-    return args.confirm === true && ['capture', 'checkpoint', 'takeover', 'report', 'drop'].includes(args.action)
+    return args.confirm === true && ['capture', 'checkpoint', 'export', 'takeover', 'report', 'drop'].includes(args.action)
       ? name
       : null;
   }

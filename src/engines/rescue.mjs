@@ -2088,6 +2088,20 @@ const actExport = async ({ controlRoot, args }) => {
       '', '修复:重新 capture/checkpoint 生成合法卡片。',
     ]);
   }
+  if (args.confirm === true) {
+    const collabGuard = await checkLegacyWriter({
+      controlRoot,
+      operation: 'legacy_protocol_write',
+    });
+    if (!collabGuard.allowed) {
+      return fail('relay rescue — export', collabGuard.message, [
+        '',
+        `- runId: ${collabGuard.runId || '(未知)'}`,
+        `- 绑定任务: ${collabGuard.task || '(根级协议面)'}`,
+        '修复:由受管协作 run 完成该写入,或在 run 结算后重试。',
+      ]);
+    }
+  }
   const handoffPath = path.join(dir, HANDOFF_NAME);
   if (state.export && state.export.file) {
     const existingRaw = await readFileSafe(handoffPath, null);
