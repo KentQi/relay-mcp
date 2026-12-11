@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Final P1-P7 collaboration gate. Every required suite must exist and pass
 // before the optional real P8 acceptance entrypoint can run.
-import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
-import { chmod, mkdtemp, writeFile } from 'node:fs/promises';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { chmod, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,7 +33,9 @@ const requiredSuites = [
 
 if (argv.includes('--help') || argv.includes('-h')) {
   console.log([
-    'Usage: node scripts/smoke-collab.mjs [--plan|--self-test|--real [--profiles <file>]]',
+    'Usage:',
+    '  node scripts/smoke-collab.mjs [--plan|--self-test]',
+    '  node scripts/smoke-collab.mjs --real --profiles <file>',
     '',
     'Runs the mandatory P1-P7 collaboration suites sequentially.',
     'A missing suite, failed suite, timeout, signal, or nonzero exit fails the gate.',
@@ -159,7 +161,8 @@ const runGateSelfTest = () => {
     childProcessesStarted: false,
     missingSuiteFailureClosed: missingFixture.ok === false,
     duplicateSuiteFailureClosed: duplicateFixture.ok === false,
-    offlineEvidenceContract: 'structured-suites',
+    offlineEvidenceContract: 'relay-collab-offline-gate-v2',
+    gateNonceBinding: true,
     requiredSuites: suiteManifest,
   };
 };
@@ -171,6 +174,10 @@ if (argv.includes('--self-test')) {
 
 const nodeTestMode = Boolean(process.env.NODE_TEST_CONTEXT);
 if (nodeTestMode) {
+  if (argv.length > 0) {
+    console.error('NODE_TEST_CONTEXT mode accepts no business arguments.');
+    process.exit(2);
+  }
   const { default: test } = await import('node:test');
   test('gate_plan_is_inert', () => {
     const planned = planOutput();
@@ -252,17 +259,35 @@ const runChild = (label, command, args, { timeoutMs }) => new Promise((resolve) 
     cwd: ROOT,
     env: childEnv,
     detached: process.platform !== 'win32',
-    stdio: 'inherit',
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
   let settled = false;
   let timedOut = false;
   let forceKillTimer = null;
+  let outputBytes = 0;
+  const outputHash = createHash('sha256');
+  const forwardOutput = (stream, chunk) => {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    outputBytes += buffer.length;
+    outputHash.update(stream);
+    outputHash.update('\0');
+    outputHash.update(buffer);
+    (stream === 'stdout' ? process.stdout : process.stderr).write(buffer);
+  };
+  child.stdout.on('data', (chunk) => forwardOutput('stdout', chunk));
+  child.stderr.on('data', (chunk) => forwardOutput('stderr', chunk));
   const finish = (result) => {
     if (settled) return;
     settled = true;
     clearTimeout(timeoutTimer);
     clearTimeout(forceKillTimer);
-    resolve(result);
+    resolve({
+      ...result,
+      output: {
+        sha256: outputHash.digest('hex'),
+        bytes: outputBytes,
+      },
+    });
   };
   const timeoutTimer = setTimeout(() => {
     timedOut = true;
@@ -325,20 +350,70 @@ const runNodeTest = async (label, relativePath) => {
   };
 };
 
-const buildOfflineEvidence = (suiteResults) => ({
-  schemaVersion: 1,
-  gateRunId: randomUUID(),
-  generatedAt: new Date().toISOString(),
-  status: 'passed',
-  providerRunsStarted: false,
-  suites: suiteResults.map(({ label, path: relativePath, status, startedAt, finishedAt }) => ({
-    label,
-    path: relativePath,
-    status,
-    startedAt,
-    finishedAt,
-  })),
-});
+const sha256Value = (value) => createHash('sha256')
+  .update(Buffer.isBuffer(value) ? value : String(value))
+  .digest('hex');
+
+const buildOfflineEvidence = async (
+  suiteResults,
+  { gateNonce, gateStartedAt },
+) => {
+  const sourceRoot = realpathSync(ROOT);
+  const sourceHead = execFileSync(
+    'git',
+    ['-C', ROOT, 'rev-parse', 'HEAD'],
+    { encoding: 'utf8' },
+  ).trim();
+  const suites = [];
+  for (const result of suiteResults) {
+    const fileBytes = await readFile(path.join(ROOT, result.path));
+    suites.push({
+      label: result.label,
+      path: result.path,
+      status: result.status,
+      fileSha256: sha256Value(fileBytes),
+      outputSha256: result.output.sha256,
+      outputBytes: result.output.bytes,
+      result: {
+        exitCode: result.code,
+        signal: result.signal,
+        timedOut: result.timedOut,
+      },
+      startedAt: result.startedAt,
+      finishedAt: result.finishedAt,
+      durationMs: Math.max(
+        0,
+        Date.parse(result.finishedAt) - Date.parse(result.startedAt),
+      ),
+    });
+  }
+  const generatedAt = new Date().toISOString();
+  const suiteManifestDigest = sha256Value(JSON.stringify(suites.map((suite) => ({
+    path: suite.path,
+    label: suite.label,
+    fileSha256: suite.fileSha256,
+  }))));
+  return {
+    schemaVersion: 2,
+    contract: 'relay-collab-offline-gate-v2',
+    gateRunId: randomUUID(),
+    gateNonce,
+    gateStartedAt,
+    generatedAt,
+    sourceRoot,
+    sourceHead,
+    status: 'passed',
+    providerRunsStarted: false,
+    realAcceptanceStarted: false,
+    summary: {
+      suites: suites.length,
+      passed: suites.filter((suite) => suite.status === 'passed').length,
+      failed: suites.filter((suite) => suite.status !== 'passed').length,
+    },
+    suiteManifestDigest,
+    suites,
+  };
+};
 
 const writeOfflineEvidence = async (target, evidence) => {
   await writeFile(
@@ -350,6 +425,13 @@ const writeOfflineEvidence = async (target, evidence) => {
 };
 
 if (!nodeTestMode) {
+  const requestedGateNonce = String(process.env.RELAY_COLLAB_OFFLINE_NONCE || '').trim();
+  if (requestedGateNonce && !/^[a-f0-9]{32,128}$/i.test(requestedGateNonce)) {
+    console.error('RELAY_COLLAB_OFFLINE_NONCE must be 32-128 hexadecimal characters.');
+    process.exit(2);
+  }
+  const gateNonce = requestedGateNonce || randomBytes(32).toString('hex');
+  const gateStartedAt = new Date().toISOString();
   const suiteResults = [];
   let offlineFailed = false;
   for (const [label, suite] of requiredSuites) {
@@ -367,7 +449,10 @@ if (!nodeTestMode) {
   }
 
   console.log('\nCollaboration P1-P7 offline gate passed.');
-  const offlineEvidence = buildOfflineEvidence(suiteResults);
+  const offlineEvidence = await buildOfflineEvidence(suiteResults, {
+    gateNonce,
+    gateStartedAt,
+  });
   const requestedEvidencePath = process.env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
   if (requestedEvidencePath) {
     await writeOfflineEvidence(path.resolve(requestedEvidencePath), offlineEvidence);
@@ -388,6 +473,7 @@ if (!nodeTestMode) {
   const reportPath = path.join(acceptanceRoot, 'report.json');
   await writeOfflineEvidence(offlineEvidencePath, offlineEvidence);
   childEnv.RELAY_COLLAB_OFFLINE_EVIDENCE = offlineEvidencePath;
+  childEnv.RELAY_COLLAB_OFFLINE_NONCE = offlineEvidence.gateNonce;
   try {
     console.log(`\n== P8 real acceptance ==\nAcceptance root: ${acceptanceRoot}`);
     const result = await runChild(
@@ -421,6 +507,7 @@ if (!nodeTestMode) {
     }
   } finally {
     delete childEnv.RELAY_COLLAB_OFFLINE_EVIDENCE;
+    delete childEnv.RELAY_COLLAB_OFFLINE_NONCE;
     console.log(`Acceptance artifacts retained for review: ${acceptanceRoot}`);
   }
 }
