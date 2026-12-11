@@ -18,7 +18,7 @@ import {
   firstLine, gitIdentityArgs, gitRun, isGitRepoAsync, pathExists, readFileSafe, releaseRepoLock, scanSecrets, sha256Hex,
   stamp, toolError as err, toolOk as ok, writeFileAtomic, writeProtocolFile,
 } from '../util.mjs';
-import { resolveRelayRoots } from './worktree.mjs';
+import { resolveRelayRoots, selectRelayWriteRoot } from './worktree.mjs';
 import { checkLegacyWriter } from './collab/store.mjs';
 
 // 与协议写入同一口径:TASKS/LOG 经 writeProtocolFile(CAS+atomic+fencing),
@@ -196,7 +196,7 @@ const insertLog = async (root, movedCount, taskId, lock, expectedHash) => {
 export const relayRestructure = async (args = {}) => {
   const a = args || {};
   const roots = await resolveRelayRoots(a.root || process.cwd());
-  const root = roots.controlRoot;
+  const root = selectRelayWriteRoot(roots);
   const confirm = a.confirm === true;
   const protocolNames = ['TASKS.md', 'LOG.md', 'DECISIONS.md'];
   try {

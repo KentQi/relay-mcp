@@ -412,6 +412,12 @@ export const resolveRelayRoots = async (root) => {
   return { controlRoot, executionRoot, managed: false, linkedWorktree: true, registryState: state };
 };
 
+// Only a fully validated managed task worktree may redirect protocol writes to controlRoot.
+// Native linked worktrees keep the caller's checkout as their write target.
+export const selectRelayWriteRoot = (roots) => (
+  roots?.managed === true ? roots.controlRoot : roots?.executionRoot
+);
+
 // 注册表缺失/损坏/记录丢失时的只读反查(Lead 决策):判断某个 done_task 是否仍有「受管 worktree 痕迹」。
 // 依据(任一即可,命中即 fail-closed):
 //   1) git worktree list 里有 worktree 正经 checkout refs/heads/relay/<task>;

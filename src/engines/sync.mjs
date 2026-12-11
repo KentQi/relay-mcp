@@ -13,7 +13,7 @@ import {
   releaseRepoLock, stamp, templatesDir, toolError as err, toolOk as ok, writeFileAtomic,
 } from '../util.mjs';
 import { ensureGitignoreBaseline, readManifestConfig } from '../config.mjs';
-import { resolveRelayRoots } from './worktree.mjs';
+import { resolveRelayRoots, selectRelayWriteRoot } from './worktree.mjs';
 import { checkLegacyWriter } from './collab/store.mjs';
 
 const MARKER_PREFIX = '<!-- relay:generated';
@@ -209,7 +209,7 @@ export const generateEntryFiles = async (root, ctx = {}) => {
 
 export const relaySync = async (args = {}) => {
   const roots = await resolveRelayRoots((args && args.root) || process.cwd());
-  const root = roots.controlRoot;
+  const root = selectRelayWriteRoot(roots);
   try {
     const guard = await checkLegacyWriter({
       controlRoot: root,

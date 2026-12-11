@@ -615,7 +615,7 @@ try {
 
     git(wt, 'add', '-A');
     git(wt, '-c', 'user.name=native', '-c', 'user.email=native@example.invalid',
-      'commit', '-qm', 'native worktree sync result');
+      'commit', '--allow-empty', '-qm', 'native worktree sync result');
     mkdirSync(path.join(wt, 'lib'));
     writeFileSync(path.join(wt, 'lib', 'native-helper.js'), 'export const nativeHelper = true;\n');
     git(wt, 'add', 'lib/native-helper.js');
