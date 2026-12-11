@@ -819,6 +819,8 @@ const runFreshOfflineGate = async ({
     });
     return {
       ...preflight,
+      evidencePath: null,
+      evidenceRetained: false,
       execution: {
         exitCode: execution.code,
         signal: execution.signal,
@@ -2705,7 +2707,9 @@ const verifyOfflineGate = async (context, report, preflight) => {
     kind: 'offline-gate',
     payload: {
       accepted,
-      reusedEvidence: true,
+      reusedEvidence: preflight?.execution?.reusedEvidence === true,
+      freshExecution: preflight?.execution?.reusedEvidence === false,
+      evidenceRetained: preflight?.evidenceRetained === true,
       evidencePath: preflight?.evidencePath || null,
       evidenceSha256: preflight?.evidenceSha256 || null,
       sourceHead: preflight?.sourceHead || null,
@@ -5081,6 +5085,65 @@ const selfTestPreflight = async (parsed) => {
     assert.equal(freshGateCalls, 1);
     assert.equal(freshGateFailure.status, 'blocked');
     assert.equal(freshGateFailure.code, 'offline_gate_execution_failed');
+
+    let freshReportGateCalls = 0;
+    const freshReportPreflight = await runFreshOfflineGate({
+      repoRoot,
+      sourceRoots: [repoRoot],
+      env: {},
+      runner: async ({ evidencePath, gateNonce, repoRoot: evidenceRoot }) => {
+        freshReportGateCalls += 1;
+        const evidence = await buildOfflineGateFixtureForSelfTest(gateNonce, {
+          sourceRoot: evidenceRoot,
+        });
+        await writeFile(
+          evidencePath,
+          `${JSON.stringify(evidence, null, 2)}\n`,
+          { mode: 0o600 },
+        );
+        await chmod(evidencePath, 0o600);
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          stdout: 'simulated fresh gate passed',
+          stderr: '',
+        };
+      },
+    });
+    assert.equal(freshReportGateCalls, 1);
+    assert.equal(freshReportPreflight.status, 'verified');
+    assert.equal(freshReportPreflight.evidencePath, null);
+    assert.equal(freshReportPreflight.evidenceRetained, false);
+    const offlineReportRoot = path.join(root, 'offline-report');
+    const offlineEvidenceRoot = path.join(offlineReportRoot, 'evidence');
+    await mkdir(offlineEvidenceRoot, { recursive: true });
+    const offlineReport = createReport({
+      models: parsed.models,
+      offlineAccepted: false,
+    });
+    const offlineAccepted = await verifyOfflineGate(
+      {
+        args: { sourceRoots: [repoRoot] },
+        sessionRoot: offlineReportRoot,
+        evidenceRoot: offlineEvidenceRoot,
+      },
+      offlineReport,
+      freshReportPreflight,
+    );
+    assert.equal(offlineAccepted, true);
+    const offlineEvidenceEntry = offlineReport.evidenceIndex.find(
+      ({ kind }) => kind === 'offline-gate',
+    );
+    const offlineEvidenceRecord = JSON.parse(await readFile(
+      path.join(offlineReportRoot, offlineEvidenceEntry.path),
+      'utf8',
+    ));
+    assert.equal(offlineEvidenceRecord.reusedEvidence, false);
+    assert.equal(offlineEvidenceRecord.freshExecution, true);
+    assert.equal(offlineEvidenceRecord.evidencePath, null);
+    assert.equal(offlineEvidenceRecord.evidenceRetained, false);
+    assert.match(offlineEvidenceRecord.evidenceSha256, /^[a-f0-9]{64}$/);
 
     let manualGateRunnerCalls = 0;
     const invalidEvidence = await realAcceptance({
