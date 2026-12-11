@@ -9,7 +9,6 @@
 //   C6 relay_restructure 干跑在本次改动后仍正常(轻量回归)
 // 只使用 node: 内置依赖;全部在 mktemp 目录内运行,不触碰仓库工作区与 .tmp/。
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
-import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -50,19 +49,11 @@ const toolText = (name) => JSON.stringify(toolOf(name) || {});
 try {
   console.log('\n== T088: 旧工具的公开输入契约 ==');
   {
-    // 从合入协作前的 main@6e39dfc 提取，仅允许新增 relay_collab。
-    const legacyTools = TOOLS.filter(({ name }) => name !== 'relay_collab')
-      .map(({ name, inputSchema }) => ({ name, inputSchema }));
-    const baseline = [
-      'relay_init', 'relay_onboard', 'relay_sync', 'relay_session_start',
-      'relay_session_end', 'relay_verify', 'relay_restructure', 'relay_claim',
-      'relay_worktree_cleanup', 'relay_archive_log', 'relay_rescue', 'relay_recall',
-      'relay_get', 'relay_doctor', 'relay_rules',
-    ];
-    const digest = createHash('sha256').update(JSON.stringify(legacyTools)).digest('hex');
-    ok(JSON.stringify(legacyTools.map(({ name }) => name)) === JSON.stringify(baseline), 'T088: 原 15 项工具保持可发现');
-    ok(digest === '2fb7aa3d0f4f0b4efeb84bd7b348cffdb49cf3ccbd5b40736910d06016f40c06',
-      'T088: 原 15 项工具的输入 schema 与 main 基线一致', digest);
+    const { tools: baseline } = JSON.parse(read(path.join(RELAY, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json')));
+    ok(JSON.stringify(TOOLS.slice(0, baseline.length)) === JSON.stringify(baseline),
+      'T088: 原 15 项工具的公开定义与基线一致');
+    ok(TOOLS.length === baseline.length + 1 && TOOLS.at(-1)?.name === 'relay_collab',
+      'T088: relay_collab 只追加一次');
   }
 
   console.log('\n== C1: relay_onboard 保留既有 manifest 配置(P2-06)==');

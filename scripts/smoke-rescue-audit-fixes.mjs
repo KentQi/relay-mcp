@@ -348,13 +348,15 @@ await fixture('legacy-binding-dry-run', async ({ repo, source, rescue, cardDir }
   ];
   for (const [action, args] of confirmCases) {
     const viaDispatch = await dispatch('relay_rescue', { root: repo, ...args });
-    ok(viaDispatch.isError && /被协作绑定阻止/.test(content(viaDispatch)),
+    ok(viaDispatch.isError && /active collaboration run run-t088 owns T900/.test(content(viaDispatch)),
       `legacy binding: dispatch 对 ${action} confirm 维持写守卫`, content(viaDispatch));
 
     const direct = await rescue(args);
     ok(direct.isError && /active collaboration run|legacy rescue_.* writes are blocked/.test(content(direct)),
       `legacy binding: rescue 引擎对 ${action} confirm 维持写前复核`, content(direct));
   }
+  ok(readFileSync(statePath, 'utf8') === stateBefore && readdirSync(dir).sort().join('\n') === entriesBefore,
+    'legacy binding: 被拒绝的 confirm 不写 state 或接力单目录');
 });
 
 await fixture('legacy-binding-export', async ({ repo, source, rescue, cardDir }) => {

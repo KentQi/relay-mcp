@@ -82,6 +82,14 @@ try {
 
     const own = await dispatch('relay_claim', { root, task: 'T003', model: 'bound-model' });
     ok(own.isError && /run-dispatch-scope/.test(resultText(own)), 'F-31: bound task remains protected', resultText(own));
+    const boundExit = await dispatch('relay_session_end', {
+      root: executionRoot,
+      done_task: 'T003',
+      model: 'bound-model',
+      summary: 'Bound task must stay active',
+    });
+    ok(boundExit.isError && /run-dispatch-scope/.test(resultText(boundExit)),
+      'F-31: bound task cannot complete through legacy dispatch', resultText(boundExit));
     const other = await dispatch('relay_claim', { root, task: 'T004', model: 'other-model' });
     ok(!other.isError, 'F-31: an unrelated task can still be claimed through dispatch', resultText(other));
     if (!other.isError) {
