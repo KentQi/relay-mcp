@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { expandScript } from './fixtures/npm-script-chain.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKFLOW_DIR = path.join(ROOT, '.github', 'workflows');
@@ -60,17 +61,6 @@ const ORIGINAL_TEST_COMMANDS = [
 ];
 
 const read = (file) => readFileSync(file, 'utf8');
-
-const expandScript = (scripts, name, stack = []) => {
-  assert.ok(scripts[name], `missing package script: ${name}`);
-  assert.ok(!stack.includes(name), `recursive package script: ${[...stack, name].join(' -> ')}`);
-  return scripts[name].split(' && ').flatMap((part) => {
-    const invocation = /^npm run ([\w:-]+)$/.exec(part.trim());
-    return invocation === null
-      ? [part.trim()]
-      : expandScript(scripts, invocation[1], [...stack, name]);
-  });
-};
 
 const jobBlock = (workflow, name) => {
   const lines = workflow.split(/\r?\n/);

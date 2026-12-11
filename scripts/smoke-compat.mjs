@@ -14,6 +14,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { dispatch, TOOLS, RESOURCES } from '../src/contract.mjs';
+import { expandScript } from './fixtures/npm-script-chain.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tmpDirs = [];
@@ -240,7 +241,7 @@ try {
       ok(!/TODO|进行中|下周|待办:/.test(t), `C4: ${label} 无 R4 时变词`);
     }
     const pkg = JSON.parse(read(path.join(RELAY, 'package.json')));
-    ok(typeof pkg.scripts?.test === 'string' && pkg.scripts.test.includes('smoke-compat.mjs'), 'C4: package.json test 链包含 smoke-compat');
+    ok(expandScript(pkg.scripts, 'test').includes('node scripts/smoke-compat.mjs'), 'C4: package.json test 链包含 smoke-compat');
   }
 
   console.log('\n== C5: 无既有 manifest 的 onboard 保持旧项目 worktree 缺省关闭 ==');
