@@ -16,11 +16,11 @@ jobs:
     name: relay-workflow-hygiene
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - name: Check whitespace and conflict markers
@@ -29,8 +29,6 @@ jobs:
           base="$(git merge-base origin/main HEAD)"
           git diff --check "$base...HEAD"
           git diff-tree --check --root -r HEAD
-      - name: CI workflow contract
-        run: node --test scripts/smoke-ci-workflow.mjs
 
   core:
     name: relay-core-${{ matrix.os }}-${{ matrix.arch }}-node${{ matrix.node }}
@@ -45,11 +43,11 @@ jobs:
           - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15, tier: informational}
           - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025, tier: informational}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node }}
       - name: Assert actual runner platform, architecture, and Node version
@@ -82,11 +80,11 @@ jobs:
           - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15, tier: informational}
           - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025, tier: informational}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node }}
       - name: Assert actual runner platform, architecture, and Node version
@@ -110,11 +108,11 @@ jobs:
           - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15, tier: informational}
           - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025, tier: informational}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node }}
       - name: Assert actual runner platform, architecture, and Node version
@@ -130,11 +128,11 @@ jobs:
     name: relay-collab-gate-self-test
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - name: Assert actual runner platform, architecture, and Node version
@@ -143,6 +141,8 @@ jobs:
           EXPECTED_ARCH: x64
           EXPECTED_NODE_MAJOR: 24
         run: node .github/workflows/assert-runner.mjs
+      - name: CI workflow contract
+        run: node --test scripts/smoke-ci-workflow.mjs
       - name: Collaboration gate self-test
         run: node --test scripts/smoke-collab-gate.mjs
       - name: End-to-end acceptance startup self-test

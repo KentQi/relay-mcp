@@ -139,7 +139,6 @@ test('npm test composes test:core and keeps the 42-command suite complete', () =
 test('standard CI uses explicit per-OS matrix rows without CI_RUNNER', () => {
   const ci = read(CI_PATH);
   const core = jobBlock(ci, 'core');
-  const hygiene = jobBlock(ci, 'workflow-hygiene');
 
   assert.match(ci, /^on:\r?\n  push:/m);
   assert.match(ci, /^  pull_request:/m);
@@ -147,9 +146,6 @@ test('standard CI uses explicit per-OS matrix rows without CI_RUNNER', () => {
   assert.doesNotMatch(ci, /CI_RUNNER|vars\.CI_RUNNER/);
   assert.doesNotMatch(ci, /continue-on-error/);
   assert.doesNotMatch(ci, /^    paths:/m);
-  assert.match(hygiene, /run: node --test scripts\/smoke-ci-workflow\.mjs/);
-  assert.equal((ci.match(/- uses: actions\/checkout@v4/g) || []).length, 5);
-  assert.equal((ci.match(/persist-credentials: false/g) || []).length, 5);
 
   assert.match(core, /name: relay-core-\$\{\{ matrix\.os \}\}-\$\{\{ matrix\.arch \}\}-node\$\{\{ matrix\.node \}\}/);
   assert.match(core, /runs-on: \$\{\{ matrix\.runner \}\}/);
@@ -168,6 +164,21 @@ test('standard CI uses explicit per-OS matrix rows without CI_RUNNER', () => {
   assert.match(core, /run: npm run test:core/);
   assert.match(core, /if: runner\.os == 'Windows'/);
   assert.match(core, /run: node --test scripts\/smoke-windows-core-feasibility\.mjs/);
+  assert.ok(existsSync(path.join(ROOT, 'scripts', 'smoke-windows-core-feasibility.mjs')));
+});
+
+test('workflow actions are pinned and each checkout uses full history without credentials', () => {
+  for (const [file, count] of [[CI_PATH, 5], [MAINTENANCE_PATH, 1]]) {
+    const workflow = read(file);
+    const steps = [...workflow.matchAll(/^ {6}- uses: ([^\s]+)[^\r\n]*((?:\r?\n {8,}[^\r\n]+)*)/gm)];
+    assert.equal(steps.length, count * 2);
+    for (const [, action, options] of steps) {
+      assert.match(action, /^actions\/(checkout|setup-node)@[a-f0-9]{40}$/);
+      if (!action.startsWith('actions/checkout@')) continue;
+      assert.match(options, /^ {10}fetch-depth: 0\r?$/m);
+      assert.match(options, /^ {10}persist-credentials: false\r?$/m);
+    }
+  }
 });
 
 test('CI exposes independent gate, protocol, and fence checks', () => {
@@ -177,6 +188,7 @@ test('CI exposes independent gate, protocol, and fence checks', () => {
   const fence = jobBlock(ci, 'collab-fence');
 
   assert.match(gate, /name: relay-collab-gate-self-test/);
+  assert.match(gate, /run: node --test scripts\/smoke-ci-workflow\.mjs/);
   assert.match(gate, /run: node --test scripts\/smoke-collab-gate\.mjs/);
   assert.match(gate, /run: node scripts\/e2e-collab\.mjs --self-test/);
 
