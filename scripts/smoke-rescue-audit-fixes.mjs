@@ -11,6 +11,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 
 const { classifyFromSignals, relayRescue } = await import(path.join(root, 'src/engines/rescue.mjs'));
+const { dispatch } = await import(path.join(root, 'src/contract.mjs'));
 const { parseWithFieldMap, resolveAllProfiles } = await import(path.join(root, 'src/engines/rescue-profiles.mjs'));
 const {
   resolveReceiverProfiles, validateCardWithReceiver, buildReceiverInvocation,
@@ -147,6 +148,33 @@ const fixture = async (name, test) => {
 };
 const takeoverArgs = (dir) => ({ action: 'takeover', id: path.basename(dir), model: 'audit-model', confirm: true, acceptance: 'test:scripts/audit.test.mjs' });
 const receiver = { id: 'fixture', versions: ['1.0'], command: process.execPath, args: ['-e', '0', '{{cardPath}}'] };
+const installActiveBinding = (repo, task = 'T900') => {
+  const executionRoot = path.join(repo, '.relay', 'worktrees', task);
+  mkdirSync(executionRoot, { recursive: true });
+  const bindingsPath = path.join(repo, '.relay', 'collab', 'bindings.json');
+  mkdirSync(path.dirname(bindingsPath), { recursive: true });
+  writeJson(bindingsPath, {
+    version: 1,
+    bindings: [{
+      version: 1,
+      bindingId: 'binding-t088',
+      runId: 'run-t088',
+      mode: 'worktree',
+      controlRoot: repo,
+      initiatorId: 'initiator-t088',
+      status: 'active',
+      task,
+      executionRoot,
+      executionBranch: `relay/${task}`,
+      baseSha: 'a'.repeat(40),
+      claimGeneration: `claim:${'b'.repeat(64)}`,
+      createdAt: '2026-12-11T00:00:00.000Z',
+      settledAt: null,
+      settleReason: null,
+    }],
+  });
+  return executionRoot;
+};
 
 await fixture('reanchor', async ({ repo, rescue, configure, capture }) => {
   configure({ receivers: [receiver] });
@@ -263,6 +291,73 @@ await fixture('large-deletion', async ({ repo, capture }) => {
     'I-7:大体积删除与小文件修改共同进入快照', state.snapshotNote);
   ok(/D\s+replaced\/child\.txt/.test(changes) && /A\s+replaced(?:\n|$)/.test(changes),
     'I-7:目录替换为普通文件时仍保留全部变更', state.snapshotNote);
+});
+
+await fixture('legacy-binding-dry-run', async ({ repo, source, rescue, cardDir }) => {
+  const captured = await rescue({
+    action: 'capture', source, id: 'audit', task: 'T900', confirm: true,
+  });
+  if (captured.isError) throw new Error(content(captured));
+  const dir = cardDir();
+  const id = path.basename(dir);
+  const taken = await rescue(takeoverArgs(dir));
+  if (taken.isError) throw new Error(content(taken));
+  installActiveBinding(repo, 'T900');
+
+  const statePath = path.join(dir, 'state.json');
+  const stateBefore = readFileSync(statePath, 'utf8');
+  const entriesBefore = readdirSync(dir).sort().join('\n');
+  const dryCases = [
+    ['capture', { action: 'capture', source, id: 'audit' }],
+    ['checkpoint', { action: 'checkpoint', source, id: 'audit' }],
+    ['takeover', { action: 'takeover', id, model: 'audit-model', acceptance: 'test:scripts/audit.test.mjs' }],
+    ['report', { action: 'report', id, model: 'audit-model', summary: 'dry-run report' }],
+    ['drop', { action: 'drop', id }],
+  ];
+  for (const [action, args] of dryCases) {
+    const viaDispatch = await dispatch('relay_rescue', { root: repo, ...args });
+    ok(!/active collaboration run|legacy .* writes are blocked|被协作绑定阻止/.test(content(viaDispatch))
+      && /dry-run/.test(content(viaDispatch)),
+    `legacy binding: dispatch 对 ${action} dry-run 不触发写守卫`, content(viaDispatch));
+
+    const direct = await rescue(args);
+    ok(!/active collaboration run|legacy .* writes are blocked/.test(content(direct))
+      && /dry-run/.test(content(direct)),
+    `legacy binding: rescue 引擎对 ${action} 在 confirm 校验后返回 dry-run`, content(direct));
+  }
+  ok(readFileSync(statePath, 'utf8') === stateBefore && readdirSync(dir).sort().join('\n') === entriesBefore,
+    'legacy binding: rescue dry-run 不写 state 或新增接力单文件');
+
+  const restructureDry = await dispatch('relay_restructure', { root: repo });
+  ok(!/active collaboration run|legacy .* writes are blocked|被协作绑定阻止/.test(content(restructureDry))
+    && /干跑/.test(content(restructureDry)),
+  'legacy binding: relay_restructure dry-run 不受写守卫误伤', content(restructureDry));
+  const restructureConfirm = await dispatch('relay_restructure', { root: repo, confirm: true });
+  ok(/active collaboration run|legacy .* writes are blocked|被协作绑定阻止/.test(content(restructureConfirm)),
+    'legacy binding: relay_restructure confirm 仍被写守卫拒绝', content(restructureConfirm));
+
+  const scan = await dispatch('relay_rescue', { root: repo, action: 'scan' });
+  const show = await dispatch('relay_rescue', { root: repo, action: 'show', id });
+  ok(!scan.isError && !show.isError
+    && !/active collaboration run|legacy .* writes are blocked|被协作绑定阻止/.test(content(scan) + content(show)),
+  'legacy binding: scan/show 只读动作保持可用', content(scan).slice(0, 300) + content(show).slice(0, 300));
+
+  const confirmCases = [
+    ['capture', { action: 'capture', source, id: 'audit', confirm: true }],
+    ['checkpoint', { action: 'checkpoint', source, id: 'audit', confirm: true }],
+    ['takeover', { ...takeoverArgs(dir) }],
+    ['report', { action: 'report', id, model: 'audit-model', summary: 'confirmed report', confirm: true }],
+    ['drop', { action: 'drop', id, confirm: true }],
+  ];
+  for (const [action, args] of confirmCases) {
+    const viaDispatch = await dispatch('relay_rescue', { root: repo, ...args });
+    ok(viaDispatch.isError && /被协作绑定阻止/.test(content(viaDispatch)),
+      `legacy binding: dispatch 对 ${action} confirm 维持写守卫`, content(viaDispatch));
+
+    const direct = await rescue(args);
+    ok(direct.isError && /active collaboration run|legacy rescue_.* writes are blocked/.test(content(direct)),
+      `legacy binding: rescue 引擎对 ${action} confirm 维持写前复核`, content(direct));
+  }
 });
 
 await fixture('sqlite', async ({ temp }) => {
