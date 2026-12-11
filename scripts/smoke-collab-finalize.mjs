@@ -125,6 +125,14 @@ const constraintsFor = (participants = []) => ({
   acceptance: 'fixture acceptance',
 });
 
+const fixtureParticipant = (participantId = 'worker') => ({
+  participantId,
+  adapterId: 'synthetic',
+  role: 'worker',
+  name: participantId,
+  writeScope: [],
+});
+
 const initializeRun = async ({
   store,
   controlRoot,
@@ -659,6 +667,214 @@ test('publish_start_rejects_a_cancelling_run_before_session_effects', async () =
   assert.equal(result.ok, false, JSON.stringify(result));
   assert.equal(result.code, 'run_cancelled', JSON.stringify(result));
   assert.equal(publishCalls, 0);
+});
+
+test('planning_is_rejected_once_finalize_is_publishing_without_breaking_replay', async () => {
+  const participant = fixtureParticipant();
+  const fixture = await setupResultRun('publish-plan-race', {
+    participants: [participant],
+  });
+  const scheduler = new CollabScheduler({
+    store: fixture.store,
+    adapters: {},
+  });
+  const replayRequest = {
+    root: fixture.controlRoot,
+    action: 'plan',
+    runId: fixture.runId,
+    expectedPlanRevision: 1,
+    participants: [participant],
+    nodes: [],
+    requestId: 'plan-before-finalize',
+  };
+  const before = await scheduler.plan(replayRequest);
+  assert.equal(before.status, 'completed', JSON.stringify(before));
+  assert.equal(before.details.planRevision, 2);
+
+  let replayed;
+  let blocked;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => {
+      const publishing = await fixture.store.recover(fixture.runId);
+      assert.equal(publishing.state.finalize.status, 'publishing');
+      replayed = await scheduler.plan(replayRequest);
+      blocked = await scheduler.plan({
+        root: fixture.controlRoot,
+        action: 'plan',
+        runId: fixture.runId,
+        expectedPlanRevision: publishing.state.run.planRevision,
+        participants: [participant],
+        nodes: [],
+        requestId: 'plan-during-finalize',
+      });
+      return fakePublishResult(args, internal);
+    },
+  });
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest: fixture.finalizeRequest,
+    evidenceDigest: fixture.evidenceDigest,
+    resultRefs: [{ digest: sha256('publishing plan race result') }],
+  });
+
+  const result = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: fixture.evidenceDigest,
+    ...fixture.finalizeRequest,
+  });
+  assert.deepEqual(replayed, before);
+  assert.equal(blocked.status, 'rejected', JSON.stringify(blocked));
+  assert.equal(blocked.code, 'finalize_in_progress', JSON.stringify(blocked));
+  assert.equal(result.ok, true, JSON.stringify(result));
+
+  const recovered = await fixture.store.recover(fixture.runId);
+  assert.equal(recovered.state.run.planRevision, 2);
+  assert.equal(recovered.state.run.currentCandidateId, 'candidate-1');
+  assert.equal(recovered.state.confirmation.candidateId, 'candidate-1');
+  assert.equal(recovered.state.confirmation.planRevision, 2);
+  assert.equal(recovered.state.finalize.status, 'completed');
+  assert.equal(recovered.state.run.status, 'completed');
+});
+
+const completionCasMutations = {
+  currentCandidateId: (state) => {
+    state.run.currentCandidateId = 'candidate-other';
+  },
+  candidatePlanRevision: (state) => {
+    state.run.planRevision += 1;
+  },
+  candidateScopeDigest: (state) => {
+    state.run.candidates.find(
+      (candidate) => candidate.candidateId === 'candidate-1',
+    ).scopeDigest = sha256('mutated candidate scope');
+  },
+  candidateApprovalDigest: (state) => {
+    state.run.candidates.find(
+      (candidate) => candidate.candidateId === 'candidate-1',
+    ).approvalDigest = sha256('mutated candidate approval');
+  },
+  confirmation: (state) => {
+    state.confirmation.candidateId = 'candidate-other';
+  },
+  publishIntent: (state) => {
+    state.finalize.publishIntent.candidateId = 'candidate-other';
+  },
+};
+
+test('record_published_cas_rejects_changes_after_precommit', async (t) => {
+  for (const [name, mutate] of Object.entries(completionCasMutations)) {
+    await t.test(name, async () => {
+      const participant = fixtureParticipant();
+      const fixture = await setupResultRun(`record-published-cas-${name}`, {
+        participants: [participant],
+      });
+      const finalizer = new CollabFinalizer({
+        controlRoot: fixture.controlRoot,
+        store: fixture.store,
+        sessionEnd: async (args, internal) => {
+          await internal.finalize.precommitCheck();
+          await fixture.store.transact(fixture.runId, {}, (state) => {
+            mutate(state);
+            return { state, events: [{ type: 'fixture_completion_cas_change' }] };
+          });
+          return fakePublishResult(args, internal);
+        },
+      });
+      await freezeAndConfirm({
+        finalizer,
+        store: fixture.store,
+        controlRoot: fixture.controlRoot,
+        runId: fixture.runId,
+        finalizeRequest: fixture.finalizeRequest,
+        evidenceDigest: fixture.evidenceDigest,
+        resultRefs: [{ digest: sha256(`recorded published ${name}`) }],
+      });
+
+      const result = await finalizer.finalize({
+        runId: fixture.runId,
+        candidateId: 'candidate-1',
+        evidenceDigest: fixture.evidenceDigest,
+        ...fixture.finalizeRequest,
+      });
+      assert.equal(result.ok, false, JSON.stringify(result));
+      assert.equal(result.status, 'paused', JSON.stringify(result));
+      assert.equal(result.code, 'candidate_changed', JSON.stringify(result));
+
+      const recovered = await fixture.store.recover(fixture.runId);
+      assert.notEqual(recovered.state.finalize.status, 'completed');
+      assert.notEqual(recovered.state.finalize.status, 'published');
+      assert.equal(recovered.state.finalize.published, null);
+      assert.equal(recovered.state.run.status, 'active');
+      assert.equal(recovered.state.confirmation, null);
+    });
+  }
+});
+
+test('complete_cas_rejects_changes_after_publish_evidence', async (t) => {
+  for (const [name, mutate] of Object.entries(completionCasMutations)) {
+    await t.test(name, async () => {
+      const participant = fixtureParticipant();
+      const fixture = await setupResultRun(`complete-cas-${name}`, {
+        participants: [participant],
+      });
+      const finalizer = new CollabFinalizer({
+        controlRoot: fixture.controlRoot,
+        store: fixture.store,
+        sessionEnd: async (args, internal) => {
+          await internal.finalize.precommitCheck();
+          return fakePublishResult(args, internal);
+        },
+      });
+      await freezeAndConfirm({
+        finalizer,
+        store: fixture.store,
+        controlRoot: fixture.controlRoot,
+        runId: fixture.runId,
+        finalizeRequest: fixture.finalizeRequest,
+        evidenceDigest: fixture.evidenceDigest,
+        resultRefs: [{ digest: sha256(`completion ${name}`) }],
+      });
+
+      const originalTransact = fixture.store.transact.bind(fixture.store);
+      let observedPublished = false;
+      let injected = false;
+      fixture.store.transact = async (runId, options, updater) => {
+        const value = await originalTransact(runId, options, updater);
+        if (!injected && value?.finalize?.status === 'published') {
+          observedPublished = true;
+          injected = true;
+          await originalTransact(runId, {}, (state) => {
+            mutate(state);
+            return { state, events: [{ type: 'fixture_complete_cas_change' }] };
+          });
+        }
+        return value;
+      };
+
+      const result = await finalizer.finalize({
+        runId: fixture.runId,
+        candidateId: 'candidate-1',
+        evidenceDigest: fixture.evidenceDigest,
+        ...fixture.finalizeRequest,
+      });
+      assert.equal(observedPublished, true);
+      assert.equal(injected, true);
+      assert.equal(result.ok, false, JSON.stringify(result));
+      assert.equal(result.status, 'paused', JSON.stringify(result));
+      assert.equal(result.code, 'candidate_changed', JSON.stringify(result));
+
+      const recovered = await fixture.store.recover(fixture.runId);
+      assert.notEqual(recovered.state.finalize.status, 'completed');
+      assert.equal(recovered.state.run.status, 'active');
+      assert.equal(recovered.state.confirmation, null);
+    });
+  }
 });
 
 test('coordinator_propagates_finalize_cancel_effect_unknown', async () => {

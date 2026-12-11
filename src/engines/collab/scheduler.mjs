@@ -555,6 +555,18 @@ export class CollabScheduler {
       { idempotencyKey, requestDigest: requestDigest(normalized) },
       (state) => {
         const run = state.run;
+        if (['publishing', 'published'].includes(state.finalize?.status)) {
+          return {
+            state,
+            events: [],
+            receipt: rejected(
+              'plan',
+              'finalize_in_progress',
+              'the plan cannot change while finalization is publishing or published',
+              normalized.requestId,
+            ),
+          };
+        }
         if (run.planRevision !== normalized.expectedPlanRevision) {
           return {
             state,

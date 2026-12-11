@@ -98,6 +98,76 @@ const candidateOf = (run, candidateId) =>
   (run.candidates || []).find((candidate) => candidate.candidateId === candidateId)
   || null;
 
+const assertCompletionAuthorization = (state, runId, finalizeId) => {
+  const { run } = state;
+  const operation = state.finalize;
+  if (!operation || operation.finalizeId !== finalizeId) {
+    fail('finalize_conflict', 'finalization operation no longer matches the durable intent');
+  }
+  const candidate = candidateOf(run, operation.candidateId);
+  const confirmation = state.confirmation;
+  const publishIntent = operation.publishIntent;
+  const authorization = publishIntent?.authorization;
+  if (
+    !candidate
+    || run.currentCandidateId !== candidate.candidateId
+    || candidate.status !== 'confirmed'
+    || candidate.planRevision !== run.planRevision
+    || candidate.evidenceDigest !== operation.evidenceDigest
+    || !DIGEST_RE.test(String(candidate.scopeDigest || ''))
+    || candidate.scopeDigest !== approvedScopeDigestFor(run)
+    || !DIGEST_RE.test(String(candidate.approvalDigest || ''))
+    || candidate.approvalDigest !== candidateApprovalDigestFor(runId, candidate)
+  ) {
+    fail(
+      'candidate_changed',
+      'current candidate changed after finalization authorization',
+    );
+  }
+  if (
+    !confirmation
+    || confirmation.candidateId !== candidate.candidateId
+    || confirmation.evidenceDigest !== candidate.evidenceDigest
+    || confirmation.decision !== 'accept'
+    || confirmation.planRevision !== run.planRevision
+    || confirmation.scopeDigest !== candidate.scopeDigest
+    || confirmation.approvalDigest !== candidate.approvalDigest
+  ) {
+    fail(
+      'candidate_changed',
+      'initiator confirmation no longer matches the current candidate and plan',
+    );
+  }
+  if (
+    !publishIntent
+    || publishIntent.candidateId !== candidate.candidateId
+    || publishIntent.mode !== run.mode
+    || publishIntent.task !== (run.task || null)
+    || !authorization
+    || authorization.runId !== runId
+    || authorization.finalizeId !== finalizeId
+    || authorization.candidateId !== candidate.candidateId
+    || authorization.mode !== run.mode
+    || authorization.task !== (run.task || null)
+    || authorization.scopeDigest !== candidate.scopeDigest
+    || authorization.approvalDigest !== candidate.approvalDigest
+    || publishIntent.authorizationDigest !== digestOf(authorization)
+    || publishIntent.marker !== publicationMarkerFor({
+      runId,
+      finalizeId,
+      candidateId: candidate.candidateId,
+      approvalDigest: candidate.approvalDigest,
+      scopeDigest: candidate.scopeDigest,
+    })
+  ) {
+    fail(
+      'candidate_changed',
+      'durable finalize publish intent no longer matches the candidate and confirmation',
+    );
+  }
+  return { candidate, confirmation, publishIntent };
+};
+
 const acceptedResultForNode = (run, nodeId, nodeRevision = null) =>
   (run.results || [])
     .filter((result) => (
@@ -1486,6 +1556,23 @@ export class CollabFinalizer {
       if (!operation || operation.finalizeId !== finalizeId) {
         fail('finalize_conflict', 'publish evidence does not match finalize intent');
       }
+      if (
+        operation.status === 'cancelled'
+        || state.cancelled
+        || state.cancelling
+        || ['cancelled', 'cancelling'].includes(state.run.status)
+      ) {
+        fail('run_cancelled', 'finalize was cancelled before publish evidence was recorded');
+      }
+      if (!['publishing', 'published'].includes(operation.status)) {
+        fail('finalize_conflict', 'publish evidence requires a publishing finalize intent');
+      }
+      assertCompletionAuthorization(state, runId, finalizeId);
+      if (operation.status === 'published') {
+        operation.published = clone(evidence);
+        operation.publishedAt = new Date(this.now()).toISOString();
+        return { state, events: [] };
+      }
       operation.status = 'published';
       operation.published = clone(evidence);
       operation.publishedAt = new Date(this.now()).toISOString();
@@ -1498,50 +1585,68 @@ export class CollabFinalizer {
 
   async #complete(runId, finalizeId, requestId, evidence) {
     const idempotencyKey = `finalize:${runId}:${finalizeId}`;
-    return this.store.transact(
-      runId,
-      {
-        idempotencyKey,
-        requestDigest: digestOf({
-          runId,
-          finalizeId,
-          evidence,
-        }),
-      },
-      (state) => {
-        const operation = state.finalize;
-        if (!operation || operation.finalizeId !== finalizeId) {
-          fail('finalize_conflict', 'completion does not match finalize intent');
-        }
-        if (operation.status === 'cancelled') {
-          fail('run_cancelled', 'finalize was cancelled before completion');
-        }
-        const completion = receipt({
-          status: COLLAB_STATUSES.COMPLETED,
-          requestId,
-          details: {
+    try {
+      return await this.store.transact(
+        runId,
+        {
+          idempotencyKey,
+          requestDigest: digestOf({
             runId,
             finalizeId,
-            candidateId: operation.candidateId,
-            mode: operation.mode,
-            task: operation.task,
-            published: clone(evidence),
-          },
-        });
-        operation.status = 'completed';
-        operation.completedAt = new Date(this.now()).toISOString();
-        operation.receipt = clone(completion);
-        state.run.status = 'completed';
-        state.run.blocked = null;
-        state.cancelled = false;
-        state.cancelling = false;
-        return {
-          state,
-          events: [{ type: 'finalize_completed', finalizeId }],
-          receipt: completion,
-        };
-      },
-    );
+            evidence,
+          }),
+        },
+        (state) => {
+          const operation = state.finalize;
+          if (!operation || operation.finalizeId !== finalizeId) {
+            fail('finalize_conflict', 'completion does not match finalize intent');
+          }
+          if (operation.status === 'cancelled') {
+            fail('run_cancelled', 'finalize was cancelled before completion');
+          }
+          if (operation.status !== 'published') {
+            fail('finalize_conflict', 'completion requires durable publish evidence');
+          }
+          assertCompletionAuthorization(state, runId, finalizeId);
+          const completion = receipt({
+            status: COLLAB_STATUSES.COMPLETED,
+            requestId,
+            details: {
+              runId,
+              finalizeId,
+              candidateId: operation.candidateId,
+              mode: operation.mode,
+              task: operation.task,
+              published: clone(evidence),
+            },
+          });
+          operation.status = 'completed';
+          operation.completedAt = new Date(this.now()).toISOString();
+          operation.receipt = clone(completion);
+          state.run.status = 'completed';
+          state.run.blocked = null;
+          state.cancelled = false;
+          state.cancelling = false;
+          return {
+            state,
+            events: [{ type: 'finalize_completed', finalizeId }],
+            receipt: completion,
+          };
+        },
+      );
+    } catch (error) {
+      if (!(error instanceof CollabFinalizeError)) throw error;
+      if (error.code === 'candidate_changed') {
+        await this.#invalidateCandidate(runId, error.message).catch(() => {});
+      }
+      return receipt({
+        status: 'paused',
+        code: error.code,
+        message: error.message,
+        requestId,
+        details: error.details || null,
+      });
+    }
   }
 
   async #createCandidateRoot({ runId, finalizeId, binding, candidate }) {
