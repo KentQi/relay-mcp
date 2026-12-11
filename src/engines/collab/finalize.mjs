@@ -146,14 +146,24 @@ const capturedResultsFor = (run, integrationNode, integrationResult) => {
   for (const owner of owners) {
     const { node, result } = owner;
     const { artifactId, artifactDigest, artifactIds, inputSnapshot } = result;
+    const requiresCapturedArtifact = node === integrationNode
+      || (node.writeScope || []).length > 0
+      || artifactId !== undefined
+      || artifactDigest !== undefined
+      || artifactIds !== undefined;
     if (
-      typeof artifactId !== 'string' || !artifactId
-      || !DIGEST_RE.test(String(artifactDigest || ''))
-      || !Array.isArray(artifactIds) || artifactIds.length !== 1 || artifactIds[0] !== artifactId
+      requiresCapturedArtifact && (
+        typeof artifactId !== 'string' || !artifactId
+        || !DIGEST_RE.test(String(artifactDigest || ''))
+        || !Array.isArray(artifactIds) || artifactIds.length !== 1 || artifactIds[0] !== artifactId
+      )
     ) {
       fail('integration_artifact_missing', `accepted result ${result.resultId} has no captured output`);
     }
     const turn = (run.turns || []).find((item) => item.turnId === result.turnId);
+    const turnResultMatches = requiresCapturedArtifact
+      ? turn?.resultId === result.resultId
+      : turn?.resultId === undefined || turn.resultId === result.resultId;
     if (
       node.status !== 'completed'
       || result.runId !== run.runId
@@ -162,7 +172,7 @@ const capturedResultsFor = (run, integrationNode, integrationResult) => {
       || turn.nodeId !== node.nodeId
       || turn.participantId !== node.participantId
       || turn.artifactId !== artifactId
-      || turn.resultId !== result.resultId
+      || !turnResultMatches
       || turn.nodeRevision !== node.nodeRevision
       || !Number.isInteger(turn.attempt) || turn.attempt !== node.attempt || turn.attempt !== result.attempt
       || !Number.isInteger(inputSnapshot?.planRevision)
@@ -1055,7 +1065,7 @@ export class CollabFinalizer {
         }
 
         const artifactIds = captured
-          ? captured.map(({ result: ownerResult }) => ownerResult.artifactId)
+          ? captured.map(({ result: ownerResult }) => ownerResult.artifactId).filter(Boolean)
           : [...new Set(artifactIdsFromResult(result))];
         if (artifactIds.length === 0) {
           fail(
@@ -1131,6 +1141,7 @@ export class CollabFinalizer {
         if (captured) {
           const candidateChanges = await capturedChangesFor({ run, binding, owner: captured[0], artifact: candidateArtifact });
           for (const owner of captured.slice(1)) {
+            if (!owner.result.artifactId) continue;
             const artifact = verifiedArtifacts.find((item) => item.artifactId === owner.result.artifactId);
             const changes = await capturedChangesFor({ run, binding, owner, artifact });
             for (const [file, change] of changes) {

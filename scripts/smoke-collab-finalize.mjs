@@ -1120,15 +1120,16 @@ const capturedWriter = (files, body = {}) => {
   return adapter;
 };
 
-const startCapturedIntegration = async (t, tag, integrationFiles) => {
+const startCapturedIntegration = async (t, tag, integrationFiles, { includeReview = false } = {}) => {
   const fixture = await setupManagedRun(tag, { task: 'T920' });
   const { controlRoot, executionRoot, store, runId } = fixture;
   await enableCoordinatorWriters(controlRoot);
-  const participants = ['worker', 'integrator'].map((participantId) => ({
+  const participantIds = includeReview ? ['worker', 'reviewer', 'integrator'] : ['worker', 'integrator'];
+  const participants = participantIds.map((participantId) => ({
     participantId,
     adapterId: 'synthetic',
-    role: 'worker',
-    writeScope: ['src/**'],
+    role: participantId === 'reviewer' ? 'reviewer' : 'worker',
+    writeScope: participantId === 'reviewer' ? [] : ['src/**'],
   }));
   await store.transact(runId, {}, (state) => {
     state.run.constraints = constraintsFor(participants);
@@ -1141,6 +1142,7 @@ const startCapturedIntegration = async (t, tag, integrationFiles) => {
     store,
     adapters: {
       worker: capturedWriter({ 'src/upstream.txt': 'upstream verified' }),
+      ...(includeReview ? { reviewer: capturedWriter({}, { review: 'approved' }) } : {}),
       integrator: capturedWriter(integrationFiles, {
         integration: true,
         artifactIds: ['artifact-body-claim'],
@@ -1166,16 +1168,26 @@ const startCapturedIntegration = async (t, tag, integrationFiles) => {
     runId,
     expectedPlanRevision: 1,
     participants,
-    nodes: participants.map(({ participantId, writeScope }, index) => ({
-      nodeId: index === 0 ? 'worker-node' : 'integration-node',
-      participantId,
-      role: 'worker',
-      nodeRevision: 1,
-      grantVersion: 1,
-      dependsOn: index === 0 ? [] : ['worker-node'],
-      inputRefs: [],
-      writeScope,
-    })),
+    nodes: participants.map(({ participantId, role, writeScope }) => {
+      const nodeId = participantId === 'worker'
+        ? 'worker-node'
+        : participantId === 'reviewer' ? 'review-node' : 'integration-node';
+      const dependsOn = participantId === 'worker'
+        ? []
+        : participantId === 'reviewer' ? ['worker-node'] : includeReview
+          ? ['worker-node', 'review-node']
+          : ['worker-node'];
+      return {
+        nodeId,
+        participantId,
+        role,
+        nodeRevision: 1,
+        grantVersion: 1,
+        dependsOn,
+        inputRefs: [],
+        writeScope,
+      };
+    }),
     requestId: 'plan-integration-result-chain',
   });
   assert.equal(planned.status, 'completed', JSON.stringify(planned));
@@ -1189,8 +1201,15 @@ const startCapturedIntegration = async (t, tag, integrationFiles) => {
   await coordinator.scheduler.run(runId);
   const { state } = await store.recover(runId);
   const worker = state.run.results.find((result) => result.nodeId === 'worker-node');
+  const review = includeReview
+    ? state.run.results.find((result) => result.nodeId === 'review-node')
+    : null;
   const integration = state.run.results.find((result) => result.nodeId === 'integration-node');
   assert.equal(worker?.status, 'accepted', JSON.stringify(state.run.blocked));
+  if (includeReview) {
+    assert.equal(review?.status, 'accepted', JSON.stringify(state.run.blocked));
+    assert.equal(review.artifactId, undefined);
+  }
   assert.equal(integration?.status, 'accepted', JSON.stringify(state.run.blocked));
 
   const { manager } = await createCollabWorktreeManager({ controlRoot });
@@ -1206,7 +1225,7 @@ const startCapturedIntegration = async (t, tag, integrationFiles) => {
   assert.equal(git(controlRoot, 'rev-parse', 'HEAD'), controlHead);
   assert.equal(readFileSync(path.join(controlRoot, 'TASKS.md'), 'utf8'), tasksBefore);
   assert.equal(readFileSync(path.join(controlRoot, 'LOG.md'), 'utf8'), logBefore);
-  return { ...fixture, coordinator, state, worker, integration };
+  return { ...fixture, coordinator, state, worker, review, integration };
 };
 
 const requiresSandbox = { skip: existsSync('/usr/bin/sandbox-exec') ? false : 'requires macOS sandbox-exec' };
@@ -1265,6 +1284,36 @@ test('accepted_results_and_verified_artifacts_flow_through_confirm_and_finalize'
   const log = readFileSync(path.join(controlRoot, 'LOG.md'), 'utf8');
   assert.doesNotMatch(JSON.stringify(recovered.state.finalize), /attacker|ATTACKER|artifact-body/);
   assert.doesNotMatch(log, /attacker|ATTACKER|artifact-body/);
+});
+
+test('captured integration accepts a read-only review dependency without an artifact', requiresSandbox, async (t) => {
+  const {
+    controlRoot,
+    store,
+    runId,
+    state,
+    worker,
+    integration,
+  } = await startCapturedIntegration(t, 'integration-read-only-review', {
+    'src/upstream.txt': 'upstream verified',
+    'src/integrated.txt': 'integrated result',
+  }, { includeReview: true });
+  const finalizer = new CollabFinalizer({
+    controlRoot,
+    store,
+    sessionEnd: collabSessionEnd,
+  });
+  const frozen = await finalizer.freezeFromRun({
+    runId,
+    nodeId: 'integration-node',
+    resultId: integration.resultId,
+  });
+  assert.equal(frozen.ok, true, JSON.stringify(frozen));
+  assert.equal(state.run.blocked, null);
+  assert.deepEqual(frozen.candidate.artifactDigests.map((item) => item.artifactId).sort(), [
+    worker.artifactId,
+    integration.artifactId,
+  ].sort());
 });
 
 test('captured integration requires the exact upstream change before freezing', requiresSandbox, async (t) => {
