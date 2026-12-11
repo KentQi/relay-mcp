@@ -550,13 +550,14 @@ const loadEngineModule = async (specifier) => {
 const textResult = toolText;
 
 const legacyProtocolWrite = (name, args) => {
-  if (['relay_init', 'relay_onboard', 'relay_sync', 'relay_restructure', 'relay_session_end', 'relay_claim'].includes(name)) {
+  if (['relay_init', 'relay_onboard', 'relay_sync', 'relay_session_end', 'relay_claim'].includes(name)) {
     return name;
   }
+  if (name === 'relay_restructure') return args.confirm === true ? name : null;
   if (name === 'relay_worktree_cleanup') return args.confirm === true ? name : null;
   if (name === 'relay_archive_log') return args.confirm === true ? name : null;
   if (name === 'relay_rescue') {
-    return ['capture', 'checkpoint', 'takeover', 'report', 'drop'].includes(args.action)
+    return args.confirm === true && ['capture', 'checkpoint', 'takeover', 'report', 'drop'].includes(args.action)
       ? name
       : null;
   }

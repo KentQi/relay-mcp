@@ -312,7 +312,7 @@ await fixture('legacy-binding-dry-run', async ({ repo, source, rescue, cardDir }
     ['checkpoint', { action: 'checkpoint', source, id: 'audit' }],
     ['takeover', { action: 'takeover', id, model: 'audit-model', acceptance: 'test:scripts/audit.test.mjs' }],
     ['report', { action: 'report', id, model: 'audit-model', summary: 'dry-run report' }],
-    ['drop', { action: 'drop', id }],
+    ['drop', { action: 'drop', id, model: 'audit-model' }],
   ];
   for (const [action, args] of dryCases) {
     const viaDispatch = await dispatch('relay_rescue', { root: repo, ...args });
@@ -347,7 +347,7 @@ await fixture('legacy-binding-dry-run', async ({ repo, source, rescue, cardDir }
     ['checkpoint', { action: 'checkpoint', source, id: 'audit', confirm: true }],
     ['takeover', { ...takeoverArgs(dir) }],
     ['report', { action: 'report', id, model: 'audit-model', summary: 'confirmed report', confirm: true }],
-    ['drop', { action: 'drop', id, confirm: true }],
+    ['drop', { action: 'drop', id, model: 'audit-model', confirm: true }],
   ];
   for (const [action, args] of confirmCases) {
     const viaDispatch = await dispatch('relay_rescue', { root: repo, ...args });
