@@ -3006,6 +3006,15 @@ test('empty_collab_directory_keeps_legacy_writer_usable', async () => {
       false,
     );
     await rm(runDir, { recursive: true, force: true });
+    await writeFile(runDir, 'not a run directory', 'utf8');
+    const corruptRun = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T900',
+      operation: 'claim',
+    });
+    assert.equal(corruptRun.allowed, false);
+    assert.equal(corruptRun.runId, 'run-active-evidence');
+    await rm(runDir);
     await ensureBindingLedger(root);
 
     const lock = await makeClaimFixture(root, { task: 'T900' });
@@ -3158,6 +3167,7 @@ test('cancel_without_finalize_releases_only_own_binding', async () => {
   let terminatedHandle = null;
   let unknownHandle = null;
   let publishingHandle = null;
+  const startedUnknown = deferred();
   const releaseUnknown = deferred();
   try {
     const {
@@ -3355,6 +3365,7 @@ test('cancel_without_finalize_releases_only_own_binding', async () => {
     const unknownAdapter = createSyntheticAdapter({
       adapterId: 'synthetic-a',
       script: async () => {
+        startedUnknown.resolve();
         await releaseUnknown.promise;
         return { outcome: 'propose', body: { unknown: true } };
       },
@@ -3368,9 +3379,10 @@ test('cancel_without_finalize_releases_only_own_binding', async () => {
         evidence: 'fixture cancellation outcome is unknown',
       };
     };
+    const unknownStore = new CollabStore({ controlRoot: unknownRoot });
     unknownHandle = await startCoordinator({
       controlRoot: unknownRoot,
-      store: new CollabStore({ controlRoot: unknownRoot }),
+      store: unknownStore,
       brokers: [initiatorBroker()],
       adapters: { 'worker-a': unknownAdapter },
       writerInventory: async () => [],
@@ -3410,7 +3422,28 @@ test('cancel_without_finalize_releases_only_own_binding', async () => {
       requestId: 'cancel-unknown-plan',
     });
     assert.equal(unknownPlanned.receipt.status, 'completed', JSON.stringify(unknownPlanned));
-    await sleep(50);
+    await startedUnknown.promise;
+    for (const turnStatus of ['capturing', 'cancelling']) {
+      await unknownStore.transact(unknownRunId, {}, (state) => {
+        state.run.turns[0].status = turnStatus;
+        return { state };
+      });
+      const interrupted = await unknownClient.invoke({
+        root: await realpath(unknownRoot),
+        action: 'cancel',
+        runId: unknownRunId,
+        requestId: `cancel-with-${turnStatus}-turn`,
+      });
+      assert.equal(interrupted.receipt.status, 'effect_unknown', JSON.stringify(interrupted));
+      const bindings = JSON.parse(
+        await readFile(path.join(unknownRoot, '.relay', 'collab', 'bindings.json'), 'utf8'),
+      ).bindings;
+      assert.equal(bindings.find((binding) => binding.runId === unknownRunId)?.status, 'active');
+    }
+    await unknownStore.transact(unknownRunId, {}, (state) => {
+      state.run.turns[0].status = 'active';
+      return { state };
+    });
     const unknownCancel = await unknownClient.invoke({
       root: await realpath(unknownRoot),
       action: 'cancel',
@@ -3481,6 +3514,21 @@ test('cancel_without_finalize_releases_only_own_binding', async () => {
       publishingBindings.find((item) => item.runId === publishingRunId)?.status,
       'active',
     );
+    await publishingStore.transact(publishingRunId, {}, (state) => {
+      Object.assign(state.finalize, { status: 'prepared', mode: 'worktree', task: 'T930' });
+      return { state };
+    });
+    const claimPath = path.join(publishingRoot, '.relay', 'claims', 'T930.lock');
+    const claim = JSON.parse(await readFile(claimPath, 'utf8'));
+    await writeFile(claimPath, `${JSON.stringify({ ...claim, token: 'new-claim-generation' })}\n`);
+    const staleCancel = await publishingClient.invoke({
+      root: await realpath(publishingRoot),
+      action: 'cancel',
+      runId: publishingRunId,
+      requestId: 'cancel-after-claim-changed',
+    });
+    assert.equal(staleCancel.receipt.status, 'effect_unknown', JSON.stringify(staleCancel));
+    assert.equal(staleCancel.receipt.details.binding.code, 'stale_claim_generation');
   } finally {
     releaseUnknown.resolve();
     if (terminatedHandle) await terminatedHandle.close().catch(() => {});

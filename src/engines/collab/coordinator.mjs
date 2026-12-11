@@ -917,16 +917,23 @@ const settleCancelledRunRootBinding = async ({
     state.cancelled !== true
     || state.cancelling === true
     || state.run?.status !== 'cancelled'
-    || state.finalize
+    || (state.finalize && state.finalize.status !== 'cancelled')
     || state.run?.mode !== 'worktree'
   ) {
     return null;
+  }
+  const unfinished = state.run.turns.find((turn) => (
+    ['active', 'waiting', 'effect_unknown', 'permission_required', 'cancelling', 'capturing'].includes(turn.status)
+    || (turn.status === 'cancelled' && !['terminated', 'isolated'].includes(turn.terminationEvidence?.status))
+  ));
+  if (unfinished) {
+    throw new CollabCoordinatorError('cancel_termination_unknown', `turn ${unfinished.turnId} has no terminal evidence`);
   }
   return settleRootBinding({
     controlRoot,
     runId,
     task: state.run.task,
-    reason: 'coordinator cancel completed without finalize',
+    reason: 'coordinator verified cancellation',
     requireCurrentGeneration: true,
   });
 };
@@ -1110,6 +1117,7 @@ const invokeReceipt = async ({
           const finalizedCancel = await finalizer.cancel(canonicalRequest.runId, {
             requestId: canonicalRequest.requestId,
             reason: 'cancel committed by collaboration scheduler',
+            settleBinding: false,
           });
           if (!finalizedCancel.ok) {
             receipt = makeCollabReceipt({

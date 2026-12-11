@@ -2446,6 +2446,7 @@ export class CollabFinalizer {
   async cancel(runId, {
     requestId = null,
     reason = 'cancelled by operator',
+    settleBinding = true,
   } = {}) {
     const recovered = await this.store.recover(runId);
     const operation = recovered.state.finalize;
@@ -2538,7 +2539,7 @@ export class CollabFinalizer {
       }
       throw error;
     }
-    await this.#settleBinding(runId, operation).catch(() => {});
+    if (settleBinding) await this.#settleBinding(runId, operation).catch(() => {});
     return receipt({
       status: COLLAB_STATUSES.COMPLETED,
       requestId,

@@ -2461,19 +2461,19 @@ export class CollabScheduler {
     };
     const validated = validateCollabRequest(normalizedRequest, contextFor(recovered.state, identity));
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
-    const turnsToCancel = run.turns.filter((turn) => (
-      ['active', 'waiting', 'effect_unknown', 'permission_required'].includes(turn.status)
-      && (!nodeId || turn.nodeId === nodeId)
-    ));
     const requested = await this.store.transact(runId, {}, (state) => {
+      const scheduler = ensureSchedulerState(state.run);
       if (!nodeId) {
         state.cancelling = true;
         state.run.status = 'cancelling';
       }
-      const scheduler = ensureSchedulerState(state.run);
-      const requestedTurns = state.run.turns.filter((turn) => (
+      const targetTurns = state.run.turns.filter((turn) => !nodeId || turn.nodeId === nodeId);
+      const unfinished = targetTurns.find((turn) => ['capturing', 'cancelling'].includes(turn.status));
+      if (unfinished) {
+        return { state, result: { unfinished: clone(unfinished) } };
+      }
+      const requestedTurns = targetTurns.filter((turn) => (
         ['active', 'waiting', 'effect_unknown', 'permission_required'].includes(turn.status)
-        && (!nodeId || turn.nodeId === nodeId)
       ));
       for (const turn of requestedTurns) {
         turn.cancelRequestedFromStatus = turn.status;
@@ -2486,11 +2486,18 @@ export class CollabScheduler {
       return {
         state,
         events: [{ type: 'cancel_requested', nodeId }],
-        result: clone(requestedTurns),
+        result: { turns: clone(requestedTurns) },
       };
     });
+    if (requested.unfinished) {
+      return blockedResult({
+        code: 'effect_unknown',
+        message: `turn ${requested.unfinished.turnId} is ${requested.unfinished.status}`,
+        continueCondition: 'wait for capture or reconcile the existing cancellation before retrying',
+      });
+    }
     const evidence = [];
-    for (const turn of requested.length ? requested : turnsToCancel) {
+    for (const turn of requested.turns) {
       const node = nodeOf(run, turn.nodeId);
       const participant = participantOf(run, node.participantId);
       const adapter = this.#adapter(participant);

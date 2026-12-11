@@ -421,11 +421,16 @@ const findDurableRunEvidence = async (root) => {
   const evidence = [];
   for (const entry of entries) {
     if (
-      !entry.isDirectory()
-      || !RUN_ID_RE.test(entry.name)
+      !RUN_ID_RE.test(entry.name)
       || entry.name === '.locks'
       || entry.name === 'artifacts'
     ) {
+      continue;
+    }
+    if (!entry.isDirectory()) {
+      if (entry.name.startsWith('run-')) {
+        evidence.push({ runId: entry.name, invalidRunDirectory: true });
+      }
       continue;
     }
     const runDir = path.join(collabDir, entry.name);
