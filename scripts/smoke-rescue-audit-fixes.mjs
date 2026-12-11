@@ -1,7 +1,7 @@
 // 审计修复回归:适配器契约与临时仓库中的接管、恢复、快照和发现行为。
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
@@ -358,6 +358,44 @@ await fixture('legacy-binding-dry-run', async ({ repo, source, rescue, cardDir }
     ok(direct.isError && /active collaboration run|legacy rescue_.* writes are blocked/.test(content(direct)),
       `legacy binding: rescue 引擎对 ${action} confirm 维持写前复核`, content(direct));
   }
+});
+
+await fixture('legacy-binding-export', async ({ repo, source, rescue, cardDir }) => {
+  const captured = await rescue({
+    action: 'capture', source, id: 'audit', task: 'T900', confirm: true,
+  });
+  if (captured.isError) throw new Error(content(captured));
+  const dir = cardDir();
+  const id = path.basename(dir);
+  installActiveBinding(repo, 'T900');
+
+  const statePath = path.join(dir, 'state.json');
+  const handoffPath = path.join(dir, 'handoff.json');
+  const stateBefore = readFileSync(statePath, 'utf8');
+  const dryDispatch = await dispatch('relay_rescue', { root: repo, action: 'export', id });
+  ok(!/active collaboration run|legacy .* writes are blocked|被协作绑定阻止/.test(content(dryDispatch))
+    && /dry-run/.test(content(dryDispatch)) && !existsSync(handoffPath)
+    && readFileSync(statePath, 'utf8') === stateBefore,
+  'legacy binding: dispatch export dry-run 不被写守卫误伤且零写盘', content(dryDispatch));
+  const dryDirect = await rescue({ action: 'export', id });
+  ok(!/active collaboration run|legacy .* writes are blocked/.test(content(dryDirect))
+    && /dry-run/.test(content(dryDirect)) && !existsSync(handoffPath)
+    && readFileSync(statePath, 'utf8') === stateBefore,
+  'legacy binding: rescue 引擎 export dry-run 在首次写盘前返回', content(dryDirect));
+
+  const confirmDispatch = await dispatch('relay_rescue', {
+    root: repo, action: 'export', id, confirm: true,
+  });
+  ok(confirmDispatch.isError && /被协作绑定阻止/.test(content(confirmDispatch))
+    && !existsSync(handoffPath) && readFileSync(statePath, 'utf8') === stateBefore,
+  'legacy binding: dispatch export confirm 在写 handoff/state 前被拒绝', content(confirmDispatch));
+
+  rmSync(handoffPath, { force: true });
+  writeFileSync(statePath, stateBefore);
+  const confirmDirect = await rescue({ action: 'export', id, confirm: true });
+  ok(confirmDirect.isError && /active collaboration run|legacy .* writes are blocked/.test(content(confirmDirect))
+    && !existsSync(handoffPath) && readFileSync(statePath, 'utf8') === stateBefore,
+  'legacy binding: rescue 引擎 export confirm 在首次写盘前复核并拒绝', content(confirmDirect));
 });
 
 await fixture('sqlite', async ({ temp }) => {
