@@ -168,9 +168,6 @@ const installActiveBinding = (repo, task = 'T900') => {
       executionBranch: `relay/${task}`,
       baseSha: 'a'.repeat(40),
       claimGeneration: `claim:${'b'.repeat(64)}`,
-      createdAt: '2026-12-11T00:00:00.000Z',
-      settledAt: null,
-      settleReason: null,
     }],
   });
   return executionRoot;
