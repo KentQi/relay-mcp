@@ -3079,6 +3079,19 @@ test('legacy_writer_guard_version_has_trusted_producer', async () => {
     assert.notEqual(synced.isError, true, synced.content?.[0]?.text);
     const syncedManifest = JSON.parse(await readFile(manifestPath, 'utf8'));
     assert.equal(syncedManifest.collab?.legacyWriterGuardVersion, 1);
+    const invalidCollab = `${JSON.stringify({ ...syncedManifest, collab: 'legacy-placeholder' }, null, 2)}\n`;
+    await writeFile(manifestPath, invalidCollab);
+    const legacySync = await dispatch('relay_sync', { root });
+    assert.notEqual(legacySync.isError, true, legacySync.content?.[0]?.text);
+    assert.equal(await readFile(manifestPath, 'utf8'), invalidCollab);
+    const { readManifestConfig, writeManifestAtomic } = await load(path.join(ROOT, 'src', 'config.mjs'));
+    const { manifestHash } = await readManifestConfig(root);
+    await writeFile(manifestPath, `${JSON.stringify(syncedManifest, null, 2)}\n`);
+    await assert.rejects(
+      writeManifestAtomic(manifestPath, invalidCollab, { expectedHash: manifestHash }),
+      { name: 'ProtocolConflictError' },
+    );
+    assert.deepEqual(JSON.parse(await readFile(manifestPath, 'utf8')), syncedManifest);
     await assert.rejects(
       stat(path.join(root, '.relay', 'collab', 'writers.json')),
       (error) => error?.code === 'ENOENT',

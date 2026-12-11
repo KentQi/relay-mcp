@@ -16,6 +16,7 @@ import {
   ensureCollabManifestConfig,
   ensureGitignoreBaseline,
   readManifestConfig,
+  writeManifestAtomic,
 } from '../config.mjs';
 import { resolveRelayRoots, selectRelayWriteRoot } from './worktree.mjs';
 import { checkLegacyWriter } from './collab/store.mjs';
@@ -220,7 +221,16 @@ export const relaySync = async (args = {}) => {
       operation: 'legacy_protocol_write',
     });
     if (!guard.allowed) return collabWriteBlocked(guard);
-    const { manifest, manifestCorrupt, manifestError } = await readManifestConfig(root);
+    // 仓库级写锁与认领、出场和协作绑定发布共用，锁内读取待升级的配置。
+    const sLock = await acquireRepoLock(root, 'sync');
+    if (!sLock.ok) return err(`另一会话(**${sLock.holder}**)正在本仓库出场/认领,请稍后重试。`);
+    try {
+    const lockedGuard = await checkLegacyWriter({
+      controlRoot: root,
+      operation: 'legacy_protocol_write',
+    });
+    if (!lockedGuard.allowed) return collabWriteBlocked(lockedGuard);
+    const { manifest, manifestHash, manifestCorrupt, manifestError } = await readManifestConfig(root);
     if (manifestCorrupt) return err(`${manifestError}。修复:恢复可读的 manifest JSON 后重跑 relay_sync。`);
     if (!manifest) {
       return err([
@@ -230,40 +240,33 @@ export const relaySync = async (args = {}) => {
       ].join('\n'));
     }
     const collabConfig = ensureCollabManifestConfig(manifest);
-    if (collabConfig.invalid) {
-      return err('manifest.collab 必须是 JSON 对象。修复:恢复既有 collab 配置后重跑 relay_sync。');
-    }
     // AGENTS.md 永远必需;entryFiles 只控制其他适配入口,空数组不再表示「不投影任何入口」。
     const configured = Array.isArray(manifest.entryFiles) ? manifest.entryFiles : DEFAULT_ENTRY_FILES;
     const entryFiles = [...new Set(['AGENTS.md', ...configured])];
     const takeover = manifest.entryFilesTakeover === true;
 
-    // 仓库级写锁:入口重投影期间独占(与 session_end / claim 同一把)
-    const sLock = await acquireRepoLock(root, 'sync');
-    if (!sLock.ok) return err(`另一会话(**${sLock.holder}**)正在本仓库出场/认领,请稍后重试。`);
-    try {
-    const lockedGuard = await checkLegacyWriter({
-      controlRoot: root,
-      operation: 'legacy_protocol_write',
-    });
-    if (!lockedGuard.allowed) return collabWriteBlocked(lockedGuard);
     // 升级/修复入口的职责之一:旧项目(升级前接入)补齐 .gitignore 运行时基线,
     // 否则嵌套任务目录会被 controlRoot 的 git add -A 当成分离仓库(gitlink)或在护栏处误报。
     // 幂等:只追加缺失行,绝不删改用户条目。Fix2 起 claim 也会做同样的事作为双保险。
     const gi = await ensureGitignoreBaseline(root);
-    let collabConfigNote = null;
+    let collabConfigNote = collabConfig.invalid
+      ? 'manifest.collab 保留原值。启用协作前需将其改为 JSON 对象。'
+      : null;
     if (collabConfig.updated) {
       const manifestPath = join(root, '.relay', 'manifest.json');
-      const backup = await backupFile(manifestPath);
       manifest.collab = collabConfig.manifest.collab;
-      await writeFileAtomic(
+      const backup = await writeManifestAtomic(
         manifestPath,
         `${JSON.stringify(manifest, null, 2)}\n`,
-        { label: '.relay/manifest.json' },
+        {
+          expectedHash: manifestHash,
+          fencing: async () => {
+            const { held, warning } = await sLock.check();
+            return { ok: held, warning };
+          },
+        },
       );
-      collabConfigNote = backup
-        ? `manifest 补入 collab.legacyWriterGuardVersion=${manifest.collab.legacyWriterGuardVersion}(备份: ${relOf(root, backup)})`
-        : `manifest 补入 collab.legacyWriterGuardVersion=${manifest.collab.legacyWriterGuardVersion}`;
+      collabConfigNote = `manifest 补入 collab.legacyWriterGuardVersion=${manifest.collab.legacyWriterGuardVersion}(备份: ${relOf(root, backup)})`;
     }
     const res = await generateEntryFiles(root, {
       mode: 'sync',

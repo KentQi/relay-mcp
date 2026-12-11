@@ -4,8 +4,10 @@
 //   引擎走 DEFAULT_* 分支,行为与补丁前完全相同。
 // 配置面全部落在 .relay/manifest.json(仓库属主任意文本即代码),不接受环境变量——
 //   护栏若可被环境绕过,就不是护栏。
-import { readFileSafe, assertNoSymlinkComponents, assertNotSymlinkFile, writeFileAtomic } from './util.mjs';
+import { randomUUID } from 'node:crypto';
+import { copyFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { readFileSafe, assertNoSymlinkComponents, assertNotSymlinkFile, pruneBackupFiles, sha256Hex, writeFileAtomic } from './util.mjs';
 
 // —— 默认值(= v1.0.0 原值,勿随手改)——
 export const DEFAULT_CODE_ROOTS = ['src', 'lib', 'app'];      // verify.mjs R5 的 /^(src|lib|app)\//
@@ -20,6 +22,15 @@ export const DEFAULT_LEGACY_WRITER_GUARD_VERSION = 1;
 export const DEFAULT_COLLAB_CONFIG = Object.freeze({
   legacyWriterGuardVersion: DEFAULT_LEGACY_WRITER_GUARD_VERSION,
 });
+
+export const writeManifestAtomic = async (target, content, options = {}) => {
+  await assertNotSymlinkFile(target, '.relay/manifest.json');
+  const backup = `${target}.relay-bak-new-${process.pid}-${randomUUID()}`;
+  await copyFile(target, backup);
+  await pruneBackupFiles(target).catch(() => {});
+  await writeFileAtomic(target, content, { label: '.relay/manifest.json', ...options });
+  return backup;
+};
 // 抢救扫描默认值(T048):7 天窗口、单份 transcript 8 MiB 上限。两者都可在 manifest.rescue 覆盖。
 export const DEFAULT_RESCUE_MAX_AGE_DAYS = 7;
 export const DEFAULT_RESCUE_MAX_BYTES = 8 * 1024 * 1024;
@@ -213,6 +224,7 @@ export const ensureCollabManifestConfig = (manifest) => {
 // 这里不再重复读盘——单轮 verify 对 manifest 的读取次数恒为 1。
 export const readManifestConfig = async (root, { manifest: preloaded } = {}) => {
   let m = null;
+  let manifestHash = null;
   let manifestCorrupt = false;
   let manifestError = '';
   if (preloaded !== undefined) {
@@ -227,6 +239,7 @@ export const readManifestConfig = async (root, { manifest: preloaded } = {}) => 
         const p = JSON.parse(raw);
         if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error('应是 JSON 对象');
         m = p;
+        manifestHash = sha256Hex(raw);
       }
     } catch (e) {
       manifestCorrupt = true;
@@ -241,6 +254,7 @@ export const readManifestConfig = async (root, { manifest: preloaded } = {}) => 
   const timeout = m?.acceptance?.timeoutMs;
   return {
     manifest: m,
+    manifestHash,
     manifestCorrupt,
     manifestError,
     unknownManifestKeys: collectUnknownManifestKeys(m),
