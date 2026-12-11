@@ -36,6 +36,7 @@ import {
   ensureBindingLedger,
   publishRootBinding,
   registerLegacyWriter,
+  settleRootBinding,
 } from './store.mjs';
 import { deriveManagedWorktreeBinding } from '../worktree.mjs';
 
@@ -905,6 +906,31 @@ const invokeStart = async ({
   return finalized;
 };
 
+const settleCancelledRunRootBinding = async ({
+  controlRoot,
+  store,
+  runId,
+}) => {
+  const recovered = await store.recover(runId);
+  const state = recovered.state;
+  if (
+    state.cancelled !== true
+    || state.cancelling === true
+    || state.run?.status !== 'cancelled'
+    || state.finalize
+    || state.run?.mode !== 'worktree'
+  ) {
+    return null;
+  }
+  return settleRootBinding({
+    controlRoot,
+    runId,
+    task: state.run.task,
+    reason: 'coordinator cancel completed without finalize',
+    requireCurrentGeneration: true,
+  });
+};
+
 const invokeReceipt = async ({
   store,
   scheduler,
@@ -1098,6 +1124,31 @@ const invokeReceipt = async ({
               },
             });
           }
+        }
+      }
+      if (!canonicalRequest.nodeId && schedulerResult?.status === COLLAB_STATUSES.COMPLETED) {
+        try {
+          await settleCancelledRunRootBinding({
+            controlRoot,
+            store,
+            runId: canonicalRequest.runId,
+          });
+        } catch (error) {
+          receipt = makeCollabReceipt({
+            action: 'cancel',
+            status: COLLAB_STATUSES.EFFECT_UNKNOWN,
+            code: 'binding_settlement_failed',
+            message: `collaboration cancellation stopped before root binding settlement: ${error?.message || String(error)}`,
+            requestId: canonicalRequest.requestId,
+            details: {
+              scheduler: receipt,
+              binding: {
+                code: error?.code || 'binding_settlement_failed',
+                message: error?.message || String(error),
+                retryable: true,
+              },
+            },
+          });
         }
       }
       break;

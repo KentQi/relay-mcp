@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile as execFileCallback, spawn } from 'node:child_process';
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readFile,
@@ -2909,5 +2910,571 @@ test('missing_binding_ledger_fails_closed_once_collaboration_store_exists', asyn
     assert.equal(startup?.code, 'binding_store_missing');
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('empty_collab_directory_keeps_legacy_writer_usable', async () => {
+  const root = await makeRoot();
+  try {
+    const {
+      CollabStore,
+      checkLegacyWriter,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+    } = await load(STORE_MODULE);
+
+    assert.equal(
+      (await checkLegacyWriter({
+        controlRoot: root,
+        task: 'T900',
+        operation: 'claim',
+      })).allowed,
+      true,
+    );
+
+    const collabDir = path.join(root, '.relay', 'collab');
+    await mkdir(collabDir, { recursive: true, mode: 0o700 });
+    await chmod(collabDir, 0o700);
+    assert.equal(
+      (await checkLegacyWriter({
+        controlRoot: root,
+        task: 'T900',
+        operation: 'claim',
+      })).allowed,
+      true,
+    );
+
+    const residualDir = path.join(collabDir, 'T088-briefs');
+    await mkdir(residualDir, { recursive: true });
+    await writeFile(path.join(residualDir, 'note.md'), 'residual only\n', 'utf8');
+    assert.equal(
+      (await checkLegacyWriter({
+        controlRoot: root,
+        task: 'T900',
+        operation: 'maintenance',
+      })).allowed,
+      true,
+    );
+
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun('run-active-evidence', {
+      run: {
+        runId: 'run-active-evidence',
+        controlRoot: await realpath(root),
+        mode: 'result',
+        task: 'T900',
+        status: 'active',
+      },
+      sequence: 0,
+      cancelled: false,
+    });
+    const affected = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T900',
+      operation: 'claim',
+    });
+    assert.equal(affected.allowed, false);
+    assert.equal(affected.runId, 'run-active-evidence');
+    assert.equal(affected.code, 'binding_store_missing_durable_run');
+    assert.equal(
+      (await checkLegacyWriter({
+        controlRoot: root,
+        task: 'T901',
+        operation: 'claim',
+      })).allowed,
+      false,
+    );
+
+    const runDir = await store.runDir('run-active-evidence');
+    const boundaryPath = path.join(runDir, 'boundary.json');
+    await writeFile(boundaryPath, '{damaged boundary', 'utf8');
+    assert.equal(
+      (await checkLegacyWriter({
+        controlRoot: root,
+        operation: 'maintenance',
+      })).allowed,
+      false,
+    );
+    await rm(boundaryPath);
+    assert.equal(
+      (await checkLegacyWriter({
+        controlRoot: root,
+        task: 'T900',
+        operation: 'claim',
+      })).allowed,
+      false,
+    );
+    await rm(runDir, { recursive: true, force: true });
+    await ensureBindingLedger(root);
+
+    const lock = await makeClaimFixture(root, { task: 'T900' });
+    const executionRoot = path.join(root, '.relay', 'worktrees', 'T900');
+    await execFile('git', ['init', '-q', '-b', 'relay/T900', executionRoot]);
+    const binding = await publishRootBinding({
+      controlRoot: root,
+      runId: 'run-active-binding',
+      mode: 'worktree',
+      task: 'T900',
+      initiatorId: 'initiator-1',
+      executionRoot,
+      executionBranch: 'relay/T900',
+      baseSha: 'b'.repeat(40),
+      claimGeneration: await readClaimGeneration(root, 'T900'),
+    });
+    assert.equal(binding.status, 'active');
+    assert.notEqual(binding.claimGeneration, `claim:${lock.token}`);
+
+    const related = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T900',
+      operation: 'session_end',
+    });
+    assert.equal(related.allowed, false);
+    assert.equal(related.runId, 'run-active-binding');
+    assert.equal(
+      (await checkLegacyWriter({
+        controlRoot: root,
+        task: 'T901',
+        operation: 'session_end',
+      })).allowed,
+      true,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_writer_guard_version_has_trusted_producer', async () => {
+  const root = await makeRoot();
+  const initializedRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-init-config-'));
+  let writer = null;
+  try {
+    const { dispatch } = await load(path.join(ROOT, 'src', 'contract.mjs'));
+    const {
+      assertLegacyWriterCoverage,
+      registerLegacyWriter,
+    } = await load(STORE_MODULE);
+
+    const initialized = await dispatch('relay_init', {
+      root: initializedRoot,
+      name: 'collab manifest config',
+      preset: 'minimal',
+    });
+    assert.notEqual(initialized.isError, true, initialized.content?.[0]?.text);
+    const initializedManifest = JSON.parse(
+      await readFile(path.join(initializedRoot, '.relay', 'manifest.json'), 'utf8'),
+    );
+    assert.equal(initializedManifest.collab?.legacyWriterGuardVersion, 1);
+    await assert.rejects(
+      stat(path.join(initializedRoot, '.relay', 'collab', 'writers.json')),
+      (error) => error?.code === 'ENOENT',
+    );
+
+    const manifestPath = path.join(root, '.relay', 'manifest.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+    delete manifest.collab;
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    const synced = await dispatch('relay_sync', { root });
+    assert.notEqual(synced.isError, true, synced.content?.[0]?.text);
+    const syncedManifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+    assert.equal(syncedManifest.collab?.legacyWriterGuardVersion, 1);
+    await assert.rejects(
+      stat(path.join(root, '.relay', 'collab', 'writers.json')),
+      (error) => error?.code === 'ENOENT',
+    );
+
+    const doctor = await dispatch('relay_doctor', { root });
+    const doctorText = doctor.content?.[0]?.text || '';
+    const d2Line = doctorText.split('\n').find((line) => line.includes('D2'));
+    assert.match(d2Line || '', /OK/);
+    assert.match(d2Line || '', /writers\.json|活进程/);
+    assert.doesNotMatch(doctorText, /manifest.*未知键|未知键:collab/);
+
+    const writerDir = path.join(root, 'src');
+    const writerEntry = path.join(writerDir, 'index.mjs');
+    await mkdir(writerDir, { recursive: true });
+    await writeFile(writerEntry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    writer = spawn(process.execPath, [writerEntry], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await sleep(50);
+    const started = await execFile('ps', ['-o', 'lstart=', '-p', String(writer.pid)]);
+    const startToken = started.stdout.trim();
+    const writerInventory = async () => [{
+      pid: writer.pid,
+      startToken,
+      cwd: root,
+      command: `node ${writerEntry}`,
+    }];
+
+    await assert.rejects(
+      assertLegacyWriterCoverage(root, { writerInventory }),
+      (error) => error?.code === 'writer_coverage_unknown',
+    );
+    const advertised = await registerLegacyWriter(root, {
+      pid: writer.pid,
+      startToken,
+    });
+    assert.equal(advertised.guardVersion, 1);
+    const coverage = await assertLegacyWriterCoverage(root, { writerInventory });
+    assert.equal(coverage.ok, true);
+    assert.equal(coverage.version, 1);
+    const registry = JSON.parse(
+      await readFile(path.join(root, '.relay', 'collab', 'writers.json'), 'utf8'),
+    );
+    assert.deepEqual(
+      registry.writers.map((record) => [record.pid, record.guardVersion]),
+      [[writer.pid, 1]],
+    );
+  } finally {
+    if (writer && writer.exitCode == null) {
+      writer.kill('SIGTERM');
+      await new Promise((resolve) => writer.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+    await rm(initializedRoot, { recursive: true, force: true });
+  }
+});
+
+test('cancel_without_finalize_releases_only_own_binding', async () => {
+  const terminatedRoot = await makeRoot();
+  const unknownRoot = await makeRoot();
+  const publishingRoot = await makeRoot();
+  let terminatedHandle = null;
+  let unknownHandle = null;
+  let publishingHandle = null;
+  const releaseUnknown = deferred();
+  try {
+    const {
+      CollabStore,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+    } = await load(STORE_MODULE);
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const controlRoot = await realpath(terminatedRoot);
+
+    await makeManagedWorktreeFixture(terminatedRoot, { task: 'T900' });
+    await mkdir(path.join(terminatedRoot, '.relay', 'claims'), { recursive: true });
+    await writeFile(
+      path.join(terminatedRoot, '.relay', 'claims', 'T901.lock'),
+      `${JSON.stringify({
+        version: 2,
+        holder: 'fixture-model',
+        token: 'second-binding-token',
+        acquiredAt: '2026-12-10T00:00:00.000Z',
+        ttlMinutes: 240,
+      })}\n`,
+      'utf8',
+    );
+    const secondExecutionRoot = path.join(terminatedRoot, '.relay', 'worktrees', 'T901');
+    const baseline = (await execFile(
+      'git',
+      ['-C', terminatedRoot, 'rev-parse', 'HEAD'],
+    )).stdout.trim();
+    await execFile('git', [
+      '-C',
+      terminatedRoot,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'relay/T901',
+      secondExecutionRoot,
+      baseline,
+    ]);
+    await ensureBindingLedger(terminatedRoot);
+    await publishRootBinding({
+      controlRoot: terminatedRoot,
+      runId: 'run-other-binding',
+      mode: 'worktree',
+      task: 'T901',
+      initiatorId: 'initiator-1',
+      executionRoot: secondExecutionRoot,
+      executionBranch: 'relay/T901',
+      baseSha: baseline,
+      claimGeneration: await readClaimGeneration(terminatedRoot, 'T901'),
+    });
+
+    const started = new Map([
+      ['node-a', deferred()],
+      ['node-b', deferred()],
+    ]);
+    const released = new Map([
+      ['node-a', deferred()],
+      ['node-b', deferred()],
+    ]);
+    const terminatedAdapter = (adapterId) => {
+      const adapter = createSyntheticAdapter({
+        adapterId,
+        script: async ({ nodeId }) => {
+          started.get(nodeId).resolve();
+          await released.get(nodeId).promise;
+          return { outcome: 'propose', body: { nodeId } };
+        },
+      });
+      adapter.cancelTurn = async (turn) => {
+        released.get(turn.nodeId).resolve();
+        return {
+          ok: true,
+          status: 'terminated',
+          callRef: turn.callRef,
+          termination: { exited: true, reason: 'fixture terminated' },
+        };
+      };
+      return adapter;
+    };
+    terminatedHandle = await startCoordinator({
+      controlRoot: terminatedRoot,
+      store: new CollabStore({ controlRoot: terminatedRoot }),
+      brokers: [initiatorBroker()],
+      adapters: {
+        'worker-a': terminatedAdapter('synthetic-a'),
+        'worker-b': terminatedAdapter('synthetic-b'),
+      },
+      writerInventory: async () => [],
+    });
+    const terminatedClient = terminatedHandle.createBrokerClient('initiator');
+    const participants = [
+      {
+        participantId: 'worker-a',
+        adapterId: 'synthetic-a',
+        role: 'worker',
+        writeScope: [],
+      },
+      {
+        participantId: 'worker-b',
+        adapterId: 'synthetic-b',
+        role: 'worker',
+        writeScope: [],
+      },
+    ];
+    const start = await terminatedClient.invoke({
+      root: controlRoot,
+      action: 'start',
+      mode: 'worktree',
+      task: 'T900',
+      constraints: {
+        version: 1,
+        participants,
+        allowedModes: ['worktree'],
+        returnTo: 'managed',
+        acceptance: 'node --test fixture.mjs',
+      },
+      requestId: 'cancel-before-finalize-start',
+    });
+    assert.equal(start.receipt.status, 'accepted', JSON.stringify(start));
+    const runId = start.receipt.details.runId;
+    const planned = await terminatedClient.invoke({
+      root: controlRoot,
+      action: 'plan',
+      runId,
+      expectedPlanRevision: 0,
+      participants,
+      nodes: [
+        {
+          nodeId: 'node-a',
+          participantId: 'worker-a',
+          nodeRevision: 1,
+          grantVersion: 1,
+          dependsOn: [],
+          inputRefs: [],
+          writeScope: [],
+        },
+        {
+          nodeId: 'node-b',
+          participantId: 'worker-b',
+          nodeRevision: 1,
+          grantVersion: 1,
+          dependsOn: [],
+          inputRefs: [],
+          writeScope: [],
+        },
+      ],
+      requestId: 'cancel-before-finalize-plan',
+    });
+    assert.equal(planned.receipt.status, 'completed', JSON.stringify(planned));
+    await Promise.all([...started.values()].map((item) => item.promise));
+
+    const nodeCancel = await terminatedClient.invoke({
+      root: controlRoot,
+      action: 'cancel',
+      runId,
+      nodeId: 'node-a',
+      requestId: 'cancel-individual-node',
+    });
+    assert.equal(nodeCancel.receipt.status, 'completed', JSON.stringify(nodeCancel));
+    let bindings = JSON.parse(
+      await readFile(path.join(terminatedRoot, '.relay', 'collab', 'bindings.json'), 'utf8'),
+    ).bindings;
+    assert.equal(bindings.find((item) => item.runId === runId)?.status, 'active');
+
+    const cancelRequest = {
+      root: controlRoot,
+      action: 'cancel',
+      runId,
+      requestId: 'cancel-without-finalize',
+    };
+    const cancelled = await terminatedClient.invoke(cancelRequest);
+    assert.equal(cancelled.receipt.status, 'completed', JSON.stringify(cancelled));
+    bindings = JSON.parse(
+      await readFile(path.join(terminatedRoot, '.relay', 'collab', 'bindings.json'), 'utf8'),
+    ).bindings;
+    const settled = bindings.find((item) => item.runId === runId);
+    assert.equal(settled.status, 'settled');
+    const settledAt = settled.settledAt;
+    assert.equal(bindings.find((item) => item.runId === 'run-other-binding')?.status, 'active');
+
+    const replay = await terminatedClient.invoke(cancelRequest);
+    assert.deepEqual(replay.receipt, cancelled.receipt);
+    bindings = JSON.parse(
+      await readFile(path.join(terminatedRoot, '.relay', 'collab', 'bindings.json'), 'utf8'),
+    ).bindings;
+    assert.equal(
+      bindings.filter((item) => item.runId === runId && item.status === 'settled').length,
+      1,
+    );
+    assert.equal(bindings.find((item) => item.runId === runId)?.settledAt, settledAt);
+
+    await makeManagedWorktreeFixture(unknownRoot, { task: 'T920' });
+    const unknownAdapter = createSyntheticAdapter({
+      adapterId: 'synthetic-a',
+      script: async () => {
+        await releaseUnknown.promise;
+        return { outcome: 'propose', body: { unknown: true } };
+      },
+    });
+    unknownAdapter.cancelTurn = async (turn) => {
+      releaseUnknown.resolve();
+      return {
+        ok: false,
+        status: 'unknown',
+        callRef: turn.callRef,
+        evidence: 'fixture cancellation outcome is unknown',
+      };
+    };
+    unknownHandle = await startCoordinator({
+      controlRoot: unknownRoot,
+      store: new CollabStore({ controlRoot: unknownRoot }),
+      brokers: [initiatorBroker()],
+      adapters: { 'worker-a': unknownAdapter },
+      writerInventory: async () => [],
+    });
+    const unknownClient = unknownHandle.createBrokerClient('initiator');
+    const unknownStart = await unknownClient.invoke({
+      root: await realpath(unknownRoot),
+      action: 'start',
+      mode: 'worktree',
+      task: 'T920',
+      constraints: {
+        version: 1,
+        participants,
+        allowedModes: ['worktree'],
+        returnTo: 'managed',
+        acceptance: 'node --test fixture.mjs',
+      },
+      requestId: 'cancel-unknown-start',
+    });
+    assert.equal(unknownStart.receipt.status, 'accepted', JSON.stringify(unknownStart));
+    const unknownRunId = unknownStart.receipt.details.runId;
+    const unknownPlanned = await unknownClient.invoke({
+      root: await realpath(unknownRoot),
+      action: 'plan',
+      runId: unknownRunId,
+      expectedPlanRevision: 0,
+      participants,
+      nodes: [{
+        nodeId: 'node-a',
+        participantId: 'worker-a',
+        nodeRevision: 1,
+        grantVersion: 1,
+        dependsOn: [],
+        inputRefs: [],
+        writeScope: [],
+      }],
+      requestId: 'cancel-unknown-plan',
+    });
+    assert.equal(unknownPlanned.receipt.status, 'completed', JSON.stringify(unknownPlanned));
+    await sleep(50);
+    const unknownCancel = await unknownClient.invoke({
+      root: await realpath(unknownRoot),
+      action: 'cancel',
+      runId: unknownRunId,
+      requestId: 'cancel-unknown-effect',
+    });
+    assert.equal(unknownCancel.receipt.status, 'effect_unknown', JSON.stringify(unknownCancel));
+    const unknownBindings = JSON.parse(
+      await readFile(path.join(unknownRoot, '.relay', 'collab', 'bindings.json'), 'utf8'),
+    ).bindings;
+    assert.equal(
+      unknownBindings.find((item) => item.runId === unknownRunId)?.status,
+      'active',
+    );
+
+    await makeManagedWorktreeFixture(publishingRoot, { task: 'T930' });
+    const publishingStore = new CollabStore({ controlRoot: publishingRoot });
+    publishingHandle = await startCoordinator({
+      controlRoot: publishingRoot,
+      store: publishingStore,
+      brokers: [initiatorBroker()],
+      writerInventory: async () => [],
+    });
+    const publishingClient = publishingHandle.createBrokerClient('initiator');
+    const publishingStart = await publishingClient.invoke({
+      root: await realpath(publishingRoot),
+      action: 'start',
+      mode: 'worktree',
+      task: 'T930',
+      constraints: {
+        version: 1,
+        participants,
+        allowedModes: ['worktree'],
+        returnTo: 'managed',
+        acceptance: 'node --test fixture.mjs',
+      },
+      requestId: 'cancel-publishing-start',
+    });
+    assert.equal(publishingStart.receipt.status, 'accepted', JSON.stringify(publishingStart));
+    const publishingRunId = publishingStart.receipt.details.runId;
+    await publishingStore.transact(publishingRunId, {}, (state) => {
+      state.finalize = {
+        status: 'publishing',
+        finalizeId: 'fixture-finalize',
+        publishIntent: { marker: 'fixture-marker' },
+      };
+      return {
+        state,
+        events: [{ type: 'fixture_publishing' }],
+      };
+    });
+    const publishingCancel = await publishingClient.invoke({
+      root: await realpath(publishingRoot),
+      action: 'cancel',
+      runId: publishingRunId,
+      requestId: 'cancel-during-publishing',
+    });
+    assert.equal(
+      publishingCancel.receipt.status,
+      'effect_unknown',
+      JSON.stringify(publishingCancel),
+    );
+    assert.equal(publishingCancel.receipt.code, 'publish_in_progress');
+    const publishingBindings = JSON.parse(
+      await readFile(path.join(publishingRoot, '.relay', 'collab', 'bindings.json'), 'utf8'),
+    ).bindings;
+    assert.equal(
+      publishingBindings.find((item) => item.runId === publishingRunId)?.status,
+      'active',
+    );
+  } finally {
+    releaseUnknown.resolve();
+    if (terminatedHandle) await terminatedHandle.close().catch(() => {});
+    if (unknownHandle) await unknownHandle.close().catch(() => {});
+    if (publishingHandle) await publishingHandle.close().catch(() => {});
+    await rm(terminatedRoot, { recursive: true, force: true });
+    await rm(unknownRoot, { recursive: true, force: true });
+    await rm(publishingRoot, { recursive: true, force: true });
   }
 });

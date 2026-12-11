@@ -12,7 +12,11 @@ import {
   acquireRepoLock, assertNoSymlinkComponents, assertNotSymlinkFile, backupFile, firstLine, readFileSafe,
   releaseRepoLock, stamp, templatesDir, toolError as err, toolOk as ok, writeFileAtomic,
 } from '../util.mjs';
-import { ensureGitignoreBaseline, readManifestConfig } from '../config.mjs';
+import {
+  ensureCollabManifestConfig,
+  ensureGitignoreBaseline,
+  readManifestConfig,
+} from '../config.mjs';
 import { resolveRelayRoots, selectRelayWriteRoot } from './worktree.mjs';
 import { checkLegacyWriter } from './collab/store.mjs';
 
@@ -225,6 +229,10 @@ export const relaySync = async (args = {}) => {
         '- 现有项目请先运行 relay_onboard',
       ].join('\n'));
     }
+    const collabConfig = ensureCollabManifestConfig(manifest);
+    if (collabConfig.invalid) {
+      return err('manifest.collab 必须是 JSON 对象。修复:恢复既有 collab 配置后重跑 relay_sync。');
+    }
     // AGENTS.md 永远必需;entryFiles 只控制其他适配入口,空数组不再表示「不投影任何入口」。
     const configured = Array.isArray(manifest.entryFiles) ? manifest.entryFiles : DEFAULT_ENTRY_FILES;
     const entryFiles = [...new Set(['AGENTS.md', ...configured])];
@@ -243,6 +251,20 @@ export const relaySync = async (args = {}) => {
     // 否则嵌套任务目录会被 controlRoot 的 git add -A 当成分离仓库(gitlink)或在护栏处误报。
     // 幂等:只追加缺失行,绝不删改用户条目。Fix2 起 claim 也会做同样的事作为双保险。
     const gi = await ensureGitignoreBaseline(root);
+    let collabConfigNote = null;
+    if (collabConfig.updated) {
+      const manifestPath = join(root, '.relay', 'manifest.json');
+      const backup = await backupFile(manifestPath);
+      manifest.collab = collabConfig.manifest.collab;
+      await writeFileAtomic(
+        manifestPath,
+        `${JSON.stringify(manifest, null, 2)}\n`,
+        { label: '.relay/manifest.json' },
+      );
+      collabConfigNote = backup
+        ? `manifest 补入 collab.legacyWriterGuardVersion=${manifest.collab.legacyWriterGuardVersion}(备份: ${relOf(root, backup)})`
+        : `manifest 补入 collab.legacyWriterGuardVersion=${manifest.collab.legacyWriterGuardVersion}`;
+    }
     const res = await generateEntryFiles(root, {
       mode: 'sync',
       entryFiles,
@@ -258,6 +280,7 @@ export const relaySync = async (args = {}) => {
     for (const k of res.kept) rows.push(`| ${k.file} | 一致(${k.reason}) |`);
     for (const r of res.rewritten) rows.push(`| ${r.file} | 重写(${r.note};备份: ${relOf(root, r.backup)}) |`);
     for (const n of res.notes) rows.push(`| — | 跳过:${n} |`);
+    if (collabConfigNote) rows.push(`| .relay/manifest.json | ${collabConfigNote} |`);
 
     // P1-15:契约承诺「旧项目缺席即旧行为(不写事实行、R10 跳过),relay_sync 输出升级提示」。
     const factsEnabled = !!(manifest.facts && manifest.facts.enabled === true);

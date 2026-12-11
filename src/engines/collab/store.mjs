@@ -13,7 +13,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { readManifestConfig } from '../../config.mjs';
+import { DEFAULT_LEGACY_WRITER_GUARD_VERSION, readManifestConfig } from '../../config.mjs';
 import {
   acquireRepoLock,
   assertNoSymlinkComponents,
@@ -27,7 +27,7 @@ export const COLLAB_REL = '.relay/collab';
 export const COLLAB_BINDING_REL = path.join(COLLAB_REL, 'bindings.json');
 export const COLLAB_WRITERS_REL = path.join(COLLAB_REL, 'writers.json');
 export const COLLAB_BINDING_VERSION = 1;
-export const LEGACY_WRITER_GUARD_VERSION = 1;
+export const LEGACY_WRITER_GUARD_VERSION = DEFAULT_LEGACY_WRITER_GUARD_VERSION;
 export const COLLAB_WRITER_REGISTRY_VERSION = 1;
 
 const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -415,6 +415,52 @@ const validateWriterRecord = (record) => (
   && typeof record.registeredAt === 'string'
 );
 
+const findDurableRunEvidence = async (root) => {
+  const collabDir = path.join(root, COLLAB_REL);
+  const entries = await readdir(collabDir, { withFileTypes: true });
+  const evidence = [];
+  for (const entry of entries) {
+    if (
+      !entry.isDirectory()
+      || !RUN_ID_RE.test(entry.name)
+      || entry.name === '.locks'
+      || entry.name === 'artifacts'
+    ) {
+      continue;
+    }
+    const runDir = path.join(collabDir, entry.name);
+    const ledgerPath = path.join(runDir, 'ledger.log');
+    const boundaryPath = path.join(runDir, 'boundary.json');
+    const ledgerInfo = await lstat(ledgerPath).catch((error) => {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    });
+    const boundaryInfo = await lstat(boundaryPath).catch((error) => {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    });
+    const durableLedger = ledgerInfo && (
+      ledgerInfo.isSymbolicLink()
+      || !ledgerInfo.isFile()
+      || ledgerInfo.size > 0
+    );
+    if (!durableLedger && !boundaryInfo) continue;
+    evidence.push({
+      runId: entry.name,
+      ledger: ledgerInfo
+        ? {
+            type: ledgerInfo.isSymbolicLink() ? 'symlink' : ledgerInfo.isFile() ? 'file' : 'other',
+            size: ledgerInfo.size,
+          }
+        : null,
+      boundary: boundaryInfo
+        ? { type: boundaryInfo.isSymbolicLink() ? 'symlink' : boundaryInfo.isFile() ? 'file' : 'other' }
+        : null,
+    });
+  }
+  return evidence.sort((left, right) => left.runId.localeCompare(right.runId));
+};
+
 const readBindings = async (controlRoot, { missing = 'empty' } = {}) => {
   const root = await canonicalRoot(controlRoot);
   const target = path.join(root, COLLAB_BINDING_REL);
@@ -687,18 +733,12 @@ export const ensureBindingLedger = async (controlRoot) => {
       throw error;
     });
     if (!exists) {
-      const entries = await readdir(collabDir, { withFileTypes: true });
-      const durableRuns = [];
-      for (const entry of entries) {
-        if (!entry.isDirectory() || ['.locks', 'artifacts'].includes(entry.name)) continue;
-        const ledger = path.join(collabDir, entry.name, 'ledger.log');
-        const ledgerExists = await lstat(ledger).then(() => true).catch(() => false);
-        if (ledgerExists) durableRuns.push(entry.name);
-      }
-      if (durableRuns.length > 0) {
+      const durableEvidence = await findDurableRunEvidence(root);
+      if (durableEvidence.length > 0) {
         fail(
           'binding_store_missing',
-          `collaboration binding ledger is missing while durable runs exist: ${durableRuns.sort().join(', ')}`,
+          `collaboration binding ledger is missing while durable run evidence exists: ${durableEvidence.map((item) => item.runId).join(', ')}`,
+          { durableEvidence },
         );
       }
       await writeBindings(root, current.bindings);
@@ -714,7 +754,8 @@ export const assertLegacyWriterCoverage = async (controlRoot, {
 } = {}) => {
   const root = await canonicalRoot(controlRoot);
   const cfg = await readManifestConfig(root);
-  const version = cfg.manifest?.collab?.legacyWriterGuardVersion;
+  const version = cfg.collab?.legacyWriterGuardVersion
+    ?? cfg.manifest?.collab?.legacyWriterGuardVersion;
   if (cfg.manifestCorrupt || version !== LEGACY_WRITER_GUARD_VERSION) {
     fail(
       'writer_coverage_unknown',
@@ -953,6 +994,8 @@ export const settleRootBinding = async ({
   runId,
   task = '',
   reason = '',
+  bindingId = '',
+  requireCurrentGeneration = false,
 }) => {
   const root = await canonicalRoot(controlRoot);
   const lock = await acquireRepoLock(root, `collab-binding-settle:${runId}`);
@@ -965,18 +1008,41 @@ export const settleRootBinding = async ({
       record.runId === runId
       && record.status === 'active'
       && (!task || record.task === task)
+      && (!bindingId || record.bindingId === bindingId)
     ));
     if (index < 0) {
       const settled = current.bindings.find((record) => (
         record.runId === runId
         && record.status === 'settled'
         && (!task || record.task === task)
+        && (!bindingId || record.bindingId === bindingId)
       ));
       if (settled) return { ...clone(settled), replayed: true };
       fail('binding_not_found', `active collaboration binding not found for ${runId}`);
     }
+    const binding = current.bindings[index];
+    if (binding.runId !== runId || (task && binding.task !== task)) {
+      fail('binding_identity_changed', `collaboration binding identity changed for ${runId}`);
+    }
+    if (requireCurrentGeneration && binding.mode !== 'worktree') {
+      fail('invalid_binding', 'current generation settlement requires a worktree binding');
+    }
+    if (requireCurrentGeneration) {
+      const claimGeneration = await readClaimGeneration(root, binding.task);
+      if (claimGeneration !== binding.claimGeneration) {
+        fail(
+          'stale_claim_generation',
+          `binding ${runId} no longer owns the current claim generation for ${binding.task}`,
+          {
+            bindingId: binding.bindingId,
+            expectedGeneration: binding.claimGeneration,
+            actualGeneration: claimGeneration,
+          },
+        );
+      }
+    }
     const settled = {
-      ...current.bindings[index],
+      ...binding,
       status: 'settled',
       settledAt: nowIso(),
       settleReason: String(reason || '').slice(0, 500),
@@ -1081,7 +1147,22 @@ export const checkLegacyWriter = async ({
       if (collabDir.isSymbolicLink() || !collabDir.isDirectory()) {
         fail('binding_store_corrupt', 'collaboration record directory must be a real directory');
       }
-      current = await readBindings(root, { missing: 'error' });
+      const bindingPath = path.join(root, COLLAB_BINDING_REL);
+      const bindingInfo = await lstat(bindingPath).catch((error) => {
+        if (error?.code === 'ENOENT') return null;
+        throw error;
+      });
+      if (bindingInfo) {
+        current = await readBindings(root, { missing: 'error' });
+      } else {
+        const durableEvidence = await findDurableRunEvidence(root);
+        current = {
+          controlRoot: root,
+          version: COLLAB_BINDING_VERSION,
+          bindings: [],
+          durableEvidence,
+        };
+      }
     }
   } catch (error) {
     return {
@@ -1127,6 +1208,17 @@ export const checkLegacyWriter = async ({
       task: binding.task,
       operation,
       message: `active collaboration run ${binding.runId} owns ${binding.task}; legacy ${operation} writes are blocked`,
+    };
+  }
+  const durableEvidence = current.durableEvidence?.[0];
+  if (durableEvidence) {
+    return {
+      allowed: false,
+      code: 'binding_store_missing_durable_run',
+      runId: durableEvidence.runId,
+      task: null,
+      operation,
+      message: `collaboration binding ledger is missing while durable run ${durableEvidence.runId} cannot be proven settled; legacy writes remain blocked until recovery`,
     };
   }
   return { allowed: true, code: null, operation };
