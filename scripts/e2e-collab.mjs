@@ -34,6 +34,11 @@ const DEFAULT_ACTION_TIMEOUT_MS = 60_000;
 const DEFAULT_RUN_TIMEOUT_MS = 90 * 60_000;
 const DEFAULT_CANCEL_TIMEOUT_MS = 10 * 60_000;
 const REPORT_SCHEMA_VERSION = 1;
+const OFFLINE_GATE_SCHEMA_VERSION = 2;
+const OFFLINE_GATE_CONTRACT = 'relay-collab-offline-gate-v2';
+const OFFLINE_GATE_MAX_AGE_MS = 10 * 60_000;
+const OFFLINE_GATE_MAX_CLOCK_SKEW_MS = 60_000;
+const MAX_OFFLINE_GATE_EVIDENCE_BYTES = 4 * 1024 * 1024;
 const USER_BROKER = 'acceptance-user';
 const RUNNER_PUBLIC_ACTIONS = Object.freeze([
   'start',
@@ -54,6 +59,11 @@ const OFFICIAL_ADAPTER_FACTORY = Object.freeze({
   codex: 'codex-app-server',
   kimi: 'kimi-acp',
   claude: 'claude-permission-host',
+});
+const OFFICIAL_EVIDENCE_ORIGINS = Object.freeze({
+  codex: 'https://learn.chatgpt.com',
+  kimi: 'https://moonshotai.github.io',
+  claude: 'https://code.claude.com',
 });
 const PROVIDER_PROFILE_FIELDS = Object.freeze([
   'status',
@@ -102,6 +112,16 @@ const REQUIRED_PROVIDER_OPERATIONS = Object.freeze([
 ]);
 const PRIVATE_PROFILE_MODE = 0o600;
 const MAX_PROVIDER_PROFILE_BYTES = 1024 * 1024;
+const SENSITIVE_FIELD_PARTS = Object.freeze([
+  'apikey',
+  'accesskey',
+  'credential',
+  'password',
+  'passwd',
+  'privatekey',
+  'secret',
+  'token',
+]);
 const P8_PREREQUISITES = Object.freeze([
   Object.freeze({
     code: 'kimi_tool_isolation_unavailable',
@@ -232,19 +252,107 @@ const REQUIRED_SOURCE_FILES = Object.freeze([
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const sha256 = (value) =>
-  createHash('sha256').update(String(value)).digest('hex');
+const sha256 = (value) => createHash('sha256')
+  .update(Buffer.isBuffer(value) ? value : String(value))
+  .digest('hex');
 
 const jsonClone = (value) =>
   JSON.parse(JSON.stringify(value));
 
-const sanitizeString = (value) => String(value ?? '')
+const normalizeSensitiveKey = (value) =>
+  String(value).toLowerCase().replace(/[^a-z0-9]/g, '');
+
+const isSensitiveKey = (value) => {
+  const normalized = normalizeSensitiveKey(value);
+  return SENSITIVE_FIELD_PARTS.some((part) => normalized.includes(part));
+};
+
+const sanitizeStringScalar = (value) => String(value ?? '')
+  .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1[redacted]@')
   .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
   .replace(/\b(sk|ak)-[A-Za-z0-9_-]{8,}\b/g, '[redacted]')
   .replace(/\b(?:ghp_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b/g, '[redacted]')
   .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, '[redacted]')
   .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[redacted]')
+  .replace(
+    /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)\b["']?\s*[:=]\s*)"(?:\\.|[^"\\])*"/gi,
+    '$1"[redacted]"',
+  )
+  .replace(
+    /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)\b["']?\s*[:=]\s*)'(?:\\.|[^'\\])*'/gi,
+    "$1'[redacted]'",
+  )
   .replace(/\b(api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)\b\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]');
+
+const matchingJsonEnd = (text, start) => {
+  const stack = [];
+  let quote = null;
+  let escaped = false;
+  for (let index = start; index < text.length; index += 1) {
+    const character = text[index];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (character === '\\') {
+        escaped = true;
+      } else if (character === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+      continue;
+    }
+    if (character === '{' || character === '[') {
+      stack.push(character === '{' ? '}' : ']');
+      continue;
+    }
+    if (character === '}' || character === ']') {
+      if (stack.pop() !== character) return null;
+      if (stack.length === 0) return index;
+    }
+  }
+  return null;
+};
+
+const sanitizeEmbeddedJsonContainers = (value) => {
+  const text = String(value ?? '');
+  let cursor = 0;
+  let index = 0;
+  const parts = [];
+  while (index < text.length) {
+    if (text[index] !== '{' && text[index] !== '[') {
+      index += 1;
+      continue;
+    }
+    const end = matchingJsonEnd(text, index);
+    if (end === null) {
+      index += 1;
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(text.slice(index, end + 1));
+      if (parsed !== null && typeof parsed === 'object') {
+        parts.push(text.slice(cursor, index));
+        parts.push(JSON.stringify(sanitizeDeep(parsed)));
+        cursor = end + 1;
+        index = end + 1;
+        continue;
+      }
+    } catch {
+      // Continue scanning after this candidate; diagnostics may contain several fragments.
+    }
+    index += 1;
+  }
+  parts.push(text.slice(cursor));
+  return parts.join('');
+};
+
+const sanitizeString = (value) => {
+  const text = String(value ?? '');
+  return sanitizeStringScalar(sanitizeEmbeddedJsonContainers(text));
+};
 
 const sanitizeDeep = (value, seen = new WeakSet()) => {
   if (typeof value === 'string') return sanitizeString(value);
@@ -253,7 +361,10 @@ const sanitizeDeep = (value, seen = new WeakSet()) => {
   seen.add(value);
   if (Array.isArray(value)) return value.map((item) => sanitizeDeep(item, seen));
   return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [key, sanitizeDeep(item, seen)]),
+    Object.entries(value).map(([key, item]) => [
+      key,
+      isSensitiveKey(key) ? '[redacted]' : sanitizeDeep(item, seen),
+    ]),
   );
 };
 
@@ -314,8 +425,8 @@ const isInside = (parent, child) => {
     );
 };
 
-const discoverSourceRoots = async () => {
-  const result = await runProcess(
+const discoverSourceRoots = async ({ run = runProcess } = {}) => {
+  const result = await run(
     'git',
     ['-C', ROOT, 'worktree', 'list', '--porcelain'],
     {
@@ -323,45 +434,409 @@ const discoverSourceRoots = async () => {
       timeoutMs: DEFAULT_ACTION_TIMEOUT_MS,
     },
   );
+  if (result.code !== 0) {
+    throw new Error(
+      `git worktree list failed: ${safeMessage(result.stderr || result.stdout || `exit ${result.code ?? 1}`)}`,
+    );
+  }
   const roots = new Set([await realpath(ROOT)]);
-  if (result.code === 0) {
-    for (const line of result.stdout.split(/\r?\n/)) {
-      if (!line.startsWith('worktree ')) continue;
-      const candidate = line.slice('worktree '.length);
-      const canonical = await realpath(candidate).catch(() => path.resolve(candidate));
-      roots.add(canonical);
-    }
+  const candidates = String(result.stdout || '')
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => line.slice('worktree '.length));
+  if (candidates.length === 0 || candidates.some((candidate) => candidate.trim() === '')) {
+    throw new Error('git worktree list output is damaged');
+  }
+  for (const candidate of candidates) {
+    const canonical = await realpath(candidate).catch((error) => {
+      throw new Error(
+        `cannot canonicalize worktree candidate ${candidate}: ${safeMessage(error?.message || error)}`,
+      );
+    });
+    roots.add(canonical);
   }
   return [...roots];
 };
 
-const validateOfflineGateEvidence = (value) => {
+const validateOfflineGateEvidence = async (value, {
+  expectedNonce = null,
+  expectedHead = null,
+  expectedSourceRoot = null,
+  suiteDigests = null,
+  now = Date.now(),
+} = {}) => {
+  let failure = null;
+  const fail = (code, message) => {
+    failure ||= { code, message };
+  };
+  if (value?.schemaVersion !== OFFLINE_GATE_SCHEMA_VERSION) {
+    fail('offline_gate_schema_invalid', `schemaVersion must be ${OFFLINE_GATE_SCHEMA_VERSION}`);
+  } else if (value?.contract !== OFFLINE_GATE_CONTRACT) {
+    fail('offline_gate_contract_invalid', `contract must be ${OFFLINE_GATE_CONTRACT}`);
+  } else if (
+    value?.status !== 'passed'
+    || value?.providerRunsStarted !== false
+    || value?.realAcceptanceStarted !== false
+  ) {
+    fail('offline_gate_status_invalid', 'gate evidence must be passed with no provider or real run started');
+  }
+
+  if (!failure) {
+    if (
+      typeof value.gateNonce !== 'string'
+      || !/^[a-f0-9]{32,128}$/i.test(value.gateNonce)
+      || value.gateNonce !== expectedNonce
+    ) {
+      fail('offline_gate_binding_invalid', 'gateNonce does not match this parent gate invocation');
+    }
+    if (
+      typeof value.sourceHead !== 'string'
+      || !/^[a-f0-9]{40,64}$/i.test(value.sourceHead)
+      || value.sourceHead !== expectedHead
+    ) {
+      fail('offline_gate_head_invalid', 'sourceHead does not match the current repository HEAD');
+    }
+    if (
+      typeof value.sourceRoot !== 'string'
+      || value.sourceRoot !== expectedSourceRoot
+    ) {
+      fail('offline_gate_source_invalid', 'sourceRoot does not match the current repository root');
+    }
+    if (typeof value.gateRunId !== 'string' || !/^[0-9a-f-]{36}$/i.test(value.gateRunId)) {
+      fail('offline_gate_run_invalid', 'gateRunId must be a UUID');
+    }
+  }
+
+  const gateStartedMs = Date.parse(value?.gateStartedAt);
+  const generatedMs = Date.parse(value?.generatedAt);
+  if (!Number.isFinite(gateStartedMs) || !Number.isFinite(generatedMs)) {
+    fail('offline_gate_time_invalid', 'gateStartedAt and generatedAt must be ISO timestamps');
+  } else if (generatedMs < gateStartedMs) {
+    fail('offline_gate_time_invalid', 'generatedAt precedes gateStartedAt');
+  } else if (
+    now - generatedMs > OFFLINE_GATE_MAX_AGE_MS
+    || generatedMs - now > OFFLINE_GATE_MAX_CLOCK_SKEW_MS
+  ) {
+    fail('offline_gate_stale', 'gate evidence is stale or from the future');
+  }
+
   const suites = Array.isArray(value?.suites) ? value.suites : [];
   const expected = new Map(OFFLINE_REQUIRED_SUITES.map((suite) => [suite.path, suite.label]));
+  const observedPaths = suites.map((suite) => suite?.path);
+  const duplicates = observedPaths.filter((item, index) => observedPaths.indexOf(item) !== index);
   const observed = new Map(suites.map((suite) => [suite?.path, suite]));
   const missing = OFFLINE_REQUIRED_SUITES.filter((suite) => !observed.has(suite.path));
   const unexpected = suites.filter((suite) => !expected.has(suite?.path));
-  const mismatched = OFFLINE_REQUIRED_SUITES.filter((suite) => {
-    const item = observed.get(suite.path);
-    return item && (item.label !== suite.label || item.status !== 'passed');
-  });
-  const verified =
-    value?.schemaVersion === 1
-    && value?.status === 'passed'
-    && value?.providerRunsStarted === false
-    && suites.length === OFFLINE_REQUIRED_SUITES.length
-    && missing.length === 0
-    && unexpected.length === 0
-    && mismatched.length === 0;
+  const mismatched = [];
+  if (suites.length !== OFFLINE_REQUIRED_SUITES.length) {
+    fail('offline_gate_suite_count_invalid', 'gate evidence does not contain the exact suite manifest');
+  }
+  if (duplicates.length > 0 || missing.length > 0 || unexpected.length > 0) {
+    fail('offline_gate_suite_manifest_invalid', 'suite manifest is incomplete, duplicated, or contains extras');
+  }
+  for (const expectedSuite of OFFLINE_REQUIRED_SUITES) {
+    const item = observed.get(expectedSuite.path);
+    if (!item) continue;
+    const startedMs = Date.parse(item.startedAt);
+    const finishedMs = Date.parse(item.finishedAt);
+    const currentDigest = suiteDigests?.get?.(expectedSuite.path) || null;
+    if (
+      item.label !== expectedSuite.label
+      || item.status !== 'passed'
+      || item.result?.exitCode !== 0
+      || item.result?.signal !== null
+      || item.result?.timedOut !== false
+      || !/^[a-f0-9]{64}$/i.test(String(item.fileSha256 || ''))
+      || !/^[a-f0-9]{64}$/i.test(String(item.outputSha256 || ''))
+      || !Number.isSafeInteger(item.outputBytes)
+      || item.outputBytes < 1
+    ) {
+      mismatched.push(expectedSuite.path);
+      continue;
+    }
+    if (!currentDigest || currentDigest !== item.fileSha256) {
+      fail('offline_gate_suite_digest_invalid', `${expectedSuite.path} does not match the current file digest`);
+    }
+    if (
+      !Number.isFinite(startedMs)
+      || !Number.isFinite(finishedMs)
+      || startedMs < gateStartedMs
+      || finishedMs < startedMs
+      || finishedMs > generatedMs
+      || !Number.isSafeInteger(item.durationMs)
+      || item.durationMs < 0
+      || Math.abs(item.durationMs - (finishedMs - startedMs)) > 1_000
+    ) {
+      fail('offline_gate_suite_time_invalid', `${expectedSuite.path} has invalid timing`);
+    }
+  }
+  if (mismatched.length > 0) {
+    fail('offline_gate_suite_mismatch', 'one or more suites do not contain a passed output/result summary');
+  }
+
+  const manifestDigest = sha256(JSON.stringify(suites.map((suite) => ({
+    path: suite?.path,
+    label: suite?.label,
+    fileSha256: suite?.fileSha256,
+  }))));
+  if (
+    typeof value?.suiteManifestDigest !== 'string'
+    || value.suiteManifestDigest !== manifestDigest
+  ) {
+    fail('offline_gate_manifest_digest_invalid', 'suiteManifestDigest does not match suite bindings');
+  }
+  const expectedSummary = {
+    suites: suites.length,
+    passed: suites.filter((suite) => suite?.status === 'passed').length,
+    failed: suites.filter((suite) => suite?.status !== 'passed').length,
+  };
+  if (
+    !isObject(value?.summary)
+    || value.summary.suites !== expectedSummary.suites
+    || value.summary.passed !== expectedSummary.passed
+    || value.summary.failed !== expectedSummary.failed
+  ) {
+    fail('offline_gate_summary_invalid', 'summary does not match suite results');
+  }
+
   return {
-    status: verified ? 'verified' : 'blocked',
-    code: verified ? null : 'offline_gate_evidence_mismatch',
+    status: failure ? 'blocked' : 'verified',
+    code: failure?.code || null,
+    message: failure?.message || null,
     expectedSuites: OFFLINE_REQUIRED_SUITES.length,
     observedSuites: suites.length,
+    duplicates: [...new Set(duplicates.filter(Boolean))],
     missing: missing.map((suite) => suite.path),
     unexpected: unexpected.map((suite) => suite?.path || null),
-    mismatched: mismatched.map((suite) => suite.path),
+    mismatched,
   };
+};
+
+const inspectOfflineGateEvidencePreflight = async ({
+  evidencePath,
+  expectedNonce,
+  repoRoot = ROOT,
+  sourceRoots = [],
+  now = Date.now(),
+} = {}) => {
+  if (!evidencePath) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_evidence_required',
+      message: 'fresh P1-P7 gate evidence is required',
+    };
+  }
+  if (
+    typeof expectedNonce !== 'string'
+    || !/^[a-f0-9]{32,128}$/i.test(expectedNonce)
+  ) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_nonce_required',
+      message: 'RELAY_COLLAB_OFFLINE_NONCE must match the offline gate invocation',
+    };
+  }
+
+  try {
+    const requestedPath = path.resolve(evidencePath);
+    const requestedInfo = await lstat(requestedPath);
+    if (!requestedInfo.isFile() || requestedInfo.isSymbolicLink()) {
+      throw new Error('offline gate evidence must be a regular file');
+    }
+    if ((requestedInfo.mode & 0o077) !== 0) {
+      throw new Error('offline gate evidence must not be group or world accessible');
+    }
+    if (
+      typeof process.getuid === 'function'
+      && requestedInfo.uid !== process.getuid()
+    ) {
+      throw new Error('offline gate evidence must be owned by the current user');
+    }
+    if (
+      requestedInfo.size < 2
+      || requestedInfo.size > MAX_OFFLINE_GATE_EVIDENCE_BYTES
+    ) {
+      throw new Error(
+        `offline gate evidence must be between 2 and ${MAX_OFFLINE_GATE_EVIDENCE_BYTES} bytes`,
+      );
+    }
+    const canonicalEvidence = await realpath(requestedPath);
+    if (sourceRoots.some((sourceRoot) => isInside(sourceRoot, canonicalEvidence))) {
+      throw new Error('offline gate evidence must be outside relay source repositories');
+    }
+    const canonicalInfo = await lstat(canonicalEvidence);
+    if (
+      !canonicalInfo.isFile()
+      || canonicalInfo.isSymbolicLink()
+      || canonicalInfo.dev !== requestedInfo.dev
+      || canonicalInfo.ino !== requestedInfo.ino
+      || canonicalInfo.size !== requestedInfo.size
+      || canonicalInfo.mtimeMs !== requestedInfo.mtimeMs
+    ) {
+      throw new Error('offline gate evidence changed while being validated');
+    }
+
+    const sourceRoot = await realpath(path.resolve(repoRoot));
+    const headResult = await runProcess(
+      'git',
+      ['-C', sourceRoot, 'rev-parse', 'HEAD'],
+      {
+        cwd: sourceRoot,
+        timeoutMs: DEFAULT_ACTION_TIMEOUT_MS,
+      },
+    );
+    if (headResult.code !== 0) {
+      throw new Error(
+        `cannot resolve current HEAD: ${safeMessage(headResult.stderr || headResult.stdout)}`,
+      );
+    }
+    const expectedHead = headResult.stdout.trim();
+    if (!/^[a-f0-9]{40,64}$/i.test(expectedHead)) {
+      throw new Error('git rev-parse HEAD returned a damaged value');
+    }
+    const suiteDigests = new Map();
+    for (const suite of OFFLINE_REQUIRED_SUITES) {
+      const bytes = await readFile(path.join(sourceRoot, suite.path));
+      suiteDigests.set(suite.path, sha256(bytes));
+    }
+    const raw = await readFile(canonicalEvidence, 'utf8');
+    const evidenceSha256 = sha256(raw);
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error('offline gate evidence must contain valid JSON');
+    }
+    const audit = await validateOfflineGateEvidence(parsed, {
+      expectedNonce,
+      expectedHead,
+      expectedSourceRoot: sourceRoot,
+      suiteDigests,
+      now,
+    });
+    return {
+      status: audit.status,
+      code: audit.code,
+      message: audit.message,
+      evidencePath: canonicalEvidence,
+      evidenceSha256,
+      execution: {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        reused: true,
+      },
+      audit,
+      sourceHead: expectedHead,
+      sourceRoot,
+    };
+  } catch (error) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_evidence_invalid',
+      message: safeMessage(error?.message || String(error)),
+    };
+  }
+};
+
+const runFreshOfflineGate = async ({
+  repoRoot = ROOT,
+  sourceRoots = [],
+  env = process.env,
+  runner = null,
+  timeoutMs = Math.max(DEFAULT_RUN_TIMEOUT_MS, 2 * 60 * 60_000),
+  now = Date.now(),
+} = {}) => {
+  const forbiddenEnvironment = [
+    'RELAY_COLLAB_OFFLINE_ACCEPTED',
+    'RELAY_COLLAB_OFFLINE_EVIDENCE',
+    'RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT',
+    'RELAY_COLLAB_OFFLINE_NONCE',
+  ].filter((name) => (
+    typeof env?.[name] === 'string' && env[name].trim() !== ''
+  ));
+  if (forbiddenEnvironment.length > 0) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_external_evidence_forbidden',
+      message:
+        `fresh offline gate evidence is required; remove ${forbiddenEnvironment.join(', ')}`,
+    };
+  }
+
+  const gateNonce = randomBytes(32).toString('hex');
+  const gateRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-offline-gate-'));
+  const evidencePath = path.join(gateRoot, 'evidence.json');
+  const childEnv = { ...env };
+  delete childEnv.RELAY_COLLAB_OFFLINE_ACCEPTED;
+  delete childEnv.RELAY_COLLAB_OFFLINE_EVIDENCE;
+  delete childEnv.RELAY_COLLAB_OFFLINE_NONCE;
+  delete childEnv.NODE_TEST_CONTEXT;
+  childEnv.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT = evidencePath;
+  childEnv.RELAY_COLLAB_OFFLINE_NONCE = gateNonce;
+  try {
+    const execute = runner || ((options) => runProcess(
+      process.execPath,
+      ['scripts/smoke-collab.mjs'],
+      {
+        cwd: ROOT,
+        env: options.env,
+        timeoutMs: options.timeoutMs,
+        maxOutputBytes: 4 * 1024 * 1024,
+      },
+    ));
+    const execution = await execute({
+      repoRoot,
+      sourceRoots,
+      evidencePath,
+      gateNonce,
+      env: childEnv,
+      timeoutMs,
+    });
+    if (execution.timedOut || execution.code !== 0) {
+      return {
+        status: 'blocked',
+        code: 'offline_gate_execution_failed',
+        message: safeMessage(
+          execution.timedOut
+            ? 'offline collaboration gate timed out'
+            : execution.stderr || execution.stdout || `offline gate exit ${execution.code ?? 1}`,
+        ),
+        execution: {
+          exitCode: execution.code,
+          signal: execution.signal,
+          timedOut: execution.timedOut,
+          reusedEvidence: false,
+        },
+      };
+    }
+    const preflight = await inspectOfflineGateEvidencePreflight({
+      evidencePath,
+      expectedNonce: gateNonce,
+      repoRoot,
+      sourceRoots,
+      now,
+    });
+    return {
+      ...preflight,
+      evidencePath: null,
+      evidenceRetained: false,
+      execution: {
+        exitCode: execution.code,
+        signal: execution.signal,
+        timedOut: execution.timedOut,
+        reusedEvidence: false,
+      },
+    };
+  } catch (error) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_execution_failed',
+      message: safeMessage(error?.message || String(error)),
+    };
+  } finally {
+    await rm(gateRoot, { recursive: true, force: true });
+  }
 };
 
 const parsePositiveTimeout = (value, label) => {
@@ -380,7 +855,8 @@ const HELP_TEXT = [
   '  node scripts/e2e-collab.mjs --self-test',
   '',
   'Without --real this command is read-only and starts no provider.',
-  '--real uses relay_collab through the local host/daemon and runs E1-E3 plus',
+  '--real first executes a fresh non-real P1-P7 gate, then uses relay_collab',
+  'through the local host/daemon and runs E1-E3 plus',
   'permission, cancellation, late-result, recovery, artifact, and result-mode checks.',
   '',
   'Optional model overrides:',
@@ -473,7 +949,7 @@ const parseArgs = (argv) => {
       parsed.models.claude.effort = valueAfter(index, flag);
       index += 1;
     } else {
-      throw new Error(`unknown argument: ${flag}`);
+      throw new Error(`unknown argument: ${safeMessage(flag, 500)}`);
     }
   }
   return parsed;
@@ -997,7 +1473,7 @@ const assertExactFields = (value, expectedFields, label) => {
   }
 };
 
-const assertOfficialEvidence = (value, label) => {
+const assertOfficialEvidence = (value, label, harness) => {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new Error(`${label} must be a non-empty official HTTPS evidence URL`);
   }
@@ -1007,26 +1483,25 @@ const assertOfficialEvidence = (value, label) => {
   } catch {
     throw new Error(`${label} must be a non-empty official HTTPS evidence URL`);
   }
-  if (parsed.protocol !== 'https:') {
-    throw new Error(`${label} must be a non-empty official HTTPS evidence URL`);
+  const officialOrigin = OFFICIAL_EVIDENCE_ORIGINS[harness];
+  if (
+    !officialOrigin
+    || parsed.protocol !== 'https:'
+    || parsed.username !== ''
+    || parsed.password !== ''
+    || parsed.port !== ''
+    || parsed.origin !== officialOrigin
+  ) {
+    throw new Error(
+      `${label} must use the official HTTPS origin for ${harness || 'provider'} without userinfo or a custom port`,
+    );
   }
 };
 
 const assertNoProfileSecrets = (value, label = 'profiles') => {
-  const sensitiveParts = [
-    'apikey',
-    'accesskey',
-    'credential',
-    'password',
-    'passwd',
-    'privatekey',
-    'secret',
-    'token',
-  ];
   walkJson(value, (item) => {
     for (const key of Object.keys(item)) {
-      const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, '');
-      if (sensitiveParts.some((part) => normalized.includes(part))) {
+      if (isSensitiveKey(key)) {
         throw new Error(`${label} contains forbidden secret field ${key}`);
       }
     }
@@ -1105,6 +1580,11 @@ const validateProfilesWithHostLoader = async (bindings) => {
     const hostModule = await import(
       pathToFileURL(path.join(ROOT, 'src', 'engines', 'collab', 'host.mjs')).href
     );
+    for (const binding of config.bindings.filter((item) => item.adapter)) {
+      hostModule.validateOfficialAdapterInstallForPreflight(binding.adapter, {
+        label: `${binding.id}.adapter`,
+      });
+    }
     const loaded = await hostModule.loadConfiguredCoordinatorOptions({
       configPath,
       controlRoot: ROOT,
@@ -1117,6 +1597,70 @@ const validateProfilesWithHostLoader = async (bindings) => {
     }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+};
+
+const readBoundedPrivateFile = async (
+  filePath,
+  expectedInfo,
+  { openFile = open } = {},
+) => {
+  const handle = await openFile(filePath, 'r');
+  try {
+    const openedInfo = await handle.stat({ bigint: true });
+    if (
+      !openedInfo.isFile()
+      || openedInfo.dev !== BigInt(expectedInfo.dev)
+      || openedInfo.ino !== BigInt(expectedInfo.ino)
+      || openedInfo.size !== BigInt(expectedInfo.size)
+    ) {
+      throw new Error('provider profiles changed while being opened');
+    }
+    if ((openedInfo.mode & 0o777n) !== BigInt(PRIVATE_PROFILE_MODE)) {
+      throw new Error('provider profiles must remain mode 0600 while being read');
+    }
+    if (
+      typeof process.getuid === 'function'
+      && openedInfo.uid !== BigInt(process.getuid())
+    ) {
+      throw new Error('provider profiles must remain owned by the current user');
+    }
+    if (openedInfo.size < 2n || openedInfo.size > BigInt(MAX_PROVIDER_PROFILE_BYTES)) {
+      throw new Error(
+        `provider profiles must be between 2 and ${MAX_PROVIDER_PROFILE_BYTES} bytes`,
+      );
+    }
+
+    const buffer = Buffer.alloc(MAX_PROVIDER_PROFILE_BYTES + 1);
+    let totalBytes = 0;
+    while (totalBytes < buffer.length) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        totalBytes,
+        buffer.length - totalBytes,
+        totalBytes,
+      );
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+    }
+    if (totalBytes > MAX_PROVIDER_PROFILE_BYTES) {
+      throw new Error(`provider profiles exceed ${MAX_PROVIDER_PROFILE_BYTES} bytes`);
+    }
+
+    const finalInfo = await handle.stat({ bigint: true });
+    if (
+      finalInfo.dev !== openedInfo.dev
+      || finalInfo.ino !== openedInfo.ino
+      || finalInfo.size !== openedInfo.size
+      || finalInfo.size !== BigInt(totalBytes)
+      || finalInfo.mtimeNs !== openedInfo.mtimeNs
+      || finalInfo.ctimeNs !== openedInfo.ctimeNs
+    ) {
+      throw new Error('provider profiles changed while being read');
+    }
+    return buffer.subarray(0, totalBytes);
+  } finally {
+    await handle.close();
   }
 };
 
@@ -1172,29 +1716,10 @@ const inspectProviderProfiles = async ({
       throw new Error('provider profiles changed while being validated');
     }
 
-    const handle = await open(canonicalPath, 'r');
-    let raw;
-    try {
-      const openedInfo = await handle.stat();
-      if (openedInfo.dev !== canonicalInfo.dev || openedInfo.ino !== canonicalInfo.ino) {
-        throw new Error('provider profiles changed while being opened');
-      }
-      if ((openedInfo.mode & 0o777) !== PRIVATE_PROFILE_MODE) {
-        throw new Error('provider profiles must remain mode 0600 while being read');
-      }
-      if (
-        typeof process.getuid === 'function'
-        && openedInfo.uid !== process.getuid()
-      ) {
-        throw new Error('provider profiles must remain owned by the current user');
-      }
-      raw = await handle.readFile('utf8');
-    } finally {
-      await handle.close();
-    }
-    if (Buffer.byteLength(raw) > MAX_PROVIDER_PROFILE_BYTES) {
-      throw new Error(`provider profiles exceed ${MAX_PROVIDER_PROFILE_BYTES} bytes`);
-    }
+    const raw = (await readBoundedPrivateFile(
+      canonicalPath,
+      canonicalInfo,
+    )).toString('utf8');
 
     let parsed;
     try {
@@ -1256,16 +1781,22 @@ const inspectProviderProfiles = async ({
       if (authenticationStatus !== 'authenticated') {
         throw new Error(`provider profiles.${harness}.profile.authentication must be authenticated`);
       }
-      assertOfficialEvidence(profile.evidenceRef, `provider profiles.${harness}.profile.evidenceRef`);
+      assertOfficialEvidence(
+        profile.evidenceRef,
+        `provider profiles.${harness}.profile.evidenceRef`,
+        harness,
+      );
       assertOfficialEvidence(
         profile.authentication?.evidenceRef,
         `provider profiles.${harness}.profile.authentication.evidenceRef`,
+        harness,
       );
       for (const field of ['catalogEvidenceRef', 'configurationEvidenceRef']) {
         if (profile[field] !== undefined) {
           assertOfficialEvidence(
             profile[field],
             `provider profiles.${harness}.profile.${field}`,
+            harness,
           );
         }
       }
@@ -1336,6 +1867,7 @@ const inspectProviderProfiles = async ({
           assertOfficialEvidence(
             configuration.evidenceRef,
             `provider profiles.${harness}.profile.effectiveConfigurations[${index}].evidenceRef`,
+            harness,
           );
         }
       }
@@ -1513,6 +2045,92 @@ const inspectControllerReadiness = async ({
       : 'blocked',
     preflightProviderExecutionsStarted: false,
     stages,
+  };
+};
+
+const inspectP8Capabilities = async ({
+  repoRoot = ROOT,
+  probes = {},
+} = {}) => {
+  const definitions = [
+    {
+      code: 'kimi_tool_isolation_unavailable',
+      probe: 'kimi-acp.preflightKimiToolIsolation',
+      run: async () => {
+        const module = await import(pathToFileURL(
+          path.join(ROOT, 'src', 'engines', 'collab', 'adapters', 'kimi-acp.mjs'),
+        ).href);
+        if (typeof module.preflightKimiToolIsolation !== 'function') {
+          return {
+            status: 'blocked',
+            code: 'kimi_tool_isolation_unavailable',
+            message: 'no official Kimi tool-isolation preflight is installed',
+          };
+        }
+        return module.preflightKimiToolIsolation();
+      },
+    },
+    {
+      code: 'codex_external_provider_boundary_missing',
+      probe: 'execution-fence.preflightCollabExecutionFence(network)',
+      run: async () => {
+        const module = await import(pathToFileURL(
+          path.join(ROOT, 'src', 'engines', 'collab', 'execution-fence.mjs'),
+        ).href);
+        return module.preflightCollabExecutionFence({
+          workspaceRoot: path.resolve(repoRoot),
+          writeScope: [],
+          network: true,
+          networkPolicy: 'official-provider',
+        });
+      },
+    },
+    {
+      code: 'claude_official_egress_blocked',
+      probe: 'claude-permission-host.preflightOfficialEgress',
+      run: async () => {
+        const module = await import(pathToFileURL(
+          path.join(ROOT, 'src', 'engines', 'collab', 'adapters', 'claude-permission-host.mjs'),
+        ).href);
+        if (typeof module.preflightOfficialEgress !== 'function') {
+          return {
+            status: 'blocked',
+            code: 'claude_official_egress_blocked',
+            message: 'no official Claude egress preflight is installed',
+          };
+        }
+        return module.preflightOfficialEgress();
+      },
+    },
+  ];
+  const capabilities = [];
+  for (const definition of definitions) {
+    let result;
+    try {
+      result = await (probes[definition.code] || definition.run)();
+    } catch (error) {
+      result = {
+        status: 'blocked',
+        code: definition.code,
+        message: error?.message || String(error),
+      };
+    }
+    const ready = result?.status === 'ready' && result?.verified === true;
+    capabilities.push({
+      code: definition.code,
+      probe: definition.probe,
+      status: ready ? 'ready' : 'blocked',
+      message: safeMessage(
+        ready
+          ? result.message || null
+          : result?.message || result?.code || definition.code,
+      ),
+    });
+  }
+  return {
+    status: capabilities.every((item) => item.status === 'ready') ? 'ready' : 'blocked',
+    providerExecutionsStarted: false,
+    capabilities,
   };
 };
 
@@ -1719,6 +2337,7 @@ const minimalHostEnvironment = () => {
   delete env.RELAY_COLLAB_OFFLINE_ACCEPTED;
   delete env.RELAY_COLLAB_OFFLINE_EVIDENCE;
   delete env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
+  delete env.RELAY_COLLAB_OFFLINE_NONCE;
   delete env.NODE_TEST_CONTEXT;
   return env;
 };
@@ -2073,93 +2692,28 @@ const detectVersions = async (context, report) => {
   );
 };
 
-const verifyOfflineGate = async (context, report) => {
-  const suppliedEvidence = process.env.RELAY_COLLAB_OFFLINE_EVIDENCE
-    ? path.resolve(process.env.RELAY_COLLAB_OFFLINE_EVIDENCE)
-    : null;
-  const evidencePath =
-    suppliedEvidence
-    || path.join(context.sessionRoot, 'p7-gate-evidence.json');
-  const env = { ...process.env };
-  delete env.RELAY_COLLAB_OFFLINE_ACCEPTED;
-  delete env.RELAY_COLLAB_OFFLINE_EVIDENCE;
-  env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT = evidencePath;
-  const execution = suppliedEvidence
-    ? {
-        code: null,
-        signal: null,
-        timedOut: false,
-        stdout: '',
-        stderr: '',
-        reused: true,
-      }
-    : await runProcess(
-        process.execPath,
-        ['scripts/smoke-collab.mjs'],
-        {
-          cwd: ROOT,
-          env,
-          timeoutMs: Math.max(context.args.runTimeoutMs, 2 * 60 * 60_000),
-          maxOutputBytes: 4 * 1024 * 1024,
-        },
-      );
-
-  let audit = {
+const verifyOfflineGate = async (context, report, preflight) => {
+  const audit = preflight?.audit || {
     status: 'blocked',
-    code: 'offline_gate_execution_failed',
+    code: 'offline_gate_preflight_missing',
   };
-  let evidenceSha256 = null;
-  let evidenceRealPath = null;
-  let message = safeMessage(
-    execution.stderr || execution.stdout || 'offline gate failed',
-  );
-  if (!execution.timedOut && (suppliedEvidence || execution.code === 0)) {
-    try {
-      const [info, canonicalEvidence] = await Promise.all([
-        stat(evidencePath),
-        realpath(evidencePath),
-      ]);
-      evidenceRealPath = canonicalEvidence;
-      if (!info.isFile()) throw new Error('offline gate evidence must be a regular file');
-      if ((info.mode & 0o077) !== 0) {
-        throw new Error('offline gate evidence must not be group or world accessible');
-      }
-      if ((context.args.sourceRoots || []).some((sourceRoot) => (
-        isInside(sourceRoot, canonicalEvidence)
-      ))) {
-        throw new Error('offline gate evidence must be outside the relay source repositories');
-      }
-      const raw = await readFile(canonicalEvidence, 'utf8');
-      evidenceSha256 = sha256(raw);
-      const parsed = JSON.parse(raw);
-      audit = validateOfflineGateEvidence(parsed);
-      message = audit.status === 'verified'
-        ? 'structured P1-P7 suite evidence verified'
-        : audit.code;
-    } catch (error) {
-      audit = {
-        status: 'blocked',
-        code: 'offline_gate_evidence_unreadable',
-        message: safeMessage(error?.message || String(error)),
-      };
-      message = audit.message;
-    }
-  }
-  const accepted = audit.status === 'verified';
+  const accepted = preflight?.status === 'verified' && audit.status === 'verified';
+  const message = accepted
+    ? 'structured P1-P7 gate evidence is bound to this invocation and HEAD'
+    : preflight?.message || audit.code || 'offline gate evidence is unavailable';
   report.acceptance.offlineGateAccepted = accepted;
   const evidence = await writeEvidence(context, report, {
     id: 'offline-gate',
     kind: 'offline-gate',
     payload: {
       accepted,
-      reusedEvidence: Boolean(suppliedEvidence),
-      evidencePath: evidenceRealPath,
-      evidenceSha256,
-      execution: {
-        exitCode: execution.code,
-        signal: execution.signal,
-        timedOut: execution.timedOut,
-      },
+      reusedEvidence: preflight?.execution?.reusedEvidence === true,
+      freshExecution: preflight?.execution?.reusedEvidence === false,
+      evidenceRetained: preflight?.evidenceRetained === true,
+      evidencePath: preflight?.evidencePath || null,
+      evidenceSha256: preflight?.evidenceSha256 || null,
+      sourceHead: preflight?.sourceHead || null,
+      execution: preflight?.execution || null,
       audit,
       message,
     },
@@ -2169,9 +2723,7 @@ const verifyOfflineGate = async (context, report) => {
     addBlocker(report, {
       category: 'offline-gate',
       code: 'offline_gate_failed',
-      message: execution.timedOut
-        ? 'offline collaboration gate timed out'
-        : message,
+      message,
     });
   }
   return accepted;
@@ -3949,24 +4501,36 @@ const auditReportEvidence = async (report) => {
 };
 
 const finalizeAcceptance = async (report) => {
+  const readinessEvidence = Array.isArray(report.readiness?.evidence)
+    ? report.readiness.evidence.filter((item) => typeof item === 'string' && item)
+    : [];
   setCriterion(
     report,
     'readiness',
     report.readiness?.status === 'ready'
       && report.readiness.preflightProviderExecutionsStarted === false
+      && readinessEvidence.length > 0
       && Object.values(report.readiness.stages || {}).every((stage) => (
         stage.status === 'ready'
       ))
       ? 'verified'
       : 'blocked',
-    [],
+    readinessEvidence,
   );
   const offlineAccepted = report.acceptance.offlineGateAccepted === true;
+  const offlineEvidence = [
+    ...(report.acceptance.required.offlineGate?.evidence || []),
+    ...(report.evidenceIndex || [])
+      .filter((item) => item?.kind === 'offline-gate')
+      .map((item) => item.id),
+  ].filter((item, index, values) => (
+    typeof item === 'string' && item && values.indexOf(item) === index
+  ));
   setCriterion(
     report,
     'offlineGate',
-    offlineAccepted ? 'verified' : 'unverified',
-    offlineAccepted ? ['smoke-collab:P1-P7'] : [],
+    offlineAccepted && offlineEvidence.length > 0 ? 'verified' : 'blocked',
+    offlineEvidence,
   );
 
   for (const runKey of ['E1', 'E2', 'E3']) {
@@ -4335,6 +4899,17 @@ const planOutput = (args) => {
     realRequiresFlag: '--real',
     realRequiresProfiles: '--profiles',
     p8Prerequisites: P8_PREREQUISITES,
+    offlineEvidenceContract: OFFLINE_GATE_CONTRACT,
+    offlineEvidenceBinding: {
+      gateNonce: true,
+      sourceHead: true,
+      suiteFileDigests: true,
+      outputAndResultSummaries: true,
+      maxAgeMs: OFFLINE_GATE_MAX_AGE_MS,
+    },
+    freshOfflineGateRequired: true,
+    externalOfflineEvidenceAccepted: false,
+    smokeRealDelegatesToE2e: true,
     runs: Object.fromEntries(Object.entries(specs).map(([runKey, spec]) => [
       runKey,
       {
@@ -4374,6 +4949,7 @@ const runChildForSelfTest = (args, timeoutMs = 10_000) => new Promise((resolve, 
   delete env.RELAY_COLLAB_OFFLINE_ACCEPTED;
   delete env.RELAY_COLLAB_OFFLINE_EVIDENCE;
   delete env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
+  delete env.RELAY_COLLAB_OFFLINE_NONCE;
   delete env.NODE_TEST_CONTEXT;
   const child = spawn(process.execPath, [SELF, ...args], {
     cwd: ROOT,
@@ -4394,6 +4970,64 @@ const runChildForSelfTest = (args, timeoutMs = 10_000) => new Promise((resolve, 
   });
 });
 
+const buildOfflineGateFixtureForSelfTest = async (
+  gateNonce,
+  { sourceRoot = ROOT } = {},
+) => {
+  const canonicalSourceRoot = await realpath(sourceRoot);
+  const head = await runProcess(
+    'git',
+    ['-C', canonicalSourceRoot, 'rev-parse', 'HEAD'],
+    {
+      cwd: canonicalSourceRoot,
+      timeoutMs: DEFAULT_ACTION_TIMEOUT_MS,
+    },
+  );
+  if (head.code !== 0) throw new Error(head.stderr || head.stdout || 'cannot read fixture HEAD');
+  const gateStartedAt = new Date(Date.now() - 2_000).toISOString();
+  const suites = [];
+  for (const [index, suite] of OFFLINE_REQUIRED_SUITES.entries()) {
+    const startedAt = new Date(Date.parse(gateStartedAt) + index * 10).toISOString();
+    const finishedAt = new Date(Date.parse(startedAt) + 5).toISOString();
+    suites.push({
+      label: suite.label,
+      path: suite.path,
+      status: 'passed',
+      fileSha256: sha256(await readFile(path.join(canonicalSourceRoot, suite.path))),
+      outputSha256: 'a'.repeat(64),
+      outputBytes: 1,
+      result: { exitCode: 0, signal: null, timedOut: false },
+      startedAt,
+      finishedAt,
+      durationMs: 5,
+    });
+  }
+  return {
+    schemaVersion: OFFLINE_GATE_SCHEMA_VERSION,
+    contract: OFFLINE_GATE_CONTRACT,
+    gateRunId: randomUUID(),
+    gateNonce,
+    gateStartedAt,
+    generatedAt: new Date().toISOString(),
+    sourceRoot: canonicalSourceRoot,
+    sourceHead: head.stdout.trim(),
+    status: 'passed',
+    providerRunsStarted: false,
+    realAcceptanceStarted: false,
+    summary: {
+      suites: suites.length,
+      passed: suites.length,
+      failed: 0,
+    },
+    suiteManifestDigest: sha256(JSON.stringify(suites.map((suite) => ({
+      path: suite.path,
+      label: suite.label,
+      fileSha256: suite.fileSha256,
+    })))),
+    suites,
+  };
+};
+
 const selfTestPreflight = async (parsed) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-preflight-'));
   try {
@@ -4405,7 +5039,140 @@ const selfTestPreflight = async (parsed) => {
     const launchMarker = path.join(root, 'provider-launched');
     const args = { ...parsed, acceptanceRoot, report: reportPath, sourceRoots: [repoRoot] };
     await mkdir(repoRoot);
-    const noModules = await realAcceptance({ ...args, real: true }, reportPath, { repoRoot });
+    for (const suite of OFFLINE_REQUIRED_SUITES) {
+      const target = path.join(repoRoot, suite.path);
+      await mkdir(path.dirname(target), { recursive: true });
+      await symlink(path.join(ROOT, suite.path), target);
+    }
+    await git(repoRoot, ['init', '-q', '-b', 'main']).catch(async () => {
+      await git(repoRoot, ['init', '-q']);
+    });
+    await git(repoRoot, ['config', 'user.name', 'Relay Offline Fixture']);
+    await git(repoRoot, ['config', 'user.email', 'offline@example.invalid']);
+    await git(repoRoot, ['add', '.']);
+    await git(repoRoot, ['commit', '-qm', 'offline evidence fixture']);
+
+    const manualV2Path = path.join(root, 'manual-offline-v2.json');
+    await writeFile(
+      manualV2Path,
+      `${JSON.stringify({
+        schemaVersion: 2,
+        contract: OFFLINE_GATE_CONTRACT,
+        status: 'passed',
+        providerRunsStarted: false,
+        realAcceptanceStarted: false,
+        suites: [],
+      }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+    await chmod(manualV2Path, 0o600);
+    let freshGateCalls = 0;
+    const freshGateFailure = await runFreshOfflineGate({
+      repoRoot,
+      sourceRoots: [repoRoot],
+      env: {},
+      runner: async () => {
+        freshGateCalls += 1;
+        return {
+          code: 1,
+          signal: null,
+          timedOut: false,
+          stdout: '',
+          stderr: 'simulated strict gate failure',
+        };
+      },
+    });
+    assert.equal(freshGateCalls, 1);
+    assert.equal(freshGateFailure.status, 'blocked');
+    assert.equal(freshGateFailure.code, 'offline_gate_execution_failed');
+
+    let freshReportGateCalls = 0;
+    const freshReportPreflight = await runFreshOfflineGate({
+      repoRoot,
+      sourceRoots: [repoRoot],
+      env: {},
+      runner: async ({ evidencePath, gateNonce, repoRoot: evidenceRoot }) => {
+        freshReportGateCalls += 1;
+        const evidence = await buildOfflineGateFixtureForSelfTest(gateNonce, {
+          sourceRoot: evidenceRoot,
+        });
+        await writeFile(
+          evidencePath,
+          `${JSON.stringify(evidence, null, 2)}\n`,
+          { mode: 0o600 },
+        );
+        await chmod(evidencePath, 0o600);
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          stdout: 'simulated fresh gate passed',
+          stderr: '',
+        };
+      },
+    });
+    assert.equal(freshReportGateCalls, 1);
+    assert.equal(freshReportPreflight.status, 'verified');
+    assert.equal(freshReportPreflight.evidencePath, null);
+    assert.equal(freshReportPreflight.evidenceRetained, false);
+    const offlineReportRoot = path.join(root, 'offline-report');
+    const offlineEvidenceRoot = path.join(offlineReportRoot, 'evidence');
+    await mkdir(offlineEvidenceRoot, { recursive: true });
+    const offlineReport = createReport({
+      models: parsed.models,
+      offlineAccepted: false,
+    });
+    const offlineAccepted = await verifyOfflineGate(
+      {
+        args: { sourceRoots: [repoRoot] },
+        sessionRoot: offlineReportRoot,
+        evidenceRoot: offlineEvidenceRoot,
+      },
+      offlineReport,
+      freshReportPreflight,
+    );
+    assert.equal(offlineAccepted, true);
+    const offlineEvidenceEntry = offlineReport.evidenceIndex.find(
+      ({ kind }) => kind === 'offline-gate',
+    );
+    const offlineEvidenceRecord = JSON.parse(await readFile(
+      path.join(offlineReportRoot, offlineEvidenceEntry.path),
+      'utf8',
+    ));
+    assert.equal(offlineEvidenceRecord.reusedEvidence, false);
+    assert.equal(offlineEvidenceRecord.freshExecution, true);
+    assert.equal(offlineEvidenceRecord.evidencePath, null);
+    assert.equal(offlineEvidenceRecord.evidenceRetained, false);
+    assert.match(offlineEvidenceRecord.evidenceSha256, /^[a-f0-9]{64}$/);
+
+    let manualGateRunnerCalls = 0;
+    const invalidEvidence = await realAcceptance({
+      ...args,
+      real: true,
+    }, reportPath, {
+      repoRoot,
+      offlineGateEnv: {
+        RELAY_COLLAB_OFFLINE_EVIDENCE: manualV2Path,
+        RELAY_COLLAB_OFFLINE_NONCE: 'f'.repeat(64),
+      },
+      offlineGateRunner: async () => {
+        manualGateRunnerCalls += 1;
+        throw new Error('manual evidence must not reach the runner');
+      },
+    });
+    assert.equal(invalidEvidence.status, 'blocked');
+    assert.equal(manualGateRunnerCalls, 0);
+    assert.ok(invalidEvidence.blockers.some(({ code }) => (
+      code === 'offline_gate_external_evidence_forbidden'
+    )));
+    assert.ok(!invalidEvidence.blockers.some(({ code }) => code === 'provider_profiles_required'));
+    await assert.rejects(access(acceptanceRoot), { code: 'ENOENT' });
+
+    const noModules = await realAcceptance({
+      ...args,
+      real: true,
+      preflight: true,
+    }, reportPath, { repoRoot });
     assert.equal(noModules.status, 'blocked');
     assert.equal(noModules.readiness.stages.managedInitiator.status, 'blocked');
     assert.equal(noModules.readiness.stages.managedFinalize.status, 'blocked');
@@ -4435,7 +5202,11 @@ const selfTestPreflight = async (parsed) => {
         await symlink(path.join(ROOT, relative), target);
       }
     }
-    const noProfiles = await realAcceptance({ ...args, real: true }, reportPath, { repoRoot });
+    const noProfiles = await realAcceptance({
+      ...args,
+      real: true,
+      preflight: true,
+    }, reportPath, { repoRoot });
     assert.equal(noProfiles.status, 'blocked');
     assert.equal(noProfiles.readiness.stages.managedInitiator.status, 'ready');
     assert.equal(noProfiles.readiness.stages.managedFinalize.status, 'ready');
@@ -4444,14 +5215,17 @@ const selfTestPreflight = async (parsed) => {
 
     // A valid executable that makes even a version probe observable.
     await writeFile(binary, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(launchMarker)}, 'launched');\n`, { mode: 0o700 });
-    const profile = (transport, { model, effort }) => ({
+    const profile = (harness, transport, { model, effort }) => ({
       status: 'ready',
       verified: true,
       version: '1.2.3',
-      evidenceRef: 'https://example.invalid/profile-fixture',
-      authentication: { status: 'authenticated', evidenceRef: 'https://example.invalid/auth-fixture' },
-      catalogEvidenceRef: 'https://example.invalid/catalog-fixture',
-      configurationEvidenceRef: 'https://example.invalid/configuration-fixture',
+      evidenceRef: OFFICIAL_EVIDENCE_ORIGINS[harness],
+      authentication: {
+        status: 'authenticated',
+        evidenceRef: OFFICIAL_EVIDENCE_ORIGINS[harness],
+      },
+      catalogEvidenceRef: OFFICIAL_EVIDENCE_ORIGINS[harness],
+      configurationEvidenceRef: OFFICIAL_EVIDENCE_ORIGINS[harness],
       transport,
       operations: [...REQUIRED_PROVIDER_OPERATIONS],
       models: [model],
@@ -4463,13 +5237,24 @@ const selfTestPreflight = async (parsed) => {
       effectiveConfigurations: [{
         model,
         effort,
-        evidenceRef: 'https://example.invalid/effective-configuration-fixture',
+        evidenceRef: OFFICIAL_EVIDENCE_ORIGINS[harness],
       }],
+      ...(harness === 'claude' ? { allowedTools: ['Read'] } : {}),
     });
     const fixture = {
-      codex: { binary, permissionProfile: 'fixture-read-only', profile: profile('app-server', parsed.models.codex) },
-      kimi: { binary, profile: profile('kimi-acp-jsonl', parsed.models.kimi) },
-      claude: { binary, profile: profile('permission-host-stream-json', parsed.models.claude) },
+      codex: {
+        binary,
+        permissionProfile: 'fixture-read-only',
+        profile: profile('codex', 'app-server', parsed.models.codex),
+      },
+      kimi: {
+        binary,
+        profile: profile('kimi', 'kimi-acp-jsonl', parsed.models.kimi),
+      },
+      claude: {
+        binary,
+        profile: profile('claude', 'permission-host-stream-json', parsed.models.claude),
+      },
     };
     await writeFile(profiles, JSON.stringify(fixture), { mode: 0o600 });
     const dryArgs = { ...args, profiles, preflight: true };
@@ -4479,11 +5264,22 @@ const selfTestPreflight = async (parsed) => {
     assert.equal(ready.readiness.stages.providerConfig.hostLoaderVerified, true);
     assert.equal(ready.readiness.preflightProviderExecutionsStarted, false);
     assert.equal(ready.acceptance.passed, false);
-    assert.equal(ready.acceptance.required.readiness.status, 'verified');
+    assert.equal(ready.acceptance.required.readiness.status, 'unverified');
     for (const key of ['offlineGate', 'managedInitiator', 'managedFinalize', 'capabilities', 'versions']) {
       assert.equal(ready.acceptance.required[key].status, 'unverified');
     }
     assert.ok(Object.values(ready.runs).every(({ status }) => status === 'not_started'));
+
+    const invalidFactoryFixture = structuredClone(fixture);
+    invalidFactoryFixture.claude.profile.allowedTools = ['Bash(*)'];
+    await writeFile(profiles, JSON.stringify(invalidFactoryFixture), { mode: 0o600 });
+    const invalidFactoryProfile = await realAcceptance(dryArgs, reportPath, { repoRoot });
+    assert.equal(invalidFactoryProfile.readiness.stages.providerConfig.code, 'provider_profiles_invalid');
+    assert.match(
+      invalidFactoryProfile.readiness.stages.providerConfig.message,
+      /allowedTools|official adapter construction failed/i,
+    );
+    await writeFile(profiles, JSON.stringify(fixture), { mode: 0o600 });
 
     await chmod(profiles, 0o644);
     const publicProfile = await realAcceptance(dryArgs, reportPath, { repoRoot });
@@ -4502,12 +5298,65 @@ const selfTestPreflight = async (parsed) => {
     assert.equal(wrongTransport.readiness.stages.providerConfig.code, 'provider_profiles_invalid');
     await writeFile(profiles, JSON.stringify(fixture));
 
-    const blockedGate = await realAcceptance({ ...args, profiles, real: true }, reportPath, { repoRoot });
+    const makeSimulatedOfflineGateRunner = ({ nonceOverride = null } = {}) => (
+      async ({ evidencePath, gateNonce, repoRoot: evidenceRoot }) => {
+        const offlineEvidence = await buildOfflineGateFixtureForSelfTest(
+          nonceOverride || gateNonce,
+          { sourceRoot: evidenceRoot },
+        );
+        await writeFile(
+          evidencePath,
+          `${JSON.stringify(offlineEvidence, null, 2)}\n`,
+          { mode: 0o600 },
+        );
+        await chmod(evidencePath, 0o600);
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          stdout: 'simulated offline gate passed',
+          stderr: '',
+        };
+      }
+    );
+    const wrongBindingNonce = 'f'.repeat(64);
+    const wrongBinding = await realAcceptance({
+      ...args,
+      profiles,
+      real: true,
+    }, reportPath, {
+      repoRoot,
+      offlineGateEnv: {},
+      offlineGateRunner: makeSimulatedOfflineGateRunner({
+        nonceOverride: wrongBindingNonce,
+      }),
+    });
+    assert.equal(wrongBinding.status, 'blocked');
+    assert.ok(wrongBinding.blockers.some(({ code }) => code === 'offline_gate_binding_invalid'));
+    await assert.rejects(access(acceptanceRoot), { code: 'ENOENT' });
+
+    let freshSuccessCalls = 0;
+    const blockedGate = await realAcceptance({
+      ...args,
+      profiles,
+      real: true,
+    }, reportPath, {
+      repoRoot,
+      offlineGateEnv: {},
+      offlineGateRunner: async (options) => {
+        freshSuccessCalls += 1;
+        return makeSimulatedOfflineGateRunner()(options);
+      },
+    });
+    assert.equal(freshSuccessCalls, 1);
     assert.equal(blockedGate.status, 'blocked', JSON.stringify(blockedGate.blockers));
-    assert.equal(blockedGate.readiness.status, 'ready');
-    assert.equal(blockedGate.acceptance.required.offlineGate.status, 'blocked');
+    assert.equal(blockedGate.readiness.status, 'blocked');
+    assert.ok(blockedGate.blockers.some(({ code }) => code === 'kimi_tool_isolation_unavailable'));
+    assert.ok(blockedGate.blockers.some(({ code }) => code === 'codex_external_provider_boundary_missing'));
+    assert.ok(blockedGate.blockers.some(({ code }) => code === 'claude_official_egress_blocked'));
     assert.equal(blockedGate.acceptance.passed, false);
     assert.ok(Object.values(blockedGate.runs).every(({ status }) => status === 'not_started'));
+    await assert.rejects(access(acceptanceRoot), { code: 'ENOENT' });
     await assert.rejects(access(launchMarker), { code: 'ENOENT' });
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -4551,7 +5400,52 @@ const selfTest = async () => {
   });
   assert.equal(forbidden.receipt, null);
   assert.equal(forbiddenReport.blockers[0]?.code, 'runner_authored_collaboration_action');
-  assert.equal(validateOfflineGateEvidence({
+  assert.doesNotThrow(() => {
+    assertOfficialEvidence(
+      'https://learn.chatgpt.com/docs/app-server',
+      'official fixture',
+      'codex',
+    );
+  });
+  for (const invalid of [
+    'https://user:password@learn.chatgpt.com/docs/app-server',
+    'https://learn.chatgpt.com:444/docs/app-server',
+    'https://localhost/docs/app-server',
+    'https://example.invalid/docs/app-server',
+  ]) {
+    assert.throws(
+      () => assertOfficialEvidence(invalid, 'official fixture', 'codex'),
+      /official.*origin|userinfo|port|host/i,
+      invalid,
+    );
+  }
+  const evidenceReport = createReport({
+    models: parsed.models,
+    offlineAccepted: true,
+  });
+  evidenceReport.readiness = {
+    status: 'ready',
+    preflightProviderExecutionsStarted: false,
+    evidence: ['readiness'],
+    stages: {
+      host: { status: 'ready' },
+      managedInitiator: { status: 'ready' },
+      managedFinalize: { status: 'ready' },
+      providerConfig: { status: 'ready' },
+    },
+  };
+  setCriterion(evidenceReport, 'offlineGate', 'verified', ['offline-gate']);
+  await finalizeAcceptance(evidenceReport);
+  assert.deepEqual(
+    evidenceReport.acceptance.required.readiness.evidence,
+    ['readiness'],
+  );
+  assert.deepEqual(
+    evidenceReport.acceptance.required.offlineGate.evidence,
+    ['offline-gate'],
+  );
+  await selfTestPreflight(parsed);
+  const legacyOfflineAudit = await validateOfflineGateEvidence({
     schemaVersion: 1,
     status: 'passed',
     providerRunsStarted: false,
@@ -4559,14 +5453,200 @@ const selfTest = async () => {
       ...suite,
       status: 'passed',
     })),
-  }).status, 'verified');
-  assert.equal(validateOfflineGateEvidence({
+  });
+  assert.equal(legacyOfflineAudit.status, 'blocked');
+  assert.match(legacyOfflineAudit.code, /binding|schema|stale|head|digest/i);
+  assert.equal((await validateOfflineGateEvidence({
     schemaVersion: 1,
     status: 'passed',
     providerRunsStarted: false,
     suites: [],
-  }).status, 'blocked');
+  })).status, 'blocked');
+  const bindingNonce = randomBytes(32).toString('hex');
+  const boundEvidence = await buildOfflineGateFixtureForSelfTest(bindingNonce);
+  const bindingContext = {
+    expectedNonce: bindingNonce,
+    expectedHead: boundEvidence.sourceHead,
+    expectedSourceRoot: boundEvidence.sourceRoot,
+    suiteDigests: new Map(boundEvidence.suites.map((suite) => [
+      suite.path,
+      suite.fileSha256,
+    ])),
+    now: Date.now(),
+  };
+  assert.equal(
+    (await validateOfflineGateEvidence(boundEvidence, bindingContext)).status,
+    'verified',
+  );
+  assert.equal(
+    (await validateOfflineGateEvidence(boundEvidence, {
+      ...bindingContext,
+      expectedNonce: randomBytes(32).toString('hex'),
+    })).code,
+    'offline_gate_binding_invalid',
+  );
+  assert.equal(
+    (await validateOfflineGateEvidence(boundEvidence, {
+      ...bindingContext,
+      expectedHead: 'f'.repeat(boundEvidence.sourceHead.length),
+    })).code,
+    'offline_gate_head_invalid',
+  );
+  const staleOffsetMs = OFFLINE_GATE_MAX_AGE_MS + 1_000;
+  const staleEvidence = {
+    ...boundEvidence,
+    gateStartedAt: new Date(
+      Date.parse(boundEvidence.gateStartedAt) - staleOffsetMs,
+    ).toISOString(),
+    generatedAt: new Date(
+      Date.parse(boundEvidence.generatedAt) - staleOffsetMs,
+    ).toISOString(),
+    suites: boundEvidence.suites.map((suite) => ({
+      ...suite,
+      startedAt: new Date(Date.parse(suite.startedAt) - staleOffsetMs).toISOString(),
+      finishedAt: new Date(Date.parse(suite.finishedAt) - staleOffsetMs).toISOString(),
+    })),
+  };
+  assert.equal(
+    (await validateOfflineGateEvidence(staleEvidence, bindingContext)).code,
+    'offline_gate_stale',
+  );
+  const changedDigestSuite = {
+    ...boundEvidence.suites[0],
+    fileSha256: 'b'.repeat(64),
+  };
+  assert.equal(
+    (await validateOfflineGateEvidence({
+      ...boundEvidence,
+      suites: [changedDigestSuite, ...boundEvidence.suites.slice(1)],
+      suiteManifestDigest: sha256(JSON.stringify([
+        changedDigestSuite,
+        ...boundEvidence.suites.slice(1),
+      ].map((suite) => ({
+        path: suite.path,
+        label: suite.label,
+        fileSha256: suite.fileSha256,
+      })))),
+    }, bindingContext)).code,
+    'offline_gate_suite_digest_invalid',
+  );
   assert.match(sanitizeString('Authorization: Bearer abc.def token=sk-secret-value'), /\[redacted\]/);
+  const sanitized = sanitizeDeep({
+    access_token: 'STRUCTURED_SECRET',
+    nested: { 'api-key': 'NESTED_SECRET' },
+    jsonText: '{"password":"JSON_SECRET","safe":"visible"}',
+    url: 'https://fixture-user:fixture-password@example.com/private',
+  });
+  assert.equal(sanitized.access_token, '[redacted]');
+  assert.equal(sanitized.nested['api-key'], '[redacted]');
+  assert.deepEqual(JSON.parse(sanitized.jsonText), {
+    password: '[redacted]',
+    safe: 'visible',
+  });
+  assert.doesNotMatch(sanitized.url, /fixture-user|fixture-password/);
+  assert.doesNotMatch(JSON.stringify(sanitized), /STRUCTURED_SECRET|NESTED_SECRET|JSON_SECRET/);
+  const embeddedProviderError = sanitizeString(
+    'provider failed: {"access_token":"EMBEDDED_DUMMY_SECRET"}',
+  );
+  assert.doesNotMatch(embeddedProviderError, /EMBEDDED_DUMMY_SECRET/);
+  assert.match(embeddedProviderError, /\[redacted\]/);
+  const nestedProviderError = sanitizeString(
+    'provider failed: {"outer":{"refresh_token":"NESTED_DUMMY_SECRET"},"url":"https://dummy-user:dummy-password@example.com"}',
+  );
+  assert.doesNotMatch(nestedProviderError, /NESTED_DUMMY_SECRET|dummy-user|dummy-password/);
+  assert.match(nestedProviderError, /\[redacted\]/);
+  const quotedProviderError = sanitizeString(
+    'provider failed: access_token="QUOTED_DUMMY_SECRET" password=\'PASSWORD_DUMMY_SECRET\'',
+  );
+  assert.doesNotMatch(quotedProviderError, /QUOTED_DUMMY_SECRET|PASSWORD_DUMMY_SECRET/);
+  const p8Capabilities = await inspectP8Capabilities();
+  assert.equal(p8Capabilities.status, 'blocked');
+  assert.deepEqual(
+    p8Capabilities.capabilities.map(({ code }) => code),
+    [
+      'kimi_tool_isolation_unavailable',
+      'codex_external_provider_boundary_missing',
+      'claude_official_egress_blocked',
+    ],
+  );
+  await assert.rejects(
+    discoverSourceRoots({
+      run: async () => ({ code: 1, stdout: '', stderr: 'worktree enumeration failed' }),
+    }),
+    /git worktree list failed/i,
+  );
+  await assert.rejects(
+    discoverSourceRoots({
+      run: async () => ({ code: 0, stdout: 'damaged output\n', stderr: '' }),
+    }),
+    /worktree list output is damaged/i,
+  );
+  await assert.rejects(
+    discoverSourceRoots({
+      run: async () => ({
+        code: 0,
+        stdout: `worktree ${path.join(os.tmpdir(), 'missing-worktree-candidate')}\n`,
+        stderr: '',
+      }),
+    }),
+    /cannot canonicalize worktree candidate/i,
+  );
+  const expectedProfileInfo = {
+    dev: 1,
+    ino: 2,
+    size: 2,
+    mode: 0o100600,
+    uid: typeof process.getuid === 'function' ? process.getuid() : 0,
+  };
+  const stableProfileHandleInfo = {
+    isFile: () => true,
+    dev: 1n,
+    ino: 2n,
+    size: 2n,
+    mode: 0o100600n,
+    uid: BigInt(expectedProfileInfo.uid),
+    mtimeNs: 10n,
+    ctimeNs: 20n,
+  };
+  let requestedReadLength = 0;
+  await assert.rejects(
+    readBoundedPrivateFile('/fixture/profile.json', expectedProfileInfo, {
+      openFile: async () => ({
+        stat: async () => stableProfileHandleInfo,
+        read: async (buffer, offset, length) => {
+          requestedReadLength = Math.max(requestedReadLength, length);
+          buffer.fill(0x61, offset, offset + length);
+          return { bytesRead: length };
+        },
+        close: async () => {},
+      }),
+    }),
+    /exceed/i,
+  );
+  assert.ok(requestedReadLength <= MAX_PROVIDER_PROFILE_BYTES + 1);
+  let profileStatCount = 0;
+  let fakeBytesRead = 0;
+  await assert.rejects(
+    readBoundedPrivateFile('/fixture/profile.json', expectedProfileInfo, {
+      openFile: async () => ({
+        stat: async () => {
+          profileStatCount += 1;
+          return profileStatCount === 1
+            ? stableProfileHandleInfo
+            : { ...stableProfileHandleInfo, size: 3n, mtimeNs: 11n };
+        },
+        read: async (buffer, offset, length) => {
+          const bytesRead = Math.min(length, 2 - fakeBytesRead);
+          if (bytesRead <= 0) return { bytesRead: 0 };
+          buffer.fill(0x61, offset, offset + bytesRead);
+          fakeBytesRead += bytesRead;
+          return { bytesRead };
+        },
+        close: async () => {},
+      }),
+    }),
+    /changed while being read/i,
+  );
   assert.equal(PARTICIPANTS.claude.adapterId, 'claude-code-permission-host');
   assert.deepEqual(OFFICIAL_ADAPTER_FACTORY, {
     codex: 'codex-app-server',
@@ -4818,12 +5898,16 @@ const selfTest = async () => {
 
   const missing = await inspectRequiredFiles('/path/that/does/not/exist');
   assert.deepEqual(missing, [...REQUIRED_SOURCE_FILES]);
-  await selfTestPreflight(parsed);
-
   const planned = await runChildForSelfTest(['--plan']);
   assert.equal(planned.code, 0, planned.stderr);
   const plan = JSON.parse(planned.stdout);
   assert.equal(plan.providerRunsStarted, false);
+  assert.equal(plan.offlineEvidenceContract, OFFLINE_GATE_CONTRACT);
+  assert.equal(plan.offlineEvidenceBinding.gateNonce, true);
+  assert.equal(plan.offlineEvidenceBinding.sourceHead, true);
+  assert.equal(plan.freshOfflineGateRequired, true);
+  assert.equal(plan.externalOfflineEvidenceAccepted, false);
+  assert.equal(plan.smokeRealDelegatesToE2e, true);
   assert.deepEqual(Object.keys(plan.runs), ['E1', 'E2', 'E3', 'P1', 'C1']);
   assert.deepEqual(plan.requiredReportKeys, [...REQUIRED_REPORT_KEYS]);
   assert.equal(plan.safety.importsAdapterModules, false);
@@ -4885,6 +5969,13 @@ const selfTest = async () => {
   assert.equal(inertPlan.code, 0, inertPlan.stderr);
   await assert.rejects(access(inertRoot), { code: 'ENOENT' });
 
+  const parameterError = await runChildForSelfTest([
+    '--unknown=provider failed: {"access_token":"EMBEDDED_DUMMY_SECRET"}',
+  ]);
+  assert.equal(parameterError.code, 2);
+  assert.doesNotMatch(parameterError.stderr, /EMBEDDED_DUMMY_SECRET/);
+  assert.match(parameterError.stderr, /\[redacted\]/);
+
   const help = await runChildForSelfTest(['--help']);
   assert.equal(help.code, 0);
   assert.match(help.stdout, /--real/);
@@ -4926,13 +6017,84 @@ const selfTest = async () => {
   }, null, 2));
 };
 
-const realAcceptance = async (args, reportPath, { repoRoot = ROOT } = {}) => {
+const realAcceptance = async (args, reportPath, {
+  repoRoot = ROOT,
+  offlineGateRunner = null,
+  offlineGateEnv = process.env,
+  offlineGateNow = Date.now(),
+} = {}) => {
   const report = createReport({
     models: args.models,
     offlineAccepted: false,
   });
   let context = null;
+  let offlinePreflight = null;
   try {
+    if (args.preflight !== true) {
+      offlinePreflight = await runFreshOfflineGate({
+        repoRoot,
+        sourceRoots: args.sourceRoots || [],
+        env: offlineGateEnv,
+        runner: offlineGateRunner,
+        now: offlineGateNow,
+      });
+      if (offlinePreflight.status !== 'verified') {
+        report.readiness = {
+          status: 'blocked',
+          preflightProviderExecutionsStarted: false,
+          stages: {
+            offlineGate: {
+              status: 'blocked',
+              code: offlinePreflight.code,
+              message: offlinePreflight.message,
+            },
+          },
+        };
+        setCriterion(report, 'offlineGate', 'blocked', []);
+        setCriterion(report, 'capabilities', 'blocked', []);
+        setCriterion(report, 'versions', 'unverified', []);
+        addBlocker(report, {
+          category: 'offline-gate',
+          code: offlinePreflight.code,
+          status: 'blocked',
+          message: offlinePreflight.message,
+        });
+        report.status = 'blocked';
+        return report;
+      }
+
+      const p8Capabilities = await inspectP8Capabilities({ repoRoot });
+      if (p8Capabilities.status !== 'ready') {
+        report.p8Capabilities = p8Capabilities;
+        report.readiness = {
+          status: 'blocked',
+          preflightProviderExecutionsStarted: p8Capabilities.providerExecutionsStarted,
+          stages: {
+            p8Capabilities: {
+              status: 'blocked',
+              code: 'p8_capabilities_unavailable',
+              capabilities: p8Capabilities.capabilities,
+            },
+          },
+        };
+        for (const capability of p8Capabilities.capabilities) {
+          if (capability.status === 'ready') continue;
+          addBlocker(report, {
+            category: 'p8-capability',
+            code: capability.code,
+            status: 'blocked',
+            message: capability.message,
+          });
+        }
+        setCriterion(report, 'offlineGate', 'unverified', []);
+        setCriterion(report, 'capabilities', 'blocked', []);
+        setCriterion(report, 'versions', 'unverified', []);
+        report.status = 'blocked';
+        return report;
+      }
+      report.p8Capabilities = p8Capabilities;
+    }
+
     const profileInspection = await inspectProviderProfiles({
       profilesPath: args.profiles,
       sourceRoots: args.sourceRoots || [],
@@ -4942,6 +6104,13 @@ const realAcceptance = async (args, reportPath, { repoRoot = ROOT } = {}) => {
       repoRoot,
       providerConfigStage: profileInspection.stage,
     });
+    if (report.p8Capabilities) {
+      readiness.stages.p8Capabilities = {
+        status: report.p8Capabilities.status,
+        providerExecutionsStarted: report.p8Capabilities.providerExecutionsStarted,
+        capabilities: report.p8Capabilities.capabilities,
+      };
+    }
     report.readiness = readiness;
     for (const [stageName, stage] of Object.entries(readiness.stages)) {
       if (stage.status === 'ready') continue;
@@ -4977,23 +6146,8 @@ const realAcceptance = async (args, reportPath, { repoRoot = ROOT } = {}) => {
       return report;
     }
     if (args.preflight === true) {
-      setCriterion(report, 'readiness', 'verified', []);
+      setCriterion(report, 'readiness', 'unverified', []);
       report.status = 'ready';
-      return report;
-    }
-    if (!process.env.RELAY_COLLAB_OFFLINE_EVIDENCE) {
-      const message =
-        'RELAY_COLLAB_OFFLINE_EVIDENCE must point to strict P1-P7 suite evidence';
-      addBlocker(report, {
-        category: 'offline-gate',
-        code: 'offline_gate_evidence_required',
-        status: 'blocked',
-        message,
-      });
-      setCriterion(report, 'offlineGate', 'blocked', []);
-      setCriterion(report, 'capabilities', 'blocked', []);
-      setCriterion(report, 'versions', 'unverified', []);
-      report.status = 'blocked';
       return report;
     }
 
@@ -5050,12 +6204,18 @@ const realAcceptance = async (args, reportPath, { repoRoot = ROOT } = {}) => {
     };
     report.acceptanceRoot = paths.acceptanceRoot;
     report.sessionRoot = paths.sessionRoot;
+    const readinessEvidence = await writeEvidence(context, report, {
+      id: 'readiness',
+      kind: 'readiness',
+      payload: report.readiness,
+    });
+    report.readiness.evidence = [readinessEvidence.id];
 
     prepareDispatchEdges(report, context.specs);
     prepareDialogueDirections(report, context.specs);
     await prepareFixture(context, report, context.specs);
     await installHostConfig(context);
-    const offlineReady = await verifyOfflineGate(context, report);
+    const offlineReady = await verifyOfflineGate(context, report, offlinePreflight);
     if (!offlineReady) {
       report.status = 'failed';
       return report;
@@ -5113,7 +6273,7 @@ const main = async () => {
   try {
     args = parseArgs(process.argv.slice(2));
   } catch (error) {
-    console.error(error.message);
+    console.error(safeMessage(error?.message || String(error)));
     console.error('Run node scripts/e2e-collab.mjs --help for usage.');
     process.exitCode = 2;
     return;
@@ -5145,7 +6305,13 @@ const main = async () => {
     process.exitCode = 2;
     return;
   }
-  args.sourceRoots = await discoverSourceRoots();
+  try {
+    args.sourceRoots = await discoverSourceRoots();
+  } catch (error) {
+    console.error(safeMessage(error?.message || String(error)));
+    process.exitCode = 2;
+    return;
+  }
   const lexicalAcceptanceRoot = path.resolve(args.acceptanceRoot);
   const canonicalAcceptanceTarget = await resolvePotentialRealPath(lexicalAcceptanceRoot);
   if (args.sourceRoots.some((sourceRoot) => (

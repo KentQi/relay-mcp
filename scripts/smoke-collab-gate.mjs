@@ -41,6 +41,10 @@ test('gate_help_is_inert', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /--plan/);
   assert.match(result.stdout, /--self-test/);
+  assert.match(
+    result.stdout,
+    /node scripts\/smoke-collab\.mjs --real --profiles <file>/,
+  );
   assert.doesNotMatch(result.stdout, /^== /m);
 });
 
@@ -70,7 +74,9 @@ test('gate_self_test_rejects_missing_or_duplicate_suites_without_launching_child
   assert.equal(summary.childProcessesStarted, false);
   assert.equal(summary.missingSuiteFailureClosed, true);
   assert.equal(summary.duplicateSuiteFailureClosed, true);
-  assert.equal(summary.offlineEvidenceContract, 'structured-suites');
+  assert.equal(summary.offlineEvidenceContract, 'relay-collab-offline-gate-v2');
+  assert.equal(summary.gateNonceBinding, true);
+  assert.equal(summary.realDelegatesToE2e, true);
 });
 
 test('node_test_invocation_runs_only_gate_self_tests', () => {
@@ -80,4 +86,14 @@ test('node_test_invocation_runs_only_gate_self_tests', () => {
   assert.match(output, /gate_plan_is_inert/);
   assert.match(output, /gate_missing_suites_fail_closed/);
   assert.doesNotMatch(output, /Collaboration gate is incomplete/);
+});
+
+test('node_test_context_rejects_real_workflow_arguments_before_gate_self_tests', () => {
+  const result = run(
+    [GATE, '--real', '--profiles', '/nonexistent/relay-e2e-profiles.json'],
+    { NODE_TEST_CONTEXT: '1' },
+  );
+  assert.equal(result.status, 2, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stderr, /NODE_TEST_CONTEXT.*business argument/i);
+  assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /gate_plan_is_inert/);
 });

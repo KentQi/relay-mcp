@@ -61,6 +61,11 @@ const OFFICIAL_ADAPTER_FACTORIES = Object.freeze({
     create: (options) => createClaudePermissionHostAdapter(options),
   }),
 });
+const OFFICIAL_EVIDENCE_ORIGINS = Object.freeze({
+  'codex-app-server': 'https://learn.chatgpt.com',
+  'kimi-acp': 'https://moonshotai.github.io',
+  'claude-permission-host': 'https://code.claude.com',
+});
 
 const PROFILE_CAPABILITY_FIELDS = Object.freeze([
   'version',
@@ -263,7 +268,7 @@ const expectedInstallCapability = (profile, definition, label) => {
   return normalized.capability;
 };
 
-const assertOfficialEvidenceRef = (value, label) => {
+const assertOfficialEvidenceRef = (value, label, officialOrigin) => {
   const evidence = assertString(value, label);
   let parsed;
   try {
@@ -271,20 +276,30 @@ const assertOfficialEvidenceRef = (value, label) => {
   } catch {
     hostFailure('invalid_host_config', `${label} must be an official HTTPS evidence URL`);
   }
-  if (parsed.protocol !== 'https:') {
-    hostFailure('invalid_host_config', `${label} must be an official HTTPS evidence URL`);
+  if (
+    parsed.protocol !== 'https:'
+    || parsed.username !== ''
+    || parsed.password !== ''
+    || parsed.port !== ''
+    || parsed.origin !== officialOrigin
+  ) {
+    hostFailure(
+      'invalid_host_config',
+      `${label} must use the official HTTPS origin ${officialOrigin} without userinfo or a custom port`,
+    );
   }
 };
 
-const assertProfileEvidence = (profile, label) => {
-  assertOfficialEvidenceRef(profile.evidenceRef, `${label}.evidenceRef`);
+const assertProfileEvidence = (profile, label, officialOrigin) => {
+  assertOfficialEvidenceRef(profile.evidenceRef, `${label}.evidenceRef`, officialOrigin);
   assertOfficialEvidenceRef(
     profile.authentication?.evidenceRef,
     `${label}.authentication.evidenceRef`,
+    officialOrigin,
   );
   for (const field of ['catalogEvidenceRef', 'configurationEvidenceRef']) {
     if (profile[field] !== undefined) {
-      assertOfficialEvidenceRef(profile[field], `${label}.${field}`);
+      assertOfficialEvidenceRef(profile[field], `${label}.${field}`, officialOrigin);
     }
   }
   for (const [index, configuration] of (
@@ -295,6 +310,7 @@ const assertProfileEvidence = (profile, label) => {
     assertOfficialEvidenceRef(
       configuration?.evidenceRef,
       `${label}.effectiveConfigurations[${index}].evidenceRef`,
+      officialOrigin,
     );
   }
 };
@@ -415,7 +431,11 @@ const normalizeAdapterInstall = (value, label) => {
       );
     }
   }
-  assertProfileEvidence(profile, `${label}.profile`);
+  assertProfileEvidence(
+    profile,
+    `${label}.profile`,
+    OFFICIAL_EVIDENCE_ORIGINS[factory],
+  );
   const workspaceRoot = assertString(value.workspaceRoot, `${label}.workspaceRoot`);
   if (!path.isAbsolute(workspaceRoot)) {
     hostFailure('invalid_host_config', `${label}.workspaceRoot must be an absolute path`);
@@ -443,6 +463,35 @@ const normalizeAdapterInstall = (value, label) => {
     ...(permissionProfile ? { permissionProfile } : {}),
     expectedCapability: expectedInstallCapability(profile, definition, label),
   };
+};
+
+export const validateOfficialAdapterInstallForPreflight = (
+  value,
+  { label = 'adapter' } = {},
+) => {
+  const install = normalizeAdapterInstall(value, label);
+  const definition = OFFICIAL_ADAPTER_FACTORIES[install.factory];
+  try {
+    const adapter = definition.create({
+      binary: install.binary,
+      profile: structuredClone(install.profile),
+      workspaceRoot: install.workspaceRoot,
+      ...(install.permissionProfile
+        ? { permissionProfile: install.permissionProfile }
+        : {}),
+    });
+    return {
+      factory: install.factory,
+      adapterId: adapter.adapterId,
+      transport: install.transport,
+      version: install.profile.version,
+    };
+  } catch (error) {
+    hostFailure(
+      'adapter_capability_unavailable',
+      `${label}: official adapter construction failed: ${error?.message || String(error)}`,
+    );
+  }
 };
 
 const normalizeBinding = (binding, index, configVersion) => {

@@ -782,6 +782,26 @@ test('host profile rejects secret-like metadata and non-official evidence', asyn
       (error) => error?.code === 'invalid_host_config'
         && /evidenceRef.*HTTPS|official.*HTTPS/i.test(error.message),
     );
+
+    participant.adapter.profile.evidenceRef = 'https://learn.chatgpt.com/docs/app-server';
+    for (const invalid of [
+      'https://user:password@learn.chatgpt.com/docs/app-server',
+      'https://learn.chatgpt.com:444/docs/app-server',
+      'https://localhost/docs/app-server',
+      'https://example.invalid/docs/app-server',
+    ]) {
+      participant.adapter.profile.evidenceRef = invalid;
+      await writeFixtureConfig(fixture);
+      await assert.rejects(
+        loadConfiguredCoordinatorOptions({
+          configPath: fixture.configPath,
+          controlRoot: root,
+        }),
+        (error) => error?.code === 'invalid_host_config'
+          && /official.*origin|userinfo|host|port/i.test(error.message),
+        invalid,
+      );
+    }
   } finally {
     await stopDaemon(root);
     await rm(root, { recursive: true, force: true });

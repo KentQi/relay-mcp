@@ -147,11 +147,11 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
 - `worktree` 交付仍走既有 `relay_claim` 与双提交。代码和测试只在 `executionRoot` 写入；验收后先提交 `relay/T###` 代码，再由 `controlRoot` 只提交 `TASKS.md` / `LOG.md`。中断后先核对已有代码 SHA、控制面 SHA 和 LOG 成对证据，再重跑同一补交。
 - 协作原始账本、socket、凭据、租约、transcript 和用户路径只保存在本机并受 `.relay/collab/` 忽略规则保护。仓库投影只允许结构化 ID、脱敏概况、内容哈希和验收证据，R11 仍负责协议面入库扫描。
 
-离线总入口会按 P1 到 P5 顺序运行现有协作套件，并运行 P7 安全回归。`scripts/smoke-collab-finalize.mjs`、`scripts/smoke-collab-runtime.mjs` 与 `scripts/smoke-collab-host.mjs` 一旦存在会自动并入。阶段分支允许这些待集成文件缺席并显式输出“部分阶段检查通过”，不会把结果标成 P1–P7 最终验收；最终集成必须把三者纳入必跑链。真实三端只在显式 `--real` 时交给 P8 端到端套件：
+离线总入口会按 P1 到 P5 顺序运行现有协作套件，并运行 P7 安全回归。`scripts/smoke-collab-finalize.mjs`、`scripts/smoke-collab-runtime.mjs` 与 `scripts/smoke-collab-host.mjs` 一旦存在会自动并入。阶段分支允许这些待集成文件缺席并显式输出“部分阶段检查通过”，不会把结果标成 P1–P7 最终验收；最终集成必须把三者纳入必跑链。P1–P7 证据使用 v2 契约，绑定本次 gate nonce、当前 HEAD、套件文件摘要、输出/结果摘要与新鲜度。P8 真实入口在任何 fixture 或 provider 调用前自行执行一次无 `--real` 的离线 gate，`smoke-collab --real` 只负责委派 e2e。手工 `RELAY_COLLAB_OFFLINE_EVIDENCE` 与 nonce 路径不再被接受。该绑定关闭静态 JSON 与跨调用/跨 HEAD 复用。同一 UID 能同时控制运行环境和证据文件的主动伪造不属于密码学信任边界。
 
 ```sh
 node scripts/smoke-collab.mjs
-node scripts/smoke-collab.mjs --real
+node scripts/smoke-collab.mjs --real --profiles <file>
 ```
 
 ### 配置
