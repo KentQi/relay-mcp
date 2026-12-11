@@ -592,6 +592,50 @@ try {
     ok(git(root, 'status', '--porcelain', '-uall') === '', 'L7: 未登记 linked worktree 维护出场后 controlRoot 协议面已提交(干净)');
     ok(git(wt, 'status', '--porcelain', '-uall') === '', 'L7: 未登记 linked worktree 代码已提交');
   }
+  {
+    // 普通原生 Git linked worktree 不是 relay 受管任务树:sync/restructure 必须作用于调用方树,
+    // 不能仅因 git common-dir 能反推出 main checkout 就把写入静默重定向过去。
+    const root = await freshRepo('native-linked-write-target');
+    const wt = path.join(mkTmp('native-linked-write-target-checkout'), 'checkout');
+    git(root, 'worktree', 'add', '-b', 'feature/native-write-target', wt, 'HEAD');
+    const mainAgentsPath = path.join(root, 'AGENTS.md');
+    const linkedAgentsPath = path.join(wt, 'AGENTS.md');
+    const mainAgentsBefore = readFileSync(mainAgentsPath, 'utf8');
+    const mainHeadBefore = git(root, 'rev-parse', 'HEAD');
+    appendFileSync(linkedAgentsPath, '\n<!-- native-linked-sync-drift -->\n');
+
+    const synced = await dispatch('relay_sync', { root: wt });
+    ok(!synced.isError && !readFileSync(linkedAgentsPath, 'utf8').includes('native-linked-sync-drift'),
+      'L7-native: relay_sync 清理调用方 linked worktree 的入口漂移', resultText(synced));
+    ok(readFileSync(mainAgentsPath, 'utf8') === mainAgentsBefore,
+      'L7-native: relay_sync 不改主 checkout 的 AGENTS.md');
+    ok(readdirSync(wt).some((name) => name.startsWith('AGENTS.md.relay-bak-'))
+      && !readdirSync(root).some((name) => name.startsWith('AGENTS.md.relay-bak-')),
+    'L7-native: relay_sync 的备份落在实际调用方 linked worktree');
+
+    git(wt, 'add', '-A');
+    git(wt, '-c', 'user.name=native', '-c', 'user.email=native@example.invalid',
+      'commit', '--allow-empty', '-qm', 'native worktree sync result');
+    mkdirSync(path.join(wt, 'lib'));
+    writeFileSync(path.join(wt, 'lib', 'native-helper.js'), 'export const nativeHelper = true;\n');
+    git(wt, 'add', 'lib/native-helper.js');
+    git(wt, '-c', 'user.name=native', '-c', 'user.email=native@example.invalid',
+      'commit', '-qm', 'native worktree restructure fixture');
+
+    const dry = await dispatch('relay_restructure', { root: wt });
+    const dryText = resultText(dry);
+    ok(!dry.isError && /`lib`\s*\|\s*`src\/lib`/.test(dryText),
+      'L7-native: relay_restructure dry-run 分析调用方 linked worktree', dryText);
+    ok(existsSync(path.join(wt, 'lib', 'native-helper.js')) && !existsSync(path.join(root, 'lib')),
+      'L7-native: relay_restructure dry-run 不移动任一树');
+
+    const executed = await dispatch('relay_restructure', { root: wt, confirm: true });
+    ok(!executed.isError && !existsSync(path.join(wt, 'lib'))
+      && existsSync(path.join(wt, 'src', 'lib', 'native-helper.js')),
+    'L7-native: relay_restructure confirm 在实际 linked worktree 执行 git mv', resultText(executed));
+    ok(!existsSync(path.join(root, 'lib')) && git(root, 'rev-parse', 'HEAD') === mainHeadBefore,
+      'L7-native: relay_restructure confirm 不移动主 checkout 且不改其 HEAD');
+  }
   console.log('\n== L8: Fix2a ignored 保护 / 陈旧 worktree / 注册表校验 / cacheDir / claim 降级 ==');
   {
     // R-02:含 ignored 本地内容(.env/node_modules/构建产物)的过期 worktree 默认保留;

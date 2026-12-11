@@ -550,13 +550,14 @@ const loadEngineModule = async (specifier) => {
 const textResult = toolText;
 
 const legacyProtocolWrite = (name, args) => {
-  if (['relay_init', 'relay_onboard', 'relay_sync', 'relay_restructure', 'relay_session_end', 'relay_claim'].includes(name)) {
+  if (['relay_init', 'relay_onboard', 'relay_sync', 'relay_session_end', 'relay_claim'].includes(name)) {
     return name;
   }
+  if (name === 'relay_restructure') return args.confirm === true ? name : null;
   if (name === 'relay_worktree_cleanup') return args.confirm === true ? name : null;
   if (name === 'relay_archive_log') return args.confirm === true ? name : null;
   if (name === 'relay_rescue') {
-    return ['capture', 'checkpoint', 'takeover', 'report', 'drop'].includes(args.action)
+    return args.confirm === true && ['capture', 'checkpoint', 'export', 'takeover', 'report', 'drop'].includes(args.action)
       ? name
       : null;
   }
@@ -603,14 +604,15 @@ export const dispatch = async (name, args) => {
     if (writeTool && existsSync(callArgs.root)) {
       const [
         { checkLegacyWriter },
-        { resolveRelayRoots },
+        { resolveRelayRoots, selectRelayWriteRoot },
       ] = await Promise.all([
         import('./engines/collab/store.mjs'),
         import('./engines/worktree.mjs'),
       ]);
       const roots = await resolveRelayRoots(callArgs.root);
+      const writeRoot = selectRelayWriteRoot(roots);
       const guard = await checkLegacyWriter({
-        controlRoot: roots.controlRoot,
+        controlRoot: writeRoot,
         operation: 'legacy_protocol_write',
       });
       if (!guard.allowed) {

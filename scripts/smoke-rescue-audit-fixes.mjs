@@ -1,7 +1,7 @@
 // 审计修复回归:适配器契约与临时仓库中的接管、恢复、快照和发现行为。
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
@@ -11,6 +11,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 
 const { classifyFromSignals, relayRescue } = await import(path.join(root, 'src/engines/rescue.mjs'));
+const { dispatch } = await import(path.join(root, 'src/contract.mjs'));
 const { parseWithFieldMap, resolveAllProfiles } = await import(path.join(root, 'src/engines/rescue-profiles.mjs'));
 const {
   resolveReceiverProfiles, validateCardWithReceiver, buildReceiverInvocation,
@@ -147,6 +148,30 @@ const fixture = async (name, test) => {
 };
 const takeoverArgs = (dir) => ({ action: 'takeover', id: path.basename(dir), model: 'audit-model', confirm: true, acceptance: 'test:scripts/audit.test.mjs' });
 const receiver = { id: 'fixture', versions: ['1.0'], command: process.execPath, args: ['-e', '0', '{{cardPath}}'] };
+const installActiveBinding = (repo, task = 'T900') => {
+  const executionRoot = path.join(repo, '.relay', 'worktrees', task);
+  mkdirSync(executionRoot, { recursive: true });
+  const bindingsPath = path.join(repo, '.relay', 'collab', 'bindings.json');
+  mkdirSync(path.dirname(bindingsPath), { recursive: true });
+  writeJson(bindingsPath, {
+    version: 1,
+    bindings: [{
+      version: 1,
+      bindingId: 'binding-t088',
+      runId: 'run-t088',
+      mode: 'worktree',
+      controlRoot: repo,
+      initiatorId: 'initiator-t088',
+      status: 'active',
+      task,
+      executionRoot,
+      executionBranch: `relay/${task}`,
+      baseSha: 'a'.repeat(40),
+      claimGeneration: `claim:${'b'.repeat(64)}`,
+    }],
+  });
+  return executionRoot;
+};
 
 await fixture('reanchor', async ({ repo, rescue, configure, capture }) => {
   configure({ receivers: [receiver] });
@@ -263,6 +288,111 @@ await fixture('large-deletion', async ({ repo, capture }) => {
     'I-7:大体积删除与小文件修改共同进入快照', state.snapshotNote);
   ok(/D\s+replaced\/child\.txt/.test(changes) && /A\s+replaced(?:\n|$)/.test(changes),
     'I-7:目录替换为普通文件时仍保留全部变更', state.snapshotNote);
+});
+
+await fixture('legacy-binding-dry-run', async ({ repo, source, rescue, cardDir }) => {
+  const captured = await rescue({
+    action: 'capture', source, id: 'audit', task: 'T900', confirm: true,
+  });
+  if (captured.isError) throw new Error(content(captured));
+  const dir = cardDir();
+  const id = path.basename(dir);
+  const taken = await rescue(takeoverArgs(dir));
+  if (taken.isError) throw new Error(content(taken));
+  installActiveBinding(repo, 'T900');
+
+  const statePath = path.join(dir, 'state.json');
+  const stateBefore = readFileSync(statePath, 'utf8');
+  const entriesBefore = readdirSync(dir).sort().join('\n');
+  const dryCases = [
+    ['capture', { action: 'capture', source, id: 'audit' }],
+    ['checkpoint', { action: 'checkpoint', source, id: 'audit' }],
+    ['takeover', { action: 'takeover', id, model: 'audit-model', acceptance: 'test:scripts/audit.test.mjs' }],
+    ['report', { action: 'report', id, model: 'audit-model', summary: 'dry-run report' }],
+    ['drop', { action: 'drop', id, model: 'audit-model' }],
+  ];
+  for (const [action, args] of dryCases) {
+    const viaDispatch = await dispatch('relay_rescue', { root: repo, ...args });
+    ok(!/active collaboration run|legacy .* writes are blocked|被协作绑定阻止/.test(content(viaDispatch))
+      && /dry-run/.test(content(viaDispatch)),
+    `legacy binding: dispatch 对 ${action} dry-run 不触发写守卫`, content(viaDispatch));
+
+    const direct = await rescue(args);
+    ok(!/active collaboration run|legacy .* writes are blocked/.test(content(direct))
+      && /dry-run/.test(content(direct)),
+    `legacy binding: rescue 引擎对 ${action} 在 confirm 校验后返回 dry-run`, content(direct));
+  }
+  ok(readFileSync(statePath, 'utf8') === stateBefore && readdirSync(dir).sort().join('\n') === entriesBefore,
+    'legacy binding: rescue dry-run 不写 state 或新增接力单文件');
+
+  const restructureDry = await dispatch('relay_restructure', { root: repo });
+  ok(!/active collaboration run|legacy .* writes are blocked|被协作绑定阻止/.test(content(restructureDry))
+    && /干跑/.test(content(restructureDry)),
+  'legacy binding: relay_restructure dry-run 不受写守卫误伤', content(restructureDry));
+  const restructureConfirm = await dispatch('relay_restructure', { root: repo, confirm: true });
+  ok(/active collaboration run|legacy .* writes are blocked|被协作绑定阻止/.test(content(restructureConfirm)),
+    'legacy binding: relay_restructure confirm 仍被写守卫拒绝', content(restructureConfirm));
+
+  const scan = await dispatch('relay_rescue', { root: repo, action: 'scan' });
+  const show = await dispatch('relay_rescue', { root: repo, action: 'show', id });
+  ok(!scan.isError && !show.isError
+    && !/active collaboration run|legacy .* writes are blocked|被协作绑定阻止/.test(content(scan) + content(show)),
+  'legacy binding: scan/show 只读动作保持可用', content(scan).slice(0, 300) + content(show).slice(0, 300));
+
+  const confirmCases = [
+    ['capture', { action: 'capture', source, id: 'audit', confirm: true }],
+    ['checkpoint', { action: 'checkpoint', source, id: 'audit', confirm: true }],
+    ['takeover', { ...takeoverArgs(dir) }],
+    ['report', { action: 'report', id, model: 'audit-model', summary: 'confirmed report', confirm: true }],
+    ['drop', { action: 'drop', id, model: 'audit-model', confirm: true }],
+  ];
+  for (const [action, args] of confirmCases) {
+    const viaDispatch = await dispatch('relay_rescue', { root: repo, ...args });
+    ok(viaDispatch.isError && /被协作绑定阻止/.test(content(viaDispatch)),
+      `legacy binding: dispatch 对 ${action} confirm 维持写守卫`, content(viaDispatch));
+
+    const direct = await rescue(args);
+    ok(direct.isError && /active collaboration run|legacy rescue_.* writes are blocked/.test(content(direct)),
+      `legacy binding: rescue 引擎对 ${action} confirm 维持写前复核`, content(direct));
+  }
+});
+
+await fixture('legacy-binding-export', async ({ repo, source, rescue, cardDir }) => {
+  const captured = await rescue({
+    action: 'capture', source, id: 'audit', task: 'T900', confirm: true,
+  });
+  if (captured.isError) throw new Error(content(captured));
+  const dir = cardDir();
+  const id = path.basename(dir);
+  installActiveBinding(repo, 'T900');
+
+  const statePath = path.join(dir, 'state.json');
+  const handoffPath = path.join(dir, 'handoff.json');
+  const stateBefore = readFileSync(statePath, 'utf8');
+  const dryDispatch = await dispatch('relay_rescue', { root: repo, action: 'export', id });
+  ok(!/active collaboration run|legacy .* writes are blocked|被协作绑定阻止/.test(content(dryDispatch))
+    && /dry-run/.test(content(dryDispatch)) && !existsSync(handoffPath)
+    && readFileSync(statePath, 'utf8') === stateBefore,
+  'legacy binding: dispatch export dry-run 不被写守卫误伤且零写盘', content(dryDispatch));
+  const dryDirect = await rescue({ action: 'export', id });
+  ok(!/active collaboration run|legacy .* writes are blocked/.test(content(dryDirect))
+    && /dry-run/.test(content(dryDirect)) && !existsSync(handoffPath)
+    && readFileSync(statePath, 'utf8') === stateBefore,
+  'legacy binding: rescue 引擎 export dry-run 在首次写盘前返回', content(dryDirect));
+
+  const confirmDispatch = await dispatch('relay_rescue', {
+    root: repo, action: 'export', id, confirm: true,
+  });
+  ok(confirmDispatch.isError && /被协作绑定阻止/.test(content(confirmDispatch))
+    && !existsSync(handoffPath) && readFileSync(statePath, 'utf8') === stateBefore,
+  'legacy binding: dispatch export confirm 在写 handoff/state 前被拒绝', content(confirmDispatch));
+
+  rmSync(handoffPath, { force: true });
+  writeFileSync(statePath, stateBefore);
+  const confirmDirect = await rescue({ action: 'export', id, confirm: true });
+  ok(confirmDirect.isError && /active collaboration run|legacy .* writes are blocked/.test(content(confirmDirect))
+    && !existsSync(handoffPath) && readFileSync(statePath, 'utf8') === stateBefore,
+  'legacy binding: rescue 引擎 export confirm 在首次写盘前复核并拒绝', content(confirmDirect));
 });
 
 await fixture('sqlite', async ({ temp }) => {

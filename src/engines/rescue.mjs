@@ -1529,6 +1529,19 @@ const runCapture = async ({ controlRoot, executionRoot, cfg, args }, mode) => {
       `修复:确认目标无误后重跑并带 confirm:《{"root":"${controlRoot}","action":"${mode}","id":"${safeWanted}","confirm":true}》`,
     ]);
   }
+  const collabGuard = await checkLegacyWriter({
+    controlRoot,
+    task: String(args.task || '').trim(),
+    operation: `rescue_${mode}`,
+  });
+  if (!collabGuard.allowed) {
+    return fail(title, collabGuard.message, [
+      '',
+      `- runId: ${collabGuard.runId || '(未知)'}`,
+      `- 绑定任务: ${collabGuard.task || args.task || '(根级 rescue 写入)'}`,
+      '修复:由该协作 run 的受管路径处理,或在 run 结算后重试。',
+    ]);
+  }
   const scanned = await scanSources(controlRoot, executionRoot, cfg, {
     sourcePath: args.source || '',
     limit: Number.POSITIVE_INFINITY,
@@ -2074,6 +2087,20 @@ const actExport = async ({ controlRoot, args }) => {
     return fail('relay rescue — export', `导出卡片未通过 v2 校验:${check.errors.slice(0, 5).join('; ')}`, [
       '', '修复:重新 capture/checkpoint 生成合法卡片。',
     ]);
+  }
+  if (args.confirm === true) {
+    const collabGuard = await checkLegacyWriter({
+      controlRoot,
+      operation: 'legacy_protocol_write',
+    });
+    if (!collabGuard.allowed) {
+      return fail('relay rescue — export', collabGuard.message, [
+        '',
+        `- runId: ${collabGuard.runId || '(未知)'}`,
+        `- 绑定任务: ${collabGuard.task || '(根级协议面)'}`,
+        '修复:由受管协作 run 完成该写入,或在 run 结算后重试。',
+      ]);
+    }
   }
   const handoffPath = path.join(dir, HANDOFF_NAME);
   if (state.export && state.export.file) {
@@ -2930,18 +2957,6 @@ const actReport = async ({ controlRoot, args }) => {
       '', '修复:保留该目录做取证;人工修复或删除损坏卡片后重新 capture。',
     ]);
   }
-  const collabGuard = await checkLegacyWriter({
-    controlRoot,
-    task: String(state.task?.id || state.task || '').trim(),
-    operation: 'rescue_report',
-  });
-  if (!collabGuard.allowed) {
-    return fail('relay rescue — report', collabGuard.message, [
-      '',
-      `- runId: ${collabGuard.runId || '(未知)'}`,
-      '修复:若该接力单已纳入协作 run,由协调器完成该交接。',
-    ]);
-  }
   // 幂等比较必须用「实际会落盘的规范化 summary」:旧实现拿原始 summary 与已脱敏/截断的
   // state.report.summary 比较,超长或含密钥的 summary 重试永远不相等,被误判成越权。
   const summary = String(args.summary ?? '').trim();
@@ -2958,6 +2973,18 @@ const actReport = async ({ controlRoot, args }) => {
   if (!summary) return fail('relay rescue — report', 'report 需要 `summary`(做了什么、还剩什么)。');
   if (args.confirm !== true) {
     return fail('relay rescue — report(dry-run)', `将回写结果并释放派发权,但未写盘:需要 \`confirm: true\`。`);
+  }
+  const collabGuard = await checkLegacyWriter({
+    controlRoot,
+    task: String(state.task?.id || state.task || '').trim(),
+    operation: 'rescue_report',
+  });
+  if (!collabGuard.allowed) {
+    return fail('relay rescue — report', collabGuard.message, [
+      '',
+      `- runId: ${collabGuard.runId || '(未知)'}`,
+      '修复:若该接力单已纳入协作 run,由协调器完成该交接。',
+    ]);
   }
   const dispatchRaw = await readDispatchWithAge(rescueDir(controlRoot, id));
   if (dispatchRaw && dispatchRaw.busy) {
@@ -3085,19 +3112,6 @@ const actDrop = async ({ controlRoot, args }) => {
       '', '修复:确认没有 worker 在跑后人工检查该目录;drop 不会删除无法校验的卡(避免误删唯一现场)。',
     ]);
   }
-  const collabGuard = await checkLegacyWriter({
-    controlRoot,
-    task: String(state.task?.id || state.task || '').trim(),
-    operation: 'rescue_drop',
-  });
-  if (!collabGuard.allowed) {
-    return fail('relay rescue — drop', collabGuard.message, [
-      '',
-      `- runId: ${collabGuard.runId || '(未知)'}`,
-      '修复:先结算协作 run,再清理对应接力单。',
-    ]);
-  }
-
   // #14(审计):drop 会递归删除目录 + 删掉**唯一**指向现场的快照 ref,因此必须有持有者守卫与
   // 符号链接防线。旧实现两条都没有:正在接力中的卡会被删掉,接手者 report 时报「不存在」。
   const lockPath = path.join(controlRoot, RESCUE_REL, id, LOCK_NAME);
@@ -3134,6 +3148,18 @@ const actDrop = async ({ controlRoot, args }) => {
       'dry-run:未删除任何东西。',
       `确认删除:《{"root":"${controlRoot}","action":"drop","id":"${id}","confirm":true}》`,
     ].join('\n'));
+  }
+  const collabGuard = await checkLegacyWriter({
+    controlRoot,
+    task: String(state.task?.id || state.task || '').trim(),
+    operation: 'rescue_drop',
+  });
+  if (!collabGuard.allowed) {
+    return fail('relay rescue — drop', collabGuard.message, [
+      '',
+      `- runId: ${collabGuard.runId || '(未知)'}`,
+      '修复:先结算协作 run,再清理对应接力单。',
+    ]);
   }
   // confirm 后必须自己持有同一把卡锁;只看一眼 holder 再 rm 会让 takeover/drop 跨进程双赢。
   const dropHolder = model || `drop:${process.pid}`;
@@ -3211,21 +3237,6 @@ export const relayRescue = async (args = {}) => {
   const roots = await resolveRelayRoots(inputRoot);
   const controlRoot = roots.controlRoot;
   const executionRoot = roots.executionRoot;
-  if (['capture', 'checkpoint'].includes(action)) {
-    const collabGuard = await checkLegacyWriter({
-      controlRoot,
-      task: String(args.task || '').trim(),
-      operation: `rescue_${action}`,
-    });
-    if (!collabGuard.allowed) {
-      return fail(`relay rescue — ${action}`, collabGuard.message, [
-        '',
-        `- runId: ${collabGuard.runId || '(未知)'}`,
-        `- 绑定任务: ${collabGuard.task || args.task || '(根级 rescue 写入)'}`,
-        '修复:由该协作 run 的受管路径处理,或在 run 结算后重试。',
-      ]);
-    }
-  }
   const cfg = await readManifestConfig(controlRoot);
   // 来源格式描述符:内置参考描述 + 项目/用户自定义描述符(manifest.rescue.profiles)。
   // 核心不认识任何具体 harness;未声明 sources 时**不扫描任何目录**。
