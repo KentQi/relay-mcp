@@ -3478,3 +3478,35 @@ test('cancel_without_finalize_releases_only_own_binding', async () => {
     await rm(publishingRoot, { recursive: true, force: true });
   }
 });
+
+test('different_task_can_claim_during_active_run', async (t) => {
+  const root = await makeRoot();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bound = await makeManagedWorktreeFixture(root);
+  const { dispatch } = await import('../src/contract.mjs');
+  const { ensureBindingLedger, publishRootBinding, readClaimGeneration } = await load(STORE_MODULE);
+  const taskFile = path.join(root, 'TASKS.md');
+  const before = await readFile(taskFile, 'utf8');
+  await writeFile(taskFile, `${before}\n- [ ] T931 unrelated task\n  验收: node --test fixture.mjs\n`);
+
+  await ensureBindingLedger(root);
+  await publishRootBinding({
+    controlRoot: root,
+    runId: 'run-dispatch-task-scope',
+    mode: 'worktree',
+    task: 'T930',
+    initiatorId: 'initiator-1',
+    executionRoot: bound.executionRoot,
+    executionBranch: 'relay/T930',
+    baseSha: bound.baseline,
+    claimGeneration: await readClaimGeneration(root, 'T930'),
+  });
+
+  const related = await dispatch('relay_claim', { root, task: 'T930', model: 'fixture-model' });
+  assert.equal(related.isError, true);
+  assert.match(related.content[0].text, /run-dispatch-task-scope/);
+
+  const unrelated = await dispatch('relay_claim', { root, task: 'T931', model: 'other-model' });
+  assert.notEqual(unrelated.isError, true, unrelated.content[0].text);
+  assert.match(await readFile(taskFile, 'utf8'), /\[~\] T931.*other-model/);
+});
