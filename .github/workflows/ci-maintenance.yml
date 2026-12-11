@@ -1,0 +1,34 @@
+name: relay-ci-maintenance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_TEST_CONTEXT: ""
+
+jobs:
+  maintenance-core:
+    name: relay-maintenance-core-linux-x64-node24
+    if: >-
+      github.repository == 'KentQi/relay-mcp' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Assert actual maintenance runner platform, architecture, and Node version
+        env:
+          EXPECTED_PLATFORM: linux
+          EXPECTED_ARCH: x64
+          EXPECTED_NODE_MAJOR: 24
+        run: node .github/workflows/assert-runner.mjs
+      - name: Core regression suite
+        run: npm run test:core
