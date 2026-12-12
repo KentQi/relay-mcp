@@ -235,20 +235,67 @@ test('windows_structural_paths_compare_directory_identity', () => {
   );
 });
 
-test('windows_structural_records_use_native_canonical_roots', () => {
+test('windows_structural_paths_canonicalize_short_name_aliases_with_native_realpath', () => {
+  const shortRoot = String.raw`C:\Users\RUNNER~1\AppData\Local\Temp\relay-runtime`;
+  const longRoot = String.raw`C:\Users\runneradmin\AppData\Local\Temp\relay-runtime`;
+  const target = path.win32.join(
+    longRoot,
+    '.relay',
+    'collab',
+    'run-result',
+    'results',
+    'node-result',
+  );
+  const canonical = new Map([
+    [shortRoot, longRoot],
+    [target, target],
+  ]);
+  const originalNative = realpathSync.native;
+  realpathSync.native = (value) => canonical.get(value) || value;
+  try {
+    assert.equal(
+      windowsStructuralFixture.relativeStructuralPath(shortRoot, target),
+      path.win32.join('.relay', 'collab', 'run-result', 'results', 'node-result'),
+    );
+  } finally {
+    realpathSync.native = originalNative;
+  }
+});
+
+test('windows_structural_records_use_native_canonical_roots', async () => {
   const repo = createRepository();
   try {
     assert.equal(repo.root, realpathSync.native(repo.root));
-    const { record } = createRegisteredCaptureWriter({
-      repo,
-      runId: 'run-native-canonical-roots',
+    const runId = 'run-native-canonical-roots';
+    const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+    const created = await manager.manager.createWriterWorktree({
+      runId,
+      nodeId: 'node-a',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+      grantVersion: 1,
     });
+    assert.equal(created.ok, true, created.message);
+    const { worktree: record } = created;
     assert.equal(record.absolutePath, realpathSync.native(record.absolutePath));
     assert.equal(record.executionRoot, realpathSync.native(repo.root));
     assert.equal(
       record.executionFence.workspaceRoot,
       realpathSync.native(record.absolutePath),
     );
+    const { store } = await createCaptureLedger({
+      repo,
+      runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.run.executionRoot, record.executionRoot);
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }
