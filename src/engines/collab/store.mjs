@@ -664,7 +664,35 @@ const validateWriterRecord = (record) => (
   && typeof record.registeredAt === 'string'
 );
 
-const classifyDurableRunState = ({ state, runId, root }) => {
+const readRootIdentity = async (root) => {
+  const info = await lstat(root, { bigint: true });
+  return {
+    version: 1,
+    dev: info.dev.toString(),
+    ino: info.ino.toString(),
+    birthtimeNs: info.birthtimeNs.toString(),
+  };
+};
+
+const rootIdentityMatches = (recorded, current) => (
+  recorded
+  && typeof recorded === 'object'
+  && !Array.isArray(recorded)
+  && recorded.version === 1
+  && typeof recorded.dev === 'string'
+  && typeof recorded.ino === 'string'
+  && typeof recorded.birthtimeNs === 'string'
+  && recorded.dev === current.dev
+  && recorded.ino === current.ino
+  && recorded.birthtimeNs === current.birthtimeNs
+);
+
+const classifyDurableRunState = ({
+  state,
+  runId,
+  root,
+  currentRootIdentity,
+}) => {
   if (!state || typeof state !== 'object' || Array.isArray(state)) {
     return {
       authority: 'ambiguous',
@@ -726,10 +754,13 @@ const classifyDurableRunState = ({ state, runId, root }) => {
       reason: `committed run identity ${JSON.stringify(run.runId)} does not match ${runId}`,
     };
   }
-  if (run.controlRoot !== root) {
+  if (
+    run.rootIdentity != null
+    && !rootIdentityMatches(run.rootIdentity, currentRootIdentity)
+  ) {
     return {
       authority: 'ambiguous',
-      reason: 'committed run controlRoot does not match the guarded root',
+      reason: 'committed run root identity does not match the guarded root',
     };
   }
   if (!['result', 'worktree'].includes(run.mode)) {
@@ -935,6 +966,7 @@ const readCommittedRun = async (controlRoot, runId, {
 const findDurableRunEvidence = async (root) => {
   const collabDir = path.join(root, COLLAB_REL);
   const entries = await readdir(collabDir, { withFileTypes: true });
+  const currentRootIdentity = await readRootIdentity(root);
   const evidence = [];
   for (const entry of entries) {
     if (
@@ -1025,6 +1057,7 @@ const findDurableRunEvidence = async (root) => {
           state: recovered.state,
           runId: entry.name,
           root,
+          currentRootIdentity,
         }),
         ...fileEvidence,
       });
@@ -1960,16 +1993,26 @@ export class CollabStore {
 
   async initializeRun(runId, state) {
     const id = ensureRunId(runId);
-    const dir = await this.runDir(id);
+    const root = await canonicalRoot(this.controlRoot);
+    const dir = path.join(root, COLLAB_REL, id);
+    const persistedState = clone(state);
+    if (
+      persistedState?.run
+      && typeof persistedState.run === 'object'
+      && !Array.isArray(persistedState.run)
+      && persistedState.run.rootIdentity == null
+    ) {
+      persistedState.run.rootIdentity = await readRootIdentity(root);
+    }
     await assertNoSymlinkComponents(
-      await canonicalRoot(this.controlRoot),
+      root,
       COLLAB_REL,
       'collaboration record directory',
     );
-    await ensurePrivateDirectory(path.join(await canonicalRoot(this.controlRoot), COLLAB_REL), 'collaboration record directory');
+    await ensurePrivateDirectory(path.join(root, COLLAB_REL), 'collaboration record directory');
     await ensurePrivateDirectory(dir, `collaboration run ${id}`);
 
-    return withRunLock(await canonicalRoot(this.controlRoot), id, async () => {
+    return withRunLock(root, id, async () => {
       const ledger = path.join(dir, 'ledger.log');
       const boundary = path.join(dir, 'boundary.json');
       let ledgerInfo = null;
@@ -2067,7 +2110,7 @@ export class CollabStore {
         at: nowIso(),
         kind: 'run_initialized',
         data: {
-          state: clone(state),
+          state: clone(persistedState),
           event: { type: 'run_initialized' },
         },
         prevDigest: '',
@@ -2107,7 +2150,7 @@ export class CollabStore {
         headDigest: record.digest,
       }));
       return {
-        state: clone(state),
+        state: clone(persistedState),
         boundary: await parseBoundary(boundary, id),
         events: [{ seq: 1, at: record.at, type: 'run_initialized' }],
         uncommittedTailBytes: 0,
