@@ -72,6 +72,14 @@ const jobBlock = (workflow, name) => {
   return lines.slice(start, next === -1 ? undefined : next).join('\n');
 };
 
+const hasLinuxFullGateStep = (gate) => {
+  if (/^ {4}if\s*:/m.test(gate)) return false;
+  return gate.split(/^ {6}- /m).slice(1).some((step) => (
+    /^ {8}run: node --test scripts\/smoke-collab\.mjs$/m.test(step)
+    && !/^ {8}if\s*:/m.test(step)
+  ));
+};
+
 const findYamlParser = () => {
   const python = spawnSync(
     'python3',
@@ -182,7 +190,7 @@ test('CI exposes independent gate, protocol, and fence checks', () => {
   assert.match(gate, /run: node --test scripts\/smoke-ci-workflow\.mjs/);
   assert.match(gate, /run: node --test scripts\/smoke-collab-gate\.mjs/);
   assert.match(gate, /run: node scripts\/e2e-collab\.mjs --self-test/);
-  assert.match(gate, /run: node --test scripts\/smoke-collab\.mjs/);
+  assert.ok(hasLinuxFullGateStep(gate), 'full Linux gate must execute unconditionally');
 
   assert.match(protocol, /name: relay-collab-protocol-\$\{\{ matrix\.os \}\}-\$\{\{ matrix\.arch \}\}-node\$\{\{ matrix\.node \}\}/);
   assert.match(fence, /name: relay-fence-\$\{\{ matrix\.os \}\}-\$\{\{ matrix\.arch \}\}-node24/);
@@ -207,6 +215,16 @@ test('CI exposes independent gate, protocol, and fence checks', () => {
     fence,
     /- name: Full collaboration gate with native macOS fence\n        if: runner\.os == 'macOS'\n        env:\n          RELAY_COLLAB_SUITE_TIMEOUT_MS: '600000'\n        run: node scripts\/smoke-collab\.mjs/,
   );
+});
+
+test('Linux full gate check rejects commented and disabled workflow steps', () => {
+  const gate = jobBlock(read(CI_PATH), 'collab-gate-self-test');
+  const command = '        run: node --test scripts/smoke-collab.mjs';
+  const commented = gate.replace(command, '        # ' + command.trimStart());
+  const disabled = gate.replace(command, '        if: false\n' + command);
+  assert.equal(hasLinuxFullGateStep(gate), true);
+  assert.equal(hasLinuxFullGateStep(commented), false);
+  assert.equal(hasLinuxFullGateStep(disabled), false);
 });
 
 test('CI_RUNNER is isolated to a trusted manual maintenance workflow', () => {
