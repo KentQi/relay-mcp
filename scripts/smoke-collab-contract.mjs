@@ -308,6 +308,8 @@ const normalizeLegacyRescueShow = (result, paths, rescueId) => {
 };
 
 const copyLegacyRescueFixture = (sourceRoot, targetRoot, replacementRoot) => {
+  // <<ROOT>> sits inside JSON strings, so Windows path separators must be JSON-escaped.
+  const jsonReplacementRoot = JSON.stringify(String(replacementRoot)).slice(1, -1);
   const walk = (relativePath = '') => {
     const source = path.join(sourceRoot, relativePath);
     const target = path.join(targetRoot, relativePath);
@@ -316,7 +318,7 @@ const copyLegacyRescueFixture = (sourceRoot, targetRoot, replacementRoot) => {
       for (const entry of readdirSync(source)) walk(path.join(relativePath, entry));
       return;
     }
-    const text = readFileSync(source, 'utf8').split('<<ROOT>>').join(replacementRoot);
+    const text = readFileSync(source, 'utf8').split('<<ROOT>>').join(jsonReplacementRoot);
     writeFileSync(target, text);
   };
   walk();
@@ -477,6 +479,30 @@ test('legacy_15_tools_unchanged_and_total_16', async () => {
     else nonAscii += 1;
   }
   assert.ok(Math.ceil(ascii / 4 + nonAscii * 2) <= 4096, 'tools/list exceeds ~4096 tokens');
+});
+
+test('legacy_rescue_fixture_keeps_windows_paths_as_json_strings', () => {
+  const targetRoot = mkdtempSync(path.join(tmpdir(), 'relay-legacy-rescue-path-'));
+  const windowsRoot = String.raw`C:\ci\relay-mcp`;
+  try {
+    copyLegacyRescueFixture(
+      path.join(ROOT, 'scripts', 'fixtures', 'rescue', 'claude'),
+      targetRoot,
+      windowsRoot,
+    );
+    const transcriptPath = path.join(
+      targetRoot,
+      'projects',
+      '-repo',
+      'sess-fixture-b',
+      'subagents',
+      'agent-claude-ok.jsonl',
+    );
+    const firstRecord = JSON.parse(readFileSync(transcriptPath, 'utf8').split('\n')[0]);
+    assert.equal(firstRecord.cwd, windowsRoot);
+  } finally {
+    rmSync(targetRoot, { recursive: true, force: true });
+  }
 });
 
 test('legacy_representative_receipts_match_c7db361_baseline', async () => {
