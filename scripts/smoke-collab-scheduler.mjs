@@ -2406,6 +2406,66 @@ test('node_scoped_staged_cancel_survives_orphan_reconcile', async () => {
   }
 });
 
+test('staged_node_cancel_requires_the_original_request_id', async () => {
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  const fixture = await setupRun({
+    runId: 'run-node-cancel-lost-request-id',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await seedActiveCancelTurns(fixture, [
+      { turnId: 'turn-n1', nodeId: 'n1', participantId: 'a' },
+    ]);
+    const transact = fixture.store.transact.bind(fixture.store);
+    let interrupted = false;
+    fixture.store.transact = async (...args) => {
+      const result = await transact(...args);
+      if (!interrupted && args[1]?.idempotencyKey) {
+        interrupted = true;
+        fixture.store.transact = transact;
+        const error = new Error('simulated process exit after node cancel staging');
+        error.code = 'simulated_process_exit';
+        throw error;
+      }
+      return result;
+    };
+    const originalRequestId = 'original-node-cancel-request';
+    await assert.rejects(
+      fixture.scheduler.cancel(fixture.runId, {
+        nodeId: 'n1',
+        requestId: originalRequestId,
+      }),
+      (error) => error.code === 'simulated_process_exit',
+    );
+
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: new fixture.store.constructor({ controlRoot: fixture.root }),
+      adapters: { a: adapter },
+    });
+    const blocked = await restarted.cancel(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'different-node-cancel-request',
+    });
+    assert.equal(blocked.status, 'blocked', JSON.stringify(blocked));
+    assert.match(
+      blocked.blocked.continueCondition,
+      new RegExp(`original requestId.*${originalRequestId}`),
+      JSON.stringify(blocked),
+    );
+
+    const retried = await restarted.cancel(fixture.runId, {
+      nodeId: 'n1',
+      requestId: originalRequestId,
+    });
+    assert.equal(retried.status, 'completed', JSON.stringify(retried));
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 
 // --- t088-cancel-runloop regressions ---
 const fallbackLimits = (fallback) => {

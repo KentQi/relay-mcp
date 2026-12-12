@@ -3010,7 +3010,18 @@ export class CollabScheduler {
         const targetTurns = state.run.turns.filter((turn) => !nodeId || turn.nodeId === nodeId);
         const unfinished = targetTurns.find((turn) => ['capturing', 'cancelling'].includes(turn.status));
         if (unfinished) {
-          return { state, result: { unfinished: clone(unfinished) } };
+          const stagedIntent = cancelIntentForTurn(
+            scheduler,
+            runId,
+            unfinished.turnId,
+          );
+          return {
+            state,
+            result: {
+              unfinished: clone(unfinished),
+              stagedRequestId: stagedIntent?.requestId || null,
+            },
+          };
         }
         if (!nodeId) {
           state.cancelling = true;
@@ -3029,6 +3040,7 @@ export class CollabScheduler {
         }
         const cancelIntents = cancelIntentsFor(scheduler);
         cancelIntents[idempotencyKey] = {
+          requestId: validated.details.request.requestId,
           requestDigest: cancelDigest,
           target: cancelIntentTarget(
             requestedTurns.map((turn) => turn.turnId),
@@ -3064,7 +3076,9 @@ export class CollabScheduler {
       return blockedResult({
         code: 'effect_unknown',
         message: `turn ${requested.unfinished.turnId} is ${requested.unfinished.status}`,
-        continueCondition: 'wait for capture or reconcile the existing cancellation before retrying',
+        continueCondition: requested.stagedRequestId
+          ? `reuse the original requestId ${JSON.stringify(requested.stagedRequestId)} to finish the staged cancellation`
+          : 'wait for capture or reconcile the existing cancellation before retrying',
       });
     }
     const evidence = [];
