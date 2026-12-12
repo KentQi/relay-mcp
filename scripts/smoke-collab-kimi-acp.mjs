@@ -828,6 +828,10 @@ test('cancel_uses_official_notification_and_requires_cancelled_stop_reason', asy
 
   const startedPromise = adapter.startTurn(opened.session, inputFor('turn-cancel'));
   await waitFor(() => opened.session.activeTurn);
+  const callRef = opened.session.activeTurn.callRef;
+  assert.ok(adapter.getCapability().operations.includes('probeTurn'));
+  assert.ok(callRef);
+  assert.equal((await adapter.probeTurn(callRef)).status, 'unknown');
   const cancelled = await adapter.cancelTurn(opened.session.activeTurn);
   const started = await startedPromise;
 
@@ -837,6 +841,14 @@ test('cancel_uses_official_notification_and_requires_cancelled_stop_reason', asy
   assert.equal(started.status, 'cancelled');
   assert.equal(started.code, 'cancelled');
   assert.equal(started.turn.status, 'cancelled');
+  const observed = await adapter.probeTurn(callRef);
+  assert.equal(observed.status, 'terminated');
+  assert.equal(observed.callRef, callRef);
+  assert.equal(observed.evidence.turnId, cancelled.turn.turnId);
+  observed.evidence.turnId = 'modified';
+  assert.equal((await adapter.probeTurn(callRef)).evidence.turnId, cancelled.turn.turnId);
+  assert.equal((await adapter.probeTurn('foreign-' + callRef)).status, 'unknown');
+  assert.equal((await adapter.probeTurn(null)).status, 'unknown');
   assert.deepEqual(
     harness.notifications('session/cancel')[0].params,
     { sessionId: 'official-session-1' },

@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { createTurnObservations } from './turn-observations.mjs';
 import {
-  ADAPTER_OPERATIONS,
+  OBSERVABLE_ADAPTER_OPERATIONS,
   collabConstraintsDigest,
 } from '../contract.mjs';
 import { spawnJsonlRpc } from './jsonl-rpc.mjs';
@@ -494,13 +495,14 @@ export const createCodexAppServerAdapter = (options = {}) => {
     verified: false,
     transport: CODEX_APP_SERVER_TRANSPORT,
     evidenceRef: profile.evidenceRef || 'unverified:codex-app-server',
-    operations: [...ADAPTER_OPERATIONS],
+    operations: [...OBSERVABLE_ADAPTER_OPERATIONS],
   }, {
     transport: CODEX_APP_SERVER_TRANSPORT,
-    operations: [...ADAPTER_OPERATIONS],
+    operations: [...OBSERVABLE_ADAPTER_OPERATIONS],
   });
   if (!initialCapability.ok) throw new Error('invalid Codex app-server capability profile');
 
+  const observations = createTurnObservations();
   const state = {
     currentCapability: initialCapability.capability,
     capabilityError: null,
@@ -942,6 +944,10 @@ export const createCodexAppServerAdapter = (options = {}) => {
         reason: turn.terminal.status,
         error: turn.terminal.error,
       }, message, message.method);
+      if (completedId && completedId === turn.officialTurnId
+        && ['completed', 'interrupted', 'failed'].includes(params.turn?.status)) {
+        observations.finish(turn, params.turn.status, { officialTurnId: completedId });
+      }
       turn.completion.resolve(turn.terminal);
       return;
     }
@@ -1220,10 +1226,10 @@ export const createCodexAppServerAdapter = (options = {}) => {
         ...profile,
         verified: true,
         transport: CODEX_APP_SERVER_TRANSPORT,
-        operations: [...ADAPTER_OPERATIONS],
+        operations: [...OBSERVABLE_ADAPTER_OPERATIONS],
       }, {
         transport: CODEX_APP_SERVER_TRANSPORT,
-        operations: [...ADAPTER_OPERATIONS],
+        operations: [...OBSERVABLE_ADAPTER_OPERATIONS],
       });
       if (!measured.ok) {
         revoke('measured Codex capability profile failed contract validation');
@@ -1582,6 +1588,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
       defineRuntimeField(turn, 'permissionGate', deferred());
       defineRuntimeField(turn, 'finalReceipt', null);
       defineRuntimeField(turn, 'pushedToSession', false);
+      observations.bind(turn);
       session.activeTurn = turn;
       runtime.currentTurn = turn;
       let response;
@@ -1643,7 +1650,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
           turn,
           events: turn.events,
           permissionRequests: turn.permissionRequests,
-          callRef: turn.officialTurnId,
+          callRef: turn.callRef,
           audit: turn.audit,
         });
       }
@@ -1672,7 +1679,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
           turn,
           events: turn.events,
           permissionRequests: turn.permissionRequests,
-          callRef: turn.officialTurnId,
+          callRef: turn.callRef,
           audit: turn.audit,
         });
       }
@@ -1896,7 +1903,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
           turn,
           events: turn.events,
           permissionRequests: turn.permissionRequests.filter((item) => !item.respondedAt),
-          callRef: turn.officialTurnId,
+          callRef: turn.callRef,
           audit: turn.audit,
         });
       }
@@ -1923,6 +1930,8 @@ export const createCodexAppServerAdapter = (options = {}) => {
         events: continuedEvents,
       };
     },
+
+    probeTurn: observations.probeTurn,
 
     async cancelTurn(turn) {
       if (!turn || turn.adapterId !== 'codex') {

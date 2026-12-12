@@ -514,7 +514,7 @@ test('factory_uses_codex_id_profile_transport_and_safe_binary_resolution', async
   const registry = createAdapterRegistry([adapter]);
   const registered = registry.get('codex');
   assert.ok(registered, 'host registry must accept the factory output');
-  assert.deepEqual(registered.getCapability().operations, ADAPTER_OPERATIONS);
+  assert.deepEqual(registered.getCapability().operations, [...ADAPTER_OPERATIONS, 'probeTurn']);
   const factoryRegistry = createAdapterRegistry();
   const factoryRegistered = adapterModule.codexAppServerAdapterRegistration.register(
     factoryRegistry,
@@ -1114,12 +1114,24 @@ test('cancel_interrupts_the_current_official_turn_and_returns_terminal_evidence'
   assert.equal(opened.ok, true, opened.message);
   const running = adapter.startTurn(opened.session, inputFor('relay-cancel'));
   await waitFor(() => opened.session.activeTurn?.officialTurnId === 'turn-fixture-1');
+  const callRef = opened.session.activeTurn.callRef;
+  assert.ok(adapter.getCapability().operations.includes('probeTurn'));
+  assert.ok(callRef);
+  assert.equal((await adapter.probeTurn(callRef)).status, 'unknown');
   const cancelled = await adapter.cancelTurn(opened.session.activeTurn);
   assert.equal(cancelled.ok, true, cancelled.message);
   assert.equal(cancelled.status, 'cancelled');
   assert.equal(cancelled.termination.requested, true);
   assert.equal(cancelled.termination.terminalStatus, 'interrupted');
   assert.equal(cancelled.termination.turnId, 'turn-fixture-1');
+  const observed = await adapter.probeTurn(callRef);
+  assert.equal(observed.status, 'terminated');
+  assert.equal(observed.callRef, callRef);
+  assert.equal(observed.evidence.turnId, cancelled.turn.turnId);
+  observed.evidence.turnId = 'modified';
+  assert.equal((await adapter.probeTurn(callRef)).evidence.turnId, cancelled.turn.turnId);
+  assert.equal((await adapter.probeTurn('foreign-' + callRef)).status, 'unknown');
+  assert.equal((await adapter.probeTurn(null)).status, 'unknown');
   const settled = await running;
   assert.equal(settled.ok, false);
   assert.equal(settled.status, 'cancelled');

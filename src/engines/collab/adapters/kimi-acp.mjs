@@ -10,8 +10,9 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createTurnObservations } from './turn-observations.mjs';
 import {
-  ADAPTER_OPERATIONS,
+  OBSERVABLE_ADAPTER_OPERATIONS,
   collabConstraintsDigest,
 } from '../contract.mjs';
 import { createKimiAcpStdioTransport } from './kimi-acp-stdio.mjs';
@@ -325,14 +326,14 @@ export const createKimiAcpAdapter = (options = {}) => {
       verified,
       evidenceRef,
       authentication,
-      operations: [...ADAPTER_OPERATIONS],
+      operations: [...OBSERVABLE_ADAPTER_OPERATIONS],
       transport: KIMI_ACP_TRANSPORT,
       supportsEffort: false,
     },
     {
       version,
       evidenceRef,
-      operations: [...ADAPTER_OPERATIONS],
+      operations: [...OBSERVABLE_ADAPTER_OPERATIONS],
       transport: KIMI_ACP_TRANSPORT,
       supportsEffort: false,
     },
@@ -359,6 +360,7 @@ export const createKimiAcpAdapter = (options = {}) => {
   let initializeResult = null;
   let verifiedWorkspaceRoot = options.workspaceRoot || profile.workspaceRoot || null;
   let protocolFailure = null;
+  const observations = createTurnObservations();
   const sessions = new Map();
   const turns = new Map();
   const turnRuntime = new Map();
@@ -864,6 +866,8 @@ export const createKimiAcpAdapter = (options = {}) => {
       status: 'provider_session_accepted',
       evidenceRef: measuredEvidenceRef,
     };
+    const operations = [...(profile.operations || OBSERVABLE_ADAPTER_OPERATIONS)];
+    if (!operations.includes('probeTurn')) operations.push('probeTurn');
     const measured = collabAdapterCapability(
       KIMI_ACP_ADAPTER_ID,
       {
@@ -871,7 +875,7 @@ export const createKimiAcpAdapter = (options = {}) => {
         evidenceRef: measuredEvidenceRef,
         verified: true,
         transport: KIMI_ACP_TRANSPORT,
-        operations: profile.operations || [...ADAPTER_OPERATIONS],
+        operations,
         models: [...selected.models],
         defaultModel: selected.model,
         supportsEffort: false,
@@ -881,7 +885,7 @@ export const createKimiAcpAdapter = (options = {}) => {
       },
       {
         transport: KIMI_ACP_TRANSPORT,
-        operations: profile.operations || [...ADAPTER_OPERATIONS],
+        operations,
         supportsEffort: false,
       },
     );
@@ -1138,6 +1142,9 @@ export const createKimiAcpAdapter = (options = {}) => {
 
     const stopReason = promptOutcome.response?.stopReason;
     turn.officialStopReason = stopReason || null;
+    if (['cancelled', 'end_turn', 'refusal'].includes(stopReason)) {
+      observations.finish(turn, stopReason);
+    }
     if (stopReason === 'cancelled') {
       turn.status = 'cancelled';
       session.activeTurn = null;
@@ -1730,6 +1737,7 @@ export const createKimiAcpAdapter = (options = {}) => {
           finalReceipt: null,
           finalized: false,
         };
+        observations.bind(turn);
         turns.set(turn.turnId, turn);
         turnRuntime.set(turn.turnId, runtime);
         session.activeTurn = turn;
@@ -1957,6 +1965,8 @@ export const createKimiAcpAdapter = (options = {}) => {
         },
       );
     },
+
+    probeTurn: observations.probeTurn,
 
     async cancelTurn(turn) {
       if (!turn || turn.adapterId !== KIMI_ACP_ADAPTER_ID) {

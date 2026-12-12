@@ -760,10 +760,22 @@ test('claude_host_cancels_the_process_group_and_cleans_the_broker', async (t) =>
   const broker = mcpServerFromAudit(pending.turn).server;
   const socketPath = broker.env.RELAY_CLAUDE_PERMISSION_SOCKET;
 
+  const callRef = pending.turn.callRef;
+  assert.ok(adapter.getCapability().operations.includes('probeTurn'));
+  assert.ok(callRef);
+  assert.equal((await adapter.probeTurn(callRef)).status, 'unknown');
   const cancelled = await adapter.cancelTurn(pending.turn);
   assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
   assert.equal(cancelled.status, 'terminated');
   assert.equal(cancelled.termination.exited, true);
+  const observed = await adapter.probeTurn(callRef);
+  assert.equal(observed.status, 'terminated');
+  assert.equal(observed.callRef, callRef);
+  assert.equal(observed.evidence.turnId, cancelled.turn.turnId);
+  observed.evidence.turnId = 'modified';
+  assert.equal((await adapter.probeTurn(callRef)).evidence.turnId, cancelled.turn.turnId);
+  assert.equal((await adapter.probeTurn('foreign-' + callRef)).status, 'unknown');
+  assert.equal((await adapter.probeTurn(null)).status, 'unknown');
   assert.equal(typeof cancelled.termination.pid, 'number');
   assert.throws(
     () => process.kill(cancelled.termination.pid, 0),

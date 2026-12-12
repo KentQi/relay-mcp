@@ -4,6 +4,7 @@ import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   ADAPTER_OPERATIONS,
+  OBSERVABLE_ADAPTER_OPERATIONS,
   collabConstraintsDigest,
   normalizeAdapterCapability,
 } from '../contract.mjs';
@@ -1865,6 +1866,9 @@ export const createAdapterRegistry = (initialAdapters = []) => {
         receipt: normalized.receipt,
       };
     }
+    if (normalized.capability.operations.includes('probeTurn') && typeof adapter.probeTurn !== 'function') {
+      return failure('unsupported', 'invalid_adapter', adapter.adapterId + ' is missing operation probeTurn');
+    }
     adapters.set(adapter.adapterId, adapter);
     return success('registered', { capability: normalized.capability });
   };
@@ -1883,7 +1887,7 @@ export const createAdapterRegistry = (initialAdapters = []) => {
       return [...adapters.values()].map((adapter) => adapter.getCapability()).filter(Boolean);
     },
     async invoke(adapterId, operation, ...args) {
-      if (!ADAPTER_OPERATIONS.includes(operation)) {
+      if (!OBSERVABLE_ADAPTER_OPERATIONS.includes(operation)) {
         return unsupported(adapterId || 'adapter', operation, 'unknown operation');
       }
       const adapter = adapters.get(adapterId);
