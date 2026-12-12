@@ -16,6 +16,28 @@ import test from 'node:test';
 import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
 import { spawnJsonlRpc } from '../src/engines/collab/adapters/jsonl-rpc.mjs';
 
+// Ordering and backpressure are properties, not latency budgets. Fixture process
+// startup on a loaded runner can exceed one second, so the race below only has to
+// prove the property holds within a generous bound; the gate runner still bounds
+// the whole case.
+const NOTIFICATION_BUDGET_MS = 15_000;
+
+// The budget timer must not outlive the race, otherwise a pending timer keeps the
+// suite process alive after the case has already settled.
+const raceWithBudget = async (promise, budgetMs) => {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), budgetMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 const fixtureToolIsolation = {
   verify: async ({ operation }) => ({
     ok: true,
@@ -417,10 +439,7 @@ test('ordered_notifications_are_opt_in_and_bounded', async (t) => {
     },
     onProtocolError: (error) => resolveDone(error),
   });
-  const result = await Promise.race([
-    done,
-    new Promise((resolve) => setTimeout(() => resolve('timeout'), 1_000)),
-  ]);
+  const result = await raceWithBudget(done, NOTIFICATION_BUDGET_MS);
   await transport.close({ force: true });
   assert.deepEqual(completed, [1, 2, 3], String(result));
 
@@ -440,10 +459,7 @@ test('ordered_notifications_are_opt_in_and_bounded', async (t) => {
       resolveProtocolError(error);
     },
   });
-  const bounded = await Promise.race([
-    backpressure,
-    new Promise((resolve) => setTimeout(() => resolve('timeout'), 1_000)),
-  ]);
+  const bounded = await raceWithBudget(backpressure, NOTIFICATION_BUDGET_MS);
   await blocked.close({ force: true });
   assert.notEqual(bounded, 'timeout');
   assert.equal(protocolError?.code, 'notification_backpressure');
