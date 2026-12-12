@@ -802,6 +802,24 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     }
   };
 
+  const permissionEventsForRequests = (turn, requests) => {
+    const requestIds = new Set(
+      requests
+        .map((request) => request?.permissionRequestId)
+        .filter(nonEmptyString),
+    );
+    return turn.events.filter((event) => (
+      event?.type === 'permission_request'
+      && (
+        requests.includes(event.data)
+        || (
+          nonEmptyString(event.data?.permissionRequestId)
+          && requestIds.has(event.data.permissionRequestId)
+        )
+      )
+    ));
+  };
+
   const registerPermission = (session, turn, raw) => {
     if (turn.finished || session.activeTurn !== turn) {
       return Promise.resolve(mcpToolResult({
@@ -1560,9 +1578,15 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       }
       notifyTurn(pending.turn);
       const continued = await waitForTurnState(pending.session, pending.turn);
+      const continuedEvents = continued.status === 'permission_required'
+        ? permissionEventsForRequests(
+            pending.turn,
+            continued.permissionRequests || [],
+          )
+        : pending.turn.events.slice(eventCursor);
       return {
         ...continued,
-        events: clone(pending.turn.events.slice(eventCursor)),
+        events: clone(continuedEvents),
       };
     },
 
