@@ -58,7 +58,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   const plan = JSON.parse(result.stdout);
   assert.equal(plan.caseInventory.contract, 'relay-collab-case-inventory-v1');
   assert.equal(plan.caseInventory.suiteCount, 15);
-  assert.equal(plan.caseInventory.caseCount, 387);
+  assert.equal(plan.caseInventory.caseCount, 388);
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P1 contract').cases,
     32,

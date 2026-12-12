@@ -476,6 +476,7 @@
         "prompt_deadline_is_independent_from_the_shorter_control_deadline",
         "prompt_timeout_is_bounded_and_reports_an_unknown_side_effect",
         "ordered_notifications_are_opt_in_and_bounded",
+        "request_timeout_races_a_blocked_stdin_write",
         "kimi_initialize_success_does_not_hide_session_new_provider_failure"
       ]
     }
