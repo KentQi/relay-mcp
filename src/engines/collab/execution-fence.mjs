@@ -11,6 +11,7 @@ import {
 const execFileAsync = promisify(execFile);
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 const TRUSTED_FENCE_BRAND = Symbol('relay.collab.executionFence');
+const TRUSTED_FENCE_IDENTITY = new WeakMap();
 
 export const isTrustedCollabExecutionFence = (value) =>
   value?.[TRUSTED_FENCE_BRAND] === true;
@@ -40,6 +41,26 @@ const sessionFenceMismatch = (message, details = null) =>
     },
   );
 
+const directoryIdentity = async (target) => {
+  const metadata = await lstat(target, { bigint: true });
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) return null;
+  return Object.freeze({
+    type: 'directory',
+    path: await realpath(target),
+    device: String(metadata.dev),
+    inode: String(metadata.ino),
+  });
+};
+
+const sameDirectoryIdentity = (left, right) => (
+  left
+  && right
+  && left.type === right.type
+  && left.path === right.path
+  && left.device === right.device
+  && left.inode === right.inode
+);
+
 export const validateCollabExecutionFenceHandle = async (
   value,
   {
@@ -62,6 +83,7 @@ export const validateCollabExecutionFenceHandle = async (
     || value.networkPolicy !== 'denied'
     || typeof value.workspaceRoot !== 'string'
     || !Array.isArray(value.writeScope)
+    || (brandedFence && typeof value.tempRoot !== 'string')
     || (brandedFence && !executable)
   ) {
     return sessionFenceMismatch('a live trusted execution fence is required');
@@ -81,6 +103,22 @@ export const validateCollabExecutionFenceHandle = async (
   ]);
   if (!liveRoot || !requestedRoot || liveRoot !== requestedRoot) {
     return sessionFenceMismatch('execution fence workspace identity changed');
+  }
+  if (brandedFence) {
+    const trustedIdentity = TRUSTED_FENCE_IDENTITY.get(value);
+    if (!trustedIdentity) {
+      return sessionFenceMismatch('execution fence filesystem identity is unavailable');
+    }
+    const [workspaceIdentity, tempIdentity] = await Promise.all([
+      directoryIdentity(value.workspaceRoot).catch(() => null),
+      directoryIdentity(value.tempRoot).catch(() => null),
+    ]);
+    if (!sameDirectoryIdentity(workspaceIdentity, trustedIdentity.workspace)) {
+      return sessionFenceMismatch('execution fence workspace identity changed');
+    }
+    if (!sameDirectoryIdentity(tempIdentity, trustedIdentity.temp)) {
+      return sessionFenceMismatch('execution fence temp identity changed');
+    }
   }
   if (userId !== undefined && value.userId !== userId) {
     return sessionFenceMismatch('execution fence user changed', {
@@ -328,22 +366,26 @@ export const createCollabExecutionFence = async ({
     networkPolicy,
   });
   if (!profileCheck.ok) return profileCheck;
-  let root;
+  let rootIdentity;
   try {
-    const rootStat = await lstat(workspaceRoot);
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    rootIdentity = await directoryIdentity(workspaceRoot);
+    if (!rootIdentity) {
       return failure('paused', 'invalid_request', 'execution fence root must be a real directory');
     }
-    root = await realpath(workspaceRoot);
   } catch (error) {
     return failure('paused', 'invalid_request', error?.message || String(error));
   }
+  const root = rootIdentity.path;
   const normalizedScope = profileCheck.writeScope;
   const temp = path.resolve(tempRoot || path.join(root, '.relay-collab-tmp'));
   if (!existsSync(temp)) {
     return failure('paused', 'invalid_request', 'execution temp root must be pre-created');
   }
-  const tempReal = await realpath(temp);
+  const tempIdentity = await directoryIdentity(temp).catch(() => null);
+  if (!tempIdentity) {
+    return failure('paused', 'invalid_request', 'execution temp root must be a real directory');
+  }
+  const tempReal = tempIdentity.path;
   const normalizedDenyReadRoots = [];
   for (const requested of profileCheck.denyReadRoots) {
     const actual = await realpath(requested).catch(() => null);
@@ -460,5 +502,9 @@ export const createCollabExecutionFence = async ({
     value: true,
     enumerable: false,
   });
+  TRUSTED_FENCE_IDENTITY.set(fence, Object.freeze({
+    workspace: rootIdentity,
+    temp: tempIdentity,
+  }));
   return success('ready', { fence });
 };

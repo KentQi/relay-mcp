@@ -434,15 +434,9 @@ export class CollabRuntime {
     const executionFence = workspace.executionFence;
     // Only the injected workspace manager reaches this branch. Persisted
     // sessions and adapter output are checked later as observations.
-    const managerIssued = true;
     const expectedWriteScope = run.mode === 'worktree'
       ? node.writeScope || []
-      : (
-          workspace.writeScope
-          ?? workspace.executionFence.writeScope
-          ?? executionFence?.writeScope
-          ?? []
-        );
+      : workspace.writeScope ?? workspace.executionFence.writeScope ?? [];
     const fenceCheck = await validateCollabExecutionFenceHandle(
       executionFence,
       {
@@ -450,7 +444,7 @@ export class CollabRuntime {
         writeScope: expectedWriteScope,
         userId: common.userId,
         grantVersion: common.grantVersion,
-        factoryVerified: managerIssued,
+        factoryVerified: true,
       },
     );
     if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'prepareWorkspace');
