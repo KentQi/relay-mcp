@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import {
@@ -58,10 +58,12 @@ const success = (
     session = null,
     turn = null,
     termination,
+    permissionRequests = null,
   } = {},
 ) => ({
   ...receipt({ ok: true, status, result, session, turn }),
   ...(termination !== undefined ? { termination } : {}),
+  ...(permissionRequests ? { permissionRequests } : {}),
 });
 
 const nonEmptyString = (value) =>
@@ -274,6 +276,33 @@ const mcpToolResult = (value) => ({
 const permissionDigest = ({ toolName, input }) =>
   collabConstraintsDigest({ tool_name: toolName, input });
 
+const permissionAction = (toolName, input) => {
+  const filePath = input.file_path || input.path || null;
+  if (toolName === 'Read' && nonEmptyString(filePath)) {
+    return { kind: 'file_read', path: filePath };
+  }
+  if (['Write', 'Edit'].includes(toolName) && nonEmptyString(filePath)) {
+    const content = input.content ?? input.new_string;
+    if (typeof content !== 'string') return null;
+    return {
+      kind: 'file_write',
+      path: filePath,
+      contentSha256: `sha256:${createHash('sha256').update(content).digest('hex')}`,
+    };
+  }
+  if (toolName === 'Bash' && nonEmptyString(input.command)) {
+    return {
+      kind: 'subprocess',
+      argv: [input.command],
+      ...(nonEmptyString(input.cwd) ? { cwd: input.cwd } : {}),
+    };
+  }
+  if (toolName === 'WebFetch' && nonEmptyString(input.url)) {
+    return { kind: 'network', target: input.url };
+  }
+  return null;
+};
+
 const parseClaudeVersion = (value) =>
   String(value || '').match(CLAUDE_VERSION_RE)?.[1] || null;
 
@@ -401,6 +430,8 @@ export const defaultRunCommand = async ({
     };
 
     const onAbort = () => terminate('aborted');
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     const append = (current, chunk, limit) => {
       const next = current + chunk.toString('utf8');
       if (Buffer.byteLength(next, 'utf8') <= limit) return next;
@@ -521,6 +552,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
   const sessions = new Map();
   const pendingPermissions = new Map();
   const turnRuntime = new Map();
+  const turnRuntimeKey = (runId, turnId) => `${runId}\0${turnId}`;
   const measurementFailure = () => (
     currentCapability.verified === true
       ? null
@@ -573,7 +605,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
   };
 
   const notifyTurn = (turn) => {
-    const runtime = turnRuntime.get(turn.turnId);
+    const runtime = turnRuntime.get(turnRuntimeKey(turn.runId, turn.turnId));
     const waiters = runtime?.waiters?.splice(0) || [];
     for (const resolve of waiters) resolve();
   };
@@ -628,7 +660,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
   };
 
   const finishTurn = async (session, turn, response, error = null) => {
-    const runtime = turnRuntime.get(turn.turnId);
+    const runtime = turnRuntime.get(turnRuntimeKey(turn.runId, turn.turnId));
     turn.processDone = response?.termination || {
       exited:
         response?.exitCode !== undefined
@@ -640,7 +672,13 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     };
     try {
       try {
-        turn.events = parseJsonLines(response?.stdout);
+        const permissionEvents = turn.events.filter(
+          (event) => event?.type === 'permission_request',
+        );
+        turn.events = [
+          ...permissionEvents,
+          ...parseJsonLines(response?.stdout),
+        ];
       } catch (parseError) {
         turn.status = 'error';
         turn.result = {
@@ -656,7 +694,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       );
       if (init) {
         session.officialRef = init.session_id;
-        turn.sessionId = init.session_id;
+        turn.officialSessionId = init.session_id;
       }
 
       const outcome = resultFromEvents(turn.events);
@@ -715,7 +753,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       session.activeTurn = null;
       session.turns.push(turn);
       notifyTurn(turn);
-      turnRuntime.delete(turn.turnId);
+      turnRuntime.delete(turnRuntimeKey(turn.runId, turn.turnId));
     }
   };
 
@@ -752,10 +790,13 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         return success('permission_required', {
           session,
           turn,
+          permissionRequests: turn.permissionRequests.filter(
+            (request) => request.status === 'pending',
+          ),
         });
       }
       if (turn.finished) return turnReceipt(session, turn);
-      const runtime = turnRuntime.get(turn.turnId);
+      const runtime = turnRuntime.get(turnRuntimeKey(turn.runId, turn.turnId));
       if (!runtime) return turnReceipt(session, turn);
       await new Promise((resolve) => runtime.waiters.push(resolve));
     }
@@ -783,6 +824,13 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       }));
     }
     const capturedInput = clone(input);
+    const action = permissionAction(toolName, capturedInput);
+    if (!action) {
+      return Promise.resolve(mcpToolResult({
+        behavior: 'deny',
+        message: 'Relay permission broker cannot normalize this tool action',
+      }));
+    }
     const permissionRequestId = randomUUID();
     const issuedAt = Date.now();
     const officialRequestId = nonEmptyString(raw?.tool_use_id)
@@ -801,7 +849,9 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       userId: session.userId,
       toolName,
       input: capturedInput,
-      actionDigest: permissionDigest({ toolName, input: capturedInput }),
+      action,
+      actionDigest: collabConstraintsDigest(action),
+      providerActionDigest: permissionDigest({ toolName, input: capturedInput }),
       issuedAt,
       expiresAt: issuedAt + permissionTtlMs,
       status: 'pending',
@@ -830,6 +880,11 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     pending.timer.unref?.();
     pendingPermissions.set(permissionRequestId, pending);
     turn.permissionRequests.push(request);
+    turn.events.push({
+      type: 'permission_request',
+      turnId: turn.turnId,
+      data: request,
+    });
     notifyTurn(turn);
     return response;
   };
@@ -847,6 +902,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       userId: request?.userId,
       toolName: request?.toolName,
       input: request?.input,
+      action: request?.action,
       actionDigest: request?.actionDigest,
       issuedAt: request?.issuedAt,
       expiresAt: request?.expiresAt,
@@ -1093,6 +1149,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         grantVersion,
         officialSessionSeed: requestedSessionId,
         officialRef: requestedSessionId,
+        relaySessionId: requestedSessionId,
         nativeEstablished: false,
         activeTurn: null,
         turns: [],
@@ -1114,6 +1171,13 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         || record.session.closed === true
         || !sessionBindingMatches(incomingSession, record)
       ) {
+        if (!record && incomingSession?.officialRef) {
+          return failure(
+            'capability_unavailable',
+            'native_resume_unavailable',
+            'native Claude session is unavailable in this daemon process; rebuild from the persisted context',
+          );
+        }
         return failure('invalid_request', 'invalid_session', 'managed session is unavailable');
       }
       const session = record.session;
@@ -1241,7 +1305,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         toolName: permissionToolName,
         runId: session.runId,
         nodeId,
-        sessionId: session.officialRef,
+        sessionId: session.relaySessionId,
         turnId,
         allowedTools: [...profile.allowedTools],
       };
@@ -1253,34 +1317,42 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       }).catch((error) => {
         throw new Error(`failed to start Claude permission broker: ${safeMessage(error)}`);
       });
-      const mcpConfig = createPermissionConfig({
-        mcpServerName,
-        socketPath: broker.socketPath,
-        brokerToken,
-        identity: permissionIdentity,
-        timeoutMs: permissionTtlMs + 5000,
-      });
-      const built = buildArgs({
-        session,
-        input: { ...input, turnId },
-        profile,
-        permissionTool,
-        settings,
-        mcpConfig,
-      });
-      const env = minimalAdapterEnvironment(options.env);
-      let invocation = {
-        binary,
-        args: built.args,
-        argv: [binary, ...built.args],
-        cwd: session.cwd,
-        env,
-      };
-      invocation = {
-        ...invocation,
-        ...fence.wrapInvocation(invocation),
-      };
-      invocation.argv ||= [invocation.binary, ...invocation.args];
+      let built;
+      let env;
+      let invocation;
+      try {
+        const mcpConfig = createPermissionConfig({
+          mcpServerName,
+          socketPath: broker.socketPath,
+          brokerToken,
+          identity: permissionIdentity,
+          timeoutMs: permissionTtlMs + 5000,
+        });
+        built = buildArgs({
+          session,
+          input: { ...input, turnId },
+          profile,
+          permissionTool,
+          settings,
+          mcpConfig,
+        });
+        env = minimalAdapterEnvironment(options.env);
+        invocation = {
+          binary,
+          args: built.args,
+          argv: [binary, ...built.args],
+          cwd: session.cwd,
+          env,
+        };
+        invocation = {
+          ...invocation,
+          ...fence.wrapInvocation(invocation),
+        };
+        invocation.argv ||= [invocation.binary, ...invocation.args];
+      } catch (error) {
+        await broker.close().catch(() => {});
+        throw error;
+      }
       const controller = new AbortController();
       const auditArgv = invocation.argv.map((argument) => {
         if (argument === built.prompt) return '<relay-collab-prompt>';
@@ -1317,7 +1389,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         processControl: null,
         runPromise: null,
       };
-      turnRuntime.set(turn.turnId, runtime);
+      turnRuntime.set(turnRuntimeKey(turn.runId, turn.turnId), runtime);
       const runPromise = Promise.resolve()
         .then(() => runCommand({
           ...invocation,
@@ -1364,6 +1436,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     },
 
     async respondPermission(request, decision = {}) {
+      request = request?.data || request;
       const requestId =
         request?.permissionRequestId
         || request?.officialRequestId
@@ -1457,7 +1530,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       if (
         decision.runId !== pending.request.runId
         || decision.turnId !== pending.request.turnId
-        || decision.approvalId !== pending.request.permissionRequestId
+        || !nonEmptyString(decision.approvalId)
         || decision.grantVersion !== pending.request.grantVersion
         || decision.actionDigest !== pending.request.actionDigest
         || decision.expiresAt !== pending.request.expiresAt
@@ -1524,7 +1597,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           { session, turn: turn || candidateTurn },
         );
       }
-      const runtime = turnRuntime.get(turn.turnId);
+      const runtime = turnRuntime.get(turnRuntimeKey(turn.runId, turn.turnId));
       if (turn.finished === true && turn.processDone?.exited === true) {
         return success('terminated', {
           result: turn.result,

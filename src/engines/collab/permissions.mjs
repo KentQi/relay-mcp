@@ -17,6 +17,7 @@ import {
 
 const ACTION_KINDS = Object.freeze([
   'file_write',
+  'file_read',
   'network',
   'subprocess',
   'git_metadata',
@@ -130,6 +131,14 @@ const normalizeAction = (raw) => {
         path: raw.path.trim().replaceAll('\\', '/'),
         ...(contentSha256 ? { contentSha256 } : {}),
       },
+    });
+  }
+  if (raw.kind === 'file_read') {
+    if (!nonEmptyString(raw.path) || /[\u0000-\u001f\u007f]/.test(raw.path)) {
+      return failure('invalid_request', 'invalid_request', 'file_read requires a safe path');
+    }
+    return success('normalized', {
+      action: { kind: 'file_read', path: raw.path.trim().replaceAll('\\', '/') },
     });
   }
   if (raw.kind === 'network') {

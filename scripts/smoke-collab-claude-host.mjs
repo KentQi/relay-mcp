@@ -446,6 +446,12 @@ test('claude_permission_broker_cli_answers_mcp_initialize_and_lists_relay_tool',
   const messages = [
     {
       jsonrpc: '2.0',
+      id: 99,
+      method: 'tools/list',
+      params: { padding: 'x'.repeat(512 * 1024) },
+    },
+    {
+      jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
       params: {
@@ -491,15 +497,16 @@ test('claude_permission_broker_cli_answers_mcp_initialize_and_lists_relay_tool',
   assert.equal(result.exitCode, 0);
   assert.equal(result.signal, null);
   const responses = result.stdout.map((line) => JSON.parse(line));
-  assert.equal(responses.length, 2);
-  assert.equal(responses[0].id, 1);
+  assert.equal(responses.length, 3);
+  assert.equal(responses[0].error.code, -32600);
+  assert.equal(responses[1].id, 1);
   assert.deepEqual(
-    responses[0].result.capabilities.tools,
+    responses[1].result.capabilities.tools,
     {},
   );
-  assert.equal(responses[1].id, 2);
+  assert.equal(responses[2].id, 2);
   assert.deepEqual(
-    responses[1].result.tools.map((tool) => tool.name),
+    responses[2].result.tools.map((tool) => tool.name),
     ['decide'],
   );
 });
@@ -529,6 +536,29 @@ test('claude_host_rehydrates_a_structured_clone_of_the_managed_session', async (
   assert.equal(resumed.ok, true, JSON.stringify(resumed));
   assert.equal(resumed.status, 'resumed');
   assert.equal(resumed.session.sessionIdentity, session.sessionIdentity);
+});
+
+test('claude_host_resume_after_daemon_restart_requests_context_rebuild', async (t) => {
+  const { createClaudePermissionHostAdapter } = await loadHostAdapter();
+  const fake = await createFakeClaude(t, 'unused');
+  const first = createClaudePermissionHostAdapter({
+    binary: fake.binary,
+    profile: trustedProfile(),
+  });
+  const session = await openSession(first);
+  const restarted = createClaudePermissionHostAdapter({
+    binary: fake.binary,
+    profile: trustedProfile(),
+  });
+  await measureAdapter(restarted);
+  const resumed = await restarted.resumeSession(structuredClone(session), {
+    runId: session.runId,
+    participantId: session.participantId,
+    role: session.role,
+    cwd: session.cwd,
+  });
+  assert.equal(resumed.ok, false, JSON.stringify(resumed));
+  assert.equal(resumed.result.code, 'native_resume_unavailable');
 });
 
 test('claude_host_declares_cancel_turn_and_rejects_an_unknown_turn', async (t) => {
@@ -574,6 +604,12 @@ test('claude_host_bridges_real_mcp_tools_calls_to_exact_permission_decisions', a
   assert.equal(pending.turn.permissionRequests.length, 1);
 
   const first = pending.turn.permissionRequests[0];
+  assert.equal(pending.permissionRequests.length, 1);
+  assert.equal(pending.permissionRequests[0], first);
+  assert.equal(first.action.kind, 'file_read');
+  assert.ok(pending.turn.events.some(
+    (event) => event.type === 'permission_request' && event.data === first,
+  ));
   const changedDigest = await adapter.respondPermission(
     first,
     trustedDecision(first, { actionDigest: `sha256:${'0'.repeat(64)}` }),
@@ -602,6 +638,8 @@ test('claude_host_bridges_real_mcp_tools_calls_to_exact_permission_decisions', a
   );
 
   const second = next.turn.permissionRequests[1];
+  assert.deepEqual(next.permissionRequests, [second]);
+  assert.equal(next.permissionRequests[0], second);
   const completed = await adapter.respondPermission(second, trustedDecision(second, {
     decision: 'deny',
   }));
@@ -609,6 +647,7 @@ test('claude_host_bridges_real_mcp_tools_calls_to_exact_permission_decisions', a
   assert.equal(completed.status, 'completed');
   assert.equal(completed.result.summary.outcome, 'propose');
   assert.equal(completed.turn.continuationRequestId, second.permissionRequestId);
+  assert.equal(completed.turn.sessionId, session.relaySessionId);
   assert.equal(completed.turn.continuationTermination.exited, true);
   assert.equal(completed.turn.continuationTermination.stopReason, 'end_turn');
 
