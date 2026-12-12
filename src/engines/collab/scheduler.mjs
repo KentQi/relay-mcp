@@ -714,6 +714,18 @@ export class CollabScheduler {
             ),
           };
         }
+        if (cancellationCommitted(state) || cancellationRequested(state)) {
+          return {
+            state,
+            events: [],
+            receipt: rejected(
+              'plan',
+              'run_cancelled',
+              'a cancelled or cancelling run cannot accept a new plan',
+              normalized.requestId,
+            ),
+          };
+        }
         if (run.planRevision !== normalized.expectedPlanRevision) {
           return {
             state,

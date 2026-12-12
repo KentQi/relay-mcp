@@ -1145,6 +1145,44 @@ test('cancel_replay_repairs_a_legacy_polluted_cancellation', async () => {
   }
 });
 
+test('replanning_a_cancelled_run_preserves_terminal_state', async () => {
+  const participants = [participant('a')];
+  const nodes = [node('n1', 'a')];
+  const fixture = await setupRun({
+    runId: 'run-replan-cancelled',
+    participants,
+    nodes,
+    adapters: { a: createSyntheticAdapter({ adapterId: 'a' }) },
+  });
+  try {
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-before-replan',
+    });
+    assert.equal(cancelled.status, 'completed');
+    const before = await fixture.store.recover(fixture.runId);
+
+    const replanned = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId: fixture.runId,
+      expectedPlanRevision: before.state.run.planRevision,
+      participants,
+      nodes,
+      requestId: 'replan-after-cancel',
+    });
+    assert.equal(replanned.status, 'rejected', JSON.stringify(replanned));
+    assert.equal(replanned.code, 'run_cancelled', JSON.stringify(replanned));
+
+    const after = await fixture.store.recover(fixture.runId);
+    assert.equal(after.state.cancelled, true);
+    assert.equal(after.state.cancelling, false);
+    assert.equal(after.state.run.status, 'cancelled');
+    assert.equal(after.state.run.planRevision, before.state.run.planRevision);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('resume_probe_cannot_revive_a_run_cancelled_during_the_probe', async () => {
   const probeStarted = deferred();
   const probeReleased = deferred();
