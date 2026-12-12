@@ -406,8 +406,11 @@ export const spawnJsonlRpc = (options = {}) => {
         timer,
       });
     });
+    void result.catch(() => {});
+    const write = sendMessage({ id, method, params });
+    void write.catch(() => {});
     try {
-      await sendMessage({ id, method, params });
+      await Promise.race([write, result]);
     } catch (error) {
       const entry = pending.get(idKey(id));
       if (entry) {
