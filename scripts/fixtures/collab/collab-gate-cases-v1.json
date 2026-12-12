@@ -84,12 +84,20 @@
         "absolute_entry_writer_with_spaced_control_root_blocks_from_external_cwd",
         "concurrent_public_reports_accept_the_active_turn_once",
         "missing_binding_ledger_fails_closed_once_collaboration_store_exists",
-        "empty_collab_directory_keeps_legacy_writer_usable",
+        "empty_collab_directory_and_verified_result_runs_keep_legacy_writer_usable",
         "legacy_writer_guard_version_has_trusted_producer",
         "cancel_without_finalize_releases_only_own_binding",
         "different_task_can_claim_during_active_run",
         "lock_owner_publication_is_complete_and_rejects_nonregular_inputs",
-        "interrupted_stale_lock_recovery_marker_is_preserved"
+        "interrupted_stale_lock_recovery_marker_is_preserved",
+        "public_result_start_and_control_ledger_coexist_with_actual_legacy_write_without_mutating_authority",
+        "legacy_guard_rejects_ambiguous_durable_worktree_authority_even_when_binding_claims_result_mode",
+        "legacy_guard_keeps_unbound_durable_worktree_fail_closed_without_mutating_authority",
+        "legacy_guard_keeps_unreadable_control_authority_fail_closed_without_mutating_it",
+        "legacy_guard_requires_reserved_coordinator_control_run_id_for_control_authority",
+        "legacy_guard_requires_verified_control_state_shape_at_reserved_run_id",
+        "legacy_guard_rejects_committed_result_row_that_overrides_worktree_run_authority",
+        "legacy_guard_uses_boundary_snapshot_while_live_result_writer_has_an_uncommitted_mode_tail"
       ]
     },
     {
@@ -392,7 +400,10 @@
         "expired_permission_request_is_rejected_without_consuming_a_result",
         "permission_authorization_rejects_a_live_request_bound_to_another_turn",
         "cancel_requires_live_p4_termination_evidence_before_resume_redispatches",
-        "unknown_p4_cancel_waits_for_real_exit_evidence_before_redispatch"
+        "unknown_p4_cancel_waits_for_real_exit_evidence_before_redispatch",
+        "runtime_start_turn_reuses_open_context_fence_binding_for_context_custody",
+        "claude_runtime_denies_consecutive_permissions_with_fresh_same_turn_events",
+        "permission_continuation_rejects_duplicate_and_stale_next_requests"
       ]
     },
     {
@@ -431,7 +442,9 @@
         "turn_timeout_clears_active_turn_and_closes_the_session_transport",
         "cancel_interrupts_the_current_official_turn_and_returns_terminal_evidence",
         "legacy_read_only_access_and_caller_sandbox_fields_are_rejected_before_thread_start",
-        "runtime_session_fence_contract_is_persisted_and_revalidated_before_each_turn"
+        "runtime_session_fence_contract_is_persisted_and_revalidated_before_each_turn",
+        "runtime_open_preserves_codex_session_identity_for_turn_and_events",
+        "codex_start_turn_validates_the_serialized_fence_record_not_live_fields"
       ]
     },
     {
@@ -480,7 +493,9 @@
         "cancel_uses_official_notification_and_requires_cancelled_stop_reason",
         "cancel_turn_has_an_independent_bounded_wait",
         "runtime_errors_map_to_provider_unavailable_and_effect_unknown",
-        "permission_reply_is_bound_to_session_turn_request_and_exact_option"
+        "permission_reply_is_bound_to_session_turn_request_and_exact_option",
+        "runtime_kimi_open_and_resume_route_updates_to_the_bound_session",
+        "failed_kimi_restore_keeps_the_previous_session_callback_binding"
       ]
     },
     {
