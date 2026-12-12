@@ -1060,8 +1060,71 @@ test('persisted_official_receipt_without_live_handle_resumes_after_observation_v
     assert.deepEqual(receivedFence, runtime.executionFenceRecord(prepared.executionFence));
     assert.equal(typeof receivedFence.wrapInvocation, 'undefined');
     assert.equal(Object.hasOwn(receivedFence, 'profile'), false);
-    assert.equal(resumed.session.executionFence, context.executionFence);
+    assert.equal(resumed.session, persistedSession);
+    assert.equal(resumed.session.executionFence, undefined);
     assert.equal(resumed.session.officialRef, persistedSession.officialRef);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_start_turn_reuses_open_context_fence_binding_for_context_custody', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-context-custody-fence-binding',
+    });
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    const adapter = {
+      adapterId: 'portable-fixture',
+      fenceCustody: 'context',
+      async openSession(openContext) {
+        return {
+          adapterId: 'portable-fixture',
+          participantId: openContext.participantId,
+          role: openContext.role,
+          cwd: openContext.cwd,
+        };
+      },
+      async startTurn(_session, input) {
+        return {
+          ok: true,
+          status: 'completed',
+          turn: {
+            adapterId: 'portable-fixture',
+            participantId: input.participantId,
+            turnId: input.turnId,
+            attempt: input.turn.attempt,
+          },
+          result: {
+            outcome: 'propose',
+            body: { accepted: true },
+          },
+        };
+      },
+    };
+    const opened = await runtime.openSession(adapter, context);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    assert.equal(Object.hasOwn(opened.session, 'executionFence'), false);
+    assert.equal(Object.hasOwn(opened.session, 'writeScope'), false);
+    assert.equal(Object.hasOwn(opened.session, 'userId'), false);
+    assert.equal(Object.hasOwn(opened.session, 'grantVersion'), false);
+
+    const started = await runtime.startTurn(adapter, opened.session, {
+      runId: context.runId,
+      participantId: context.participantId,
+      node: { nodeId: 'node-a' },
+      turnId: 'turn-context-custody-fence-binding',
+      turn: { attempt: 1 },
+    });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    assert.equal(started.status, 'completed');
+    assert.deepEqual(started.body, { accepted: true });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Offline contract for the official Kimi Code ACP JSON-RPC adapter.
 import assert from 'node:assert/strict';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
 import { createAdapterRegistry } from '../src/engines/collab/adapters/registry.mjs';
+import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
 
 const loadAdapterModule = async () => {
   try {
@@ -538,6 +539,259 @@ test('native_load_isolates_replayed_history_from_the_current_prompt_result', asy
   assert.equal(loaded.params.sessionId, 'official-session-1');
   assert.equal(loaded.params.cwd, cwd);
   assert.deepEqual(loaded.params.mcpServers, []);
+});
+
+test('runtime_kimi_open_and_resume_route_updates_to_the_bound_session', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  let promptCount = 0;
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-runtime-resume',
+      configOptions: modelOptions('kimi-k2'),
+    }),
+    'session/set_config_option': async () => ({
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/resume': async () => ({}),
+    'session/prompt': async (params, context) => {
+      promptCount += 1;
+      await context.dispatchNotification({
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'runtime-bound-message',
+            content: {
+              type: 'text',
+              text: promptCount === 1
+                ? 'bound open answer'
+                : 'bound restore answer',
+            },
+          },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    },
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  await adapter.probe({});
+
+  const tempRoot = path.join(cwd, 'runtime-fence-tmp');
+  await mkdir(tempRoot);
+  const record = {
+    version: 1,
+    verified: true,
+    backend: 'sandbox-exec',
+    workspaceRoot: cwd,
+    writeScope: ['src/**'],
+    tempRoot,
+    userId: 'user-1',
+    grantVersion: 1,
+    denyReadRoots: [],
+    readMode: 'workspace',
+    readPaths: [],
+    network: false,
+    networkPolicy: 'denied',
+  };
+  const executionFence = {
+    ...record,
+    wrapInvocation({ binary, args }) {
+      return {
+        binary,
+        args: [...args],
+        argv: [binary, ...args],
+      };
+    },
+    toRecord() {
+      return structuredClone(record);
+    },
+  };
+  const runId = 'run-kimi-runtime-resume';
+  const runtime = new CollabRuntime({
+    worktreeManager: {
+      async createResultWorkspace() {
+        return {
+          ok: true,
+          status: 'ready',
+          workspace: {
+            path: cwd,
+            writeScope: ['src/**'],
+            executionFence,
+          },
+        };
+      },
+    },
+  });
+  const prepared = await runtime.prepareWorkspace({
+    run: {
+      runId,
+      controlRoot: cwd,
+      mode: 'result',
+      userId: 'user-1',
+    },
+    node: {
+      nodeId: 'node-kimi',
+      writeScope: ['src/**'],
+    },
+    participant: {
+      adapterId: 'kimi-code',
+    },
+    turn: {
+      turnId: 'turn-kimi-runtime-resume',
+    },
+  });
+  assert.equal(prepared.ok, true, JSON.stringify(prepared));
+
+  const opened = await runtime.openSession(adapter, {
+    runId,
+    participantId: 'participant-1',
+    role: 'backend',
+    cwd,
+    model: 'kimi-k2.5',
+    effort: null,
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+    executionFence: prepared.executionFence,
+    sessionId: 'relay-kimi-runtime',
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  let managedSession = opened.session;
+  t.after(() => adapter.closeSession(managedSession).catch(() => null));
+
+  const openedTurn = await runtime.startTurn(adapter, opened.session, {
+    ...inputFor('turn-kimi-runtime-open'),
+    runId,
+    participantId: 'participant-1',
+    node: { nodeId: 'node-kimi' },
+    turn: { attempt: 1 },
+  });
+  assert.equal(openedTurn.ok, true, JSON.stringify(openedTurn));
+  assert.equal(openedTurn.status, 'completed');
+  assert.equal(openedTurn.body.text, 'bound open answer');
+
+  const persisted = runtime.sessionRecord(opened.session);
+  const resumed = await runtime.resumeSession(adapter, persisted, {
+    runId,
+    participantId: 'participant-1',
+    role: 'backend',
+    cwd,
+    model: 'kimi-k2.5',
+    effort: null,
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+    executionFence: prepared.executionFence,
+  });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  managedSession = resumed.session;
+
+  const started = await runtime.startTurn(adapter, resumed.session, {
+    ...inputFor('turn-kimi-runtime-resume'),
+    runId,
+    participantId: 'participant-1',
+    node: { nodeId: 'node-kimi' },
+    turn: { attempt: 1 },
+  });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  assert.equal(started.status, 'completed');
+  assert.equal(started.body.text, 'bound restore answer');
+  assert.deepEqual(
+    started.evidence.events
+      .filter((event) => event.type === 'message')
+      .map((event) => event.data.text),
+    ['bound restore answer'],
+  );
+
+  const replayed = await runtime.readEvents(adapter, started.evidence.turn, 0);
+  assert.equal(replayed.ok, true, JSON.stringify(replayed));
+  assert.deepEqual(
+    replayed.result.events
+      .filter((event) => event.type === 'message')
+      .map((event) => event.data.text),
+    ['bound restore answer'],
+  );
+});
+
+test('failed_kimi_restore_keeps_the_previous_session_callback_binding', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-restore-rollback',
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/resume': async (_params, context) => {
+      await context.dispatchNotification({
+        method: 'session/update',
+        params: {
+          sessionId: 'official-restore-rollback',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'restore-before-failure',
+            content: {
+              type: 'text',
+              text: 'restore before failure',
+            },
+          },
+        },
+      });
+      throw Object.assign(new Error('fixture restore failed'), { code: -32000 });
+    },
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  await adapter.probe({});
+  const opened = await adapter.openSession(openContext(cwd, {
+    model: 'kimi-k2.5',
+  }));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  t.after(() => adapter.closeSession(opened.session).catch(() => null));
+
+  const persisted = new CollabRuntime().sessionRecord(opened.session);
+  const resumed = await adapter.resumeSession(persisted, {
+    cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'kimi-k2.5',
+    effort: null,
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+  });
+  assert.equal(resumed.ok, false, JSON.stringify(resumed));
+  const eventsBeforeCallback = opened.session.events.length;
+
+  await harness.context.dispatchNotification({
+    method: 'session/update',
+    params: {
+      sessionId: 'official-restore-rollback',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'after-restore-failure',
+        content: {
+          type: 'text',
+          text: 'after restore failure',
+        },
+      },
+    },
+  });
+  assert.equal(opened.session.events.length, eventsBeforeCallback + 1);
+  assert.equal(
+    opened.session.events.at(-1).data.text,
+    'after restore failure',
+  );
 });
 
 test('cancel_uses_official_notification_and_requires_cancelled_stop_reason', async (t) => {
