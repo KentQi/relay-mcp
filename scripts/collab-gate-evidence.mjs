@@ -688,3 +688,95 @@ export const evaluateSuiteRun = ({
     strictReady: allowedSkipSet.size === 0,
   };
 };
+
+const workflowJobBlock = (workflow, jobName) => {
+  const lines = workflow.split(/\r?\n/);
+  const start = lines.indexOf(`  ${jobName}:`);
+  if (start === -1) return null;
+  const next = lines.findIndex((line, index) => (
+    index > start && /^  [A-Za-z0-9_-]+:$/.test(line)
+  ));
+  return lines.slice(start, next === -1 ? undefined : next).join('\n');
+};
+
+const isLiteralFalse = (value) => (
+  /^(?:false|'false'|"false")(?:\s+#.*)?$/i.test(value.trim())
+);
+
+export const evaluateRequiredWorkflowJob = (
+  workflow,
+  {
+    jobName,
+    requiredRun,
+  } = {},
+) => {
+  const failure = (code, message) => ({
+    ok: false,
+    code,
+    message,
+    stepCount: null,
+  });
+  if (
+    typeof workflow !== 'string'
+    || typeof jobName !== 'string'
+    || jobName.trim() === ''
+    || typeof requiredRun !== 'string'
+    || requiredRun.trim() === ''
+  ) {
+    return failure(
+      'required_job_contract_invalid',
+      'required workflow job contract needs workflow text, jobName, and requiredRun',
+    );
+  }
+  const job = workflowJobBlock(workflow, jobName);
+  if (!job) {
+    return failure('required_job_missing', `required workflow job is missing: ${jobName}`);
+  }
+  if (/^ {4}if\s*:/m.test(job)) {
+    return failure(
+      'required_job_conditional',
+      `required workflow job is conditional: ${jobName}`,
+    );
+  }
+  const jobContinueOnError = /^ {4}continue-on-error\s*:\s*(.*?)\s*$/m.exec(job);
+  if (jobContinueOnError && !isLiteralFalse(jobContinueOnError[1])) {
+    return failure(
+      'required_job_continue_on_error',
+      `required workflow job is allowed to continue on error: ${jobName}`,
+    );
+  }
+
+  const steps = job.split(/^ {6}- /m).slice(1);
+  let foundRequiredRun = false;
+  for (const step of steps) {
+    const firstLine = step.split(/\r?\n/, 1)[0].trim();
+    const label = firstLine || 'unnamed step';
+    if (/^ {8}if\s*:/m.test(step)) {
+      return failure(
+        'required_step_conditional',
+        `required workflow step is conditional: ${label}`,
+      );
+    }
+    const continueOnError = /^ {8}continue-on-error\s*:\s*(.*?)\s*$/m.exec(step);
+    if (continueOnError && !isLiteralFalse(continueOnError[1])) {
+      return failure(
+        'required_step_continue_on_error',
+        `required workflow step is allowed to continue on error: ${label}`,
+      );
+    }
+    const run = /^ {8}run\s*:\s*(.*?)\s*$/m.exec(step);
+    if (run?.[1] === requiredRun) foundRequiredRun = true;
+  }
+  if (!foundRequiredRun) {
+    return failure(
+      'required_step_missing',
+      `required workflow run command is missing: ${requiredRun}`,
+    );
+  }
+  return {
+    ok: true,
+    code: null,
+    message: null,
+    stepCount: steps.length,
+  };
+};
