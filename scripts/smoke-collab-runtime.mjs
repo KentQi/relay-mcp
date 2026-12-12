@@ -2947,6 +2947,8 @@ test('authorize_persists_an_exact_intent_before_provider_effect_and_fences_unkno
       'effect_unknown',
     );
     assert.equal(recovered.run.pendingApprovals[approval.approvalId].status, 'effect_unknown');
+    await assertConcurrentIdenticalPermissionReplay();
+    await assertMissingLivePermissionDispatch();
   } finally {
     await harness.cleanup();
   }
@@ -3330,10 +3332,399 @@ test('second_permission_continuation_creates_a_new_pending_approval', async () =
     }, { identity: user });
     assert.equal(denied.status, 'completed', JSON.stringify(denied));
     assert.equal(responses, 2);
+    await assertSiblingTerminalConflict();
   } finally {
     await harness.cleanup();
   }
 });
+
+const assertSiblingTerminalConflict = async () => {
+  const runId = 'run-runtime-permission-pending-sibling';
+  const expiresAt = Date.now() + 30_000;
+  let responses = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-pending-sibling' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-sibling-first',
+          action: { kind: 'file_read', path: 'src/first.txt' },
+          expiresAt,
+        },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-sibling-second',
+          action: { kind: 'file_read', path: 'src/second.txt' },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async ({ request }) => {
+      responses += 1;
+      if (request.data.officialRequestId === 'official-request-sibling-first') {
+        return {
+          ok: true,
+          status: 'permission_required',
+          events: [{
+            type: 'permission.request',
+            request_id: 'official-request-sibling-third',
+            action: { kind: 'file_read', path: 'src/third.txt' },
+            expiresAt,
+          }],
+        };
+      }
+      return {
+        ok: true,
+        events: [
+          {
+            type: 'result',
+            subtype: 'success',
+            result: JSON.stringify({
+              outcome: 'propose',
+              body: { summary: 'terminal continuation' },
+            }),
+          },
+          { type: 'turn.completed' },
+        ],
+      };
+    },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const first = Object.values(pending.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-sibling-first',
+    );
+    const second = Object.values(pending.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-sibling-second',
+    );
+    assert.ok(first, JSON.stringify(pending.run.pendingApprovals));
+    assert.ok(second, JSON.stringify(pending.run.pendingApprovals));
+
+    const continued = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: first.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-first-pending-sibling',
+    }, { identity: user });
+    assert.equal(continued.status, 'completed', JSON.stringify(continued));
+    assert.equal(continued.details.permissionRequired, true);
+    assert.equal(responses, 1);
+
+    const afterFirst = await harness.scheduler.status(runId);
+    const third = Object.values(afterFirst.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-sibling-third',
+    );
+    assert.ok(third, JSON.stringify(afterFirst.run.pendingApprovals));
+    assert.deepEqual(
+      afterFirst.run.turns[0].permissionRequests
+        .map((request) => request.officialRequestId)
+        .sort(),
+      ['official-request-sibling-second', 'official-request-sibling-third'],
+    );
+
+    const deferred = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: second.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-second-pending-sibling',
+    }, { identity: user });
+    assert.equal(deferred.status, 'effect_unknown', JSON.stringify(deferred));
+    assert.equal(deferred.code, 'effect_unknown');
+    assert.equal(responses, 2);
+
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'effect_unknown');
+    assert.equal(after.run.nodes[0].status, 'effect_unknown');
+    assert.equal(after.run.blocked.code, 'effect_unknown');
+    assert.equal(after.run.pendingApprovals[first.approvalId].status, 'consumed');
+    assert.equal(after.run.pendingApprovals[second.approvalId].status, 'consumed');
+    assert.equal(after.run.pendingApprovals[third.approvalId].status, 'effect_unknown');
+    assert.deepEqual(
+      after.run.turns[0].permissionRequests.map((request) => request.officialRequestId),
+      ['official-request-sibling-third'],
+    );
+  } finally {
+    await harness.cleanup();
+  }
+};
+
+const assertConcurrentIdenticalPermissionReplay = async () => {
+  const runId = 'run-runtime-permission-concurrent-replay';
+  const expiresAt = Date.now() + 30_000;
+  let markStarted;
+  let releaseResponse;
+  let responses = 0;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const responseGate = new Promise((resolve) => {
+    releaseResponse = resolve;
+  });
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-concurrent-replay' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-concurrent-replay',
+          action: { kind: 'file_read', path: 'src/concurrent.txt' },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      responses += 1;
+      markStarted();
+      await responseGate;
+      return {
+        ok: true,
+        events: [
+          {
+            type: 'result',
+            subtype: 'success',
+            result: JSON.stringify({
+              outcome: 'propose',
+              body: { summary: 'serialized continuation' },
+            }),
+          },
+          { type: 'turn.completed' },
+        ],
+      };
+    },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  let first;
+  let second;
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+    const decision = {
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-concurrent-identical-replay',
+    };
+
+    first = harness.scheduler.authorize(decision, { identity: user });
+    await started;
+    let secondSettled = false;
+    second = harness.scheduler.authorize(decision, { identity: user });
+    second.then(() => {
+      secondSettled = true;
+    }).catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(secondSettled, false);
+    const inFlight = await harness.scheduler.status(runId);
+    assert.equal(
+      inFlight.run.scheduler.authorizationIntents[approval.approvalId].status,
+      'dispatching',
+    );
+    assert.equal(responses, 1);
+
+    releaseResponse();
+    const [firstReceipt, secondReceipt] = await Promise.all([first, second]);
+    assert.equal(firstReceipt.status, 'completed', JSON.stringify(firstReceipt));
+    assert.deepEqual(secondReceipt, firstReceipt);
+    const completed = await harness.scheduler.status(runId);
+    assert.equal(completed.run.results.length, 1);
+    assert.equal(completed.run.turns[0].status, 'completed');
+    assert.equal(responses, 1);
+  } finally {
+    releaseResponse();
+    await Promise.allSettled([first, second].filter(Boolean));
+    await harness.cleanup();
+  }
+};
+
+const assertMissingLivePermissionDispatch = async () => {
+  const runId = 'run-runtime-permission-missing-live-dispatch';
+  let responderCalls = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      responderCalls += 1;
+      return {
+        ok: true,
+        events: [{ type: 'turn.completed' }],
+      };
+    },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+    const decision = {
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-missing-live-dispatch',
+    };
+    harness.scheduler.runtime.pendingPermissions.delete(
+      `${runId}\0${approval.officialRequestId}`,
+    );
+
+    const first = await harness.scheduler.authorize(decision, { identity: user });
+    const retry = await harness.scheduler.authorize(decision, { identity: user });
+    assert.equal(first.status, 'rejected', JSON.stringify(first));
+    assert.equal(first.code, 'permission_transport_unavailable');
+    assert.equal(retry.status, 'rejected', JSON.stringify(retry));
+    assert.equal(retry.code, 'permission_transport_unavailable');
+    assert.equal(responderCalls, 0);
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'permission_required');
+    assert.equal(after.run.pendingApprovals[approval.approvalId].status, 'pending');
+  } finally {
+    await harness.cleanup();
+  }
+};
+
+const assertLatePermissionCancellation = async (scope) => {
+  const runId = `run-runtime-permission-late-${scope}-cancel`;
+  const expiresAt = Date.now() + 30_000;
+  let markStarted;
+  let releaseResponse;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const responseGate = new Promise((resolve) => {
+    releaseResponse = resolve;
+  });
+  const runCommand = async () => ({
+    exitCode: 0,
+    signal: null,
+    stdout: jsonl([
+      { type: 'session.started', session_id: `official-session-late-${scope}-cancel` },
+      {
+        type: 'permission.request',
+        request_id: `official-request-late-${scope}-cancel`,
+        action: { kind: 'file_read', path: `src/late-${scope}.txt` },
+        expiresAt,
+      },
+    ]),
+    stderr: '',
+  });
+  const permissionResponder = async () => {
+    markStarted();
+    await responseGate;
+    return {
+      ok: true,
+      events: [
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'propose',
+            body: { summary: 'late continuation' },
+          }),
+        },
+        { type: 'turn.completed' },
+      ],
+    };
+  };
+  const adapter = {
+    ...createSyntheticAdapter({
+      runCommand,
+      permissionResponder,
+    }),
+    async cancelTurn(turn) {
+      return {
+        ok: true,
+        status: 'terminated',
+        turn,
+        termination: {
+          exited: true,
+          reason: `synthetic ${scope} cancellation`,
+        },
+      };
+    },
+  };
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand,
+    permissionResponder,
+    adapters: { 'worker-a': adapter },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  let authorization;
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+    const turnId = pending.run.turns[0].turnId;
+    const nodeId = pending.run.nodes[0].nodeId;
+    authorization = harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: `authorize-late-${scope}-cancel`,
+    }, { identity: user });
+    await started;
+    const cancellation = await harness.scheduler.cancel(runId, {
+      ...(scope === 'node' ? { nodeId } : {}),
+      requestId: `cancel-late-${scope}-permission`,
+    });
+    assert.equal(cancellation.status, 'completed', JSON.stringify(cancellation));
+
+    releaseResponse();
+    const receipt = await authorization;
+    authorization = null;
+    assert.equal(receipt.status, 'cancelled', JSON.stringify(receipt));
+    assert.equal(receipt.code, 'cancelled');
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'cancelled');
+    assert.equal(after.run.nodes[0].status, 'cancelled');
+    assert.equal(after.run.pendingApprovals[approval.approvalId].status, 'cancelled');
+    if (scope === 'run') {
+      assert.equal(after.run.status, 'cancelled');
+    } else {
+      assert.notEqual(after.run.status, 'cancelled');
+      assert.notEqual(after.run.status, 'effect_unknown');
+    }
+  } finally {
+    releaseResponse();
+    if (authorization) await Promise.allSettled([authorization]);
+    await harness.cleanup();
+  }
+};
 
 test('denied_permission_converges_after_terminal_evidence_and_is_consumed_once', async () => {
   const runId = 'run-runtime-permission-denied';
@@ -3627,6 +4018,8 @@ test('cancel_requires_live_p4_termination_evidence_before_resume_redispatches', 
     assert.deepEqual(completed.run.results[0].body, {
       summary: 'resumed after cancel',
     });
+    await assertLatePermissionCancellation('run');
+    await assertLatePermissionCancellation('node');
   } finally {
     if (releaseStart) releaseStart();
     if (running) await running.catch(() => {});
