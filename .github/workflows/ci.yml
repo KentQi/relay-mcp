@@ -151,4 +151,4 @@ jobs:
       - name: End-to-end acceptance startup self-test
         run: node scripts/e2e-collab.mjs --self-test
       - name: Full collaboration gate
-        run: node scripts/smoke-collab.mjs
+        run: node --test scripts/smoke-collab.mjs

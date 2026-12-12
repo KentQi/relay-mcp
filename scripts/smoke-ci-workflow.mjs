@@ -182,7 +182,7 @@ test('CI exposes independent gate, protocol, and fence checks', () => {
   assert.match(gate, /run: node --test scripts\/smoke-ci-workflow\.mjs/);
   assert.match(gate, /run: node --test scripts\/smoke-collab-gate\.mjs/);
   assert.match(gate, /run: node scripts\/e2e-collab\.mjs --self-test/);
-  assert.match(gate, /run: node scripts\/smoke-collab\.mjs/);
+  assert.match(gate, /run: node --test scripts\/smoke-collab\.mjs/);
 
   assert.match(protocol, /name: relay-collab-protocol-\$\{\{ matrix\.os \}\}-\$\{\{ matrix\.arch \}\}-node\$\{\{ matrix\.node \}\}/);
   assert.match(fence, /name: relay-fence-\$\{\{ matrix\.os \}\}-\$\{\{ matrix\.arch \}\}-node24/);

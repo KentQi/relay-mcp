@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { readFile, mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   capabilityStatusesForPlatform,
+  createOfflineExecutionEnvironment,
   createNodeTestEvidenceAccumulator,
   createSourceBinding,
   evaluateSuiteRun,
@@ -55,7 +58,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   const plan = JSON.parse(result.stdout);
   assert.equal(plan.caseInventory.contract, 'relay-collab-case-inventory-v1');
   assert.equal(plan.caseInventory.suiteCount, 15);
-  assert.equal(plan.caseInventory.caseCount, 376);
+  assert.equal(plan.caseInventory.caseCount, 377);
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P1 contract').cases,
     31,
@@ -66,7 +69,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   );
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P7 aggregator').cases,
-    19,
+    20,
   );
   assert.match(plan.caseInventory.manifestDigest, /^[a-f0-9]{64}$/);
   assert.equal(
@@ -103,6 +106,36 @@ test('gate_distinguishes_capability_unavailable_reasons', () => {
   assert.equal(missingExecutable.status, 'blocked');
   assert.equal(missingExecutable.reasonCode, 'missing_executable');
   assert.notEqual(unsupported.reasonCode, missingExecutable.reasonCode);
+});
+
+test('gate_provider_tripwire_uses_argv_and_observes_every_provider', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-tripwire-control-'));
+  const specialRoot = path.join(fixtureRoot, "provider-'-&-%TEMP%-root");
+  const providers = ['codex', 'claude', 'kimi'];
+  try {
+    const offline = await createOfflineExecutionEnvironment(specialRoot, {
+      processEnv: { PATH: process.env.PATH || '' },
+    });
+    for (const provider of providers) {
+      const result = spawnSync(provider, [], {
+        cwd: ROOT,
+        env: offline.env,
+        encoding: 'utf8',
+        shell: process.platform === 'win32',
+      });
+      assert.equal(
+        result.status,
+        86,
+        `${provider}: ${result.error || result.stderr || result.stdout}`,
+      );
+    }
+    const observed = (await readFile(offline.providerLaunchPath, 'utf8'))
+      .split(/\r?\n/).filter(Boolean);
+    assert.deepEqual(observed, providers);
+    assert.deepEqual(offline.providerCommands, providers);
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true });
+  }
 });
 
 test('gate_source_binding_records_head_tree_and_tracked_cleanliness', () => {
@@ -344,13 +377,13 @@ test('gate_real_without_profiles_fails_before_starting_suites', () => {
   assert.doesNotMatch(result.stdout, /^== /m);
 });
 
-test('gate_self_test_rejects_missing_or_duplicate_suites_without_launching_children', () => {
+test('gate_self_test_rejects_missing_or_duplicate_suites_with_fixture_only_children', () => {
   const result = run([GATE, '--self-test']);
   assert.equal(result.status, 0, result.stderr);
   const summary = JSON.parse(result.stdout);
   assert.equal(summary.status, 'passed');
   assert.equal(summary.providerRunsStarted, false);
-  assert.equal(summary.childProcessesStarted, false);
+  assert.equal(summary.childProcessesStarted, true);
   assert.equal(summary.missingSuiteFailureClosed, true);
   assert.equal(summary.duplicateSuiteFailureClosed, true);
   assert.equal(summary.offlineEvidenceContract, 'relay-collab-offline-gate-v2');

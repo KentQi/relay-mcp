@@ -227,6 +227,8 @@ export const createOfflineExecutionEnvironment = async (
   const temp = path.join(root, 'tmp');
   const bin = path.join(root, 'provider-tripwire');
   const providerLaunchPath = path.join(root, 'provider-launch-attempts.log');
+  const tripwireScript = path.join(bin, 'provider-tripwire.mjs');
+  const providers = ['codex', 'claude', 'kimi'];
   await Promise.all([
     mkdir(home, { recursive: true, mode: 0o700 }),
     mkdir(config, { recursive: true, mode: 0o700 }),
@@ -235,18 +237,31 @@ export const createOfflineExecutionEnvironment = async (
     mkdir(temp, { recursive: true, mode: 0o700 }),
     mkdir(bin, { recursive: true, mode: 0o700 }),
   ]);
-  for (const provider of ['codex', 'claude', 'kimi']) {
+  await writeFile(tripwireScript, [
+    "import { appendFileSync } from 'node:fs';",
+    'const provider = process.argv[2];',
+    "if (!['codex', 'claude', 'kimi'].includes(provider)) process.exit(64);",
+    'appendFileSync(process.env.RELAY_COLLAB_PROVIDER_LAUNCH_PATH, `${provider}\\n`);',
+    'process.exit(86);',
+    '',
+  ].join('\n'), { mode: 0o700 });
+  for (const provider of providers) {
     if (process.platform === 'win32') {
       await writeFile(
         path.join(bin, `${provider}.cmd`),
-        `@echo ${provider}>>"${providerLaunchPath}"\r\n@exit /b 86\r\n`,
+        [
+          '@echo off',
+          '"%RELAY_COLLAB_TRIPWIRE_NODE%" "%RELAY_COLLAB_TRIPWIRE_SCRIPT%" ' + provider,
+          '@exit /b 86',
+          '',
+        ].join('\r\n'),
         { mode: 0o700 },
       );
     } else {
       const target = path.join(bin, provider);
       await writeFile(
         target,
-        `#!/bin/sh\nprintf '%s\\n' '${provider}' >> '${providerLaunchPath}'\nexit 86\n`,
+        `#!/bin/sh\nexec "$RELAY_COLLAB_TRIPWIRE_NODE" "$RELAY_COLLAB_TRIPWIRE_SCRIPT" ${provider}\n`,
         { mode: 0o700 },
       );
       await chmod(target, 0o700);
@@ -272,6 +287,9 @@ export const createOfflineExecutionEnvironment = async (
     GIT_CONFIG_GLOBAL: os.devNull,
     GIT_TERMINAL_PROMPT: '0',
     RELAY_COLLAB_OFFLINE_TEST: '1',
+    RELAY_COLLAB_PROVIDER_LAUNCH_PATH: providerLaunchPath,
+    RELAY_COLLAB_TRIPWIRE_NODE: process.execPath,
+    RELAY_COLLAB_TRIPWIRE_SCRIPT: tripwireScript,
   });
   const sensitiveNames = Object.keys(processEnv).filter((name) => (
     /(?:token|secret|password|passwd|credential|api[_-]?key|access[_-]?key|private[_-]?key|auth|openai|anthropic|moonshot)/i
@@ -281,7 +299,7 @@ export const createOfflineExecutionEnvironment = async (
     root,
     env,
     providerLaunchPath,
-    providerCommands: ['codex', 'claude', 'kimi'],
+    providerCommands: [...providers],
     sensitiveEnvironmentInherited: sensitiveNames.some((name) => env[name] !== undefined),
     environmentPolicy: 'explicit-allowlist-v1',
     temporaryHome: true,
