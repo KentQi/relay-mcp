@@ -429,6 +429,7 @@
         "claude_host_rejects_session_bindings_that_disagree_with_the_execution_guard",
         "claude_permission_broker_cli_answers_mcp_initialize_and_lists_relay_tool",
         "claude_host_rehydrates_a_structured_clone_of_the_managed_session",
+        "claude_host_resume_after_daemon_restart_requests_context_rebuild",
         "claude_host_declares_cancel_turn_and_rejects_an_unknown_turn",
         "claude_host_bridges_real_mcp_tools_calls_to_exact_permission_decisions",
         "claude_host_probe_rejects_a_version_that_differs_from_the_profile",
