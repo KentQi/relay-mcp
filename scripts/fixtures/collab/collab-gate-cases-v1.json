@@ -461,7 +461,8 @@
         "legacy_read_only_access_and_caller_sandbox_fields_are_rejected_before_thread_start",
         "runtime_session_fence_contract_is_persisted_and_revalidated_before_each_turn",
         "runtime_open_preserves_codex_session_identity_for_turn_and_events",
-        "codex_start_turn_validates_the_serialized_fence_record_not_live_fields"
+        "codex_start_turn_validates_the_serialized_fence_record_not_live_fields",
+        "runtime_codex_second_permission_uses_unique_official_request_evidence"
       ]
     },
     {
@@ -494,7 +495,8 @@
         "claude_host_honors_custom_mcp_server_and_permission_tool_names",
         "claude_host_rejects_unsafe_mcp_server_and_permission_tool_overrides",
         "claude_host_requires_authenticated_user_and_integer_grant_bindings",
-        "claude_host_blocks_sessions_until_measurement_has_passed"
+        "claude_host_blocks_sessions_until_measurement_has_passed",
+        "claude_host_returns_pending_event_that_predates_the_decision_cursor"
       ]
     },
     {

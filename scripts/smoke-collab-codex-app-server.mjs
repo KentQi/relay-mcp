@@ -13,7 +13,10 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
+import {
+  ADAPTER_OPERATIONS,
+  collabConstraintsDigest,
+} from '../src/engines/collab/contract.mjs';
 import { createAdapterRegistry } from '../src/engines/collab/adapters/registry.mjs';
 import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
 
@@ -1192,6 +1195,142 @@ test('second_permission_request_is_returned_for_authorization', async (t) => {
   assert.equal(completed.ok, true, JSON.stringify(completed));
   assert.equal(completed.status, 'denied');
   await adapter.closeSession(session);
+});
+
+test('runtime_codex_second_permission_uses_unique_official_request_evidence', async (t) => {
+  const fixture = makeAppServerFixture(t, 'double-permission');
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+
+  const runId = 'run-codex-runtime-double-permission';
+  const controlRoot = realpathSync(fixture.directory);
+  const participant = {
+    participantId: 'participant-1',
+    adapterId: 'codex',
+    role: 'backend',
+    name: 'Codex fixture',
+    writeScope: [],
+  };
+  const constraints = {
+    version: 1,
+    participants: [participant],
+    dependencies: [],
+    allowedModes: ['result'],
+    returnTo: 'managed',
+    acceptance: 'Codex double-permission runtime fixture',
+  };
+  const run = {
+    runId,
+    controlRoot,
+    mode: 'result',
+    executionRoot: fixture.workspace,
+    userId: 'user-1',
+    grantVersion: 1,
+    constraints,
+  };
+  const node = {
+    nodeId: 'node-codex',
+    participantId: participant.participantId,
+    role: participant.role,
+    grantVersion: 1,
+    nodeRevision: 1,
+    writeScope: [],
+  };
+  const runtime = new CollabRuntime({ controlRoot });
+  runtime.captureTrustedState({
+    run,
+    userId: 'user-1',
+    startGrant: {
+      userId: 'user-1',
+      initiatorId: 'initiator-1',
+      controlRoot,
+      constraintsDigest: collabConstraintsDigest(constraints),
+      constraints,
+      expiresAt: Date.now() + 60_000,
+      generation: 1,
+    },
+  });
+  const store = await runtime.ensureApprovalStore({
+    run,
+    adapterId: adapter.adapterId,
+  });
+  assert.equal(store.ok, true, JSON.stringify(store));
+
+  const opened = await runtime.openSession(adapter, {
+    runId,
+    participantId: participant.participantId,
+    role: participant.role,
+    cwd: fixture.workspace,
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+    userId: 'user-1',
+    grantVersion: 1,
+    sessionId: 'session-codex-runtime-double-permission',
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const session = opened.session;
+
+  try {
+    const turnId = 'turn-codex-runtime-double-permission';
+    const started = await runtime.startTurn(adapter, session, {
+      ...inputFor(turnId, 'approve two permissions in one Codex turn'),
+      runId,
+      participantId: participant.participantId,
+      attempt: 1,
+      turn: { attempt: 1 },
+      node,
+    });
+    assert.equal(started.kind, 'permission_required', JSON.stringify(started));
+
+    const firstApprovals = await runtime.createPermissionApprovals({
+      run,
+      node,
+      turn: { turnId, nodeRevision: node.nodeRevision },
+      participant,
+      session,
+      permissionRequests: started.permissionRequests,
+    });
+    assert.equal(firstApprovals.ok, true, JSON.stringify(firstApprovals));
+    const firstAuthorization = await runtime.authorizePendingApproval({
+      run,
+      pendingApproval: firstApprovals.approvals[0],
+      identity: { kind: 'user', id: 'user-1', authenticated: true },
+      decision: 'deny',
+      requestId: 'authorize-codex-runtime-first',
+    });
+    assert.equal(firstAuthorization.ok, true, JSON.stringify(firstAuthorization));
+    assert.equal(firstAuthorization.status, 'permission_required');
+    assert.deepEqual(
+      firstAuthorization.evidence.events
+        .filter((event) => event.type === 'permission_request')
+        .map((event) => event.data.officialRequestId),
+      ['permission-request-1', 'permission-request-2'],
+    );
+
+    const secondApprovals = await runtime.createPermissionApprovals({
+      run,
+      node,
+      turn: { turnId, nodeRevision: node.nodeRevision },
+      participant,
+      session,
+      permissionRequests: firstAuthorization.permissionRequests,
+    });
+    assert.equal(secondApprovals.ok, true, JSON.stringify(secondApprovals));
+    assert.equal(secondApprovals.approvals[0].officialRequestId, 'permission-request-2');
+    const secondAuthorization = await runtime.authorizePendingApproval({
+      run,
+      pendingApproval: secondApprovals.approvals[0],
+      identity: { kind: 'user', id: 'user-1', authenticated: true },
+      decision: 'deny',
+      requestId: 'authorize-codex-runtime-second',
+    });
+    assert.equal(secondAuthorization.ok, true, JSON.stringify(secondAuthorization));
+    assert.equal(secondAuthorization.status, 'denied');
+  } finally {
+    await adapter.closeSession(session).catch(() => null);
+  }
 });
 
 test('turn_timeout_clears_active_turn_and_closes_the_session_transport', async (t) => {
