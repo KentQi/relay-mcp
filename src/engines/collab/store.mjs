@@ -690,7 +690,6 @@ const rootIdentityMatches = (recorded, current) => (
 const classifyDurableRunState = ({
   state,
   runId,
-  root,
   currentRootIdentity,
 }) => {
   if (!state || typeof state !== 'object' || Array.isArray(state)) {
@@ -752,6 +751,15 @@ const classifyDurableRunState = ({
     return {
       authority: 'ambiguous',
       reason: `committed run identity ${JSON.stringify(run.runId)} does not match ${runId}`,
+    };
+  }
+  if (
+    typeof run.controlRoot !== 'string'
+    || !path.isAbsolute(run.controlRoot)
+  ) {
+    return {
+      authority: 'ambiguous',
+      reason: 'committed run controlRoot is missing or invalid',
     };
   }
   if (
@@ -1102,7 +1110,6 @@ const findDurableRunEvidence = async (root) => {
         ...classifyDurableRunState({
           state: recovered.state,
           runId: entry.name,
-          root,
           currentRootIdentity,
         }),
         ...(recovered.initializationOffset
