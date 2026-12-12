@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { execFile as execFileCallback, spawn } from 'node:child_process';
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
   realpath,
+  readdir,
   rm,
   stat,
   symlink,
@@ -780,6 +782,78 @@ test('recovers_an_empty_stale_store_lock_after_a_process_interruption', async ()
 
     const updated = await pending;
     assert.equal(updated.value, 1);
+    await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('lock_owner_publication_is_complete_and_rejects_nonregular_inputs', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore, CollabStoreError } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-atomic-owner-publication';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+
+    const exited = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const stalePid = exited.pid;
+    await new Promise((resolve, reject) => {
+      exited.once('error', reject);
+      exited.once('close', resolve);
+    });
+
+    const lockDir = path.join(root, '.relay', 'collab', '.locks');
+    const lockPath = path.join(lockDir, `${runId}.lock`);
+    const targetPath = path.join(root, '.relay', 'legacy-owner-target.json');
+    const legacyOwner = {
+      pid: stalePid,
+      acquiredAt: '2026-12-10T00:00:00.000Z',
+      runId,
+    };
+    await writeFile(targetPath, `${JSON.stringify(legacyOwner)}\n`, { mode: 0o600 });
+    await symlink(targetPath, lockPath, 'file');
+
+    await assert.rejects(
+      store.transact(runId, {}, (state) => {
+        state.value = 1;
+        return { state };
+      }),
+      (error) => error instanceof CollabStoreError
+        && error.code === 'run_lock_unsafe',
+    );
+    assert.equal((await lstat(lockPath)).isSymbolicLink(), true);
+    assert.equal(
+      await readFile(targetPath, 'utf8'),
+      `${JSON.stringify(legacyOwner)}\n`,
+    );
+
+    await rm(lockPath);
+    const updated = await store.transact(runId, {}, async (state) => {
+      const ownerInfo = await lstat(lockPath);
+      assert.equal(ownerInfo.isFile(), true);
+      const owner = JSON.parse(await readFile(lockPath, 'utf8'));
+      assert.equal(owner.pid, process.pid);
+      assert.equal(owner.runId, runId);
+      assert.match(owner.token, /^[a-f0-9-]{36}$/);
+      assert.deepEqual(
+        (await readdir(lockDir)).filter((name) => name.endsWith('.tmp')),
+        [],
+      );
+      state.value = 2;
+      return {
+        state,
+        events: [{ type: 'atomic_owner_published', value: state.value }],
+      };
+    });
+    assert.equal(updated.value, 2);
     await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
   } finally {
     await rm(root, { recursive: true, force: true });
