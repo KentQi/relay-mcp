@@ -57,6 +57,18 @@ const composeProjection = (generated, current) => {
   return `${generated.replace(/\s*$/, '')}\n\n${cur}`;
 };
 
+const existingEol = (text) => {
+  const value = String(text ?? '');
+  const crlf = (value.match(/\r\n/g) || []).length;
+  const lf = (value.match(/\n/g) || []).length - crlf;
+  return crlf > lf ? '\r\n' : '\n';
+};
+
+const withExistingEol = (text, eol) => {
+  const lf = String(text).replace(/\r\n?/g, '\n');
+  return eol === '\r\n' ? lf.replace(/\n/g, '\r\n') : lf;
+};
+
 const relOf = (root, p) => (p ? relative(root, p) : '(无)');
 
 const buildVars = (root, ctx = {}) => ({
@@ -133,6 +145,7 @@ export const generateEntryFiles = async (root, ctx = {}) => {
     }
     const target = join(root, name);
     const current = await readFileSafe(target, null);
+    const eol = current === null ? '\n' : existingEol(current);
 
     if (current === null) {
       if (mode === 'check') { // 只读模式(relay_doctor):报告缺失,绝不落盘
@@ -145,7 +158,7 @@ export const generateEntryFiles = async (root, ctx = {}) => {
     }
     const hasMarker = current.includes(MARKER_PREFIX);
     // M2:重投影永不冲掉项目自定义规范——先合成(模板 + 用户保留区)再比较/落盘
-    const projection = composeProjection(generated, current);
+    const projection = withExistingEol(composeProjection(generated, current), eol);
     if (current === projection) {
       result.kept.push({ file: name, reason: '与模板再生内容一致(含用户保留区)' });
       continue;
@@ -182,7 +195,7 @@ export const generateEntryFiles = async (root, ctx = {}) => {
           String(current).trimEnd(),
           USER_END_LINE,
           '',
-        ].join('\n');
+        ].join(eol);
         await writeFileAtomic(target, merged, { label: name });
         result.rewritten.push({
           file: name,

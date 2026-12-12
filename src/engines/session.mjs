@@ -1637,6 +1637,19 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
       return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
     }
     out.push('## 已有完成记录', '', ...ev.lines);
+    const currentStatus = await gitStatusPaths(executionRoot);
+    if (currentStatus.ok && currentStatus.paths.length) {
+      out.push(
+        '',
+        '## 出场后未提交改动',
+        '',
+        ...currentStatus.paths.map((p) => `- \`${p}\``),
+        '',
+        '上述路径保留在工作区,本次重复出场未提交、未改写。',
+      );
+    } else if (!currentStatus.ok) {
+      out.push('', `> 无法读取当前 worktree 状态:${currentStatus.stderr || currentStatus.stdout || 'git status 失败'}`);
+    }
     return { content: [{ type: 'text', text: out.join('\n') }], isError: false };
   }
   // 受管完成的最小证据是「任务分支代码提交 + controlRoot 协议提交」。autoCommit=false
