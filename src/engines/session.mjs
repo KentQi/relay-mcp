@@ -1455,7 +1455,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
   }
   const collabGuardTasks = doneTaskIds.length ? doneTaskIds : [''];
   for (const guardedTask of collabGuardTasks) {
-    if (collabFinalizeActive && guardedTask === collabFinalize.task) continue;
+    if (collabFinalizeActive && guardedTask === (collabFinalize.task || '')) continue;
     const operation = doneTaskIds.length
       ? (doneTaskIds.length > 1 ? 'batch_session_end' : 'session_end')
       : 'maintenance';
@@ -1829,7 +1829,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
     }
   }
   for (const guardedTask of collabGuardTasks) {
-    if (collabFinalizeActive && guardedTask === collabFinalize.task) continue;
+    if (collabFinalizeActive && guardedTask === (collabFinalize.task || '')) continue;
     const operation = doneTaskIds.length
       ? (doneTaskIds.length > 1 ? 'batch_session_end' : 'session_end')
       : 'maintenance';
