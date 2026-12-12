@@ -816,7 +816,7 @@ test('init_refuses_an_empty_ledger_linked_to_another_file', async () => {
   }
 });
 
-test('recovers_an_empty_stale_store_lock_after_a_process_interruption', async () => {
+test('unverifiable_legacy_lock_is_preserved_after_aging', async () => {
   const root = await makeRoot();
   try {
     const { CollabStore } = await load(STORE_MODULE);
@@ -859,9 +859,8 @@ test('recovers_an_empty_stale_store_lock_after_a_process_interruption', async ()
     const staleAt = new Date(Date.now() - 10 * 60 * 1000);
     await utimes(lockPath, staleAt, staleAt);
 
-    const updated = await pending;
-    assert.equal(updated.value, 1);
-    await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
+    await assert.rejects(pending, { code: 'run_recovery_incomplete' });
+    assert.equal(await readFile(lockPath, 'utf8'), '');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -939,7 +938,7 @@ test('lock_owner_publication_is_complete_and_rejects_nonregular_inputs', async (
   }
 });
 
-test('interrupted_stale_lock_recovery_is_adopted_without_manual_cleanup', async () => {
+test('interrupted_stale_lock_recovery_marker_is_preserved', async () => {
   const root = await makeRoot();
   try {
     const { CollabStore, CollabStoreError } = await load(STORE_MODULE);
@@ -977,14 +976,15 @@ test('interrupted_stale_lock_recovery_is_adopted_without_manual_cleanup', async 
     };
     await writeFile(lockPath, `${JSON.stringify(legacyLock)}\n`, { mode: 0o600 });
     await writeFile(reclaimPath, `${JSON.stringify(abandonedRecovery)}\n`, { mode: 0o600 });
-    const adopted = await store.transact(runId, {}, (state) => {
-      state.value = 1;
-      return { state };
-    });
-    assert.equal(adopted.value, 1);
-    await assert.rejects(stat(reclaimPath), (error) => error?.code === 'ENOENT');
-    await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
+    await assert.rejects(
+      store.transact(runId, {}, () => ({ state: { value: 1 } })),
+      (error) => error instanceof CollabStoreError && error.code === 'run_recovery_incomplete',
+    );
+    assert.deepEqual(JSON.parse(await readFile(reclaimPath, 'utf8')), abandonedRecovery);
+    assert.deepEqual(JSON.parse(await readFile(lockPath, 'utf8')), legacyLock);
 
+    // After inspection and explicit cleanup, the dead run owner is reclaimable.
+    await rm(reclaimPath);
     const updated = await store.transact(runId, {}, (state) => {
       state.value = 2;
       return {
@@ -999,7 +999,7 @@ test('interrupted_stale_lock_recovery_is_adopted_without_manual_cleanup', async 
   }
 });
 
-test('stale_lock_with_a_reused_live_pid_can_be_reclaimed', async () => {
+test('aged_lock_does_not_evict_a_live_owner', async () => {
   const root = await makeRoot();
   try {
     const { CollabStore } = await load(STORE_MODULE);
@@ -1018,12 +1018,11 @@ test('stale_lock_with_a_reused_live_pid_can_be_reclaimed', async () => {
     })}\n`, { mode: 0o600 });
     const staleAt = new Date('2020-01-01T00:00:00.000Z');
     await utimes(lockPath, staleAt, staleAt);
-    const updated = await store.transact(runId, {}, (state) => ({
-      state: { ...state, value: 1 },
-      events: [{ type: 'pid_reuse_reclaimed' }],
-    }));
-    assert.equal(updated.value, 1);
-    await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
+    await assert.rejects(
+      store.transact(runId, {}, () => ({ state: { value: 1 } })),
+      { code: 'run_busy' },
+    );
+    assert.equal(JSON.parse(await readFile(lockPath, 'utf8')).token, 'reused-pid-owner');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
