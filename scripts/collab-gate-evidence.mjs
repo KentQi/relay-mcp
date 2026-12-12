@@ -468,7 +468,7 @@ export const createNodeTestEvidenceAccumulator = ({
     }
     const enqueuedOccurrences = new Map();
     for (const item of evidence.enqueued) {
-      if (item.parentId !== null || item.testId !== null) continue;
+      if (item.parentId !== null) continue;
       const occurrence = enqueuedOccurrences.get(item.name) || 0;
       enqueuedOccurrences.set(item.name, occurrence + 1);
       const completed = casesByName.get(item.name)?.[occurrence];

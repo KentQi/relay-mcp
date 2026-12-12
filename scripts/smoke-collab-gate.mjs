@@ -55,7 +55,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   const plan = JSON.parse(result.stdout);
   assert.equal(plan.caseInventory.contract, 'relay-collab-case-inventory-v1');
   assert.equal(plan.caseInventory.suiteCount, 15);
-  assert.equal(plan.caseInventory.caseCount, 375);
+  assert.equal(plan.caseInventory.caseCount, 376);
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P1 contract').cases,
     31,
@@ -66,12 +66,12 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   );
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P7 aggregator').cases,
-    18,
+    19,
   );
   assert.match(plan.caseInventory.manifestDigest, /^[a-f0-9]{64}$/);
   assert.equal(
     plan.caseInventory.capabilities['macos-sandbox'].positiveCases.length,
-    4,
+    5,
   );
   assert.ok(
     plan.caseInventory.capabilities['macos-sandbox'].negativeCases.length > 0,
@@ -289,6 +289,30 @@ test('gate_qualifies_node22_nested_cases_by_active_parent', () => {
     ['parent-a > same-leaf', 'parent-b > same-leaf'],
   );
   assert.deepEqual(evidence.duplicates, []);
+});
+
+test('gate_qualifies_nested_enqueue_with_test_id_and_without_parent_id', () => {
+  const accumulator = createNodeTestEvidenceAccumulator({
+    suitePath: 'scripts/smoke-collab-runtime.mjs',
+    root: ROOT,
+  });
+  for (const event of [
+    { type: 'test:enqueue', data: { name: 'parent', file: '/fixture.mjs', nesting: 0, testId: 'parent-id', parentId: null } },
+    { type: 'test:enqueue', data: { name: 'child', file: '/fixture.mjs', nesting: 1, testId: 'child-id' } },
+    { type: 'test:start', data: { name: 'parent', file: '/fixture.mjs', nesting: 0, testId: 'parent-id', parentId: null } },
+    { type: 'test:start', data: { name: 'child', file: '/fixture.mjs', nesting: 1, testId: 'child-id', parentId: 'parent-id' } },
+    { type: 'test:pass', data: { name: 'child', file: '/fixture.mjs', nesting: 1, testId: 'child-id', parentId: 'parent-id' } },
+    { type: 'test:pass', data: { name: 'parent', file: '/fixture.mjs', nesting: 0, testId: 'parent-id', parentId: null } },
+  ]) {
+    accumulator.observe(event);
+  }
+  const evidence = accumulator.finish();
+
+  assert.equal(
+    evidence.enqueued.find(({ name }) => name === 'child')?.caseId,
+    'parent > child',
+  );
+  assert.deepEqual(evidence.missingTerminal, []);
 });
 
 test('gate_help_is_inert', () => {

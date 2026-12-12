@@ -901,7 +901,7 @@ const validateOfflineGateEvidence = async (value, {
       || !/^[a-f0-9]{64}$/i.test(String(item.fileSha256 || ''))
       || !/^[a-f0-9]{64}$/i.test(String(item.outputSha256 || ''))
       || !Number.isSafeInteger(item.outputBytes)
-      || item.outputBytes < 1
+      || item.outputBytes < 0
     ) {
       mismatched.push(expectedSuite.path);
       continue;
@@ -6304,6 +6304,15 @@ const selfTest = async () => {
     (await validateOfflineGateEvidence(boundEvidence, bindingContext)).status,
     'verified',
   );
+  const silentSuiteEvidence = await validateOfflineGateEvidence({
+    ...boundEvidence,
+    suites: [{
+      ...boundEvidence.suites[0],
+      outputBytes: 0,
+      outputSha256: sha256(''),
+    }, ...boundEvidence.suites.slice(1)],
+  }, bindingContext);
+  assert.equal(silentSuiteEvidence.status, 'verified');
   const nonceMismatch = await validateOfflineGateEvidence(boundEvidence, {
     ...bindingContext,
     expectedNonce: randomBytes(32).toString('hex'),

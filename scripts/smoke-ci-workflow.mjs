@@ -182,6 +182,7 @@ test('CI exposes independent gate, protocol, and fence checks', () => {
   assert.match(gate, /run: node --test scripts\/smoke-ci-workflow\.mjs/);
   assert.match(gate, /run: node --test scripts\/smoke-collab-gate\.mjs/);
   assert.match(gate, /run: node scripts\/e2e-collab\.mjs --self-test/);
+  assert.match(gate, /run: node scripts\/smoke-collab\.mjs/);
 
   assert.match(protocol, /name: relay-collab-protocol-\$\{\{ matrix\.os \}\}-\$\{\{ matrix\.arch \}\}-node\$\{\{ matrix\.node \}\}/);
   assert.match(fence, /name: relay-fence-\$\{\{ matrix\.os \}\}-\$\{\{ matrix\.arch \}\}-node24/);
@@ -193,9 +194,11 @@ test('CI exposes independent gate, protocol, and fence checks', () => {
     assert.match(job, /runs-on: \$\{\{ matrix\.runner \}\}/);
   }
   assert.match(protocol, /run: node --test scripts\/smoke-collab-contract\.mjs/);
-  assert.doesNotMatch(protocol, /npm run test:collab/);
   assert.match(fence, /run: node --test scripts\/smoke-collab-boundaries\.mjs/);
-  assert.doesNotMatch(fence, /npm run test:collab/);
+  assert.match(
+    fence,
+    /- name: Full collaboration gate with native macOS fence\n        if: runner\.os == 'macOS'\n        run: node scripts\/smoke-collab\.mjs/,
+  );
 });
 
 test('CI_RUNNER is isolated to a trusted manual maintenance workflow', () => {
