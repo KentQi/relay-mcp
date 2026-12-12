@@ -52,6 +52,7 @@
         "init_restores_valid_single_init_boundary_without_truncating",
         "init_rejects_multirecord_ledger_when_boundary_is_lost",
         "init_rejects_a_symlink_ledger_without_truncating_its_target",
+        "init_refuses_an_empty_ledger_linked_to_another_file",
         "recovers_an_empty_stale_store_lock_after_a_process_interruption",
         "stale_lock_with_a_reused_live_pid_can_be_reclaimed",
         "two_processes_cannot_both_acquire_stale_lock",
