@@ -302,14 +302,16 @@
         "gate_plan_is_inert_and_lists_the_strict_required_suites",
         "gate_plan_binds_static_case_inventory_and_platform_policy",
         "gate_distinguishes_capability_unavailable_reasons",
+        "gate_provider_tripwire_uses_argv_and_observes_every_provider",
         "gate_source_binding_records_head_tree_and_tracked_cleanliness",
         "gate_normalizes_node22_runner_diagnostics_and_string_skips",
         "gate_node22_diagnostic_fallback_remains_failed_on_nonzero_exit_counts",
         "gate_qualifies_node22_nested_cases_by_active_parent",
+        "gate_qualifies_nested_enqueue_with_test_id_and_without_parent_id",
         "gate_help_is_inert",
         "gate_real_plan_accepts_explicit_profile_input_without_reading_it",
         "gate_real_without_profiles_fails_before_starting_suites",
-        "gate_self_test_rejects_missing_or_duplicate_suites_without_launching_children",
+        "gate_self_test_rejects_missing_or_duplicate_suites_with_fixture_only_children",
         "gate_rejects_empty_or_skipped_required_case",
         "gate_rejects_missing_suite_and_duplicate_case",
         "gate_fails_on_timeout_signal_or_missing_output",
@@ -479,7 +481,8 @@
         "accepted_results_and_verified_artifacts_flow_through_confirm_and_finalize",
         "captured integration accepts a read-only review dependency without an artifact",
         "captured integration requires the exact upstream change before freezing",
-        "captured integration rejects a git tree with a stale result digest"
+        "captured integration rejects a git tree with a stale result digest",
+        "branded_fence_rejects_same_path_workspace_or_temp_replacement"
       ],
       "negativeCases": [
         "p0_profile_limits_fail_closed_until_official_transport_is_verified",

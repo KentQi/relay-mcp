@@ -123,6 +123,9 @@ jobs:
         run: node .github/workflows/assert-runner.mjs
       - name: Collaboration boundary fences
         run: node --test scripts/smoke-collab-boundaries.mjs
+      - name: Full collaboration gate with native macOS fence
+        if: runner.os == 'macOS'
+        run: node scripts/smoke-collab.mjs
 
   collab-gate-self-test:
     name: relay-collab-gate-self-test
@@ -147,3 +150,5 @@ jobs:
         run: node --test scripts/smoke-collab-gate.mjs
       - name: End-to-end acceptance startup self-test
         run: node scripts/e2e-collab.mjs --self-test
+      - name: Full collaboration gate
+        run: node --test scripts/smoke-collab.mjs

@@ -362,7 +362,8 @@ const runGateSelfTest = async () => {
   return {
     status: 'passed',
     providerRunsStarted: false,
-    childProcessesStarted: false,
+    childProcessesStarted: true,
+    businessProcessesStarted: false,
     missingSuiteFailureClosed: missingFixture.ok === false,
     duplicateSuiteFailureClosed: duplicateFixture.ok === false,
     offlineEvidenceContract: 'relay-collab-offline-gate-v2',
