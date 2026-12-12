@@ -42,11 +42,22 @@ const sessionFenceMismatch = (message, details = null) =>
   );
 
 const directoryIdentity = async (target) => {
-  const metadata = await lstat(target, { bigint: true });
+  const real = await realpath(target);
+  const metadata = await lstat(real, { bigint: true });
   if (metadata.isSymbolicLink() || !metadata.isDirectory()) return null;
+  // A missing or zero inode cannot distinguish a same-path directory replacement.
+  // Filesystems without stable libuv dev/ino values fail closed.
+  if (
+    typeof metadata.dev !== 'bigint'
+    || typeof metadata.ino !== 'bigint'
+    || metadata.ino <= 0n
+    || await realpath(target) !== real
+  ) {
+    return null;
+  }
   return Object.freeze({
     type: 'directory',
-    path: await realpath(target),
+    path: real,
     device: String(metadata.dev),
     inode: String(metadata.ino),
   });
@@ -69,6 +80,8 @@ export const validateCollabExecutionFenceHandle = async (
     userId,
     grantVersion,
     factoryVerified = false,
+    trustedIdentity = null,
+    captureIdentity = false,
   } = {},
 ) => {
   const brandedFence = isTrustedCollabExecutionFence(value);
@@ -83,40 +96,57 @@ export const validateCollabExecutionFenceHandle = async (
     || value.networkPolicy !== 'denied'
     || typeof value.workspaceRoot !== 'string'
     || !Array.isArray(value.writeScope)
-    || (brandedFence && typeof value.tempRoot !== 'string')
+    || typeof value.tempRoot !== 'string'
     || (brandedFence && !executable)
+    || (captureIdentity && (brandedFence || factoryVerified !== true))
   ) {
     return sessionFenceMismatch('a live trusted execution fence is required');
   }
-  const expectedScope = writeScope ?? value.writeScope;
   if (
-    !Array.isArray(expectedScope)
+    !Array.isArray(writeScope)
     || collabConstraintsDigest(value.writeScope)
-      !== collabConstraintsDigest(expectedScope)
+      !== collabConstraintsDigest(writeScope)
   ) {
     return sessionFenceMismatch('execution fence writeScope changed');
   }
-  const expectedRoot = workspaceRoot ?? value.workspaceRoot;
   const [liveRoot, requestedRoot] = await Promise.all([
     realpath(value.workspaceRoot).catch(() => null),
-    realpath(expectedRoot).catch(() => null),
+    typeof workspaceRoot === 'string'
+      ? realpath(workspaceRoot).catch(() => null)
+      : null,
   ]);
   if (!liveRoot || !requestedRoot || liveRoot !== requestedRoot) {
     return sessionFenceMismatch('execution fence workspace identity changed');
   }
-  if (brandedFence) {
-    const trustedIdentity = TRUSTED_FENCE_IDENTITY.get(value);
-    if (!trustedIdentity) {
+  const [workspaceIdentity, tempIdentity] = await Promise.all([
+    directoryIdentity(value.workspaceRoot).catch(() => null),
+    directoryIdentity(value.tempRoot).catch(() => null),
+  ]);
+  if (!workspaceIdentity) {
+    return sessionFenceMismatch(
+      'execution fence workspace filesystem identity is unavailable or changed',
+    );
+  }
+  if (!tempIdentity) {
+    return sessionFenceMismatch(
+      'execution fence temp filesystem identity is unavailable or changed',
+    );
+  }
+  const filesystemIdentity = Object.freeze({
+    workspace: workspaceIdentity,
+    temp: tempIdentity,
+  });
+  if (!captureIdentity) {
+    const expectedIdentity = brandedFence
+      ? TRUSTED_FENCE_IDENTITY.get(value)
+      : trustedIdentity;
+    if (!expectedIdentity) {
       return sessionFenceMismatch('execution fence filesystem identity is unavailable');
     }
-    const [workspaceIdentity, tempIdentity] = await Promise.all([
-      directoryIdentity(value.workspaceRoot).catch(() => null),
-      directoryIdentity(value.tempRoot).catch(() => null),
-    ]);
-    if (!sameDirectoryIdentity(workspaceIdentity, trustedIdentity.workspace)) {
+    if (!sameDirectoryIdentity(workspaceIdentity, expectedIdentity.workspace)) {
       return sessionFenceMismatch('execution fence workspace identity changed');
     }
-    if (!sameDirectoryIdentity(tempIdentity, trustedIdentity.temp)) {
+    if (!sameDirectoryIdentity(tempIdentity, expectedIdentity.temp)) {
       return sessionFenceMismatch('execution fence temp identity changed');
     }
   }
@@ -139,6 +169,7 @@ export const validateCollabExecutionFenceHandle = async (
     factoryIssued: !brandedFence,
     workspaceRoot: liveRoot,
     scopeDigest: collabConstraintsDigest(value.writeScope),
+    filesystemIdentity,
   });
 };
 
@@ -172,22 +203,22 @@ export const validateCollabExecutionFenceObservation = async (
   ) {
     return sessionFenceMismatch('session execution fence does not match the P5 workspace');
   }
-  const expectedScope = writeScope ?? expected?.writeScope ?? value.writeScope;
   if (
-    !Array.isArray(expectedScope)
-    || collabConstraintsDigest(value.writeScope)
-      !== collabConstraintsDigest(expectedScope)
+    !expected
+    || typeof workspaceRoot !== 'string'
+    || !Array.isArray(writeScope)
+  ) {
+    return sessionFenceMismatch('session execution fence bindings are missing');
+  }
+  if (
+    collabConstraintsDigest(value.writeScope)
+    !== collabConstraintsDigest(writeScope)
   ) {
     return sessionFenceMismatch('session execution fence writeScope changed');
   }
-  const expectedRoot = (
-    workspaceRoot
-    ?? expected?.workspaceRoot
-    ?? value.workspaceRoot
-  );
   const [liveRoot, requestedRoot] = await Promise.all([
     realpath(value.workspaceRoot).catch(() => null),
-    realpath(expectedRoot).catch(() => null),
+    realpath(workspaceRoot).catch(() => null),
   ]);
   if (!liveRoot || !requestedRoot || liveRoot !== requestedRoot) {
     return sessionFenceMismatch('session execution fence workspace identity changed');

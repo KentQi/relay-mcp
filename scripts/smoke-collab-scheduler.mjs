@@ -1126,11 +1126,14 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
     const worktreeManager = {
       async createWriterWorktree(request) {
         await mkdir(workspacePath, { recursive: true });
+        const tempRoot = path.join(workspacePath, '.tmp');
+        await mkdir(tempRoot, { recursive: true });
         const executionFence = {
           version: 1,
           verified: true,
           backend: 'sandbox-exec',
           workspaceRoot: workspacePath,
+          tempRoot,
           writeScope: request.writeScope,
           userId: request.userId,
           grantVersion: request.grantVersion,

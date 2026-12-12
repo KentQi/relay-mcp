@@ -258,7 +258,7 @@ export class CollabRuntime {
     this.pendingPermissions = new Map();
     this.liveSessions = new Map();
     this.liveTurns = new Map();
-    this.factoryFences = new WeakSet();
+    this.factoryFenceIdentities = new WeakMap();
     this.trustedStates = new Map();
     this.now = now;
   }
@@ -435,8 +435,9 @@ export class CollabRuntime {
     // Only the injected workspace manager reaches this branch. Persisted
     // sessions and adapter output are checked later as observations.
     const expectedWriteScope = run.mode === 'worktree'
-      ? node.writeScope || []
-      : workspace.writeScope ?? workspace.executionFence.writeScope ?? [];
+      ? node.writeScope
+      : workspace.writeScope;
+    const brandedFence = isTrustedCollabExecutionFence(executionFence);
     const fenceCheck = await validateCollabExecutionFenceHandle(
       executionFence,
       {
@@ -445,11 +446,12 @@ export class CollabRuntime {
         userId: common.userId,
         grantVersion: common.grantVersion,
         factoryVerified: true,
+        captureIdentity: !brandedFence,
       },
     );
     if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'prepareWorkspace');
-    if (!isTrustedCollabExecutionFence(executionFence)) {
-      this.factoryFences.add(executionFence);
+    if (!brandedFence) {
+      this.factoryFenceIdentities.set(executionFence, fenceCheck.filesystemIdentity);
     }
     const materialized = workspace.materializedInputs;
     if (requestedArtifacts.length > 0 && (!materialized?.root || !materialized.manifestPath)) {
@@ -573,6 +575,7 @@ export class CollabRuntime {
       return failure('capability_unavailable', 'capability_unavailable', 'adapter does not implement openSession');
     }
     if (context.executionFence) {
+      const factoryIdentity = this.factoryFenceIdentities.get(context.executionFence);
       const fenceCheck = await validateCollabExecutionFenceHandle(
         context.executionFence,
         {
@@ -580,7 +583,8 @@ export class CollabRuntime {
           writeScope: context.writeScope,
           userId: context.userId,
           grantVersion: context.grantVersion,
-          factoryVerified: this.factoryFences.has(context.executionFence),
+          factoryVerified: factoryIdentity !== undefined,
+          trustedIdentity: factoryIdentity,
         },
       );
       if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'openSession');
@@ -626,6 +630,7 @@ export class CollabRuntime {
   async resumeSession(adapter, sessionRecord, context) {
     if (!sessionRecord) return failure('not_found', 'session_missing', 'managed session is missing');
     if (sessionRecord.executionFence || context.executionFence) {
+      const factoryIdentity = this.factoryFenceIdentities.get(context.executionFence);
       const fenceCheck = await validateCollabExecutionFenceHandle(
         context.executionFence,
         {
@@ -633,7 +638,8 @@ export class CollabRuntime {
           writeScope: context.writeScope,
           userId: context.userId,
           grantVersion: context.grantVersion,
-          factoryVerified: this.factoryFences.has(context.executionFence),
+          factoryVerified: factoryIdentity !== undefined,
+          trustedIdentity: factoryIdentity,
         },
       );
       if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'resumeSession');
