@@ -47,14 +47,17 @@ const directoryIdentity = async (target) => {
   const real = await realpath(target);
   const metadata = await lstat(real, { bigint: true });
   if (metadata.isSymbolicLink() || !metadata.isDirectory()) return null;
-  // A missing or zero inode cannot distinguish a same-path directory replacement.
-  // Filesystems without stable libuv dev/ino values fail closed.
+  // A filesystem can immediately reuse the inode of a deleted directory.
+  // Require its creation time as well as the path, device and inode.
   if (
     typeof metadata.dev !== 'bigint'
     || typeof metadata.ino !== 'bigint'
     || metadata.ino <= 0n
+    || typeof metadata.birthtimeNs !== 'bigint'
+    || metadata.birthtimeNs <= 0n
     || requested.dev !== metadata.dev
     || requested.ino !== metadata.ino
+    || requested.birthtimeNs !== metadata.birthtimeNs
     || await realpath(target) !== real
   ) {
     return null;
@@ -64,6 +67,7 @@ const directoryIdentity = async (target) => {
     path: real,
     device: String(metadata.dev),
     inode: String(metadata.ino),
+    birthtimeNs: String(metadata.birthtimeNs),
   });
 };
 
@@ -74,6 +78,7 @@ const sameDirectoryIdentity = (left, right) => (
   && left.path === right.path
   && left.device === right.device
   && left.inode === right.inode
+  && left.birthtimeNs === right.birthtimeNs
 );
 
 export const validateCollabExecutionFenceHandle = async (
