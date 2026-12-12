@@ -3,11 +3,15 @@ import { existsSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { normalizeCollabRequest } from './contract.mjs';
+import {
+  collabConstraintsDigest,
+  normalizeCollabRequest,
+} from './contract.mjs';
 
 const execFileAsync = promisify(execFile);
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 const TRUSTED_FENCE_BRAND = Symbol('relay.collab.executionFence');
+const TRUSTED_FENCE_IDENTITY = new WeakMap();
 
 export const isTrustedCollabExecutionFence = (value) =>
   value?.[TRUSTED_FENCE_BRAND] === true;
@@ -25,6 +29,219 @@ const success = (status, details = {}) => ({
   status,
   ...details,
 });
+
+const sessionFenceMismatch = (message, details = null) =>
+  failure(
+    'invalid_request',
+    'session_fence_mismatch',
+    message,
+    {
+      requirement: 'executionFence',
+      ...(details || {}),
+    },
+  );
+
+const directoryIdentity = async (target) => {
+  const real = await realpath(target);
+  const metadata = await lstat(real, { bigint: true });
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) return null;
+  // A missing or zero inode cannot distinguish a same-path directory replacement.
+  // Filesystems without stable libuv dev/ino values fail closed.
+  if (
+    typeof metadata.dev !== 'bigint'
+    || typeof metadata.ino !== 'bigint'
+    || metadata.ino <= 0n
+    || await realpath(target) !== real
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    type: 'directory',
+    path: real,
+    device: String(metadata.dev),
+    inode: String(metadata.ino),
+  });
+};
+
+const sameDirectoryIdentity = (left, right) => (
+  left
+  && right
+  && left.type === right.type
+  && left.path === right.path
+  && left.device === right.device
+  && left.inode === right.inode
+);
+
+export const validateCollabExecutionFenceHandle = async (
+  value,
+  {
+    workspaceRoot = null,
+    writeScope = null,
+    userId,
+    grantVersion,
+    factoryVerified = false,
+    trustedIdentity = null,
+    captureIdentity = false,
+  } = {},
+) => {
+  const brandedFence = isTrustedCollabExecutionFence(value);
+  const executable = typeof value?.wrapInvocation === 'function';
+  if (
+    (!brandedFence && factoryVerified !== true)
+    || !value
+    || typeof value !== 'object'
+    || value.verified !== true
+    || value.backend !== 'sandbox-exec'
+    || value.network !== false
+    || value.networkPolicy !== 'denied'
+    || typeof value.workspaceRoot !== 'string'
+    || !Array.isArray(value.writeScope)
+    || typeof value.tempRoot !== 'string'
+    || (brandedFence && !executable)
+    || (captureIdentity && (brandedFence || factoryVerified !== true))
+  ) {
+    return sessionFenceMismatch('a live trusted execution fence is required');
+  }
+  if (
+    !Array.isArray(writeScope)
+    || collabConstraintsDigest(value.writeScope)
+      !== collabConstraintsDigest(writeScope)
+  ) {
+    return sessionFenceMismatch('execution fence writeScope changed');
+  }
+  const [liveRoot, requestedRoot] = await Promise.all([
+    realpath(value.workspaceRoot).catch(() => null),
+    typeof workspaceRoot === 'string'
+      ? realpath(workspaceRoot).catch(() => null)
+      : null,
+  ]);
+  if (!liveRoot || !requestedRoot || liveRoot !== requestedRoot) {
+    return sessionFenceMismatch('execution fence workspace identity changed');
+  }
+  const [workspaceIdentity, tempIdentity] = await Promise.all([
+    directoryIdentity(value.workspaceRoot).catch(() => null),
+    directoryIdentity(value.tempRoot).catch(() => null),
+  ]);
+  if (!workspaceIdentity) {
+    return sessionFenceMismatch(
+      'execution fence workspace filesystem identity is unavailable or changed',
+    );
+  }
+  if (!tempIdentity) {
+    return sessionFenceMismatch(
+      'execution fence temp filesystem identity is unavailable or changed',
+    );
+  }
+  const filesystemIdentity = Object.freeze({
+    workspace: workspaceIdentity,
+    temp: tempIdentity,
+  });
+  if (!captureIdentity) {
+    const expectedIdentity = brandedFence
+      ? TRUSTED_FENCE_IDENTITY.get(value)
+      : trustedIdentity;
+    if (!expectedIdentity) {
+      return sessionFenceMismatch('execution fence filesystem identity is unavailable');
+    }
+    if (!sameDirectoryIdentity(workspaceIdentity, expectedIdentity.workspace)) {
+      return sessionFenceMismatch('execution fence workspace identity changed');
+    }
+    if (!sameDirectoryIdentity(tempIdentity, expectedIdentity.temp)) {
+      return sessionFenceMismatch('execution fence temp identity changed');
+    }
+  }
+  if (userId !== undefined && value.userId !== userId) {
+    return sessionFenceMismatch('execution fence user changed', {
+      expected: userId,
+      actual: value.userId,
+    });
+  }
+  if (grantVersion !== undefined && value.grantVersion !== grantVersion) {
+    return sessionFenceMismatch('execution fence grant version changed', {
+      expected: grantVersion,
+      actual: value.grantVersion,
+    });
+  }
+  return success('verified', {
+    requirement: 'executionFence',
+    live: brandedFence,
+    executable,
+    factoryIssued: !brandedFence,
+    workspaceRoot: liveRoot,
+    scopeDigest: collabConstraintsDigest(value.writeScope),
+    filesystemIdentity,
+  });
+};
+
+export const validateCollabExecutionFenceObservation = async (
+  value,
+  {
+    expected = null,
+    workspaceRoot = null,
+    writeScope = null,
+    userId,
+    grantVersion,
+  } = {},
+) => {
+  if (value == null) {
+    return success('omitted', {
+      requirement: 'executionFence',
+      live: false,
+      executable: false,
+    });
+  }
+  if (
+    typeof value !== 'object'
+    || Array.isArray(value)
+    || value.verified !== true
+    || typeof value.backend !== 'string'
+    || value.backend !== expected?.backend
+    || value.network !== false
+    || value.networkPolicy !== 'denied'
+    || typeof value.workspaceRoot !== 'string'
+    || !Array.isArray(value.writeScope)
+  ) {
+    return sessionFenceMismatch('session execution fence does not match the P5 workspace');
+  }
+  if (
+    !expected
+    || typeof workspaceRoot !== 'string'
+    || !Array.isArray(writeScope)
+  ) {
+    return sessionFenceMismatch('session execution fence bindings are missing');
+  }
+  if (
+    collabConstraintsDigest(value.writeScope)
+    !== collabConstraintsDigest(writeScope)
+  ) {
+    return sessionFenceMismatch('session execution fence writeScope changed');
+  }
+  const [liveRoot, requestedRoot] = await Promise.all([
+    realpath(value.workspaceRoot).catch(() => null),
+    realpath(workspaceRoot).catch(() => null),
+  ]);
+  if (!liveRoot || !requestedRoot || liveRoot !== requestedRoot) {
+    return sessionFenceMismatch('session execution fence workspace identity changed');
+  }
+  const expectedUser = userId ?? expected?.userId;
+  if (expectedUser !== undefined && value.userId !== expectedUser) {
+    return sessionFenceMismatch('session execution fence user changed');
+  }
+  const expectedGrantVersion = grantVersion ?? expected?.grantVersion;
+  if (
+    expectedGrantVersion !== undefined
+    && value.grantVersion !== expectedGrantVersion
+  ) {
+    return sessionFenceMismatch('session execution fence grant version changed');
+  }
+  return success('observed', {
+    requirement: 'executionFence',
+    live: false,
+    executable: false,
+    workspaceRoot: liveRoot,
+    scopeDigest: collabConstraintsDigest(value.writeScope),
+  });
+};
 
 const sbplString = (value) =>
   `"${String(value).replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
@@ -180,22 +397,26 @@ export const createCollabExecutionFence = async ({
     networkPolicy,
   });
   if (!profileCheck.ok) return profileCheck;
-  let root;
+  let rootIdentity;
   try {
-    const rootStat = await lstat(workspaceRoot);
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    rootIdentity = await directoryIdentity(workspaceRoot);
+    if (!rootIdentity) {
       return failure('paused', 'invalid_request', 'execution fence root must be a real directory');
     }
-    root = await realpath(workspaceRoot);
   } catch (error) {
     return failure('paused', 'invalid_request', error?.message || String(error));
   }
+  const root = rootIdentity.path;
   const normalizedScope = profileCheck.writeScope;
   const temp = path.resolve(tempRoot || path.join(root, '.relay-collab-tmp'));
   if (!existsSync(temp)) {
     return failure('paused', 'invalid_request', 'execution temp root must be pre-created');
   }
-  const tempReal = await realpath(temp);
+  const tempIdentity = await directoryIdentity(temp).catch(() => null);
+  if (!tempIdentity) {
+    return failure('paused', 'invalid_request', 'execution temp root must be a real directory');
+  }
+  const tempReal = tempIdentity.path;
   const normalizedDenyReadRoots = [];
   for (const requested of profileCheck.denyReadRoots) {
     const actual = await realpath(requested).catch(() => null);
@@ -312,5 +533,9 @@ export const createCollabExecutionFence = async ({
     value: true,
     enumerable: false,
   });
+  TRUSTED_FENCE_IDENTITY.set(fence, Object.freeze({
+    workspace: rootIdentity,
+    temp: tempIdentity,
+  }));
   return success('ready', { fence });
 };
