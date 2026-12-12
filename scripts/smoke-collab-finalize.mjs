@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import * as moduleHooks from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -38,6 +39,25 @@ import { createSyntheticAdapter } from './fixtures/collab/synthetic-scheduler-ad
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const temporaryRoots = new Set();
+const FIXTURE_GIT_NAME = 'Relay Test';
+const FIXTURE_GIT_EMAIL = 'relay-test@example.invalid';
+const BOUNDARY_LOADER_URL = new URL(
+  './fixtures/collab/collab-boundary-loader.mjs',
+  import.meta.url,
+);
+const boundaryLoader = await import(BOUNDARY_LOADER_URL);
+
+if (typeof moduleHooks.registerHooks === 'function') {
+  moduleHooks.registerHooks({ resolve: boundaryLoader.resolveBoundaryModule });
+} else if (typeof moduleHooks.register === 'function') {
+  moduleHooks.register(BOUNDARY_LOADER_URL.href, import.meta.url);
+} else {
+  throw new Error('Node 22 or newer is required for collaboration finalize tests');
+}
+
+const {
+  createCollabWorktreeManager: createSyntheticFencedCollabWorktreeManager,
+} = await import(boundaryLoader.syntheticExecutionFenceWorktreesUrl);
 
 const tempRoot = (tag) => {
   const root = mkdtempSync(path.join(os.tmpdir(), `relay-collab-finalize-${tag}-`));
@@ -49,10 +69,10 @@ const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], {
   encoding: 'utf8',
   env: {
     ...process.env,
-    GIT_AUTHOR_NAME: 'Relay Test',
-    GIT_AUTHOR_EMAIL: 'relay-test@example.invalid',
-    GIT_COMMITTER_NAME: 'Relay Test',
-    GIT_COMMITTER_EMAIL: 'relay-test@example.invalid',
+    GIT_AUTHOR_NAME: FIXTURE_GIT_NAME,
+    GIT_AUTHOR_EMAIL: FIXTURE_GIT_EMAIL,
+    GIT_COMMITTER_NAME: FIXTURE_GIT_NAME,
+    GIT_COMMITTER_EMAIL: FIXTURE_GIT_EMAIL,
   },
 }).trim();
 
@@ -97,6 +117,8 @@ const initRepository = async (tag) => {
     preset: 'minimal',
   });
   assert.equal(initialized.isError, false, resultText(initialized));
+  git(root, 'config', 'user.name', FIXTURE_GIT_NAME);
+  git(root, 'config', 'user.email', FIXTURE_GIT_EMAIL);
   return root;
 };
 
@@ -1954,7 +1976,7 @@ test('legacy git output artifacts remain freezable through finalize', async (t) 
   const baseSha = git(executionRoot, 'rev-parse', 'HEAD');
   const branch = git(executionRoot, 'branch', '--show-current');
   const controlBranch = git(controlRoot, 'branch', '--show-current');
-  const created = await createCollabWorktreeManager({ controlRoot });
+  const created = await createSyntheticFencedCollabWorktreeManager({ controlRoot });
   assert.equal(created.ok, true, JSON.stringify(created));
   const workspace = await created.manager.createWriterWorktree({
     runId,
