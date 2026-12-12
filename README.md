@@ -147,12 +147,14 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
 - `worktree` 交付仍走既有 `relay_claim` 与双提交。代码和测试只在 `executionRoot` 写入；验收后先提交 `relay/T###` 代码，再由 `controlRoot` 只提交 `TASKS.md` / `LOG.md`。中断后先核对已有代码 SHA、控制面 SHA 和 LOG 成对证据，再重跑同一补交。
 - 协作原始账本、socket、凭据、租约、transcript 和用户路径只保存在本机并受 `.relay/collab/` 忽略规则保护。仓库投影只允许结构化 ID、脱敏概况、内容哈希和验收证据，R11 仍负责协议面入库扫描。
 
-离线总入口会按 P1 到 P5 顺序运行现有协作套件，并运行 P7 安全回归。`scripts/smoke-collab-finalize.mjs`、`scripts/smoke-collab-runtime.mjs` 与 `scripts/smoke-collab-host.mjs` 一旦存在会自动并入。阶段分支允许这些待集成文件缺席并显式输出“部分阶段检查通过”，不会把结果标成 P1–P7 最终验收；最终集成必须把三者纳入必跑链。P1–P7 证据使用 v2 契约，绑定本次 gate nonce、当前 HEAD、套件文件摘要、输出/结果摘要与新鲜度。P8 真实入口在任何 fixture 或 provider 调用前自行执行一次无 `--real` 的离线 gate，`smoke-collab --real` 只负责委派 e2e。手工 `RELAY_COLLAB_OFFLINE_EVIDENCE` 与 nonce 路径不再被接受。该绑定关闭静态 JSON 与跨调用/跨 HEAD 复用。同一 UID 能同时控制运行环境和证据文件的主动伪造不属于密码学信任边界。
+离线闸门固定执行 15 套协作测试，覆盖协议、协调器、调度、适配器、运行时、围栏、产物集成和证据校验。必跑套件或用例缺失、失败、超时或异常退出均会使闸门失败。P1–P7 证据绑定本次运行的 nonce、HEAD、Git tree、套件摘要、结果摘要和新鲜度。Linux 与 macOS CI 运行完整闸门。Windows CI 单独运行核心、协作协议和围栏边界检查。
 
 ```sh
 node scripts/smoke-collab.mjs
-node scripts/smoke-collab.mjs --real --profiles <file>
+node scripts/e2e-collab.mjs --plan
 ```
+
+P8 三个真实 harness 的验收当前不可用。验收入口会等待外部进程执行和网络隔离得到验证；离线闸门通过只提供 P1–P7 证据。可以用 `--plan` 查看真实验收场景和前置条件。
 
 ### 配置
 
@@ -353,7 +355,7 @@ relay-mcp is an MCP server for reliable handoff across coding models and session
 - `AGENTS.md` is the required project entry; `CLAUDE.md` / `GEMINI.md` are optional projections
 - The repo root is also a conformant [Agent Plugins v1.0.0](https://agent-plugins.org/specification) package: root `plugin.json`, `mcp.json` (stdio, `${PLUGIN_ROOT}` placeholders), and `skills/relay-protocol/SKILL.md`. Validate with `node scripts/validate-plugin.mjs`.
 - Task worktrees: `relay_claim` returns `controlRoot` and `executionRoot`. Exit makes two commits (task branch code plus controlRoot TASKS/LOG) and reports both SHAs. Accepted is not merged: merge manually with `git merge --no-ff relay/T###`.
-- Local collaboration: `relay_collab` binds trusted identities, keeps raw runs under the ignored `.relay/collab/<runId>/` tree, prefers native resume, pauses on changed permissions, and reports results by `runId`. Staged offline coverage runs with `node scripts/smoke-collab.mjs`; final integration must include the finalize, runtime ABI, and host-boundary suites. Real three-harness acceptance requires `--real`.
+- Local collaboration: `relay_collab` binds trusted identities, keeps raw runs under the ignored `.relay/collab/<runId>/` tree, prefers native resume, pauses on changed permissions, and reports results by `runId`. Run the 15 required offline suites with `node scripts/smoke-collab.mjs`. Linux and macOS CI run the full gate. Windows CI runs core, protocol, and fence checks. Real three-harness acceptance is currently unavailable pending verified execution and network containment.
 - Cleanup is dry-run by default. Inactivity comes from the TASKS `[~]` active set, not merely registry `status=completed`; dirty, conflicted, locked, unregistered, out-of-cache, branchless, or local-content (including ignored `.env` / `node_modules`) worktrees are kept. Branches are preserved.
 - No automatic merge/rebase/push, and no abort/release/status/sessionId yet. Use unique `model` ids for concurrent sessions. Subagents killed mid-task are rescued by `relay_rescue` into a local, never-committed card under `.relay/rescue/`.
 - `relay_rescue` is host-independent: sources come from manifest-declared format descriptors and optional declarative receivers; built-in formats are generic only (no Claude Code/ZCode adapters). Cards are Rescue Card v2 with `checkpoint`/`export`, liveness gates (`alive` needs `force:true` + `confirm:true`; `unknown` is never dead), idempotent dispatch keyed by `handoff.idempotencyKey`, and a hard rejection of new tasks without executable `acceptance`. Real-harness handoffs are unverified (only Claude Code 2.1.325 was present in the verification environment); per-product capabilities live in the [capability matrix](docs/04-test/14-rescue-harness-capability-matrix-v1.0.md).

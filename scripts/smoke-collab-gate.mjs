@@ -358,6 +358,10 @@ test('gate_help_is_inert', () => {
     /node scripts\/smoke-collab\.mjs --real --profiles <file>/,
   );
   assert.doesNotMatch(result.stdout, /^== /m);
+  assert.match(result.stdout, /real acceptance is currently unavailable/i);
+  const e2eHelp = run([E2E, '--help']);
+  assert.equal(e2eHelp.status, 0, e2eHelp.stderr);
+  assert.match(e2eHelp.stdout, /real acceptance is currently unavailable/i);
 });
 
 test('gate_real_plan_accepts_explicit_profile_input_without_reading_it', () => {
