@@ -5,6 +5,9 @@ import { toolText } from '../../util.mjs';
 
 export const COLLAB_SCHEMA_VERSION = 1;
 
+const COLLAB_TASK_RE = /^T\d+$/;
+const UNSAFE_DYNAMIC_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
 export const COLLAB_ACTIONS = Object.freeze([
   'start',
   'plan',
@@ -227,6 +230,35 @@ const stringValue = (value, label, { allowEmpty = false } = {}) => {
     return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, `${label} must not be empty`, { path: label });
   }
   return { ok: true, value: normalized };
+};
+
+const taskValue = (value) => {
+  const read = stringValue(value, 'task');
+  if (!read.ok) return read;
+  if (!COLLAB_TASK_RE.test(read.value)) {
+    return failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      'task must use the T<digits> form accepted by the core task parser',
+      { path: 'task' },
+    );
+  }
+  return read;
+};
+
+const dynamicKeyValue = (value, label) => {
+  const read = stringValue(value, label);
+  if (!read.ok) return read;
+  if (
+    UNSAFE_DYNAMIC_KEYS.has(read.value)
+    || /[\u0000-\u001f\u007f]/.test(read.value)
+  ) {
+    return failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      `${label} contains an unsupported dynamic key: ${read.value}`,
+      { path: label, key: read.value },
+    );
+  }
+  return read;
 };
 
 const messageBodyValue = (value, label) => {
@@ -574,6 +606,8 @@ const normalizeActionField = (action, field, value) => {
         action === 'authorize' ? COLLAB_AUTHORIZATION_DECISIONS : COLLAB_CONFIRM_DECISIONS,
         'decision',
       );
+    case 'task':
+      return taskValue(value);
     case 'constraints':
       return normalizeConstraints(value);
     case 'participants':
@@ -1617,11 +1651,21 @@ export const normalizeAdapterCapability = (value) => {
       return { ok: false, receipt: rejectedReceipt(null, error) };
     }
     const modelEfforts = {};
+    const seenModels = new Set();
     for (const [model, efforts] of Object.entries(value.modelEfforts)) {
-      const readModel = stringValue(model, 'capability.modelEfforts model');
+      const readModel = dynamicKeyValue(model, 'capability.modelEfforts model');
       if (!readModel.ok) {
         return { ok: false, receipt: rejectedReceipt(null, readModel) };
       }
+      if (seenModels.has(readModel.value)) {
+        const error = failure(
+          COLLAB_ERROR_CODES.INVALID_REQUEST,
+          `capability.modelEfforts contains a duplicate model key after normalization: ${readModel.value}`,
+          { path: 'capability.modelEfforts', key: readModel.value },
+        );
+        return { ok: false, receipt: rejectedReceipt(null, error) };
+      }
+      seenModels.add(readModel.value);
       const readEfforts = stringArrayValue(
         efforts,
         `capability.modelEfforts.${readModel.value}`,
