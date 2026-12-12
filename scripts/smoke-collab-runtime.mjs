@@ -3764,7 +3764,7 @@ const assertMissingLivePermissionDispatch = async () => {
   }
 };
 
-const assertLatePermissionCancellation = async (scope) => {
+const assertLatePermissionCancellation = async (scope, { ambiguous = false } = {}) => {
   const runId = `run-runtime-permission-late-${scope}-cancel`;
   const expiresAt = Date.now() + 30_000;
   let markStarted;
@@ -3792,6 +3792,7 @@ const assertLatePermissionCancellation = async (scope) => {
   const permissionResponder = async () => {
     markStarted();
     await responseGate;
+    if (ambiguous) throw new Error('synthetic permission transport lost its response');
     return {
       ok: true,
       events: [
@@ -3858,8 +3859,9 @@ const assertLatePermissionCancellation = async (scope) => {
     releaseResponse();
     const receipt = await authorization;
     authorization = null;
-    assert.equal(receipt.status, 'cancelled', JSON.stringify(receipt));
-    assert.equal(receipt.code, 'cancelled');
+    const expectedReceipt = ambiguous ? 'effect_unknown' : 'cancelled';
+    assert.equal(receipt.status, expectedReceipt, JSON.stringify(receipt));
+    assert.equal(receipt.code, expectedReceipt);
     const after = await harness.scheduler.status(runId);
     assert.equal(after.run.results.length, 0);
     assert.equal(after.run.turns[0].status, 'cancelled');
@@ -3877,6 +3879,10 @@ const assertLatePermissionCancellation = async (scope) => {
     await harness.cleanup();
   }
 };
+
+test('ambiguous_late_permission_response_preserves_committed_cancellation', async () => {
+  await assertLatePermissionCancellation('run', { ambiguous: true });
+});
 
 test('denied_permission_converges_after_terminal_evidence_and_is_consumed_once', async () => {
   const runId = 'run-runtime-permission-denied';

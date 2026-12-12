@@ -1571,6 +1571,14 @@ export class CollabScheduler {
                 authorized?.message || 'permission continuation outcome is unknown';
               intent.failedAt = new Date(this.now()).toISOString();
             }
+            const events = [{
+              type: 'authorization_effect_unknown',
+              approvalId: normalized.approvalId,
+              turnId: prepared.intent.turnId,
+            }];
+            if (cancellationCommitted(state, turn, node) || cancellationRequested(state, turn, node)) {
+              return { state, events, receipt };
+            }
             const currentPending = run.pendingApprovals?.[normalized.approvalId];
             if (currentPending) currentPending.status = 'effect_unknown';
             if (turn) {
@@ -1598,11 +1606,7 @@ export class CollabScheduler {
             scheduler.blocked = clone(blocked);
             return {
               state,
-              events: [{
-                type: 'authorization_effect_unknown',
-                approvalId: normalized.approvalId,
-                turnId: prepared.intent.turnId,
-              }],
+              events,
               receipt,
             };
           },
@@ -1828,8 +1832,6 @@ export class CollabScheduler {
             node.status = 'cancelled';
             node.wait = null;
           }
-          run.blocked = null;
-          scheduler.blocked = null;
           return {
             state,
             events: [{
@@ -1896,6 +1898,24 @@ export class CollabScheduler {
             nextApprovals?.message || 'the next permission request could not be bound to the current turn',
           );
         }
+        const pendingSiblings = pendingApprovalsForTurn(run, turn.turnId).filter(
+          (approval) => approval.approvalId !== normalized.approvalId,
+        );
+        if (!nextPermission && pendingSiblings.length > 0) {
+          return siblingContinuationConflict({
+            state,
+            run,
+            scheduler,
+            turn,
+            node,
+            currentPending,
+            intent,
+            normalized,
+            authorized,
+            siblings: pendingSiblings,
+            now: this.now,
+          });
+        }
         intent.status = 'completed';
         intent.completedAt = new Date(this.now()).toISOString();
         intent.termination = clone(authorized.termination || null);
@@ -1953,22 +1973,6 @@ export class CollabScheduler {
               approvalIds,
             }),
           };
-        }
-        const pendingSiblings = pendingApprovalsForTurn(run, turn.turnId);
-        if (pendingSiblings.length > 0) {
-          return siblingContinuationConflict({
-            state,
-            run,
-            scheduler,
-            turn,
-            node,
-            currentPending,
-            intent,
-            normalized,
-            authorized,
-            siblings: pendingSiblings,
-            now: this.now,
-          });
         }
         releaseTurnSlot(run, turn);
         if (normalized.decision === 'deny' || authorized.outcome === 'fail') {
@@ -2103,26 +2107,6 @@ export class CollabScheduler {
       }
       const turn = run.turns.find((item) => item.turnId === currentPending.turnId);
       const node = turn ? nodeOf(run, turn.nodeId) : null;
-      const pendingSiblings = turn
-        ? pendingApprovalsForTurn(run, turn.turnId).filter(
-            (approval) => approval.approvalId !== normalized.approvalId,
-          )
-        : [];
-      if (turn && node && pendingSiblings.length > 0) {
-        return siblingContinuationConflict({
-          state,
-          run,
-          scheduler,
-          turn,
-          node,
-          currentPending,
-          intent,
-          normalized,
-          authorized,
-          siblings: pendingSiblings,
-          now: this.now,
-        });
-      }
       if (
         !turn
         || !node
@@ -2146,6 +2130,24 @@ export class CollabScheduler {
         };
       }
 
+      const pendingSiblings = pendingApprovalsForTurn(run, turn.turnId).filter(
+        (approval) => approval.approvalId !== normalized.approvalId,
+      );
+      if (pendingSiblings.length > 0) {
+        return siblingContinuationConflict({
+          state,
+          run,
+          scheduler,
+          turn,
+          node,
+          currentPending,
+          intent,
+          normalized,
+          authorized,
+          siblings: pendingSiblings,
+          now: this.now,
+        });
+      }
       const decidedAt = new Date(this.now()).toISOString();
       intent.status = 'completed';
       intent.completedAt = decidedAt;
@@ -2958,6 +2960,11 @@ export class CollabScheduler {
               turn.status = 'cancelled';
               turn.permissionStatus = 'cancelled';
               turn.permissionRequests = [];
+              const node = nodeOf(state.run, turn.nodeId);
+              if (node) {
+                node.status = 'cancelled';
+                node.wait = null;
+              }
               turn.terminationEvidence = clone(
                 evidence.find((item) => item.turnId === turn.turnId)?.cancellation || null,
               );

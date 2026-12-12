@@ -382,6 +382,7 @@
         "permission_allow_requires_content_digest_before_provider_response",
         "second_permission_continuation_creates_a_new_pending_approval",
         "worktree_terminal_with_pending_sibling_fails_closed_before_capture",
+        "ambiguous_late_permission_response_preserves_committed_cancellation",
         "denied_permission_converges_after_terminal_evidence_and_is_consumed_once",
         "permission_allow_without_a_verifiable_provider_continuation_writes_no_result",
         "expired_permission_request_is_rejected_without_consuming_a_result",
