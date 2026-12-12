@@ -2557,6 +2557,53 @@ test('start_persists_and_replays_the_trusted_start_grant_and_user_id', async () 
   }
 });
 
+test('direct_user_start_binds_the_canonical_identity_instead_of_the_broker_id', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [{
+        id: 'local-user-broker',
+        identity: {
+          kind: 'user',
+          id: 'user-1',
+        },
+      }],
+      writerInventory: async () => [],
+    });
+    const started = await handle.createBrokerClient('local-user-broker').invoke({
+      root,
+      action: 'start',
+      mode: 'result',
+      constraints: {
+        version: 1,
+        participants: [{
+          participantId: 'worker-a',
+          adapterId: 'synthetic',
+          role: 'worker',
+          writeScope: [],
+        }],
+        allowedModes: ['result'],
+      },
+      requestId: 'start-direct-user-canonical-id',
+    });
+    assert.equal(started.receipt.status, 'accepted', JSON.stringify(started));
+
+    const recovered = await store.recover(started.receipt.details.runId);
+    assert.equal(recovered.state.userId, 'user-1');
+    assert.equal(recovered.state.run.userId, 'user-1');
+    assert.equal(recovered.state.startGrant.userId, 'user-1');
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('accepted_start_replay_repairs_preparing_run_after_commit_gap', async () => {
   const root = await makeRoot();
   let handle = null;

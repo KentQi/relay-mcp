@@ -1577,7 +1577,9 @@ export const startCoordinator = async ({
         : 60_000
     );
     const grant = {
-      userId: String(broker.userId || `broker:${broker.id}`),
+      userId: connection.identity.kind === 'user'
+        ? connection.identity.id
+        : String(broker.userId || `broker:${broker.id}`),
       initiatorId: connection.identity.id,
       controlRoot: paths.controlRoot,
       constraintsDigest: collabConstraintsDigest(request.constraints),
