@@ -45,8 +45,14 @@ const clip = (value, limit = 4000) => {
   return text.length > limit ? `${text.slice(0, limit)}...[truncated]` : text;
 };
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
-const normPathText = (value) => String(value).replaceAll('\\', '/');
-const includesPath = (text, target) => normPathText(text).toLowerCase().includes(normPathText(target).toLowerCase());
+const assertReceiptRoot = (receipt, field, expected) => {
+  const prefix = `- ${field}: `;
+  const line = receipt.split(/\r?\n/).find((value) => value.startsWith(prefix));
+  assert.ok(line, `missing ${field} in claim receipt:\n${clip(receipt)}`);
+  const actual = line.slice(prefix.length);
+  assert.equal(realpathSync.native(actual), realpathSync.native(expected),
+    `claim ${field} refers to a different directory:\n${clip(receipt)}`);
+};
 const count = (text, expression) => (String(text).match(expression) || []).length;
 const tempRoot = (label) => mkdtempSync(path.join(path.resolve(tmpdir()), `relay ${label} 中文 `));
 const read = (target) => readFileSync(target, 'utf8');
@@ -468,6 +474,8 @@ test(PREFIX_CASE, { timeout: 120_000 }, async (t) => {
       worktree: false,
     }, 180_000);
     assert.match(claimed, /T003/);
+    assertReceiptRoot(claimed, 'controlRoot', project);
+    assertReceiptRoot(claimed, 'executionRoot', project);
     assert.match(read(path.join(project, 'TASKS.md')), /^- \[~\] T003 /m);
     const verified = await mcp.toolOk('relay_verify', { root: project, full: false }, 180_000);
     assert.match(verified, /\|\s*R1\s*\|\s*PASS\s*\|/);
@@ -528,12 +536,12 @@ test(WINDOWS_CASE, {
       model,
       worktree: true,
     }, 180_000);
-    assert.ok(includesPath(claim1, controlRoot));
+    assertReceiptRoot(claim1, 'controlRoot', controlRoot);
     const registryPath = path.join(controlRoot, '.relay', 'worktrees.json');
     const record = readJson(registryPath).worktrees.find((item) => item.task === 'T003');
     assert.ok(record);
     const executionRoot = path.resolve(controlRoot, record.path);
-    assert.ok(includesPath(claim1, executionRoot));
+    assertReceiptRoot(claim1, 'executionRoot', executionRoot);
     assert.equal(record.branch, 'relay/T003');
     assert.equal(git(env, executionRoot, 'rev-parse', '--abbrev-ref', 'HEAD'), 'relay/T003');
     assert.equal(git(env, executionRoot, 'rev-parse', 'HEAD'), record.baseSha);
@@ -544,7 +552,7 @@ test(WINDOWS_CASE, {
       worktree: true,
     }, 180_000);
     assert.match(claim2, /复用/);
-    assert.ok(includesPath(claim2, executionRoot));
+    assertReceiptRoot(claim2, 'executionRoot', executionRoot);
     report.outcomes.claim = {
       controlRoot,
       executionRoot,
