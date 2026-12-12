@@ -2136,3 +2136,166 @@ test('new_scheduler_process_pauses_orphaned_active_dispatch_before_redispatch', 
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+// --- t088-cancel-runloop regressions ---
+const fallbackLimits = (fallback) => {
+  if (['turn_budget', 'loop_tail'].includes(fallback)) return { maxTurns: 1 };
+  if (fallback === 'no_progress') return { noProgressMs: 0 };
+  if (fallback === 'waiting') return { noProgressMs: 60_000 };
+  return {};
+};
+
+const prepareFallbackRun = async (fixture, fallback) => {
+  await fixture.store.transact(fixture.runId, {}, (state) => {
+    const run = state.run;
+    const scheduler = run.scheduler;
+    const onlyNode = run.nodes[0];
+    state.cancelled = false;
+    state.cancelling = false;
+    run.status = 'active';
+    run.blocked = null;
+    onlyNode.status = 'pending';
+    onlyNode.wait = null;
+    scheduler.blocked = null;
+    scheduler.executionSlots = {};
+    scheduler.turnCounter = 0;
+    scheduler.noProgressSince = new Date(fixture.scheduler.now()).toISOString();
+
+    if (fallback === 'turn_budget') scheduler.turnCounter = 1;
+    if (fallback === 'no_progress') {
+      onlyNode.status = 'waiting';
+      scheduler.noProgressSince = new Date(0).toISOString();
+    }
+    if (fallback === 'waiting') onlyNode.status = 'waiting';
+    if (fallback === 'no_runnable') onlyNode.status = 'blocked';
+    return { state };
+  });
+};
+
+const cancellationState = (state, requested) => {
+  const run = state.run;
+  run.blocked = null;
+  run.scheduler.blocked = null;
+  if (requested) {
+    state.cancelled = false;
+    state.cancelling = true;
+    run.status = 'cancelling';
+    run.nodes[0].status = 'cancelling';
+  } else {
+    state.cancelled = true;
+    state.cancelling = false;
+    run.status = 'cancelled';
+    run.nodes[0].status = 'cancelled';
+  }
+  return { state };
+};
+
+const installFirstTransactionCancellation = (fixture, requested) => {
+  const transact = fixture.store.transact.bind(fixture.store);
+  let armed = true;
+  fixture.store.transact = async (...args) => {
+    if (armed) {
+      armed = false;
+      await transact(fixture.runId, {}, (state) => cancellationState(state, requested));
+    }
+    return transact(...args);
+  };
+  return () => {
+    fixture.store.transact = transact;
+  };
+};
+
+const installLoopTailCancellation = (fixture, requested) => {
+  const transact = fixture.store.transact.bind(fixture.store);
+  let noOpDispatches = 0;
+  let cancellationInjected = false;
+  fixture.store.transact = async (runId, options, updater) => {
+    if (noOpDispatches < 3) {
+      noOpDispatches += 1;
+      return transact(runId, options, (state) => {
+        const onlyNode = state.run.nodes[0];
+        const status = onlyNode.status;
+        const wait = onlyNode.wait;
+        onlyNode.status = 'waiting';
+        onlyNode.wait = null;
+        const mutation = updater(state);
+        onlyNode.status = status;
+        onlyNode.wait = wait;
+        return mutation;
+      });
+    }
+    if (!cancellationInjected && requested !== null) {
+      cancellationInjected = true;
+      await transact(fixture.runId, {}, (state) => cancellationState(state, requested));
+    }
+    cancellationInjected = true;
+    return transact(runId, options, updater);
+  };
+  return () => {
+    fixture.store.transact = transact;
+  };
+};
+
+const runFallbackWithCancellation = async (fallback, requested) => {
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  const fixture = await setupRun({
+    runId: `run-loop-cancellation-${fallback}-${requested === null ? 'none' : requested ? 'requested' : 'committed'}`,
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    limits: fallbackLimits(fallback),
+  });
+  let restore = () => {};
+  try {
+    await prepareFallbackRun(fixture, fallback);
+    if (fallback === 'loop_tail') {
+      restore = installLoopTailCancellation(fixture, requested);
+    } else if (requested !== null) {
+      restore = installFirstTransactionCancellation(fixture, requested);
+    }
+    const result = await fixture.scheduler.run(fixture.runId);
+    restore();
+    const recovered = await fixture.store.recover(fixture.runId);
+    return { result, recovered, adapter };
+  } finally {
+    restore();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+};
+
+test('run_loop_fallback_preserves_committed_cancellation_instead_of_writing_blocked', async () => {
+  for (const fallback of ['turn_budget', 'no_progress', 'waiting', 'no_runnable', 'loop_tail']) {
+    const { result, recovered } = await runFallbackWithCancellation(fallback, false);
+    assert.equal(recovered.state.cancelled, true, fallback);
+    assert.equal(recovered.state.run.status, 'cancelled', fallback);
+    assert.equal(result.status, 'cancelled', fallback);
+  }
+});
+
+test('run_loop_fallback_preserves_requested_cancelling_instead_of_overwriting_it', async () => {
+  for (const fallback of ['turn_budget', 'no_progress', 'waiting', 'no_runnable', 'loop_tail']) {
+    const { result, recovered } = await runFallbackWithCancellation(fallback, true);
+    assert.equal(recovered.state.cancelling, true, fallback);
+    assert.equal(recovered.state.run.status, 'cancelling', fallback);
+    assert.equal(recovered.state.run.blocked, null, fallback);
+    assert.equal(result.status, 'cancelling', fallback);
+  }
+});
+
+test('run_loop_fallback_still_blocks_without_a_cancellation_request', async () => {
+  const expected = {
+    turn_budget: 'turn_budget_exhausted',
+    no_progress: 'no_progress',
+    no_runnable: 'no_runnable_nodes',
+    loop_tail: 'turn_budget_exhausted',
+  };
+  for (const [fallback, code] of Object.entries(expected)) {
+    const { result, recovered, adapter } = await runFallbackWithCancellation(fallback, null);
+    assert.equal(result.status, 'blocked', fallback);
+    assert.equal(result.blocked.code, code, fallback);
+    assert.equal(recovered.state.cancelled, false, fallback);
+    assert.equal(recovered.state.cancelling, false, fallback);
+    assert.equal(recovered.state.run.status, 'blocked', fallback);
+    assert.equal(adapter.calls, 0, fallback);
+  }
+});
