@@ -45,6 +45,7 @@ const readLines = async (p) => {
   return t == null ? null : t.replace(/\r\n/g, '\n').split('\n');
 };
 const tidy = (lines) => `${lines.join('\n').replace(/\n{3,}/g, '\n\n').replace(/\s+$/, '')}\n`;
+const jsonStringLiteral = (value) => JSON.stringify(String(value));
 
 // —— 输入净化(R-05/P2-14)——
 // model / 任务标题 / 验收 / 备注 / 负结果 会原样进入锁文件、TASKS 任务行、LOG 条目:
@@ -1138,7 +1139,7 @@ const relayClaimInternal = async (args = {}, internal = null) => {
           '- 依赖隔离: 新 worktree 不携带 node_modules/.env 等 gitignored 文件;需要依赖时在 executionRoot 内安装(或 symlink),不要依赖 controlRoot 的旧依赖',
           '- 完成≠合并: 出场只提交任务分支并更新 controlRoot 协议面,不会自动 merge/rebase/push',
         ] : []),
-        `- 完成时出场:\`relay_session_end { "root": "${executionRoot}", "model": "${model}", "summary": "…", "done_task": "${task}", "next": { "title": "…", "acceptance": "…" } }\`(出场成功自动释放认领锁)`,
+        `- 完成时出场:\`relay_session_end { "root": ${jsonStringLiteral(executionRoot)}, "model": ${jsonStringLiteral(model)}, "summary": "…", "done_task": ${jsonStringLiteral(task)}, "next": { "title": "…", "acceptance": "…" } }\`(出场成功自动释放认领锁)`,
       ].join('\n') }],
       isError: false,
     };
