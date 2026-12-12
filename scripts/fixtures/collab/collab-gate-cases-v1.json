@@ -224,7 +224,10 @@
         "windows_structural_fixture_tolerates_directory_fsync_eperm",
         "windows_structural_fixture_preserves_file_and_non_eperm_sync_errors",
         "windows_structural_paths_compare_directory_identity",
+        "windows_structural_paths_canonicalize_short_name_aliases_with_native_realpath",
+        "windows_structural_records_use_native_canonical_roots",
         "windows_structural_result_paths_use_native_separators",
+        "windows_structural_fixture_uses_posix_fallback_for_synthetic_unix_paths",
         "node22_loader_fallback_routes_only_boundary_fixture_imports"
       ]
     },

@@ -235,6 +235,72 @@ test('windows_structural_paths_compare_directory_identity', () => {
   );
 });
 
+test('windows_structural_paths_canonicalize_short_name_aliases_with_native_realpath', () => {
+  const shortRoot = String.raw`C:\Users\RUNNER~1\AppData\Local\Temp\relay-runtime`;
+  const longRoot = String.raw`C:\Users\runneradmin\AppData\Local\Temp\relay-runtime`;
+  const target = path.win32.join(
+    longRoot,
+    '.relay',
+    'collab',
+    'run-result',
+    'results',
+    'node-result',
+  );
+  const canonical = new Map([
+    [shortRoot, longRoot],
+    [target, target],
+  ]);
+  const originalNative = realpathSync.native;
+  realpathSync.native = (value) => canonical.get(value) || value;
+  try {
+    assert.equal(
+      windowsStructuralFixture.relativeStructuralPath(shortRoot, target),
+      path.win32.join('.relay', 'collab', 'run-result', 'results', 'node-result'),
+    );
+  } finally {
+    realpathSync.native = originalNative;
+  }
+});
+
+test('windows_structural_records_use_native_canonical_roots', async () => {
+  const repo = createRepository();
+  try {
+    assert.equal(repo.root, realpathSync.native(repo.root));
+    const runId = 'run-native-canonical-roots';
+    const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+    const created = await manager.manager.createWriterWorktree({
+      runId,
+      nodeId: 'node-a',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+      inputRefs: [],
+      dependencies: [],
+      environment: { node: process.version },
+      gitInputs: [],
+      grantVersion: 1,
+    });
+    assert.equal(created.ok, true, created.message);
+    const { worktree: record } = created;
+    assert.equal(record.absolutePath, realpathSync.native(record.absolutePath));
+    assert.equal(record.executionRoot, realpathSync.native(repo.root));
+    assert.equal(
+      record.executionFence.workspaceRoot,
+      realpathSync.native(record.absolutePath),
+    );
+    const { store } = await createCaptureLedger({
+      repo,
+      runId,
+      writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+    });
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.run.executionRoot, record.executionRoot);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
 test('windows_structural_result_paths_use_native_separators', () => {
   const root = String.raw`C:\Users\runneradmin\AppData\Local\Temp\relay-runtime`;
   const target = path.win32.join(
@@ -256,6 +322,25 @@ test('windows_structural_result_paths_use_native_separators', () => {
     ),
     '.relay/collab/run-result/results/node-result',
   );
+});
+
+test('windows_structural_fixture_uses_posix_fallback_for_synthetic_unix_paths', () => {
+  const originalRelative = path.relative;
+  const originalPosix = path.posix;
+  path.posix = { ...originalPosix };
+  path.relative = path.win32.relative;
+  try {
+    assert.equal(
+      windowsStructuralFixture.relativeStructuralPath(
+        '/tmp/relay-runtime',
+        '/tmp/relay-runtime/.relay/collab/run-result/results/node-result',
+      ),
+      '.relay/collab/run-result/results/node-result',
+    );
+  } finally {
+    path.relative = originalRelative;
+    path.posix = originalPosix;
+  }
 });
 
 test('node22_loader_fallback_routes_only_boundary_fixture_imports', async () => {
@@ -306,7 +391,9 @@ test('node22_loader_fallback_routes_only_boundary_fixture_imports', async () => 
 });
 
 const createRepository = () => {
-  const root = mkdtempSync(path.join(tmpdir(), 'relay-collab-boundaries-'));
+  const root = realpathSync.native(
+    mkdtempSync(path.join(tmpdir(), 'relay-collab-boundaries-')),
+  );
   git(root, 'init', '-b', 'main');
   git(root, 'config', 'core.quotepath', 'false');
   git(root, 'config', 'core.autocrlf', 'false');
@@ -334,7 +421,7 @@ const createRegisteredCaptureWriter = ({
   const workspace = path.join(repo.root, ...relativeWorkspace.split('/'));
   mkdirSync(path.dirname(workspace), { recursive: true });
   git(repo.root, 'worktree', 'add', '--detach', workspace, repo.baseSha);
-  const actual = realpathSync(workspace);
+  const actual = realpathSync.native(workspace);
   const tempRoot = path.join(actual, '.tmp');
   mkdirSync(tempRoot, { recursive: true });
   const record = {
@@ -344,7 +431,7 @@ const createRegisteredCaptureWriter = ({
     path: relativeWorkspace,
     absolutePath: actual,
     baseSha: repo.baseSha,
-    executionRoot: realpathSync(repo.root),
+    executionRoot: realpathSync.native(repo.root),
     executionBranch: 'main',
     branch: 'detached',
     writeScope,
@@ -433,7 +520,7 @@ const createCaptureLedger = async ({ repo, runId, writers }) => {
       controlRoot: repo.root,
       mode: 'worktree',
       baseSha: repo.baseSha,
-      executionRoot: realpathSync(repo.root),
+      executionRoot: realpathSync.native(repo.root),
       executionBranch: 'main',
       initiatorId: 'initiator-1',
       planRevision: 1,
@@ -1893,7 +1980,7 @@ test('captureTurnOutput revalidates the strict run workspace binding before capt
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   try {
-    const executionRoot = realpathSync(repo.root);
+    const executionRoot = realpathSync.native(repo.root);
     const created = await manager.manager.createWriterWorktree({
       runId: 'run-capture-workspace-binding',
       nodeId: 'node-a',
@@ -2311,7 +2398,14 @@ test('successor_writer_materializes_only_the_accepted_tree_delta', async (t) => 
   assert.equal(successor.ok, true, successor.message);
   const { worktree } = successor;
   assert.equal(worktree.executionFence.fixtureOnly, true);
-  const inputRoot = path.join(realpathSync(repo.root), '.relay', 'collab', runId, 'inputs', 'node-b');
+  const inputRoot = path.join(
+    realpathSync.native(repo.root),
+    '.relay',
+    'collab',
+    runId,
+    'inputs',
+    'node-b',
+  );
   const manifestPath = path.join(inputRoot, '.artifacts.json');
   const materialized = path.join(inputRoot, accepted.artifactId, 'src/a/output.txt');
   const deleted = path.join(inputRoot, accepted.artifactId, 'src/a/base.txt');

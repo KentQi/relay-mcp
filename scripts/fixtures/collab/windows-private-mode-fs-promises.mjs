@@ -14,7 +14,7 @@ const isWindowsPath = (value) =>
   /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]/.test(value);
 
 const nativePath = (left, right) =>
-  isWindowsPath(left) || isWindowsPath(right) ? path.win32 : path;
+  isWindowsPath(left) || isWindowsPath(right) ? path.win32 : path.posix;
 
 export const normalizeWindowsPrivateDirectory = (info) => {
   if (!info?.isDirectory?.() || (info.mode & 0o777) === 0o700) return info;
@@ -65,7 +65,7 @@ export const open = async (target, ...args) => {
 export const sameStructuralPath = (
   left,
   right,
-  realpath = realpathSync,
+  realpath = realpathSync.native,
 ) => {
   try {
     const leftReal = realpath(left);
@@ -92,7 +92,7 @@ export const sameStructuralPath = (
 export const relativeStructuralPath = (
   root,
   target,
-  realpath = realpathSync,
+  realpath = realpathSync.native,
 ) => {
   const rootReal = (() => {
     try {
