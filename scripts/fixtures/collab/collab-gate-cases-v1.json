@@ -101,7 +101,9 @@
         "legacy_guard_requires_reserved_coordinator_control_run_id_for_control_authority",
         "legacy_guard_requires_verified_control_state_shape_at_reserved_run_id",
         "legacy_guard_rejects_committed_result_row_that_overrides_worktree_run_authority",
-        "legacy_guard_uses_boundary_snapshot_while_live_result_writer_has_an_uncommitted_mode_tail"
+        "legacy_guard_uses_boundary_snapshot_while_live_result_writer_has_an_uncommitted_mode_tail",
+        "legacy_guard_rejects_identityless_run_when_stored_root_is_live",
+        "explicit_null_root_identity_preserves_legacy_move_rules"
       ]
     },
     {

@@ -3824,6 +3824,90 @@ test('legacy_guard_allows_pure_root_move_with_stable_identity_and_keeps_forged_i
   }
 });
 
+test('legacy_guard_rejects_identityless_run_when_stored_root_is_live', async () => {
+  const root = await makeRoot();
+  const foreignRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-foreign-root-'));
+  try {
+    const {
+      CollabStore,
+      checkLegacyWriter,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-identityless-live-foreign-root';
+    const foreignControlRoot = await realpath(foreignRoot);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: foreignControlRoot,
+        mode: 'result',
+        task: null,
+        status: 'active',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    await store.transact(runId, {}, (state) => {
+      delete state.run.rootIdentity;
+      return { state };
+    });
+
+    const verdict = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T962',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, false, JSON.stringify(verdict));
+    assert.equal(verdict.code, 'durable_run_authority_ambiguous');
+    assert.equal(verdict.runId, runId);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(foreignRoot, { recursive: true, force: true });
+  }
+});
+
+test('explicit_null_root_identity_preserves_legacy_move_rules', async () => {
+  const root = await makeRoot();
+  const movedRoot = `${root}-moved`;
+  let cleanupRoot = root;
+  try {
+    const {
+      CollabStore,
+      checkLegacyWriter,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-explicit-null-root-identity';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        rootIdentity: null,
+        mode: 'result',
+        task: null,
+        status: 'active',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    const initialized = await store.recover(runId);
+    assert.equal(initialized.state.run.rootIdentity, null);
+
+    await rename(root, movedRoot);
+    cleanupRoot = movedRoot;
+    const verdict = await checkLegacyWriter({
+      controlRoot: movedRoot,
+      task: 'T963',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, true, JSON.stringify(verdict));
+  } finally {
+    await rm(cleanupRoot, { recursive: true, force: true });
+  }
+});
+
 test('public_result_start_and_control_ledger_coexist_with_actual_legacy_write_without_mutating_authority', async () => {
   const root = await makeRoot();
   let handle = null;
