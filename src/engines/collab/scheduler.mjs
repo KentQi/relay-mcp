@@ -2934,6 +2934,13 @@ export class CollabScheduler {
       'cancel idempotency key was reused with a different request or target',
       validated.details.request.requestId,
     );
+    const completedRunReceipt = rejected(
+      'cancel',
+      'run_completed',
+      'a completed run cannot be cancelled or rewritten',
+      validated.details.request.requestId,
+    );
+    if (run.status === 'completed') return completedRunReceipt;
     const cancelIntentTarget = (turnIds) => ({
       runId,
       nodeId: nodeId || null,
@@ -2971,8 +2978,12 @@ export class CollabScheduler {
     try {
       requested = await this.store.transact(runId, commitOptions, (state) => {
         const scheduler = ensureSchedulerState(state.run);
-        const cancelIntents = cancelIntentsFor(scheduler);
-        const existingIntent = cancelIntents[idempotencyKey] || null;
+        const existingCancelIntents = (
+          scheduler.cancelIntents
+          && typeof scheduler.cancelIntents === 'object'
+          && !Array.isArray(scheduler.cancelIntents)
+        ) ? scheduler.cancelIntents : {};
+        const existingIntent = existingCancelIntents[idempotencyKey] || null;
         if (existingIntent) {
           const existingTurns = intentTargetTurns(state, existingIntent);
           if (
@@ -2985,6 +2996,9 @@ export class CollabScheduler {
           return { state, result: { turns: clone(existingTurns) } };
         }
         if (cancellationCommitted(state)) return { state, receipt };
+        if (state.run.status === 'completed') {
+          return { state, result: completedRunReceipt };
+        }
         const targetTurns = state.run.turns.filter((turn) => !nodeId || turn.nodeId === nodeId);
         const unfinished = targetTurns.find((turn) => ['capturing', 'cancelling'].includes(turn.status));
         if (unfinished) {
@@ -3005,6 +3019,7 @@ export class CollabScheduler {
           if (node) node.status = 'cancelling';
           if (turn.sessionKey) delete scheduler.executionSlots[turn.sessionKey];
         }
+        const cancelIntents = cancelIntentsFor(scheduler);
         cancelIntents[idempotencyKey] = {
           requestDigest: cancelDigest,
           target: cancelIntentTarget(
@@ -3025,6 +3040,7 @@ export class CollabScheduler {
       throw error;
     }
     if (requested.conflictReceipt) return requested.conflictReceipt;
+    if (requested.status === COLLAB_STATUSES.REJECTED) return requested;
     if (requested.status === COLLAB_STATUSES.COMPLETED) {
       if (!nodeId && pollutedCancellation(recovered.state)) {
         await this.store.transact(runId, {}, (state) => {

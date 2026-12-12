@@ -1119,6 +1119,40 @@ test('cancel_replay_preserves_committed_run_and_boundary', async () => {
   }
 });
 
+test('cancel_rejects_completed_run_without_rewriting_state', async () => {
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => ({ outcome: 'propose', body: { completed: true } }),
+  });
+  const fixture = await setupRun({
+    runId: 'run-cancel-after-completion',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    const completed = await fixture.scheduler.run(fixture.runId);
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+    const before = await fixture.store.recover(fixture.runId);
+
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-completed-run',
+    });
+    assert.equal(cancelled.status, 'rejected', JSON.stringify(cancelled));
+    assert.equal(cancelled.code, 'run_completed', JSON.stringify(cancelled));
+
+    const after = await fixture.store.recover(fixture.runId);
+    assert.deepEqual(after.state, before.state);
+    assert.deepEqual(after.boundary, before.boundary);
+    assert.equal(
+      adapter.events.filter((event) => event.type === 'cancelTurn').length,
+      0,
+    );
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('cancel_replay_repairs_a_legacy_polluted_cancellation', async () => {
   const fixture = await setupRun({
     runId: 'run-cancel-recover-polluted',
