@@ -416,6 +416,8 @@
         "probe_open_turns_and_native_resume_use_exact_profile_without_sandbox_policy",
         "turn_failures_and_success_without_current_agent_message_are_not_completed",
         "permission_responses_are_bound_to_the_current_turn_and_official_request",
+        "second_permission_request_is_returned_for_authorization",
+        "turn_timeout_clears_active_turn_and_closes_the_session_transport",
         "cancel_interrupts_the_current_official_turn_and_returns_terminal_evidence",
         "legacy_read_only_access_and_caller_sandbox_fields_are_rejected_before_thread_start",
         "runtime_session_fence_contract_is_persisted_and_revalidated_before_each_turn"
@@ -462,8 +464,10 @@
         "sessions_and_turns_stay_closed_until_tool_isolation_is_verified",
         "initialize_rejects_protocol_and_kimi_version_mismatch",
         "session_new_uses_real_cwd_and_observed_model_config_options",
+        "probe_model_selection_uses_only_the_probe_transport",
         "native_load_isolates_replayed_history_from_the_current_prompt_result",
         "cancel_uses_official_notification_and_requires_cancelled_stop_reason",
+        "cancel_turn_has_an_independent_bounded_wait",
         "runtime_errors_map_to_provider_unavailable_and_effect_unknown",
         "permission_reply_is_bound_to_session_turn_request_and_exact_option"
       ]
