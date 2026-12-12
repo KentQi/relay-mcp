@@ -136,7 +136,13 @@
         "relevant_messages_reset_no_progress_and_non_finite_limits_are_rejected",
         "resume_and_replan_reset_no_progress_budget_so_work_can_continue",
         "rebuild_mode_history_owner_and_actual_dispatch_mode_are_persisted",
-        "new_scheduler_process_pauses_orphaned_active_dispatch_before_redispatch"
+        "new_scheduler_process_pauses_orphaned_active_dispatch_before_redispatch",
+        "same_cancel_request_id_for_a_different_node_conflicts_without_cancelling_residue",
+        "cancel_retry_after_interrupted_first_transaction_reaches_adapter_and_cancels",
+        "cancel_replay_after_commit_does_not_call_adapter_again_or_rewrite_state",
+        "run_loop_fallback_preserves_committed_cancellation_instead_of_writing_blocked",
+        "run_loop_fallback_preserves_requested_cancelling_instead_of_overwriting_it",
+        "run_loop_fallback_still_blocks_without_a_cancellation_request"
       ]
     },
     {
