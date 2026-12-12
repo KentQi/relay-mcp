@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -18,14 +19,12 @@ proc.stderr.on('data', d => process.stderr.write(`[srv] ${d}`));
 
 let nextId = 1;
 const pending = new Map();
-proc.stdout.on('data', chunk => {
-  for (const line of chunk.toString().split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      const msg = JSON.parse(line);
-      if (msg.id !== undefined && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
-    } catch { /* 非协议行即失败 */ }
-  }
+createInterface({ input: proc.stdout, crlfDelay: Infinity }).on('line', (line) => {
+  if (!line.trim()) return;
+  try {
+    const msg = JSON.parse(line);
+    if (msg.id !== undefined && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+  } catch { /* 非协议行即失败 */ }
 });
 const call = (method, params = {}) => new Promise((resolve, reject) => {
   const id = nextId++;
