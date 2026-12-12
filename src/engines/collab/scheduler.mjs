@@ -433,7 +433,7 @@ const clearBlocked = (run) => {
 
 const allNodesComplete = (run) =>
   (run.nodes || []).length > 0
-  && run.nodes.every((node) => node.status === 'completed');
+  && run.nodes.every((node) => ['completed', 'cancelled'].includes(node.status));
 
 const writesTaskTree = (run, node) =>
   run.mode === 'worktree' && (node?.writeScope?.length || 0) > 0;

@@ -151,7 +151,8 @@
         "run_cancel_treats_explicit_no_live_adapter_session_as_isolation",
         "replanning_a_cancelled_run_preserves_terminal_state",
         "cancel_replay_repairs_polluted_cancellation_for_run_status_variants",
-        "cancel_rejects_completed_run_without_rewriting_state"
+        "cancel_rejects_completed_run_without_rewriting_state",
+        "run_completes_when_only_non_completed_nodes_are_cancelled"
       ]
     },
     {
