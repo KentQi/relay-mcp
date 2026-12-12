@@ -1562,12 +1562,19 @@ test('concurrent_report_and_unknown_cancel_converge_on_effect_unknown', async ()
       nodeId: 'n1',
       requestId: 'resume-after-unknown-cancel',
     });
-    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
-    assert.equal(adapter.calls, 2);
+    assert.equal(resumed.status, 'blocked', JSON.stringify(resumed));
+    assert.equal(resumed.blocked.code, 'run_cancelled', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 1);
     assert.equal(
       adapter.events.filter((event) => event.type === 'probeTurn').length,
-      1,
+      0,
     );
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.deepEqual(recovered.state.cancellation, {
+      generation: 1,
+      requested: true,
+      committed: false,
+    });
   } finally {
     cancelRelease.resolve();
     turnRelease.resolve();
@@ -2132,6 +2139,249 @@ test('new_scheduler_process_pauses_orphaned_active_dispatch_before_redispatch', 
     });
     assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
     assert.equal(calls, 1);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+// --- t088-cancel-resume regressions ---
+test('resume_returns_run_cancelled_when_cancel_commits_after_its_initial_read', async () => {
+  const initialRead = deferred();
+  const releaseInitialRead = deferred();
+  const cancelStarted = deferred();
+  const releaseCancel = deferred();
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => ({ outcome: 'propose', body: { resumedAfterCancel: true } }),
+  });
+  adapter.setStateProbe(() => ({
+    status: 'terminated',
+    callRef: 'call-before-cancel',
+    termination: { exited: true, reason: 'fixture terminated' },
+  }));
+  adapter.cancelTurn = async (turn) => {
+    cancelStarted.resolve();
+    await releaseCancel.promise;
+    return {
+      ok: true,
+      status: 'terminated',
+      callRef: turn.callRef,
+      termination: { exited: true, reason: 'fixture cancellation completed' },
+    };
+  };
+  const fixture = await setupRun({
+    runId: 'run-resume-cancel-after-read',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  let resuming;
+  let cancelling;
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.run.nodes[0].status = 'running';
+      state.run.nodes[0].attempt = 1;
+      state.run.turns.push({
+        turnId: 'turn-before-resume-cancel',
+        nodeId: 'n1',
+        nodeRevision: 1,
+        participantId: 'a',
+        attempt: 1,
+        sessionKey: 'a',
+        runnerId: 'original-scheduler-process',
+        inputSnapshot: {
+          planRevision: 1,
+          nodeRevision: 1,
+          grantVersion: 1,
+          dependencyVersions: [],
+          messageIds: [],
+        },
+        status: 'active',
+        callRef: 'call-before-cancel',
+        startedAt: new Date().toISOString(),
+      });
+      state.run.scheduler.executionSlots.a = 'turn-before-resume-cancel';
+      return { state };
+    });
+
+    const recover = fixture.store.recover.bind(fixture.store);
+    let pausedInitialRead = false;
+    fixture.store.recover = async (...args) => {
+      const recovered = await recover(...args);
+      if (!pausedInitialRead) {
+        pausedInitialRead = true;
+        initialRead.resolve();
+        await releaseInitialRead.promise;
+      }
+      return recovered;
+    };
+
+    resuming = fixture.scheduler.resume(fixture.runId, {
+      requestId: 'resume-before-cancel-commit',
+    });
+    await initialRead.promise;
+
+    cancelling = fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-after-resume-read',
+    });
+    await cancelStarted.promise;
+
+    const nextProcess = new fixture.scheduler.constructor({
+      store: fixture.store,
+      adapters: { a: adapter },
+    });
+    await nextProcess.run(fixture.runId);
+
+    releaseInitialRead.resolve();
+    const resumed = await resuming;
+    assert.equal(resumed.status, 'blocked', JSON.stringify(resumed));
+    assert.equal(resumed.blocked.code, 'run_cancelled', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 0);
+
+    releaseCancel.resolve();
+    const cancelled = await cancelling;
+    assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.run.status, 'cancelled');
+    assert.deepEqual(recovered.state.cancellation, {
+      generation: 1,
+      requested: true,
+      committed: true,
+    });
+  } finally {
+    releaseInitialRead.resolve();
+    releaseCancel.resolve();
+    await resuming?.catch(() => {});
+    await cancelling?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('orphan_reconcile_cannot_downgrade_an_immutable_cancellation_before_resume', async () => {
+  const cancelStarted = deferred();
+  const releaseCancel = deferred();
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => ({ outcome: 'propose', body: { resumedAfterReconcile: true } }),
+  });
+  adapter.setStateProbe(() => ({
+    status: 'terminated',
+    callRef: 'call-orphaned-cancel',
+    termination: { exited: true, reason: 'fixture terminated' },
+  }));
+  adapter.cancelTurn = async (turn) => {
+    cancelStarted.resolve();
+    await releaseCancel.promise;
+    return {
+      ok: true,
+      status: 'terminated',
+      callRef: turn.callRef,
+      termination: { exited: true, reason: 'fixture cancellation completed' },
+    };
+  };
+  const fixture = await setupRun({
+    runId: 'run-resume-after-orphan-cancel',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  let cancelling;
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.run.nodes[0].status = 'running';
+      state.run.nodes[0].attempt = 1;
+      state.run.turns.push({
+        turnId: 'turn-orphaned-cancel',
+        nodeId: 'n1',
+        nodeRevision: 1,
+        participantId: 'a',
+        attempt: 1,
+        sessionKey: 'a',
+        runnerId: 'crashed-scheduler-process',
+        inputSnapshot: {
+          planRevision: 1,
+          nodeRevision: 1,
+          grantVersion: 1,
+          dependencyVersions: [],
+          messageIds: [],
+        },
+        status: 'active',
+        callRef: 'call-orphaned-cancel',
+        startedAt: new Date().toISOString(),
+      });
+      state.run.scheduler.executionSlots.a = 'turn-orphaned-cancel';
+      return { state };
+    });
+
+    cancelling = fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-before-orphan-reconcile',
+    });
+    await cancelStarted.promise;
+
+    const nextProcess = new fixture.scheduler.constructor({
+      store: new fixture.store.constructor({ controlRoot: fixture.root }),
+      adapters: { a: adapter },
+    });
+    await nextProcess.run(fixture.runId);
+    const resumed = await nextProcess.resume(fixture.runId, {
+      requestId: 'resume-after-orphan-reconcile',
+    });
+    assert.equal(resumed.status, 'blocked', JSON.stringify(resumed));
+    assert.equal(resumed.blocked.code, 'run_cancelled', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 0);
+
+    releaseCancel.resolve();
+    const cancelled = await cancelling;
+    assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.run.status, 'cancelled');
+    assert.deepEqual(recovered.state.cancellation, {
+      generation: 1,
+      requested: true,
+      committed: true,
+    });
+  } finally {
+    releaseCancel.resolve();
+    await cancelling?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('normal_resume_without_cancellation_still_dispatches_a_turn', async () => {
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => ({ outcome: 'propose', body: { resumedNormally: true } }),
+  });
+  const fixture = await setupRun({
+    runId: 'run-normal-resume',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      const blocked = {
+        code: 'no_progress',
+        message: 'fixture blocked before normal resume',
+        waitingOn: [],
+        continueCondition: 'resume',
+        since: new Date().toISOString(),
+      };
+      state.run.nodes[0].status = 'blocked';
+      state.run.status = 'blocked';
+      state.run.blocked = structuredClone(blocked);
+      state.run.scheduler.blocked = structuredClone(blocked);
+      return { state };
+    });
+
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      requestId: 'resume-without-cancellation',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 1);
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.run.status, 'completed');
+    assert.equal(recovered.state.cancellation, undefined);
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }

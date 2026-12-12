@@ -287,8 +287,34 @@ const visiblePermissionRequests = (turn, additions, pendingApprovals) => {
   return [...visible.values()];
 };
 
+const cancellationMarker = (state) => (
+  state?.cancellation
+  && typeof state.cancellation === 'object'
+  && !Array.isArray(state.cancellation)
+    ? state.cancellation
+    : null
+);
+
+const markCancellation = (state, {
+  requested = false,
+  committed = false,
+} = {}) => {
+  if (!state || (!requested && !committed && !cancellationMarker(state))) return null;
+  const current = cancellationMarker(state);
+  const marker = {
+    generation: Number.isSafeInteger(current?.generation) && current.generation > 0
+      ? current.generation
+      : 1,
+    requested: current?.requested === true || requested || committed,
+    committed: current?.committed === true || committed,
+  };
+  state.cancellation = marker;
+  return marker;
+};
+
 const cancellationCommitted = (state, turn = null, node = null) => (
   state?.cancelled === true
+  || cancellationMarker(state)?.committed === true
   || state?.run?.status === COLLAB_STATUSES.CANCELLED
   || turn?.status === COLLAB_STATUSES.CANCELLED
   || node?.status === COLLAB_STATUSES.CANCELLED
@@ -296,6 +322,8 @@ const cancellationCommitted = (state, turn = null, node = null) => (
 
 const cancellationRequested = (state, turn = null, node = null) => (
   state?.cancelling === true
+  || cancellationMarker(state)?.requested === true
+  || cancellationMarker(state)?.committed === true
   || state?.run?.status === 'cancelling'
   || turn?.status === 'cancelling'
   || node?.status === 'cancelling'
@@ -2429,7 +2457,7 @@ export class CollabScheduler {
       if (cancellationCommitted(recovered.state) || ['completed', 'preparing'].includes(run.status)) {
         return clone(run);
       }
-      if (recovered.state.cancelling === true || run.status === 'cancelling') return clone(run);
+      if (cancellationRequested(recovered.state)) return clone(run);
       if (scheduler.blocked?.code === 'effect_unknown') {
         run.status = 'blocked';
         run.blocked = clone(scheduler.blocked);
@@ -2681,22 +2709,18 @@ export class CollabScheduler {
     );
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const blockedByCancellation = (state) => {
-      if (cancellationCommitted(state)) {
+      const committed = cancellationCommitted(state);
+      const requested = cancellationRequested(state);
+      if (committed || requested) {
         return blockedResult({
           code: 'run_cancelled',
-          message: 'a cancelled run cannot resume without a new run and binding',
+          message: committed
+            ? 'a cancelled run cannot resume without a new run and binding'
+            : 'run cancellation is in progress',
           waitingOn: [],
-          continueCondition: 'start a new run instead of reactivating the settled binding',
-        });
-      }
-      if (
-        state.run.status === 'cancelling'
-        || (state.cancelling === true && recovered.state.cancelling !== true)
-      ) {
-        return blockedResult({
-          code: 'effect_unknown',
-          message: 'run cancellation is in progress',
-          continueCondition: 'wait for cancellation before retrying resume',
+          continueCondition: committed
+            ? 'start a new run instead of reactivating the settled binding'
+            : 'wait for cancellation before retrying resume',
         });
       }
       return null;
@@ -2907,6 +2931,7 @@ export class CollabScheduler {
         return { state, result: { unfinished: clone(unfinished) } };
       }
       if (!nodeId) {
+        markCancellation(state, { requested: true });
         state.cancelling = true;
         state.run.status = 'cancelling';
       }
@@ -2931,6 +2956,7 @@ export class CollabScheduler {
       if (!nodeId && pollutedCancellation(recovered.state)) {
         await this.store.transact(runId, {}, (state) => {
           if (!pollutedCancellation(state)) return { state };
+          markCancellation(state, { committed: true });
           state.cancelling = false;
           state.run.status = 'cancelled';
           return { state, events: [{ type: 'cancel_replay_repaired' }] };
@@ -3004,7 +3030,10 @@ export class CollabScheduler {
       commitOptions,
       (state) => {
         const scheduler = ensureSchedulerState(state.run);
-        if (!nodeId) state.cancelling = false;
+        if (!nodeId) {
+          markCancellation(state, { committed: true });
+          state.cancelling = false;
+        }
         if (nodeId) {
           const node = nodeOf(state.run, nodeId);
           if (node) {
@@ -3208,7 +3237,10 @@ export class CollabScheduler {
     });
     if (!orphans.length) return false;
     await this.store.transact(runId, {}, (state) => {
-      if (cancellationCommitted(state)) return { state };
+      if (cancellationCommitted(state)) {
+        state.run.status = COLLAB_STATUSES.CANCELLED;
+        return { state };
+      }
       const currentScheduler = ensureSchedulerState(state.run);
       const reconciledTurnIds = [];
       for (const orphan of orphans) {
@@ -3241,6 +3273,7 @@ export class CollabScheduler {
         },
       );
       currentScheduler.blocked = clone(blocked);
+      if (cancellationRequested(state)) state.run.status = 'cancelling';
       return {
         state,
         events: [{
