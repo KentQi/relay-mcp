@@ -13,11 +13,28 @@ import {
   createSourceBinding,
   evaluateSuiteRun,
 } from './collab-gate-evidence.mjs';
+import * as gateEvidenceApi from './collab-gate-evidence.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const GATE = path.join(ROOT, 'scripts', 'smoke-collab.mjs');
 const E2E = path.join(ROOT, 'scripts', 'e2e-collab.mjs');
+const GATE_SUITE = 'scripts/smoke-collab-gate.mjs';
+const GATE_SUITE_PATH = fileURLToPath(import.meta.url);
+const CI_WORKFLOW_PATH = path.join(ROOT, '.github', 'workflows', 'ci.yml');
+const WINDOWS_PROVIDER_CASE = 'gate_provider_tripwire_uses_argv_and_observes_every_provider';
+const observedRequiredCases = new Set();
+const requiredSuite = String(process.env.RELAY_COLLAB_REQUIRED_SUITE || '')
+  .replaceAll('\\', '/');
+const requiredCase = String(process.env.RELAY_COLLAB_REQUIRED_CASE || '');
 let e2eSelfTestPromise = null;
+
+if (requiredSuite && requiredCase) {
+  process.on('exit', () => {
+    if (requiredSuite !== GATE_SUITE || observedRequiredCases.has(requiredCase)) return;
+    console.error(`Required collaboration gate case did not execute: ${requiredCase}`);
+    process.exitCode = 1;
+  });
+}
 
 const run = (args, env = {}) => {
   const childEnv = {
@@ -36,6 +53,16 @@ const run = (args, env = {}) => {
 const runE2ESelfTest = () => {
   e2eSelfTestPromise ||= run([E2E, '--self-test']);
   return e2eSelfTestPromise;
+};
+
+const jobBlock = (workflow, name) => {
+  const lines = workflow.split(/\r?\n/);
+  const start = lines.findIndex((line) => line === `  ${name}:`);
+  assert.notEqual(start, -1, `missing workflow job: ${name}`);
+  const next = lines.findIndex((line, index) => (
+    index > start && /^  [A-Za-z0-9_-]+:$/.test(line)
+  ));
+  return lines.slice(start, next === -1 ? undefined : next).join('\n');
 };
 
 test('gate_plan_is_inert_and_lists_the_strict_required_suites', () => {
@@ -58,7 +85,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   const plan = JSON.parse(result.stdout);
   assert.equal(plan.caseInventory.contract, 'relay-collab-case-inventory-v1');
   assert.equal(plan.caseInventory.suiteCount, 15);
-  assert.equal(plan.caseInventory.caseCount, 430);
+  assert.equal(plan.caseInventory.caseCount, 432);
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P1 contract').cases,
     32,
@@ -69,7 +96,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   );
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P7 aggregator').cases,
-    20,
+    22,
   );
   assert.match(plan.caseInventory.manifestDigest, /^[a-f0-9]{64}$/);
   assert.equal(
@@ -109,6 +136,7 @@ test('gate_distinguishes_capability_unavailable_reasons', () => {
 });
 
 test('gate_provider_tripwire_uses_argv_and_observes_every_provider', async () => {
+  observedRequiredCases.add(WINDOWS_PROVIDER_CASE);
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-tripwire-control-'));
   const specialRoot = path.join(fixtureRoot, "provider-'-&-%TEMP%-root");
   const providers = ['codex', 'claude', 'kimi'];
@@ -143,6 +171,116 @@ test('gate_provider_tripwire_uses_argv_and_observes_every_provider', async () =>
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true });
   }
+});
+
+test('gate_windows_tripwire_requires_registered_case_execution', async () => {
+  const renamedPattern = '^gate_provider_tripwire_missing_after_rename$';
+  const result = run([
+    '--test',
+    `--test-name-pattern=${renamedPattern}`,
+    GATE_SUITE_PATH,
+  ], {
+    RELAY_COLLAB_REQUIRED_SUITE: GATE_SUITE,
+    RELAY_COLLAB_REQUIRED_CASE: WINDOWS_PROVIDER_CASE,
+  });
+  assert.notEqual(
+    result.status,
+    0,
+    `zero matching provider tests must fail\n${result.stdout}\n${result.stderr}`,
+  );
+  assert.match(
+    `${result.stdout}\n${result.stderr}`,
+    /required.*case.*did not execute/i,
+  );
+
+  const fence = jobBlock(await readFile(CI_WORKFLOW_PATH, 'utf8'), 'collab-fence');
+  assert.match(
+    fence,
+    /^ {4}env:\r?\n {6}RELAY_COLLAB_REQUIRED_SUITE: scripts\/smoke-collab-gate\.mjs\r?\n {6}RELAY_COLLAB_REQUIRED_CASE: gate_provider_tripwire_uses_argv_and_observes_every_provider$/m,
+  );
+  assert.match(
+    fence,
+    new RegExp(
+      '^ {6}- name: Windows provider tripwire\\r?\\n'
+      + " {8}if: runner\\.os == 'Windows'\\r?\\n"
+      + ' {8}run: node --test --test-name-pattern=gate_provider_tripwire_uses_argv_and_observes_every_provider scripts/smoke-collab-gate\\.mjs$',
+      'm',
+    ),
+  );
+});
+
+test('gate_required_workflow_job_rejects_continue_on_error', async () => {
+  assert.equal(
+    typeof gateEvidenceApi.evaluateRequiredWorkflowJob,
+    'function',
+    'required workflow contract evaluator is missing',
+  );
+  const workflow = await readFile(CI_WORKFLOW_PATH, 'utf8');
+  const options = {
+    jobName: 'collab-gate-self-test',
+    requiredRun: 'node --test scripts/smoke-collab.mjs',
+  };
+  const evaluate = (source) => gateEvidenceApi.evaluateRequiredWorkflowJob(source, options);
+  const fullGateRun = '        run: node --test scripts/smoke-collab.mjs';
+  const dependencyRun = '        run: node scripts/e2e-collab.mjs --self-test';
+
+  const clean = evaluate(workflow);
+  assert.equal(clean.ok, true, clean.message);
+  const explicitlyBlocking = evaluate(
+    workflow.replace(
+      fullGateRun,
+      `        continue-on-error: false\n${fullGateRun}`,
+    ),
+  );
+  assert.equal(explicitlyBlocking.ok, true, explicitlyBlocking.message);
+
+  const quotedFalse = evaluate(
+    workflow.replace(
+      fullGateRun,
+      `        continue-on-error: "false"\n${fullGateRun}`,
+    ),
+  );
+  assert.equal(quotedFalse.ok, false);
+  assert.equal(quotedFalse.code, 'required_step_continue_on_error');
+
+  const fullGateOptional = evaluate(
+    workflow.replace(
+      fullGateRun,
+      `        continue-on-error: true\n${fullGateRun}`,
+    ),
+  );
+  assert.equal(fullGateOptional.ok, false);
+  assert.equal(fullGateOptional.code, 'required_step_continue_on_error');
+
+  const dependencyOptional = evaluate(
+    workflow.replace(
+      dependencyRun,
+      `        continue-on-error: true\n${dependencyRun}`,
+    ),
+  );
+  assert.equal(dependencyOptional.ok, false);
+  assert.equal(dependencyOptional.code, 'required_step_continue_on_error');
+
+  const jobOptional = evaluate(
+    workflow.replace(
+      '  collab-gate-self-test:\n',
+      '  collab-gate-self-test:\n    continue-on-error: true\n',
+    ),
+  );
+  assert.equal(jobOptional.ok, false);
+  assert.equal(jobOptional.code, 'required_job_continue_on_error');
+
+  const withOptionalJob = `${workflow}
+  optional-report:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - name: Optional report
+        continue-on-error: true
+        run: node scripts/optional-report.mjs
+`;
+  const optionalJobIgnored = evaluate(withOptionalJob);
+  assert.equal(optionalJobIgnored.ok, true, optionalJobIgnored.message);
 });
 
 test('gate_source_binding_records_head_tree_and_tracked_cleanliness', () => {
