@@ -314,6 +314,14 @@ const noLiveSessionCancellation = (cancellation) => {
   );
 };
 
+const cancelIntentForTurn = (scheduler, runId, turnId) => (
+  Object.values(scheduler?.cancelIntents || {}).find((intent) => (
+    intent?.target?.runId === runId
+    && Array.isArray(intent.target.turnIds)
+    && intent.target.turnIds.includes(turnId)
+  )) || null
+);
+
 const siblingContinuationConflict = ({
   state,
   run,
@@ -3354,6 +3362,7 @@ export class CollabScheduler {
         const intent = currentScheduler.dispatchIntents.find(
           (item) => item.turnId === turn.turnId,
         );
+        if (cancelIntentForTurn(currentScheduler, runId, turn.turnId)) continue;
         turn.status = 'effect_unknown';
         turn.callRef = turn.callRef || intent?.callRef || null;
         turn.unknownReason = orphan.status === 'active'
