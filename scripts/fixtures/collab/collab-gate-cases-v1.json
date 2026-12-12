@@ -331,7 +331,7 @@
         "runtime_rejects_unissued_execution_fence_before_adapter_invocation",
         "branded_fence_rejects_same_path_workspace_or_temp_replacement",
         "factory_fence_rejects_same_path_workspace_or_temp_replacement_or_recreation",
-        "runtime_accepts_a_legacy_record_only_from_the_workspace_manager_factory",
+        "runtime_rejects_a_factory_record_without_executable_proof",
         "runtime_accepts_serialized_and_omitted_adapter_fences_after_context_custody",
         "runtime_validates_context_root_and_write_scope_before_adapter_invocation",
         "live_and_observation_fence_validators_require_external_bindings",
