@@ -542,6 +542,12 @@ test(WINDOWS_CASE, {
     assert.ok(record);
     const executionRoot = path.resolve(controlRoot, record.path);
     assertReceiptRoot(claim1, 'executionRoot', executionRoot);
+    const exitExample = /`relay_session_end (\{[^\r\n]+\})`/.exec(claim1);
+    assert.ok(exitExample, 'claim receipt must include a session_end example');
+    const exitArgs = JSON.parse(exitExample[1]);
+    assert.equal(realpathSync.native(exitArgs.root), realpathSync.native(executionRoot));
+    assert.equal(exitArgs.model, model);
+    assert.equal(exitArgs.done_task, 'T003');
     assert.equal(record.branch, 'relay/T003');
     assert.equal(git(env, executionRoot, 'rev-parse', '--abbrev-ref', 'HEAD'), 'relay/T003');
     assert.equal(git(env, executionRoot, 'rev-parse', 'HEAD'), record.baseSha);
@@ -769,6 +775,11 @@ test(WINDOWS_CASE, {
     };
     const scan = await mcp.toolOk('relay_rescue', { root: rescueRoot, action: 'scan' }, 120_000);
     assert.match(scan, /`rs-winlegacy01` status=failed/);
+    const captureExample = /```json\r?\n(\{[^\r\n]+\})\r?\n```/.exec(scan);
+    assert.ok(captureExample, 'rescue scan must include a capture example');
+    const captureArgs = JSON.parse(captureExample[1]);
+    assert.equal(realpathSync.native(captureArgs.root), realpathSync.native(rescueRoot));
+    assert.equal(captureArgs.action, 'capture');
     assert.equal(sha256(read(path.join(rescueRoot, 'TASKS.md'))), beforeScan.tasks);
     assert.equal(sha256(read(path.join(rescueRoot, 'LOG.md'))), beforeScan.log);
     assert.equal(sha256(read(synthetic.statePath)), beforeScan.state);
