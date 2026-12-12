@@ -753,6 +753,7 @@ const classifyDurableRunState = ({ state, runId, root }) => {
   return {
     authority: run.mode,
     task: run.task || null,
+    status: run.status,
   };
 };
 
@@ -1067,6 +1068,7 @@ const findDurableRunViolation = (evidence, bindings) => {
   }
   if (evidence.authority === 'worktree') {
     if (records.length === 0) {
+      if (evidence.status === 'preparing') return null;
       return {
         allowed: false,
         code: 'binding_store_missing_durable_run',
