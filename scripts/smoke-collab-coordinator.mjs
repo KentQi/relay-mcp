@@ -116,6 +116,23 @@ const makeClaimFixture = async (root, {
   return lock;
 };
 
+const makePendingTaskFixture = async (root, {
+  task = 'T950',
+} = {}) => {
+  await writeFile(
+    path.join(root, 'TASKS.md'),
+    [
+      '# 任务队列',
+      '',
+      '## 待办',
+      `- [ ] ${task} pending legacy task`,
+      '  验收: node --test fixture.mjs',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+};
+
 const makeManagedWorktreeFixture = async (root, {
   task = 'T930',
   model = 'fixture-model',
@@ -3445,7 +3462,7 @@ test('missing_binding_ledger_fails_closed_once_collaboration_store_exists', asyn
       operation: 'claim',
     });
     assert.equal(verdict.allowed, false);
-    assert.match(verdict.code, /binding.*missing|coverage/);
+    assert.match(verdict.code, /binding.*missing|coverage|ambiguous/);
 
     const { startCoordinator } = await load(COORDINATOR_MODULE);
     const startup = await startCoordinator({
@@ -3460,7 +3477,423 @@ test('missing_binding_ledger_fails_closed_once_collaboration_store_exists', asyn
   }
 });
 
-test('empty_collab_directory_keeps_legacy_writer_usable', async () => {
+test('public_result_start_and_control_ledger_coexist_with_actual_legacy_write_without_mutating_authority', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  try {
+    await makePendingTaskFixture(root, { task: 'T950' });
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const { relayCollab } = await load(CONTRACT_MODULE);
+    const { relayClaim } = await load(SESSION_MODULE);
+    const {
+      COLLAB_BINDING_REL,
+      COLLAB_REL,
+      checkLegacyWriter,
+    } = await load(STORE_MODULE);
+    handle = await startCoordinator({
+      controlRoot: root,
+      brokers: [initiatorBroker()],
+    });
+    const canonicalRoot = await realpath(root);
+    const response = await withBrokerToken(
+      handle.brokerTokens.initiator,
+      () => relayCollab({
+        root: canonicalRoot,
+        action: 'start',
+        mode: 'result',
+        constraints: {
+          version: 1,
+          participants: [{
+            participantId: 'worker-a',
+            adapterId: 'synthetic',
+            role: 'worker',
+            writeScope: [],
+          }],
+          allowedModes: ['result'],
+          returnTo: 'managed',
+          acceptance: 'fixture',
+        },
+        requestId: 'public-result-start-after-legacy-guard',
+      }),
+    );
+    assert.notEqual(response.isError, true, response.content?.[0]?.text);
+    const receipt = JSON.parse(response.content[0].text);
+    assert.equal(receipt.status, 'accepted', JSON.stringify(receipt));
+    const resultRunId = receipt.details.runId;
+    await handle.close();
+    handle = null;
+
+    const collabDir = path.join(root, COLLAB_REL);
+    const authorityFiles = [
+      path.join(collabDir, 'coordinator-control', 'ledger.log'),
+      path.join(collabDir, 'coordinator-control', 'boundary.json'),
+      path.join(collabDir, resultRunId, 'ledger.log'),
+      path.join(collabDir, resultRunId, 'boundary.json'),
+      path.join(root, COLLAB_BINDING_REL),
+    ];
+    const authorityBefore = await Promise.all(
+      authorityFiles.map((file) => readFile(file)),
+    );
+    const entriesBefore = (await readdir(collabDir)).sort();
+
+    const guard = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T950',
+      operation: 'claim',
+    });
+    assert.equal(guard.allowed, true, JSON.stringify(guard));
+    assert.deepEqual(
+      await Promise.all(authorityFiles.map((file) => readFile(file))),
+      authorityBefore,
+    );
+    assert.deepEqual((await readdir(collabDir)).sort(), entriesBefore);
+
+    const claimed = await relayClaim({
+      root,
+      task: 'T950',
+      model: 'legacy-writer',
+      worktree: false,
+    });
+    assert.notEqual(claimed.isError, true, claimed.content?.[0]?.text);
+    assert.match(
+      await readFile(path.join(root, 'TASKS.md'), 'utf8'),
+      /^- \[~\] T950 pending legacy task  \(legacy-writer,/m,
+    );
+    assert.deepEqual(
+      await Promise.all(authorityFiles.map((file) => readFile(file))),
+      authorityBefore,
+    );
+    assert.deepEqual((await readdir(collabDir)).sort(), entriesBefore);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_guard_rejects_ambiguous_durable_worktree_authority_even_when_binding_claims_result_mode', async () => {
+  const root = await makeRoot();
+  try {
+    await makePendingTaskFixture(root, { task: 'T900' });
+    const {
+      CollabStore,
+      checkLegacyWriter,
+      ensureBindingLedger,
+      publishRootBinding,
+    } = await load(STORE_MODULE);
+    const { relayClaim } = await load(SESSION_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-ambiguous-authority';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T900',
+        status: 'active',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    await publishRootBinding({
+      controlRoot: root,
+      runId,
+      mode: 'result',
+      initiatorId: 'initiator-1',
+    });
+
+    const runDir = await store.runDir(runId);
+    const ledger = path.join(runDir, 'ledger.log');
+    const boundary = path.join(runDir, 'boundary.json');
+    const before = await Promise.all([readFile(ledger), readFile(boundary)]);
+    const verdict = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T900',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, false, JSON.stringify(verdict));
+    assert.equal(verdict.code, 'durable_run_authority_ambiguous');
+    assert.equal(verdict.runId, runId);
+    assert.deepEqual(await Promise.all([readFile(ledger), readFile(boundary)]), before);
+
+    const tasksBefore = await readFile(path.join(root, 'TASKS.md'), 'utf8');
+    const claimed = await relayClaim({
+      root,
+      task: 'T900',
+      model: 'legacy-writer',
+      worktree: false,
+    });
+    assert.equal(claimed.isError, true);
+    assert.equal(await readFile(path.join(root, 'TASKS.md'), 'utf8'), tasksBefore);
+    assert.deepEqual(await Promise.all([readFile(ledger), readFile(boundary)]), before);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_guard_keeps_unbound_durable_worktree_fail_closed_without_mutating_authority', async () => {
+  const root = await makeRoot();
+  try {
+    await makePendingTaskFixture(root, { task: 'T910' });
+    const {
+      CollabStore,
+      checkLegacyWriter,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    const { relayClaim } = await load(SESSION_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-orphan-worktree';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T910',
+        status: 'active',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+
+    const runDir = await store.runDir(runId);
+    const ledger = path.join(runDir, 'ledger.log');
+    const boundary = path.join(runDir, 'boundary.json');
+    const before = await Promise.all([readFile(ledger), readFile(boundary)]);
+    const verdict = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T910',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, false, JSON.stringify(verdict));
+    assert.equal(verdict.code, 'binding_store_missing_durable_run');
+    assert.equal(verdict.runId, runId);
+    assert.deepEqual(await Promise.all([readFile(ledger), readFile(boundary)]), before);
+
+    const tasksBefore = await readFile(path.join(root, 'TASKS.md'), 'utf8');
+    const claimed = await relayClaim({
+      root,
+      task: 'T910',
+      model: 'legacy-writer',
+      worktree: false,
+    });
+    assert.equal(claimed.isError, true);
+    assert.equal(await readFile(path.join(root, 'TASKS.md'), 'utf8'), tasksBefore);
+    assert.deepEqual(await Promise.all([readFile(ledger), readFile(boundary)]), before);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_guard_keeps_unreadable_control_authority_fail_closed_without_mutating_it', async () => {
+  const root = await makeRoot();
+  try {
+    await makePendingTaskFixture(root, { task: 'T920' });
+    const {
+      CollabStore,
+      checkLegacyWriter,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    const { relayClaim } = await load(SESSION_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun('coordinator-control', {
+      startIntents: {},
+    });
+    const runDir = await store.runDir('coordinator-control');
+    const ledger = path.join(runDir, 'ledger.log');
+    const boundary = path.join(runDir, 'boundary.json');
+    const damagedBoundary = Buffer.from('{"version":1,"runId":"coordinator-control"}\n');
+    await writeFile(boundary, damagedBoundary);
+    const ledgerBefore = await readFile(ledger);
+
+    const verdict = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T920',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, false, JSON.stringify(verdict));
+    assert.match(verdict.code || '', /unreadable|corrupt|ambiguous/);
+    assert.deepEqual(await readFile(ledger), ledgerBefore);
+    assert.deepEqual(await readFile(boundary), damagedBoundary);
+
+    const tasksBefore = await readFile(path.join(root, 'TASKS.md'), 'utf8');
+    const claimed = await relayClaim({
+      root,
+      task: 'T920',
+      model: 'legacy-writer',
+      worktree: false,
+    });
+    assert.equal(claimed.isError, true);
+    assert.equal(await readFile(path.join(root, 'TASKS.md'), 'utf8'), tasksBefore);
+    assert.deepEqual(await readFile(ledger), ledgerBefore);
+    assert.deepEqual(await readFile(boundary), damagedBoundary);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_guard_requires_reserved_coordinator_control_run_id_for_control_authority', async () => {
+  const root = await makeRoot();
+  try {
+    const {
+      CollabStore,
+      checkLegacyWriter,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-control-looking';
+    await store.initializeRun(runId, {
+      startIntents: {},
+    });
+    const verdict = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T930',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, false, JSON.stringify(verdict));
+    assert.equal(verdict.code, 'durable_run_authority_ambiguous');
+    assert.equal(verdict.runId, runId);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_guard_requires_verified_control_state_shape_at_reserved_run_id', async () => {
+  const root = await makeRoot();
+  try {
+    const {
+      CollabStore,
+      checkLegacyWriter,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun('coordinator-control', {
+      startIntents: [],
+    });
+    const verdict = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T931',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, false, JSON.stringify(verdict));
+    assert.equal(verdict.code, 'durable_run_authority_ambiguous');
+    assert.equal(verdict.runId, 'coordinator-control');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_guard_rejects_committed_result_row_that_overrides_worktree_run_authority', async () => {
+  const root = await makeRoot();
+  try {
+    const {
+      CollabStore,
+      checkLegacyWriter,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-worktree-authority-takeover';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T932',
+        status: 'active',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    await store.transact(runId, {}, (state) => {
+      state.run = {
+        ...state.run,
+        mode: 'result',
+        task: null,
+      };
+      return {
+        state,
+        events: [{ type: 'malformed_result_authority_override' }],
+      };
+    });
+
+    const verdict = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T932',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, false, JSON.stringify(verdict));
+    assert.equal(verdict.code, 'durable_run_authority_ambiguous');
+    assert.equal(verdict.runId, runId);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_guard_uses_boundary_snapshot_while_live_result_writer_has_an_uncommitted_mode_tail', async () => {
+  const root = await makeRoot();
+  try {
+    const {
+      CollabStore,
+      checkLegacyWriter,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({
+      controlRoot: root,
+      faults: {
+        nextFault: () => 'afterAppendBeforeSync',
+      },
+    });
+    const runId = 'run-result-live-boundary';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        task: null,
+        status: 'active',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    const runDir = await store.runDir(runId);
+    const ledger = path.join(runDir, 'ledger.log');
+    const interrupted = await store.transact(runId, {}, (state) => {
+      state.run = {
+        ...state.run,
+        mode: 'worktree',
+        task: 'T933',
+      };
+      return {
+        state,
+        events: [{ type: 'uncommitted_mode_change' }],
+      };
+    }).catch((error) => error);
+    assert.equal(interrupted?.code, 'ledger_sync_failed');
+    const boundary = await store.readBoundary(runId);
+    assert.ok(
+      (await stat(ledger)).size > boundary.offset,
+      'the fixture must leave a live uncommitted ledger tail',
+    );
+    const before = await readFile(ledger);
+
+    const verdict = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T933',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, true, JSON.stringify(verdict));
+    assert.deepEqual(await readFile(ledger), before);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('empty_collab_directory_and_verified_result_runs_keep_legacy_writer_usable', async () => {
   const root = await makeRoot();
   try {
     const {
@@ -3521,16 +3954,14 @@ test('empty_collab_directory_keeps_legacy_writer_usable', async () => {
       task: 'T900',
       operation: 'claim',
     });
-    assert.equal(affected.allowed, false);
-    assert.equal(affected.runId, 'run-active-evidence');
-    assert.equal(affected.code, 'binding_store_missing_durable_run');
+    assert.equal(affected.allowed, true, JSON.stringify(affected));
     assert.equal(
       (await checkLegacyWriter({
         controlRoot: root,
         task: 'T901',
         operation: 'claim',
       })).allowed,
-      false,
+      true,
     );
 
     const runDir = await store.runDir('run-active-evidence');
@@ -3579,9 +4010,7 @@ test('empty_collab_directory_keeps_legacy_writer_usable', async () => {
       task: 'T900',
       operation: 'claim',
     });
-    assert.equal(durableWithBindings.allowed, false);
-    assert.equal(durableWithBindings.code, 'binding_store_missing_durable_run');
-    assert.equal(durableWithBindings.runId, 'run-durable-with-empty-bindings');
+    assert.equal(durableWithBindings.allowed, true, JSON.stringify(durableWithBindings));
     await rm(await store.runDir('run-durable-with-empty-bindings'), {
       recursive: true,
       force: true,

@@ -40,6 +40,8 @@ const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const MAX_REPLAY_BYTES = 64 * 1024 * 1024;
 const MAX_REPLAY_RECORDS = 100_000;
+const MAX_BOUNDARY_BYTES = 1024 * 1024;
+const COORDINATOR_CONTROL_RUN_ID = 'coordinator-control';
 const RUN_LOCK_STALE_MS = 120_000;
 const RUN_RECLAIMER_VERSION = 1;
 const SAFE_OPEN_FLAGS = process.platform === 'win32'
@@ -277,10 +279,7 @@ const makeBoundary = ({ runId, seq, offset, headDigest }) => ({
   committedAt: nowIso(),
 });
 
-const parseBoundary = async (target, runId) => {
-  const raw = await readFile(target, 'utf8').catch((error) => {
-    fail('committed_history_corrupt', `committed boundary is unreadable: ${error?.message || String(error)}`);
-  });
+const parseBoundaryRecord = (raw, runId) => {
   let boundary;
   try {
     boundary = JSON.parse(raw);
@@ -302,18 +301,63 @@ const parseBoundary = async (target, runId) => {
   return boundary;
 };
 
+const parseBoundary = async (target, runId) => {
+  const raw = await readFile(target, 'utf8').catch((error) => {
+    fail('committed_history_corrupt', `committed boundary is unreadable: ${error?.message || String(error)}`);
+  });
+  return parseBoundaryRecord(raw, runId);
+};
+
+const committedStateAuthority = (state) => {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return null;
+  const hasRun = Object.prototype.hasOwnProperty.call(state, 'run');
+  const hasStartIntents = Object.prototype.hasOwnProperty.call(state, 'startIntents');
+  if (hasRun && !hasStartIntents && state.run && typeof state.run === 'object' && !Array.isArray(state.run)) {
+    return {
+      kind: 'run',
+      runId: state.run.runId,
+      controlRoot: state.run.controlRoot,
+      mode: state.run.mode,
+    };
+  }
+  if (!hasRun && hasStartIntents) {
+    return { kind: 'control' };
+  }
+  if (hasRun && hasStartIntents) {
+    return { kind: 'ambiguous' };
+  }
+  return null;
+};
+
 const reduceRecords = (records) => {
   let state = null;
+  let authority = null;
   const events = [];
   const receipts = new Map();
+  const observeStateAuthority = (nextState) => {
+    const next = committedStateAuthority(nextState);
+    if (!next) return;
+    if (authority == null) {
+      authority = next;
+      return;
+    }
+    if (canonicalJson(authority) !== canonicalJson(next)) {
+      fail(
+        'committed_history_corrupt',
+        'committed ledger changed collaboration run authority',
+      );
+    }
+  };
   for (const record of records) {
     if (record.kind === 'run_initialized') {
       state = clone(record.data.state);
+      observeStateAuthority(state);
       events.push({ seq: record.seq, at: record.at, ...record.data.event });
     } else if (record.kind === 'event') {
       events.push({ seq: record.seq, at: record.at, ...record.data });
     } else if (record.kind === 'state_snapshot') {
       state = clone(record.data.state);
+      observeStateAuthority(state);
     } else if (record.kind === 'receipt') {
       receipts.set(record.data.idempotencyKey, {
         requestDigest: record.data.requestDigest,
@@ -620,6 +664,273 @@ const validateWriterRecord = (record) => (
   && typeof record.registeredAt === 'string'
 );
 
+const classifyDurableRunState = ({ state, runId, root }) => {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) {
+    return {
+      authority: 'ambiguous',
+      reason: 'committed state is not an object',
+    };
+  }
+  const hasRun = Object.prototype.hasOwnProperty.call(state, 'run');
+  const hasStartIntents = Object.prototype.hasOwnProperty.call(state, 'startIntents');
+  if (!hasRun) {
+    const keys = Object.keys(state);
+    const validControlState = (
+      runId === COORDINATOR_CONTROL_RUN_ID
+      && hasStartIntents
+      && keys.length === 1
+      && keys[0] === 'startIntents'
+      && state.startIntents
+      && typeof state.startIntents === 'object'
+      && !Array.isArray(state.startIntents)
+      && Object.values(state.startIntents).every((intent) => (
+        intent
+        && typeof intent === 'object'
+        && !Array.isArray(intent)
+        && typeof intent.runId === 'string'
+        && RUN_ID_RE.test(intent.runId)
+        && typeof intent.status === 'string'
+        && intent.status.trim() !== ''
+        && (
+          intent.requestDigest == null
+          || SHA256_RE.test(String(intent.requestDigest))
+        )
+      ))
+    );
+    if (validControlState) {
+      return { authority: 'control', task: null };
+    }
+    return {
+      authority: 'ambiguous',
+      reason: runId === COORDINATOR_CONTROL_RUN_ID
+        ? 'reserved control run has an invalid control-state shape'
+        : `control-like state is outside the reserved ${COORDINATOR_CONTROL_RUN_ID} run id`,
+    };
+  }
+  if (runId === COORDINATOR_CONTROL_RUN_ID) {
+    return {
+      authority: 'ambiguous',
+      reason: `reserved ${COORDINATOR_CONTROL_RUN_ID} run id contains work authority`,
+    };
+  }
+  if (hasStartIntents || !state.run || typeof state.run !== 'object' || Array.isArray(state.run)) {
+    return {
+      authority: 'ambiguous',
+      reason: 'committed state mixes run and control authority',
+    };
+  }
+  const run = state.run;
+  if (run.runId !== runId) {
+    return {
+      authority: 'ambiguous',
+      reason: `committed run identity ${JSON.stringify(run.runId)} does not match ${runId}`,
+    };
+  }
+  if (run.controlRoot !== root) {
+    return {
+      authority: 'ambiguous',
+      reason: 'committed run controlRoot does not match the guarded root',
+    };
+  }
+  if (!['result', 'worktree'].includes(run.mode)) {
+    return {
+      authority: 'ambiguous',
+      reason: `committed run mode ${JSON.stringify(run.mode)} has no legacy writer semantics`,
+    };
+  }
+  if (typeof run.status !== 'string' || run.status.trim() === '') {
+    return {
+      authority: 'ambiguous',
+      reason: 'committed run status is missing or invalid',
+    };
+  }
+  if (run.mode === 'worktree' && !/^T\d+$/.test(String(run.task || ''))) {
+    return {
+      authority: 'ambiguous',
+      reason: 'committed worktree run has no valid task authority',
+    };
+  }
+  return {
+    authority: run.mode,
+    task: run.task || null,
+  };
+};
+
+const readStableRunFile = async (target, {
+  label,
+  maxBytes,
+  readBytes = null,
+  missingCode = 'committed_history_corrupt',
+  missingMessage = `${label} is missing`,
+} = {}) => {
+  if (readBytes != null && (!Number.isSafeInteger(readBytes) || readBytes < 1)) {
+    fail('committed_history_corrupt', `${label} requested an invalid byte prefix`);
+  }
+  let observed;
+  try {
+    observed = await lstat(target);
+  } catch (error) {
+    if (error?.code === 'ENOENT') fail(missingCode, missingMessage);
+    fail('committed_history_corrupt', `cannot inspect ${label}: ${error?.message || String(error)}`);
+  }
+  if (observed.isSymbolicLink() || !observed.isFile() || observed.nlink !== 1) {
+    fail('committed_history_corrupt', `${label} must be a regular file with exactly one link`);
+  }
+  if (readBytes != null && observed.size < readBytes) {
+    fail('committed_history_corrupt', `${label} is shorter than the committed boundary`);
+  }
+  if (Number.isSafeInteger(maxBytes) && observed.size > maxBytes) {
+    fail('replay_limit_exceeded', `${label} exceeds the ${maxBytes}-byte read limit`);
+  }
+
+  let handle;
+  try {
+    handle = await open(target, RUN_LOCK_READ_FLAGS);
+  } catch (error) {
+    if (error?.code === 'ENOENT') fail(missingCode, missingMessage);
+    if (error?.code === 'ELOOP') {
+      fail('committed_history_corrupt', `${label} must not be a symbolic link`);
+    }
+    fail('committed_history_corrupt', `${label} is unreadable: ${error?.message || String(error)}`);
+  }
+  try {
+    const opened = await handle.stat();
+    const current = await lstat(target);
+    if (
+      !opened.isFile()
+      || !current.isFile()
+      || current.isSymbolicLink()
+      || opened.nlink !== 1
+      || current.nlink !== 1
+      || opened.dev !== observed.dev
+      || opened.ino !== observed.ino
+      || current.dev !== opened.dev
+      || current.ino !== opened.ino
+      || (Number.isSafeInteger(maxBytes) && opened.size > maxBytes)
+      || (readBytes != null && opened.size < readBytes)
+    ) {
+      fail('committed_history_corrupt', `${label} changed while it was being read`);
+    }
+    let bytes;
+    if (readBytes == null) {
+      bytes = await handle.readFile();
+      if (bytes.length !== opened.size) {
+        fail('committed_history_corrupt', `${label} changed while it was being read`);
+      }
+    } else {
+      bytes = Buffer.allocUnsafe(readBytes);
+      let offset = 0;
+      while (offset < readBytes) {
+        const { bytesRead } = await handle.read(
+          bytes,
+          offset,
+          readBytes - offset,
+          offset,
+        );
+        if (bytesRead === 0) {
+          fail('committed_history_corrupt', `${label} ended while its committed prefix was read`);
+        }
+        offset += bytesRead;
+      }
+    }
+    return { bytes, info: opened };
+  } finally {
+    await handle.close().catch(() => {});
+  }
+};
+
+const readCommittedRun = async (controlRoot, runId, {
+  truncateUncommitted = false,
+} = {}) => {
+  const id = ensureRunId(runId);
+  const root = await canonicalRoot(controlRoot);
+  const dir = path.join(root, COLLAB_REL, id);
+  const runInfo = await lstat(dir).catch((error) => {
+    if (error?.code === 'ENOENT') {
+      fail('run_not_initialized', `collaboration run ${id} is not initialized`);
+    }
+    fail('committed_history_corrupt', `collaboration run directory is unreadable: ${error?.message || String(error)}`);
+  });
+  if (runInfo.isSymbolicLink() || !runInfo.isDirectory()) {
+    fail('committed_history_corrupt', 'collaboration run must be a real directory');
+  }
+  const ledgerPath = path.join(dir, 'ledger.log');
+  const boundaryPath = path.join(dir, 'boundary.json');
+  const { bytes: boundaryBytes } = await readStableRunFile(boundaryPath, {
+    label: 'committed boundary',
+    maxBytes: MAX_BOUNDARY_BYTES,
+  });
+  const boundary = parseBoundaryRecord(boundaryBytes.toString('utf8'), id);
+  const { bytes: committedBytes, info: ledgerInfo } = await readStableRunFile(ledgerPath, {
+    label: 'collaboration ledger',
+    maxBytes: MAX_REPLAY_BYTES,
+    readBytes: boundary.offset,
+    missingCode: 'run_not_initialized',
+    missingMessage: `collaboration run ${id} is not initialized`,
+  });
+  if (boundary.offset > ledgerInfo.size) {
+    fail('committed_history_corrupt', 'committed boundary points beyond the truncated ledger');
+  }
+  if (committedBytes.length !== boundary.offset || committedBytes.at(-1) !== 0x0a) {
+    fail('committed_history_corrupt', 'committed ledger range is incomplete or does not end at a record boundary');
+  }
+
+  const lines = committedBytes.toString('utf8').split('\n');
+  if (lines.at(-1) !== '') {
+    fail('committed_history_corrupt', 'committed ledger does not end with a newline');
+  }
+  lines.pop();
+  const records = [];
+  let prevDigest = '';
+  for (let index = 0; index < lines.length; index += 1) {
+    let record;
+    try {
+      record = JSON.parse(lines[index]);
+    } catch (error) {
+      fail('committed_history_corrupt', `committed ledger record ${index + 1} is invalid JSON: ${error?.message || String(error)}`);
+    }
+    if (
+      !record
+      || record.version !== RECORD_VERSION
+      || record.runId !== id
+      || record.seq !== index + 1
+      || record.prevDigest !== prevDigest
+      || recordDigest(record) !== record.digest
+    ) {
+      fail('committed_history_corrupt', `committed ledger record ${index + 1} failed its sequence or digest check`);
+    }
+    prevDigest = record.digest;
+    records.push(record);
+  }
+  if (
+    records.length !== boundary.seq
+    || prevDigest !== boundary.headDigest
+  ) {
+    fail('committed_history_corrupt', 'committed ledger tail does not match the boundary');
+  }
+  if (records.length > MAX_REPLAY_RECORDS) {
+    fail('replay_limit_exceeded', `ledger exceeds the ${MAX_REPLAY_RECORDS}-record bounded replay limit`);
+  }
+  const reduced = reduceRecords(records);
+  const tailBytes = ledgerInfo.size - boundary.offset;
+  if (tailBytes > 0 && truncateUncommitted) {
+    await truncate(ledgerPath, boundary.offset);
+    const handle = await open(ledgerPath, 'r');
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+  return {
+    state: reduced.state,
+    events: reduced.events,
+    receipts: reduced.receipts,
+    boundary,
+    uncommittedTailBytes: truncateUncommitted ? 0 : Math.max(0, tailBytes),
+  };
+};
+
 const findDurableRunEvidence = async (root) => {
   const collabDir = path.join(root, COLLAB_REL);
   const entries = await readdir(collabDir, { withFileTypes: true });
@@ -629,29 +940,70 @@ const findDurableRunEvidence = async (root) => {
       !RUN_ID_RE.test(entry.name)
       || entry.name === '.locks'
       || entry.name === 'artifacts'
+      || entry.name === 'bindings.json'
+      || entry.name === 'writers.json'
     ) {
       continue;
     }
-    if (!entry.isDirectory()) continue;
     const runDir = path.join(collabDir, entry.name);
+    const runInfo = await lstat(runDir).catch((error) => {
+      evidence.push({
+        runId: entry.name,
+        authority: 'ambiguous',
+        reason: `run path is unreadable: ${error?.message || String(error)}`,
+        causeCode: error?.code || null,
+      });
+      return null;
+    });
+    if (!runInfo) continue;
+    if (runInfo.isSymbolicLink()) {
+      evidence.push({
+        runId: entry.name,
+        authority: 'ambiguous',
+        reason: 'run path is a symbolic link',
+      });
+      continue;
+    }
+    if (!runInfo.isDirectory()) continue;
     const ledgerPath = path.join(runDir, 'ledger.log');
     const boundaryPath = path.join(runDir, 'boundary.json');
-    const ledgerInfo = await lstat(ledgerPath).catch((error) => {
-      if (error?.code === 'ENOENT') return null;
-      throw error;
-    });
-    const boundaryInfo = await lstat(boundaryPath).catch((error) => {
-      if (error?.code === 'ENOENT') return null;
-      throw error;
-    });
+    let ledgerInfo;
+    let boundaryInfo;
+    try {
+      ledgerInfo = await lstat(ledgerPath);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        evidence.push({
+          runId: entry.name,
+          authority: 'ambiguous',
+          reason: `ledger path is unreadable: ${error?.message || String(error)}`,
+          causeCode: error?.code || null,
+        });
+        continue;
+      }
+      ledgerInfo = null;
+    }
+    try {
+      boundaryInfo = await lstat(boundaryPath);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        evidence.push({
+          runId: entry.name,
+          authority: 'ambiguous',
+          reason: `boundary path is unreadable: ${error?.message || String(error)}`,
+          causeCode: error?.code || null,
+        });
+        continue;
+      }
+      boundaryInfo = null;
+    }
     const durableLedger = ledgerInfo && (
       ledgerInfo.isSymbolicLink()
       || !ledgerInfo.isFile()
       || ledgerInfo.size > 0
     );
     if (!durableLedger && !boundaryInfo) continue;
-    evidence.push({
-      runId: entry.name,
+    const fileEvidence = {
       ledger: ledgerInfo
         ? {
             type: ledgerInfo.isSymbolicLink() ? 'symlink' : ledgerInfo.isFile() ? 'file' : 'other',
@@ -661,9 +1013,80 @@ const findDurableRunEvidence = async (root) => {
       boundary: boundaryInfo
         ? { type: boundaryInfo.isSymbolicLink() ? 'symlink' : boundaryInfo.isFile() ? 'file' : 'other' }
         : null,
-    });
+    };
+    try {
+      const recovered = await readCommittedRun(root, entry.name, {
+        truncateUncommitted: false,
+      });
+      evidence.push({
+        runId: entry.name,
+        ...classifyDurableRunState({
+          state: recovered.state,
+          runId: entry.name,
+          root,
+        }),
+        ...fileEvidence,
+      });
+    } catch (error) {
+      evidence.push({
+        runId: entry.name,
+        authority: 'ambiguous',
+        reason: error?.message || String(error),
+        causeCode: error?.code || 'committed_history_corrupt',
+        ...fileEvidence,
+      });
+    }
   }
   return evidence.sort((left, right) => left.runId.localeCompare(right.runId));
+};
+
+const findDurableRunViolation = (evidence, bindings) => {
+  const records = bindings.filter((record) => record.runId === evidence.runId);
+  const ambiguous = (detail) => ({
+    allowed: false,
+    code: 'durable_run_authority_ambiguous',
+    runId: evidence.runId,
+    task: evidence.task || null,
+    message: `durable collaboration authority for ${evidence.runId} is ambiguous: ${detail}`,
+  });
+
+  if (evidence.authority === 'control') {
+    if (records.length > 0) {
+      return ambiguous('a control ledger also has root binding records');
+    }
+    return null;
+  }
+  if (evidence.authority === 'result') {
+    const conflicting = records.find((record) => record.mode !== 'result');
+    if (conflicting) {
+      return ambiguous(
+        `committed result authority conflicts with ${conflicting.mode} binding ${conflicting.bindingId}`,
+      );
+    }
+    return null;
+  }
+  if (evidence.authority === 'worktree') {
+    if (records.length === 0) {
+      return {
+        allowed: false,
+        code: 'binding_store_missing_durable_run',
+        runId: evidence.runId,
+        task: evidence.task || null,
+        message: `collaboration binding ledger has no record for durable worktree run ${evidence.runId}; legacy writes remain blocked until recovery`,
+      };
+    }
+    const conflicting = records.find((record) => (
+      record.mode !== 'worktree'
+      || record.task !== evidence.task
+    ));
+    if (conflicting) {
+      return ambiguous(
+        `committed worktree task ${JSON.stringify(evidence.task)} conflicts with ${conflicting.mode} binding ${conflicting.bindingId}`,
+      );
+    }
+    return null;
+  }
+  return ambiguous(evidence.reason || 'committed authority shape is not recognized');
 };
 
 const readBindings = async (controlRoot, { missing = 'empty' } = {}) => {
@@ -939,11 +1362,14 @@ export const ensureBindingLedger = async (controlRoot) => {
     });
     if (!exists) {
       const durableEvidence = await findDurableRunEvidence(root);
-      if (durableEvidence.length > 0) {
+      const bindingEvidence = durableEvidence.filter(
+        (evidence) => !['control', 'result'].includes(evidence.authority),
+      );
+      if (bindingEvidence.length > 0) {
         fail(
           'binding_store_missing',
-          `collaboration binding ledger is missing while durable run evidence exists: ${durableEvidence.map((item) => item.runId).join(', ')}`,
-          { durableEvidence },
+          `collaboration binding ledger is missing while binding-requiring durable run evidence exists: ${bindingEvidence.map((item) => item.runId).join(', ')}`,
+          { durableEvidence, bindingEvidence },
         );
       }
       await writeBindings(root, current.bindings);
@@ -1418,17 +1844,13 @@ export const checkLegacyWriter = async ({
       message: `active collaboration run ${binding.runId} owns ${binding.task}; legacy ${operation} writes are blocked`,
     };
   }
-  const durableEvidence = current.durableEvidence?.find((evidence) => (
-    !current.bindings.some((record) => record.runId === evidence.runId)
-  ));
-  if (durableEvidence) {
+  const durableViolation = current.durableEvidence
+    ?.map((evidence) => findDurableRunViolation(evidence, current.bindings))
+    .find(Boolean);
+  if (durableViolation) {
     return {
-      allowed: false,
-      code: 'binding_store_missing_durable_run',
-      runId: durableEvidence.runId,
-      task: null,
+      ...durableViolation,
       operation,
-      message: `collaboration binding ledger has no record for durable run ${durableEvidence.runId}; legacy writes remain blocked until recovery`,
     };
   }
   return { allowed: true, code: null, operation };
@@ -1897,76 +2319,7 @@ export class CollabStore {
   }
 
   async #recoverUnlocked(runId, { truncateUncommitted = false } = {}) {
-    const dir = await this.runDir(runId);
-    const ledgerPath = path.join(dir, 'ledger.log');
-    const boundaryPath = path.join(dir, 'boundary.json');
-    const ledgerInfo = await stat(ledgerPath).catch((error) => {
-      if (error?.code === 'ENOENT') fail('run_not_initialized', `collaboration run ${runId} is not initialized`);
-      fail('committed_history_corrupt', `ledger is unreadable: ${error?.message || String(error)}`);
-    });
-    const boundary = await parseBoundary(boundaryPath, runId);
-    if (ledgerInfo.size > MAX_REPLAY_BYTES) {
-      fail('replay_limit_exceeded', `ledger exceeds the ${MAX_REPLAY_BYTES}-byte bounded replay limit`);
-    }
-    if (boundary.offset > ledgerInfo.size) {
-      fail('committed_history_corrupt', 'committed boundary points beyond the truncated ledger');
-    }
-    const allBytes = await readFile(ledgerPath);
-    const committedBytes = allBytes.subarray(0, boundary.offset);
-    if (committedBytes.length !== boundary.offset || committedBytes.at(-1) !== 0x0a) {
-      fail('committed_history_corrupt', 'committed ledger range is incomplete or does not end at a record boundary');
-    }
-
-    const lines = committedBytes.toString('utf8').split('\n');
-    if (lines.at(-1) !== '') {
-      fail('committed_history_corrupt', 'committed ledger does not end with a newline');
-    }
-    lines.pop();
-    const records = [];
-    let prevDigest = '';
-    for (let index = 0; index < lines.length; index += 1) {
-      let record;
-      try {
-        record = JSON.parse(lines[index]);
-      } catch (error) {
-        fail('committed_history_corrupt', `committed ledger record ${index + 1} is invalid JSON: ${error?.message || String(error)}`);
-      }
-      if (
-        !record
-        || record.version !== RECORD_VERSION
-        || record.runId !== runId
-        || record.seq !== index + 1
-        || record.prevDigest !== prevDigest
-        || recordDigest(record) !== record.digest
-      ) {
-        fail('committed_history_corrupt', `committed ledger record ${index + 1} failed its sequence or digest check`);
-      }
-      prevDigest = record.digest;
-      records.push(record);
-    }
-    if (
-      records.length !== boundary.seq
-      || prevDigest !== boundary.headDigest
-    ) {
-      fail('committed_history_corrupt', 'committed ledger tail does not match the boundary');
-    }
-    if (records.length > MAX_REPLAY_RECORDS) {
-      fail('replay_limit_exceeded', `ledger exceeds the ${MAX_REPLAY_RECORDS}-record bounded replay limit`);
-    }
-    const reduced = reduceRecords(records);
-    const tailBytes = ledgerInfo.size - boundary.offset;
-    if (tailBytes > 0 && truncateUncommitted) {
-      await truncate(ledgerPath, boundary.offset);
-      const handle = await open(ledgerPath, 'r');
-      try { await handle.sync(); } finally { await handle.close(); }
-    }
-    return {
-      state: reduced.state,
-      events: reduced.events,
-      receipts: reduced.receipts,
-      boundary,
-      uncommittedTailBytes: truncateUncommitted ? 0 : Math.max(0, tailBytes),
-    };
+    return readCommittedRun(this.controlRoot, runId, { truncateUncommitted });
   }
 }
 
