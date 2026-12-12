@@ -1082,12 +1082,12 @@ const readStateWithRaw = async (controlRoot, id) => {
 };
 const readState = async (controlRoot, id) => (await readStateWithRaw(controlRoot, id)).state;
 
-const checkRescueCardWriter = (controlRoot, state, operation) => {
-  const task = String(state.task?.id || state.task || '').trim();
+const checkRescueCardWriter = (controlRoot, state, operation, taskHint = '') => {
+  const task = String(state.task?.id || state.task || taskHint || '').trim();
   return checkLegacyWriter({
     controlRoot,
     task,
-    operation: /^T\d+$/.test(task) ? operation : 'legacy_protocol_write',
+    operation,
   });
 };
 
@@ -1537,7 +1537,7 @@ const runCapture = async ({ controlRoot, executionRoot, cfg, args }, mode) => {
     return fail(`${title}(dry-run)`, `将抢救子代理 \`${safeWanted}\`,但未写盘:需要 \`confirm: true\`。`, [
       '',
       '写盘内容:transcript 副本 + v2 卡片 + 工作区现场快照(均落 `.relay/rescue/`,不入库)。',
-      `修复:确认目标无误后重跑并带 confirm:《{"root":"${controlRoot}","action":"${mode}","id":"${safeWanted}","confirm":true}》`,
+      `修复:确认目标无误后重跑并带 confirm:《{"root":${jsonStringLiteral(controlRoot)},"action":${jsonStringLiteral(mode)},"id":${jsonStringLiteral(safeWanted)},"confirm":true}》`,
     ]);
   }
   const collabGuard = await checkLegacyWriter({
@@ -1941,7 +1941,7 @@ const runCapture = async ({ controlRoot, executionRoot, cfg, args }, mode) => {
         : [
           '下一步:由另一个模型执行 takeover(会占用派发权,并把「重建任务」写进 TASKS 待办):',
           '```json',
-          `{ "root": "${controlRoot}", "action": "takeover", "id": "${id}", "model": "<你的模型标识>", "confirm": true }`,
+          `{ "root": ${jsonStringLiteral(controlRoot)}, "action": "takeover", "id": ${jsonStringLiteral(id)}, "model": "<你的模型标识>", "confirm": true }`,
           '```',
         ]),
     ];
@@ -2241,7 +2241,7 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
       '', '修复:保留该目录做取证;人工修复或删除损坏卡片后重新 capture。',
     ]);
   }
-  const collabGuard = await checkRescueCardWriter(controlRoot, state, 'rescue_takeover');
+  const collabGuard = await checkRescueCardWriter(controlRoot, state, 'rescue_takeover', args.task);
   if (!collabGuard.allowed) {
     return fail('relay rescue — takeover', collabGuard.message, [
       '',
@@ -2479,7 +2479,7 @@ const actTakeover = async ({ controlRoot, args, ctxProfiles, cfg, ctxReceivers }
         return fail('relay rescue — takeover', `仓库写锁被 ${repoLock.holder} 持有,稍后重试。`);
       }
       try {
-        const collabGuardLocked = await checkRescueCardWriter(controlRoot, state, 'rescue_takeover');
+        const collabGuardLocked = await checkRescueCardWriter(controlRoot, state, 'rescue_takeover', args.task);
         if (!collabGuardLocked.allowed) {
           return fail('relay rescue — takeover', collabGuardLocked.message, [
             '',
@@ -2976,7 +2976,7 @@ const actReport = async ({ controlRoot, args }) => {
   if (args.confirm !== true) {
     return fail('relay rescue — report(dry-run)', `将回写结果并释放派发权,但未写盘:需要 \`confirm: true\`。`);
   }
-  const collabGuard = await checkRescueCardWriter(controlRoot, state, 'rescue_report');
+  const collabGuard = await checkRescueCardWriter(controlRoot, state, 'rescue_report', args.task);
   if (!collabGuard.allowed) {
     return fail('relay rescue — report', collabGuard.message, [
       '',
@@ -3019,7 +3019,7 @@ const actReport = async ({ controlRoot, args }) => {
       mode: 0o600,
       expectedHash: loaded.raw == null ? null : sha256Hex(loaded.raw),
       fencing: async () => {
-        const finalGuard = await checkRescueCardWriter(controlRoot, state, 'rescue_report');
+        const finalGuard = await checkRescueCardWriter(controlRoot, state, 'rescue_report', args.task);
         if (!finalGuard.allowed) return { ok: false, warning: finalGuard.message };
         if (!heldToken) return { ok: true };
         const raw = await readFileSafe(lockPath, null);
@@ -3140,10 +3140,10 @@ const actDrop = async ({ controlRoot, args }) => {
       `- 派发权:${held ? `**${holder} 持有**(删除会中断它的接力)` : '无人持有'}`,
       '',
       'dry-run:未删除任何东西。',
-      `确认删除:《{"root":"${controlRoot}","action":"drop","id":"${id}","confirm":true}》`,
+      `确认删除:《{"root":${jsonStringLiteral(controlRoot)},"action":"drop","id":${jsonStringLiteral(id)},"confirm":true}》`,
     ].join('\n'));
   }
-  const collabGuard = await checkRescueCardWriter(controlRoot, state, 'rescue_drop');
+  const collabGuard = await checkRescueCardWriter(controlRoot, state, 'rescue_drop', args.task);
   if (!collabGuard.allowed) {
     return fail('relay rescue — drop', collabGuard.message, [
       '',
@@ -3181,7 +3181,7 @@ const actDrop = async ({ controlRoot, args }) => {
     // rm 会把删除作用到仓库外的子树。
     await assertNoSymlinkComponents(controlRoot, '.relay', '.relay 目录');
     await assertNoSymlinkComponents(controlRoot, RESCUE_REL, '接力单目录');
-    const finalCollabGuard = await checkRescueCardWriter(controlRoot, latest, 'rescue_drop');
+    const finalCollabGuard = await checkRescueCardWriter(controlRoot, latest, 'rescue_drop', args.task);
     if (!finalCollabGuard.allowed) {
       return fail('relay rescue — drop', finalCollabGuard.message, [
         '',
