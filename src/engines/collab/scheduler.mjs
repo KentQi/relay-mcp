@@ -2884,49 +2884,115 @@ export class CollabScheduler {
     };
     const validated = validateCollabRequest(normalizedRequest, contextFor(recovered.state, identity));
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
+    const idempotencyKey = validated.details.idempotencyKey;
+    const cancelDigest = requestDigest(validated.details.request);
     const commitOptions = {
-      idempotencyKey: validated.details.idempotencyKey,
-      requestDigest: requestDigest(validated.details.request),
+      idempotencyKey,
+      requestDigest: cancelDigest,
     };
     const receipt = completed('cancel', validated.details.request.requestId, {
       runId,
       nodeId,
       cancelled: true,
     });
+    const conflictReceipt = rejected(
+      'cancel',
+      COLLAB_ERROR_CODES.IDEMPOTENCY_CONFLICT,
+      'cancel idempotency key was reused with a different request or target',
+      validated.details.request.requestId,
+    );
+    const cancelIntentTarget = (turnIds) => ({
+      runId,
+      nodeId: nodeId || null,
+      turnIds: [...turnIds].sort(),
+    });
+    const cancelIntentsFor = (scheduler) => {
+      if (
+        !scheduler.cancelIntents
+        || typeof scheduler.cancelIntents !== 'object'
+        || Array.isArray(scheduler.cancelIntents)
+      ) {
+        scheduler.cancelIntents = {};
+      }
+      return scheduler.cancelIntents;
+    };
+    const intentTargetTurns = (state, intent) => {
+      if (
+        intent?.target?.runId !== runId
+        || intent.target.nodeId !== (nodeId || null)
+        || !Array.isArray(intent.target.turnIds)
+      ) {
+        return null;
+      }
+      const turns = intent.target.turnIds.map(
+        (turnId) => state.run.turns.find((turn) => turn.turnId === turnId),
+      );
+      if (turns.some((turn) => !turn || (nodeId && turn.nodeId !== nodeId))) return null;
+      return turns;
+    };
     const pollutedCancellation = (state) => (
       state.cancelled === true
       && state.cancelling === true
       && state.run.status === 'cancelling'
     );
-    const requested = await this.store.transact(runId, commitOptions, (state) => {
-      if (cancellationCommitted(state)) return { state, receipt };
-      const scheduler = ensureSchedulerState(state.run);
-      const targetTurns = state.run.turns.filter((turn) => !nodeId || turn.nodeId === nodeId);
-      const unfinished = targetTurns.find((turn) => ['capturing', 'cancelling'].includes(turn.status));
-      if (unfinished) {
-        return { state, result: { unfinished: clone(unfinished) } };
+    let requested;
+    try {
+      requested = await this.store.transact(runId, commitOptions, (state) => {
+        const scheduler = ensureSchedulerState(state.run);
+        const cancelIntents = cancelIntentsFor(scheduler);
+        const existingIntent = cancelIntents[idempotencyKey] || null;
+        if (existingIntent) {
+          const existingTurns = intentTargetTurns(state, existingIntent);
+          if (
+            existingIntent.requestDigest !== cancelDigest
+            || !existingTurns
+          ) {
+            return { state, result: { conflictReceipt } };
+          }
+          if (cancellationCommitted(state)) return { state, receipt };
+          return { state, result: { turns: clone(existingTurns) } };
+        }
+        if (cancellationCommitted(state)) return { state, receipt };
+        const targetTurns = state.run.turns.filter((turn) => !nodeId || turn.nodeId === nodeId);
+        const unfinished = targetTurns.find((turn) => ['capturing', 'cancelling'].includes(turn.status));
+        if (unfinished) {
+          return { state, result: { unfinished: clone(unfinished) } };
+        }
+        if (!nodeId) {
+          state.cancelling = true;
+          state.run.status = 'cancelling';
+        }
+        const requestedTurns = targetTurns.filter((turn) => (
+          ['active', 'waiting', 'effect_unknown', 'permission_required'].includes(turn.status)
+        ));
+        for (const turn of requestedTurns) {
+          turn.cancelRequestedFromStatus = turn.status;
+          turn.status = 'cancelling';
+          turn.cancelRequestedAt = new Date(this.now()).toISOString();
+          const node = nodeOf(state.run, turn.nodeId);
+          if (node) node.status = 'cancelling';
+          if (turn.sessionKey) delete scheduler.executionSlots[turn.sessionKey];
+        }
+        cancelIntents[idempotencyKey] = {
+          requestDigest: cancelDigest,
+          target: cancelIntentTarget(
+            requestedTurns.map((turn) => turn.turnId),
+          ),
+          requestedAt: new Date(this.now()).toISOString(),
+        };
+        return {
+          state,
+          events: [{ type: 'cancel_requested', nodeId }],
+          result: { turns: clone(requestedTurns) },
+        };
+      });
+    } catch (error) {
+      if (error?.code === COLLAB_ERROR_CODES.IDEMPOTENCY_CONFLICT) {
+        return conflictReceipt;
       }
-      if (!nodeId) {
-        state.cancelling = true;
-        state.run.status = 'cancelling';
-      }
-      const requestedTurns = targetTurns.filter((turn) => (
-        ['active', 'waiting', 'effect_unknown', 'permission_required'].includes(turn.status)
-      ));
-      for (const turn of requestedTurns) {
-        turn.cancelRequestedFromStatus = turn.status;
-        turn.status = 'cancelling';
-        turn.cancelRequestedAt = new Date(this.now()).toISOString();
-        const node = nodeOf(state.run, turn.nodeId);
-        if (node) node.status = 'cancelling';
-        if (turn.sessionKey) delete scheduler.executionSlots[turn.sessionKey];
-      }
-      return {
-        state,
-        events: [{ type: 'cancel_requested', nodeId }],
-        result: { turns: clone(requestedTurns) },
-      };
-    });
+      throw error;
+    }
+    if (requested.conflictReceipt) return requested.conflictReceipt;
     if (requested.status === COLLAB_STATUSES.COMPLETED) {
       if (!nodeId && pollutedCancellation(recovered.state)) {
         await this.store.transact(runId, {}, (state) => {
@@ -2999,11 +3065,19 @@ export class CollabScheduler {
         return blockedResult(blocked);
       }
     }
-    return this.store.transact(
+    const committed = await this.store.transact(
       runId,
       commitOptions,
       (state) => {
         const scheduler = ensureSchedulerState(state.run);
+        const cancelIntents = cancelIntentsFor(scheduler);
+        const intent = cancelIntents[idempotencyKey];
+        if (
+          intent?.requestDigest !== cancelDigest
+          || !intentTargetTurns(state, intent)
+        ) {
+          return { state, result: { conflictReceipt } };
+        }
         if (!nodeId) state.cancelling = false;
         if (nodeId) {
           const node = nodeOf(state.run, nodeId);
@@ -3071,6 +3145,7 @@ export class CollabScheduler {
         };
       },
     );
+    return committed.conflictReceipt || committed;
   }
 
   async #validatePlanAdapters(plan) {
