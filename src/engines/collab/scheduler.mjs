@@ -2424,12 +2424,8 @@ export class CollabScheduler {
     const cancellationHit = (state) => (
       cancellationCommitted(state)
       || cancellationRequested(state)
-      || (state.run.turns || []).some((turn) => (
-        cancellationCommitted(state, turn) || cancellationRequested(state, turn)
-      ))
-      || (state.run.nodes || []).some((node) => (
-        cancellationCommitted(state, null, node) || cancellationRequested(state, null, node)
-      ))
+      || (state.run.turns || []).some((turn) => turn.status === 'cancelling')
+      || (state.run.nodes || []).some((node) => node.status === 'cancelling')
     );
     for (let iteration = 0; iteration < maxTurns + 2; iteration += 1) {
       await this.#applyInitiatorAction(runId);
@@ -2439,7 +2435,7 @@ export class CollabScheduler {
       if (cancellationCommitted(recovered.state) || ['completed', 'preparing'].includes(run.status)) {
         return clone(run);
       }
-      if (recovered.state.cancelling === true || run.status === 'cancelling') return clone(run);
+      if (cancellationRequested(recovered.state)) return clone(run);
       if (scheduler.blocked?.code === 'effect_unknown') {
         run.status = 'blocked';
         run.blocked = clone(scheduler.blocked);
@@ -2708,19 +2704,17 @@ export class CollabScheduler {
           continueCondition: 'start a new run instead of reactivating the settled binding',
         });
       }
-      if (
-        state.run.status === 'cancelling'
-        || (state.cancelling === true && recovered.state.cancelling !== true)
-      ) {
+      if (cancellationRequested(state)) {
         return blockedResult({
-          code: 'effect_unknown',
+          code: 'run_cancelled',
           message: 'run cancellation is in progress',
-          continueCondition: 'wait for cancellation before retrying resume',
+          continueCondition: 'wait for cancellation or retry cancel with its original requestId',
         });
       }
       return null;
     };
-    if (cancellationCommitted(recovered.state)) return blockedByCancellation(recovered.state);
+    const initiallyBlocked = blockedByCancellation(recovered.state);
+    if (initiallyBlocked) return initiallyBlocked;
     await this.#reconcileOrphanedTurns(runId);
     recovered = await this.store.recover(runId);
     run = recovered.state.run;
@@ -2758,10 +2752,7 @@ export class CollabScheduler {
       ensureSchedulerState(run);
     }
     const unknownTurns = run.turns.filter((turn) => (
-      (
-        turn.status === 'effect_unknown'
-        || (recovered.state.cancelling === true && turn.status === 'cancelling')
-      )
+      turn.status === 'effect_unknown'
       && (!nodeId || turn.nodeId === nodeId)
     ));
     if (!unknownTurns.length) {
@@ -2796,7 +2787,6 @@ export class CollabScheduler {
             node.wakePending = false;
           }
         }
-        state.cancelling = false;
         scheduler.blocked = null;
         scheduler.noProgressSince = new Date(this.now()).toISOString();
         state.run.blocked = null;
@@ -2860,7 +2850,6 @@ export class CollabScheduler {
         };
       }
       const scheduler = ensureSchedulerState(state.run);
-      state.cancelling = false;
       for (const { turn, node, probe } of resolvedTurns) {
         turn.status = probe.status === 'terminated' ? 'cancelled' : 'isolated';
         turn.terminationEvidence = clone(probe);
@@ -3049,7 +3038,8 @@ export class CollabScheduler {
       }
       evidence.push({ turnId: turn.turnId, cancellation });
       if (!['terminated', 'isolated'].includes(cancellation?.status)) {
-        const blocked = await this.store.transact(runId, {}, (state) => {
+        const blocked = await this.store.transact(runId, commitOptions, (state) => {
+          if (cancellationCommitted(state)) return { state, result: receipt };
           const scheduler = ensureSchedulerState(state.run);
           const currentTurn = state.run.turns.find((item) => item.turnId === turn.turnId);
           const currentNode = currentTurn ? nodeOf(state.run, currentTurn.nodeId) : null;
@@ -3070,7 +3060,9 @@ export class CollabScheduler {
             'effect_unknown',
             `cancellation of ${turn.turnId} did not provide termination evidence`,
             {
-              continueCondition: 'resume after confirming the old turn terminated or isolating its effects',
+              continueCondition: nodeId
+                ? 'resume after confirming the old turn terminated or isolating its effects'
+                : 'retry cancel with its original requestId after confirming termination or isolation',
               now: this.now(),
             },
           );
@@ -3081,7 +3073,7 @@ export class CollabScheduler {
             result: blockedValue,
           };
         });
-        return blockedResult(blocked);
+        return blocked.status === COLLAB_STATUSES.COMPLETED ? blocked : blockedResult(blocked);
       }
     }
     const committed = await this.store.transact(
@@ -3302,7 +3294,7 @@ export class CollabScheduler {
     });
     if (!orphans.length) return false;
     await this.store.transact(runId, {}, (state) => {
-      if (cancellationCommitted(state)) return { state };
+      if (cancellationCommitted(state) || cancellationRequested(state)) return { state };
       const currentScheduler = ensureSchedulerState(state.run);
       const reconciledTurnIds = [];
       for (const orphan of orphans) {

@@ -3095,10 +3095,13 @@ test('public_cancel_and_resume_route_through_the_same_scheduler_state_machine', 
       runId,
       requestId: 'public-resume-terminated',
     }, handle.brokerTokens.initiator);
-    assert.equal(resumed.code, 0, resumed.stderr);
-    assert.equal(resumed.receipt.status, 'completed');
-    assert.equal(resumed.receipt.details.run.status, 'completed');
-    assert.equal(adapter.calls, 2);
+    assert.equal(resumed.code, 1, resumed.stderr);
+    assert.equal(resumed.receipt.status, 'waiting');
+    assert.equal(resumed.receipt.code, 'run_cancelled');
+    assert.equal(adapter.calls, 1);
+    const stillCancelling = await store.recover(runId);
+    assert.equal(stillCancelling.state.cancelling, true);
+    assert.notEqual(stillCancelling.state.cancelled, true);
   } finally {
     releaseTurn.resolve();
     if (handle) await handle.close().catch(() => {});

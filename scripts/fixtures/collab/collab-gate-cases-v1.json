@@ -142,7 +142,12 @@
         "cancel_replay_after_commit_does_not_call_adapter_again_or_rewrite_state",
         "run_loop_fallback_preserves_committed_cancellation_instead_of_writing_blocked",
         "run_loop_fallback_preserves_requested_cancelling_instead_of_overwriting_it",
-        "run_loop_fallback_still_blocks_without_a_cancellation_request"
+        "run_loop_fallback_still_blocks_without_a_cancellation_request",
+        "resume_returns_run_cancelled_when_cancel_commits_after_its_initial_read",
+        "orphan_reconcile_cannot_downgrade_a_staged_cancellation_before_resume",
+        "normal_resume_without_cancellation_still_dispatches_a_turn",
+        "run_loop_reports_waiting_after_another_node_was_cancelled",
+        "late_unknown_cancel_replays_the_retry_that_already_committed"
       ]
     },
     {
