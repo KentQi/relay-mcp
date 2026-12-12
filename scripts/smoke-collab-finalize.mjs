@@ -1461,62 +1461,7 @@ test('candidate_leaf_sentinel_is_rejected_before_mutation', async () => {
   assert.deepEqual(readdirSync(paths.finalizeRoot).sort(), entriesBefore);
 });
 
-test('candidate_hooks_sentinel_is_rejected_before_git', async () => {
-  const fixture = await setupManagedRun('candidate-hooks-sentinel', {
-    acceptance: 'test:scripts/acceptance.mjs',
-    files: {
-      'src/result.txt': 'candidate hooks fixture\n',
-      'scripts/acceptance.mjs': 'process.exit(0);\n',
-    },
-  });
-  let sessionCalls = 0;
-  const finalizer = new CollabFinalizer({
-    controlRoot: fixture.controlRoot,
-    store: fixture.store,
-    sessionEnd: async (args, internal) => {
-      sessionCalls += 1;
-      return fakePublishResult(args, internal);
-    },
-  });
-  const finalizeRequest = {
-    model: fixture.model,
-    summary: 'reject non-empty legacy hooks',
-    requestId: 'finalize-candidate-hooks-sentinel',
-  };
-  await freezeAndConfirm({
-    finalizer,
-    store: fixture.store,
-    controlRoot: fixture.controlRoot,
-    runId: fixture.runId,
-    finalizeRequest,
-  });
-  const paths = pendingFinalizePaths(fixture);
-  mkdirSync(paths.legacyHooksRoot, { recursive: true });
-  const sentinelPath = path.join(paths.legacyHooksRoot, 'ordinary-sentinel.txt');
-  writeFileSync(sentinelPath, 'ordinary hooks sentinel\n', 'utf8');
-  const entriesBefore = readdirSync(paths.finalizeRoot).sort();
-  const worktreesBefore = git(fixture.executionRoot, 'worktree', 'list', '--porcelain');
-
-  const receipt = await finalizer.finalize({
-    runId: fixture.runId,
-    candidateId: 'candidate-1',
-    evidenceDigest: sha256('evidence'),
-    ...finalizeRequest,
-  });
-
-  assert.equal(receipt.ok, false, JSON.stringify(receipt));
-  assert.equal(receipt.status, 'paused', JSON.stringify(receipt));
-  assert.equal(receipt.code, 'candidate_hooks_unsafe', JSON.stringify(receipt));
-  assert.equal(sessionCalls, 0);
-  assert.equal(readFileSync(sentinelPath, 'utf8'), 'ordinary hooks sentinel\n');
-  assert.deepEqual(readdirSync(paths.finalizeRoot).sort(), entriesBefore);
-  assert.equal(
-    git(fixture.executionRoot, 'worktree', 'list', '--porcelain'),
-    worktreesBefore,
-  );
-});
-
-test('candidate_hooks_empty_legacy_directory_is_replaced_and_cleaned', async () => {
+test('candidate_git_uses_fresh_empty_hooks_and_preserves_legacy', async () => {
   const fixture = await setupManagedRun('candidate-hooks-fresh', {
     acceptance: 'test:scripts/acceptance.mjs',
     files: {
@@ -1535,7 +1480,7 @@ test('candidate_hooks_empty_legacy_directory_is_replaced_and_cleaned', async () 
   });
   const finalizeRequest = {
     model: fixture.model,
-    summary: 'replace an empty legacy hooks directory',
+    summary: 'use fresh candidate hooks and preserve legacy data',
     requestId: 'finalize-candidate-hooks-fresh',
   };
   await freezeAndConfirm({
@@ -1547,24 +1492,64 @@ test('candidate_hooks_empty_legacy_directory_is_replaced_and_cleaned', async () 
   });
   const paths = pendingFinalizePaths(fixture);
   mkdirSync(paths.legacyHooksRoot, { recursive: true });
-  assert.deepEqual(readdirSync(paths.legacyHooksRoot), []);
-
-  const receipt = await finalizer.finalize({
-    runId: fixture.runId,
-    candidateId: 'candidate-1',
-    evidenceDigest: sha256('evidence'),
-    ...finalizeRequest,
-  });
+  const sentinelPath = path.join(paths.legacyHooksRoot, 'ordinary-sentinel.txt');
+  writeFileSync(sentinelPath, 'ordinary hooks sentinel\n', 'utf8');
+  const tracePath = path.join(tempRoot('candidate-hooks-trace'), 'git-trace.jsonl');
+  const previousTrace = process.env.GIT_TRACE2_EVENT;
+  process.env.GIT_TRACE2_EVENT = tracePath;
+  let receipt;
+  try {
+    receipt = await finalizer.finalize({
+      runId: fixture.runId,
+      candidateId: 'candidate-1',
+      evidenceDigest: sha256('evidence'),
+      ...finalizeRequest,
+    });
+  } finally {
+    if (previousTrace === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = previousTrace;
+  }
 
   assert.equal(receipt.ok, true, JSON.stringify(receipt));
   assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
   assert.equal(sessionCalls, 1);
-  assert.equal(existsSync(paths.legacyHooksRoot), false);
+  assert.equal(readFileSync(sentinelPath, 'utf8'), 'ordinary hooks sentinel\n');
   assert.equal(existsSync(paths.candidateRoot), false);
-  const hookEntries = existsSync(paths.finalizeRoot)
-    ? readdirSync(paths.finalizeRoot).filter((entry) => entry.includes('hook'))
-    : [];
-  assert.deepEqual(hookEntries, []);
+  const hookCommands = readFileSync(tracePath, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .filter((event) => event.event === 'start' && Array.isArray(event.argv))
+    .map((event) => event.argv)
+    .filter((argv) => argv.some((argument) => (
+      typeof argument === 'string'
+      && argument.startsWith('core.hooksPath=')
+    )));
+  const hookPaths = hookCommands.map((argv) => (
+    argv.find((argument) => (
+      typeof argument === 'string'
+      && argument.startsWith('core.hooksPath=')
+    ))
+      .slice('core.hooksPath='.length)
+  ));
+  const worktreeCommands = hookCommands.map((argv) => {
+    const index = argv.indexOf('worktree');
+    return index < 0 ? null : argv[index + 1];
+  });
+  assert.ok(hookPaths.length >= 2, `expected candidate Git commands with hooks paths: ${JSON.stringify(hookPaths)}`);
+  assert.ok(worktreeCommands.includes('add'), JSON.stringify(worktreeCommands));
+  assert.ok(worktreeCommands.includes('remove'), JSON.stringify(worktreeCommands));
+  assert.equal(new Set(hookPaths).size, hookPaths.length);
+  for (const hookPath of hookPaths) {
+    assert.equal(path.dirname(hookPath), paths.finalizeRoot);
+    assert.match(path.basename(hookPath), /^\.candidate-hooks-/);
+    assert.notEqual(path.resolve(hookPath), path.resolve(paths.legacyHooksRoot));
+    assert.equal(existsSync(hookPath), false);
+  }
+  assert.deepEqual(
+    readdirSync(paths.finalizeRoot).filter((entry) => entry.startsWith('.candidate-hooks-')),
+    [],
+  );
 });
 
 test('result_workspace_release_uses_directory_cleanup', async () => {
