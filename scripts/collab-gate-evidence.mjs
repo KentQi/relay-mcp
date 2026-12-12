@@ -700,7 +700,7 @@ const workflowJobBlock = (workflow, jobName) => {
 };
 
 const isLiteralFalse = (value) => (
-  /^(?:false|'false'|"false")(?:\s+#.*)?$/i.test(value.trim())
+  /^false(?:\s+#.*)?$/i.test(value.trim())
 );
 
 export const evaluateRequiredWorkflowJob = (

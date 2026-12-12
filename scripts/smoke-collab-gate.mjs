@@ -234,6 +234,15 @@ test('gate_required_workflow_job_rejects_continue_on_error', async () => {
   );
   assert.equal(explicitlyBlocking.ok, true, explicitlyBlocking.message);
 
+  const quotedFalse = evaluate(
+    workflow.replace(
+      fullGateRun,
+      `        continue-on-error: "false"\n${fullGateRun}`,
+    ),
+  );
+  assert.equal(quotedFalse.ok, false);
+  assert.equal(quotedFalse.code, 'required_step_continue_on_error');
+
   const fullGateOptional = evaluate(
     workflow.replace(
       fullGateRun,
