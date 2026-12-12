@@ -6370,9 +6370,9 @@ const selfTest = async () => {
         index === 0
           ? {
             ...capability,
-            reasonCode: capability.status === 'ready'
-              ? 'missing_executable'
-              : 'unsupported_platform',
+            reasonCode: capability.reasonCode === 'missing_executable'
+              ? 'unsupported_platform'
+              : 'missing_executable',
           }
           : capability,
       ]),
