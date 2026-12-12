@@ -580,6 +580,9 @@ export const createCliAdapter = (spec) => {
   let capabilityError = capabilityResult.ok ? null : capabilityResult.receipt;
   let currentProfile = { ...(spec.profile || {}) };
   const officialPermissions = new Map();
+  const officialPermissionEvents = new WeakMap();
+  const officialPermissionKey = (runId, officialRequestId) =>
+    JSON.stringify([runId ?? null, officialRequestId]);
 
   const profileStatus = () => currentProfile.status || 'ready';
   const revokeCapability = (reason) => {
@@ -1028,6 +1031,7 @@ export const createCliAdapter = (spec) => {
       );
       const session = {
         adapterId,
+        runId: context.runId || null,
         relaySessionId: normalizedSessionId || null,
         officialSessionSeed: normalizedSessionId || null,
         officialRef: normalizedOfficialRef,
@@ -1359,7 +1363,7 @@ export const createCliAdapter = (spec) => {
             (item) => item.type === 'permission_request' && item.data === request,
           );
           if (event) {
-            officialPermissions.set(request.officialRequestId, {
+            const pending = {
               event,
               turn,
               session,
@@ -1368,7 +1372,12 @@ export const createCliAdapter = (spec) => {
                 request.grantVersion
                 ?? request.grant_version
                 ?? session.grantVersion,
-            });
+            };
+            officialPermissions.set(
+              officialPermissionKey(session.runId, request.officialRequestId),
+              pending,
+            );
+            officialPermissionEvents.set(event, pending);
           }
         }
       }
@@ -1538,8 +1547,8 @@ export const createCliAdapter = (spec) => {
       if (!request.data?.officialRequestId) {
         return unsupported(adapterId, 'respondPermission', 'official permission request id is missing');
       }
-      const pending = officialPermissions.get(request.data.officialRequestId);
-      if (!pending || pending.event !== request) {
+      const pending = officialPermissionEvents.get(request);
+      if (!pending) {
         return failure(
           'invalid_request',
           'unknown_official_request',
@@ -1557,6 +1566,13 @@ export const createCliAdapter = (spec) => {
           'invalid_request',
           'invalid_request',
           'permission response requires turnId, approvalId, actionDigest, grantVersion, and expiresAt',
+        );
+      }
+      if (decision.runId !== undefined && decision.runId !== pending.session.runId) {
+        return failure(
+          'invalid_request',
+          'run_binding_mismatch',
+          'permission response runId does not match the managed session',
         );
       }
       if (
@@ -1674,7 +1690,13 @@ export const createCliAdapter = (spec) => {
         if (event.type !== 'permission_request') continue;
         const nextRequest = event.data;
         const officialRequestId = nextRequest?.officialRequestId;
-        if (!officialRequestId || officialPermissions.has(officialRequestId) || nextRequests.has(officialRequestId)) {
+        if (
+          !officialRequestId
+          || officialPermissions.has(
+            officialPermissionKey(pending.session.runId, officialRequestId),
+          )
+          || nextRequests.has(officialRequestId)
+        ) {
           return failure('effect_unknown', 'effect_unknown', 'permission continuation must use fresh request IDs');
         }
         nextRequests.set(officialRequestId, {
@@ -1688,7 +1710,11 @@ export const createCliAdapter = (spec) => {
         });
       }
       for (const [officialRequestId, nextRequest] of nextRequests) {
-        officialPermissions.set(officialRequestId, nextRequest);
+        officialPermissions.set(
+          officialPermissionKey(pending.session.runId, officialRequestId),
+          nextRequest,
+        );
+        officialPermissionEvents.set(nextRequest.event, nextRequest);
       }
       pending.turn.events.push(...adjusted);
       pending.turn.permissionRequests.push(...continuation.permissionRequests);
