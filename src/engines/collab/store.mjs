@@ -664,7 +664,47 @@ const validateWriterRecord = (record) => (
   && typeof record.registeredAt === 'string'
 );
 
-const classifyDurableRunState = ({ state, runId, root }) => {
+const readRootIdentity = async (root) => {
+  try {
+    const info = await lstat(root, { bigint: true });
+    if (
+      typeof info.dev !== 'bigint'
+      || typeof info.ino !== 'bigint'
+      || typeof info.birthtimeNs !== 'bigint'
+    ) {
+      return null;
+    }
+    return {
+      version: 1,
+      dev: info.dev.toString(),
+      ino: info.ino.toString(),
+      birthtimeNs: info.birthtimeNs.toString(),
+    };
+  } catch {
+    return null;
+  }
+};
+
+const rootIdentityMatches = (recorded, current) => (
+  recorded
+  && current
+  && typeof recorded === 'object'
+  && !Array.isArray(recorded)
+  && recorded.version === 1
+  && typeof recorded.dev === 'string'
+  && typeof recorded.ino === 'string'
+  && typeof recorded.birthtimeNs === 'string'
+  && recorded.dev === current.dev
+  && recorded.ino === current.ino
+  && recorded.birthtimeNs === current.birthtimeNs
+);
+
+const classifyDurableRunState = async ({
+  state,
+  runId,
+  root,
+  currentRootIdentity,
+}) => {
   if (!state || typeof state !== 'object' || Array.isArray(state)) {
     return {
       authority: 'ambiguous',
@@ -726,11 +766,40 @@ const classifyDurableRunState = ({ state, runId, root }) => {
       reason: `committed run identity ${JSON.stringify(run.runId)} does not match ${runId}`,
     };
   }
-  if (run.controlRoot !== root) {
+  if (
+    typeof run.controlRoot !== 'string'
+    || !path.isAbsolute(run.controlRoot)
+  ) {
     return {
       authority: 'ambiguous',
-      reason: 'committed run controlRoot does not match the guarded root',
+      reason: 'committed run controlRoot is missing or invalid',
     };
+  }
+  if (
+    run.rootIdentity != null
+    && !rootIdentityMatches(run.rootIdentity, currentRootIdentity)
+  ) {
+    return {
+      authority: 'ambiguous',
+      reason: 'committed run root identity does not match the guarded root',
+    };
+  }
+  if (run.rootIdentity == null && run.controlRoot !== root) {
+    let storedRootState;
+    try {
+      await lstat(path.resolve(run.controlRoot));
+      storedRootState = 'present';
+    } catch (error) {
+      storedRootState = error?.code === 'ENOENT' ? 'missing' : 'unknown';
+    }
+    if (storedRootState !== 'missing') {
+      return {
+        authority: 'ambiguous',
+        reason: storedRootState === 'present'
+          ? 'identity-less run controlRoot differs and still exists'
+          : 'identity-less run controlRoot absence could not be verified',
+      };
+    }
   }
   if (!['result', 'worktree'].includes(run.mode)) {
     return {
@@ -753,6 +822,7 @@ const classifyDurableRunState = ({ state, runId, root }) => {
   return {
     authority: run.mode,
     task: run.task || null,
+    status: run.status,
   };
 };
 
@@ -931,9 +1001,52 @@ const readCommittedRun = async (controlRoot, runId, {
   };
 };
 
+const readRepairableInitialization = async (root, runId) => {
+  const ledgerPath = path.join(root, COLLAB_REL, runId, 'ledger.log');
+  const { bytes } = await readStableRunFile(ledgerPath, {
+    label: 'collaboration ledger without its boundary',
+    maxBytes: MAX_REPLAY_BYTES,
+    missingCode: 'run_not_initialized',
+    missingMessage: `collaboration run ${runId} is not initialized`,
+  });
+  if (bytes.length === 0) {
+    fail('committed_history_corrupt', 'collaboration ledger without its boundary is empty');
+  }
+  const lines = bytes.toString('utf8').split('\n');
+  if (lines.length !== 2 || lines[1] !== '') {
+    fail(
+      'committed_history_corrupt',
+      'a ledger without its boundary must contain exactly one complete initialization record',
+    );
+  }
+  let record;
+  try {
+    record = JSON.parse(lines[0]);
+  } catch (error) {
+    fail('committed_history_corrupt', `initialization record is invalid JSON: ${error?.message || String(error)}`);
+  }
+  if (
+    !record
+    || record.version !== RECORD_VERSION
+    || record.runId !== runId
+    || record.seq !== 1
+    || record.kind !== 'run_initialized'
+    || record.prevDigest !== ''
+    || recordDigest(record) !== record.digest
+  ) {
+    fail('committed_history_corrupt', 'initialization record failed its identity or digest check');
+  }
+  const reduced = reduceRecords([record]);
+  return {
+    state: reduced.state,
+    initializationOffset: bytes.length,
+  };
+};
+
 const findDurableRunEvidence = async (root) => {
   const collabDir = path.join(root, COLLAB_REL);
   const entries = await readdir(collabDir, { withFileTypes: true });
+  const currentRootIdentity = await readRootIdentity(root);
   const evidence = [];
   for (const entry of entries) {
     if (
@@ -1015,16 +1128,24 @@ const findDurableRunEvidence = async (root) => {
         : null,
     };
     try {
-      const recovered = await readCommittedRun(root, entry.name, {
-        truncateUncommitted: false,
-      });
+      const recovered = ledgerInfo?.isFile()
+        && ledgerInfo.size > 0
+        && !boundaryInfo
+        ? await readRepairableInitialization(root, entry.name)
+        : await readCommittedRun(root, entry.name, {
+            truncateUncommitted: false,
+          });
       evidence.push({
         runId: entry.name,
-        ...classifyDurableRunState({
+        ...await classifyDurableRunState({
           state: recovered.state,
           runId: entry.name,
           root,
+          currentRootIdentity,
         }),
+        ...(recovered.initializationOffset
+          ? { initializationOffset: recovered.initializationOffset }
+          : {}),
         ...fileEvidence,
       });
     } catch (error) {
@@ -1067,6 +1188,7 @@ const findDurableRunViolation = (evidence, bindings) => {
   }
   if (evidence.authority === 'worktree') {
     if (records.length === 0) {
+      if (evidence.status === 'preparing') return null;
       return {
         allowed: false,
         code: 'binding_store_missing_durable_run',
@@ -1958,16 +2080,26 @@ export class CollabStore {
 
   async initializeRun(runId, state) {
     const id = ensureRunId(runId);
-    const dir = await this.runDir(id);
+    const root = await canonicalRoot(this.controlRoot);
+    const dir = path.join(root, COLLAB_REL, id);
+    const persistedState = clone(state);
+    if (
+      persistedState?.run
+      && typeof persistedState.run === 'object'
+      && !Array.isArray(persistedState.run)
+      && !Object.hasOwn(persistedState.run, 'rootIdentity')
+    ) {
+      persistedState.run.rootIdentity = await readRootIdentity(root);
+    }
     await assertNoSymlinkComponents(
-      await canonicalRoot(this.controlRoot),
+      root,
       COLLAB_REL,
       'collaboration record directory',
     );
-    await ensurePrivateDirectory(path.join(await canonicalRoot(this.controlRoot), COLLAB_REL), 'collaboration record directory');
+    await ensurePrivateDirectory(path.join(root, COLLAB_REL), 'collaboration record directory');
     await ensurePrivateDirectory(dir, `collaboration run ${id}`);
 
-    return withRunLock(await canonicalRoot(this.controlRoot), id, async () => {
+    return withRunLock(root, id, async () => {
       const ledger = path.join(dir, 'ledger.log');
       const boundary = path.join(dir, 'boundary.json');
       let ledgerInfo = null;
@@ -2065,7 +2197,7 @@ export class CollabStore {
         at: nowIso(),
         kind: 'run_initialized',
         data: {
-          state: clone(state),
+          state: clone(persistedState),
           event: { type: 'run_initialized' },
         },
         prevDigest: '',
@@ -2105,7 +2237,7 @@ export class CollabStore {
         headDigest: record.digest,
       }));
       return {
-        state: clone(state),
+        state: clone(persistedState),
         boundary: await parseBoundary(boundary, id),
         events: [{ seq: 1, at: record.at, type: 'run_initialized' }],
         uncommittedTailBytes: 0,
