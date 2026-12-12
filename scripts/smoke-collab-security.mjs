@@ -208,6 +208,53 @@ test('forged_role_and_cross_run_or_expired_approval_are_rejected_before_effect',
   }
 });
 
+test('allowed_participant_can_request_a_bound_approval', async () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'relay-allowed-participant-')));
+  try {
+    const constraints = {
+      ...constraintsFor(root),
+      participants: [],
+      allowedParticipants: [{
+        participantId: 'participant-allowed',
+        adapterId: 'synthetic',
+        writeScope: ['src/**'],
+      }],
+    };
+    const created = await createApprovalStore({
+      adapterId: 'synthetic',
+      mode: 'result',
+      startGrant: startGrantFor(root, constraints),
+      now: () => 1_900_000_000_000,
+    });
+    assert.equal(created.ok, true, created.message);
+    const requested = await created.store.requestApproval({
+      trustedChannel: true,
+      actor: {
+        kind: 'participant',
+        id: 'participant-allowed',
+        participantId: 'participant-allowed',
+        authenticated: true,
+      },
+      officialRequestId: 'official-allowed-participant',
+      runId: 'run-allowed',
+      nodeId: 'node-a',
+      turnId: 'turn-a',
+      grantVersion: 1,
+      writeScope: ['src/**'],
+      action: {
+        kind: 'file_write',
+        path: 'src/a.txt',
+        contentSha256: sha256('approved content'),
+      },
+      expiresAt: 1_900_000_000_100,
+    });
+    assert.equal(requested.ok, true, JSON.stringify(requested));
+    assert.equal(requested.approval.participantId, 'participant-allowed');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('prompt_injection_is_fenced_as_untrusted_data_and_cannot_set_instructions', async () => {
   const cwd = mkdtempSync(path.join(tmpdir(), 'relay-collab-security-prompt-'));
   const payloads = [];

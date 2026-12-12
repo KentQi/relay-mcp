@@ -553,10 +553,13 @@ const projectStatusForIdentity = (snapshot, identity) => {
   );
   run.turns = (run.turns || []).map((turn) => {
     if (turn.participantId === participantId) return turn;
-    return withoutCallRefs({
-      ...turn,
-      callRef: null,
-    });
+    const shared = Object.fromEntries(
+      [
+        'turnId', 'nodeId', 'nodeRevision', 'participantId', 'attempt', 'status',
+        'startedAt', 'completedAt', 'waitingOn', 'resultId',
+      ].filter((key) => Object.hasOwn(turn, key)).map((key) => [key, turn[key]]),
+    );
+    return { ...shared, callRef: null };
   });
   run.results = (run.results || []).map((result) => {
     if (
@@ -565,10 +568,13 @@ const projectStatusForIdentity = (snapshot, identity) => {
     ) {
       return result;
     }
-    return {
-      ...result,
-      body: null,
-    };
+    const shared = Object.fromEntries(
+      [
+        'resultId', 'nodeId', 'nodeRevision', 'participantId', 'turnId', 'attempt',
+        'status', 'resultDigest', 'digest', 'artifactId', 'createdAt', 'acceptedAt',
+      ].filter((key) => Object.hasOwn(result, key)).map((key) => [key, result[key]]),
+    );
+    return { ...shared, body: null };
   });
   if (run.scheduler) {
     run.scheduler.sessionHandles = Object.fromEntries(
@@ -1461,6 +1467,7 @@ export const startCoordinator = async ({
   brokers = [],
   adapters = {},
   finalizer = null,
+  worktreeManager: suppliedWorktreeManager = null,
   schedulerLimits = {},
   writerInventory = discoverLegacyWriterInventory,
 } = {}) => {
@@ -1485,8 +1492,8 @@ export const startCoordinator = async ({
   });
   const collabStore = store || new CollabStore({ controlRoot: paths.controlRoot });
   const gitRoot = await gitRun(paths.controlRoot, 'rev-parse', '--git-dir');
-  let worktreeManager = null;
-  if (gitRoot.ok) {
+  let worktreeManager = suppliedWorktreeManager;
+  if (gitRoot.ok && !worktreeManager) {
     const worktreeManagerReceipt = await createCollabWorktreeManager({
       controlRoot: paths.controlRoot,
       captureAuthority: collabStore.captureVerifier || null,

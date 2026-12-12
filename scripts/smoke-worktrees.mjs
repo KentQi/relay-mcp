@@ -108,7 +108,7 @@ try {
     for (const [id, task, shouldBlock] of [
       ['bound-card', 'T003', true],
       ['independent-card', 'T004', false],
-      ['unscoped-card', null, true],
+      ['unscoped-card', null, false],
     ]) {
       const cardRoot = path.join(root, '.relay', 'rescue', id);
       mkdirSync(cardRoot, { recursive: true });

@@ -5,7 +5,7 @@ import {
   validateCollabExecutionFenceHandle,
   validateCollabExecutionFenceObservation,
 } from './execution-fence.mjs';
-import { createApprovalStore } from './permissions.mjs';
+import { createApprovalStore, validateExecutionAction } from './permissions.mjs';
 
 const clone = (value) => structuredClone(value);
 
@@ -846,10 +846,22 @@ export class CollabRuntime {
         : normalized;
     }
     if (receipt.status === 'permission_required') {
-      for (const request of receipt.permissionRequests || []) {
+      const flattenedRequests = [];
+      for (const rawRequest of receipt.permissionRequests || []) {
+        const request = rawRequest?.officialRequestId ? rawRequest : rawRequest?.data;
         if (!request?.officialRequestId) continue;
+        if (!request.action) {
+          return failure(
+            'invalid_request',
+            'invalid_adapter_receipt',
+            'permission request is missing its normalized action',
+          );
+        }
         const event = receipt.turn?.events?.find(
-          (item) => item.type === 'permission_request' && item.data === request,
+          (item) => item.type === 'permission_request'
+            && (item.data === request
+              || item.data === rawRequest
+              || item.data?.officialRequestId === request.officialRequestId),
         ) || null;
         this.pendingPermissions.set(
           `${input.runId}\0${request.officialRequestId}`,
@@ -866,13 +878,14 @@ export class CollabRuntime {
             request: sanitize(request),
           },
         );
+        flattenedRequests.push(request);
       }
       return {
         kind: 'permission_required',
         ok: true,
         status: receipt.status,
         callRef: receipt.turn?.callRef || receipt.callRef || null,
-        permissionRequests: sanitize(receipt.permissionRequests || []),
+        permissionRequests: sanitize(flattenedRequests),
         evidence: sanitize(receipt),
       };
     }
@@ -1057,6 +1070,13 @@ export class CollabRuntime {
         'approval_mismatch',
         'approval no longer matches the official request, user, turn, action, grant, or TTL',
       );
+    }
+    if (decision === 'allow') {
+      const policyCheck = validateExecutionAction(
+        pendingApproval.adapterId,
+        pendingApproval.action,
+      );
+      if (!policyCheck.ok) return normalizedFailure(policyCheck, 'respondPermission');
     }
     const authorized = await storeReceipt.store.authorizeApproval({
       trustedChannel: true,
