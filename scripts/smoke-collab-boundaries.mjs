@@ -936,6 +936,7 @@ test('_approval_cannot_outlive_start_grant_or_use_wildcard_write_target', async 
 test('p0_profile_limits_fail_closed_until_official_transport_is_verified', async () => {
   assert.equal(executionPolicyForProfile('kimi-code').available, false);
   assert.equal(executionPolicyForProfile('claude-code').available, false);
+  assert.equal(executionPolicyForProfile('claude-code-permission-host').available, false);
   assert.equal(executionPolicyForProfile('codex').available, false);
   assert.equal(executionPolicyForProfile('codex').fileWrite, false);
 
