@@ -1234,7 +1234,7 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
         await mkdir(workspacePath, { recursive: true });
         const tempRoot = path.join(workspacePath, '.tmp');
         await mkdir(tempRoot, { recursive: true });
-        const executionFence = {
+        const fenceRecord = {
           version: 1,
           verified: true,
           backend: 'sandbox-exec',
@@ -1245,6 +1245,15 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
           grantVersion: request.grantVersion,
           network: false,
           networkPolicy: 'denied',
+        };
+        const executionFence = {
+          ...fenceRecord,
+          wrapInvocation({ binary, args }) {
+            return { binary, args: [...args], argv: [binary, ...args] };
+          },
+          toRecord() {
+            return structuredClone(fenceRecord);
+          },
         };
         return {
           ok: true,
