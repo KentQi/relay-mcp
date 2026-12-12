@@ -257,6 +257,7 @@ export class CollabRuntime {
     this.approvalStores = new Map();
     this.pendingPermissions = new Map();
     this.liveSessions = new Map();
+    this.liveSessionFenceBindings = new Map();
     this.liveTurns = new Map();
     this.factoryFenceIdentities = new WeakMap();
     this.trustedStates = new Map();
@@ -483,17 +484,23 @@ export class CollabRuntime {
     return session ? sanitize(session) : null;
   }
 
-  rememberLiveSession(runId, participantId, session) {
+  rememberLiveSession(runId, participantId, session, context = null) {
     if (runId && participantId && session) {
-      this.liveSessions.set(`${runId}\0${participantId}`, session);
+      const key = `${runId}\0${participantId}`;
+      this.liveSessions.set(key, session);
+      if (context?.executionFence) {
+        this.liveSessionFenceBindings.set(key, Object.freeze({
+          executionFence: context.executionFence,
+          workspaceRoot: context.cwd ?? context.executionFence.workspaceRoot,
+          writeScope: [...(context.writeScope || [])],
+          userId: context.userId,
+          grantVersion: context.grantVersion,
+        }));
+      } else {
+        this.liveSessionFenceBindings.delete(key);
+      }
     }
     return session;
-  }
-
-  withLiveFence(session, executionFence) {
-    return session && executionFence
-      ? { ...session, executionFence }
-      : session;
   }
 
   rememberLiveTurn(runId, participantId, turn) {
@@ -626,9 +633,13 @@ export class CollabRuntime {
           executionFence: context.executionFence,
         });
         if (bound.ok) {
-          const session = this.withLiveFence(bound.session, context.executionFence);
-          this.rememberLiveSession(context.runId, context.participantId, session);
-          return { ...bound, session };
+          this.rememberLiveSession(
+            context.runId,
+            context.participantId,
+            bound.session,
+            context,
+          );
+          return bound;
         }
         return bound;
       }
@@ -644,9 +655,13 @@ export class CollabRuntime {
         executionFence: context.executionFence,
       });
       if (bound.ok) {
-        const session = this.withLiveFence(bound.session, context.executionFence);
-        this.rememberLiveSession(context.runId, context.participantId, session);
-        return { ...bound, session };
+        this.rememberLiveSession(
+          context.runId,
+          context.participantId,
+          bound.session,
+          context,
+        );
+        return bound;
       }
       return bound;
     } catch (error) {
@@ -683,8 +698,14 @@ export class CollabRuntime {
         : sessionRecord.executionFence || null,
     };
     if (typeof adapter?.resumeSession !== 'function') {
+      const liveSession = this.rememberLiveSession(
+        context.runId,
+        context.participantId,
+        session,
+        context,
+      );
       return success('native', {
-        session: this.withLiveFence(session, context.executionFence),
+        session: liveSession,
         mode: 'resume-handle',
       });
     }
@@ -707,10 +728,16 @@ export class CollabRuntime {
           workspace: { path: context.cwd },
           executionFence: context.executionFence,
         });
-        const liveSession = this.withLiveFence(bound.session, context.executionFence);
-        if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, liveSession);
+        if (bound.ok) {
+          this.rememberLiveSession(
+            context.runId,
+            context.participantId,
+            bound.session,
+            context,
+          );
+        }
         return bound.ok
-          ? success('native', { session: liveSession, mode: 'resume-handle' })
+          ? success('native', { session: bound.session, mode: 'resume-handle' })
           : bound;
       }
       if (receipt.ok !== true) {
@@ -737,10 +764,16 @@ export class CollabRuntime {
         workspace: { path: context.cwd },
         executionFence: context.executionFence,
       });
-      const liveSession = this.withLiveFence(bound.session, context.executionFence);
-      if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, liveSession);
+      if (bound.ok) {
+        this.rememberLiveSession(
+          context.runId,
+          context.participantId,
+          bound.session,
+          context,
+        );
+      }
       return bound.ok
-        ? success('native', { session: liveSession, mode: receipt.mode || 'native' })
+        ? success('native', { session: bound.session, mode: receipt.mode || 'native' })
         : bound;
     } catch (error) {
       if (['native_resume_unavailable', 'capability_unsupported'].includes(error?.code)) {
@@ -765,6 +798,41 @@ export class CollabRuntime {
     if (typeof adapter?.startTurn !== 'function') {
       return failure('capability_unavailable', 'capability_unavailable', 'adapter does not implement startTurn');
     }
+    const liveFenceBinding = this.liveSessionFenceBindings.get(
+      `${input.runId}\0${input.participantId}`,
+    );
+    if (liveFenceBinding) {
+      const factoryIdentity = this.factoryFenceIdentities.get(
+        liveFenceBinding.executionFence,
+      );
+      const fenceCheck = await validateCollabExecutionFenceHandle(
+        liveFenceBinding.executionFence,
+        {
+          workspaceRoot: liveFenceBinding.workspaceRoot,
+          writeScope: liveFenceBinding.writeScope,
+          userId: liveFenceBinding.userId,
+          grantVersion: liveFenceBinding.grantVersion,
+          factoryVerified: factoryIdentity !== undefined,
+          trustedIdentity: factoryIdentity,
+        },
+      );
+      if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'startTurn');
+    }
+    const hadSessionFence = Object.hasOwn(session || {}, 'executionFence');
+    const previousSessionFence = session?.executionFence;
+    let attachedLiveFence = false;
+    if (liveFenceBinding && session && typeof session === 'object') {
+      try {
+        session.executionFence = liveFenceBinding.executionFence;
+        attachedLiveFence = true;
+      } catch {
+        return failure(
+          'invalid_request',
+          'session_fence_mismatch',
+          'managed session cannot accept the live execution fence',
+        );
+      }
+    }
     let receipt;
     try {
       const adapterInput = artifactInput ? {
@@ -783,6 +851,14 @@ export class CollabRuntime {
         evidence: error?.evidence || null,
         sideEffect: error?.sideEffect || 'unknown',
       };
+    } finally {
+      if (attachedLiveFence) {
+        if (hadSessionFence) {
+          session.executionFence = previousSessionFence;
+        } else {
+          delete session.executionFence;
+        }
+      }
     }
     const adapterTurn = receiptLike(receipt)
       ? (receipt.turn || receipt.details?.turn || null)
@@ -931,6 +1007,25 @@ export class CollabRuntime {
       code: outcome === 'fail' ? (payload.code || 'turn_failed') : null,
       message: outcome === 'fail' ? (payload.message || 'adapter reported failure') : null,
     };
+  }
+
+  async readEvents(adapter, turn, cursor = 0) {
+    if (typeof adapter?.readEvents !== 'function') {
+      return failure(
+        'capability_unavailable',
+        'capability_unavailable',
+        'adapter does not implement readEvents',
+      );
+    }
+    try {
+      return await adapter.readEvents(turn, cursor);
+    } catch (error) {
+      return failure(
+        'error',
+        error?.code || 'adapter_error',
+        error?.message || String(error),
+      );
+    }
   }
 
   async createPermissionApprovals({

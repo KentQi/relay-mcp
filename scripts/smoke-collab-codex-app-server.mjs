@@ -15,6 +15,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
 import { createAdapterRegistry } from '../src/engines/collab/adapters/registry.mjs';
+import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
 
 const loadAdapterModule = async () => {
   try {
@@ -767,6 +768,195 @@ test('probe_open_turns_and_native_resume_use_exact_profile_without_sandbox_polic
     true,
   );
   assert.equal(log.some((entry) => entry.kind === 'unsafe_config'), false);
+});
+
+test('runtime_open_preserves_codex_session_identity_for_turn_and_events', async (t) => {
+  const fixture = makeAppServerFixture(t);
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+  let adapterSession = null;
+  const runtimeAdapter = {
+    ...adapter,
+    async openSession(context) {
+      const receipt = await adapter.openSession(context);
+      adapterSession = receipt.session || null;
+      return receipt;
+    },
+  };
+
+  const tempRoot = path.join(fixture.directory, 'runtime-fence-tmp');
+  mkdirSync(tempRoot);
+  const record = {
+    version: 1,
+    verified: true,
+    backend: 'sandbox-exec',
+    workspaceRoot: fixture.workspace,
+    writeScope: [],
+    tempRoot,
+    userId: 'user-1',
+    grantVersion: 1,
+    denyReadRoots: [],
+    readMode: 'workspace',
+    readPaths: [],
+    network: false,
+    networkPolicy: 'denied',
+  };
+  const executionFence = {
+    ...record,
+    wrapInvocation({ binary, args }) {
+      return {
+        binary,
+        args: [...args],
+        argv: [binary, ...args],
+      };
+    },
+    toRecord() {
+      return structuredClone(record);
+    },
+  };
+  const runId = 'run-codex-runtime-identity';
+  const runtime = new CollabRuntime({
+    worktreeManager: {
+      async createResultWorkspace() {
+        return {
+          ok: true,
+          status: 'ready',
+          workspace: {
+            path: fixture.workspace,
+            writeScope: [],
+            executionFence,
+          },
+        };
+      },
+    },
+  });
+  const prepared = await runtime.prepareWorkspace({
+    run: {
+      runId,
+      controlRoot: fixture.directory,
+      mode: 'result',
+      userId: 'user-1',
+    },
+    node: {
+      nodeId: 'node-codex',
+      writeScope: [],
+    },
+    participant: {
+      adapterId: 'codex',
+    },
+    turn: {
+      turnId: 'turn-codex-runtime-identity',
+    },
+  });
+  assert.equal(prepared.ok, true, JSON.stringify(prepared));
+
+  const opened = await runtime.openSession(runtimeAdapter, {
+    runId,
+    participantId: 'participant-1',
+    role: 'backend',
+    cwd: fixture.workspace,
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+    userId: 'user-1',
+    grantVersion: 1,
+    executionFence: prepared.executionFence,
+    sessionId: 'session-codex-runtime-identity',
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(opened.session, adapterSession);
+  t.after(() => (
+    adapterSession
+      ? adapter.closeSession(adapterSession).catch(() => null)
+      : null
+  ));
+
+  const started = await runtime.startTurn(runtimeAdapter, opened.session, {
+    ...inputFor('turn-codex-runtime-identity'),
+    runId,
+    participantId: 'participant-1',
+    node: { nodeId: 'node-codex' },
+    turn: { attempt: 1 },
+  });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  assert.equal(started.status, 'completed');
+  assert.equal(started.outcome, 'propose');
+  assert.equal(
+    started.evidence.turn.result.text,
+    '{"outcome":"propose","turn":1}',
+  );
+
+  const replayed = await runtime.readEvents(runtimeAdapter, started.evidence.turn, 0);
+  assert.equal(replayed.ok, true, JSON.stringify(replayed));
+  assert.equal(
+    replayed.events.some((event) =>
+      event.type === 'result'
+      && event.data?.text === '{"outcome":"propose","turn":1}'),
+    true,
+  );
+});
+
+test('codex_start_turn_validates_the_serialized_fence_record_not_live_fields', async (t) => {
+  const fixture = makeAppServerFixture(t);
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+
+  const tempRoot = path.join(fixture.directory, 'digest-fence-tmp');
+  mkdirSync(tempRoot);
+  const record = {
+    version: 1,
+    verified: true,
+    backend: 'sandbox-exec',
+    workspaceRoot: fixture.workspace,
+    writeScope: ['src/**'],
+    tempRoot,
+    userId: 'user-1',
+    grantVersion: 7,
+    denyReadRoots: [],
+    readMode: 'workspace',
+    readPaths: [],
+    network: false,
+    networkPolicy: 'denied',
+  };
+  const liveFence = {
+    ...record,
+    profile: '(version 1)',
+    wrapInvocation({ binary, args }) {
+      return {
+        binary,
+        args: [...args],
+        argv: [binary, ...args],
+      };
+    },
+    toRecord() {
+      return structuredClone(record);
+    },
+  };
+  const opened = await adapter.openSession({
+    sessionId: 'session-codex-live-fence-digest',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 7,
+    executionFence: liveFence,
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  t.after(() => adapter.closeSession(opened.session).catch(() => null));
+
+  opened.session.executionFence = liveFence;
+  const started = await adapter.startTurn(
+    opened.session,
+    inputFor('turn-codex-live-fence-digest'),
+  );
+  assert.equal(started.ok, true, JSON.stringify(started));
+  assert.equal(started.status, 'completed');
+  assert.equal(started.result.text, '{"outcome":"propose","turn":1}');
 });
 
 test('turn_failures_and_success_without_current_agent_message_are_not_completed', async (t) => {

@@ -620,9 +620,17 @@ export const createCodexAppServerAdapter = (options = {}) => {
         'managed session execution fence binding is unavailable',
       );
     }
-    const fenceRoot = await realpath(session.executionFence.workspaceRoot).catch(() => null);
+    const fence = executionFenceRecord(session.executionFence);
+    if (!fence) {
+      return failure(
+        'capability_unavailable',
+        'execution_fence_mismatch',
+        'managed session execution fence record is unavailable',
+      );
+    }
+    const fenceRoot = await realpath(fence.workspaceRoot).catch(() => null);
     if (
-      session.executionFence.backend !== binding.backend
+      fence.backend !== binding.backend
       || fenceRoot !== binding.workspaceRoot
       || fenceRoot !== session.cwd
     ) {
@@ -633,7 +641,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
       );
     }
     if (
-      collabConstraintsDigest(session.executionFence.writeScope)
+      collabConstraintsDigest(fence.writeScope)
       !== binding.writeScopeDigest
       || collabConstraintsDigest(session.writeScope)
       !== binding.writeScopeDigest
@@ -645,7 +653,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
       );
     }
     if (
-      session.executionFence.userId !== binding.userId
+      fence.userId !== binding.userId
       || session.userId !== binding.userId
     ) {
       return failure(
@@ -655,7 +663,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
       );
     }
     if (
-      session.executionFence.grantVersion !== binding.grantVersion
+      fence.grantVersion !== binding.grantVersion
       || session.grantVersion !== binding.grantVersion
     ) {
       return failure(
@@ -664,7 +672,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
         'execution fence grantVersion changed after openSession',
       );
     }
-    if (binding.digest !== collabConstraintsDigest(session.executionFence)) {
+    if (binding.digest !== collabConstraintsDigest(fence)) {
       return failure(
         'capability_unavailable',
         'execution_fence_mismatch',

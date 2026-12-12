@@ -1568,6 +1568,8 @@ export const createKimiAcpAdapter = (options = {}) => {
           { session },
         );
       }
+      const previousSession = sessions.get(session.officialSessionId) || null;
+      sessions.set(session.officialSessionId, session);
       try {
         const initializedResponse = await ensureInitialized();
         const rpc = await ensureTransport();
@@ -1622,6 +1624,11 @@ export const createKimiAcpAdapter = (options = {}) => {
           session,
         });
       } catch (error) {
+        if (previousSession) {
+          sessions.set(session.officialSessionId, previousSession);
+        } else {
+          sessions.delete(session.officialSessionId);
+        }
         session.replayMode = null;
         session.historyReplay = [];
         if (errorCode(error) === -32601) {
@@ -1694,6 +1701,7 @@ export const createKimiAcpAdapter = (options = {}) => {
           session,
         };
       }
+      sessions.set(session.officialSessionId, session);
       try {
         const rpc = await ensureTransport();
         const promptText = buildTurnPrompt(input, session);
