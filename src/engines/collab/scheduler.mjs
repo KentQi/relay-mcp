@@ -1106,11 +1106,18 @@ export class CollabScheduler {
     );
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const normalized = validated.details.request;
-    const replay = await this.store.readReceipt(
-      request.runId,
-      validated.details.idempotencyKey,
-    );
-    if (replay) return clone(replay);
+    const authorizationDigest = requestDigest(normalized);
+    const replay = recovered.receipts.get(validated.details.idempotencyKey);
+    if (replay) {
+      return replay.requestDigest === authorizationDigest
+        ? clone(replay.receipt)
+        : rejected(
+          'authorize',
+          'idempotency_conflict',
+          'authorization request ID was already used for a different decision or approval',
+          normalized.requestId,
+        );
+    }
     const pendingApproval = recovered.state.run.pendingApprovals?.[normalized.approvalId];
     if (!pendingApproval) {
       return rejected(
@@ -1131,7 +1138,6 @@ export class CollabScheduler {
         normalized.requestId,
       );
     }
-    const authorizationDigest = requestDigest(normalized);
     const prepared = await this.store.transact(
       request.runId,
       {
@@ -1489,6 +1495,21 @@ export class CollabScheduler {
       continuationTurn?.purpose === 'initiator'
       || continuationNode?.nodeId === continuationRun.managedInitiator?.node?.nodeId
     );
+    const nextPermission = authorized.status === 'permission_required';
+    const continuationParticipant = nextPermission && continuationNode
+      ? participantOf(continuationRun, continuationNode.participantId)
+      : null;
+    const nextApprovals = nextPermission && continuationParticipant
+      ? await this.runtime.createPermissionApprovals({
+        run: continuationRun,
+        node: continuationNode,
+        turn: continuationTurn,
+        participant: continuationParticipant,
+        session: authorized.session,
+        executionFence: continuationTurn.executionFence || null,
+        permissionRequests: authorized.permissionRequests,
+      })
+      : null;
     if (
       authorized.outcome === 'propose'
       && (
@@ -1600,6 +1621,11 @@ export class CollabScheduler {
         if (
           !turn
           || !node
+          || currentPending.turnId !== intent.turnId
+          || currentPending.nodeId !== intent.nodeId
+          || currentPending.actionDigest !== intent.actionDigest
+          || currentPending.grantVersion !== intent.grantVersion
+          || node.nodeRevision !== intent.nodeRevision
           || turn.status !== 'permission_required'
           || turn.nodeRevision !== currentPending.nodeRevision
           || node.nodeRevision !== currentPending.nodeRevision
@@ -1609,11 +1635,23 @@ export class CollabScheduler {
             'permission approval no longer matches the current turn, node, or grant after the provider effect',
           );
         }
+        if (nextPermission && (
+          !nextApprovals?.ok
+          || nextApprovals.approvals.length === 0
+          || nextApprovals.approvals.some((approval) =>
+            run.pendingApprovals[approval.approvalId]
+            || approval.nodeRevision !== node.nodeRevision
+            || approval.grantVersion !== currentPending.grantVersion
+          )
+        )) {
+          return fenceAfterProvider(
+            nextApprovals?.message || 'the next permission request could not be bound to the current turn',
+          );
+        }
         intent.status = 'completed';
         intent.completedAt = new Date(this.now()).toISOString();
         intent.termination = clone(authorized.termination || null);
         intent.permissionDenials = clone(authorized.permissionDenials || []);
-        releaseTurnSlot(run, turn);
         currentPending.status = 'consumed';
         currentPending.authorizationStatus = 'completed';
         currentPending.usedAt = new Date(this.now()).toISOString();
@@ -1640,6 +1678,34 @@ export class CollabScheduler {
         turn.permissionEvidence = clone(authorized.evidence || null);
         turn.permissionTermination = clone(authorized.termination || null);
         scheduler.blocked = null;
+        if (nextPermission) {
+          const approvalIds = nextApprovals.approvals.map((approval) => approval.approvalId);
+          const recorded = this.#recordPermissionRequired(state, {
+            turn,
+            node,
+            sessionKey: turn.sessionHandleKey || turn.sessionKey,
+          }, {
+            adapterResult: {
+              status: 'permission_required',
+              permissionRequests: authorized.permissionRequests,
+              evidence: authorized.evidence,
+              callRef: turn.adapterCallRef || null,
+            },
+            approvalReceipt: nextApprovals,
+            session: authorized.session,
+          });
+          return {
+            ...recorded,
+            receipt: completed('authorize', normalized.requestId, {
+              approvalId: normalized.approvalId,
+              decision: normalized.decision,
+              turnId: turn.turnId,
+              permissionRequired: true,
+              approvalIds,
+            }),
+          };
+        }
+        releaseTurnSlot(run, turn);
         if (normalized.decision === 'deny' || authorized.outcome === 'fail') {
           turn.status = 'denied';
           node.status = 'failed';
@@ -3434,7 +3500,13 @@ export class CollabScheduler {
     }
   }
 
-  async #persistPermissionRequired(runId, prepared, {
+  async #persistPermissionRequired(runId, prepared, outcome) {
+    await this.store.transact(runId, {}, (state) =>
+      this.#recordPermissionRequired(state, prepared, outcome)
+    );
+  }
+
+  #recordPermissionRequired(state, prepared, {
     adapterResult,
     approvalReceipt,
     session,
@@ -3447,76 +3519,67 @@ export class CollabScheduler {
           code: approvalReceipt?.code || 'permission_binding_unavailable',
           message: approvalReceipt?.message || 'permission binding is unavailable',
         };
-    await this.store.transact(runId, {}, (state) => {
-      const run = state.run;
-      const scheduler = ensureSchedulerState(run);
-      const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
-      const node = nodeOf(run, prepared.node.nodeId);
-      if (scheduler.sessionHandles[prepared.sessionKey] && session) {
-        scheduler.sessionHandles[prepared.sessionKey] = clone(
-          this.runtime.sessionRecord(session),
-        );
-      }
-      if (turn) {
-        releaseTurnSlot(run, turn);
-        turn.status = 'permission_required';
-        turn.permissionStatus = approvals.length > 0 ? 'pending' : 'unverifiable';
-        turn.permissionRequests = clone(adapterResult.permissionRequests || []);
-        turn.permissionError = permissionError ? clone(permissionError) : null;
-        turn.adapterStatus = adapterResult.status || null;
-        turn.adapterCallRef = adapterResult.callRef || null;
-        turn.adapterEvidence = clone(adapterResult.evidence || null);
-        Object.assign(turn, clone(sessionFacts || {}));
-      }
-      if (node) {
-        node.status = 'permission_required';
-        node.wait = {
-          turnId: prepared.turn.turnId,
-          attempt: prepared.turn.attempt,
-          waitingOn: ['user'],
-          since: new Date(this.now()).toISOString(),
-        };
-      }
-      if (approvals.length > 0) {
-        run.pendingApprovals = {
-          ...(run.pendingApprovals || {}),
-          ...Object.fromEntries(
-            approvals.map((approval) => [approval.approvalId, clone(approval)]),
-          ),
-        };
-      }
-      const blocked = setBlocked(
-        run,
-        approvalReceipt?.ok ? 'permission_required' : 'permission_binding_unavailable',
-        approvalReceipt?.ok
-          ? `node ${prepared.node.nodeId} is waiting for exact user approval`
-          : permissionError.message,
-        {
-          approvalIds: approvals.map((approval) => approval.approvalId),
-          continueCondition: approvalReceipt?.ok
-            ? 'authorize the exact official request before the provider can continue'
-            : 'restore trusted durable startGrant/userId and a verifiable provider permission transport',
-          now: this.now(),
-        },
+    const run = state.run;
+    const scheduler = ensureSchedulerState(run);
+    const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
+    const node = nodeOf(run, prepared.node.nodeId);
+    if (scheduler.sessionHandles[prepared.sessionKey] && session) {
+      scheduler.sessionHandles[prepared.sessionKey] = clone(
+        this.runtime.sessionRecord(session),
       );
-      scheduler.blocked = clone(blocked);
-      return {
-        state,
-        events: [{
-          type: 'permission_required',
-          turnId: prepared.turn.turnId,
-          approvalIds: approvals.map((approval) => approval.approvalId),
-          code: blocked.code,
-        }],
+    }
+    if (turn) {
+      releaseTurnSlot(run, turn);
+      turn.status = 'permission_required';
+      turn.permissionStatus = approvals.length > 0 ? 'pending' : 'unverifiable';
+      turn.permissionRequests = clone(adapterResult.permissionRequests || []);
+      turn.permissionError = permissionError ? clone(permissionError) : null;
+      turn.adapterStatus = adapterResult.status || null;
+      turn.adapterCallRef = adapterResult.callRef || null;
+      turn.adapterEvidence = clone(adapterResult.evidence || null);
+      Object.assign(turn, clone(sessionFacts || {}));
+    }
+    if (node) {
+      node.status = 'permission_required';
+      node.wait = {
+        turnId: prepared.turn.turnId,
+        attempt: prepared.turn.attempt,
+        waitingOn: ['user'],
+        since: new Date(this.now()).toISOString(),
       };
-    });
-    return blockedResult({
-      code: approvalReceipt?.ok ? 'permission_required' : 'permission_binding_unavailable',
-      message: approvalReceipt?.ok
+    }
+    if (approvals.length > 0) {
+      run.pendingApprovals = {
+        ...(run.pendingApprovals || {}),
+        ...Object.fromEntries(
+          approvals.map((approval) => [approval.approvalId, clone(approval)]),
+        ),
+      };
+    }
+    const blocked = setBlocked(
+      run,
+      approvalReceipt?.ok ? 'permission_required' : 'permission_binding_unavailable',
+      approvalReceipt?.ok
         ? `node ${prepared.node.nodeId} is waiting for exact user approval`
         : permissionError.message,
-      approvalIds: approvals.map((approval) => approval.approvalId),
-    });
+      {
+        approvalIds: approvals.map((approval) => approval.approvalId),
+        continueCondition: approvalReceipt?.ok
+          ? 'authorize the exact official request before the provider can continue'
+          : 'restore trusted durable startGrant/userId and a verifiable provider permission transport',
+        now: this.now(),
+      },
+    );
+    scheduler.blocked = clone(blocked);
+    return {
+      state,
+      events: [{
+        type: 'permission_required',
+        turnId: prepared.turn.turnId,
+        approvalIds: approvals.map((approval) => approval.approvalId),
+        code: blocked.code,
+      }],
+    };
   }
 
   async #guardDispatch(runId, prepared) {
