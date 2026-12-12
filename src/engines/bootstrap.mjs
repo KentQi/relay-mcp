@@ -11,14 +11,18 @@
 // 零依赖:仅 node: 内置。
 
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { chmod, copyFile, readdir, writeFile } from 'node:fs/promises';
+import { chmod, readdir, writeFile } from 'node:fs/promises';
 import {
   backupFile, ensureDir, findSensitivePaths, gitIdentityArgs, gitRun, gitStatusPaths, isGitRepoAsync, nowIso,
   readFileSafe, stamp, templatesDir, writeFileIfAbsent, scanSecrets, assertSafeWriteLayout, assertNotSymlinkFile,
-  writeFileAtomic, firstLine, pathExists, pruneBackupFiles, toolError as err, toolOk as ok,
+  writeFileAtomic, firstLine, pathExists, toolError as err, toolOk as ok,
 } from '../util.mjs';
-import { ensureGitignoreBaseline } from '../config.mjs';
+import {
+  DEFAULT_COLLAB_CONFIG,
+  ensureCollabManifestConfig,
+  ensureGitignoreBaseline,
+  writeManifestAtomic,
+} from '../config.mjs';
 import { generateEntryFiles } from './sync.mjs';
 
 const CORE_FILES = ['START.md', 'SPEC.md', 'DECISIONS.md', 'TASKS.md', 'LOG.md'];
@@ -124,15 +128,6 @@ const readManifest = async (root) => {
   if (raw === null) return null;
   try { return JSON.parse(raw); }
   catch { return null; }
-};
-
-// 先复制旧 manifest 作为备份,再原子替换原路径,读取者始终能看到一份完整配置。
-const writeManifestAtomic = async (target, content) => {
-  const backup = `${target}.relay-bak-new-${process.pid}-${randomUUID()}`;
-  await copyFile(target, backup);
-  await pruneBackupFiles(target).catch(() => {});
-  await writeFileAtomic(target, content, { label: '.relay/manifest.json' });
-  return backup;
 };
 
 const safeGit = async (root, ...args) => {
@@ -339,6 +334,7 @@ export const relayInit = async (args = {}) => {
       entryFiles: [...DEFAULT_ENTRY_FILES],
       allowedTopLevel: mergeAllowed(top),
       worktree: { enabled: true, cacheDir: '.relay/worktrees', ttlHours: 24, autoCleanup: true },
+      collab: { ...DEFAULT_COLLAB_CONFIG },
       // baselineSha 是启用事实底账前可见历史的不可变拓扑锚点;空仓库为 null。
       facts: { enabled: true, since: stamp(), baselineSha },
       onboardedAt: nowIso(),
@@ -473,6 +469,7 @@ export const relayOnboard = async (args = {}) => {
     if (giNote) created.push(giNote);
     const oldManifest = await readManifest(root);
     const old = oldManifest && typeof oldManifest === 'object' && !Array.isArray(oldManifest) ? oldManifest : {};
+    const collabConfig = ensureCollabManifestConfig(old);
     const entryFiles = [...DEFAULT_ENTRY_FILES];
     const oldEntries = Array.isArray(old.entryFiles) ? old.entryFiles : [];
     for (const f of oldEntries) {
@@ -488,7 +485,7 @@ export const relayOnboard = async (args = {}) => {
     const baselineSha = baselineHead.ok && /^[0-9a-f]{40}$/.test(baselineHead.stdout.trim())
       ? baselineHead.stdout.trim() : null;
     const manifest = {
-      ...old,
+      ...collabConfig.manifest,
       version: 1,
       projectName,
       entryFiles,

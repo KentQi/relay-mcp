@@ -1,0 +1,547 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFile, mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  capabilityStatusesForPlatform,
+  createOfflineExecutionEnvironment,
+  createNodeTestEvidenceAccumulator,
+  createSourceBinding,
+  evaluateSuiteRun,
+} from './collab-gate-evidence.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const GATE = path.join(ROOT, 'scripts', 'smoke-collab.mjs');
+const E2E = path.join(ROOT, 'scripts', 'e2e-collab.mjs');
+let e2eSelfTestPromise = null;
+
+const run = (args, env = {}) => {
+  const childEnv = {
+    ...process.env,
+    NODE_TEST_CONTEXT: '',
+    ...env,
+  };
+  if (childEnv.NODE_TEST_CONTEXT === '') delete childEnv.NODE_TEST_CONTEXT;
+  return spawnSync(process.execPath, args, {
+    cwd: ROOT,
+    encoding: 'utf8',
+    env: childEnv,
+  });
+};
+
+const runE2ESelfTest = () => {
+  e2eSelfTestPromise ||= run([E2E, '--self-test']);
+  return e2eSelfTestPromise;
+};
+
+test('gate_plan_is_inert_and_lists_the_strict_required_suites', () => {
+  const result = run([GATE, '--plan']);
+  assert.equal(result.status, 0, result.stderr);
+  const plan = JSON.parse(result.stdout);
+  assert.equal(plan.mode, 'plan');
+  assert.equal(plan.providerRunsStarted, false);
+  assert.equal(plan.childProcessesStarted, false);
+  assert.ok(plan.requiredSuites.some((item) => item.label === 'P6 finalize'));
+  assert.ok(plan.requiredSuites.some((item) => item.label === 'runtime ABI'));
+  assert.ok(plan.requiredSuites.some((item) => item.label === 'official Kimi ACP stdio'));
+  assert.ok(plan.requiredSuites.some((item) => item.label === 'P7 aggregator'));
+  assert.ok(plan.requiredSuites.some((item) => item.label === 'managed initiator'));
+});
+
+test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
+  const result = run([GATE, '--plan']);
+  assert.equal(result.status, 0, result.stderr);
+  const plan = JSON.parse(result.stdout);
+  assert.equal(plan.caseInventory.contract, 'relay-collab-case-inventory-v1');
+  assert.equal(plan.caseInventory.suiteCount, 15);
+  assert.equal(plan.caseInventory.caseCount, 400);
+  assert.equal(
+    plan.requiredSuites.find((suite) => suite.label === 'P1 contract').cases,
+    32,
+  );
+  assert.equal(
+    plan.requiredSuites.find((suite) => suite.label === 'P2 coordinator').cases,
+    46,
+  );
+  assert.equal(
+    plan.requiredSuites.find((suite) => suite.label === 'P7 aggregator').cases,
+    20,
+  );
+  assert.match(plan.caseInventory.manifestDigest, /^[a-f0-9]{64}$/);
+  assert.equal(
+    plan.caseInventory.capabilities['macos-sandbox'].positiveCases.length,
+    5,
+  );
+  assert.ok(
+    plan.caseInventory.capabilities['macos-sandbox'].negativeCases.length > 0,
+  );
+});
+
+test('gate_distinguishes_capability_unavailable_reasons', () => {
+  const inventory = {
+    capabilities: {
+      fixture: {
+        platforms: ['darwin'],
+        executable: '/missing/fixture',
+        positiveCases: ['positive'],
+        negativeCases: ['negative'],
+      },
+    },
+  };
+  const unsupported = capabilityStatusesForPlatform(inventory, {
+    platform: 'linux',
+    executableExists: () => true,
+  }).fixture;
+  const missingExecutable = capabilityStatusesForPlatform(inventory, {
+    platform: 'darwin',
+    executableExists: () => false,
+  }).fixture;
+
+  assert.equal(unsupported.status, 'blocked');
+  assert.equal(unsupported.reasonCode, 'unsupported_platform');
+  assert.equal(missingExecutable.status, 'blocked');
+  assert.equal(missingExecutable.reasonCode, 'missing_executable');
+  assert.notEqual(unsupported.reasonCode, missingExecutable.reasonCode);
+});
+
+test('gate_provider_tripwire_uses_argv_and_observes_every_provider', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-tripwire-control-'));
+  const specialRoot = path.join(fixtureRoot, "provider-'-&-%TEMP%-root");
+  const providers = ['codex', 'claude', 'kimi'];
+  try {
+    const offline = await createOfflineExecutionEnvironment(specialRoot, {
+      processEnv: { PATH: process.env.PATH || '' },
+    });
+    for (const provider of providers) {
+      const result = spawnSync(provider, [], {
+        cwd: ROOT,
+        env: offline.env,
+        encoding: 'utf8',
+        shell: process.platform === 'win32',
+      });
+      assert.equal(
+        result.status,
+        86,
+        `${provider}: ${result.error || result.stderr || result.stdout}`,
+      );
+    }
+    const observed = (await readFile(offline.providerLaunchPath, 'utf8'))
+      .split(/\r?\n/).filter(Boolean);
+    assert.deepEqual(observed, providers);
+    assert.deepEqual(offline.providerCommands, providers);
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
+test('gate_source_binding_records_head_tree_and_tracked_cleanliness', () => {
+  const fixtureRoot = path.resolve('/fixture/repository');
+  const clean = createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+  });
+  const dirty = createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: ' M scripts/smoke-collab.mjs\0',
+  });
+
+  assert.deepEqual(
+    {
+      contract: clean.contract,
+      head: clean.head,
+      tree: clean.tree,
+      trackedClean: clean.trackedClean,
+    },
+    {
+      contract: 'relay-collab-source-binding-v1',
+      head: 'a'.repeat(40),
+      tree: 'b'.repeat(40),
+      trackedClean: true,
+    },
+  );
+  assert.equal(dirty.trackedClean, false);
+  assert.match(clean.trackedStatusDigest, /^[a-f0-9]{64}$/);
+  assert.match(dirty.trackedStatusDigest, /^[a-f0-9]{64}$/);
+  assert.notEqual(clean.trackedStatusDigest, dirty.trackedStatusDigest);
+
+  assert.doesNotThrow(() => createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(64),
+    tree: 'b'.repeat(64),
+    trackedStatus: '',
+  }));
+  for (const partialIdLength of [41, 63]) {
+    assert.throws(() => createSourceBinding({
+      root: fixtureRoot,
+      head: 'a'.repeat(partialIdLength),
+      tree: 'b'.repeat(40),
+      trackedStatus: '',
+    }), /full Git object ID/);
+    assert.throws(() => createSourceBinding({
+      root: fixtureRoot,
+      head: 'a'.repeat(40),
+      tree: 'b'.repeat(partialIdLength),
+      trackedStatus: '',
+    }), /full Git object ID/);
+  }
+  assert.throws(() => createSourceBinding({
+    root: 'relative/repository',
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+  }), /absolute root/);
+  assert.throws(() => createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+  }), /tracked status must be a string/);
+});
+
+test('gate_normalizes_node22_runner_diagnostics_and_string_skips', () => {
+  const accumulator = createNodeTestEvidenceAccumulator({
+    suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
+    root: ROOT,
+  });
+  for (const event of [
+    { type: 'test:enqueue', data: { name: 'required_pass', file: '/fixture.mjs' } },
+    { type: 'test:pass', data: { name: 'required_pass', file: '/fixture.mjs' } },
+    {
+      type: 'test:enqueue',
+      data: { name: 'required_skip', file: '/fixture.mjs', skip: 'controlled skip' },
+    },
+    {
+      type: 'test:pass',
+      data: { name: 'required_skip', file: '/fixture.mjs', skip: 'controlled skip' },
+    },
+    { type: 'test:diagnostic', data: { message: 'tests 2' } },
+    { type: 'test:diagnostic', data: { message: 'suites 0' } },
+    { type: 'test:diagnostic', data: { message: 'pass 1' } },
+    { type: 'test:diagnostic', data: { message: 'fail 0' } },
+    { type: 'test:diagnostic', data: { message: 'cancelled 0' } },
+    { type: 'test:diagnostic', data: { message: 'skipped 1' } },
+    { type: 'test:diagnostic', data: { message: 'todo 0' } },
+    { type: 'test:diagnostic', data: { message: 'duration_ms 4' } },
+  ]) {
+    accumulator.observe(event);
+  }
+  const evidence = accumulator.finish();
+
+  assert.deepEqual(evidence.summary.counts, {
+    tests: 2,
+    suites: 0,
+    passed: 1,
+    failed: 0,
+    cancelled: 0,
+    skipped: 1,
+    todo: 0,
+    topLevel: 2,
+  });
+  assert.equal(evidence.summary.success, true);
+  assert.equal(evidence.cases[1].skip, true);
+  assert.equal(evidence.cases[1].status, 'skipped');
+
+  const evaluationInput = {
+    suitePath: evidence.suitePath,
+    requiredCases: ['required_pass', 'required_skip', 'required_skip > nested'],
+    allowedSkips: ['required_skip'],
+    processResult: { exitCode: 0, signal: null },
+    evidence,
+  };
+  const blocked = evaluateSuiteRun(evaluationInput);
+  assert.equal(blocked.ok, true, blocked.message);
+  assert.deepEqual(blocked.notRunCases, ['required_skip', 'required_skip > nested']);
+  assert.equal(blocked.strictReady, false);
+  assert.equal(evaluateSuiteRun({
+    ...evaluationInput,
+    requiredCases: [...evaluationInput.requiredCases, 'required_pass > nested'],
+  }).code, 'required_case_missing');
+});
+
+test('gate_node22_diagnostic_fallback_remains_failed_on_nonzero_exit_counts', () => {
+  const accumulator = createNodeTestEvidenceAccumulator({
+    suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
+    root: ROOT,
+  });
+  for (const event of [
+    { type: 'test:diagnostic', data: { message: 'tests 1' } },
+    { type: 'test:diagnostic', data: { message: 'suites 0' } },
+    { type: 'test:diagnostic', data: { message: 'pass 0' } },
+    { type: 'test:diagnostic', data: { message: 'fail 1' } },
+    { type: 'test:diagnostic', data: { message: 'cancelled 0' } },
+    { type: 'test:diagnostic', data: { message: 'skipped 0' } },
+    { type: 'test:diagnostic', data: { message: 'todo 0' } },
+  ]) {
+    accumulator.observe(event);
+  }
+  const evidence = accumulator.finish();
+
+  assert.equal(evidence.summary.counts.failed, 1);
+  assert.equal(evidence.summary.success, false);
+});
+
+test('gate_qualifies_node22_nested_cases_by_active_parent', () => {
+  const accumulator = createNodeTestEvidenceAccumulator({
+    suitePath: 'scripts/smoke-collab-finalize.mjs',
+    root: ROOT,
+  });
+  for (const event of [
+    { type: 'test:enqueue', data: { name: 'parent-a', file: '/fixture.mjs', nesting: 0 } },
+    { type: 'test:enqueue', data: { name: 'parent-b', file: '/fixture.mjs', nesting: 0 } },
+    { type: 'test:enqueue', data: { name: 'same-leaf', file: '/fixture.mjs', nesting: 1 } },
+    { type: 'test:enqueue', data: { name: 'same-leaf', file: '/fixture.mjs', nesting: 1 } },
+    { type: 'test:start', data: { name: 'parent-a', file: '/fixture.mjs', nesting: 0 } },
+    { type: 'test:start', data: { name: 'same-leaf', file: '/fixture.mjs', nesting: 1 } },
+    { type: 'test:pass', data: { name: 'same-leaf', file: '/fixture.mjs', nesting: 1 } },
+    { type: 'test:pass', data: { name: 'parent-a', file: '/fixture.mjs', nesting: 0 } },
+    { type: 'test:start', data: { name: 'parent-b', file: '/fixture.mjs', nesting: 0 } },
+    { type: 'test:start', data: { name: 'same-leaf', file: '/fixture.mjs', nesting: 1 } },
+    { type: 'test:pass', data: { name: 'same-leaf', file: '/fixture.mjs', nesting: 1 } },
+    { type: 'test:pass', data: { name: 'parent-b', file: '/fixture.mjs', nesting: 0 } },
+    { type: 'test:diagnostic', data: { message: 'tests 4' } },
+    { type: 'test:diagnostic', data: { message: 'suites 0' } },
+    { type: 'test:diagnostic', data: { message: 'pass 4' } },
+    { type: 'test:diagnostic', data: { message: 'fail 0' } },
+    { type: 'test:diagnostic', data: { message: 'cancelled 0' } },
+    { type: 'test:diagnostic', data: { message: 'skipped 0' } },
+    { type: 'test:diagnostic', data: { message: 'todo 0' } },
+  ]) {
+    accumulator.observe(event);
+  }
+  const evidence = accumulator.finish();
+
+  assert.deepEqual(
+    evidence.cases.filter(({ name }) => name === 'same-leaf').map(({ caseId }) => caseId),
+    ['parent-a > same-leaf', 'parent-b > same-leaf'],
+  );
+  assert.deepEqual(evidence.duplicates, []);
+});
+
+test('gate_qualifies_nested_enqueue_with_test_id_and_without_parent_id', () => {
+  const accumulator = createNodeTestEvidenceAccumulator({
+    suitePath: 'scripts/smoke-collab-runtime.mjs',
+    root: ROOT,
+  });
+  for (const event of [
+    { type: 'test:enqueue', data: { name: 'parent', file: '/fixture.mjs', nesting: 0, testId: 'parent-id', parentId: null } },
+    { type: 'test:enqueue', data: { name: 'child', file: '/fixture.mjs', nesting: 1, testId: 'child-id' } },
+    { type: 'test:start', data: { name: 'parent', file: '/fixture.mjs', nesting: 0, testId: 'parent-id', parentId: null } },
+    { type: 'test:start', data: { name: 'child', file: '/fixture.mjs', nesting: 1, testId: 'child-id', parentId: 'parent-id' } },
+    { type: 'test:pass', data: { name: 'child', file: '/fixture.mjs', nesting: 1, testId: 'child-id', parentId: 'parent-id' } },
+    { type: 'test:pass', data: { name: 'parent', file: '/fixture.mjs', nesting: 0, testId: 'parent-id', parentId: null } },
+  ]) {
+    accumulator.observe(event);
+  }
+  const evidence = accumulator.finish();
+
+  assert.equal(
+    evidence.enqueued.find(({ name }) => name === 'child')?.caseId,
+    'parent > child',
+  );
+  assert.deepEqual(evidence.missingTerminal, []);
+});
+
+test('gate_help_is_inert', () => {
+  const result = run([GATE, '--help']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /--plan/);
+  assert.match(result.stdout, /--self-test/);
+  assert.match(
+    result.stdout,
+    /node scripts\/smoke-collab\.mjs --real --profiles <file>/,
+  );
+  assert.doesNotMatch(result.stdout, /^== /m);
+  assert.match(result.stdout, /real acceptance is currently unavailable/i);
+  const e2eHelp = run([E2E, '--help']);
+  assert.equal(e2eHelp.status, 0, e2eHelp.stderr);
+  assert.match(e2eHelp.stdout, /real acceptance is currently unavailable/i);
+});
+
+test('gate_real_plan_accepts_explicit_profile_input_without_reading_it', () => {
+  const result = run([GATE, '--plan', '--real', '--profiles', '/nonexistent/relay-e2e-profiles.json']);
+  assert.equal(result.status, 0, result.stderr);
+  const plan = JSON.parse(result.stdout);
+  assert.equal(plan.childProcessesStarted, false);
+  assert.equal(plan.providerRunsStarted, false);
+});
+
+test('gate_real_without_profiles_fails_before_starting_suites', () => {
+  const result = run([GATE, '--real'], {
+    RELAY_COLLAB_SUITE_TIMEOUT_MS: '1',
+  });
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /--real requires --profiles/);
+  assert.doesNotMatch(result.stdout, /^== /m);
+});
+
+test('gate_self_test_rejects_missing_or_duplicate_suites_with_fixture_only_children', () => {
+  const result = run([GATE, '--self-test']);
+  assert.equal(result.status, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.status, 'passed');
+  assert.equal(summary.providerRunsStarted, false);
+  assert.equal(summary.childProcessesStarted, true);
+  assert.equal(summary.missingSuiteFailureClosed, true);
+  assert.equal(summary.duplicateSuiteFailureClosed, true);
+  assert.equal(summary.offlineEvidenceContract, 'relay-collab-offline-gate-v2');
+  assert.equal(summary.gateNonceBinding, true);
+  assert.equal(summary.realDelegatesToE2e, true);
+  assert.equal(summary.sourceBindingControls.clean.status, 'allowed');
+  assert.equal(
+    summary.sourceBindingControls.dirty.code,
+    'offline_gate_source_dirty',
+  );
+  assert.equal(
+    summary.sourceBindingControls.changed.code,
+    'offline_gate_source_changed',
+  );
+  assert.equal(
+    summary.sourceBindingControls.invalid.code,
+    'offline_gate_source_binding_invalid',
+  );
+});
+
+test('gate_rejects_empty_or_skipped_required_case', () => {
+  const result = run([GATE, '--self-test']);
+  assert.equal(result.status, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.controls.empty.status, 'rejected');
+  assert.equal(summary.controls.empty.code, 'case_set_empty');
+  assert.equal(summary.controls.skipped.status, 'rejected');
+  assert.equal(summary.controls.skipped.code, 'case_skipped');
+});
+
+test('gate_rejects_missing_suite_and_duplicate_case', () => {
+  const result = run([GATE, '--self-test']);
+  assert.equal(result.status, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.controls.missingSuite.status, 'rejected');
+  assert.equal(summary.controls.missingSuite.code, 'suite_manifest_missing');
+  assert.equal(summary.controls.duplicateCase.status, 'rejected');
+  assert.equal(summary.controls.duplicateCase.code, 'duplicate_case');
+});
+
+test('gate_fails_on_timeout_signal_or_missing_output', () => {
+  const result = run([GATE, '--self-test']);
+  assert.equal(result.status, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.controls.timeout.status, 'rejected');
+  assert.equal(summary.controls.timeout.code, 'suite_timeout');
+  assert.equal(summary.controls.signal.status, 'rejected');
+  assert.equal(summary.controls.signal.code, 'suite_signal');
+  assert.equal(summary.controls.missingOutput.status, 'rejected');
+  assert.equal(summary.controls.missingOutput.code, 'structured_evidence_missing');
+});
+
+test('real_entry_refuses_mismatched_source_and_evidence', () => {
+  const result = runE2ESelfTest();
+  assert.equal(result.status, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(
+    summary.offlineGateControls.nonceMismatch.code,
+    'offline_gate_binding_invalid',
+  );
+  assert.equal(
+    summary.offlineGateControls.headMismatch.code,
+    'offline_gate_head_invalid',
+  );
+  assert.equal(
+    summary.offlineGateControls.sourceBindingMalformed.code,
+    'offline_gate_source_binding_invalid',
+  );
+  assert.equal(summary.offlineGateControls.sourceMismatch.code, 'offline_gate_source_invalid');
+  assert.equal(
+    summary.offlineGateControls.sourceTreeMismatch.code,
+    'offline_gate_tree_invalid',
+  );
+  assert.equal(
+    summary.offlineGateControls.sourceDirty.code,
+    'offline_gate_source_dirty',
+  );
+  assert.equal(summary.offlineGateControls.caseMismatch.code, 'offline_gate_case_set_invalid');
+  assert.equal(
+    summary.offlineGateControls.capabilityReasonMismatch.code,
+    'offline_gate_capability_policy_invalid',
+  );
+  assert.equal(
+    summary.offlineGateControls.containmentUnavailable.code,
+    'offline_gate_containment_unverified',
+  );
+  assert.equal(summary.sourceControls.dirtyBefore.code, 'offline_gate_source_dirty');
+  assert.equal(
+    summary.sourceControls.dirtyAfter.code,
+    'offline_gate_source_dirty_after',
+  );
+  assert.equal(
+    summary.sourceControls.changedAfter.code,
+    'offline_gate_source_changed',
+  );
+  assert.equal(summary.preProviderControls.clean.status, 'verified');
+  assert.equal(
+    summary.preProviderControls.nonceUnverified.code,
+    'offline_gate_binding_invalid',
+  );
+  assert.equal(
+    summary.preProviderControls.profileInvalid.code,
+    'offline_gate_profile_invalid',
+  );
+  assert.equal(
+    summary.preProviderControls.profileChanged.code,
+    'offline_gate_profile_changed',
+  );
+  assert.equal(
+    summary.preProviderControls.sourceDirty.code,
+    'offline_gate_source_dirty',
+  );
+  assert.equal(
+    summary.preProviderControls.sourceChanged.code,
+    'offline_gate_source_changed',
+  );
+  assert.equal(summary.preProviderControls.providerMarkerCreated, false);
+  assert.equal(summary.providerRunsStarted, false);
+});
+
+test('offline_gate_accounts_for_external_launches', () => {
+  const gateResult = run([GATE, '--self-test'], {
+    OPENAI_API_KEY: 'must-not-reach-offline-child',
+    ANTHROPIC_API_KEY: 'must-not-reach-offline-child',
+  });
+  assert.equal(gateResult.status, 0, gateResult.stderr);
+  const gateSummary = JSON.parse(gateResult.stdout);
+  assert.equal(gateSummary.externalLaunchAccounting.environmentPolicy, 'explicit-allowlist-v1');
+  assert.equal(gateSummary.externalLaunchAccounting.temporaryHome, true);
+  assert.equal(gateSummary.externalLaunchAccounting.sensitiveEnvironmentInherited, false);
+  assert.equal(gateSummary.externalLaunchAccounting.providerLaunchAttempts, 0);
+
+  const e2eResult = runE2ESelfTest();
+  assert.equal(e2eResult.status, 0, e2eResult.stderr);
+  const e2eSummary = JSON.parse(e2eResult.stdout);
+  assert.equal(e2eSummary.externalLaunchControls.environmentPolicy, 'explicit-allowlist-v1');
+  assert.equal(e2eSummary.externalLaunchControls.temporaryHome, true);
+  assert.equal(e2eSummary.externalLaunchControls.providerLaunchAttempts, 0);
+});
+
+test('gate_plan_declares_node_test_mode_runs_full_gate', () => {
+  const result = run([GATE, '--plan']);
+  assert.equal(result.status, 0, result.stderr);
+  const plan = JSON.parse(result.stdout);
+  assert.equal(plan.nodeTestModeRunsFullGate, true);
+  assert.equal(plan.selfTestUsesIsolatedFixtures, true);
+});
+
+test('node_test_context_rejects_real_workflow_arguments_before_gate_self_tests', () => {
+  const result = run(
+    [GATE, '--real', '--profiles', '/nonexistent/relay-e2e-profiles.json'],
+    { NODE_TEST_CONTEXT: '1' },
+  );
+  assert.equal(result.status, 2, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stderr, /NODE_TEST_CONTEXT.*business argument/i);
+  assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /gate_plan_is_inert/);
+});

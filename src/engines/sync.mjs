@@ -12,7 +12,14 @@ import {
   acquireRepoLock, assertNoSymlinkComponents, assertNotSymlinkFile, backupFile, firstLine, readFileSafe,
   releaseRepoLock, stamp, templatesDir, toolError as err, toolOk as ok, writeFileAtomic,
 } from '../util.mjs';
-import { ensureGitignoreBaseline, readManifestConfig } from '../config.mjs';
+import {
+  ensureCollabManifestConfig,
+  ensureGitignoreBaseline,
+  readManifestConfig,
+  writeManifestAtomic,
+} from '../config.mjs';
+import { resolveRelayRoots, selectRelayWriteRoot } from './worktree.mjs';
+import { checkLegacyWriter } from './collab/store.mjs';
 
 const MARKER_PREFIX = '<!-- relay:generated';
 const MARKER = '<!-- relay:generated v1 -->';
@@ -22,6 +29,14 @@ const USER_START_LINE = '<!-- relay:user-rules-start(本区为项目自定义规
 const USER_END_LINE = '<!-- relay:user-rules-end -->';
 const DEFAULT_ENTRY_FILES = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md'];
 
+const collabWriteBlocked = (guard) => err([
+  'relay_sync 被协作绑定阻止。',
+  guard?.message || 'active collaboration binding owns the control plane',
+  `runId: ${guard?.runId || '(未知)'}`,
+  `绑定任务: ${guard?.task || '(根级协议面)'}`,
+  '修复:由受管协作 run 完成该写入,或在 run 结算后重试。',
+].join('\n'));
+
 // 提取用户保留区(标记对及其内容,不含尾随换行);无标记返回 null
 const extractUserBlock = (text) => {
   const i = String(text || '').indexOf(USER_START_PREFIX);
@@ -29,17 +44,26 @@ const extractUserBlock = (text) => {
   const j = String(text).indexOf(USER_END_PREFIX, i);
   if (j < 0) return null;
   const nl = String(text).indexOf('\n', j);
-  return nl < 0 ? String(text).slice(i) : String(text).slice(i, nl);
+  if (nl < 0) return String(text).slice(i);
+  const end = text[nl - 1] === '\r' ? nl - 1 : nl;
+  return String(text).slice(i, end);
 };
 
 // 投影合成(M2):模板再生结果 + 现有文件中的用户保留区。
 // 模板自带空保留区则原位替换;无标记区(纯指针文件)则不加;用户区存在而模板无区则追加。
-const composeProjection = (generated, current) => {
+const composeProjection = (generated, current, eol) => {
   const cur = extractUserBlock(current);
   if (!cur) return generated;
   const gen = extractUserBlock(generated);
-  if (gen != null) return gen === cur ? generated : generated.replace(gen, cur);
-  return `${generated.replace(/\s*$/, '')}\n\n${cur}`;
+  if (gen != null) return gen === cur ? generated : generated.replace(gen, () => cur);
+  return `${generated.trimEnd()}${eol}${eol}${cur}`;
+};
+
+const existingEol = (text) => {
+  const value = String(text ?? '');
+  const crlf = (value.match(/\r\n/g) || []).length;
+  const lf = (value.match(/\n/g) || []).length - crlf;
+  return crlf > lf ? '\r\n' : '\n';
 };
 
 const relOf = (root, p) => (p ? relative(root, p) : '(无)');
@@ -118,6 +142,7 @@ export const generateEntryFiles = async (root, ctx = {}) => {
     }
     const target = join(root, name);
     const current = await readFileSafe(target, null);
+    const eol = current === null ? '\n' : existingEol(current);
 
     if (current === null) {
       if (mode === 'check') { // 只读模式(relay_doctor):报告缺失,绝不落盘
@@ -130,7 +155,7 @@ export const generateEntryFiles = async (root, ctx = {}) => {
     }
     const hasMarker = current.includes(MARKER_PREFIX);
     // M2:重投影永不冲掉项目自定义规范——先合成(模板 + 用户保留区)再比较/落盘
-    const projection = composeProjection(generated, current);
+    const projection = composeProjection(generated.replace(/\r?\n/g, eol), current, eol);
     if (current === projection) {
       result.kept.push({ file: name, reason: '与模板再生内容一致(含用户保留区)' });
       continue;
@@ -167,7 +192,7 @@ export const generateEntryFiles = async (root, ctx = {}) => {
           String(current).trimEnd(),
           USER_END_LINE,
           '',
-        ].join('\n');
+        ].join(eol);
         await writeFileAtomic(target, merged, { label: name });
         result.rewritten.push({
           file: name,
@@ -198,9 +223,24 @@ export const generateEntryFiles = async (root, ctx = {}) => {
 };
 
 export const relaySync = async (args = {}) => {
-  const root = resolve((args && args.root) || process.cwd());
+  const roots = await resolveRelayRoots((args && args.root) || process.cwd());
+  const root = selectRelayWriteRoot(roots);
   try {
-    const { manifest, manifestCorrupt, manifestError } = await readManifestConfig(root);
+    const guard = await checkLegacyWriter({
+      controlRoot: root,
+      operation: 'legacy_protocol_write',
+    });
+    if (!guard.allowed) return collabWriteBlocked(guard);
+    // 仓库级写锁与认领、出场和协作绑定发布共用，锁内读取待升级的配置。
+    const sLock = await acquireRepoLock(root, 'sync');
+    if (!sLock.ok) return err(`另一会话(**${sLock.holder}**)正在本仓库出场/认领,请稍后重试。`);
+    try {
+    const lockedGuard = await checkLegacyWriter({
+      controlRoot: root,
+      operation: 'legacy_protocol_write',
+    });
+    if (!lockedGuard.allowed) return collabWriteBlocked(lockedGuard);
+    const { manifest, manifestHash, manifestCorrupt, manifestError } = await readManifestConfig(root);
     if (manifestCorrupt) return err(`${manifestError}。修复:恢复可读的 manifest JSON 后重跑 relay_sync。`);
     if (!manifest) {
       return err([
@@ -209,19 +249,35 @@ export const relaySync = async (args = {}) => {
         '- 现有项目请先运行 relay_onboard',
       ].join('\n'));
     }
+    const collabConfig = ensureCollabManifestConfig(manifest);
     // AGENTS.md 永远必需;entryFiles 只控制其他适配入口,空数组不再表示「不投影任何入口」。
     const configured = Array.isArray(manifest.entryFiles) ? manifest.entryFiles : DEFAULT_ENTRY_FILES;
     const entryFiles = [...new Set(['AGENTS.md', ...configured])];
     const takeover = manifest.entryFilesTakeover === true;
 
-    // 仓库级写锁:入口重投影期间独占(与 session_end / claim 同一把)
-    const sLock = await acquireRepoLock(root, 'sync');
-    if (!sLock.ok) return err(`另一会话(**${sLock.holder}**)正在本仓库出场/认领,请稍后重试。`);
-    try {
     // 升级/修复入口的职责之一:旧项目(升级前接入)补齐 .gitignore 运行时基线,
     // 否则嵌套任务目录会被 controlRoot 的 git add -A 当成分离仓库(gitlink)或在护栏处误报。
     // 幂等:只追加缺失行,绝不删改用户条目。Fix2 起 claim 也会做同样的事作为双保险。
     const gi = await ensureGitignoreBaseline(root);
+    let collabConfigNote = collabConfig.invalid
+      ? 'manifest.collab 保留原值。启用协作前需将其改为 JSON 对象。'
+      : null;
+    if (collabConfig.updated) {
+      const manifestPath = join(root, '.relay', 'manifest.json');
+      manifest.collab = collabConfig.manifest.collab;
+      const backup = await writeManifestAtomic(
+        manifestPath,
+        `${JSON.stringify(manifest, null, 2)}\n`,
+        {
+          expectedHash: manifestHash,
+          fencing: async () => {
+            const { held, warning } = await sLock.check();
+            return { ok: held, warning };
+          },
+        },
+      );
+      collabConfigNote = `manifest 补入 collab.legacyWriterGuardVersion=${manifest.collab.legacyWriterGuardVersion}(备份: ${relOf(root, backup)})`;
+    }
     const res = await generateEntryFiles(root, {
       mode: 'sync',
       entryFiles,
@@ -237,6 +293,7 @@ export const relaySync = async (args = {}) => {
     for (const k of res.kept) rows.push(`| ${k.file} | 一致(${k.reason}) |`);
     for (const r of res.rewritten) rows.push(`| ${r.file} | 重写(${r.note};备份: ${relOf(root, r.backup)}) |`);
     for (const n of res.notes) rows.push(`| — | 跳过:${n} |`);
+    if (collabConfigNote) rows.push(`| .relay/manifest.json | ${collabConfigNote} |`);
 
     // P1-15:契约承诺「旧项目缺席即旧行为(不写事实行、R10 跳过),relay_sync 输出升级提示」。
     const factsEnabled = !!(manifest.facts && manifest.facts.enabled === true);

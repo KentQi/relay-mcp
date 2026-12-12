@@ -19,7 +19,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from './fixtures/optional-node-sqlite.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
@@ -395,7 +395,7 @@ try {
   // ==========================================================================
   console.log('\n== 6. SQLite discover 必须应用 maxAgeMs(回归)==');
   // ==========================================================================
-  {
+  if (DatabaseSync) {
     const dbDir = mkTmp('sqlite-window');
     const dbPath = path.join(dbDir, 'conversations.sqlite');
     const db = new DatabaseSync(dbPath);
@@ -422,6 +422,8 @@ try {
     const cands = await prof.discover(dbPath, { maxAgeMs: 7 * 86400000, limit: 10 });
     ok(cands.some((c) => c.agentId === 'sess-new'), '窗口内 session 被发现', JSON.stringify(cands.map((c) => c.agentId)));
     ok(!cands.some((c) => c.agentId === 'sess-old'), '超窗 session 不出现(maxAgeMs 生效)', JSON.stringify(cands.map((c) => c.agentId)));
+  } else {
+    console.log('BLOCKED: SQLite discovery window requires node:sqlite.');
   }
 
   // ==========================================================================

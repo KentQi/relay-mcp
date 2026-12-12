@@ -1,0 +1,4277 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { execFile as execFileCallback } from 'node:child_process';
+import {
+  access,
+  mkdtemp,
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import { collabConstraintsDigest } from '../src/engines/collab/contract.mjs';
+import {
+  CollabStore,
+  ensureBindingLedger,
+  publishRootBinding,
+  readClaimGeneration,
+} from '../src/engines/collab/store.mjs';
+import {
+  createCollabExecutionFence,
+  isTrustedCollabExecutionFence,
+  validateCollabExecutionFenceHandle,
+  validateCollabExecutionFenceObservation,
+} from '../src/engines/collab/execution-fence.mjs';
+import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
+import { CollabScheduler } from '../src/engines/collab/scheduler.mjs';
+import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
+import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
+
+const execFile = promisify(execFileCallback);
+const {
+  createCollabWorktreeManager: createSyntheticFencedCollabWorktreeManager,
+} = await loadSyntheticFencedWorktrees();
+
+const jsonl = (events) => `${events.map((event) => JSON.stringify(event)).join('\n')}\n`;
+
+const makeRuntimeRoot = async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-runtime-'));
+  await mkdir(path.join(root, '.relay'), { recursive: true });
+  await writeFile(
+    path.join(root, '.gitignore'),
+    '.relay/collab/\n.relay/worktrees/\n',
+    'utf8',
+  );
+  await writeFile(path.join(root, 'START.md'), '# runtime fixture\n', 'utf8');
+  await writeFile(
+    path.join(root, '.relay', 'manifest.json'),
+    `${JSON.stringify({
+      version: 1,
+      projectName: 'runtime-fixture',
+      entryFiles: ['AGENTS.md'],
+      allowedTopLevel: ['.relay', 'AGENTS.md', 'START.md', 'src'],
+      worktree: {
+        enabled: true,
+        cacheDir: '.relay/worktrees',
+      },
+      collab: {
+        legacyWriterGuardVersion: 1,
+      },
+    }, null, 2)}\n`,
+    'utf8',
+  );
+  await writeFile(path.join(root, 'AGENTS.md'), '<!-- relay:generated v1 -->\n# fixture\n', 'utf8');
+  await execFile('git', ['init', '-q', '-b', 'main', root]);
+  await execFile('git', ['-C', root, 'config', 'user.name', 'Relay Runtime Fixture']);
+  await execFile('git', ['-C', root, 'config', 'user.email', 'relay@example.invalid']);
+  await execFile('git', ['-C', root, 'add', '.']);
+  await execFile('git', ['-C', root, 'commit', '-qm', 'runtime fixture baseline']);
+  const head = (await execFile('git', ['-C', root, 'rev-parse', 'HEAD'])).stdout.trim();
+  return {
+    root: await realpath(root),
+    head,
+  };
+};
+
+const workerParticipant = {
+  participantId: 'worker-a',
+  adapterId: 'synthetic',
+  role: 'worker',
+  name: 'Worker A',
+  writeScope: ['src/**'],
+};
+
+const constraintsFor = (participant, mode = 'result') => ({
+  version: 1,
+  participants: [participant],
+  dependencies: [],
+  allowedModes: [mode],
+  returnTo: 'managed',
+  acceptance: 'runtime fixture acceptance',
+});
+
+const planRequest = (root, runId, participant) => ({
+  root,
+  action: 'plan',
+  runId,
+  expectedPlanRevision: 0,
+  participants: [participant],
+  nodes: [{
+    nodeId: 'node-a',
+    participantId: participant.participantId,
+    role: participant.role,
+    nodeRevision: 1,
+    grantVersion: 1,
+    dependsOn: [],
+    inputRefs: [],
+    writeScope: ['src/**'],
+  }],
+  requestId: `${runId}-plan`,
+});
+
+const setupRuntimeHarness = async ({
+  runId,
+  runCommand,
+  withStartGrant = false,
+  permissionResponder = undefined,
+  adapterOptions = {},
+  adapters = null,
+  planShouldComplete = true,
+  mode = 'result',
+  task = null,
+  now = () => Date.now(),
+  runtimeFactory = null,
+}) => {
+  const fixture = await makeRuntimeRoot();
+  let executionRoot = fixture.root;
+  let executionBranch = 'main';
+  if (mode === 'worktree') {
+    const claimDir = path.join(fixture.root, '.relay', 'claims');
+    await mkdir(claimDir, { recursive: true });
+    await writeFile(
+      path.join(claimDir, `${task}.lock`),
+      `${JSON.stringify({
+        version: 2,
+        holder: 'runtime-fixture',
+        token: `${task}-claim-token`,
+        acquiredAt: new Date().toISOString(),
+        ttlMinutes: 240,
+      })}\n`,
+      'utf8',
+    );
+    executionRoot = path.join(fixture.root, '.relay', 'worktrees', task);
+    await mkdir(path.dirname(executionRoot), { recursive: true });
+    await execFile('git', [
+      '-C',
+      fixture.root,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      `relay/${task}`,
+      executionRoot,
+      fixture.head,
+    ]);
+    executionRoot = await realpath(executionRoot);
+    executionBranch = `relay/${task}`;
+  }
+  const constraints = constraintsFor(workerParticipant, mode);
+  const startGrant = withStartGrant
+    ? {
+        userId: 'user-1',
+        initiatorId: 'initiator-1',
+        controlRoot: fixture.root,
+        constraintsDigest: collabConstraintsDigest(constraints),
+        constraints,
+        expiresAt: now() + 60 * 60_000,
+        generation: 1,
+      }
+    : null;
+  const store = new CollabStore({ controlRoot: fixture.root });
+  if (mode === 'worktree') {
+    await ensureBindingLedger(fixture.root);
+  }
+  await store.initializeRun(runId, {
+    run: {
+      runId,
+      controlRoot: fixture.root,
+      mode,
+      task,
+      baseSha: fixture.head,
+      branch: 'main',
+      expectedHead: fixture.head,
+      executionRoot,
+      executionBranch,
+      initiatorId: 'initiator-1',
+      initiator: { id: 'initiator-1', kind: 'initiator' },
+      grantVersion: 1,
+      planRevision: 0,
+      currentCandidateId: null,
+      constraints,
+      participants: [],
+      nodes: [],
+      turns: [],
+      messages: [],
+      results: [],
+      candidates: [],
+      status: 'active',
+      blocked: null,
+    },
+    startGrant,
+    userId: startGrant?.userId || null,
+    sequence: 0,
+    acceptedCommands: {},
+    cancelled: false,
+  });
+  if (mode === 'worktree') {
+    await publishRootBinding({
+      controlRoot: fixture.root,
+      runId,
+      mode,
+      task,
+      initiatorId: 'initiator-1',
+      executionRoot,
+      executionBranch,
+      baseSha: fixture.head,
+      claimGeneration: await readClaimGeneration(fixture.root, task),
+    });
+  }
+  const managerReceipt = await createSyntheticFencedCollabWorktreeManager({
+    controlRoot: fixture.root,
+    captureAuthority: store.captureVerifier,
+  });
+  assert.equal(managerReceipt.ok, true, managerReceipt.message);
+  const invocations = [];
+  const adapter = createSyntheticAdapter({
+    ...adapterOptions,
+    runCommand: async (invocation) => {
+      invocations.push(invocation);
+      return runCommand(invocation, invocations.length);
+    },
+    permissionResponder,
+  });
+  const scheduler = new CollabScheduler({
+    store,
+    adapters: adapters || { [workerParticipant.participantId]: adapter },
+    worktreeManager: managerReceipt.manager,
+    now,
+    ...(runtimeFactory
+      ? {
+          runtime: runtimeFactory({
+            controlRoot: fixture.root,
+            worktreeManager: managerReceipt.manager,
+            now,
+          }),
+        }
+      : {}),
+  });
+  const planned = await scheduler.plan(planRequest(
+    fixture.root,
+    runId,
+    workerParticipant,
+  ));
+  if (planShouldComplete) {
+    assert.equal(planned.status, 'completed', JSON.stringify(planned));
+  }
+  return {
+    ...fixture,
+    store,
+    scheduler,
+    manager: managerReceipt.manager,
+    managerReceipt,
+    executionRoot,
+    executionBranch,
+    adapter,
+    invocations,
+    startGrant,
+    planned,
+    cleanup: () => rm(fixture.root, { recursive: true, force: true }),
+  };
+};
+
+const pathExists = async (target) => {
+  try {
+    await access(target);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// Data-only fixture. Runtime custody may retain this record only when the
+// injected workspace manager returns it directly from the current factory call.
+const portableExecutionFence = ({
+  workspaceRoot,
+  tempRoot,
+  writeScope,
+  userId = null,
+  grantVersion = null,
+}) => {
+  const record = {
+    version: 1,
+    verified: true,
+    backend: 'sandbox-exec',
+    workspaceRoot,
+    tempRoot,
+    writeScope: [...writeScope],
+    userId,
+    grantVersion,
+    denyReadRoots: [],
+    readMode: 'workspace',
+    readPaths: [],
+    network: false,
+    networkPolicy: 'denied',
+  };
+  return {
+    ...record,
+    wrapInvocation({ binary, args }) {
+      return {
+        binary,
+        args: [...args],
+        argv: [binary, ...args],
+      };
+    },
+    toRecord() {
+      return structuredClone(record);
+    },
+  };
+};
+
+const preparePortableExecutionFence = async ({
+  root,
+  runId,
+  writeScope = ['src/**'],
+  userId = 'user-1',
+  grantVersion = 1,
+  tempRoot = null,
+  bareRecord = false,
+}) => {
+  const resolvedTempRoot = tempRoot || path.join(root, '.relay-collab-tmp');
+  await mkdir(resolvedTempRoot, { recursive: true });
+  const liveFence = portableExecutionFence({
+    workspaceRoot: root,
+    tempRoot: resolvedTempRoot,
+    writeScope,
+    userId,
+    grantVersion,
+  });
+  const legacyRecord = liveFence.toRecord();
+  let managerCalls = 0;
+  const runtime = new CollabRuntime({
+    worktreeManager: {
+      async createResultWorkspace() {
+        managerCalls += 1;
+        return {
+          ok: true,
+          status: 'ready',
+          workspace: {
+            path: root,
+            writeScope,
+            executionFence: bareRecord ? legacyRecord : liveFence,
+          },
+        };
+      },
+    },
+  });
+  const prepared = await runtime.prepareWorkspace({
+    run: {
+      runId,
+      controlRoot: root,
+      mode: 'result',
+      userId,
+    },
+    node: {
+      nodeId: 'node-a',
+      writeScope,
+    },
+    participant: {
+      adapterId: 'portable-fixture',
+    },
+    turn: {
+      turnId: `turn-${runId}`,
+    },
+  });
+  return {
+    runtime,
+    liveFence,
+    legacyRecord,
+    prepared,
+    managerCalls: () => managerCalls,
+    context: {
+      runId,
+      participantId: 'worker-a',
+      role: 'worker',
+      cwd: root,
+      writeScope,
+      userId,
+      grantVersion,
+      executionFence: prepared.executionFence,
+    },
+  };
+};
+
+const successfulEvents = (
+  body = { summary: 'adapter-bound result' },
+  sessionId = 'official-session-1',
+) => [
+  { type: 'session.started', session_id: sessionId },
+  {
+    type: 'result',
+    subtype: 'success',
+    result: JSON.stringify({
+      outcome: 'propose',
+      body,
+    }),
+  },
+  { type: 'turn.completed' },
+];
+
+const permissionEvents = (expiresAt) => [
+  { type: 'session.started', session_id: 'official-session-permission' },
+  {
+    type: 'permission.request',
+    request_id: 'official-request-1',
+    action: {
+      kind: 'file_write',
+      path: 'src/permission-result.txt',
+      contentSha256: `sha256:${'c'.repeat(64)}`,
+    },
+    expiresAt,
+  },
+];
+
+test('permission_requests_unwrap_events_and_reject_missing_actions', async () => {
+  const runtime = new CollabRuntime();
+  const request = {
+    officialRequestId: 'official-wrapped-request',
+    action: {
+      kind: 'file_write',
+      path: 'src/wrapped.txt',
+      contentSha256: `sha256:${'a'.repeat(64)}`,
+    },
+    expiresAt: Date.now() + 60_000,
+  };
+  const event = { type: 'permission_request', data: request };
+  const session = {
+    adapterId: 'synthetic',
+    participantId: 'worker-a',
+    role: 'worker',
+    relaySessionId: 'relay-session-a',
+  };
+  const input = {
+    runId: 'run-wrapped-permission',
+    participantId: 'worker-a',
+    turnId: 'turn-wrapped-permission',
+    attempt: 1,
+    turn: { attempt: 1 },
+    node: { nodeId: 'node-a' },
+    messages: [],
+  };
+  const wrapped = await runtime.startTurn({
+    adapterId: 'synthetic',
+    async startTurn() {
+      return {
+        ok: true,
+        status: 'permission_required',
+        permissionRequests: [{ ...event }],
+        turn: { turnId: input.turnId, callRef: 'call-wrapped', events: [event] },
+      };
+    },
+  }, session, input);
+  assert.equal(wrapped.kind, 'permission_required', JSON.stringify(wrapped));
+  assert.deepEqual(wrapped.permissionRequests, [request]);
+  assert.equal(
+    runtime.pendingPermissions.get(`${input.runId}\0${request.officialRequestId}`)?.event,
+    event,
+  );
+
+  const malformed = await runtime.startTurn({
+    adapterId: 'synthetic',
+    async startTurn() {
+      const missingAction = { officialRequestId: 'official-missing-action' };
+      return {
+        ok: true,
+        status: 'permission_required',
+        permissionRequests: [missingAction],
+        turn: {
+          turnId: input.turnId,
+          events: [{ type: 'permission_request', data: missingAction }],
+        },
+      };
+    },
+  }, session, input);
+  assert.equal(malformed.ok, false, JSON.stringify(malformed));
+  assert.equal(malformed.code, 'invalid_adapter_receipt');
+});
+
+test('runtime_rejects_unissued_execution_fence_before_adapter_invocation', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  const writeScope = ['src/**'];
+  const executionFence = portableExecutionFence({
+    workspaceRoot: root,
+    writeScope,
+    userId: 'user-1',
+    grantVersion: 1,
+  });
+  let adapterCalls = 0;
+  const adapter = {
+    adapterId: 'portable-fixture',
+    async openSession(context) {
+      adapterCalls += 1;
+      return {
+        adapterId: context.adapterId || 'portable-fixture',
+        participantId: context.participantId,
+        role: context.role,
+        cwd: context.cwd,
+        executionFence: context.executionFence,
+      };
+    },
+  };
+  try {
+    const receipt = await new CollabRuntime().openSession(adapter, {
+      runId: 'run-unissued-fence',
+      participantId: 'worker-a',
+      role: 'worker',
+      cwd: root,
+      writeScope,
+      userId: 'user-1',
+      grantVersion: 1,
+      executionFence,
+    });
+
+    assert.equal(receipt.ok, false, JSON.stringify(receipt));
+    assert.equal(receipt.code, 'session_fence_mismatch');
+    assert.equal(receipt.details?.requirement, 'executionFence');
+    assert.equal(adapterCalls, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('branded_fence_rejects_same_path_workspace_or_temp_replacement', async (t) => {
+  if (process.platform !== 'darwin' || !await pathExists('/usr/bin/sandbox-exec')) {
+    t.skip('requires the macOS sandbox-exec branded factory');
+    return;
+  }
+  const parents = [];
+  try {
+    for (const replaced of ['workspace', 'temp']) {
+      const parent = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-fence-identity-')));
+      parents.push(parent);
+      const workspaceRoot = path.join(parent, 'workspace');
+      const tempRoot = path.join(parent, 'temp');
+      await mkdir(workspaceRoot);
+      await mkdir(tempRoot);
+      const writeScope = ['src/**'];
+      const created = await createCollabExecutionFence({
+        workspaceRoot,
+        tempRoot,
+        writeScope,
+        userId: 'user-1',
+        grantVersion: 1,
+      });
+      assert.equal(created.ok, true, JSON.stringify(created));
+
+      const target = replaced === 'workspace' ? workspaceRoot : tempRoot;
+      await rename(target, `${target}-original`);
+      await mkdir(target);
+      const checked = await validateCollabExecutionFenceHandle(created.fence, {
+        workspaceRoot,
+        writeScope,
+        userId: 'user-1',
+        grantVersion: 1,
+      });
+      let adapterCalls = 0;
+      const opened = await new CollabRuntime().openSession({
+        adapterId: 'portable-fixture',
+        async openSession(context) {
+          adapterCalls += 1;
+          return {
+            adapterId: 'portable-fixture',
+            participantId: context.participantId,
+            role: context.role,
+            cwd: context.cwd,
+          };
+        },
+      }, {
+        runId: `run-replaced-${replaced}`,
+        participantId: 'worker-a',
+        role: 'worker',
+        cwd: workspaceRoot,
+        writeScope,
+        userId: 'user-1',
+        grantVersion: 1,
+        executionFence: created.fence,
+      });
+
+      assert.equal(checked.ok, false, `${replaced}: ${JSON.stringify(checked)}`);
+      assert.equal(checked.code, 'session_fence_mismatch');
+      assert.match(checked.message, new RegExp(replaced, 'i'));
+      assert.equal(opened.ok, false, `${replaced}: ${JSON.stringify(opened)}`);
+      assert.equal(adapterCalls, 0);
+    }
+  } finally {
+    await Promise.all(parents.map((parent) => rm(parent, { recursive: true, force: true })));
+  }
+});
+
+test('factory_fence_rejects_same_path_workspace_or_temp_replacement_or_recreation', async () => {
+  const parents = [];
+  try {
+    for (const scenario of [
+      ['workspace', 'replacement'],
+      ['temp', 'replacement'],
+      ['workspace', 'deletion-recreation'],
+      ['temp', 'deletion-recreation'],
+    ]) {
+      const [replaced, mutation] = scenario;
+      const parent = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-factory-fence-')));
+      parents.push(parent);
+      const workspaceRoot = path.join(parent, 'workspace');
+      const tempRoot = path.join(parent, 'temp');
+      await mkdir(workspaceRoot);
+      await mkdir(tempRoot);
+      const prepared = await preparePortableExecutionFence({
+        root: workspaceRoot,
+        runId: `run-factory-fence-${replaced}-${mutation}`,
+        tempRoot,
+      });
+      assert.equal(prepared.prepared.ok, true, JSON.stringify(prepared.prepared));
+
+      const target = replaced === 'workspace' ? workspaceRoot : tempRoot;
+      if (mutation === 'replacement') {
+        await rename(target, `${target}-original`);
+      } else {
+        await rm(target, { recursive: true });
+      }
+      await mkdir(target);
+      let adapterCalls = 0;
+      const opened = await prepared.runtime.openSession({
+        adapterId: 'portable-fixture',
+        async openSession(context) {
+          adapterCalls += 1;
+          return {
+            adapterId: 'portable-fixture',
+            participantId: context.participantId,
+            role: context.role,
+            cwd: context.cwd,
+          };
+        },
+      }, prepared.context);
+
+      assert.equal(
+        opened.ok,
+        false,
+        `${replaced} ${mutation}: ${JSON.stringify(opened)}`,
+      );
+      assert.equal(opened.code, 'session_fence_mismatch');
+      assert.match(opened.message, new RegExp(replaced, 'i'));
+      assert.equal(adapterCalls, 0);
+      let resumeCalls = 0;
+      const resumed = await prepared.runtime.resumeSession({
+        adapterId: 'portable-fixture',
+        async resumeSession() {
+          resumeCalls += 1;
+          return {};
+        },
+      }, {
+        adapterId: 'portable-fixture',
+        participantId: prepared.context.participantId,
+        role: prepared.context.role,
+        cwd: prepared.context.cwd,
+        writeScope: prepared.context.writeScope,
+        userId: prepared.context.userId,
+        grantVersion: prepared.context.grantVersion,
+      }, prepared.context);
+      assert.equal(
+        resumed.ok,
+        false,
+        `${replaced} ${mutation} resume: ${JSON.stringify(resumed)}`,
+      );
+      assert.equal(resumed.code, 'session_fence_mismatch');
+      assert.equal(resumeCalls, 0);
+    }
+  } finally {
+    await Promise.all(parents.map((parent) => rm(parent, { recursive: true, force: true })));
+  }
+});
+
+test('factory_fence_rejects_a_reused_inode_with_a_different_birthtime', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-fence-inode-reuse-')));
+  try {
+    const { runtime, context } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-fence-inode-reuse',
+    });
+    const fence = context.executionFence;
+    const current = runtime.factoryFenceIdentities.get(fence);
+    const snapshotBeforeReuse = {
+      ...current,
+      workspace: { ...current.workspace, birthtimeNs: '1' },
+    };
+    const checked = await validateCollabExecutionFenceHandle(fence, {
+      workspaceRoot: context.cwd,
+      writeScope: context.writeScope,
+      factoryVerified: true,
+      trustedIdentity: snapshotBeforeReuse,
+    });
+    assert.equal(checked.code, 'session_fence_mismatch');
+    assert.match(checked.message, /workspace identity changed/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_rejects_a_factory_record_without_executable_proof', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  try {
+    const {
+      legacyRecord,
+      prepared,
+      managerCalls,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-legacy-fence',
+      bareRecord: true,
+    });
+
+    assert.equal(prepared.ok, false, JSON.stringify(prepared));
+    assert.equal(prepared.code, 'session_fence_mismatch');
+    assert.equal(managerCalls(), 1);
+    assert.equal(typeof legacyRecord.wrapInvocation, 'undefined');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_accepts_serialized_and_omitted_adapter_fences_after_context_custody', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  const makeAdapter = (adapterId, includeRecord, {
+    contextCustody = false,
+    fenceEnforced = false,
+  } = {}) => ({
+    adapterId,
+    ...(contextCustody ? { fenceCustody: 'context' } : {}),
+    async openSession(context) {
+      return {
+        adapterId,
+        participantId: context.participantId,
+        role: context.role,
+        cwd: context.cwd,
+        ...(includeRecord
+          ? { executionFence: structuredClone(includeRecord) }
+          : {}),
+        ...(fenceEnforced ? { fenceEnforced: true } : {}),
+      };
+    },
+  });
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-adapter-fence-shapes',
+    });
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+
+    const serialized = await runtime.openSession(
+      makeAdapter('codex', runtime.executionFenceRecord(prepared.executionFence)),
+      context,
+    );
+    const omitted = await runtime.openSession(
+      makeAdapter('claude-code-permission-host', null, { contextCustody: true }),
+      context,
+    );
+    const unattested = await runtime.openSession(
+      makeAdapter('unattested-adapter', null),
+      context,
+    );
+    const attested = await runtime.openSession(
+      makeAdapter('attested-adapter', null, { fenceEnforced: true }),
+      context,
+    );
+    let replayCalls = 0;
+    const replay = await runtime.openSession({
+      adapterId: 'serialized-replay',
+      async openSession(replayContext) {
+        replayCalls += 1;
+        return {
+          adapterId: replayContext.adapterId || 'serialized-replay',
+          participantId: replayContext.participantId,
+          role: replayContext.role,
+          cwd: replayContext.cwd,
+        };
+      },
+    }, {
+      ...context,
+      executionFence: runtime.executionFenceRecord(serialized.session.executionFence),
+    });
+
+    assert.equal(serialized.ok, true, JSON.stringify(serialized));
+    assert.equal(omitted.ok, true, JSON.stringify(omitted));
+    assert.equal(omitted.fenceObservation.observed, false);
+    assert.equal(omitted.fenceObservation.custody, 'context');
+    assert.equal(unattested.ok, false, JSON.stringify(unattested));
+    assert.equal(unattested.code, 'session_fence_mismatch');
+    assert.equal(attested.ok, true, JSON.stringify(attested));
+    assert.equal(attested.fenceObservation.observed, false);
+    assert.equal(attested.fenceObservation.custody, 'attested');
+    assert.equal(replay.ok, false, JSON.stringify(replay));
+    assert.equal(replay.code, 'session_fence_mismatch');
+    assert.equal(replayCalls, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_validates_context_root_and_write_scope_before_adapter_invocation', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  const otherRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-other-')));
+  let adapterCalls = 0;
+  const adapter = {
+    adapterId: 'portable-fixture',
+    async openSession(context) {
+      adapterCalls += 1;
+      return {
+        adapterId: context.adapterId || 'portable-fixture',
+        participantId: context.participantId,
+        role: context.role,
+        cwd: context.cwd,
+      };
+    },
+  };
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-fence-context-binding',
+    });
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+
+    const wrongRoot = await runtime.openSession(adapter, {
+      ...context,
+      cwd: otherRoot,
+    });
+    const wrongScope = await runtime.openSession(adapter, {
+      ...context,
+      writeScope: ['docs/**'],
+    });
+
+    assert.equal(wrongRoot.ok, false, JSON.stringify(wrongRoot));
+    assert.equal(wrongRoot.code, 'session_fence_mismatch');
+    assert.equal(wrongScope.ok, false, JSON.stringify(wrongScope));
+    assert.equal(wrongScope.code, 'session_fence_mismatch');
+    assert.equal(adapterCalls, 0);
+  } finally {
+    await Promise.all([
+      rm(root, { recursive: true, force: true }),
+      rm(otherRoot, { recursive: true, force: true }),
+    ]);
+  }
+});
+
+test('live_and_observation_fence_validators_require_external_bindings', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  const writeScope = ['src/**'];
+  const tempRoot = path.join(root, '.relay-collab-tmp');
+  await mkdir(tempRoot);
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-fence-external-bindings',
+      tempRoot,
+    });
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+
+    const missingContextScope = await validateCollabExecutionFenceHandle(
+      prepared.executionFence,
+      {
+        workspaceRoot: root,
+        userId: context.userId,
+        grantVersion: context.grantVersion,
+        factoryVerified: true,
+      },
+    );
+    const missingContextRoot = await validateCollabExecutionFenceHandle(
+      prepared.executionFence,
+      {
+        writeScope,
+        userId: context.userId,
+        grantVersion: context.grantVersion,
+        factoryVerified: true,
+      },
+    );
+    const observed = portableExecutionFence({
+      workspaceRoot: root,
+      tempRoot,
+      writeScope,
+      userId: context.userId,
+      grantVersion: context.grantVersion,
+    }).toRecord();
+    const missingObservationBindings = await validateCollabExecutionFenceObservation(
+      observed,
+      {
+        expected: prepared.executionFence,
+        userId: context.userId,
+        grantVersion: context.grantVersion,
+      },
+    );
+    let openCalls = 0;
+    const missingOpenScope = await runtime.openSession({
+      adapterId: 'portable-fixture',
+      async openSession() {
+        openCalls += 1;
+        return {};
+      },
+    }, {
+      ...context,
+      writeScope: undefined,
+    });
+    let resumeCalls = 0;
+    const missingResumeScope = await runtime.resumeSession({
+      adapterId: 'portable-fixture',
+      async resumeSession() {
+        resumeCalls += 1;
+        return {};
+      },
+    }, {
+      adapterId: 'portable-fixture',
+      participantId: context.participantId,
+      role: context.role,
+      cwd: context.cwd,
+      userId: context.userId,
+      grantVersion: context.grantVersion,
+    }, {
+      ...context,
+      writeScope: undefined,
+    });
+
+    assert.equal(missingContextScope.ok, false, JSON.stringify(missingContextScope));
+    assert.equal(missingContextScope.code, 'session_fence_mismatch');
+    assert.equal(missingContextRoot.ok, false, JSON.stringify(missingContextRoot));
+    assert.equal(missingContextRoot.code, 'session_fence_mismatch');
+    assert.equal(
+      missingObservationBindings.ok,
+      false,
+      JSON.stringify(missingObservationBindings),
+    );
+    assert.equal(missingObservationBindings.code, 'session_fence_mismatch');
+    assert.equal(missingOpenScope.ok, false, JSON.stringify(missingOpenScope));
+    assert.equal(missingOpenScope.code, 'session_fence_mismatch');
+    assert.equal(openCalls, 0);
+    assert.equal(missingResumeScope.ok, false, JSON.stringify(missingResumeScope));
+    assert.equal(missingResumeScope.code, 'session_fence_mismatch');
+    assert.equal(resumeCalls, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('workspace_manager_must_supply_the_expected_result_write_scope', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  const writeScope = ['src/**'];
+  const tempRoot = path.join(root, '.relay-collab-tmp');
+  await mkdir(tempRoot);
+  try {
+    const executionFence = portableExecutionFence({
+      workspaceRoot: root,
+      tempRoot,
+      writeScope,
+      userId: 'user-1',
+      grantVersion: 1,
+    }).toRecord();
+    const runtime = new CollabRuntime({
+      worktreeManager: {
+        async createResultWorkspace() {
+          return {
+            ok: true,
+            status: 'ready',
+            workspace: {
+              path: root,
+              executionFence,
+            },
+          };
+        },
+      },
+    });
+    const prepared = await runtime.prepareWorkspace({
+      run: {
+        runId: 'run-missing-manager-scope',
+        controlRoot: root,
+        mode: 'result',
+        userId: 'user-1',
+      },
+      node: {
+        nodeId: 'node-a',
+        writeScope,
+      },
+      participant: {
+        adapterId: 'portable-fixture',
+      },
+      turn: {
+        turnId: 'turn-missing-manager-scope',
+      },
+    });
+
+    assert.equal(prepared.ok, false, JSON.stringify(prepared));
+    assert.equal(prepared.code, 'session_fence_mismatch');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('persisted_official_receipt_without_live_handle_resumes_after_observation_validation', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-persisted-official-receipt',
+    });
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    const persistedSession = {
+      adapterId: 'codex',
+      participantId: context.participantId,
+      role: context.role,
+      cwd: root,
+      writeScope: context.writeScope,
+      userId: context.userId,
+      grantVersion: context.grantVersion,
+      officialRef: 'thread-persisted',
+    };
+    let resumeCalls = 0;
+    let receivedFence = null;
+    const resumed = await runtime.resumeSession({
+      adapterId: 'codex',
+      fenceCustody: 'context',
+      async resumeSession(session, expected) {
+        resumeCalls += 1;
+        receivedFence = session.executionFence;
+        assert.equal(expected.writeScope[0], 'src/**');
+        return {
+          ok: true,
+          status: 'ready',
+          mode: 'native',
+          session: persistedSession,
+        };
+      },
+    }, persistedSession, context);
+
+    assert.equal(resumed.ok, true, JSON.stringify(resumed));
+    assert.equal(resumeCalls, 1);
+    assert.deepEqual(receivedFence, runtime.executionFenceRecord(prepared.executionFence));
+    assert.equal(typeof receivedFence.wrapInvocation, 'undefined');
+    assert.equal(Object.hasOwn(receivedFence, 'profile'), false);
+    assert.equal(resumed.session.executionFence, context.executionFence);
+    assert.equal(resumed.session.officialRef, persistedSession.officialRef);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('start_turn_does_not_confer_custody_on_an_adapter_fence_observation', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  try {
+    const {
+      runtime,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-start-turn-fence-observation',
+    });
+    const observation = portableExecutionFence({
+      workspaceRoot: root,
+      writeScope: context.writeScope,
+      userId: context.userId,
+      grantVersion: context.grantVersion,
+    });
+    let startCalls = 0;
+    let observedSessionFence = null;
+    const input = {
+      runId: context.runId,
+      participantId: context.participantId,
+      node: { nodeId: 'node-a' },
+      turnId: 'turn-start-fence-observation',
+      turn: { attempt: 1 },
+    };
+    const result = await runtime.startTurn({
+      adapterId: 'portable-fixture',
+      async startTurn(session) {
+        startCalls += 1;
+        observedSessionFence = session.executionFence;
+        return {
+          ok: true,
+          status: 'completed',
+          turn: {
+            adapterId: 'portable-fixture',
+            participantId: context.participantId,
+            turnId: input.turnId,
+            attempt: 1,
+          },
+          result: {
+            outcome: 'propose',
+            body: { observed: true },
+          },
+          executionFence: observation,
+        };
+      },
+    }, {
+      adapterId: 'portable-fixture',
+      participantId: context.participantId,
+      executionFence: observation,
+    }, input);
+    let openCalls = 0;
+    const replay = await runtime.openSession({
+      adapterId: 'portable-fixture',
+      async openSession() {
+        openCalls += 1;
+        return {};
+      },
+    }, {
+      ...context,
+      executionFence: observation,
+    });
+
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(startCalls, 1);
+    assert.equal(observedSessionFence, observation);
+    assert.equal(isTrustedCollabExecutionFence(observation), false);
+    assert.equal(runtime.factoryFenceIdentities.has(observation), false);
+    assert.equal(replay.ok, false, JSON.stringify(replay));
+    assert.equal(replay.code, 'session_fence_mismatch');
+    assert.equal(openCalls, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_resume_rejects_a_persisted_fence_before_adapter_invocation', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  const writeScope = ['src/**'];
+  const persistedFence = portableExecutionFence({
+    workspaceRoot: root,
+    writeScope,
+    userId: 'user-1',
+    grantVersion: 1,
+  }).toRecord();
+  const persistedSession = {
+    adapterId: 'portable-fixture',
+    participantId: 'worker-a',
+    role: 'worker',
+    cwd: root,
+    writeScope,
+    userId: 'user-1',
+    grantVersion: 1,
+    executionFence: persistedFence,
+  };
+  let adapterCalls = 0;
+  const adapter = {
+    adapterId: 'portable-fixture',
+    async resumeSession(session) {
+      adapterCalls += 1;
+      return session;
+    },
+  };
+  try {
+    const receipt = await new CollabRuntime().resumeSession(
+      adapter,
+      persistedSession,
+      {
+        runId: 'run-persisted-fence',
+        participantId: 'worker-a',
+        role: 'worker',
+        cwd: root,
+        writeScope,
+        userId: 'user-1',
+        grantVersion: 1,
+        executionFence: null,
+      },
+    );
+
+    assert.equal(receipt.ok, false, JSON.stringify(receipt));
+    assert.equal(receipt.code, 'session_fence_mismatch');
+    assert.equal(receipt.details?.requirement, 'executionFence');
+    assert.equal(adapterCalls, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('scheduler_binds_p4_receipts_to_a_p5_workspace_and_fixture_fence', async () => {
+  const runId = 'run-runtime-success';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(successfulEvents()),
+      stderr: '',
+    }),
+  });
+  try {
+    const { scheduler } = harness;
+
+    const run = await scheduler.run(runId);
+    const snapshot = await scheduler.status(runId);
+    assert.equal(
+      run.status,
+      'completed',
+      JSON.stringify({
+        run,
+        turns: snapshot.run.turns,
+        results: snapshot.run.results,
+      }),
+    );
+    const accepted = snapshot.run.results.find((result) => (
+      result.nodeId === 'node-a' && result.status === 'accepted'
+    ));
+    assert.ok(accepted, JSON.stringify(snapshot.run.results));
+    assert.deepEqual(accepted.body, { summary: 'adapter-bound result' });
+
+    const turn = snapshot.run.turns.find((item) => item.turnId === accepted.turnId);
+    assert.equal(turn.adapterStatus, 'completed');
+    assert.equal(turn.sessionBinding.participantId, workerParticipant.participantId);
+    assert.equal(turn.sessionBinding.cwd, turn.workspace.path);
+    assert.equal(turn.executionFence.verified, true);
+    assert.equal(turn.executionFence.fixtureOnly, true);
+    assert.equal(
+      path.dirname(path.dirname(turn.workspace.path)),
+      path.join(harness.root, '.relay', 'collab', runId),
+    );
+    assert.equal(harness.invocations.length, 1);
+    assert.equal(harness.invocations[0].cwd, turn.workspace.path);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('worktree result and its peer message are delivered only after durable capture', async () => {
+  const runId = 'run-runtime-capture-ordering';
+  let releaseCapture;
+  const captureRelease = new Promise((resolve) => {
+    releaseCapture = resolve;
+  });
+  let observeCapture;
+  const captureStarted = new Promise((resolve) => {
+    observeCapture = resolve;
+  });
+  let commandError = null;
+  let reviewInputs = null;
+  let reviewArtifacts = null;
+  let reviewArtifactInput = null;
+  const harness = await setupRuntimeHarness({
+    runId,
+    mode: 'worktree',
+    task: 'T088',
+    withStartGrant: true,
+    runtimeFactory: (options) => new class extends CollabRuntime {
+      async prepareWorkspace(input) {
+        if (input.node.nodeId === 'review') reviewArtifacts = structuredClone(input.acceptedArtifacts);
+        return super.prepareWorkspace(input);
+      }
+
+      async startTurn(adapter, session, input, runtimeOptions) {
+        if (input.node.nodeId === 'review') {
+          reviewInputs = structuredClone(input.authorizedInputs);
+          reviewArtifactInput = structuredClone(runtimeOptions?.artifactInput ?? null);
+        }
+        return super.startTurn(adapter, session, input, runtimeOptions);
+      }
+    }(options),
+    runCommand: async (invocation) => {
+      if (path.basename(invocation.cwd) === 'review') {
+        return { exitCode: 0, signal: null, stdout: jsonl(successfulEvents({ reviewed: true })), stderr: '' };
+      }
+      try {
+        const sourceDir = path.join(invocation.cwd, 'src');
+        await mkdir(sourceDir, { recursive: true });
+        await writeFile(path.join(sourceDir, 'captured.txt'), 'durable result\n');
+      } catch (error) {
+        commandError = error;
+        throw error;
+      }
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl(successfulEvents({
+          result: { summary: 'durable worktree result' },
+          relayMessage: { to: 'initiator-1', body: 'The review artifact is ready' },
+        })),
+        stderr: '',
+      };
+    },
+  });
+  try {
+    const updated = planRequest(harness.root, runId, workerParticipant);
+    updated.expectedPlanRevision = 1;
+    updated.requestId = `${runId}-assigned`;
+    updated.nodes[0].title = 'Write the fixture artifact';
+    updated.nodes[0].acceptance = 'The artifact is ready for review';
+    updated.nodes.push({
+      nodeId: 'review',
+      participantId: workerParticipant.participantId,
+      title: 'Review the fixture artifact',
+      acceptance: 'Report a review without changes',
+      dependsOn: ['node-a'],
+      writeScope: [],
+    });
+    assert.equal((await harness.scheduler.plan(updated)).status, 'completed');
+
+    const realCapture = harness.manager.captureTurnOutput.bind(harness.manager);
+    harness.manager.captureTurnOutput = async (input) => {
+      observeCapture();
+      await captureRelease;
+      return realCapture(input);
+    };
+
+    const running = harness.scheduler.run(runId);
+    const observed = await Promise.race([
+      captureStarted.then(() => ({ captureObserved: true, earlyResult: null })),
+      running.then(
+        (earlyResult) => ({ captureObserved: false, earlyResult }),
+        (error) => ({ captureObserved: false, earlyResult: { error: error.message } }),
+      ),
+    ]);
+    const { captureObserved } = observed;
+    let earlyResult = null;
+    if (!captureObserved) {
+      releaseCapture();
+      earlyResult = observed.earlyResult;
+    }
+    assert.equal(
+      captureObserved,
+      true,
+      `scheduler did not invoke durable capture: ${JSON.stringify({
+        earlyResult,
+        invocations: harness.invocations,
+        commandError: commandError ? {
+          message: commandError.message,
+          code: commandError.code,
+          stack: commandError.stack,
+        } : null,
+      })}`,
+    );
+
+    const pending = await harness.scheduler.status(runId);
+    assert.equal(
+      pending.run.results.some((result) => result.status === 'accepted'),
+      false,
+      JSON.stringify(pending.run.results),
+    );
+    const pendingInbox = await harness.scheduler.inbox({
+      root: harness.root,
+      action: 'inbox',
+      runId,
+      recipient: 'initiator-1',
+      limit: 10,
+    });
+    assert.deepEqual(pendingInbox.details.items, []);
+
+    releaseCapture();
+    const completed = await running;
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+    const snapshot = await harness.scheduler.status(runId);
+    const accepted = snapshot.run.results.find((result) => result.status === 'accepted');
+    assert.ok(accepted, JSON.stringify(snapshot.run.results));
+    assert.deepEqual(accepted.body, { summary: 'durable worktree result' });
+    const peerMessage = snapshot.run.messages.find((item) => item.kind === 'message');
+    assert.equal(peerMessage?.recipient, 'initiator-1');
+    assert.equal(peerMessage?.sentFromTurn, accepted.turnId);
+    assert.match(accepted.artifactId, /^artifact-[0-9a-f]{24}$/);
+    const artifactState = JSON.parse(await readFile(
+      path.join(harness.root, '.relay', 'collab', runId, 'artifacts.json'),
+      'utf8',
+    ));
+    const artifact = artifactState.artifacts.find(
+      (item) => item.artifactId === accepted.artifactId,
+    );
+    assert.ok(artifact, JSON.stringify(artifactState.artifacts));
+    assert.equal(artifact.turnId, accepted.turnId);
+    assert.deepEqual(accepted.artifactIds, [accepted.artifactId]);
+    assert.equal(accepted.artifactDigest, artifact.sha256);
+    assert.equal(artifact.ref.resultId, accepted.resultId);
+    assert.equal(artifact.ref.baseSha, harness.head);
+    assert.equal(artifact.ref.executionRoot, harness.executionRoot);
+    assert.equal(artifact.ref.executionBranch, harness.executionBranch);
+    assert.match(artifact.ref.resultDigest, /^sha256:[0-9a-f]{64}$/);
+    assert.deepEqual(reviewInputs.results[0].artifact, {
+      artifactId: accepted.artifactId,
+      digest: accepted.artifactDigest,
+      turnId: accepted.turnId,
+    });
+    assert.deepEqual(reviewArtifacts, [{
+      nodeId: accepted.nodeId,
+      nodeRevision: accepted.nodeRevision,
+      resultId: accepted.resultId,
+      artifactId: accepted.artifactId,
+      artifactDigest: accepted.artifactDigest,
+    }]);
+    const reviewInputRoot = path.join(
+      harness.root,
+      '.relay',
+      'collab',
+      runId,
+      'inputs',
+      'review',
+    );
+    assert.deepEqual(reviewArtifactInput, {
+      root: reviewInputRoot,
+      manifestPath: path.join(reviewInputRoot, '.artifacts.json'),
+    });
+    const review = snapshot.run.turns.find((item) => item.nodeId === 'review');
+    assert.deepEqual(review.inputSnapshot.dependencyVersions[0].artifact, reviewInputs.results[0].artifact);
+  } finally {
+    releaseCapture();
+    await harness.cleanup();
+  }
+});
+
+test('runtime exposes the accepted upstream delta manifest in the successor prompt', async (t) => {
+  const runId = 'run-runtime-accepted-tree-input';
+  const harness = await setupRuntimeHarness({
+    runId,
+    mode: 'worktree',
+    task: 'T088',
+    withStartGrant: true,
+    runCommand: async (invocation) => {
+      const source = path.join(invocation.cwd, 'src');
+      await mkdir(source, { recursive: true });
+      await writeFile(path.join(source, 'upstream.txt'), 'upstream fixture\n');
+      return { exitCode: 0, signal: null, stdout: jsonl(successfulEvents()), stderr: '' };
+    },
+  });
+  t.after(harness.cleanup);
+  const completed = await harness.scheduler.run(runId);
+  assert.equal(completed.status, 'completed', JSON.stringify(completed));
+  const { run } = await harness.scheduler.status(runId);
+  const accepted = run.results.find((result) => result.status === 'accepted');
+  assert.ok(accepted);
+  const { artifactId, artifactDigest } = accepted;
+  const upstreamVersion = {
+    nodeId: accepted.nodeId,
+    nodeRevision: accepted.nodeRevision,
+    resultId: accepted.resultId,
+    artifact: {
+      artifactId,
+      digest: artifactDigest,
+      turnId: accepted.turnId,
+    },
+  };
+  const readOnlyVersion = {
+    nodeId: 'review-node',
+    nodeRevision: 1,
+    resultId: 'result-readonly',
+    artifact: null,
+  };
+  const participant = { ...workerParticipant, participantId: 'worker-b' };
+  const node = {
+    nodeId: 'node-b',
+    participantId: participant.participantId,
+    role: 'worker',
+    dependsOn: [upstreamVersion.nodeId, readOnlyVersion.nodeId],
+    inputRefs: [],
+    writeScope: ['src/**'],
+  };
+  const turn = {
+    turnId: 'turn-b',
+    inputSnapshot: { dependencyVersions: [upstreamVersion, readOnlyVersion] },
+  };
+  const runtime = new CollabRuntime({ worktreeManager: harness.manager });
+  const request = {
+    run,
+    node,
+    participant,
+    turn,
+    acceptedArtifacts: [{ ...upstreamVersion, artifactId, artifactDigest }],
+  };
+  const foreign = await runtime.prepareWorkspace({
+    ...request,
+    acceptedArtifacts: [{ ...request.acceptedArtifacts[0], nodeId: 'foreign-node' }],
+  });
+  assert.equal(foreign.ok, false);
+  assert.equal(foreign.code, 'artifact_input_mismatch');
+  const missing = await runtime.prepareWorkspace({
+    ...request,
+    acceptedArtifacts: [],
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, 'artifact_input_mismatch');
+  const readOnlyInjected = await runtime.prepareWorkspace({
+    ...request,
+    acceptedArtifacts: [{ ...readOnlyVersion, artifactId, artifactDigest }],
+  });
+  assert.equal(readOnlyInjected.ok, false);
+  assert.equal(readOnlyInjected.code, 'artifact_input_mismatch');
+  const mismatchedArtifact = await runtime.prepareWorkspace({
+    ...request,
+    acceptedArtifacts: [{
+      ...request.acceptedArtifacts[0],
+      artifactId: `artifact-${'0'.repeat(24)}`,
+    }],
+  });
+  assert.equal(mismatchedArtifact.ok, false);
+  assert.equal(mismatchedArtifact.code, 'artifact_input_mismatch');
+  const mismatchedDigest = await runtime.prepareWorkspace({
+    ...request,
+    acceptedArtifacts: [{
+      ...request.acceptedArtifacts[0],
+      artifactDigest: `sha256:${'0'.repeat(64)}`,
+    }],
+  });
+  assert.equal(mismatchedDigest.ok, false);
+  assert.equal(mismatchedDigest.code, 'artifact_input_mismatch');
+  const prepared = await runtime.prepareWorkspace(request);
+  assert.equal(prepared.ok, true, prepared.message);
+  const inputRoot = path.join(harness.root, '.relay', 'collab', runId, 'inputs', 'node-b');
+  const manifestPath = path.join(inputRoot, '.artifacts.json');
+  assert.deepEqual(prepared.artifactInput, { root: inputRoot, manifestPath });
+  let envelope;
+  const adapter = createSyntheticAdapter({
+    runCommand: async (invocation) => {
+      const encoded = invocation.args.at(-1)
+        .split('<relay_collab_data encoding="base64">')[1]
+        .split('</relay_collab_data>')[0]
+        .trim();
+      envelope = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+      return { exitCode: 0, signal: null, stdout: jsonl(successfulEvents()), stderr: '' };
+    },
+  });
+  const opened = await runtime.openSession(adapter, runtime.sessionContext({
+    run,
+    node,
+    participant,
+    workspace: prepared.workspace,
+    executionFence: prepared.executionFence,
+  }));
+  assert.equal(opened.ok, true, opened.message);
+  const messages = [{ sender: 'operator', body: 'Use the upstream result.' }];
+  const result = await runtime.startTurn(adapter, opened.session, {
+    runId,
+    node,
+    participantId: participant.participantId,
+    turnId: turn.turnId,
+    messages,
+  }, { artifactInput: prepared.artifactInput });
+  assert.equal(result.ok, true, result.message);
+  assert.deepEqual(messages, [{ sender: 'operator', body: 'Use the upstream result.' }]);
+  assert.deepEqual(envelope.messages[0], messages[0]);
+  assert.ok(envelope.messages[1].body.includes(manifestPath));
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  assert.deepEqual(manifest.artifacts[0].files, [{ path: 'src/upstream.txt', mode: '100644' }]);
+  assert.equal(
+    await readFile(path.join(inputRoot, artifactId, 'src/upstream.txt'), 'utf8'),
+    'upstream fixture\n',
+  );
+});
+
+test('a read-only worktree node can report its review without producing a writer artifact', async () => {
+  const runId = 'run-runtime-read-only-review';
+  const harness = await setupRuntimeHarness({
+    runId,
+    mode: 'worktree',
+    task: 'T088',
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(successfulEvents({ review: 'approved' })),
+      stderr: '',
+    }),
+  });
+  try {
+    const updated = planRequest(harness.root, runId, workerParticipant);
+    updated.expectedPlanRevision = 1;
+    updated.requestId = `${runId}-readonly`;
+    updated.nodes[0].writeScope = [];
+    assert.equal((await harness.scheduler.plan(updated)).status, 'completed');
+    await harness.scheduler.run(runId);
+    const { run } = (await harness.store.recover(runId)).state;
+    const result = run.results.find((item) => item.status === 'accepted');
+    assert.deepEqual(result?.body, { review: 'approved' });
+    assert.equal(result.artifactId, undefined);
+    assert.deepEqual(run.turns[0].executionFence.writeScope, []);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('runtime_passes_the_current_mode_and_task_to_the_approval_store_factory', async () => {
+  const runId = 'run-runtime-approval-store-binding';
+  let captured = null;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    task: 'T088',
+    runtimeFactory: ({ worktreeManager, now }) => new CollabRuntime({
+      worktreeManager,
+      now,
+      async approvalStoreFactory(options) {
+        captured = options;
+        return {
+          ok: true,
+          status: 'ready',
+          store: {
+            adapterId: options.adapterId,
+            getApproval() {
+              return null;
+            },
+            async consumePermissionApproval() {
+              return { ok: false, code: 'not_used' };
+            },
+          },
+        };
+      },
+    }),
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(successfulEvents({ summary: 'worktree approval binding' })),
+      stderr: '',
+    }),
+  });
+  try {
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+    assert.ok(captured);
+    assert.equal(captured.adapterId, workerParticipant.adapterId);
+    assert.equal(captured.mode, 'result');
+    assert.equal(captured.task, 'T088');
+    assert.equal(captured.startGrant.generation, harness.startGrant.generation);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('plan_rejects_a_participant_without_a_bound_adapter_before_creating_execution_state', async () => {
+  const runId = 'run-runtime-plan-missing-adapter';
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapters: {},
+    planShouldComplete: false,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    assert.equal(harness.planned.status, 'rejected', JSON.stringify(harness.planned));
+    assert.equal(harness.planned.code, 'capability_unsupported');
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.planRevision, 0);
+    assert.equal(snapshot.run.nodes.length, 0);
+    assert.equal(snapshot.run.turns.length, 0);
+    assert.equal(
+      await pathExists(path.join(harness.root, '.relay', 'collab', runId, 'results')),
+      false,
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('plan_rejects_an_unverified_adapter_capability_before_creating_execution_state', async () => {
+  const runId = 'run-runtime-plan-unverified-adapter';
+  const unverified = createSyntheticAdapter({
+    profile: {
+      status: 'ready',
+      verified: false,
+      models: ['fixture-model'],
+    },
+  });
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapters: { synthetic: unverified },
+    planShouldComplete: false,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    assert.equal(harness.planned.status, 'rejected', JSON.stringify(harness.planned));
+    assert.equal(harness.planned.code, 'capability_unsupported');
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.planRevision, 0);
+    assert.equal(snapshot.run.nodes.length, 0);
+    assert.equal(snapshot.run.turns.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('plan_rejects_an_ambiguous_adapter_id_profile_for_a_generic_participant', async () => {
+  const runId = 'run-runtime-plan-ambiguous-adapter';
+  const first = createSyntheticAdapter({
+    profile: {
+      status: 'ready',
+      verified: true,
+      models: ['fixture-model-a'],
+    },
+  });
+  const second = createSyntheticAdapter({
+    profile: {
+      status: 'ready',
+      verified: true,
+      models: ['fixture-model-b'],
+    },
+  });
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapters: {
+      'profile-a': first,
+      'profile-b': second,
+    },
+    planShouldComplete: false,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    assert.equal(harness.planned.status, 'rejected', JSON.stringify(harness.planned));
+    assert.equal(harness.planned.code, 'capability_unsupported');
+    assert.match(harness.planned.error?.message || '', /ambiguous/i);
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.planRevision, 0);
+    assert.equal(snapshot.run.nodes.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('plan_rejects_a_verified_capability_profile_for_a_different_adapter_id', async () => {
+  const runId = 'run-runtime-plan-mismatched-capability-adapter';
+  const base = createSyntheticAdapter();
+  const mismatched = {
+    ...base,
+    getCapability() {
+      return {
+        ...base.getCapability(),
+        adapterId: 'another-adapter',
+      };
+    },
+  };
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapters: { synthetic: mismatched },
+    planShouldComplete: false,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    assert.equal(harness.planned.status, 'rejected', JSON.stringify(harness.planned));
+    assert.equal(harness.planned.code, 'capability_unsupported');
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.planRevision, 0);
+    assert.equal(snapshot.run.nodes.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('plan_prefers_a_participant_specific_adapter_over_shared_adapter_id_profiles', async () => {
+  const runId = 'run-runtime-plan-participant-specific-adapter';
+  const baseSpecific = createSyntheticAdapter({
+    profile: {
+      status: 'ready',
+      verified: true,
+      models: ['fixture-model-a'],
+    },
+  });
+  let capabilityReads = 0;
+  const specific = {
+    ...baseSpecific,
+    getCapability() {
+      capabilityReads += 1;
+      return baseSpecific.getCapability();
+    },
+  };
+  const other = createSyntheticAdapter({
+    profile: {
+      status: 'ready',
+      verified: true,
+      models: ['fixture-model-b'],
+    },
+  });
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapters: {
+      [workerParticipant.participantId]: specific,
+      'other-profile': other,
+    },
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    assert.equal(harness.planned.status, 'completed', JSON.stringify(harness.planned));
+    assert.ok(capabilityReads > 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('dispatch_revalidates_a_missing_adapter_before_dispatch_intent_or_workspace_effect', async () => {
+  const runId = 'run-runtime-dispatch-missing-adapter';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  try {
+    harness.scheduler.adapters[workerParticipant.participantId] = null;
+    harness.scheduler.adapters[workerParticipant.adapterId] = null;
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked.code, 'capability_unsupported');
+    assert.match(result.blocked.message, /adapter/i);
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.turns.length, 0);
+    assert.equal(snapshot.run.scheduler?.dispatchIntents?.length || 0, 0);
+    assert.equal(harness.invocations.length, 0);
+    assert.equal(
+      await pathExists(path.join(harness.root, '.relay', 'collab', runId, 'results')),
+      false,
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('dispatch_revalidates_capability_before_dispatch_intent_or_workspace_effect', async () => {
+  const runId = 'run-runtime-dispatch-unverified-adapter';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => {
+      throw new Error('adapter must not run');
+    },
+  });
+  const unverified = createSyntheticAdapter({
+    profile: {
+      status: 'ready',
+      verified: false,
+      models: ['fixture-model'],
+    },
+  });
+  try {
+    harness.scheduler.adapters[workerParticipant.participantId] = unverified;
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked.code, 'capability_unsupported');
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.turns.length, 0);
+    assert.equal(snapshot.run.scheduler?.dispatchIntents?.length || 0, 0);
+    assert.equal(harness.invocations.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('p4_success_without_a_current_result_fails_with_the_adapter_reason', async () => {
+  const runId = 'run-runtime-missing-result';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-missing' },
+        { type: 'turn.completed' },
+      ]),
+      stderr: '',
+    }),
+  });
+  try {
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked.code, 'node_failed');
+    assert.match(result.blocked.message, /without a current-turn result/i);
+
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.results.length, 0);
+    assert.equal(snapshot.run.turns[0].status, 'failed');
+    assert.equal(snapshot.run.turns[0].failure.code, 'missing_result');
+    assert.match(snapshot.run.turns[0].failure.message, /without a current-turn result/i);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('p4_structured_failure_is_persisted_as_failure_not_a_proposed_result', async () => {
+  const runId = 'run-runtime-failure';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-failure' },
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'fail',
+            code: 'provider_quota_exhausted',
+            message: 'provider quota is exhausted',
+          }),
+        },
+        { type: 'turn.completed' },
+      ]),
+      stderr: '',
+    }),
+  });
+  try {
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.match(result.blocked.message, /provider quota is exhausted/i);
+    assert.equal(result.blocked.failureCode, 'provider_quota_exhausted');
+
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.results.length, 0);
+    assert.equal(snapshot.run.turns[0].status, 'failed');
+    assert.equal(snapshot.run.turns[0].failure.code, 'provider_quota_exhausted');
+    assert.equal(snapshot.run.turns[0].failure.message, 'provider quota is exhausted');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('runtime_rejects_a_negative_receipt_without_status_instead_of_accepting_an_empty_result', async () => {
+  const runtime = new CollabRuntime();
+  const adapter = {
+    ...createSyntheticAdapter(),
+    async startTurn() {
+      return {
+        ok: false,
+        code: 'provider_unavailable',
+        message: 'official provider did not start',
+      };
+    },
+  };
+  const result = await runtime.startTurn(adapter, {}, {
+    runId: 'run-negative-receipt',
+    participantId: workerParticipant.participantId,
+    turnId: 'turn-negative-receipt',
+  });
+  assert.equal(result.kind, 'failure', JSON.stringify(result));
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.code, 'provider_unavailable');
+});
+
+test('runtime_rejects_adapter_turns_with_mismatched_turn_attempt_or_session_binding', async () => {
+  const runtime = new CollabRuntime();
+  const session = {
+    adapterId: 'synthetic',
+    participantId: 'worker-a',
+    relaySessionId: 'relay-session-current',
+    officialRef: 'official-session-current',
+    capabilityBinding: { configurationDigest: 'configuration-current' },
+  };
+  const input = {
+    runId: 'run-turn-binding',
+    participantId: 'worker-a',
+    node: { nodeId: 'node-a' },
+    turnId: 'turn-current',
+    turn: { attempt: 2 },
+  };
+  const currentTurn = {
+    adapterId: 'synthetic',
+    participantId: 'worker-a',
+    turnId: 'turn-current',
+    attempt: 2,
+    sessionId: 'relay-session-current',
+    officialRef: 'official-session-current',
+    capabilityBinding: { configurationDigest: 'configuration-current' },
+  };
+  for (const override of [
+    { turnId: 'turn-old' },
+    { attempt: 1 },
+    { sessionId: 'relay-session-old' },
+    { officialRef: 'official-session-old' },
+    { participantId: 'worker-other' },
+    { capabilityBinding: { configurationDigest: 'configuration-old' } },
+  ]) {
+    const adapter = {
+      adapterId: 'synthetic',
+      async startTurn() {
+        return {
+          ok: true,
+          status: 'completed',
+          turn: { ...currentTurn, ...override },
+          result: { outcome: 'propose', body: { mustNotBeAccepted: true } },
+        };
+      },
+    };
+    const result = await runtime.startTurn(adapter, session, input);
+    assert.equal(result.kind, 'failure', JSON.stringify({ override, result }));
+    assert.equal(result.code, 'adapter_turn_mismatch', JSON.stringify({ override, result }));
+  }
+  assert.equal(runtime.liveTurns.size, 0);
+});
+
+test('runtime_normalizes_official_reply_envelopes_without_losing_business_bodies', async () => {
+  const runtime = new CollabRuntime();
+  const input = {
+    runId: 'run-reply-envelope',
+    participantId: 'worker-a',
+    node: { nodeId: 'node-a' },
+    turnId: 'turn-reply-envelope',
+    turn: { attempt: 1 },
+  };
+  const runAdapter = async (adapterId, result) => {
+    const adapter = {
+      adapterId,
+      async startTurn() {
+        return {
+          ok: true,
+          status: 'completed',
+          turn: {
+            adapterId,
+            participantId: 'worker-a',
+            turnId: input.turnId,
+            attempt: 1,
+          },
+          result,
+        };
+      },
+    };
+    return runtime.startTurn(adapter, {
+      adapterId,
+      participantId: 'worker-a',
+    }, input);
+  };
+
+  const explicit = await runAdapter('controller-managed', {
+    outcome: 'propose',
+    body: { controllerBody: true },
+    waitingOn: [],
+  });
+  assert.equal(explicit.outcome, 'propose', JSON.stringify(explicit));
+  assert.deepEqual(explicit.body, { controllerBody: true });
+
+  const managedBody = await runAdapter('controller-managed', {
+    body: { preserved: true },
+  });
+  assert.deepEqual(managedBody.body, { preserved: true });
+
+  const arbitraryJson = await runAdapter('synthetic', {
+    text: '{"greeting":"hello"}',
+    stopReason: 'end_turn',
+  });
+  assert.deepEqual(arbitraryJson.body, { greeting: 'hello' });
+
+  const textBusiness = await runAdapter('kimi-code', {
+    text: 'plain business answer',
+    stopReason: 'end_turn',
+  });
+  assert.deepEqual(textBusiness.body, {
+    text: 'plain business answer',
+    stopReason: 'end_turn',
+  });
+
+  const claudeWrapped = await runAdapter('claude-code-permission-host', {
+    summary: {
+      outcome: 'propose',
+      body: { claudeBody: true },
+    },
+    permissionDenials: [{ tool_name: 'Read' }],
+    raw: { type: 'result' },
+  });
+  assert.equal(claudeWrapped.outcome, 'propose', JSON.stringify(claudeWrapped));
+  assert.deepEqual(claudeWrapped.body, { claudeBody: true });
+  assert.deepEqual(claudeWrapped.permissionDenials, [{ tool_name: 'Read' }]);
+});
+
+test('normalized_reply_body_reaches_dependent_authorized_inputs', async () => {
+  const runId = 'run-reply-dependent-body';
+  const fixture = await makeRuntimeRoot();
+  const participantA = {
+    participantId: 'worker-a',
+    adapterId: 'receipt-a',
+    role: 'worker',
+    writeScope: [],
+  };
+  const participantB = {
+    participantId: 'worker-b',
+    adapterId: 'receipt-b',
+    role: 'reviewer',
+    writeScope: [],
+  };
+  const constraints = {
+    version: 1,
+    participants: [participantA, participantB],
+    dependencies: [],
+    allowedModes: ['result'],
+    returnTo: 'managed',
+    acceptance: 'fixture acceptance',
+  };
+  const store = new CollabStore({ controlRoot: fixture.root });
+  const managerReceipt = await createSyntheticFencedCollabWorktreeManager({
+    controlRoot: fixture.root,
+  });
+  assert.equal(managerReceipt.ok, true, managerReceipt.message);
+  const adapter = (adapterId, startTurn) => ({
+    adapterId,
+    async getCapability() {
+      return {
+        adapterId,
+        version: 'fixture-1',
+        evidenceRef: `fixture://${adapterId}`,
+        verified: true,
+        operations: [
+          'probe',
+          'openSession',
+          'resumeSession',
+          'startTurn',
+          'readEvents',
+          'cancelTurn',
+          'closeSession',
+        ],
+      };
+    },
+    async probe() {
+      return this.getCapability();
+    },
+    async openSession(context) {
+      return {
+        adapterId,
+        participantId: context.participantId,
+        role: context.role,
+        cwd: context.cwd,
+        executionFence: context.executionFence,
+      };
+    },
+    async resumeSession(session) {
+      return session;
+    },
+    startTurn,
+    async readEvents() {
+      return { ok: true, status: 'events', events: [] };
+    },
+    async cancelTurn(turn) {
+      return {
+        ok: true,
+        status: 'terminated',
+        turn,
+        termination: { exited: true },
+      };
+    },
+    async closeSession() {
+      return { ok: true, status: 'closed' };
+    },
+  });
+  let dependentInputs = null;
+  const adapters = {
+    'worker-a': adapter('receipt-a', async (_session, input) => ({
+      ok: true,
+      status: 'completed',
+      turn: {
+        adapterId: 'receipt-a',
+        participantId: 'worker-a',
+        turnId: input.turnId,
+        attempt: input.turn.attempt,
+      },
+      result: {
+        text: '{"greeting":"hello"}',
+        stopReason: 'end_turn',
+      },
+    })),
+    'worker-b': adapter('receipt-b', async (_session, input) => {
+      dependentInputs = structuredClone(input.authorizedInputs);
+      return {
+        ok: true,
+        status: 'completed',
+        turn: {
+          adapterId: 'receipt-b',
+          participantId: 'worker-b',
+          turnId: input.turnId,
+          attempt: input.turn.attempt,
+        },
+        result: {
+          outcome: 'propose',
+          body: { reviewed: true },
+        },
+      };
+    }),
+  };
+  try {
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: fixture.root,
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        initiator: { id: 'initiator-1', kind: 'initiator' },
+        baseSha: fixture.head,
+        grantVersion: 1,
+        planRevision: 0,
+        currentCandidateId: null,
+        constraints,
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      sequence: 0,
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    const scheduler = new CollabScheduler({
+      store,
+      adapters,
+      worktreeManager: managerReceipt.manager,
+    });
+    const planned = await scheduler.plan({
+      root: fixture.root,
+      action: 'plan',
+      runId,
+      expectedPlanRevision: 0,
+      participants: [participantA, participantB],
+      nodes: [
+        {
+          nodeId: 'node-a',
+          participantId: 'worker-a',
+          role: 'worker',
+          nodeRevision: 1,
+          grantVersion: 1,
+          dependsOn: [],
+          inputRefs: [],
+          writeScope: [],
+        },
+        {
+          nodeId: 'node-b',
+          participantId: 'worker-b',
+          role: 'reviewer',
+          nodeRevision: 1,
+          grantVersion: 1,
+          dependsOn: ['node-a'],
+          inputRefs: [],
+          writeScope: [],
+        },
+      ],
+      requestId: 'plan-dependent-reply-body',
+    });
+    assert.equal(planned.status, 'completed', JSON.stringify(planned));
+    const completed = await scheduler.run(runId);
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+    assert.deepEqual(dependentInputs.results[0].body, { greeting: 'hello' });
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_requires_actual_probe_or_cancel_evidence_before_termination', () => {
+  const runtime = new CollabRuntime();
+  for (const method of ['normalizeProbe', 'normalizeCancel']) {
+    const bare = runtime[method]({
+      ok: true,
+      status: 'terminated',
+      callRef: 'call-bare-status',
+    });
+    assert.equal(bare.status, 'unknown', `${method}: ${JSON.stringify(bare)}`);
+
+    const bareNonReceipt = runtime[method]({
+      status: 'terminated',
+      callRef: 'call-bare-non-receipt',
+    });
+    assert.equal(
+      bareNonReceipt.status,
+      'unknown',
+      `${method}: ${JSON.stringify(bareNonReceipt)}`,
+    );
+
+    const exited = runtime[method]({
+      ok: true,
+      status: 'terminated',
+      turn: {
+        turnId: 'turn-current',
+        callRef: 'call-current',
+      },
+      termination: {
+        exited: true,
+        signal: 'SIGTERM',
+      },
+    });
+    assert.equal(exited.status, 'terminated', `${method}: ${JSON.stringify(exited)}`);
+    assert.equal(exited.termination.exited, true);
+
+    const exitedNonReceipt = runtime[method]({
+      status: 'terminated',
+      termination: {
+        exited: true,
+        signal: 'SIGTERM',
+      },
+    });
+    assert.equal(
+      exitedNonReceipt.status,
+      'terminated',
+      `${method}: ${JSON.stringify(exitedNonReceipt)}`,
+    );
+
+    const isolated = runtime[method]({
+      ok: true,
+      status: 'isolated',
+      evidence: {
+        workspaceRemoved: true,
+        processExited: true,
+      },
+    });
+    assert.equal(isolated.status, 'isolated', `${method}: ${JSON.stringify(isolated)}`);
+
+    const bareIsolation = runtime[method]({
+      ok: true,
+      status: 'isolated',
+      callRef: 'call-without-isolation-evidence',
+    });
+    assert.equal(
+      bareIsolation.status,
+      'unknown',
+      `${method}: ${JSON.stringify(bareIsolation)}`,
+    );
+  }
+});
+
+test('permission_continuation_rejects_missing_termination_stale_results_and_wrong_order', async () => {
+  const runId = 'run-permission-evidence-boundary';
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pendingSnapshot = await harness.scheduler.status(runId);
+    const approval = Object.values(pendingSnapshot.run.pendingApprovals || {})[0];
+    const turn = pendingSnapshot.run.turns[0];
+    assert.ok(approval);
+
+    const resultEvent = (turnId = turn.turnId) => ({
+      turnId,
+      type: 'result',
+      data: {
+        text: JSON.stringify({
+          outcome: 'propose',
+          body: { accepted: true },
+        }),
+      },
+    });
+    const terminationEvent = (turnId = turn.turnId) => ({
+      turnId,
+      type: 'termination',
+      data: {
+        completed: true,
+        reason: 'turn.completed',
+      },
+    });
+
+    for (const [label, response] of [
+      ['missing termination', {
+        ok: true,
+        status: 'resumed',
+        events: [resultEvent()],
+      }],
+      ['foreign result', {
+        ok: true,
+        status: 'resumed',
+        events: [resultEvent('turn-foreign'), terminationEvent()],
+        termination: { completed: true, reason: 'turn.completed' },
+      }],
+      ['foreign result payload', {
+        ok: true,
+        status: 'resumed',
+        events: [
+          {
+            ...resultEvent(),
+            data: {
+              ...resultEvent().data,
+              turnId: 'turn-foreign-payload',
+            },
+          },
+          terminationEvent(),
+        ],
+        termination: { completed: true, reason: 'turn.completed' },
+      }],
+      ['result after termination', {
+        ok: true,
+        status: 'resumed',
+        events: [terminationEvent(), resultEvent()],
+        termination: { completed: true, reason: 'turn.completed' },
+      }],
+    ]) {
+      const live = harness.scheduler.runtime.pendingPermissions.get(
+        `${runId}\0${approval.officialRequestId}`,
+      );
+      assert.ok(live);
+      live.adapter = {
+        adapterId: harness.adapter.adapterId,
+        async respondPermission() {
+          return response;
+        },
+      };
+      const allowed = await harness.scheduler.authorize({
+        root: harness.root,
+        action: 'authorize',
+        runId,
+        approvalId: approval.approvalId,
+        decision: 'allow',
+        requestId: `authorize-${label.replaceAll(' ', '-')}`,
+      }, { identity: user });
+      const expectedStatus = label.startsWith('foreign result')
+        ? 'rejected'
+        : 'effect_unknown';
+      assert.equal(allowed.status, expectedStatus, `${label}: ${JSON.stringify(allowed)}`);
+      const after = await harness.scheduler.status(runId);
+      assert.equal(after.run.results.length, 0, label);
+      if (expectedStatus === 'rejected') {
+        assert.equal(after.run.turns[0].status, 'permission_required', label);
+      } else {
+        assert.equal(after.run.turns[0].status, 'effect_unknown', label);
+      }
+      const current = after.run.pendingApprovals[approval.approvalId];
+      assert.equal(
+        current.status,
+        expectedStatus === 'rejected' ? 'pending' : 'effect_unknown',
+        label,
+      );
+      await harness.store.transact(runId, {}, (state) => {
+        const currentRun = state.run;
+        const currentTurn = currentRun.turns[0];
+        const currentNode = currentRun.nodes[0];
+        const currentPending = currentRun.pendingApprovals[approval.approvalId];
+        currentPending.status = 'pending';
+        currentPending.decision = null;
+        currentPending.usedAt = null;
+        currentPending.authorizationStatus = null;
+        currentTurn.status = 'permission_required';
+        currentTurn.permissionStatus = 'pending';
+        currentTurn.unknownReason = null;
+        currentNode.status = 'permission_required';
+        currentNode.wait = {
+          turnId: currentTurn.turnId,
+          attempt: currentTurn.attempt,
+          waitingOn: ['user'],
+          since: new Date().toISOString(),
+        };
+        currentRun.status = 'blocked';
+        currentRun.blocked = {
+          code: 'permission_required',
+          message: 'exact user approval is required',
+          waitingOn: ['user'],
+          continueCondition: 'authorize the exact official request',
+          since: new Date().toISOString(),
+        };
+        delete currentRun.scheduler.authorizationIntents[approval.approvalId];
+        currentRun.scheduler.blocked = structuredClone(currentRun.blocked);
+        return { state, events: [{ type: 'permission_fixture_reset', label }] };
+      });
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('p4_wait_releases_the_turn_without_accepting_a_result', async () => {
+  const runId = 'run-runtime-wait';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-wait' },
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'wait',
+            waitingOn: ['worker-b'],
+          }),
+        },
+        { type: 'turn.completed' },
+      ]),
+      stderr: '',
+    }),
+  });
+  try {
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'waiting', JSON.stringify(result));
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.results.length, 0);
+    assert.equal(snapshot.run.turns[0].status, 'waiting');
+    assert.deepEqual(snapshot.run.turns[0].waitingOn, ['worker-b']);
+    assert.equal(snapshot.run.scheduler.executionSlots['worker-a'], undefined);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('p4_wait_then_mailbox_reply_resumes_the_same_official_session', async () => {
+  const runId = 'run-runtime-native-resume';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async (_invocation, call) => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(call === 1
+        ? [
+            { type: 'session.started', session_id: 'official-session-resume' },
+            {
+              type: 'result',
+              subtype: 'success',
+              result: JSON.stringify({
+                outcome: 'wait',
+                waitingOn: ['initiator-1'],
+              }),
+            },
+            { type: 'turn.completed' },
+          ]
+        : successfulEvents(
+            { summary: 'native same-session reply' },
+            'official-session-resume',
+          )),
+      stderr: '',
+    }),
+  });
+  try {
+    const waiting = await harness.scheduler.run(runId);
+    assert.equal(waiting.status, 'waiting', JSON.stringify(waiting));
+    const sent = await harness.scheduler.send({
+      root: harness.root,
+      action: 'send',
+      runId,
+      to: workerParticipant.participantId,
+      body: 'explicit mailbox evidence',
+      requestId: 'send-native-resume',
+    });
+    assert.equal(sent.status, 'completed', JSON.stringify(sent));
+
+    const completed = await harness.scheduler.run(runId);
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+    assert.equal(harness.invocations.length, 2);
+    assert.equal(harness.invocations[1].args.includes('resume'), true);
+    assert.equal(
+      harness.invocations[1].args.includes('official-session-resume'),
+      true,
+    );
+    const prompt = harness.invocations[1].args.at(-1);
+    const encoded = prompt
+      .split('<relay_collab_data encoding="base64">')[1]
+      .split('</relay_collab_data>')[0]
+      .trim();
+    const envelope = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+    assert.equal(envelope.turnId, 'turn-node-a-r1-a2');
+    assert.deepEqual(envelope.messages.map((message) => message.body), [
+      'explicit mailbox evidence',
+    ]);
+    const snapshot = await harness.scheduler.status(runId);
+    const resumedTurn = snapshot.run.turns.find((turn) => turn.attempt === 2);
+    assert.equal(resumedTurn.sessionMode, 'resume');
+    assert.equal(resumedTurn.historyMode, 'native');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('permission_request_without_a_durable_trusted_grant_fails_closed', async () => {
+  const runId = 'run-runtime-permission-untrusted';
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+  });
+  try {
+    const result = await harness.scheduler.run(runId);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked.code, 'permission_binding_unavailable');
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(snapshot.run.results.length, 0);
+    assert.equal(snapshot.run.turns[0].status, 'permission_required');
+    assert.equal(snapshot.run.turns[0].permissionStatus, 'unverifiable');
+    assert.equal(harness.invocations.length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+for (const verifyMismatch of [false, true]) {
+  test(verifyMismatch
+    ? 'permission continuation rejects a capture whose verified digest differs'
+    : 'permission continuation captures worktree output before publishing messages and results', async () => {
+    const runId = verifyMismatch ? 'run-authorize-capture-mismatch' : 'run-authorize-capture';
+    let providerCalls = 0;
+    let captureCalls = 0;
+    let verifyCalls = 0;
+    let reportCapture;
+    const captureStarted = new Promise((resolve) => { reportCapture = resolve; });
+    let releaseCapture;
+    const captureReleased = new Promise((resolve) => { releaseCapture = resolve; });
+    let authorization;
+    const harness = await setupRuntimeHarness({
+      runId,
+      mode: 'worktree',
+      task: 'T088',
+      withStartGrant: true,
+      runCommand: async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+        stderr: '',
+      }),
+      permissionResponder: async () => {
+        providerCalls += 1;
+        const workspace = harness.invocations[0].cwd;
+        await mkdir(path.join(workspace, 'src'), { recursive: true });
+        await writeFile(path.join(workspace, 'src', 'permission-result.txt'), 'approved fixture output\n');
+        return {
+          ok: true,
+          events: successfulEvents({
+            result: { summary: 'captured after approval' },
+            relayMessage: { to: 'initiator-1', body: 'approved output ready' },
+          }).slice(1),
+        };
+      },
+    });
+    try {
+      const updated = planRequest(harness.root, runId, workerParticipant);
+      updated.expectedPlanRevision = 1;
+      updated.requestId = `${runId}-assign`;
+      updated.nodes[0].title = 'Write the approved artifact';
+      updated.nodes[0].acceptance = 'Register the approved output tree';
+      assert.equal((await harness.scheduler.plan(updated)).status, 'completed');
+      assert.equal((await harness.scheduler.send({
+        root: harness.root,
+        action: 'send',
+        runId,
+        to: workerParticipant.participantId,
+        body: 'Use this pinned input',
+        requestId: `${runId}-input`,
+      })).status, 'completed');
+
+      const pending = await harness.scheduler.run(runId);
+      assert.equal(pending.blocked.code, 'permission_required');
+      const before = (await harness.store.recover(runId)).state.run;
+      const [approval] = Object.values(before.pendingApprovals);
+      const [turn] = before.turns;
+      const [inputId] = turn.inputSnapshot.messageIds;
+      assert.ok(inputId);
+
+      const capture = harness.manager.captureTurnOutput.bind(harness.manager);
+      harness.manager.captureTurnOutput = async (input) => {
+        captureCalls += 1;
+        reportCapture();
+        await captureReleased;
+        const captured = await capture(input);
+        return captured.ok && !verifyMismatch
+          ? { ...captured, artifact: { ...captured.artifact, nodeId: 'unverified-capture-metadata' } }
+          : captured;
+      };
+      const verify = harness.manager.verifyArtifact.bind(harness.manager);
+      harness.manager.verifyArtifact = async (input) => {
+        verifyCalls += 1;
+        const verified = await verify(input);
+        return verifyMismatch ? { ...verified, actual: `sha256:${'0'.repeat(64)}` } : verified;
+      };
+
+      const request = {
+        root: harness.root,
+        action: 'authorize',
+        runId,
+        approvalId: approval.approvalId,
+        decision: 'allow',
+        requestId: `${runId}-allow`,
+      };
+      const identity = { kind: 'user', id: 'user-1', authenticated: true };
+      authorization = harness.scheduler.authorize(request, { identity });
+      assert.equal(await Promise.race([
+        captureStarted.then(() => true), authorization.then(() => false),
+      ]), true, 'authorize returned without starting durable capture');
+      const capturing = (await harness.store.recover(runId)).state.run;
+      assert.equal(capturing.turns[0].status, 'capturing');
+      assert.equal(capturing.results[0].status, 'capturing');
+      assert.equal(capturing.messages.length, 1);
+      assert.equal(capturing.messages[0].processedByTurn, null);
+      assert.equal(capturing.scheduler.authorizationIntents[approval.approvalId].status, 'completed');
+
+      releaseCapture();
+      const receipt = await authorization;
+      assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+      assert.deepEqual(await harness.scheduler.authorize(request, { identity }), receipt);
+      assert.equal(providerCalls, 1);
+      assert.equal(captureCalls, 1);
+      assert.equal(verifyCalls, 1);
+      assert.equal(harness.invocations.length, 1);
+
+      const after = (await harness.store.recover(runId)).state.run;
+      const [result] = after.results;
+      if (verifyMismatch) {
+        assert.equal(after.blocked.code, 'capture_failed');
+        assert.equal(after.blocked.failureCode, 'artifact_hash_mismatch');
+        assert.equal(result.status, 'failed');
+        assert.equal(after.messages.length, 1);
+        assert.equal(after.messages[0].processedByTurn, null);
+      } else {
+        assert.equal(result.status, 'accepted');
+        assert.equal(result.turnId, approval.turnId);
+        assert.equal(receipt.details.resultId, result.resultId);
+        assert.deepEqual(result.inputSnapshot, turn.inputSnapshot);
+        assert.deepEqual(result.body, { summary: 'captured after approval' });
+        assert.match(result.artifactId, /^artifact-[0-9a-f]{24}$/);
+        assert.equal(after.messages.find((message) => message.messageId === inputId).processedByTurn, turn.turnId);
+        assert.equal(after.messages.find((message) => message.body === 'approved output ready').sentFromTurn,
+          turn.turnId);
+        assert.equal(after.messages.find((message) => message.kind === 'turn_result').resultId, result.resultId);
+        const verified = await verify({ runId, artifactId: result.artifactId });
+        assert.equal(result.artifactDigest, verified.actual);
+        assert.equal(verified.artifact.nodeId, turn.nodeId);
+      }
+    } finally {
+      releaseCapture();
+      await authorization?.catch(() => {});
+      await harness.cleanup();
+    }
+  });
+}
+
+test('official_permission_request_binds_exact_user_turn_action_and_is_consumed_once', async () => {
+  const runId = 'run-runtime-permission';
+  const expiresAt = Date.now() + 30_000;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(expiresAt)),
+      stderr: '',
+    }),
+    permissionResponder: async () => ({
+      ok: true,
+      events: [
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'propose',
+            body: { summary: 'approved continuation' },
+          }),
+        },
+        { type: 'turn.completed' },
+      ],
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    const fake = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: 'approval-forged',
+      decision: 'allow',
+      requestId: 'authorize-forged',
+    }, { identity: user });
+    assert.equal(fake.status, 'rejected', JSON.stringify(fake));
+    const before = await harness.scheduler.status(runId);
+    assert.equal(before.run.approvals?.['approval-forged'], undefined);
+
+    const requested = await harness.scheduler.run(runId);
+    assert.equal(requested.status, 'blocked', JSON.stringify(requested));
+    assert.equal(requested.blocked.code, 'permission_required');
+    const pending = await harness.scheduler.status(runId);
+    const approvals = Object.values(pending.run.pendingApprovals || {});
+    assert.equal(approvals.length, 1);
+    const approval = approvals[0];
+    assert.equal(approval.runId, runId);
+    assert.equal(approval.nodeId, 'node-a');
+    assert.equal(approval.turnId, pending.run.turns[0].turnId);
+    assert.equal(approval.userId, 'user-1');
+    assert.equal(approval.grantVersion, 1);
+    assert.equal(approval.officialRequestId, 'official-request-1');
+    assert.equal(approval.expiresAt, expiresAt);
+    assert.deepEqual(approval.action, {
+      kind: 'file_write',
+      path: 'src/permission-result.txt',
+      contentSha256: `sha256:${'c'.repeat(64)}`,
+    });
+
+    const wrongUser = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-wrong-user',
+    }, {
+      identity: {
+        kind: 'user',
+        id: 'user-2',
+        authenticated: true,
+      },
+    });
+    assert.equal(wrongUser.status, 'rejected', JSON.stringify(wrongUser));
+    const afterWrongUser = await harness.scheduler.status(runId);
+    assert.equal(afterWrongUser.run.pendingApprovals[approval.approvalId].status, 'pending');
+
+    const allowed = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-official-allow',
+    }, { identity: user });
+    assert.equal(allowed.status, 'completed', JSON.stringify(allowed));
+    const completed = await harness.scheduler.status(runId);
+    assert.equal(completed.run.results.length, 1);
+    assert.deepEqual(completed.run.results[0].body, {
+      summary: 'approved continuation',
+    });
+    assert.equal(completed.run.turns[0].status, 'completed');
+
+    const replay = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-official-allow',
+    }, { identity: user });
+    assert.equal(replay.status, 'completed', JSON.stringify(replay));
+    assert.equal(replay.requestId, 'authorize-official-allow');
+
+    const retry = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-official-replay-with-new-request',
+    }, { identity: user });
+    assert.equal(retry.status, 'rejected', JSON.stringify(retry));
+    assert.equal(retry.code, 'approval_consumed');
+    const afterRetry = await harness.scheduler.status(runId);
+    assert.equal(afterRetry.run.results.length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('authorize_persists_an_exact_intent_before_provider_effect_and_fences_unknown_retry', async () => {
+  const runId = 'run-runtime-authorize-intent';
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    const turn = pending.run.turns[0];
+    assert.ok(approval);
+    const live = harness.scheduler.runtime.pendingPermissions.get(
+      `${runId}\0${approval.officialRequestId}`,
+    );
+    assert.ok(live);
+    let providerCalls = 0;
+    let intentAtProvider = null;
+    live.adapter = {
+      adapterId: harness.adapter.adapterId,
+      async respondPermission() {
+        providerCalls += 1;
+        const during = await harness.store.recover(runId);
+        intentAtProvider = structuredClone(
+          during.state.run.scheduler.authorizationIntents[approval.approvalId],
+        );
+        return {
+          ok: false,
+          status: 'effect_unknown',
+          code: 'effect_unknown',
+          message: 'permission continuation transport lost after dispatch',
+        };
+      },
+    };
+
+    const request = {
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-durable-intent',
+    };
+    const unknown = await harness.scheduler.authorize(request, { identity: user });
+    assert.equal(unknown.status, 'effect_unknown', JSON.stringify(unknown));
+    assert.equal(providerCalls, 1);
+    assert.ok(intentAtProvider, JSON.stringify(intentAtProvider));
+    assert.equal(intentAtProvider.status, 'dispatching');
+    assert.equal(intentAtProvider.turnId, turn.turnId);
+    assert.equal(intentAtProvider.nodeId, turn.nodeId);
+    assert.equal(intentAtProvider.actionDigest, approval.actionDigest);
+    assert.equal(intentAtProvider.userId, approval.userId);
+    assert.equal(intentAtProvider.expiresAt, approval.expiresAt);
+
+    const after = await harness.scheduler.status(runId);
+    const intent = after.run.scheduler.authorizationIntents[approval.approvalId];
+    assert.equal(intent.status, 'effect_unknown');
+    assert.equal(after.run.turns[0].status, 'effect_unknown');
+    assert.equal(after.run.nodes[0].status, 'effect_unknown');
+    assert.equal(after.run.blocked.code, 'effect_unknown');
+
+    const fenced = await harness.scheduler.authorize(request, { identity: user });
+    assert.equal(fenced.status, 'effect_unknown', JSON.stringify(fenced));
+    assert.equal(fenced.code, 'effect_unknown', JSON.stringify(fenced));
+    assert.equal(providerCalls, 1);
+
+    harness.scheduler.runtime.probeTurn = async () => ({
+      status: 'terminated',
+      evidence: {
+        processExited: true,
+      },
+      termination: {
+        exited: true,
+        signal: 'SIGTERM',
+      },
+    });
+    const resumed = await harness.scheduler.resume(runId, {
+      nodeId: turn.nodeId,
+      requestId: 'resume-after-authorization-effect-unknown',
+    });
+    assert.equal(resumed.status, 'blocked', JSON.stringify(resumed));
+    assert.equal(resumed.blocked.code, 'permission_required', JSON.stringify(resumed));
+    assert.equal(harness.invocations.length, 2);
+    const recovered = await harness.scheduler.status(runId);
+    const retired = recovered.run.turns.find((item) => item.turnId === turn.turnId);
+    assert.equal(retired.status, 'cancelled');
+    assert.equal(retired.terminationEvidence.status, 'terminated');
+    assert.equal(
+      recovered.run.scheduler.authorizationIntents[approval.approvalId].status,
+      'effect_unknown',
+    );
+    assert.equal(recovered.run.pendingApprovals[approval.approvalId].status, 'effect_unknown');
+    await assertConcurrentIdenticalPermissionReplay();
+    await assertMissingLivePermissionDispatch();
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('authorize_rejects_stale_and_expired_approval_before_provider_effect', async () => {
+  const runId = 'run-runtime-authorize-preflight';
+  let clock = Date.now();
+  const expiresAt = clock + 30_000;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    now: () => clock,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(expiresAt)),
+      stderr: '',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    const turn = pending.run.turns[0];
+    assert.ok(approval);
+    const live = harness.scheduler.runtime.pendingPermissions.get(
+      `${runId}\0${approval.officialRequestId}`,
+    );
+    assert.ok(live);
+    let providerCalls = 0;
+    live.adapter = {
+      adapterId: harness.adapter.adapterId,
+      async respondPermission() {
+        providerCalls += 1;
+        return {
+          ok: true,
+          status: 'resumed',
+          events: [
+            {
+              turnId: turn.turnId,
+              type: 'result',
+              data: {
+                text: JSON.stringify({
+                  outcome: 'propose',
+                  body: { mustNotRun: true },
+                }),
+              },
+            },
+            {
+              turnId: turn.turnId,
+              type: 'termination',
+              data: { completed: true },
+            },
+          ],
+          termination: { completed: true },
+        };
+      },
+    };
+
+    await harness.store.transact(runId, {}, (state) => {
+      state.run.pendingApprovals[approval.approvalId].turnId = 'turn-stale-for-approval';
+      return { state, events: [] };
+    });
+    const stale = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-stale-durable-approval',
+    }, { identity: user });
+    assert.equal(stale.status, 'rejected', JSON.stringify(stale));
+    assert.equal(stale.code, 'stale_turn');
+    assert.equal(providerCalls, 0);
+
+    await harness.store.transact(runId, {}, (state) => {
+      state.run.pendingApprovals[approval.approvalId].turnId = turn.turnId;
+      return { state, events: [] };
+    });
+    clock = expiresAt;
+    const expired = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-expired-durable-approval',
+    }, { identity: user });
+    assert.equal(expired.status, 'rejected', JSON.stringify(expired));
+    assert.equal(expired.code, 'approval_expired');
+    assert.equal(providerCalls, 0);
+    const after = await harness.scheduler.status(runId);
+    assert.equal(
+      after.run.pendingApprovals[approval.approvalId].status,
+      'expired',
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('authorize_fences_provider_success_when_the_turn_changes_before_commit', async () => {
+  const runId = 'run-runtime-authorize-final-fence';
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    const turn = pending.run.turns[0];
+    assert.ok(approval);
+    harness.scheduler.runtime.authorizePendingApproval = async () => {
+      await harness.store.transact(runId, {}, (state) => {
+        state.run.turns[0].status = 'stale';
+        return {
+          state,
+          events: [{ type: 'turn_changed_during_authorization' }],
+        };
+      });
+      return {
+        ok: true,
+        status: 'resumed',
+        outcome: 'propose',
+        body: { mustNotBeAccepted: true },
+        waitingOn: [],
+        evidence: {
+          source: 'fixture provider continuation',
+        },
+        termination: {
+          completed: true,
+          reason: 'turn.completed',
+        },
+      };
+    };
+
+    const unknown = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-final-state-fence',
+    }, { identity: user });
+    assert.equal(unknown.status, 'effect_unknown', JSON.stringify(unknown));
+    assert.equal(unknown.code, 'effect_unknown');
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'effect_unknown');
+    assert.equal(after.run.nodes[0].status, 'effect_unknown');
+    assert.equal(
+      after.run.scheduler.authorizationIntents[approval.approvalId].status,
+      'effect_unknown',
+    );
+    assert.equal(after.run.blocked.code, 'effect_unknown');
+    assert.equal(after.run.turns[0].turnId, turn.turnId);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('normalized_permission_action_digest_remains_bound_to_the_live_official_request', async () => {
+  const runId = 'run-runtime-permission-normalized-action';
+  const expiresAt = Date.now() + 30_000;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-normalized-permission' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-normalized',
+          action: {
+            kind: 'file_write',
+            path: 'src\\permission-result.txt',
+            contentSha256: `sha256:${'c'.repeat(64)}`,
+          },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async () => ({
+      ok: true,
+      events: [
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'propose',
+            body: { summary: 'normalized action approved' },
+          }),
+        },
+        { type: 'turn.completed' },
+      ],
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+    assert.deepEqual(approval.action, {
+      kind: 'file_write',
+      path: 'src/permission-result.txt',
+      contentSha256: `sha256:${'c'.repeat(64)}`,
+    });
+
+    const authorized = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-normalized-action',
+    }, { identity: user });
+    assert.equal(authorized.status, 'completed', JSON.stringify(authorized));
+    const completed = await harness.scheduler.status(runId);
+    assert.equal(completed.run.results.length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('permission_allow_requires_content_digest_before_provider_response', async () => {
+  const runId = 'run-runtime-permission-content-required';
+  const expiresAt = Date.now() + 30_000;
+  let providerResponses = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-content-required' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-content-required',
+          action: { kind: 'file_write', path: 'src/content-required.txt' },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      providerResponses += 1;
+      return { ok: true, events: [{ type: 'turn.completed' }] };
+    },
+  });
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+    const authorized = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-content-required',
+    }, {
+      identity: {
+        kind: 'user', id: 'user-1', authenticated: true,
+      },
+    });
+    assert.equal(authorized.status, 'rejected', JSON.stringify(authorized));
+    assert.equal(authorized.code, 'invalid_request');
+    assert.equal(providerResponses, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('second_permission_continuation_creates_a_new_pending_approval', async () => {
+  const runId = 'run-runtime-second-permission-continuation';
+  const expiresAt = Date.now() + 30_000;
+  let responses = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-second-permission' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-first-permission',
+          action: { kind: 'file_read', path: 'src/first.txt' },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      responses += 1;
+      if (responses === 1) {
+        return {
+          ok: true,
+          status: 'permission_required',
+          events: [{
+            type: 'permission.request',
+            request_id: 'official-request-second-permission',
+            action: { kind: 'file_read', path: 'src/second.txt' },
+            expiresAt,
+          }],
+        };
+      }
+      return { ok: true, events: [{ type: 'turn.completed' }] };
+    },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const first = Object.values(pending.run.pendingApprovals || {})[0];
+    const firstDecision = {
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: first.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-first-permission-continuation',
+    };
+    const continued = await harness.scheduler.authorize(firstDecision, { identity: user });
+    assert.equal(continued.status, 'completed', JSON.stringify(continued));
+    assert.equal(continued.details.permissionRequired, true);
+    assert.deepEqual(
+      await harness.scheduler.authorize(firstDecision, { identity: user }),
+      continued,
+      'the first decision receipt should survive a retry while the second is pending',
+    );
+    const conflict = await harness.scheduler.authorize(
+      { ...firstDecision, decision: 'deny' },
+      { identity: user },
+    );
+    assert.equal(conflict.code, 'idempotency_conflict');
+    assert.equal(responses, 1);
+    const nextPending = await harness.scheduler.status(runId);
+    assert.equal(nextPending.run.approvals[first.approvalId].decision, 'allow');
+    const second = Object.values(nextPending.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-second-permission',
+    );
+    assert.ok(second, JSON.stringify(nextPending.run.pendingApprovals));
+    assert.equal(nextPending.run.turns[0].status, 'permission_required');
+    const denied = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: second.approvalId,
+      decision: 'deny',
+      requestId: 'authorize-second-permission-continuation',
+    }, { identity: user });
+    assert.equal(denied.status, 'completed', JSON.stringify(denied));
+    assert.equal(responses, 2);
+    await assertSiblingTerminalConflict();
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+const assertSiblingTerminalConflict = async () => {
+  const runId = 'run-runtime-permission-pending-sibling';
+  const expiresAt = Date.now() + 30_000;
+  let responses = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-pending-sibling' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-sibling-first',
+          action: { kind: 'file_read', path: 'src/first.txt' },
+          expiresAt,
+        },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-sibling-second',
+          action: { kind: 'file_read', path: 'src/second.txt' },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async ({ request }) => {
+      responses += 1;
+      if (request.data.officialRequestId === 'official-request-sibling-first') {
+        return {
+          ok: true,
+          status: 'permission_required',
+          events: [{
+            type: 'permission.request',
+            request_id: 'official-request-sibling-third',
+            action: { kind: 'file_read', path: 'src/third.txt' },
+            expiresAt,
+          }],
+        };
+      }
+      return {
+        ok: true,
+        events: [
+          {
+            type: 'result',
+            subtype: 'success',
+            result: JSON.stringify({
+              outcome: 'propose',
+              body: { summary: 'terminal continuation' },
+            }),
+          },
+          { type: 'turn.completed' },
+        ],
+      };
+    },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const first = Object.values(pending.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-sibling-first',
+    );
+    const second = Object.values(pending.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-sibling-second',
+    );
+    assert.ok(first, JSON.stringify(pending.run.pendingApprovals));
+    assert.ok(second, JSON.stringify(pending.run.pendingApprovals));
+
+    const continued = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: first.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-first-pending-sibling',
+    }, { identity: user });
+    assert.equal(continued.status, 'completed', JSON.stringify(continued));
+    assert.equal(continued.details.permissionRequired, true);
+    assert.equal(responses, 1);
+
+    const afterFirst = await harness.scheduler.status(runId);
+    const third = Object.values(afterFirst.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-sibling-third',
+    );
+    assert.ok(third, JSON.stringify(afterFirst.run.pendingApprovals));
+    assert.deepEqual(
+      afterFirst.run.turns[0].permissionRequests
+        .map((request) => request.officialRequestId)
+        .sort(),
+      ['official-request-sibling-second', 'official-request-sibling-third'],
+    );
+
+    const deferred = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: second.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-second-pending-sibling',
+    }, { identity: user });
+    assert.equal(deferred.status, 'effect_unknown', JSON.stringify(deferred));
+    assert.equal(deferred.code, 'effect_unknown');
+    assert.equal(responses, 2);
+
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'effect_unknown');
+    assert.equal(after.run.nodes[0].status, 'effect_unknown');
+    assert.equal(after.run.blocked.code, 'effect_unknown');
+    assert.equal(after.run.pendingApprovals[first.approvalId].status, 'consumed');
+    assert.equal(after.run.pendingApprovals[second.approvalId].status, 'consumed');
+    assert.equal(after.run.pendingApprovals[third.approvalId].status, 'effect_unknown');
+    assert.deepEqual(
+      after.run.turns[0].permissionRequests.map((request) => request.officialRequestId),
+      ['official-request-sibling-third'],
+    );
+  } finally {
+    await harness.cleanup();
+  }
+};
+
+test('worktree_terminal_with_pending_sibling_fails_closed_before_capture', async () => {
+  const runId = 'run-runtime-worktree-pending-sibling';
+  const expiresAt = Date.now() + 30_000;
+  let responses = 0;
+  let captureCalls = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    mode: 'worktree',
+    task: 'T088',
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-worktree-pending-sibling' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-worktree-sibling-first',
+          action: { kind: 'file_read', path: 'src/first.txt' },
+          expiresAt,
+        },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-worktree-sibling-second',
+          action: { kind: 'file_read', path: 'src/second.txt' },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async ({ request }) => {
+      responses += 1;
+      if (request.data.officialRequestId === 'official-request-worktree-sibling-first') {
+        return {
+          ok: true,
+          status: 'permission_required',
+          events: [{
+            type: 'permission.request',
+            request_id: 'official-request-worktree-sibling-third',
+            action: { kind: 'file_read', path: 'src/third.txt' },
+            expiresAt,
+          }],
+        };
+      }
+      return {
+        ok: true,
+        events: [
+          {
+            type: 'result',
+            subtype: 'success',
+            result: JSON.stringify({
+              outcome: 'propose',
+              body: { summary: 'terminal continuation with pending sibling' },
+            }),
+          },
+          { type: 'turn.completed' },
+        ],
+      };
+    },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    assert.equal(pending.run.blocked.code, 'permission_required', JSON.stringify(pending));
+    const first = Object.values(pending.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-worktree-sibling-first',
+    );
+    const second = Object.values(pending.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-worktree-sibling-second',
+    );
+    assert.ok(first, JSON.stringify(pending.run.pendingApprovals));
+    assert.ok(second, JSON.stringify(pending.run.pendingApprovals));
+
+    const continued = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: first.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-worktree-sibling-first',
+    }, { identity: user });
+    assert.equal(continued.status, 'completed', JSON.stringify(continued));
+    assert.equal(continued.details.permissionRequired, true, JSON.stringify(continued));
+    assert.equal(responses, 1);
+
+    const capture = harness.manager.captureTurnOutput.bind(harness.manager);
+    harness.manager.captureTurnOutput = async (input) => {
+      captureCalls += 1;
+      return capture(input);
+    };
+    const terminal = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: second.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-worktree-sibling-second',
+    }, { identity: user });
+    assert.equal(terminal.status, 'effect_unknown', JSON.stringify(terminal));
+    assert.equal(terminal.code, 'effect_unknown');
+    assert.equal(captureCalls, 0);
+    assert.equal(responses, 2);
+
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'effect_unknown');
+    assert.equal(after.run.nodes[0].status, 'effect_unknown');
+    assert.equal(after.run.blocked.code, 'effect_unknown');
+    assert.equal(after.run.pendingApprovals[first.approvalId].status, 'consumed');
+    assert.equal(after.run.pendingApprovals[second.approvalId].status, 'consumed');
+    const third = Object.values(after.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-worktree-sibling-third',
+    );
+    assert.ok(third, JSON.stringify(after.run.pendingApprovals));
+    assert.equal(third.status, 'effect_unknown');
+    assert.equal(after.run.approvals[second.approvalId].conflictingApprovalIds.length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+const assertConcurrentIdenticalPermissionReplay = async () => {
+  const runId = 'run-runtime-permission-concurrent-replay';
+  const expiresAt = Date.now() + 30_000;
+  let markStarted;
+  let releaseResponse;
+  let responses = 0;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const responseGate = new Promise((resolve) => {
+    releaseResponse = resolve;
+  });
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-concurrent-replay' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-concurrent-replay',
+          action: { kind: 'file_read', path: 'src/concurrent.txt' },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      responses += 1;
+      markStarted();
+      await responseGate;
+      return {
+        ok: true,
+        events: [
+          {
+            type: 'result',
+            subtype: 'success',
+            result: JSON.stringify({
+              outcome: 'propose',
+              body: { summary: 'serialized continuation' },
+            }),
+          },
+          { type: 'turn.completed' },
+        ],
+      };
+    },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  let first;
+  let second;
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+    const decision = {
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-concurrent-identical-replay',
+    };
+
+    first = harness.scheduler.authorize(decision, { identity: user });
+    await started;
+    let secondSettled = false;
+    second = harness.scheduler.authorize(decision, { identity: user });
+    second.then(() => {
+      secondSettled = true;
+    }).catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(secondSettled, false);
+    const inFlight = await harness.scheduler.status(runId);
+    assert.equal(
+      inFlight.run.scheduler.authorizationIntents[approval.approvalId].status,
+      'dispatching',
+    );
+    assert.equal(responses, 1);
+
+    releaseResponse();
+    const [firstReceipt, secondReceipt] = await Promise.all([first, second]);
+    assert.equal(firstReceipt.status, 'completed', JSON.stringify(firstReceipt));
+    assert.deepEqual(secondReceipt, firstReceipt);
+    const completed = await harness.scheduler.status(runId);
+    assert.equal(completed.run.results.length, 1);
+    assert.equal(completed.run.turns[0].status, 'completed');
+    assert.equal(responses, 1);
+  } finally {
+    releaseResponse();
+    await Promise.allSettled([first, second].filter(Boolean));
+    await harness.cleanup();
+  }
+};
+
+const assertMissingLivePermissionDispatch = async () => {
+  const runId = 'run-runtime-permission-missing-live-dispatch';
+  let responderCalls = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      responderCalls += 1;
+      return {
+        ok: true,
+        events: [{ type: 'turn.completed' }],
+      };
+    },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+    const decision = {
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-missing-live-dispatch',
+    };
+    harness.scheduler.runtime.pendingPermissions.delete(
+      `${runId}\0${approval.officialRequestId}`,
+    );
+
+    const first = await harness.scheduler.authorize(decision, { identity: user });
+    const retry = await harness.scheduler.authorize(decision, { identity: user });
+    assert.equal(first.status, 'rejected', JSON.stringify(first));
+    assert.equal(first.code, 'permission_transport_unavailable');
+    assert.equal(retry.status, 'rejected', JSON.stringify(retry));
+    assert.equal(retry.code, 'permission_transport_unavailable');
+    assert.equal(responderCalls, 0);
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'permission_required');
+    assert.equal(after.run.pendingApprovals[approval.approvalId].status, 'pending');
+  } finally {
+    await harness.cleanup();
+  }
+};
+
+const assertLatePermissionCancellation = async (scope, { ambiguous = false } = {}) => {
+  const runId = `run-runtime-permission-late-${scope}-cancel`;
+  const expiresAt = Date.now() + 30_000;
+  let markStarted;
+  let releaseResponse;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const responseGate = new Promise((resolve) => {
+    releaseResponse = resolve;
+  });
+  const runCommand = async () => ({
+    exitCode: 0,
+    signal: null,
+    stdout: jsonl([
+      { type: 'session.started', session_id: `official-session-late-${scope}-cancel` },
+      {
+        type: 'permission.request',
+        request_id: `official-request-late-${scope}-cancel`,
+        action: { kind: 'file_read', path: `src/late-${scope}.txt` },
+        expiresAt,
+      },
+    ]),
+    stderr: '',
+  });
+  const permissionResponder = async () => {
+    markStarted();
+    await responseGate;
+    if (ambiguous) throw new Error('synthetic permission transport lost its response');
+    return {
+      ok: true,
+      events: [
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'propose',
+            body: { summary: 'late continuation' },
+          }),
+        },
+        { type: 'turn.completed' },
+      ],
+    };
+  };
+  const adapter = {
+    ...createSyntheticAdapter({
+      runCommand,
+      permissionResponder,
+    }),
+    async cancelTurn(turn) {
+      return {
+        ok: true,
+        status: 'terminated',
+        turn,
+        termination: {
+          exited: true,
+          reason: `synthetic ${scope} cancellation`,
+        },
+      };
+    },
+  };
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand,
+    permissionResponder,
+    adapters: { 'worker-a': adapter },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  let authorization;
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+    const turnId = pending.run.turns[0].turnId;
+    const nodeId = pending.run.nodes[0].nodeId;
+    authorization = harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: `authorize-late-${scope}-cancel`,
+    }, { identity: user });
+    await started;
+    const cancellation = await harness.scheduler.cancel(runId, {
+      ...(scope === 'node' ? { nodeId } : {}),
+      requestId: `cancel-late-${scope}-permission`,
+    });
+    assert.equal(cancellation.status, 'completed', JSON.stringify(cancellation));
+
+    releaseResponse();
+    const receipt = await authorization;
+    authorization = null;
+    const expectedReceipt = ambiguous ? 'effect_unknown' : 'cancelled';
+    assert.equal(receipt.status, expectedReceipt, JSON.stringify(receipt));
+    assert.equal(receipt.code, expectedReceipt);
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'cancelled');
+    assert.equal(after.run.nodes[0].status, 'cancelled');
+    assert.equal(after.run.pendingApprovals[approval.approvalId].status, 'cancelled');
+    if (scope === 'run') {
+      assert.equal(after.run.status, 'cancelled');
+    } else {
+      assert.notEqual(after.run.status, 'cancelled');
+      assert.notEqual(after.run.status, 'effect_unknown');
+    }
+  } finally {
+    releaseResponse();
+    if (authorization) await Promise.allSettled([authorization]);
+    await harness.cleanup();
+  }
+};
+
+test('ambiguous_late_permission_response_preserves_committed_cancellation', async () => {
+  await assertLatePermissionCancellation('run', { ambiguous: true });
+});
+
+test('denied_permission_converges_after_terminal_evidence_and_is_consumed_once', async () => {
+  const runId = 'run-runtime-permission-denied';
+  let responderCalls = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      responderCalls += 1;
+      return {
+        ok: true,
+        events: [
+          { type: 'turn.failed', reason: 'permission denied' },
+        ],
+      };
+    },
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+
+    const denied = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'deny',
+      requestId: 'authorize-official-deny',
+    }, { identity: user });
+    assert.equal(denied.status, 'completed', JSON.stringify(denied));
+    assert.equal(responderCalls, 1);
+
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'denied');
+    assert.equal(after.run.pendingApprovals[approval.approvalId].status, 'consumed');
+    assert.equal(after.run.blocked.code, 'permission_denied');
+
+    const retry = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'deny',
+      requestId: 'authorize-official-deny-retry',
+    }, { identity: user });
+    assert.equal(retry.status, 'rejected', JSON.stringify(retry));
+    assert.equal(retry.code, 'approval_consumed');
+    assert.equal(responderCalls, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('permission_allow_without_a_verifiable_provider_continuation_writes_no_result', async () => {
+  const runId = 'run-runtime-permission-unavailable';
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+    permissionResponder: async () => ({
+      ok: false,
+      status: 'capability_unavailable',
+      code: 'capability_unavailable',
+      message: 'official permission continuation transport is unavailable',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+
+    const allowed = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-with-unavailable-transport',
+    }, { identity: user });
+    assert.equal(allowed.status, 'rejected', JSON.stringify(allowed));
+    assert.equal(allowed.code, 'capability_unavailable');
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.approvals?.[approval.approvalId], undefined);
+    assert.equal(after.run.turns[0].status, 'permission_required');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('expired_permission_request_is_rejected_without_consuming_a_result', async () => {
+  const runId = 'run-runtime-permission-expired';
+  let clock = Date.now();
+  const expiresAt = clock + 1_000;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    now: () => clock,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(expiresAt)),
+      stderr: '',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+
+    clock = expiresAt;
+    const authorized = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-after-expiry',
+    }, { identity: user });
+    assert.equal(authorized.status, 'rejected', JSON.stringify(authorized));
+    assert.equal(authorized.code, 'approval_expired');
+
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'permission_required');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('permission_authorization_rejects_a_live_request_bound_to_another_turn', async () => {
+  const runId = 'run-runtime-permission-stale-live-turn';
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+    permissionResponder: async () => ({
+      ok: true,
+      events: [
+        {
+          type: 'result',
+          subtype: 'success',
+          result: JSON.stringify({
+            outcome: 'propose',
+            body: { summary: 'must not be accepted' },
+          }),
+        },
+        { type: 'turn.completed' },
+      ],
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+
+    const live = harness.scheduler.runtime.pendingPermissions.get(
+      `${runId}\0official-request-1`,
+    );
+    assert.ok(live);
+    live.turnId = 'turn-from-another-round';
+
+    const authorized = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-stale-live-turn',
+    }, { identity: user });
+    assert.equal(authorized.status, 'rejected', JSON.stringify(authorized));
+    assert.equal(authorized.code, 'permission_binding_unavailable');
+
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.pendingApprovals[approval.approvalId].status, 'pending');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('cancel_requires_live_p4_termination_evidence_before_resume_redispatches', async () => {
+  const runId = 'run-runtime-cancel-resume';
+  let releaseStart;
+  let markStarted;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const harness = await setupRuntimeHarness({
+    runId,
+    runCommand: async (invocation, call) => {
+      if (call === 1) {
+        markStarted();
+        return new Promise((resolve) => {
+          const finish = () => {
+            releaseStart = null;
+            resolve({
+              exitCode: null,
+              signal: 'SIGTERM',
+              stdout: '',
+              stderr: '',
+              termination: {
+                signals: ['SIGTERM'],
+                exited: true,
+                exitCode: null,
+                signal: 'SIGTERM',
+              },
+            });
+          };
+          releaseStart = finish;
+          if (invocation.signal?.aborted) finish();
+          else invocation.signal?.addEventListener('abort', finish, { once: true });
+        });
+      }
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl(successfulEvents({ summary: 'resumed after cancel' })),
+        stderr: '',
+      };
+    },
+  });
+  let running = null;
+  try {
+    running = harness.scheduler.run(runId);
+    await started;
+    const cancelled = await harness.scheduler.cancel(runId, {
+      nodeId: 'node-a',
+      requestId: 'cancel-live-p4-turn',
+    });
+    assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+    await running;
+    assert.equal(harness.invocations.length, 1);
+
+    const afterCancel = await harness.scheduler.status(runId);
+    assert.equal(afterCancel.run.turns[0].status, 'cancelled');
+    assert.equal(afterCancel.run.turns[0].terminationEvidence.status, 'terminated');
+    assert.equal(afterCancel.run.turns[0].terminationEvidence.termination.exited, true);
+
+    const resumed = await harness.scheduler.resume(runId, {
+      nodeId: 'node-a',
+      requestId: 'resume-after-live-p4-cancel',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(harness.invocations.length, 2);
+    const completed = await harness.scheduler.status(runId);
+    assert.equal(completed.run.results.length, 1);
+    assert.equal(completed.run.results[0].attempt, 2);
+    assert.deepEqual(completed.run.results[0].body, {
+      summary: 'resumed after cancel',
+    });
+    await assertLatePermissionCancellation('run');
+    await assertLatePermissionCancellation('node');
+  } finally {
+    if (releaseStart) releaseStart();
+    if (running) await running.catch(() => {});
+    await harness.cleanup();
+  }
+});
+
+test('unknown_p4_cancel_waits_for_real_exit_evidence_before_redispatch', async () => {
+  const runId = 'run-runtime-cancel-unknown';
+  let markStarted;
+  let releaseFirst;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const firstResponse = new Promise((resolve) => {
+    releaseFirst = () => resolve({
+      exitCode: null,
+      signal: 'SIGTERM',
+      stdout: '',
+      stderr: '',
+      termination: {
+        signals: ['SIGTERM'],
+        exited: true,
+        exitCode: null,
+        signal: 'SIGTERM',
+      },
+    });
+  });
+  const harness = await setupRuntimeHarness({
+    runId,
+    adapterOptions: {
+      terminationGraceMs: 25,
+    },
+    runCommand: async (_invocation, call) => {
+      if (call === 1) {
+        markStarted();
+        return firstResponse;
+      }
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl(successfulEvents({ summary: 'resumed after isolated exit' })),
+        stderr: '',
+      };
+    },
+  });
+  let running = null;
+  try {
+    running = harness.scheduler.run(runId);
+    await started;
+    const cancelled = await harness.scheduler.cancel(runId, {
+      nodeId: 'node-a',
+      requestId: 'cancel-with-unknown-p4-evidence',
+    });
+    assert.equal(cancelled.status, 'blocked', JSON.stringify(cancelled));
+    assert.equal(cancelled.blocked.code, 'effect_unknown');
+
+    const unresolved = await harness.scheduler.resume(runId, {
+      nodeId: 'node-a',
+      requestId: 'resume-before-exit-evidence',
+    });
+    assert.notEqual(unresolved.status, 'completed', JSON.stringify(unresolved));
+    assert.equal(unresolved.blocked?.code || unresolved.status, 'effect_unknown');
+    assert.equal(harness.invocations.length, 1);
+
+    releaseFirst();
+    await running;
+    const liveTurn = harness.scheduler.runtime.liveTurns.get(
+      `${runId}\0${workerParticipant.participantId}`,
+    );
+    assert.equal(liveTurn?.status, 'cancelled', JSON.stringify(liveTurn));
+    const probe = await harness.scheduler.runtime.probeTurn(
+      harness.adapter,
+      { callRef: liveTurn?.callRef || null },
+      { runId, participantId: workerParticipant.participantId },
+    );
+    assert.equal(probe.status, 'terminated', JSON.stringify(probe));
+    const converged = await harness.scheduler.resume(runId, {
+      nodeId: 'node-a',
+      requestId: 'resume-after-exit-evidence',
+    });
+    assert.equal(converged.status, 'completed', JSON.stringify(converged));
+    assert.equal(harness.invocations.length, 2);
+    const snapshot = await harness.scheduler.status(runId);
+    assert.equal(
+      snapshot.run.turns.find((turn) => turn.attempt === 1).status,
+      'cancelled',
+    );
+    assert.deepEqual(snapshot.run.results[0].body, {
+      summary: 'resumed after isolated exit',
+    });
+  } finally {
+    releaseFirst();
+    if (running) await running.catch(() => {});
+    await harness.cleanup();
+  }
+});

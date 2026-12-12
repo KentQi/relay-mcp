@@ -12,12 +12,14 @@
 
 import { readdir, lstat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { basename, dirname, extname, join, resolve } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 import {
   acquireRepoLock, assertNoSymlinkComponents, assertNotSymlinkFile, backupFile, ensureDir, findSensitivePaths, gitStatusPaths,
   firstLine, gitIdentityArgs, gitRun, isGitRepoAsync, pathExists, readFileSafe, releaseRepoLock, scanSecrets, sha256Hex,
   stamp, toolError as err, toolOk as ok, writeFileAtomic, writeProtocolFile,
 } from '../util.mjs';
+import { resolveRelayRoots, selectRelayWriteRoot } from './worktree.mjs';
+import { checkLegacyWriter } from './collab/store.mjs';
 
 // 与协议写入同一口径:TASKS/LOG 经 writeProtocolFile(CAS+atomic+fencing),
 // DECISIONS 经原子写并在写前复核同一把仓库锁;任何裸写都不得绕过这些护栏。
@@ -28,6 +30,14 @@ const assertNoSecrets = (text, label) => {
   }
 };
 import { ensureGitignoreBaseline } from '../config.mjs';
+
+const collabWriteBlocked = (guard) => err([
+  'relay_restructure 被协作绑定阻止。',
+  guard?.message || 'active collaboration binding owns the control plane',
+  `runId: ${guard?.runId || '(未知)'}`,
+  `绑定任务: ${guard?.task || '(根级协议面)'}`,
+  '修复:由受管协作 run 完成该写入,或在 run 结算后重试。',
+].join('\n'));
 
 // ── 分类表(保守:宁可列入人工,不可猜错) ─────────────────────────────
 const KEEP_DIRS = new Set([
@@ -185,10 +195,18 @@ const insertLog = async (root, movedCount, taskId, lock, expectedHash) => {
 // ── 主入口 ────────────────────────────────────────────────────────────
 export const relayRestructure = async (args = {}) => {
   const a = args || {};
-  const root = resolve(a.root || process.cwd());
+  const roots = await resolveRelayRoots(a.root || process.cwd());
+  const root = selectRelayWriteRoot(roots);
   const confirm = a.confirm === true;
   const protocolNames = ['TASKS.md', 'LOG.md', 'DECISIONS.md'];
   try {
+    if (confirm) {
+      const guard = await checkLegacyWriter({
+        controlRoot: root,
+        operation: 'legacy_protocol_write',
+      });
+      if (!guard.allowed) return collabWriteBlocked(guard);
+    }
     const manifestPath = join(root, '.relay', 'manifest.json');
     // 协议文件与 manifest 都必须在任何移动/写入之前通过符号链接布局闸。
     for (const name of protocolNames) await assertNotSymlinkFile(join(root, name), name);
@@ -260,6 +278,11 @@ export const relayRestructure = async (args = {}) => {
     let moveStarted = false;
     const cleanupJournal = join(root, '.relay', `restructure-${process.pid}-${randomUUID()}.json`);
     try {
+    const lockedGuard = await checkLegacyWriter({
+      controlRoot: root,
+      operation: 'legacy_protocol_write',
+    });
+    if (!lockedGuard.allowed) return collabWriteBlocked(lockedGuard);
     // 锁取得后再复核:等待期间协议文件可能已被替换成符号链接。
     for (const name of protocolNames) await assertNotSymlinkFile(join(root, name), name);
     await assertNoSymlinkComponents(root, '.relay', '.relay 目录');

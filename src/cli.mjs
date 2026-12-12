@@ -51,7 +51,8 @@ const schemaTypeOf = (value) => {
 const validateValue = (key, value, schema, label) => {
   if (!schema || !schema.type) return;
   const actual = schemaTypeOf(value);
-  if (actual !== schema.type) {
+  const expected = schema.type === 'integer' ? 'number' : schema.type;
+  if (actual !== expected || (schema.type === 'integer' && !Number.isInteger(value))) {
     failUsage(`${label} \`${key}\` 需要 ${schema.type},收到 ${actual}。数组/对象参数请用整段 JSON,例如 --json '{"${key}":...}'。`);
   }
   if (schema.type === 'array' && schema.items) {
@@ -144,6 +145,7 @@ if (toolSchema) {
     const schema = Object.hasOwn(properties, key) ? properties[key]
       : UNIVERSAL_KEYS.has(key) ? { type: 'string' } : null;
     if (!schema) {
+      if (tool === 'relay_collab') continue;
       const available = Object.keys(properties).join(', ');
       failUsage(
         available

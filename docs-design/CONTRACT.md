@@ -170,8 +170,9 @@ export const startServer = async ({ onInit, onMethod }) => {
   "onboardedAt": "ISO", "relayHome": "<relay-mcp 绝对路径>" }
 ```
 - onboard 时 `allowedTopLevel` = 已有顶层条目 ∪ 默认集(不破坏现状),`docsPhases` 若项目已有 docs/ 布局则记实际布局
-- 完整配置面(行为由 `src/config.mjs` 与各检查器读取,缺省 = v1.0.0 行为):`codeRoots` / `docsRoots` / `docsIgnore` / `strictDocs` / `protectedPaths` / `acceptance.commands` / `acceptance.timeoutMs` / `commitMessageTemplate` / `autoCommit` / `entryFilesTakeover` / `facts` / `logBoundary` / `structure` / `contextBudget` / `rescue` / `worktree` / `runtimeTopLevel`;未知键静默忽略但 `relay_doctor` 会点名(见 2026-11-09 补充契约)。其中 `strictDocs:true` 开启 R3 命名+frontmatter 严格模式,`structure.strict:true` 把 R13 从 WARN 升 ERROR。
+- 完整配置面(行为由 `src/config.mjs` 与各检查器读取,缺省 = v1.0.0 行为):`codeRoots` / `docsRoots` / `docsIgnore` / `strictDocs` / `protectedPaths` / `acceptance.commands` / `acceptance.timeoutMs` / `commitMessageTemplate` / `autoCommit` / `entryFilesTakeover` / `facts` / `logBoundary` / `structure` / `contextBudget` / `rescue` / `worktree` / `runtimeTopLevel` / `collab.legacyWriterGuardVersion`;未知键静默忽略但 `relay_doctor` 会点名(见 2026-11-09 补充契约)。其中 `strictDocs:true` 开启 R3 命名+frontmatter 严格模式,`structure.strict:true` 把 R13 从 WARN 升 ERROR。
 - **`runtimeTopLevel`(R2 专用)**:声明本机运行时目录(如 `.claude` / `.v2c` / `.zcode` / `out`),R2 把它们从顶层集合排除。必须写进 manifest 而非只加 `.gitignore`——R2 的顶层集合由 readdir 与 git 并集构成,靠忽略规则隐藏目录会绕过白名单。
+- **`collab.legacyWriterGuardVersion`** 表示本地 writer 守卫协议版本。初始化、接入和同步会补齐缺失的版本。启用协作写入还需活进程登记与能力校验。
 - **兼容/元数据键而非行为开关**:`docsPhases`、`restructuredAt`、`preset` 仍可出现在已知键白名单中,以兼容历史 manifest;当前检查与运行路径不读取这三项。`facts.strict` 同样已废弃、不产生行为(仅保留解析兼容)。
 
 ### verify.sh(单源指针)
@@ -508,5 +509,16 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **未知副作用**:卡片含 `outcome:'unknown'` 且动作 `idempotent!==true` 时,自动派发默认拒绝;卡片 `handoff.replayPolicy:'allowed'`、receiver `capabilities.idempotentReplay` 或 `idempotentActions` 点名可放行,否则需 `force:true`。当前 `force` 同时充当该显式确认开关,专用开关列为 follow-up。
 - **幂等派发**:`dispatchId = dsp-<sha256('relay-rescue-dispatch:'+handoff.idempotencyKey)[:24]>`;同一卡片重复 takeover 只启动一个 worker。`dispatch.json` 记录 `dispatchId/receiver/receiverVersion/model/accountAlias/mode/idempotencyKey/sourceLiveness`。运行中/损坏 dispatch 拒绝 takeover/report/drop;`failed|timed_out` 终态允许同 model 显式重试。
 - **验收硬拒绝(T077 裁决)**:takeover 登记**新任务**时必须提供可执行 `acceptance`(`test:<js/ts 路径>` 或 `manifest.acceptance.commands` 整串白名单命令),缺失即硬拒绝,不再回退自由文本默认值。卡片已关联 task 时从 TASKS 继承该任务的验收;任务存在但缺验收行时,可用本次 `acceptance` 补齐。
-- **兼容**:旧 state v1、`state.harness=claude|zcode`(映射 `jsonl-agent`/`json-meta`)仍支持 show/takeover/report;旧 autoLaunch 的 `{{prompt}}` 路径保留;不含新字段的调用行为不变;MCP 工具仍 15 个。
+- **兼容**:旧 state v1、`state.harness=claude|zcode`(映射 `jsonl-agent`/`json-meta`)仍支持 show/takeover/report;旧 autoLaunch 的 `{{prompt}}` 路径保留;不含新字段的调用行为不变;MCP 共 16 个工具,旧 15 个名称与 schema 保持基线。
 - **已知限制**:真实 harness 接手全部待验证(本环境只探测到 Claude Code 2.1.325);Card 的 `source.harness` 仍是描述符 kind/id 占位;MCP 传输不做未知键校验(CLI 按 `inputSchema` 拒绝),为预存缺口。各产品能力以 `docs/04-test/14-rescue-harness-capability-matrix-v1.0.md` 为唯一真相源。
+
+## 2026-12-10 T088 补充契约(协作安全、兼容与离线总验收)
+
+- **公开兼容面**:`relay_collab` 是第 16 个工具;旧 15 个工具的名称、参数 schema 和代表性回执继续与 `scripts/fixtures/collab/legacy-tools-v1.json` / `legacy-receipts-v1.json` 对账。`tools/list` 预算沿用约 4096 tokens。
+- **离线总入口**:`scripts/smoke-collab.mjs` 依次运行 P1 contract、P2 coordinator、P3 scheduler、P4 adapters、P5 boundaries;`scripts/smoke-collab-finalize.mjs`、`scripts/smoke-collab-runtime.mjs` 与 `scripts/smoke-collab-host.mjs` 存在时依次自动运行,随后执行 P7 security。阶段分支允许三者尚未集成,但此时只输出「部分阶段检查通过」,明确不是 P1–P7 最终验收;最终集成必须把三个文件转为存在即必跑。
+- **真实边界**:默认与 `npm test` 都不启动真实 Codex / Kimi Code / Claude Code。只有显式 `node scripts/smoke-collab.mjs --real` 才允许转交 P8 的 `scripts/e2e-collab.mjs --real`。
+- **安全断言**:安全套件覆盖签名约束被篡改、旧批准、跨 run 调用、提示注入数据化、协作运行时目录权限、账本中的凭据/用户路径不进入已跟踪文件、`.relay/collab/` 忽略和 R11 命中阻断。
+- **本机运行时**:`.relay/collab/` 加入统一 `.gitignore` 基线。协作账本可保留本机绝对路径和短期凭据,但仓库摘要只接收结构化、脱敏且可复算的内容;R11 继续扫描协议面与 `docs/archive/*.md`。
+- **新旧链路复核**:普通 claim/出场、单根/双根提交、认领 TTL 接管、旧 rescue state、入口 projection 与 ignored worktree cleanup 继续由既有 `npm test` 套件验证。
+- **P5 产物接线**:Runtime 只准备隔离工作区并把账本权威的 `baseSha`、`executionBranch`、`executionRoot` 传给 worktree manager。Scheduler 在适配器返回当前轮官方结果后先持久化 `capturing` result、由 Store 签发 capture capability,再调用真实 manager 捕获 Git tree;只有 artifact 验证、ref CAS 和 ledger 复核通过后才写 accepted result、下游唤醒与回执。Finalize 只消费 accepted result 的 `artifactId`、`artifactDigest`、`artifactIds` 与已登记 tree,不得重新解释调用方状态或自行捕获。
+- **P5 恢复与迁移**:workspace record 与 Git-tree artifact 必须携带 `baseSha`、`executionBranch`、`executionRoot`、`planRevision`、`nodeRevision`、`attempt`、`inputSnapshot`、`resultId`、`resultDigest`。旧记录缺字段时 fail-closed,需重规划或重新捕获;deterministic durable ref 是发布意图,registry 缺失但 ref 内容一致时按 CAS 证据补登记,ref 冲突时保留原 ref 并拒绝覆盖。

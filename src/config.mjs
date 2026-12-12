@@ -4,8 +4,10 @@
 //   引擎走 DEFAULT_* 分支,行为与补丁前完全相同。
 // 配置面全部落在 .relay/manifest.json(仓库属主任意文本即代码),不接受环境变量——
 //   护栏若可被环境绕过,就不是护栏。
-import { readFileSafe, assertNoSymlinkComponents, assertNotSymlinkFile, writeFileAtomic } from './util.mjs';
+import { randomUUID } from 'node:crypto';
+import { copyFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { readFileSafe, assertNoSymlinkComponents, assertNotSymlinkFile, pruneBackupFiles, sha256Hex, writeFileAtomic } from './util.mjs';
 
 // —— 默认值(= v1.0.0 原值,勿随手改)——
 export const DEFAULT_CODE_ROOTS = ['src', 'lib', 'app'];      // verify.mjs R5 的 /^(src|lib|app)\//
@@ -14,6 +16,21 @@ export const DEFAULT_COMMIT_TEMPLATE = 'relay: session end — {{task}}{{summary
 // 简报字符预算(T015 使用):超限只告警、不裁剪(裁剪=静默降级,违反公理)。
 export const DEFAULT_CONTEXT_BUDGET = 6000;
 export const DEFAULT_ACCEPTANCE_TIMEOUT_MS = 180000;
+// 静态配置只声明可执行的旧 writer guard 协议版本;活能力仍须由受信入口登记到
+// .relay/collab/writers.json。写这个键不会自行启用或附着协作协调器。
+export const DEFAULT_LEGACY_WRITER_GUARD_VERSION = 1;
+export const DEFAULT_COLLAB_CONFIG = Object.freeze({
+  legacyWriterGuardVersion: DEFAULT_LEGACY_WRITER_GUARD_VERSION,
+});
+
+export const writeManifestAtomic = async (target, content, options = {}) => {
+  await assertNotSymlinkFile(target, '.relay/manifest.json');
+  const backup = `${target}.relay-bak-new-${process.pid}-${randomUUID()}`;
+  await copyFile(target, backup);
+  await pruneBackupFiles(target).catch(() => {});
+  await writeFileAtomic(target, content, { label: '.relay/manifest.json', ...options });
+  return backup;
+};
 // 抢救扫描默认值(T048):7 天窗口、单份 transcript 8 MiB 上限。两者都可在 manifest.rescue 覆盖。
 export const DEFAULT_RESCUE_MAX_AGE_DAYS = 7;
 export const DEFAULT_RESCUE_MAX_BYTES = 8 * 1024 * 1024;
@@ -35,10 +52,11 @@ export const KNOWN_MANIFEST_KEYS = Object.freeze([
   'relayHome', 'restructuredAt', 'strictDocs', 'worktree', 'facts', 'acceptance',
   'commitMessageTemplate', 'autoCommit', 'entryFilesTakeover', 'codeRoots', 'docsRoots',
   'docsIgnore', 'protectedPaths', 'logBoundary', 'structure', 'contextBudget', 'rescue',
-  'runtimeTopLevel',
+  'runtimeTopLevel', 'collab',
 ]);
 export const KNOWN_NESTED_KEYS = Object.freeze({
   worktree: ['enabled', 'cacheDir', 'ttlHours', 'autoCleanup'],
+  collab: ['legacyWriterGuardVersion'],
   facts: ['enabled', 'since', 'baselineSha', 'strict'],
   logBoundary: ['strict'],
   structure: ['strict'],
@@ -119,6 +137,8 @@ export const GITIGNORE_BASELINE = Object.freeze([
   // 抢救接力单(T048):本机运行时状态,内含 transcript 副本与工作区快照锚点。
   // 必须忽略:.relay/** 是受保护路径,不忽略会让下一次出场触发护栏而拒绝提交。
   '.relay/rescue/',
+  // 协作账本、租约和产物引用只属本机运行状态,不得进入仓库摘要或控制提交。
+  '.relay/collab/',
   '*.relay-bak-*',
   'coverage/', '*.log',
 ]);
@@ -174,12 +194,37 @@ export const matchesIgnore = (ignores, rel, isDir = false) =>
 
 const strArr = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x.trim()) : []);
 
+export const ensureCollabManifestConfig = (manifest) => {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return { manifest, updated: false, invalid: true };
+  }
+  const current = manifest.collab;
+  if (current !== undefined && (!current || typeof current !== 'object' || Array.isArray(current))) {
+    return { manifest, updated: false, invalid: true };
+  }
+  if (Number.isSafeInteger(current?.legacyWriterGuardVersion)) {
+    return { manifest, updated: false, invalid: false };
+  }
+  return {
+    manifest: {
+      ...manifest,
+      collab: {
+        ...(current || {}),
+        legacyWriterGuardVersion: DEFAULT_LEGACY_WRITER_GUARD_VERSION,
+      },
+    },
+    updated: true,
+    invalid: false,
+  };
+};
+
 // 读 manifest 并归一全部策略项。缺失仍走默认值;损坏则返回 manifestCorrupt/manifestError,
 // 由状态变更入口 fail-closed。只读诊断可继续检查,但绝不能把损坏误当成合法默认配置。
 // manifest 可预解析传入(T022):runChecks 已经把 manifest.json 读/解析一次,
 // 这里不再重复读盘——单轮 verify 对 manifest 的读取次数恒为 1。
 export const readManifestConfig = async (root, { manifest: preloaded } = {}) => {
   let m = null;
+  let manifestHash = null;
   let manifestCorrupt = false;
   let manifestError = '';
   if (preloaded !== undefined) {
@@ -194,6 +239,7 @@ export const readManifestConfig = async (root, { manifest: preloaded } = {}) => 
         const p = JSON.parse(raw);
         if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error('应是 JSON 对象');
         m = p;
+        manifestHash = sha256Hex(raw);
       }
     } catch (e) {
       manifestCorrupt = true;
@@ -208,6 +254,7 @@ export const readManifestConfig = async (root, { manifest: preloaded } = {}) => 
   const timeout = m?.acceptance?.timeoutMs;
   return {
     manifest: m,
+    manifestHash,
     manifestCorrupt,
     manifestError,
     unknownManifestKeys: collectUnknownManifestKeys(m),
@@ -244,6 +291,12 @@ export const readManifestConfig = async (root, { manifest: preloaded } = {}) => 
     // 协议结构(T031/R13):TASKS 任务行/LOG 条目标题契约违规 → WARN;strict 同 facts 风格可升 ERROR。
     structure: {
       strict: !!(m && m.structure && m.structure.strict === true),
+    },
+    collab: {
+      legacyWriterGuardVersion:
+        Number.isSafeInteger(m?.collab?.legacyWriterGuardVersion)
+          ? m.collab.legacyWriterGuardVersion
+          : null,
     },
     // 简报字符预算(T015):非有限数/非正数 → 回退默认;不改变既有行为(只影响告警阈值)。
     contextBudget: m && Number.isFinite(m.contextBudget) && m.contextBudget > 0 ? m.contextBudget : DEFAULT_CONTEXT_BUDGET,

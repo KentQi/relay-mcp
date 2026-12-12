@@ -1,0 +1,118 @@
+#!/usr/bin/env node
+import {
+  chmod,
+  rename,
+  writeFile,
+} from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { run } from 'node:test';
+import { createNodeTestEvidenceAccumulator, isLeafTestEvent } from './collab-gate-evidence.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const requestedCaseTimeout = Number(process.env.RELAY_COLLAB_CASE_TIMEOUT_MS || 0);
+const caseTimeoutMs = Number.isSafeInteger(requestedCaseTimeout) && requestedCaseTimeout > 0
+  ? requestedCaseTimeout
+  : 120_000;
+
+const parseArgs = (argv) => {
+  let suitePath = null;
+  let outputPath = null;
+  for (let index = 0; index < argv.length; index += 1) {
+    const flag = argv[index];
+    const value = argv[index + 1];
+    if (value === undefined || value.startsWith('--')) {
+      throw new Error(`${flag} requires a value`);
+    }
+    if (flag === '--suite') suitePath = path.resolve(value);
+    else if (flag === '--output') outputPath = path.resolve(value);
+    else throw new Error(`unknown argument: ${flag}`);
+    index += 1;
+  }
+  if (!suitePath || !outputPath) {
+    throw new Error('--suite and --output are required');
+  }
+  return { suitePath, outputPath };
+};
+
+const writeEvidence = async (target, evidence) => {
+  const temp = `${target}.${process.pid}.tmp`;
+  await writeFile(temp, `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
+  await chmod(temp, 0o600);
+  await rename(temp, target);
+};
+
+const main = async () => {
+  let options;
+  try {
+    options = parseArgs(process.argv.slice(2));
+  } catch (error) {
+    console.error(error?.message || String(error));
+    process.exitCode = 2;
+    return;
+  }
+
+  const relativeSuite = path.relative(ROOT, options.suitePath).replaceAll('\\', '/');
+  const accumulator = createNodeTestEvidenceAccumulator({
+    suitePath: relativeSuite,
+    root: ROOT,
+  });
+  const caseTimers = new Map();
+  let settled = false;
+  const clearCaseTimers = () => {
+    for (const timer of caseTimers.values()) clearTimeout(timer);
+    caseTimers.clear();
+  };
+  const finishCaseTimeout = async (data) => {
+    if (settled) return;
+    settled = true;
+    clearCaseTimers();
+    accumulator.observe({
+      type: 'test:fail',
+      data: {
+        ...data,
+        details: {
+          error: {
+            code: 'ERR_TEST_TIMEOUT',
+            failureType: 'testTimeout',
+            message: `test timed out after ${caseTimeoutMs}ms`,
+          },
+        },
+      },
+    });
+    await writeEvidence(options.outputPath, accumulator.finish());
+    process.exit(1);
+  };
+  const timerKey = (data) => data.testId
+    ?? `${data.name}\0${data.nesting ?? 0}`;
+  const stream = run({
+    files: [options.suitePath],
+    concurrency: false,
+  });
+  for await (const event of stream) {
+    if (['test:dequeue', 'test:start'].includes(event.type) && isLeafTestEvent(event.data)) {
+      const key = timerKey(event.data);
+      clearTimeout(caseTimers.get(key));
+      caseTimers.set(key, setTimeout(() => {
+        void finishCaseTimeout(event.data);
+      }, caseTimeoutMs));
+    } else if (['test:pass', 'test:fail'].includes(event.type) && isLeafTestEvent(event.data)) {
+      const key = timerKey(event.data);
+      clearTimeout(caseTimers.get(key));
+      caseTimers.delete(key);
+    }
+    accumulator.observe(event);
+    if (event.type === 'test:stdout') {
+      process.stdout.write(String(event.data?.message || ''));
+    } else if (event.type === 'test:stderr') {
+      process.stderr.write(String(event.data?.message || ''));
+    }
+  }
+  settled = true;
+  clearCaseTimers();
+  const evidence = accumulator.finish();
+  await writeEvidence(options.outputPath, evidence);
+  process.exitCode = evidence.summary?.success === true ? 0 : 1;
+};
+
+await main();

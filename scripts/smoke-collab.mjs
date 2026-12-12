@@ -1,0 +1,1069 @@
+#!/usr/bin/env node
+// Final P1-P7 collaboration gate. Every required suite must exist and pass
+// before the optional real P8 acceptance entrypoint can run.
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  COLLAB_GATE_SUITES,
+  SOURCE_BINDING_CONTRACT,
+  capabilityStatusesForPlatform,
+  createOfflineExecutionEnvironment,
+  createSourceBinding,
+  evaluateSuiteRun,
+  isFullGitObjectId,
+  loadCaseInventory,
+} from './collab-gate-evidence.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const EMPTY_SHA256 = createHash('sha256').update('').digest('hex');
+const argv = process.argv.slice(2);
+const DEFAULT_SUITE_TIMEOUT_MS = 30 * 60_000;
+const DEFAULT_REAL_TIMEOUT_MS = 6 * 60 * 60_000;
+const requiredSuites = COLLAB_GATE_SUITES.map(({ label, path: relativePath }) => (
+  [label, relativePath]
+));
+
+if (argv.includes('--help') || argv.includes('-h')) {
+  console.log([
+    'Usage:',
+    '  node scripts/smoke-collab.mjs [--plan|--self-test]',
+    '  node scripts/smoke-collab.mjs --real --profiles <file>',
+    '',
+    'Runs the mandatory P1-P7 collaboration suites sequentially.',
+    'A missing suite, failed suite, timeout, signal, or nonzero exit fails the gate.',
+    '--plan prints the strict suite manifest without starting child processes.',
+    '--self-test checks the gate contract using local test fixtures.',
+    'Real acceptance is currently unavailable pending verified execution and network containment.',
+    '--real and --profiles are reserved for the gated P8 workflow.',
+    '',
+    'Environment:',
+    '  RELAY_COLLAB_SUITE_TIMEOUT_MS  Per-suite timeout (default 30 minutes).',
+    '  RELAY_COLLAB_REAL_TIMEOUT_MS   Real acceptance timeout (default 6 hours).',
+  ].join('\n'));
+  process.exit(0);
+}
+
+const supported = new Set(['--plan', '--self-test', '--real']);
+const unsupported = [];
+let profilesPath = null;
+for (let index = 0; index < argv.length; index += 1) {
+  const arg = argv[index];
+  if (supported.has(arg)) continue;
+  if (arg === '--profiles') {
+    const value = argv[index + 1];
+    if (value === undefined || value.startsWith('--')) {
+      console.error('--profiles requires a value');
+      process.exit(2);
+    }
+    if (profilesPath !== null) {
+      console.error('--profiles may only be specified once');
+      process.exit(2);
+    }
+    profilesPath = value;
+    index += 1;
+    continue;
+  }
+  unsupported.push(arg);
+}
+if (unsupported.length > 0) {
+  console.error(`Unknown argument(s): ${unsupported.join(', ')}`);
+  console.error('Run node scripts/smoke-collab.mjs --help for usage.');
+  process.exit(2);
+}
+
+let caseInventory;
+try {
+  caseInventory = loadCaseInventory({ root: ROOT });
+} catch (error) {
+  console.error(error?.message || String(error));
+  process.exit(1);
+}
+
+const suiteManifest = requiredSuites.map(([label, relativePath]) => ({
+  label,
+  path: relativePath,
+  cases: caseInventory.suites.find((suite) => suite.path === relativePath).cases.length,
+}));
+
+const planOutput = () => ({
+  schemaVersion: 1,
+  mode: 'plan',
+  providerRunsStarted: false,
+  childProcessesStarted: false,
+  realRequiresFlag: '--real',
+  profilesProvided: profilesPath !== null,
+  nodeTestModeRunsFullGate: true,
+  selfTestUsesIsolatedFixtures: true,
+  caseInventory: {
+    contract: caseInventory.contract,
+    suiteCount: caseInventory.suiteCount,
+    caseCount: caseInventory.caseCount,
+    manifestDigest: caseInventory.manifestDigest,
+    capabilities: caseInventory.capabilities,
+  },
+  requiredSuites: suiteManifest,
+});
+
+if (argv.includes('--plan')) {
+  console.log(JSON.stringify(planOutput(), null, 2));
+  process.exit(0);
+}
+
+if (argv.includes('--self-test') && argv.includes('--real')) {
+  console.error('--self-test cannot be combined with --real');
+  process.exit(2);
+}
+if (argv.includes('--real') && profilesPath === null) {
+  console.error('--real requires --profiles <file>.');
+  process.exit(2);
+}
+
+const inspectSuiteManifest = (
+  suites,
+  {
+    fileExists = (relativePath) => {
+      try {
+        const absolutePath = path.join(ROOT, relativePath);
+        return existsSync(absolutePath) && statSync(absolutePath).isFile();
+      } catch {
+        return false;
+      }
+    },
+  } = {},
+) => {
+  const paths = suites.map(([, relativePath]) => relativePath);
+  const duplicates = [...new Set(
+    paths.filter((relativePath, index) => paths.indexOf(relativePath) !== index),
+  )];
+  const missing = suites.filter(([, relativePath]) => !fileExists(relativePath));
+  return {
+    ok: duplicates.length === 0 && missing.length === 0,
+    duplicates,
+    missing,
+  };
+};
+
+const runFixtureSuite = async (
+  mode,
+  requiredCases,
+  {
+    runnerPath = path.join(ROOT, 'scripts', 'collab-gate-node-test-runner.mjs'),
+    timeoutMs = 10_000,
+    caseTimeoutMs = null,
+  } = {},
+) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), `relay-gate-${mode}-`));
+  const evidencePath = path.join(root, 'evidence.json');
+  const fixturePath = path.join(
+    ROOT,
+    'scripts',
+    'fixtures',
+    'collab',
+    'gate-runner-cases.mjs',
+  );
+  const offlineEnvironment = await createOfflineExecutionEnvironment(root);
+  const env = {
+    ...offlineEnvironment.env,
+    RELAY_GATE_FIXTURE_MODE: mode,
+    ...(caseTimeoutMs
+      ? { RELAY_COLLAB_CASE_TIMEOUT_MS: String(caseTimeoutMs) }
+      : {}),
+  };
+  const execution = await new Promise((resolve, reject) => {
+    let timedOut = false;
+    let settled = false;
+    const child = spawn(
+      process.execPath,
+      [runnerPath, '--suite', fixturePath, '--output', evidencePath],
+      {
+        cwd: ROOT,
+        detached: process.platform !== 'win32',
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    const finish = (exitCode, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        exitCode,
+        signal,
+        timedOut,
+        stdout,
+        stderr,
+      });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (process.platform === 'win32') {
+        child.kill('SIGKILL');
+      } else {
+        process.kill(-child.pid, 'SIGKILL');
+      }
+    }, timeoutMs);
+    child.on('close', finish);
+  });
+  let evidence = null;
+  try {
+    evidence = JSON.parse(await readFile(evidencePath, 'utf8'));
+  } catch {
+    // The evaluator reports missing structured evidence.
+  }
+  const evaluation = evaluateSuiteRun({
+    suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
+    requiredCases,
+    processResult: execution,
+    evidence,
+  });
+  const providerLaunchAttempts = existsSync(offlineEnvironment.providerLaunchPath)
+    ? (await readFile(offlineEnvironment.providerLaunchPath, 'utf8'))
+      .split(/\r?\n/).filter(Boolean).length
+    : 0;
+  await rm(root, { recursive: true, force: true });
+  return {
+    ...evaluation,
+    providerLaunchAttempts,
+    environmentPolicy: offlineEnvironment.environmentPolicy,
+    temporaryHome: offlineEnvironment.temporaryHome,
+    sensitiveEnvironmentInherited: offlineEnvironment.sensitiveEnvironmentInherited,
+  };
+};
+
+const runGateSelfTest = async () => {
+  const fixtureRoot = realpathSync(ROOT);
+  const cleanSource = createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+  });
+  const dirtySource = createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: ' M scripts/smoke-collab.mjs\0',
+  });
+  const changedSource = createSourceBinding({
+    root: fixtureRoot,
+    head: 'c'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+  });
+  const sourceEvidence = (start, end = start) => ({
+    evidence: {
+      sourceBinding: {
+        contract: SOURCE_BINDING_CONTRACT,
+        root: start.root === end.root ? end.root : null,
+        start,
+        end,
+      },
+    },
+  });
+  const sourceEligibility = {
+    clean: inspectRealSourceEligibility(sourceEvidence(cleanSource)),
+    dirty: inspectRealSourceEligibility(sourceEvidence(dirtySource)),
+    changed: inspectRealSourceEligibility(sourceEvidence(cleanSource, changedSource)),
+    invalid: inspectRealSourceEligibility({ evidence: { sourceBinding: null } }),
+  };
+  const missingFixture = inspectSuiteManifest(requiredSuites, {
+    fileExists: () => false,
+  });
+  const duplicateFixture = inspectSuiteManifest([
+    ...requiredSuites,
+    requiredSuites[0],
+  ], {
+    fileExists: () => true,
+  });
+  const kimiStdioRequired = requiredSuites.some(([, relativePath]) => (
+    relativePath === 'scripts/smoke-collab-kimi-acp-stdio.mjs'
+  ));
+  const controlEvidence = {
+    empty: await runFixtureSuite(
+      'empty',
+      ['gate_fixture_required_pass'],
+    ),
+    skipped: await runFixtureSuite(
+      'skipped',
+      ['gate_fixture_required_pass', 'gate_fixture_required_skip'],
+    ),
+    duplicate: await runFixtureSuite(
+      'duplicate',
+      ['gate_fixture_required_pass', 'gate_fixture_duplicate'],
+    ),
+    timeout: await runFixtureSuite(
+      'timeout',
+      ['gate_fixture_required_timeout'],
+      { timeoutMs: 250 },
+    ),
+    caseTimeout: await runFixtureSuite(
+      'timeout',
+      ['gate_fixture_required_timeout'],
+      { timeoutMs: 5_000, caseTimeoutMs: 100 },
+    ),
+    signal: await runFixtureSuite(
+      'signal',
+      ['gate_fixture_required_signal'],
+    ),
+    missingOutput: await runFixtureSuite(
+      'missing-output',
+      ['gate_fixture_required_pass'],
+      {
+        runnerPath: path.join(
+          ROOT,
+          'scripts',
+          'fixtures',
+          'collab',
+          'gate-missing-output-runner.mjs',
+        ),
+      },
+    ),
+  };
+  const controlCodes = {
+    empty: 'case_set_empty',
+    skipped: 'case_skipped',
+    duplicate: 'duplicate_case',
+    timeout: 'suite_timeout',
+    caseTimeout: 'suite_exit_nonzero',
+    signal: 'suite_signal',
+    missingOutput: 'structured_evidence_missing',
+  };
+  if (
+    !kimiStdioRequired
+    || missingFixture.ok !== false
+    || missingFixture.missing.length !== requiredSuites.length
+    || duplicateFixture.ok !== false
+    || duplicateFixture.duplicates.length !== 1
+    || Object.entries(controlCodes).some(([name, code]) => (
+      controlEvidence[name].code !== code
+    ))
+    || controlEvidence.caseTimeout.evidence?.cases?.find((item) => item.status === 'failed')?.name
+      !== 'gate_fixture_required_timeout'
+    || !/timed out|timeout/i.test(
+      controlEvidence.caseTimeout.evidence?.cases?.find((item) => item.status === 'failed')?.failureMessage || '',
+    )
+    || sourceEligibility.clean !== null
+    || sourceEligibility.dirty?.code !== 'offline_gate_source_dirty'
+    || sourceEligibility.changed?.code !== 'offline_gate_source_changed'
+    || sourceEligibility.invalid?.code !== 'offline_gate_source_binding_invalid'
+    || Object.values(controlEvidence).some(({ providerLaunchAttempts }) => (
+      providerLaunchAttempts > 0
+    ))
+  ) {
+    throw new Error(
+      `strict collaboration gate self-test failed: ${JSON.stringify(
+        Object.fromEntries(Object.entries(controlEvidence).map(([name, result]) => [
+          name,
+          {
+            code: result.code,
+            providerLaunchAttempts: result.providerLaunchAttempts,
+          },
+        ])),
+      )}`,
+    );
+  }
+  return {
+    status: 'passed',
+    providerRunsStarted: false,
+    childProcessesStarted: true,
+    businessProcessesStarted: false,
+    missingSuiteFailureClosed: missingFixture.ok === false,
+    duplicateSuiteFailureClosed: duplicateFixture.ok === false,
+    offlineEvidenceContract: 'relay-collab-offline-gate-v2',
+    gateNonceBinding: true,
+    realDelegatesToE2e: true,
+    fixtureProcessesStarted: Object.keys(controlEvidence).length,
+    controls: {
+      empty: {
+        status: 'rejected',
+        code: controlEvidence.empty.code,
+      },
+      skipped: {
+        status: 'rejected',
+        code: controlEvidence.skipped.code,
+      },
+      missingSuite: {
+        status: 'rejected',
+        code: 'suite_manifest_missing',
+      },
+      duplicateCase: {
+        status: 'rejected',
+        code: controlEvidence.duplicate.code,
+      },
+      timeout: {
+        status: 'rejected',
+        code: controlEvidence.timeout.code,
+      },
+      signal: {
+        status: 'rejected',
+        code: controlEvidence.signal.code,
+      },
+      missingOutput: {
+        status: 'rejected',
+        code: controlEvidence.missingOutput.code,
+      },
+    },
+    sourceBindingControls: {
+      clean: {
+        status: 'allowed',
+        code: null,
+      },
+      dirty: {
+        status: 'blocked',
+        code: sourceEligibility.dirty?.code || null,
+      },
+      changed: {
+        status: 'blocked',
+        code: sourceEligibility.changed?.code || null,
+      },
+      invalid: {
+        status: 'blocked',
+        code: sourceEligibility.invalid?.code || null,
+      },
+    },
+    externalLaunchAccounting: {
+      fixtureRunnerLaunches: Object.keys(controlEvidence).length,
+      providerCommandsIntercepted: 3,
+      providerLaunchAttempts: Object.values(controlEvidence)
+        .reduce((total, result) => total + result.providerLaunchAttempts, 0),
+      environmentPolicy: 'explicit-allowlist-v1',
+      temporaryHome: Object.values(controlEvidence).every(({ temporaryHome }) => temporaryHome),
+      sensitiveEnvironmentInherited: Object.values(controlEvidence).some(({
+        sensitiveEnvironmentInherited,
+      }) => sensitiveEnvironmentInherited),
+      networkEgress: 'not-enforced',
+      arbitraryExternalExecution: 'not-enforced',
+      realAcceptanceEligible: false,
+    },
+    requiredSuites: suiteManifest,
+  };
+};
+
+if (argv.includes('--self-test')) {
+  console.log(JSON.stringify(await runGateSelfTest(), null, 2));
+  process.exit(0);
+}
+
+const nodeTestMode = Boolean(process.env.NODE_TEST_CONTEXT);
+if (nodeTestMode && argv.length > 0) {
+  console.error('NODE_TEST_CONTEXT mode accepts no business arguments.');
+  process.exit(2);
+}
+
+const parseTimeout = (name, fallback) => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 1) {
+    console.error(`${name} must be a positive number of milliseconds.`);
+    process.exit(2);
+  }
+  return Math.trunc(value);
+};
+
+const suiteTimeoutMs = parseTimeout(
+  'RELAY_COLLAB_SUITE_TIMEOUT_MS',
+  DEFAULT_SUITE_TIMEOUT_MS,
+);
+const realTimeoutMs = parseTimeout(
+  'RELAY_COLLAB_REAL_TIMEOUT_MS',
+  DEFAULT_REAL_TIMEOUT_MS,
+);
+
+const readiness = inspectSuiteManifest(requiredSuites);
+if (readiness.duplicates.length > 0) {
+  console.error('Internal error: a collaboration suite was listed more than once.');
+  process.exit(1);
+}
+
+if (readiness.missing.length > 0) {
+  console.error('Collaboration gate is incomplete. Missing required suite(s):');
+  for (const [label, relativePath] of readiness.missing) {
+    console.error(`- ${label}: ${relativePath}`);
+  }
+  console.error('The P1-P7 gate fails closed until every required suite is present.');
+  process.exit(1);
+}
+
+const realChildEnv = { ...process.env };
+for (const name of [
+  'NODE_TEST_CONTEXT',
+  'RELAY_COLLAB_OFFLINE_ACCEPTED',
+  'RELAY_COLLAB_OFFLINE_EVIDENCE',
+  'RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT',
+  'RELAY_COLLAB_OFFLINE_NONCE',
+]) {
+  delete realChildEnv[name];
+}
+
+const signalProcessGroup = (child, signal) => {
+  if (process.platform === 'win32') {
+    child.kill(signal);
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch (error) {
+    if (error?.code !== 'ESRCH') child.kill(signal);
+  }
+};
+
+const runChild = (label, command, args, {
+  timeoutMs,
+  env = realChildEnv,
+}) => new Promise((resolve) => {
+  const child = spawn(command, args, {
+    cwd: ROOT,
+    env,
+    detached: process.platform !== 'win32',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let settled = false;
+  let timedOut = false;
+  let forceKillTimer = null;
+  let outputBytes = 0;
+  const outputHash = createHash('sha256');
+  const forwardOutput = (stream, chunk) => {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    outputBytes += buffer.length;
+    outputHash.update(stream);
+    outputHash.update('\0');
+    outputHash.update(buffer);
+    (stream === 'stdout' ? process.stdout : process.stderr).write(buffer);
+  };
+  child.stdout.on('data', (chunk) => forwardOutput('stdout', chunk));
+  child.stderr.on('data', (chunk) => forwardOutput('stderr', chunk));
+  const finish = (result) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timeoutTimer);
+    clearTimeout(forceKillTimer);
+    resolve({
+      ...result,
+      output: {
+        sha256: outputHash.digest('hex'),
+        bytes: outputBytes,
+      },
+    });
+  };
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true;
+    console.error(`\n${label} timed out after ${timeoutMs}ms; terminating its process group.`);
+    signalProcessGroup(child, 'SIGTERM');
+    forceKillTimer = setTimeout(() => {
+      signalProcessGroup(child, 'SIGKILL');
+    }, 2_000);
+  }, timeoutMs);
+  child.on('error', (error) => finish({
+    ok: false,
+    code: 1,
+    signal: null,
+    timedOut,
+    error,
+  }));
+  child.on('close', (code, signal) => finish({
+    ok: code === 0 && signal === null && !timedOut,
+    code,
+    signal,
+    timedOut,
+  }));
+});
+
+const suiteCases = new Map(caseInventory.suites.map((suite) => [suite.path, new Set(suite.cases)]));
+const capabilityStatuses = capabilityStatusesForPlatform(caseInventory);
+const allowedSkipsBySuite = new Map();
+for (const capability of Object.values(capabilityStatuses)) {
+  if (capability.status === 'ready') continue;
+  for (const caseId of capability.positiveCases) {
+    const suite = caseInventory.suites.find((item) => item.cases.includes(caseId));
+    if (!suite) continue;
+    if (!allowedSkipsBySuite.has(suite.path)) allowedSkipsBySuite.set(suite.path, []);
+    allowedSkipsBySuite.get(suite.path).push(caseId);
+  }
+}
+
+const runNodeTest = async (label, relativePath, offlineEnvironment) => {
+  console.log(`\n== ${label}: ${relativePath} ==`);
+  const startedAt = new Date().toISOString();
+  const evidenceRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-suite-evidence-'));
+  const evidencePath = path.join(evidenceRoot, 'evidence.json');
+  const runnerPath = path.join(ROOT, 'scripts', 'collab-gate-node-test-runner.mjs');
+  const result = await runChild(
+    label,
+    process.execPath,
+    [runnerPath, '--suite', relativePath, '--output', evidencePath],
+    {
+      timeoutMs: suiteTimeoutMs,
+      env: offlineEnvironment.env,
+    },
+  );
+  let evidence = null;
+  try {
+    evidence = JSON.parse(await readFile(evidencePath, 'utf8'));
+  } catch {
+    // The evaluator reports missing structured output.
+  } finally {
+    await rm(evidenceRoot, { recursive: true, force: true });
+  }
+  const cases = suiteCases.get(relativePath);
+  const allowedSkips = allowedSkipsBySuite.get(relativePath) || [];
+  const evaluation = evaluateSuiteRun({
+    suitePath: relativePath,
+    requiredCases: [...cases],
+    allowedSkips,
+    processResult: {
+      exitCode: result.code,
+      signal: result.signal,
+      timedOut: result.timedOut,
+    },
+    evidence,
+  });
+  if (!evaluation.ok) {
+    console.error(`${relativePath}: FAILED (${evaluation.code}: ${evaluation.message})`);
+    for (const item of evaluation.evidence?.cases || []) {
+      if (item.status === 'failed') {
+        console.error(`  ✖ ${item.caseId}: ${item.failureMessage || 'test failed'}`);
+      }
+    }
+    return {
+      ...result,
+      ok: false,
+      label,
+      path: relativePath,
+      status: 'failed',
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      failure: evaluation.message,
+      failureCode: evaluation.code,
+      evidence,
+      caseEvidence: {
+        expectedCases: [...cases],
+        observedCases: evidence?.cases?.map((item) => item.caseId) || [],
+        notRunCases: allowedSkips,
+        caseSetDigest: sha256Value(JSON.stringify([...cases])),
+        strictReady: allowedSkips.length === 0,
+      },
+    };
+  }
+  return {
+    ...result,
+    ok: true,
+    label,
+    path: relativePath,
+    status: 'passed',
+    failure: null,
+    failureCode: null,
+    evidence,
+    caseEvidence: {
+      contract: evidence.contract,
+      manifestContract: caseInventory.contract,
+      expectedCases: [...cases],
+      observedCases: evaluation.observedCases,
+      notRunCases: evaluation.notRunCases,
+      caseSetDigest: sha256Value(JSON.stringify([...cases])),
+      strictReady: evaluation.strictReady,
+    },
+    startedAt,
+    finishedAt: new Date().toISOString(),
+  };
+};
+
+const sha256Value = (value) => createHash('sha256')
+  .update(Buffer.isBuffer(value) ? value : String(value))
+  .digest('hex');
+
+const readSourceBinding = () => {
+  const sourceRoot = realpathSync(ROOT);
+  const revision = execFileSync(
+    'git',
+    ['-C', ROOT, 'rev-parse', 'HEAD', 'HEAD^{tree}'],
+    { encoding: 'utf8' },
+  ).trim();
+  const [head, tree, ...extraRevisions] = revision.split(/\r?\n/);
+  if (!head || !tree || extraRevisions.length > 0) {
+    throw new Error('git rev-parse HEAD and tree returned a damaged value');
+  }
+  const trackedStatus = execFileSync(
+    'git',
+    [
+      '-C',
+      ROOT,
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--untracked-files=no',
+      '--ignore-submodules=none',
+    ],
+    {
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
+  return createSourceBinding({
+    root: sourceRoot,
+    head,
+    tree,
+    trackedStatus,
+  });
+};
+
+const buildOfflineEvidence = async (
+  suiteResults,
+  {
+    gateNonce,
+    gateStartedAt,
+    launchAccounting,
+    sourceStart,
+  },
+) => {
+  const suites = [];
+  for (const result of suiteResults) {
+    const fileBytes = await readFile(path.join(ROOT, result.path));
+    suites.push({
+      label: result.label,
+      path: result.path,
+      status: result.status,
+      fileSha256: sha256Value(fileBytes),
+      outputSha256: result.output.sha256,
+      outputBytes: result.output.bytes,
+      result: {
+        exitCode: result.code,
+        signal: result.signal,
+        timedOut: result.timedOut,
+      },
+      startedAt: result.startedAt,
+      finishedAt: result.finishedAt,
+      durationMs: Math.max(
+        0,
+        Date.parse(result.finishedAt) - Date.parse(result.startedAt),
+      ),
+      caseEvidence: result.caseEvidence,
+      runtime: result.evidence?.runtime || null,
+    });
+  }
+  let sourceEnd = null;
+  try {
+    sourceEnd = readSourceBinding();
+  } catch {
+    // Offline diagnostics remain available even when source identity cannot be bound.
+  }
+  const sourceRoot = sourceEnd?.root || sourceStart?.root || realpathSync(ROOT);
+  const sourceHead = sourceEnd?.head || sourceStart?.head || null;
+  const sourceTree = sourceEnd?.tree || sourceStart?.tree || null;
+  const sourceTrackedClean = Boolean(
+    sourceStart?.trackedClean === true
+    && sourceEnd?.trackedClean === true,
+  );
+  const generatedAt = new Date().toISOString();
+  const suiteManifestDigest = sha256Value(JSON.stringify(suites.map((suite) => ({
+    path: suite.path,
+    label: suite.label,
+    fileSha256: suite.fileSha256,
+  }))));
+  return {
+    schemaVersion: 2,
+    contract: 'relay-collab-offline-gate-v2',
+    gateRunId: randomUUID(),
+    gateNonce,
+    gateStartedAt,
+    generatedAt,
+    sourceRoot,
+    sourceHead,
+    sourceTree,
+    sourceTrackedClean,
+    sourceBinding: sourceStart && sourceEnd
+      ? {
+        contract: SOURCE_BINDING_CONTRACT,
+        root: sourceStart.root === sourceEnd.root ? sourceEnd.root : null,
+        start: sourceStart,
+        end: sourceEnd,
+      }
+      : null,
+    caseManifestDigest: caseInventory.manifestDigest,
+    runtime: {
+      node: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      git: execFileSync('git', ['--version'], { encoding: 'utf8' }).trim(),
+    },
+    status: 'passed',
+    providerRunsStarted: false,
+    realAcceptanceStarted: false,
+    capabilities: capabilityStatuses,
+    summary: {
+      suites: suites.length,
+      passed: suites.filter((suite) => suite.status === 'passed').length,
+      failed: suites.filter((suite) => suite.status !== 'passed').length,
+      expectedCases: suites.reduce(
+        (total, suite) => total + suite.caseEvidence.expectedCases.length,
+        0,
+      ),
+      observedCases: suites.reduce(
+        (total, suite) => total + suite.caseEvidence.observedCases.length,
+        0,
+      ),
+      notRunCases: suites.reduce(
+        (total, suite) => total + suite.caseEvidence.notRunCases.length,
+        0,
+      ),
+      strictReady: suites.every((suite) => suite.caseEvidence.strictReady === true),
+    },
+    launchAccounting,
+    suiteManifestDigest,
+    suites,
+  };
+};
+
+const writeOfflineEvidence = async (target, evidence) => {
+  await writeFile(
+    target,
+    `${JSON.stringify(evidence, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  await chmod(target, 0o600);
+};
+
+const executeOfflineGate = async () => {
+  const requestedGateNonce = String(process.env.RELAY_COLLAB_OFFLINE_NONCE || '').trim();
+  if (requestedGateNonce && !/^[a-f0-9]{32,128}$/i.test(requestedGateNonce)) {
+    return {
+      ok: false,
+      exitCode: 2,
+      message: 'RELAY_COLLAB_OFFLINE_NONCE must be 32-128 hexadecimal characters.',
+    };
+  }
+  const gateNonce = requestedGateNonce || randomBytes(32).toString('hex');
+  const gateStartedAt = new Date().toISOString();
+  let sourceStart = null;
+  try {
+    sourceStart = readSourceBinding();
+  } catch {
+    // A dirty worktree can still produce useful offline diagnostics.
+  }
+  // Keep the temporary root short enough for Unix-domain sockets on macOS.
+  const offlineRoot = await mkdtemp(path.join(os.tmpdir(), 'rel-'));
+  const offlineEnvironment = await createOfflineExecutionEnvironment(offlineRoot);
+  const suiteResults = [];
+  try {
+    for (const [label, suite] of requiredSuites) {
+      const result = await runNodeTest(label, suite, offlineEnvironment);
+      suiteResults.push(result);
+      if (!result.ok) {
+        console.error('\nCollaboration P1-P7 gate failed. Real acceptance was not started.');
+        return {
+          ok: false,
+          exitCode: 1,
+          message: `${suite} failed (${result.failureCode}: ${result.failure})`,
+          suiteResults,
+        };
+      }
+    }
+
+    const providerLaunchAttempts = existsSync(offlineEnvironment.providerLaunchPath)
+      ? (await readFile(offlineEnvironment.providerLaunchPath, 'utf8'))
+        .split(/\r?\n/).filter(Boolean).length
+      : 0;
+    if (
+      providerLaunchAttempts > 0
+      || offlineEnvironment.sensitiveEnvironmentInherited
+    ) {
+      return {
+        ok: false,
+        exitCode: 1,
+        message: providerLaunchAttempts > 0
+          ? `offline suites attempted ${providerLaunchAttempts} provider-name launch(es)`
+          : 'offline suite environment inherited sensitive variables',
+        suiteResults,
+      };
+    }
+    const launchAccounting = {
+      contract: 'relay-collab-launch-accounting-v1',
+      environmentPolicy: offlineEnvironment.environmentPolicy,
+      temporaryHome: offlineEnvironment.temporaryHome,
+      sensitiveEnvironmentInherited: offlineEnvironment.sensitiveEnvironmentInherited,
+      suiteRunnerLaunches: suiteResults.length,
+      providerCommandsIntercepted: offlineEnvironment.providerCommands.length,
+      providerLaunchAttempts,
+      arbitraryExternalExecution: offlineEnvironment.arbitraryExternalExecution,
+      networkEgress: offlineEnvironment.networkEgress,
+      realAcceptanceEligible: offlineEnvironment.realAcceptanceEligible,
+      realAcceptanceStarted: false,
+    };
+    const offlineEvidence = await buildOfflineEvidence(suiteResults, {
+      gateNonce,
+      gateStartedAt,
+      launchAccounting,
+      sourceStart,
+    });
+    const requestedEvidencePath = process.env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
+    if (requestedEvidencePath) {
+      await writeOfflineEvidence(path.resolve(requestedEvidencePath), offlineEvidence);
+    }
+    if (offlineEvidence.summary.strictReady) {
+      console.log('\nCollaboration P1-P7 offline gate passed.');
+    } else {
+      console.log([
+        '',
+        'Collaboration P1-P7 offline contract passed.',
+        'Strict real acceptance is blocked because one or more platform fence positives did not run.',
+      ].join('\n'));
+    }
+    return {
+      ok: true,
+      exitCode: 0,
+      evidence: offlineEvidence,
+      suiteResults,
+    };
+  } finally {
+    await rm(offlineRoot, { recursive: true, force: true });
+  }
+};
+
+function inspectRealSourceEligibility(offline) {
+  const sourceBinding = offline?.evidence?.sourceBinding;
+  const sourceStart = sourceBinding?.start;
+  const sourceEnd = sourceBinding?.end;
+  const emptyStatusDigest = EMPTY_SHA256;
+  if (
+    sourceBinding?.contract !== SOURCE_BINDING_CONTRACT
+    || typeof sourceStart?.root !== 'string'
+    || typeof sourceEnd?.root !== 'string'
+    || typeof sourceStart?.head !== 'string'
+    || typeof sourceEnd?.head !== 'string'
+    || typeof sourceStart?.tree !== 'string'
+    || typeof sourceEnd?.tree !== 'string'
+    || !isFullGitObjectId(sourceStart?.head)
+    || !isFullGitObjectId(sourceEnd?.head)
+    || !isFullGitObjectId(sourceStart?.tree)
+    || !isFullGitObjectId(sourceEnd?.tree)
+    || typeof sourceStart?.trackedClean !== 'boolean'
+    || typeof sourceEnd?.trackedClean !== 'boolean'
+  ) {
+    return {
+      code: 'offline_gate_source_binding_invalid',
+      message: 'the offline source binding is missing',
+    };
+  }
+  if (
+    sourceStart.trackedClean !== true
+    || sourceEnd.trackedClean !== true
+    || sourceStart.trackedStatusDigest !== emptyStatusDigest
+    || sourceEnd.trackedStatusDigest !== emptyStatusDigest
+  ) {
+    return {
+      code: 'offline_gate_source_dirty',
+      message: 'tracked source changes are only available for offline diagnosis',
+    };
+  }
+  if (
+    sourceBinding.root !== sourceEnd.root
+    || sourceStart.root !== sourceEnd.root
+  ) {
+    return {
+      code: 'offline_gate_source_invalid',
+      message: 'the source root changed during the offline gate',
+    };
+  }
+  if (
+    sourceStart.head !== sourceEnd.head
+    || sourceStart.tree !== sourceEnd.tree
+  ) {
+    return {
+      code: 'offline_gate_source_changed',
+      message: 'source HEAD or tree changed during the offline gate',
+    };
+  }
+  return null;
+}
+
+const executeRealGate = async (offline) => {
+  const sourceFailure = inspectRealSourceEligibility(offline);
+  if (sourceFailure) {
+    console.error(
+      `Strict real acceptance is blocked (${sourceFailure.code}): ${sourceFailure.message}.`,
+    );
+    return 1;
+  }
+  if (!offline.evidence.summary.strictReady) {
+    console.error(
+      'Strict real acceptance is blocked until every declared platform fence case executes.',
+    );
+    return 1;
+  }
+  if (offline.evidence.launchAccounting.realAcceptanceEligible !== true) {
+    console.error(
+      'Strict real acceptance is blocked because arbitrary external execution and network containment were not verified.',
+    );
+    return 1;
+  }
+  const e2ePath = path.join(ROOT, 'scripts', 'e2e-collab.mjs');
+  if (!existsSync(e2ePath) || !statSync(e2ePath).isFile()) {
+    console.error('--real requested, but scripts/e2e-collab.mjs is missing.');
+    return 1;
+  }
+
+  const acceptanceRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-p8-'));
+  const reportPath = path.join(acceptanceRoot, 'report.json');
+  console.log(`\n== P8 real acceptance ==\nAcceptance root: ${acceptanceRoot}`);
+  const result = await runChild(
+    'P8 real acceptance',
+    process.execPath,
+    [
+      'scripts/e2e-collab.mjs',
+      '--real',
+      '--acceptance-root',
+      acceptanceRoot,
+      '--report',
+      reportPath,
+      '--profiles',
+      profilesPath,
+    ],
+    { timeoutMs: realTimeoutMs },
+  );
+  if (!result.ok) {
+    const reason = result.error
+      ? result.error.message
+      : result.timedOut
+        ? 'timeout'
+        : result.signal
+          ? `terminated by ${result.signal}`
+          : `exit code ${result.code ?? 1}`;
+    console.error(`P8 real acceptance failed (${reason}).`);
+    console.error(`Local report: ${reportPath}`);
+    return 1;
+  }
+  console.log(`\nP8 real acceptance passed.\nLocal report: ${reportPath}`);
+  console.log(`Acceptance artifacts retained for review: ${acceptanceRoot}`);
+  return 0;
+};
+
+if (nodeTestMode) {
+  const { default: test } = await import('node:test');
+  test('collaboration_gate_runs_all_required_cases', async () => {
+    const result = await executeOfflineGate();
+    if (!result.ok) {
+      throw new Error(result.message);
+    }
+  });
+} else {
+  const offline = await executeOfflineGate();
+  if (!offline.ok) {
+    process.exit(offline.exitCode);
+  }
+  if (argv.includes('--real')) {
+    process.exit(await executeRealGate(offline));
+  }
+  process.exit(0);
+}

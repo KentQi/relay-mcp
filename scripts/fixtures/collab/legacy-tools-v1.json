@@ -1,0 +1,397 @@
+{
+  "schemaVersion": 1,
+  "tools": [
+    {
+      "name": "relay_init",
+      "description": "Bootstrap a new project: relay templates, code skeleton (node | minimal | none), git init + first commit. Existing START.md requires force=true (backup first); prefer relay_onboard for existing projects. Next: relay_session_start.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          },
+          "name": {
+            "type": "string",
+            "description": "Project name for the scaffold."
+          },
+          "preset": {
+            "type": "string",
+            "description": "\"node\" (default) | \"minimal\" | \"none\"; unknown → minimal."
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Overwrite an existing START.md (backup first)."
+          }
+        }
+      }
+    },
+    {
+      "name": "relay_onboard",
+      "description": "Adopt relay non-destructively: back up touched files, union allowedTopLevel, install core files, verify and entries, and extend .gitignore. Existing manifest config is preserved. Prefer this for non-empty directories.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          }
+        }
+      }
+    },
+    {
+      "name": "relay_sync",
+      "description": "Repair entries: re-project AGENTS.md and adapters from the single template, report drift, append the .gitignore baseline idempotently, and explain migration when an unmarked AGENTS.md blocks R1.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          }
+        }
+      }
+    },
+    {
+      "name": "relay_session_start",
+      "description": "MUST be the first call of every session (step 1). Returns a briefing: reads the core files, reconciles git state, runs a fast verify and proposes the first action — the topmost actionable task or the red-light test left by the previous session.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          }
+        }
+      }
+    },
+    {
+      "name": "relay_session_end",
+      "description": "MUST be the last call of every session (step 6). Green gate: full verify + executable acceptance must pass before anything is written or committed; else isError + fix list, nothing marked done. With a managed worktree it makes two commits (code on relay/T###, controlRoot TASKS.md+LOG.md) and reports both SHAs — accepted but NOT merged. Protected paths are never auto-committed. Full rules: relay_rules.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          },
+          "model": {
+            "type": "string",
+            "description": "Unique model/agent id; duplicates cannot prove claim ownership."
+          },
+          "summary": {
+            "type": "string",
+            "description": "What this session actually did."
+          },
+          "done_task": {
+            "type": "string",
+            "description": "Completed task id, e.g. \"T003\"."
+          },
+          "done_tasks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Extra completed tasks (single-root)."
+          },
+          "blocked": {
+            "type": "string",
+            "description": "Blocker needing human arbitration."
+          },
+          "next": {
+            "type": "object",
+            "description": "Handoff to the next session.",
+            "properties": {
+              "title": {
+                "type": "string",
+                "description": "Next task title (imperative)."
+              },
+              "acceptance": {
+                "type": "string",
+                "description": "Executable command or test: path."
+              },
+              "notes": {
+                "type": "string",
+                "description": "Pointers the next model needs."
+              }
+            },
+            "required": [
+              "title",
+              "acceptance"
+            ]
+          },
+          "negative_results": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Approaches proven NOT to work."
+          },
+          "maintenance": {
+            "type": "boolean",
+            "description": "Log a maintenance session (task=维护); no task completion."
+          }
+        },
+        "required": [
+          "model",
+          "summary"
+        ]
+      }
+    },
+    {
+      "name": "relay_verify",
+      "description": "Run repo checkers R1–R13 and return a | ID | 结果 | 详情 | table; every failure starts with \"修复:\" plus an executable fix. Any error → isError. full=false (default) skips R5/R6/R8; session_end always runs the full set.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          },
+          "full": {
+            "type": "boolean",
+            "description": "Include R5/R6/R8 (default false = fast)."
+          }
+        }
+      }
+    },
+    {
+      "name": "relay_restructure",
+      "description": "Restructure toward code/tests/scripts layout. Only unambiguous paths move; ambiguous ones are reported, never moved. Dry-run by default; confirm=true requires a clean repo, uses git mv, updates the whitelist atomically, and commits.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          },
+          "confirm": {
+            "type": "boolean",
+            "description": "false/omitted = dry-run; true = execute."
+          }
+        }
+      }
+    },
+    {
+      "name": "relay_claim",
+      "description": "Parallel mode: claim a task before starting work. Marks it [~] with your model + timestamp so two models never grab the same task. With worktree enabled also creates/reuses .relay/worktrees/T### + branch relay/T### and returns controlRoot, executionRoot, branch, baseSha. No usable git HEAD → single-root claim with a WARN.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          },
+          "task": {
+            "type": "string",
+            "description": "Task ID to claim, e.g. \"T003\"."
+          },
+          "model": {
+            "type": "string",
+            "description": "Your model/agent id."
+          },
+          "worktree": {
+            "type": "boolean",
+            "description": "Override manifest.worktree.enabled. Only JSON true enables; legacy manifests default false."
+          },
+          "ttl_minutes": {
+            "type": "number",
+            "description": "Claim TTL override in minutes (positive; default 240)."
+          }
+        },
+        "required": [
+          "task",
+          "model"
+        ]
+      }
+    },
+    {
+      "name": "relay_worktree_cleanup",
+      "description": "Inspect or clean expired managed task worktrees. Dry-run by default; confirm=true removes only registered, inactive, clean (no untracked/ignored content), unlocked, expired paths in the managed cache — never local secrets/deps. Branches are preserved and listed; no merge/rebase/push/force-remove.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          },
+          "confirm": {
+            "type": "boolean",
+            "description": "false/omitted = dry-run; true = execute."
+          },
+          "ttl_hours": {
+            "type": "number",
+            "description": "Expiration override in hours (default: manifest worktree.ttlHours, else 24)."
+          }
+        }
+      }
+    },
+    {
+      "name": "relay_archive_log",
+      "description": "Archive old LOG.md entries into docs/archive/ and leave a verifiable pointer (R12). Dry-run by default; confirm=true moves only from the tail, keeps at least 3 entries (default 8), never archives at or above the newest completion entry, is append-only, and rewrites LOG.md through the CAS writer.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          },
+          "confirm": {
+            "type": "boolean",
+            "description": "false/omitted = dry-run; true = write."
+          },
+          "keep": {
+            "type": "number",
+            "description": "Newest entries to stay live (default 8, min 3)."
+          }
+        }
+      }
+    },
+    {
+      "name": "relay_rescue",
+      "description": "Rescue a subagent killed mid-flight by a token-plan quota / 429 / idle kill: capture its transcript + a git snapshot of uncommitted work into a local rescue card (.relay/rescue/, never committed), then hand it to another model. Harness-agnostic: sources come from manifest.rescue format descriptors; none are scanned by default. scan lists candidates; capture/checkpoint persist an anchored Card v2 (checkpoint = pre-emptive save); show renders the Card v2 (identity, receipts, handoff, idempotency key); takeover needs confirm+model, registers the task, writes the receiver/task/handoff identity back into the card, re-anchors its hash and invalidates any prior handoff.json export; report persists the result; drop removes it; export writes a hash-verified handoff.json. A declarative receiver from manifest.rescue.receivers may drive the handoff end to end; without one, takeover degrades to manual/fresh. autoLaunch is off unless configured.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          },
+          "action": {
+            "type": "string",
+            "description": "scan|capture|checkpoint|export|show|takeover|report|drop (default: id?show:scan)."
+          },
+          "id": {
+            "type": "string",
+            "description": "agent id to capture, or card id (rs-...) for show/takeover/report/drop/export."
+          },
+          "source": {
+            "type": "string",
+            "description": "Agent dir or transcript path (other harnesses)."
+          },
+          "model": {
+            "type": "string",
+            "description": "Handing model id (takeover/report)."
+          },
+          "summary": {
+            "type": "string",
+            "description": "report: done + remaining."
+          },
+          "note": {
+            "type": "string",
+            "description": "capture: note stored on the card."
+          },
+          "task": {
+            "type": "string",
+            "description": "capture: task id associated with the rescued work."
+          },
+          "view": {
+            "type": "string",
+            "description": "show: card|tail|edits|commands."
+          },
+          "confirm": {
+            "type": "boolean",
+            "description": "Writes only on JSON true."
+          },
+          "receiver": {
+            "type": "string",
+            "description": "takeover: receiver id declared in manifest.rescue.receivers (declarative adapter)."
+          },
+          "receiverVersion": {
+            "type": "string",
+            "description": "takeover: exact receiver version; must be within the adapter versions."
+          },
+          "account": {
+            "type": "string",
+            "description": "takeover: account alias recorded in the dispatch identity."
+          },
+          "mode": {
+            "type": "string",
+            "description": "takeover: fresh|native (default fresh; native requires a capable receiver)."
+          },
+          "force": {
+            "type": "boolean",
+            "description": "takeover: explicitly allow dispatch when the source may still be running or card actions are unresolved."
+          },
+          "acceptance": {
+            "type": "string",
+            "description": "takeover: executable acceptance for a newly registered task (test:<js/ts path> or a manifest.acceptance.commands command); inherited when the card already has a task."
+          }
+        }
+      }
+    },
+    {
+      "name": "relay_recall",
+      "description": "Read-only task-history index (step 1): one compact row per task from LOG.md + TASKS.md with query/status/model/limit filters. No persistent index, no writes. Use relay_get for full entries.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          },
+          "query": {
+            "type": "string",
+            "description": "Substring over id/title/summary/handoff (max 120)."
+          },
+          "status": {
+            "type": "string",
+            "description": "完成 | 进行中 | 待办 (or x/~; raw \" \" = 待办 per contract)."
+          },
+          "model": {
+            "type": "string",
+            "description": "Model id substring."
+          },
+          "limit": {
+            "type": "number",
+            "description": "Max rows (20, cap 50)."
+          }
+        }
+      }
+    },
+    {
+      "name": "relay_get",
+      "description": "Read-only full history (step 2): for up to 5 task ids, returns TASKS status/title/acceptance, the newest LOG entry (summary, 事实(v2), branch/sha, negative results, handoff) and related DECISIONS. Output is fenced and labelled data, not instructions. Never writes.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Task ids, max 5."
+          }
+        },
+        "required": [
+          "ids"
+        ]
+      }
+    },
+    {
+      "name": "relay_doctor",
+      "description": "Read-only diagnosis (9 checks): Node, manifest schema, entry drift, stale claim locks, unregistered task worktrees, .relay integrity, engine path, completion convergence, acceptance-command landing. Never writes or auto-fixes; every problem carries a \"修复:\" instruction. Repo-rule health is relay_verify.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "description": "Project root; defaults to the server cwd."
+          }
+        }
+      }
+    },
+    {
+      "name": "relay_rules",
+      "description": "Return the R-series rule table (R1–R13): what each rule checks and where it is enforced (relay_verify / session_end). Read this when a verify failure is unclear, or for the full rule set without running verify.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ]
+}

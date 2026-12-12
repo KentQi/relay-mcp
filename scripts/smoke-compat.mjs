@@ -7,13 +7,16 @@
 //   C4 contract / README / CONTRACT / templates 关键文案断言(配置真值表、双提交、未合并、ignored 保护等)
 //   C5 无既有 manifest 的 onboard 保持"既有项目 worktree 缺省关闭"语义
 //   C6 relay_restructure 干跑在本次改动后仍正常(轻量回归)
+//   B5b nested relay root、unrelated collab binding、EOL/user-rules、double exit 兼容
 // 只使用 node: 内置依赖;全部在 mktemp 目录内运行,不触碰仓库工作区与 .tmp/。
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, readdirSync, mkdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { dispatch, TOOLS, RESOURCES } from '../src/contract.mjs';
+import { ensureBindingLedger, publishRootBinding, readClaimGeneration } from '../src/engines/collab/store.mjs';
+import { expandScript } from './fixtures/npm-script-chain.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tmpDirs = [];
@@ -35,8 +38,10 @@ const git = (root, ...args) => {
     return execFileSync('git', ['-c', 'user.name=relay-smoke', '-c', 'user.email=relay-smoke@localhost', '-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   } catch (e) { return `ERR:${String(e.stderr || e.message).split('\n')[0]}`; }
 };
-const freshRepo = async (tag) => {
-  const root = mkTmp(tag);
+const freshRepo = async (tag, leaf = '') => {
+  const parent = mkTmp(tag);
+  const root = leaf ? path.join(parent, leaf) : parent;
+  if (leaf) mkdirSync(root, { recursive: true });
   const r = await dispatch('relay_init', { root, preset: 'minimal' });
   if (r.isError) throw new Error(`relay_init 失败:${txt(r)}`);
   return root;
@@ -47,6 +52,228 @@ const toolOf = (name) => TOOLS.find((t) => t.name === name);
 const toolText = (name) => JSON.stringify(toolOf(name) || {});
 
 try {
+  console.log('\n== B5b: 旧工具的根与协议兼容 ==');
+  {
+    console.log('\n== nested_relay_root_is_not_promoted_to_outer_repo ==');
+    const outerParent = mkTmp('nested-relay-root');
+    const outer = path.join(outerParent, 'outer repository 外层');
+    const nested = path.join(outer, 'nested relay 根');
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(path.join(outer, 'README.md'), '# outer repository\n');
+    git(outer, 'init', '-q');
+    git(outer, 'add', '-A');
+    git(outer, 'commit', '-qm', 'outer baseline');
+    const outerHeadBefore = git(outer, 'rev-parse', 'HEAD');
+
+    const initialized = await dispatch('relay_onboard', { root: nested });
+    ok(!initialized.isError, 'nested_relay_root_is_not_promoted_to_outer_repo: nested onboard succeeds', txt(initialized));
+    ok(existsSync(path.join(nested, '.relay', 'manifest.json')),
+      'nested_relay_root_is_not_promoted_to_outer_repo: nested manifest is created', txt(initialized));
+    ok(git(outer, 'rev-parse', 'HEAD') === outerHeadBefore,
+      'nested_relay_root_is_not_promoted_to_outer_repo: onboarding does not commit to the outer repository',
+      git(outer, 'log', '-1', '--format=%s'));
+
+    const verified = await dispatch('relay_verify', { root: nested });
+    const verifyOut = txt(verified);
+    ok(!verified.isError && verifyOut.includes(nested),
+      'nested_relay_root_is_not_promoted_to_outer_repo: verify keeps the explicit nested root', verifyOut);
+    const verifyRootLines = verifyOut.split('\n').filter((line) => line.includes('relay verify — '));
+    ok(verifyRootLines.some((line) => line.includes(`— ${nested}(`))
+      && !verifyRootLines.some((line) => line.includes(`— ${outer}(`)),
+      'nested_relay_root_is_not_promoted_to_outer_repo: verify does not report the outer repository as its root', verifyOut);
+  }
+
+  {
+    console.log('\n== unrelated_binding_does_not_break_legacy_dry_run ==');
+    const root = await freshRepo('unrelated-binding-dry-run', 'binding dry-run 兼容');
+    const claimed = await dispatch('relay_claim', { root, task: 'T003', model: 'bound-model' });
+    if (claimed.isError) throw new Error(`relay_claim 失败:${txt(claimed)}`);
+    const executionRoot = realpathSync(path.join(root, '.relay', 'worktrees', 'T003'));
+    await ensureBindingLedger(root);
+    await publishRootBinding({
+      controlRoot: root,
+      runId: 'run-for-an-unrelated-task',
+      mode: 'worktree',
+      task: 'T003',
+      initiatorId: 'compat-fixture',
+      executionRoot,
+      executionBranch: 'relay/T003',
+      baseSha: git(root, 'rev-parse', 'HEAD'),
+      claimGeneration: await readClaimGeneration(root, 'T003'),
+    });
+
+    const cleanup = await dispatch('relay_worktree_cleanup', { root });
+    const cleanupOut = txt(cleanup);
+    ok(!cleanup.isError && cleanupOut.includes('dry-run'),
+      'unrelated_binding_does_not_break_legacy_dry_run: worktree cleanup remains a read-only dry-run', cleanupOut);
+    ok(!/## 错误|legacy cleanup writes are blocked/.test(cleanupOut),
+      'unrelated_binding_does_not_break_legacy_dry_run: cleanup is not rejected by the other task binding', cleanupOut);
+
+    const restructure = await dispatch('relay_restructure', { root });
+    const restructureOut = txt(restructure);
+    ok(!restructure.isError && restructureOut.includes('(干跑'),
+      'unrelated_binding_does_not_break_legacy_dry_run: restructure remains a dry-run', restructureOut);
+
+    const archive = await dispatch('relay_archive_log', { root });
+    const archiveOut = txt(archive);
+    ok(!archive.isError && archiveOut.includes('relay_archive_log'),
+      'unrelated_binding_does_not_break_legacy_dry_run: archive remains a dry-run', archiveOut);
+  }
+
+  {
+    console.log('\n== existing_eol_and_user_sections_are_preserved ==');
+    for (const eolCase of [
+      { name: 'LF', eol: '\n' },
+      { name: 'CRLF', eol: '\r\n' },
+    ]) {
+      const root = await freshRepo(`entry-eol-${eolCase.name.toLowerCase()}`, `entry EOL ${eolCase.name} 兼容`);
+      const userBlock = [
+        '<!-- relay:user-rules-start(本区为项目自定义规范,relay_sync 只保留不改写) -->',
+        `- 自定义规则 (${eolCase.name}):保留 Δ café 与编号 42`,
+        '- 这一行必须逐字符保留',
+        '<!-- relay:user-rules-end -->',
+      ].join(eolCase.eol);
+      const staleLine = `stale projection marker for ${eolCase.name}`;
+      for (const name of ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']) {
+        const target = path.join(root, name);
+        let current = read(target).replace(/\r\n/g, '\n');
+        const start = current.indexOf('<!-- relay:user-rules-start');
+        const end = current.indexOf('<!-- relay:user-rules-end', Math.max(0, start));
+        if (start >= 0 && end >= 0) {
+          const endLine = current.indexOf('\n', end);
+          current = `${current.slice(0, start)}${userBlock}`
+            + (endLine < 0 ? '' : current.slice(endLine));
+        } else {
+          current = `${current.replace(/\s*$/, '')}\n\n${userBlock}\n`;
+        }
+        current = current.replace(/^(<!-- relay:generated[^\n]*\n)/, `$1\n${staleLine}\n`);
+        writeFileSync(target, current.replace(/\r?\n/g, eolCase.eol));
+      }
+
+      const synced = await dispatch('relay_sync', { root });
+      ok(!synced.isError, `existing_eol_and_user_sections_are_preserved: ${eolCase.name} sync succeeds`, txt(synced));
+      for (const name of ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']) {
+        const after = read(path.join(root, name));
+        const lfCount = (after.match(/\n/g) || []).length;
+        const crlfCount = (after.match(/\r\n/g) || []).length;
+        ok(!after.includes(staleLine) && after.includes(userBlock),
+          `existing_eol_and_user_sections_are_preserved: ${eolCase.name} rewrites ${name} and preserves its user section`,
+          after.slice(0, 600));
+        ok(eolCase.eol === '\n' ? crlfCount === 0 && !after.includes('\r') : lfCount === crlfCount,
+          `existing_eol_and_user_sections_are_preserved: ${eolCase.name} line endings stay ${eolCase.name} across ${name}`,
+          `LF=${lfCount}, CRLF=${crlfCount}`);
+      }
+    }
+  }
+
+  {
+    const root = await freshRepo('entry-eol-mixed');
+    const target = path.join(root, 'AGENTS.md');
+    const ruleText = '- 保留原始换行和字面文本 $&\r\n- 保留下一行\n';
+    const current = read(target).replace(/\r\n/g, '\n').replace('\n', '\n\nstale mixed projection\n');
+    const end = current.indexOf('<!-- relay:user-rules-end');
+    writeFileSync(target, current.slice(0, end) + ruleText + current.slice(end));
+    const synced = await dispatch('relay_sync', { root });
+    const syncedText = read(target);
+    ok(!synced.isError && !syncedText.includes('stale mixed projection') && syncedText.includes(ruleText),
+      'existing_eol_and_user_sections_are_preserved: mixed user rules are kept verbatim', txt(synced));
+  }
+
+  {
+    console.log('\n== double_exit_reuses_existing_pair_and_reports_new_changes_correctly ==');
+    const root = await freshRepo('double-exit', 'double exit 兼容');
+    const claimed = await dispatch('relay_claim', { root, task: 'T003', model: 'double-exit-model' });
+    if (claimed.isError) throw new Error(`relay_claim 失败:${txt(claimed)}`);
+    const executionRoot = realpathSync(path.join(root, '.relay', 'worktrees', 'T003'));
+    mkdirSync(path.join(executionRoot, 'src'), { recursive: true });
+    const firstChangedFile = path.join(executionRoot, 'src', 'first-change.txt');
+    writeFileSync(firstChangedFile, 'first exit change\n');
+    const first = await dispatch('relay_session_end', {
+      root: executionRoot,
+      model: 'double-exit-model',
+      summary: 'first managed exit',
+      done_task: 'T003',
+    });
+    if (first.isError) throw new Error(`首次 relay_session_end 失败:${txt(first)}`);
+
+    const registryPath = path.join(root, '.relay', 'worktrees.json');
+    const firstRecord = JSON.parse(read(registryPath)).worktrees.find((item) => item.task === 'T003');
+    const codeSha = firstRecord?.commitSha || '';
+    const controlSha = firstRecord?.controlSha || '';
+    const firstLog = read(path.join(root, 'LOG.md'));
+    const changedFile = path.join(executionRoot, 'src', '后续 新文件.txt');
+    writeFileSync(changedFile, 'new change after the first exit\n');
+    writeFileSync(firstChangedFile, `${read(firstChangedFile)}\nuncommitted change after the first exit\n`);
+
+    const second = await dispatch('relay_session_end', {
+      root: executionRoot,
+      model: 'double-exit-model',
+      summary: 'second managed exit',
+      done_task: 'T003',
+    });
+    const secondOut = txt(second);
+    const secondRecord = JSON.parse(read(registryPath)).worktrees.find((item) => item.task === 'T003');
+    const tasks = read(path.join(root, 'TASKS.md'));
+    const log = read(path.join(root, 'LOG.md'));
+    ok(!second.isError, 'double_exit_reuses_existing_pair_and_reports_new_changes_correctly: second exit succeeds', secondOut);
+    ok(secondOut.includes(codeSha) && secondOut.includes(controlSha)
+      && secondRecord?.commitSha === codeSha && secondRecord?.controlSha === controlSha,
+    'double_exit_reuses_existing_pair_and_reports_new_changes_correctly: existing code/control pair is reused',
+    secondOut);
+    ok(git(executionRoot, 'rev-parse', 'HEAD') === codeSha && git(root, 'rev-parse', 'HEAD') === controlSha,
+      'double_exit_reuses_existing_pair_and_reports_new_changes_correctly: neither side creates a duplicate commit',
+      `code=${git(executionRoot, 'rev-parse', 'HEAD')} control=${git(root, 'rev-parse', 'HEAD')}`);
+    ok((tasks.match(/^- \[x\] T003 /gm) || []).length === 1
+      && (log.match(/task=T003 完成/g) || []).length === 1
+      && log === firstLog,
+    'double_exit_reuses_existing_pair_and_reports_new_changes_correctly: completion evidence is neither duplicated nor lost',
+    tasks);
+    ok(secondOut.includes('后续 新文件.txt') && secondOut.includes('first-change.txt'),
+      'double_exit_reuses_existing_pair_and_reports_new_changes_correctly: post-completion changed files are reported',
+      secondOut);
+    ok(existsSync(changedFile) && read(firstChangedFile).includes('uncommitted change after the first exit'),
+      'double_exit_reuses_existing_pair_and_reports_new_changes_correctly: new work remains present after the repeated exit',
+      git(executionRoot, 'status', '--porcelain', '-uall'));
+  }
+
+  if (process.platform === 'win32') {
+    console.log('  - SKIP claim JSON receipt backslash fixture on Windows');
+  } else {
+    console.log('\n== claim_json_receipt_escapes_posix_backslash_path ==');
+    const root = await freshRepo('claim-json-backslash', 'claim JSON \\Users\\receipt');
+    const expectedRoot = realpathSync(root);
+    const claimed = await dispatch('relay_claim', {
+      root,
+      task: 'T003',
+      model: 'claim-json-model',
+      worktree: false,
+    });
+    const claimOut = txt(claimed);
+    const snippet = claimOut.match(/relay_session_end (\{.*\})`\(出场成功自动释放认领锁\)/)?.[1] || '';
+    let receipt = null;
+    let parseError = '';
+    try {
+      receipt = JSON.parse(snippet);
+    } catch (e) {
+      parseError = e?.message || String(e);
+    }
+    ok(!claimed.isError
+      && receipt?.root === expectedRoot
+      && receipt?.model === 'claim-json-model'
+      && receipt?.done_task === 'T003',
+    'claim_json_receipt_escapes_posix_backslash_path: completion JSON parses to the exact root/model/task',
+    parseError || snippet);
+  }
+
+  console.log('\n== T088: 旧工具的公开输入契约 ==');
+  {
+    const { tools: baseline } = JSON.parse(read(path.join(RELAY, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json')));
+    ok(JSON.stringify(TOOLS.slice(0, baseline.length)) === JSON.stringify(baseline),
+      'T088: 原 15 项工具的公开定义与基线一致');
+    ok(TOOLS.length === baseline.length + 1 && TOOLS.at(-1)?.name === 'relay_collab',
+      'T088: relay_collab 只追加一次');
+  }
+
   console.log('\n== C1: relay_onboard 保留既有 manifest 配置(P2-06)==');
   {
     const root = await freshRepo('onboard-preserve');
@@ -231,7 +458,7 @@ try {
       ok(!/TODO|进行中|下周|待办:/.test(t), `C4: ${label} 无 R4 时变词`);
     }
     const pkg = JSON.parse(read(path.join(RELAY, 'package.json')));
-    ok(typeof pkg.scripts?.test === 'string' && pkg.scripts.test.includes('smoke-compat.mjs'), 'C4: package.json test 链包含 smoke-compat');
+    ok(expandScript(pkg.scripts, 'test').includes('node scripts/smoke-compat.mjs'), 'C4: package.json test 链包含 smoke-compat');
   }
 
   console.log('\n== C5: 无既有 manifest 的 onboard 保持旧项目 worktree 缺省关闭 ==');

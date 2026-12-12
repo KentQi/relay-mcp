@@ -23,6 +23,9 @@ import { fileURLToPath } from 'node:url';
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
 const FIXTURES = path.join(RELAY, 'scripts', 'fixtures', 'rescue');
+const LEGACY_TOOLS = JSON.parse(
+  readFileSync(path.join(RELAY, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json'), 'utf8'),
+);
 // T077:新任务必须带可执行验收;这里统一用一个仓库内的 test: 路径(不要求文件真实存在)。
 const TAKEOVER_ACCEPTANCE = 'test:scripts/acceptance.test.mjs';
 
@@ -773,8 +776,14 @@ try {
     const pkg = JSON.parse(read(path.join(RELAY, 'package.json')));
     const plugin = JSON.parse(read(path.join(RELAY, 'plugin.json')));
     ok(pkg.version === plugin.version, 'package.json 与 plugin.json 版本一致', `${pkg.version} vs ${plugin.version}`);
-    ok(/15 个 relay_\* 工具/.test(plugin.description), 'plugin 描述的工具数与实际一致(15)');
-    ok(TOOLS.length === 15, '工具数确为 15', String(TOOLS.length));
+    ok(/16 个 relay_\* 工具/.test(plugin.description), 'plugin 描述的工具数与实际一致(16)', plugin.description);
+    ok(
+      TOOLS.length === 16
+        && JSON.stringify(TOOLS.slice(0, 15)) === JSON.stringify(LEGACY_TOOLS.tools)
+        && TOOLS.at(-1)?.name === 'relay_collab',
+      '工具数确为 16，旧 15 个 schema 不变，末尾新增 relay_collab',
+      String(TOOLS.length),
+    );
   }
 
   // ==========================================================================

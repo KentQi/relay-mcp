@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { dispatch } from '../src/contract.mjs';
 import { listUnmergedTaskBranches } from '../src/engines/worktree.mjs';
+import { ensureBindingLedger, publishRootBinding, readClaimGeneration } from '../src/engines/collab/store.mjs';
 import { acquireRepoLock, releaseRepoLock, serializeLock, writeProtocolFile, __setLockTimingForTest } from '../src/util.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -60,6 +61,64 @@ const addWorktree = (root, task, recordPath = `.relay/worktrees/${task}`) => {
 };
 
 try {
+  console.log('\n== F-31: different_task_can_claim_during_active_run ==');
+  {
+    const root = await freshRepo('collab-dispatch-scope');
+    const bound = await dispatch('relay_claim', { root, task: 'T003', model: 'bound-model' });
+    if (bound.isError) throw new Error(resultText(bound));
+    const executionRoot = realpathSync(path.join(root, '.relay', 'worktrees', 'T003'));
+    await ensureBindingLedger(root);
+    await publishRootBinding({
+      controlRoot: root,
+      runId: 'run-dispatch-scope',
+      mode: 'worktree',
+      task: 'T003',
+      initiatorId: 'fixture',
+      executionRoot,
+      executionBranch: 'relay/T003',
+      baseSha: git(root, 'rev-parse', 'HEAD'),
+      claimGeneration: await readClaimGeneration(root, 'T003'),
+    });
+
+    const own = await dispatch('relay_claim', { root, task: 'T003', model: 'bound-model' });
+    ok(own.isError && /run-dispatch-scope/.test(resultText(own)), 'F-31: bound task remains protected', resultText(own));
+    const boundExit = await dispatch('relay_session_end', {
+      root: executionRoot,
+      done_task: 'T003',
+      model: 'bound-model',
+      summary: 'Bound task must stay active',
+    });
+    ok(boundExit.isError && /run-dispatch-scope/.test(resultText(boundExit)),
+      'F-31: bound task cannot complete through legacy dispatch', resultText(boundExit));
+    const other = await dispatch('relay_claim', { root, task: 'T004', model: 'other-model' });
+    ok(!other.isError, 'F-31: an unrelated task can still be claimed through dispatch', resultText(other));
+    if (!other.isError) {
+      const otherRoot = path.join(root, '.relay', 'worktrees', 'T004');
+      appendFileSync(path.join(otherRoot, 'README.md'), '\nIndependent fixture change.\n');
+      const ended = await dispatch('relay_session_end', {
+        root: otherRoot,
+        done_task: 'T004',
+        model: 'other-model',
+        summary: 'Independent task completed',
+      });
+      const tasks = readFileSync(path.join(root, 'TASKS.md'), 'utf8');
+      ok(!ended.isError && /\[x\] T004/.test(tasks) && /\[~\] T003/.test(tasks),
+        'F-31: unrelated managed exit leaves the bound task active', resultText(ended));
+    }
+    for (const [id, task, shouldBlock] of [
+      ['bound-card', 'T003', true],
+      ['independent-card', 'T004', false],
+      ['unscoped-card', null, false],
+    ]) {
+      const cardRoot = path.join(root, '.relay', 'rescue', id);
+      mkdirSync(cardRoot, { recursive: true });
+      writeFileSync(path.join(cardRoot, 'state.json'), JSON.stringify({ id, task }));
+      const dropped = await dispatch('relay_rescue', { root, action: 'drop', id, confirm: true });
+      ok((dropped.isError === true) === shouldBlock && existsSync(cardRoot) === shouldBlock,
+        `F-31: rescue drop applies the persisted card scope for ${id}`, resultText(dropped));
+    }
+  }
+
   console.log('\n== L1: TTL 接管与完成权限 ==');
   {
     const root = await freshRepo('ttl');
@@ -591,6 +650,50 @@ try {
     ok(!ended.isError && /未登记/.test(text) && /维护/.test(text), 'L7: 未登记 linked worktree 维护出场告警但不阻断', text.slice(0, 800));
     ok(git(root, 'status', '--porcelain', '-uall') === '', 'L7: 未登记 linked worktree 维护出场后 controlRoot 协议面已提交(干净)');
     ok(git(wt, 'status', '--porcelain', '-uall') === '', 'L7: 未登记 linked worktree 代码已提交');
+  }
+  {
+    // 普通原生 Git linked worktree 不是 relay 受管任务树:sync/restructure 必须作用于调用方树,
+    // 不能仅因 git common-dir 能反推出 main checkout 就把写入静默重定向过去。
+    const root = await freshRepo('native-linked-write-target');
+    const wt = path.join(mkTmp('native-linked-write-target-checkout'), 'checkout');
+    git(root, 'worktree', 'add', '-b', 'feature/native-write-target', wt, 'HEAD');
+    const mainAgentsPath = path.join(root, 'AGENTS.md');
+    const linkedAgentsPath = path.join(wt, 'AGENTS.md');
+    const mainAgentsBefore = readFileSync(mainAgentsPath, 'utf8');
+    const mainHeadBefore = git(root, 'rev-parse', 'HEAD');
+    appendFileSync(linkedAgentsPath, '\n<!-- native-linked-sync-drift -->\n');
+
+    const synced = await dispatch('relay_sync', { root: wt });
+    ok(!synced.isError && !readFileSync(linkedAgentsPath, 'utf8').includes('native-linked-sync-drift'),
+      'L7-native: relay_sync 清理调用方 linked worktree 的入口漂移', resultText(synced));
+    ok(readFileSync(mainAgentsPath, 'utf8') === mainAgentsBefore,
+      'L7-native: relay_sync 不改主 checkout 的 AGENTS.md');
+    ok(readdirSync(wt).some((name) => name.startsWith('AGENTS.md.relay-bak-'))
+      && !readdirSync(root).some((name) => name.startsWith('AGENTS.md.relay-bak-')),
+    'L7-native: relay_sync 的备份落在实际调用方 linked worktree');
+
+    git(wt, 'add', '-A');
+    git(wt, '-c', 'user.name=native', '-c', 'user.email=native@example.invalid',
+      'commit', '--allow-empty', '-qm', 'native worktree sync result');
+    mkdirSync(path.join(wt, 'lib'));
+    writeFileSync(path.join(wt, 'lib', 'native-helper.js'), 'export const nativeHelper = true;\n');
+    git(wt, 'add', 'lib/native-helper.js');
+    git(wt, '-c', 'user.name=native', '-c', 'user.email=native@example.invalid',
+      'commit', '-qm', 'native worktree restructure fixture');
+
+    const dry = await dispatch('relay_restructure', { root: wt });
+    const dryText = resultText(dry);
+    ok(!dry.isError && /`lib`\s*\|\s*`src\/lib`/.test(dryText),
+      'L7-native: relay_restructure dry-run 分析调用方 linked worktree', dryText);
+    ok(existsSync(path.join(wt, 'lib', 'native-helper.js')) && !existsSync(path.join(root, 'lib')),
+      'L7-native: relay_restructure dry-run 不移动任一树');
+
+    const executed = await dispatch('relay_restructure', { root: wt, confirm: true });
+    ok(!executed.isError && !existsSync(path.join(wt, 'lib'))
+      && existsSync(path.join(wt, 'src', 'lib', 'native-helper.js')),
+    'L7-native: relay_restructure confirm 在实际 linked worktree 执行 git mv', resultText(executed));
+    ok(!existsSync(path.join(root, 'lib')) && git(root, 'rev-parse', 'HEAD') === mainHeadBefore,
+      'L7-native: relay_restructure confirm 不移动主 checkout 且不改其 HEAD');
   }
   console.log('\n== L8: Fix2a ignored 保护 / 陈旧 worktree / 注册表校验 / cacheDir / claim 降级 ==');
   {

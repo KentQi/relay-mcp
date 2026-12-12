@@ -1,5 +1,16 @@
 # DECISIONS — 追加式决策日志(最新在上)
 
+## 2026-12-10 — 批准受限的本机跨 harness 协作通道(P1)
+
+- 背景: 用户于 2026-12-10 批准按 TDD 实施 `docs/superpowers/plans/2026-12-10-relay-harness-collaboration.md`。仓库接力仍是跨会话持久事实源;新协作只在同一规范化 `controlRoot` 的本机协调进程中处理活动 run,P1 只冻结公共契约,不提前实现协调器。
+- 决定: 新增公共工具 `relay_collab`,沿用 `root + action`,支持 `start / plan / status / send / inbox / report / confirm / authorize / resume / cancel`。所有机器回执带 `schemaVersion: 1`、稳定错误码和状态;`accepted / completed / effect_unknown` 分别表示已接纳、已完成与副作用未知。MCP 与 CLI 走同一 action/schema 校验,`relay_collab` 顶层未知字段在两种入口均返回同义 machine receipt;实际执行必须经受信本机绑定。
+- 身份与约束: 模型名、参与者名、路径和回执字段只用于配置与寻址。发起方、执行者和用户授权者身份来自协调器校验后的受信上下文;用户约束只能经用户通道更新。模型发起方可用用户签出的短期 `startGrant` 在不可修改的 constraints 快照内创建 run;grant 至少绑定用户、发起身份、规范控制根、constraints digest、有效期和代次,任一不匹配或过期即拒绝。职责、adapter、用户指定的先后关系、模型/effort 和可写范围不得被计划覆盖;同名参与者以唯一 `participantId` 区分。writeScope 按仓库相对路径规范化后做 glob containment,绝对路径、`..` 越界和不支持的模式 fail-closed。任务图必须是 DAG,`report` 只接纳当前活动轮次,`confirm` 只接受 run 当前且 `status=frozen` 的候选并匹配 `evidenceDigest`。
+- 能力边界: 模型和 effort 只有在 adapter profile 带有实际版本、非空 `evidenceRef`、必要 session/turn operations 及实测枚举时才可启用。`efforts` 是请求 effort 的白名单,模型也必须在 `models` 实测枚举内。Kimi Code 2.9.1 未公开 effort 参数,请求 effort 必须返回 `capability_unsupported` 并暂停;不得用模型默认值冒充生效配置,也不得把待验证能力写成真实支持。
+- 仓库职责: 活动协作原始记录只写 `.relay/collab/<runId>/`。`worktree` 模式的代码交付仍走既有 claim、`executionRoot`、验收和代码/控制面双提交,只有它更新根任务完成状态;`result` 模式按冻结结果与验收证据结算,仓库最多生成一条受控维护摘要。发起方确认候选,Relay 执行验收,权限、候选或确认依据变化时重新确认。
+- 兼容与边界: P1 保持旧 15 个工具的名称和参数 schema 逐项不变,新增后实际暴露 16 个工具,`tools/list` 预算继续按约 4096 tokens 守护。旧 15 的代表性回执另以 `c7db361` 生成稳定、脱敏、规范化 fixture,测试只读 fixture 并与当前出口比较。P1 未附协调器时,合法请求只返回 `coordinator_unavailable`,不伪造接纳或 harness 能力。coordinator/store/scheduler/adapters/delivery 留给后续任务。
+- 否决: 信任请求里的模型自报角色或用户身份;把活动 transcript/完整协作记录直接入库;模型/effort 无证据时静默取默认值;以本机协作通道替代仓库验收与接力事实;为容纳新字段修改旧 15 个工具 schema。
+- 状态: 现行。
+
 
 ## 2026-12-02 — T078 首批跨 harness 接力组合:同族与跨族 fresh 各一条,ZCode 为第二来源族候选
 

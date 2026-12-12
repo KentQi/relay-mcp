@@ -1,0 +1,1339 @@
+import { realpath } from 'node:fs/promises';
+import { collabConstraintsDigest } from './contract.mjs';
+import {
+  isTrustedCollabExecutionFence,
+  validateCollabExecutionFenceHandle,
+  validateCollabExecutionFenceObservation,
+} from './execution-fence.mjs';
+import { createApprovalStore, validateExecutionAction } from './permissions.mjs';
+
+const clone = (value) => structuredClone(value);
+
+const own = (value, key) => Object.prototype.hasOwnProperty.call(value || {}, key);
+
+const receiptLike = (value) => (
+  value
+  && typeof value === 'object'
+  && !Array.isArray(value)
+  && own(value, 'ok')
+);
+
+const normalizedFailure = (receipt, operation, fallbackCode = 'adapter_error') => ({
+  kind: 'failure',
+  ok: false,
+  status: receipt?.status || 'error',
+  code: receipt?.code || fallbackCode,
+  message: receipt?.message || `${operation} failed`,
+  details: sanitize(receipt?.details ?? null),
+  callRef: receipt?.callRef || receipt?.turn?.callRef || null,
+  turn: sanitize(receipt?.turn ?? null),
+  events: Array.isArray(receipt?.events) ? sanitize(receipt.events) : [],
+  audit: sanitize(receipt?.audit ?? null),
+  evidence: {
+    receipt: sanitize(receipt || null),
+    turn: sanitize(receipt?.turn || null),
+    events: sanitize(receipt?.events || []),
+    audit: sanitize(receipt?.audit || null),
+  },
+  sideEffect:
+    receipt?.sideEffect
+    || (receipt?.status === 'effect_unknown' ? 'unknown' : 'none'),
+});
+
+const explicitReplyEnvelope = (value) => (
+  value
+  && typeof value === 'object'
+  && !Array.isArray(value)
+  && (own(value, 'outcome') || own(value, 'body') || own(value, 'waitingOn'))
+);
+
+const parseJsonReply = (value) => {
+  try {
+    return { ok: true, value: JSON.parse(value) };
+  } catch {
+    return { ok: false, value: null };
+  }
+};
+
+const parseStructuredResult = (value, { adapterId = null } = {}) => {
+  if (value == null) return null;
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    if (explicitReplyEnvelope(value)) return clone(value);
+    if (
+      adapterId === 'claude-code-permission-host'
+      && own(value, 'summary')
+    ) {
+      const summary = parseStructuredResult(value.summary);
+      const envelope = explicitReplyEnvelope(summary)
+        ? summary
+        : { body: summary?.body ?? summary ?? null };
+      if (Array.isArray(value.permissionDenials)) {
+        envelope.permissionDenials = clone(value.permissionDenials);
+      }
+      return envelope;
+    }
+    if (typeof value.text === 'string') {
+      const parsed = parseJsonReply(value.text);
+      if (parsed.ok) {
+        return explicitReplyEnvelope(parsed.value)
+          ? clone(parsed.value)
+          : { body: clone(parsed.value) };
+      }
+      return { body: clone(value) };
+    }
+    return { body: clone(value) };
+  }
+  if (typeof value === 'string') {
+    const parsed = parseJsonReply(value);
+    if (parsed.ok) {
+      return explicitReplyEnvelope(parsed.value)
+        ? clone(parsed.value)
+        : { body: clone(parsed.value) };
+    }
+    return { body: { text: value } };
+  }
+  return { body: value };
+};
+
+const sanitize = (value) => {
+  if (value === null || value === undefined) return value;
+  if (Array.isArray(value)) return value.map(sanitize);
+  if (typeof value !== 'object') {
+    return typeof value === 'function' ? undefined : value;
+  }
+  if (typeof value.toRecord === 'function') return sanitize(value.toRecord());
+  const result = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'function') continue;
+    const normalized = sanitize(item);
+    if (normalized !== undefined) result[key] = normalized;
+  }
+  return result;
+};
+
+const success = (status, details = {}) => ({
+  kind: 'success',
+  ok: true,
+  status,
+  ...details,
+});
+
+const failure = (status, code, message, details = null) => ({
+  kind: 'failure',
+  ok: false,
+  status,
+  code,
+  message,
+  details,
+});
+
+const hasEvidenceValue = (value) => {
+  if (typeof value === 'string') return value.trim() !== '';
+  if (Array.isArray(value)) return value.length > 0;
+  return Boolean(value && typeof value === 'object' && Object.keys(value).length > 0);
+};
+
+const terminationEvidenceOf = (receipt) => (
+  receipt?.termination
+  || receipt?.turn?.processDone
+  || receipt?.turn?.continuationTermination
+  || receipt?.turn?.termination
+  || null
+);
+
+const permissionContinuationEvidence = (receipt, {
+  turnId,
+  adapterId,
+  decision,
+}) => {
+  if (
+    receipt?.turn?.turnId !== undefined
+    && receipt.turn.turnId !== turnId
+  ) {
+    return failure('stale_turn', 'stale_turn', 'permission continuation belongs to another turn');
+  }
+  if (
+    receipt?.turn?.adapterId !== undefined
+    && receipt.turn.adapterId !== adapterId
+  ) {
+    return failure('stale_turn', 'stale_turn', 'permission continuation belongs to another adapter');
+  }
+  const events = Array.isArray(receipt?.events) ? receipt.events : [];
+  const foreign = events.find((event) => (
+    event?.turnId !== undefined && event.turnId !== turnId
+  ));
+  if (foreign) {
+    return failure('stale_turn', 'stale_turn', 'permission continuation evidence belongs to another turn');
+  }
+  const resultEntries = events
+    .map((event, index) => ({ event, index }))
+    .filter(({ event }) => event?.type === 'result');
+  const terminationEntries = events
+    .map((event, index) => ({ event, index }))
+    .filter(({ event }) => event?.type === 'termination');
+  const resultEntry = resultEntries.at(-1) || null;
+  const terminationEntry = terminationEntries.at(-1) || null;
+  const termination = terminationEvidenceOf(receipt)
+    || terminationEntry?.event?.data
+    || null;
+  if (!hasEvidenceValue(termination)) {
+    return failure(
+      'effect_unknown',
+      'effect_unknown',
+      'permission continuation has no current-turn termination evidence',
+    );
+  }
+  const result = receipt?.result
+    ?? receipt?.turn?.result
+    ?? resultEntry?.event?.data
+    ?? null;
+  const resultTurnId = (
+    result
+    && typeof result === 'object'
+    && (result.turnId ?? result.turn_id)
+  );
+  if (
+    resultTurnId !== undefined
+    && resultTurnId !== null
+    && resultTurnId !== turnId
+  ) {
+    return failure('stale_turn', 'stale_turn', 'permission result payload belongs to another turn');
+  }
+  const resultAdapterId = (
+    result
+    && typeof result === 'object'
+    && result.adapterId
+  );
+  if (
+    resultAdapterId !== undefined
+    && resultAdapterId !== null
+    && resultAdapterId !== adapterId
+  ) {
+    return failure('stale_turn', 'stale_turn', 'permission result payload belongs to another adapter');
+  }
+  if (decision === 'allow') {
+    if (!result) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'permission continuation has no current-turn result',
+      );
+    }
+    if (
+      resultEntry
+      && terminationEntry
+      && resultEntry.index > terminationEntry.index
+    ) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'permission result was observed after turn termination',
+      );
+    }
+  }
+  return success('continued', {
+    result,
+    termination,
+    permissionDenials: Array.isArray(receipt?.permissionDenials)
+      ? clone(receipt.permissionDenials)
+      : [],
+  });
+};
+
+export class CollabRuntime {
+  constructor({
+    controlRoot = null,
+    worktreeManager = null,
+    startGrants = new Map(),
+    approvalStoreFactory = createApprovalStore,
+    now = () => Date.now(),
+  } = {}) {
+    this.controlRoot = controlRoot;
+    this.worktreeManager = worktreeManager;
+    this.startGrants = startGrants instanceof Map
+      ? startGrants
+      : new Map(Object.entries(startGrants || {}));
+    this.approvalStoreFactory = approvalStoreFactory;
+    this.approvalStores = new Map();
+    this.pendingPermissions = new Map();
+    this.liveSessions = new Map();
+    this.liveTurns = new Map();
+    this.factoryFenceIdentities = new WeakMap();
+    this.trustedStates = new Map();
+    this.now = now;
+  }
+
+  captureTrustedState(state) {
+    if (!state?.run?.runId) {
+      return failure('invalid_request', 'invalid_request', 'run state is required');
+    }
+    const runId = state.run.runId;
+    if (state.startGrant) {
+      this.startGrants.set(runId, sanitize(state.startGrant));
+    } else {
+      this.startGrants.delete(runId);
+    }
+    this.trustedStates.set(runId, {
+      userId: state.userId || state.startGrant?.userId || null,
+      startGrant: state.startGrant ? sanitize(state.startGrant) : null,
+    });
+    return success('captured', { runId });
+  }
+
+  registerStartGrant(runId, startGrant) {
+    if (typeof runId !== 'string' || !runId) {
+      return failure('invalid_request', 'invalid_request', 'runId is required');
+    }
+    if (!startGrant || typeof startGrant !== 'object') {
+      return failure('unauthorized', 'unauthorized', 'startGrant is required');
+    }
+    this.startGrants.set(runId, clone(startGrant));
+    return success('registered', { runId });
+  }
+
+  startGrantFor(runId) {
+    const grant = this.startGrants.get(runId);
+    return grant ? clone(grant) : null;
+  }
+
+  trustedStateFor(runId) {
+    const state = this.trustedStates.get(runId);
+    return state ? clone(state) : null;
+  }
+
+  approvalStoreKey(runId, adapterId) {
+    return `${runId}\0${adapterId}`;
+  }
+
+  async ensureApprovalStore({ run, adapterId }) {
+    if (!run?.runId || !adapterId) {
+      return failure('invalid_request', 'invalid_request', 'run and adapterId are required');
+    }
+    const key = this.approvalStoreKey(run.runId, adapterId);
+    const existing = this.approvalStores.get(key);
+    if (existing) return success('ready', { store: existing.store });
+    const trusted = this.trustedStateFor(run.runId);
+    const startGrant = trusted?.startGrant || this.startGrantFor(run.runId);
+    if (
+      !startGrant
+      || !trusted?.userId
+      || startGrant.userId !== trusted.userId
+      || startGrant.controlRoot !== run.controlRoot
+    ) {
+      return failure(
+        'permission_binding_unavailable',
+        'permission_binding_unavailable',
+        'durable trusted startGrant/userId are required for permission handling',
+      );
+    }
+    const created = await this.approvalStoreFactory({
+      adapterId,
+      startGrant: clone(startGrant),
+      mode: run.mode,
+      task: run.task ?? undefined,
+      now: this.now,
+    });
+    if (!created?.ok || !created.store) {
+      return normalizedFailure(created, 'createApprovalStore', 'permission_binding_unavailable');
+    }
+    this.approvalStores.set(key, {
+      adapterId,
+      runId: run.runId,
+      store: created.store,
+    });
+    return success('ready', { store: created.store });
+  }
+
+  async prepareWorkspace({ run, node, participant, turn, acceptedArtifacts } = {}) {
+    const artifactsWereProvided = acceptedArtifacts !== undefined;
+    const requestedArtifacts = artifactsWereProvided ? acceptedArtifacts : [];
+    if (
+      (artifactsWereProvided && !Array.isArray(requestedArtifacts))
+      || (requestedArtifacts.length > 0 && run.mode !== 'worktree')
+    ) {
+      return failure('invalid_request', 'invalid_request', 'acceptedArtifacts requires worktree mode and a list');
+    }
+    if (!this.worktreeManager) {
+      if (requestedArtifacts.length > 0) {
+        return failure('paused', 'workspace_unavailable', 'accepted artifacts require a managed writer workspace');
+      }
+      return success('unmanaged', {
+        workspace: null,
+        executionFence: null,
+      });
+    }
+    if (run.mode === 'worktree' && artifactsWereProvided) {
+      const dependencies = turn.inputSnapshot?.dependencyVersions;
+      if (!Array.isArray(dependencies)) {
+        return failure('paused', 'artifact_input_mismatch', 'dependency versions are unavailable for accepted artifacts');
+      }
+      const matchesDependency = (artifact, dependency) =>
+        artifact?.nodeId === dependency.nodeId
+        && artifact?.nodeRevision === dependency.nodeRevision
+        && artifact?.resultId === dependency.resultId;
+      const artifactDependencies = dependencies.filter(
+        (dependency) => dependency?.artifact?.artifactId && dependency?.artifact?.digest,
+      );
+      if (
+        requestedArtifacts.some(
+          (artifact) => !artifactDependencies.some((dependency) => matchesDependency(artifact, dependency)),
+        )
+        || artifactDependencies.some((dependency) => !requestedArtifacts.some(
+          (artifact) =>
+            matchesDependency(artifact, dependency)
+            && artifact.artifactId === dependency.artifact.artifactId
+            && artifact.artifactDigest === dependency.artifact.digest,
+        ))
+      ) {
+        return failure('paused', 'artifact_input_mismatch', 'accepted artifacts do not match the current turn dependencies');
+      }
+    }
+    const startGrant = this.startGrantFor(run.runId);
+    const common = {
+      runId: run.runId,
+      nodeId: node.nodeId,
+      baseSha: run.baseSha,
+      executionRoot: run.executionRoot || null,
+      executionBranch: run.executionBranch || null,
+      inputRefs: node.inputRefs || [],
+      dependencies: node.dependsOn || [],
+      environment: run.environment || {},
+      adapterId: participant.adapterId,
+      userId: startGrant?.userId || run.userId || null,
+      grantVersion: node.grantVersion || run.grantVersion || 1,
+    };
+    const prepared = run.mode === 'worktree'
+      ? await this.worktreeManager.createWriterWorktree({
+          ...common,
+          expectedBranch: run.branch || null,
+          expectedHead: run.expectedHead || null,
+          writeScope: node.writeScope || [],
+          gitInputs: run.gitInputs || [],
+          acceptedArtifacts: requestedArtifacts,
+        })
+      : await this.worktreeManager.createResultWorkspace({
+          ...common,
+          gitInputs: run.gitInputs || [],
+        });
+    if (!prepared?.ok) return normalizedFailure(prepared, 'prepareWorkspace', 'workspace_unavailable');
+    const workspace = run.mode === 'worktree'
+      ? prepared.worktree
+      : prepared.workspace;
+    if (
+      !workspace
+      || typeof workspace.path !== 'string'
+      || !workspace.executionFence
+      || typeof workspace.executionFence !== 'object'
+    ) {
+      return failure(
+        'runtime_state_corrupt',
+        'runtime_state_corrupt',
+        'P5 workspace did not return a path and verified execution fence',
+      );
+    }
+    const executionFence = workspace.executionFence;
+    // Only the injected workspace manager reaches this branch. Persisted
+    // sessions and adapter output are checked later as observations.
+    const expectedWriteScope = run.mode === 'worktree'
+      ? node.writeScope
+      : workspace.writeScope;
+    const brandedFence = isTrustedCollabExecutionFence(executionFence);
+    const fenceCheck = await validateCollabExecutionFenceHandle(
+      executionFence,
+      {
+        workspaceRoot: workspace.path,
+        writeScope: expectedWriteScope,
+        userId: common.userId,
+        grantVersion: common.grantVersion,
+        factoryVerified: true,
+        captureIdentity: !brandedFence,
+      },
+    );
+    if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'prepareWorkspace');
+    if (!brandedFence) {
+      this.factoryFenceIdentities.set(executionFence, fenceCheck.filesystemIdentity);
+    }
+    const materialized = workspace.materializedInputs;
+    if (requestedArtifacts.length > 0 && (!materialized?.root || !materialized.manifestPath)) {
+      return failure('paused', 'workspace_unavailable', 'accepted artifact input manifest is unavailable');
+    }
+    return success('ready', {
+      workspace,
+      executionFence,
+      reused: prepared.reused === true,
+      turnId: turn.turnId,
+      ...(requestedArtifacts.length > 0 ? {
+        artifactInput: { root: materialized.root, manifestPath: materialized.manifestPath },
+      } : {}),
+    });
+  }
+
+  workspaceRecord(workspace) {
+    if (!workspace) return null;
+    const record = sanitize(workspace);
+    delete record.executionFence;
+    return record;
+  }
+
+  executionFenceRecord(executionFence) {
+    return executionFence ? sanitize(executionFence) : null;
+  }
+
+  sessionRecord(session) {
+    return session ? sanitize(session) : null;
+  }
+
+  rememberLiveSession(runId, participantId, session) {
+    if (runId && participantId && session) {
+      this.liveSessions.set(`${runId}\0${participantId}`, session);
+    }
+    return session;
+  }
+
+  withLiveFence(session, executionFence) {
+    return session && executionFence
+      ? { ...session, executionFence }
+      : session;
+  }
+
+  rememberLiveTurn(runId, participantId, turn) {
+    if (runId && participantId && turn) {
+      this.liveTurns.set(`${runId}\0${participantId}`, turn);
+    }
+    return turn;
+  }
+
+  sessionContext({ run, node, participant, workspace, executionFence }) {
+    const startGrant = this.startGrantFor(run.runId);
+    const approval = this.approvalStores.get(
+      this.approvalStoreKey(run.runId, participant.adapterId),
+    );
+    return {
+      controlRoot: run.controlRoot,
+      runId: run.runId,
+      participantId: participant.participantId,
+      participant: clone(participant),
+      node: clone(node),
+      role: node.role || participant.role,
+      cwd: workspace?.path || null,
+      model: node.model || participant.model || null,
+      effort: node.effort || participant.effort || null,
+      writeScope: executionFence?.writeScope || node.writeScope || [],
+      executionFence,
+      userId: startGrant?.userId || run.userId || null,
+      grantVersion: node.grantVersion || run.grantVersion || 1,
+      sessionId: participant.sessionRef || null,
+      permissionApprovals: approval
+        ? (this.liveSessions.get(`${run.runId}\0${participant.participantId}`)?.permissionApprovals || [])
+        : [],
+      permissionApprovalConsumer: approval
+        ? (decision) => approval.store.consumePermissionApproval(decision)
+        : null,
+    };
+  }
+
+  async #validateSession(session, { adapter, participant, node, workspace, executionFence }) {
+    if (!session || typeof session !== 'object') {
+      return failure('invalid_request', 'invalid_session', 'adapter did not return a session');
+    }
+    if (session.adapterId && adapter?.adapterId && session.adapterId !== adapter.adapterId) {
+      return failure('invalid_request', 'session_adapter_mismatch', 'session belongs to another adapter');
+    }
+    if (session.participantId && session.participantId !== participant.participantId) {
+      return failure('invalid_request', 'session_participant_mismatch', 'session belongs to another participant');
+    }
+    if (session.role && session.role !== (node.role || participant.role)) {
+      return failure('invalid_request', 'session_role_mismatch', 'session role changed');
+    }
+    if (workspace?.path) {
+      const expectedCwd = await realpath(workspace.path);
+      const actualCwd = session.cwd ? await realpath(session.cwd).catch(() => null) : null;
+      if (actualCwd !== expectedCwd) {
+        return failure('invalid_request', 'session_cwd_mismatch', 'session cwd does not match the P5 workspace');
+      }
+    }
+    let fenceObservation = null;
+    if (session.executionFence != null) {
+      if (!executionFence) {
+        return failure(
+          'invalid_request',
+          'session_fence_mismatch',
+          'adapter returned an execution fence without a live context handle',
+          { requirement: 'executionFence' },
+        );
+      }
+      const fenceCheck = await validateCollabExecutionFenceObservation(
+        session.executionFence,
+        {
+          expected: executionFence,
+          workspaceRoot: workspace?.path || executionFence.workspaceRoot,
+          writeScope: executionFence.writeScope,
+          userId: executionFence.userId,
+          grantVersion: executionFence.grantVersion,
+        },
+      );
+      if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'openSession');
+      fenceObservation = { observed: true, omitted: false, custody: 'adapter' };
+    } else if (executionFence) {
+      if (adapter?.fenceCustody === 'context') {
+        fenceObservation = { observed: false, omitted: true, custody: 'context' };
+      } else if (session.fenceEnforced === true) {
+        fenceObservation = { observed: false, omitted: true, custody: 'attested' };
+      } else {
+        return failure(
+          'invalid_request',
+          'session_fence_mismatch',
+          'adapter omitted the execution fence without context custody or enforcement evidence',
+          { requirement: 'executionFence' },
+        );
+      }
+    }
+    return success('bound', {
+      session,
+      ...(fenceObservation ? { fenceObservation } : {}),
+    });
+  }
+
+  async openSession(adapter, context) {
+    if (typeof adapter?.openSession !== 'function') {
+      return failure('capability_unavailable', 'capability_unavailable', 'adapter does not implement openSession');
+    }
+    if (context.executionFence) {
+      const factoryIdentity = this.factoryFenceIdentities.get(context.executionFence);
+      const fenceCheck = await validateCollabExecutionFenceHandle(
+        context.executionFence,
+        {
+          workspaceRoot: context.cwd,
+          writeScope: context.writeScope,
+          userId: context.userId,
+          grantVersion: context.grantVersion,
+          factoryVerified: factoryIdentity !== undefined,
+          trustedIdentity: factoryIdentity,
+        },
+      );
+      if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'openSession');
+    }
+    try {
+      const receipt = await adapter.openSession(context);
+      if (!receiptLike(receipt)) {
+        const bound = await this.#validateSession(receipt, {
+          adapter,
+          participant: {
+            participantId: context.participantId,
+          },
+          node: { role: context.role },
+          workspace: context.cwd ? { path: context.cwd } : null,
+          executionFence: context.executionFence,
+        });
+        if (bound.ok) {
+          const session = this.withLiveFence(bound.session, context.executionFence);
+          this.rememberLiveSession(context.runId, context.participantId, session);
+          return { ...bound, session };
+        }
+        return bound;
+      }
+      if (receipt.ok !== true) return normalizedFailure(receipt, 'openSession');
+      if (!receipt.session || !['ready', 'opened'].includes(receipt.status)) {
+        return normalizedFailure(receipt, 'openSession', 'invalid_session');
+      }
+      const bound = await this.#validateSession(receipt.session, {
+        adapter,
+        participant: { participantId: context.participantId },
+        node: { role: context.role },
+        workspace: context.cwd ? { path: context.cwd } : null,
+        executionFence: context.executionFence,
+      });
+      if (bound.ok) {
+        const session = this.withLiveFence(bound.session, context.executionFence);
+        this.rememberLiveSession(context.runId, context.participantId, session);
+        return { ...bound, session };
+      }
+      return bound;
+    } catch (error) {
+      return failure(
+        'error',
+        error?.code || 'adapter_error',
+        error?.message || String(error),
+        null,
+      );
+    }
+  }
+
+  async resumeSession(adapter, sessionRecord, context) {
+    if (!sessionRecord) return failure('not_found', 'session_missing', 'managed session is missing');
+    if (sessionRecord.executionFence || context.executionFence) {
+      const factoryIdentity = this.factoryFenceIdentities.get(context.executionFence);
+      const fenceCheck = await validateCollabExecutionFenceHandle(
+        context.executionFence,
+        {
+          workspaceRoot: context.cwd,
+          writeScope: context.writeScope,
+          userId: context.userId,
+          grantVersion: context.grantVersion,
+          factoryVerified: factoryIdentity !== undefined,
+          trustedIdentity: factoryIdentity,
+        },
+      );
+      if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'resumeSession');
+    }
+    const session = {
+      ...clone(sessionRecord),
+      executionFence: context.executionFence
+        ? this.executionFenceRecord(context.executionFence)
+        : sessionRecord.executionFence || null,
+    };
+    if (typeof adapter?.resumeSession !== 'function') {
+      return success('native', {
+        session: this.withLiveFence(session, context.executionFence),
+        mode: 'resume-handle',
+      });
+    }
+    try {
+      const receipt = await adapter.resumeSession(session, {
+        participantId: context.participantId,
+        role: context.role,
+        cwd: context.cwd,
+        model: context.model ?? undefined,
+        effort: context.effort ?? undefined,
+        writeScope: context.writeScope,
+        userId: context.userId,
+        grantVersion: context.grantVersion,
+      });
+      if (!receiptLike(receipt)) {
+        const bound = await this.#validateSession(receipt, {
+          adapter,
+          participant: { participantId: context.participantId },
+          node: { role: context.role },
+          workspace: { path: context.cwd },
+          executionFence: context.executionFence,
+        });
+        const liveSession = this.withLiveFence(bound.session, context.executionFence);
+        if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, liveSession);
+        return bound.ok
+          ? success('native', { session: liveSession, mode: 'resume-handle' })
+          : bound;
+      }
+      if (receipt.ok !== true) {
+        if (['native_resume_unavailable', 'capability_unsupported'].includes(receipt.code)) {
+          return success('rebuild', {
+            session: null,
+            reason: receipt.message,
+            evidence: receipt,
+          });
+        }
+        return normalizedFailure(receipt, 'resumeSession');
+      }
+      if (receipt.status === 'rebuild_required' || receipt.mode === 'rebuild') {
+        return success('rebuild', {
+          session: null,
+          reason: receipt.reason || 'native resume unavailable',
+          evidence: receipt,
+        });
+      }
+      const bound = await this.#validateSession(receipt.session, {
+        adapter,
+        participant: { participantId: context.participantId },
+        node: { role: context.role },
+        workspace: { path: context.cwd },
+        executionFence: context.executionFence,
+      });
+      const liveSession = this.withLiveFence(bound.session, context.executionFence);
+      if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, liveSession);
+      return bound.ok
+        ? success('native', { session: liveSession, mode: receipt.mode || 'native' })
+        : bound;
+    } catch (error) {
+      if (['native_resume_unavailable', 'capability_unsupported'].includes(error?.code)) {
+        return success('rebuild', {
+          session: null,
+          reason: error?.message || String(error),
+          evidence: {
+            code: error?.code,
+            message: error?.message || String(error),
+          },
+        });
+      }
+      return failure(
+        error?.code || 'adapter_error',
+        error?.code || 'adapter_error',
+        error?.message || String(error),
+      );
+    }
+  }
+
+  async startTurn(adapter, session, input, { artifactInput = null } = {}) {
+    if (typeof adapter?.startTurn !== 'function') {
+      return failure('capability_unavailable', 'capability_unavailable', 'adapter does not implement startTurn');
+    }
+    let receipt;
+    try {
+      const adapterInput = artifactInput ? {
+        ...input,
+        artifactInput,
+        messages: [...(input.messages || []), {
+          sender: 'relay',
+          body: `Accepted upstream Git changes are available for read-only inspection under ${artifactInput.root}. Read ${artifactInput.manifestPath} for changed paths, Git modes, and deletions. File paths in the manifest are relative to their artifactId directory.`,
+        }],
+      } : input;
+      receipt = await adapter.startTurn(session, adapterInput);
+    } catch (error) {
+      return {
+        ...failure('effect_unknown', error?.code || 'adapter_error', error?.message || String(error)),
+        callRef: error?.callRef || null,
+        evidence: error?.evidence || null,
+        sideEffect: error?.sideEffect || 'unknown',
+      };
+    }
+    const adapterTurn = receiptLike(receipt)
+      ? (receipt.turn || receipt.details?.turn || null)
+      : null;
+    if (adapterTurn) {
+      const bindings = [
+        ['turnId', input.turnId, true],
+        ['attempt', input.turn?.attempt ?? input.attempt, false],
+        ['adapterId', session.adapterId || adapter.adapterId || null, false],
+        ['participantId', input.participantId || session.participantId || null, false],
+        ['sessionId', session.relaySessionId ?? null, false],
+        ['officialRef', session.officialRef ?? null, false],
+        ['officialSessionId', session.officialSessionId ?? null, false],
+      ];
+      for (const [field, expected, required] of bindings) {
+        if (!required && adapterTurn[field] === undefined) continue;
+        if (expected !== undefined && adapterTurn[field] !== expected) {
+          return failure(
+            'invalid_request',
+            'adapter_turn_mismatch',
+            `adapter returned ${field} that does not match the current turn or session`,
+            { field, expected, actual: adapterTurn[field] },
+          );
+        }
+      }
+      if (
+        adapterTurn.capabilityBinding !== undefined
+        && session.capabilityBinding !== undefined
+        && collabConstraintsDigest(adapterTurn.capabilityBinding)
+          !== collabConstraintsDigest(session.capabilityBinding)
+      ) {
+        return failure(
+          'invalid_request',
+          'adapter_turn_mismatch',
+          'adapter returned a turn bound to another session capability',
+          { field: 'capabilityBinding' },
+        );
+      }
+      this.rememberLiveTurn(
+        input.runId,
+        input.participantId,
+        adapterTurn,
+      );
+    }
+    if (!receiptLike(receipt)) {
+      return {
+        kind: 'outcome',
+        ok: true,
+        status: 'completed',
+        outcome: receipt?.outcome || 'propose',
+        body: clone(receipt?.body ?? null),
+        waitingOn: clone(receipt?.waitingOn || []),
+        callRef: receipt?.callRef || null,
+        evidence: receipt || null,
+      };
+    }
+    if (receipt.ok !== true) {
+      const normalized = normalizedFailure(receipt, 'startTurn');
+      return receipt.status === 'effect_unknown'
+        ? { ...normalized, kind: 'effect_unknown', sideEffect: 'unknown' }
+        : normalized;
+    }
+    if (receipt.status === 'permission_required') {
+      const flattenedRequests = [];
+      for (const rawRequest of receipt.permissionRequests || []) {
+        const request = rawRequest?.officialRequestId ? rawRequest : rawRequest?.data;
+        if (!request?.officialRequestId) continue;
+        if (!request.action) {
+          return failure(
+            'invalid_request',
+            'invalid_adapter_receipt',
+            'permission request is missing its normalized action',
+          );
+        }
+        const event = receipt.turn?.events?.find(
+          (item) => item.type === 'permission_request'
+            && (item.data === request
+              || item.data === rawRequest
+              || item.data?.officialRequestId === request.officialRequestId),
+        ) || null;
+        this.pendingPermissions.set(
+          `${input.runId}\0${request.officialRequestId}`,
+          {
+            runId: input.runId,
+            nodeId: input.node?.nodeId || null,
+            turnId: input.turnId,
+            adapterId: adapter.adapterId || null,
+            adapter,
+            session,
+            officialTurn: receipt.turn || null,
+            event,
+            requestedActionDigest: collabConstraintsDigest(request.action),
+            request: sanitize(request),
+          },
+        );
+        flattenedRequests.push(request);
+      }
+      return {
+        kind: 'permission_required',
+        ok: true,
+        status: receipt.status,
+        callRef: receipt.turn?.callRef || receipt.callRef || null,
+        permissionRequests: sanitize(flattenedRequests),
+        evidence: sanitize(receipt),
+      };
+    }
+    if (!['completed', 'waiting'].includes(receipt.status)) {
+      return normalizedFailure(receipt, 'startTurn', 'invalid_adapter_receipt');
+    }
+    const payload = parseStructuredResult(
+      receipt.result || receipt.turn?.result || null,
+      { adapterId: adapter.adapterId || session.adapterId || null },
+    );
+    if (!payload) {
+      return normalizedFailure(
+        {
+          ...receipt,
+          ok: false,
+          status: 'error',
+          code: 'missing_result',
+          message: 'adapter completed without a current-turn result',
+        },
+        'startTurn',
+        'missing_result',
+      );
+    }
+    const outcome = ['wait', 'propose', 'fail'].includes(payload.outcome)
+      ? payload.outcome
+      : (receipt.status === 'waiting' ? 'wait' : 'propose');
+    return {
+      kind: outcome === 'fail' ? 'failure' : 'outcome',
+      ok: outcome !== 'fail',
+      status: receipt.status,
+      outcome,
+      body: clone(payload.body ?? null),
+      waitingOn: clone(payload.waitingOn || []),
+      callRef: receipt.turn?.callRef || receipt.callRef || null,
+      evidence: {
+        turn: sanitize(receipt.turn || null),
+        events: sanitize(receipt.events || []),
+        audit: sanitize(receipt.audit || null),
+      },
+      ...(Array.isArray(payload.permissionDenials)
+        ? { permissionDenials: clone(payload.permissionDenials) }
+        : {}),
+      code: outcome === 'fail' ? (payload.code || 'turn_failed') : null,
+      message: outcome === 'fail' ? (payload.message || 'adapter reported failure') : null,
+    };
+  }
+
+  async createPermissionApprovals({
+    run,
+    node,
+    turn,
+    participant,
+    session,
+    executionFence,
+    permissionRequests = [],
+  }) {
+    const storeReceipt = await this.ensureApprovalStore({
+      run,
+      adapterId: participant.adapterId,
+    });
+    if (!storeReceipt.ok) return storeReceipt;
+    const grant = this.startGrantFor(run.runId);
+    const now = this.now();
+    const approvals = [];
+    for (const request of permissionRequests) {
+      const officialRequestId = request?.officialRequestId;
+      const live = this.pendingPermissions.get(`${run.runId}\0${officialRequestId}`);
+      if (
+        !officialRequestId
+        || !live?.event
+        || !request.action
+        || live.runId !== run.runId
+        || live.nodeId !== node.nodeId
+        || live.turnId !== turn.turnId
+        || live.adapterId !== participant.adapterId
+        || live.requestedActionDigest !== collabConstraintsDigest(request.action)
+      ) {
+        return failure(
+          'permission_binding_unavailable',
+          'permission_binding_unavailable',
+          'official permission request must match the current run, node, turn, adapter, and action',
+        );
+      }
+      const requestedExpiry = Number.isFinite(request.expiresAt)
+        ? request.expiresAt
+        : Math.min(now + 5 * 60_000, grant.expiresAt);
+      const expiresAt = Math.min(requestedExpiry, grant.expiresAt);
+      if (expiresAt <= now) {
+        return failure('paused', 'approval_expired', 'official permission request has expired');
+      }
+      const requested = await storeReceipt.store.requestApproval({
+        trustedChannel: true,
+        actor: {
+          kind: 'participant',
+          id: node.participantId,
+          participantId: node.participantId,
+          authenticated: true,
+        },
+        officialRequestId,
+        runId: run.runId,
+        nodeId: node.nodeId,
+        turnId: turn.turnId,
+        grantVersion: node.grantVersion || 1,
+        writeScope: executionFence?.writeScope || node.writeScope || [],
+        action: request.action,
+        expiresAt,
+      });
+      if (!requested?.ok || !requested.approval) {
+        return normalizedFailure(
+          requested,
+          'requestApproval',
+          'permission_binding_unavailable',
+        );
+      }
+      const approval = {
+        ...sanitize(requested.approval),
+        nodeRevision: turn.nodeRevision,
+      };
+      live.approvalActionDigest = approval.actionDigest;
+      session.permissionApprovals ||= [];
+      if (
+        !session.permissionApprovals.some(
+          (item) => item.approvalId === approval.approvalId,
+        )
+      ) {
+        session.permissionApprovals.push(clone(approval));
+      }
+      approvals.push(approval);
+    }
+    return success('pending', { approvals });
+  }
+
+  async authorizePendingApproval({
+    run,
+    pendingApproval,
+    identity,
+    decision,
+    requestId,
+  }) {
+    const storeReceipt = await this.ensureApprovalStore({
+      run,
+      adapterId: pendingApproval.adapterId,
+    });
+    if (!storeReceipt.ok) return storeReceipt;
+    const live = this.pendingPermissions.get(
+      `${run.runId}\0${pendingApproval.officialRequestId}`,
+    );
+    if (!live?.event || !live.adapter) {
+      return failure(
+        'permission_transport_unavailable',
+        'permission_transport_unavailable',
+        'the official permission request is not live in this scheduler process',
+      );
+    }
+    if (
+      live.runId !== run.runId
+      || live.nodeId !== pendingApproval.nodeId
+      || live.turnId !== pendingApproval.turnId
+      || live.adapterId !== pendingApproval.adapterId
+      || live.approvalActionDigest !== pendingApproval.actionDigest
+    ) {
+      return failure(
+        'permission_binding_unavailable',
+        'permission_binding_unavailable',
+        'live official request no longer matches the pending approval binding',
+      );
+    }
+    const current = storeReceipt.store.getApproval(pendingApproval.approvalId);
+    if (
+      !current
+      || current.runId !== pendingApproval.runId
+      || current.nodeId !== pendingApproval.nodeId
+      || current.turnId !== pendingApproval.turnId
+      || current.participantId !== pendingApproval.participantId
+      || current.userId !== identity?.id
+      || current.grantVersion !== pendingApproval.grantVersion
+      || current.actionDigest !== pendingApproval.actionDigest
+      || current.expiresAt !== pendingApproval.expiresAt
+    ) {
+      return failure(
+        'paused',
+        'approval_mismatch',
+        'approval no longer matches the official request, user, turn, action, grant, or TTL',
+      );
+    }
+    if (decision === 'allow') {
+      const policyCheck = validateExecutionAction(
+        pendingApproval.adapterId,
+        pendingApproval.action,
+      );
+      if (!policyCheck.ok) return normalizedFailure(policyCheck, 'respondPermission');
+    }
+    const authorized = await storeReceipt.store.authorizeApproval({
+      trustedChannel: true,
+      actor: identity,
+      approvalId: pendingApproval.approvalId,
+      decision,
+      requestId,
+    });
+    if (!authorized?.ok) {
+      return normalizedFailure(authorized, 'authorizeApproval');
+    }
+    const responded = await live.adapter.respondPermission(live.event, {
+      trustedChannel: true,
+      actor: identity,
+      decision,
+      runId: pendingApproval.runId,
+      turnId: pendingApproval.turnId,
+      approvalId: pendingApproval.approvalId,
+      actionDigest: pendingApproval.actionDigest,
+      grantVersion: pendingApproval.grantVersion,
+      expiresAt: pendingApproval.expiresAt,
+    });
+    if (!responded?.ok) {
+      return normalizedFailure(responded, 'respondPermission');
+    }
+    if (responded.status === 'permission_required') {
+      const nextRequests = new Map();
+      for (const rawRequest of responded.permissionRequests || []) {
+        const request = rawRequest?.officialRequestId ? rawRequest : rawRequest?.data;
+        const officialRequestId = request?.officialRequestId;
+        const key = `${run.runId}\0${officialRequestId}`;
+        const event = (responded.events || []).find(
+          (item) => item.type === 'permission_request'
+            && item.data?.officialRequestId === officialRequestId,
+        );
+        if (
+          typeof officialRequestId !== 'string'
+          || !officialRequestId
+          || !request.action
+          || !event?.data?.action
+          || collabConstraintsDigest(event.data.action) !== collabConstraintsDigest(request.action)
+          || nextRequests.has(key)
+          || this.pendingPermissions.has(key)
+        ) {
+          return failure(
+            'effect_unknown',
+            'effect_unknown',
+            'next permission request must have a fresh ID and matching continuation evidence',
+          );
+        }
+        nextRequests.set(key, {
+          ...live,
+          officialTurn: responded.turn || live.officialTurn,
+          event,
+          requestedActionDigest: collabConstraintsDigest(request.action),
+          request: sanitize(request),
+        });
+      }
+      if (nextRequests.size === 0) {
+        return failure('effect_unknown', 'effect_unknown', 'continuation has no next permission request');
+      }
+      for (const [key, request] of nextRequests) {
+        this.pendingPermissions.set(key, request);
+      }
+      return success('permission_required', {
+        decision,
+        session: live.session,
+        permissionRequests: Array.from(nextRequests.values(), ({ request }) => request),
+        evidence: sanitize(responded),
+        termination: sanitize(responded.termination || {
+          exited: false,
+          status: 'permission_required',
+        }),
+      });
+    }
+    const continuation = permissionContinuationEvidence(responded, {
+      turnId: pendingApproval.turnId,
+      adapterId: pendingApproval.adapterId,
+      decision,
+    });
+    if (!continuation.ok) return continuation;
+    if (decision === 'deny') {
+      return success('denied', {
+        decision,
+        evidence: sanitize(responded),
+        termination: sanitize(continuation.termination),
+      });
+    }
+    const payload = parseStructuredResult(continuation.result, {
+      adapterId: pendingApproval.adapterId,
+    });
+    if (!payload) {
+      return failure(
+        'error',
+        'missing_result',
+        'allowed permission did not produce a current-turn result',
+      );
+    }
+    return success('resumed', {
+      decision,
+      outcome: ['wait', 'propose', 'fail'].includes(payload.outcome)
+        ? payload.outcome
+        : 'propose',
+      body: clone(payload.body ?? null),
+      waitingOn: clone(payload.waitingOn || []),
+      evidence: sanitize(responded),
+      termination: sanitize(continuation.termination),
+      ...(continuation.permissionDenials.length > 0
+        ? { permissionDenials: clone(continuation.permissionDenials) }
+        : {}),
+    });
+  }
+
+  async probeTurn(adapter, turn, { runId, participantId } = {}) {
+    if (typeof adapter?.probeTurn === 'function') {
+      return this.normalizeProbe(await adapter.probeTurn(turn?.callRef || null));
+    }
+    const liveTurn = this.liveTurns.get(`${runId}\0${participantId}`)
+      || this.liveSessions.get(`${runId}\0${participantId}`)?.activeTurn
+      || null;
+    if (liveTurn?.status === 'cancelled') {
+      return {
+        status: 'terminated',
+        callRef: liveTurn.callRef || turn?.callRef || null,
+        evidence: sanitize(liveTurn),
+      };
+    }
+    if (liveTurn?.processEvidence?.exited === true) {
+      return {
+        status: 'terminated',
+        callRef: liveTurn.callRef || turn?.callRef || null,
+        evidence: sanitize(liveTurn),
+      };
+    }
+    return {
+      status: 'unknown',
+      callRef: liveTurn?.callRef || turn?.callRef || null,
+      evidence: liveTurn ? sanitize(liveTurn) : null,
+    };
+  }
+
+  normalizeProbe(receipt) {
+    const normalized = receiptLike(receipt)
+      ? receipt
+      : (receipt?.status ? { ...receipt, ok: true } : null);
+    if (!normalized) return { status: 'unknown' };
+    const termination = terminationEvidenceOf(normalized);
+    const actualEvidence = (
+      termination?.exited === true
+      || hasEvidenceValue(normalized.evidence)
+      || hasEvidenceValue(normalized.isolationEvidence)
+    );
+    if (
+      normalized.ok === true
+      && ['terminated', 'isolated'].includes(normalized.status)
+      && actualEvidence
+    ) {
+      if (!termination && normalized.evidence !== undefined) {
+        return {
+          ...clone(normalized),
+          evidence: sanitize(normalized.evidence),
+        };
+      }
+      return clone(normalized);
+    }
+    if (
+      normalized.ok === true
+      && ['cancel_requested', 'cancelled', 'already_terminated'].includes(normalized.status)
+      && normalized.termination?.exited === true
+    ) {
+      return {
+        status: 'terminated',
+        callRef: normalized.turn?.callRef || normalized.callRef || null,
+        evidence: sanitize(normalized),
+        termination: clone(normalized.termination),
+      };
+    }
+    return {
+      status: 'unknown',
+      message: normalized.message || 'adapter turn state is unknown',
+      evidence: sanitize(normalized),
+    };
+  }
+
+  async cancelTurn(adapter, persistedTurn, {
+    runId,
+    participantId,
+  } = {}) {
+    if (typeof adapter?.cancelTurn !== 'function') {
+      return {
+        status: 'unknown',
+        message: 'adapter does not implement cancelTurn',
+      };
+    }
+    const liveTurn = this.liveSessions.get(`${runId}\0${participantId}`)?.activeTurn
+      || this.liveTurns.get(`${runId}\0${participantId}`)
+      || persistedTurn;
+    try {
+      const receipt = await adapter.cancelTurn(liveTurn);
+      const evidenceTurn = receipt?.turn || receipt?.details?.turn || null;
+      if (evidenceTurn) {
+        this.rememberLiveTurn(runId, participantId, evidenceTurn);
+      }
+      return this.normalizeCancel(receipt);
+    } catch (error) {
+      return {
+        status: ['terminated', 'isolated'].includes(error?.status)
+          ? error.status
+          : 'unknown',
+        message: error?.message || String(error),
+        evidence: error?.evidence || null,
+        callRef: error?.callRef || liveTurn?.callRef || null,
+      };
+    }
+  }
+
+  normalizeCancel(receipt) {
+    const normalized = receiptLike(receipt)
+      ? receipt
+      : (receipt?.status ? { ...receipt, ok: true } : null);
+    if (!normalized) {
+      return failure('effect_unknown', 'effect_unknown', 'adapter cancellation has no receipt');
+    }
+    const terminated = (
+      normalized.ok === true
+      && (
+        ['cancel_requested', 'already_terminated', 'cancelled', 'terminated', 'isolated']
+          .includes(normalized.status)
+      )
+      && normalized.termination?.exited === true
+    );
+    if (terminated) {
+      return {
+        status: 'terminated',
+        evidence: sanitize(normalized),
+        callRef: normalized.turn?.callRef || normalized.callRef || null,
+        termination: clone(normalized.termination || null),
+      };
+    }
+    const termination = terminationEvidenceOf(normalized);
+    const actualEvidence = (
+      termination?.exited === true
+      || hasEvidenceValue(normalized.evidence)
+      || hasEvidenceValue(normalized.isolationEvidence)
+    );
+    if (
+      normalized.ok === true
+      && ['terminated', 'isolated'].includes(normalized.status)
+      && actualEvidence
+    ) {
+      return clone(normalized);
+    }
+    return {
+      status: 'unknown',
+      message: normalized.message || 'adapter cancellation did not prove termination',
+      evidence: sanitize(normalized),
+      callRef: normalized.turn?.callRef || normalized.callRef || null,
+    };
+  }
+}
