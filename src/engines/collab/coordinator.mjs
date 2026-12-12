@@ -1113,6 +1113,12 @@ const invokeReceipt = async ({
         identity,
       });
       receipt = schedulerLifecycleReceipt('cancel', canonicalRequest, schedulerResult);
+      if (
+        canonicalRequest.nodeId
+        && schedulerResult?.status === COLLAB_STATUSES.COMPLETED
+      ) {
+        scheduleRun(canonicalRequest.runId);
+      }
       if (!canonicalRequest.nodeId && schedulerResult?.status === COLLAB_STATUSES.COMPLETED) {
         const cancelled = await store.recover(canonicalRequest.runId);
         if (
