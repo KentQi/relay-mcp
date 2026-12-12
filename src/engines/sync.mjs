@@ -44,17 +44,19 @@ const extractUserBlock = (text) => {
   const j = String(text).indexOf(USER_END_PREFIX, i);
   if (j < 0) return null;
   const nl = String(text).indexOf('\n', j);
-  return nl < 0 ? String(text).slice(i) : String(text).slice(i, nl);
+  if (nl < 0) return String(text).slice(i);
+  const end = text[nl - 1] === '\r' ? nl - 1 : nl;
+  return String(text).slice(i, end);
 };
 
 // 投影合成(M2):模板再生结果 + 现有文件中的用户保留区。
 // 模板自带空保留区则原位替换;无标记区(纯指针文件)则不加;用户区存在而模板无区则追加。
-const composeProjection = (generated, current) => {
+const composeProjection = (generated, current, eol) => {
   const cur = extractUserBlock(current);
   if (!cur) return generated;
   const gen = extractUserBlock(generated);
-  if (gen != null) return gen === cur ? generated : generated.replace(gen, cur);
-  return `${generated.replace(/\s*$/, '')}\n\n${cur}`;
+  if (gen != null) return gen === cur ? generated : generated.replace(gen, () => cur);
+  return `${generated.trimEnd()}${eol}${eol}${cur}`;
 };
 
 const existingEol = (text) => {
@@ -62,11 +64,6 @@ const existingEol = (text) => {
   const crlf = (value.match(/\r\n/g) || []).length;
   const lf = (value.match(/\n/g) || []).length - crlf;
   return crlf > lf ? '\r\n' : '\n';
-};
-
-const withExistingEol = (text, eol) => {
-  const lf = String(text).replace(/\r\n?/g, '\n');
-  return eol === '\r\n' ? lf.replace(/\n/g, '\r\n') : lf;
 };
 
 const relOf = (root, p) => (p ? relative(root, p) : '(无)');
@@ -158,7 +155,7 @@ export const generateEntryFiles = async (root, ctx = {}) => {
     }
     const hasMarker = current.includes(MARKER_PREFIX);
     // M2:重投影永不冲掉项目自定义规范——先合成(模板 + 用户保留区)再比较/落盘
-    const projection = withExistingEol(composeProjection(generated, current), eol);
+    const projection = composeProjection(generated.replace(/\r?\n/g, eol), current, eol);
     if (current === projection) {
       result.kept.push({ file: name, reason: '与模板再生内容一致(含用户保留区)' });
       continue;
