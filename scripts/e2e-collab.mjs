@@ -27,8 +27,11 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   COLLAB_GATE_SUITES,
+  SOURCE_BINDING_CONTRACT,
   capabilityStatusesForPlatform,
   createOfflineExecutionEnvironment,
+  createSourceBinding,
+  isFullGitObjectId,
   loadCaseInventory,
 } from './collab-gate-evidence.mjs';
 
@@ -421,6 +424,147 @@ const isInside = (parent, child) => {
 
 const caseSetDigest = (names) => sha256(JSON.stringify([...names]));
 
+const inspectGitSourceBinding = async (repoRoot) => {
+  const sourceRoot = await realpath(path.resolve(repoRoot));
+  const revision = await runProcess(
+    'git',
+    ['-C', sourceRoot, 'rev-parse', 'HEAD', 'HEAD^{tree}'],
+    {
+      cwd: sourceRoot,
+      timeoutMs: DEFAULT_ACTION_TIMEOUT_MS,
+    },
+  );
+  if (revision.code !== 0) {
+    throw new Error(
+      `cannot resolve current source identity: ${safeMessage(revision.stderr || revision.stdout)}`,
+    );
+  }
+  const [head, tree, ...extraRevisions] = revision.stdout
+    .trim()
+    .split(/\r?\n/);
+  if (!head || !tree || extraRevisions.length > 0) {
+    throw new Error('git rev-parse HEAD and tree returned a damaged value');
+  }
+  const status = await runProcess(
+    'git',
+    [
+      '-C',
+      sourceRoot,
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--untracked-files=no',
+      '--ignore-submodules=none',
+    ],
+    {
+      cwd: sourceRoot,
+      timeoutMs: DEFAULT_ACTION_TIMEOUT_MS,
+    },
+  );
+  if (status.code !== 0) {
+    throw new Error(
+      `cannot inspect tracked source status: ${safeMessage(status.stderr || status.stdout)}`,
+    );
+  }
+  return createSourceBinding({
+    root: sourceRoot,
+    head,
+    tree,
+    trackedStatus: status.stdout,
+  });
+};
+
+const auditPreProviderBinding = ({
+  offlinePreflight,
+  sourceBinding,
+  profileInspection,
+  expectedProfileDigest,
+}) => {
+  const expectedSource = offlinePreflight?.sourceBinding?.end;
+  if (
+    offlinePreflight?.status !== 'verified'
+    || offlinePreflight.gateNonceVerified !== true
+    || !isObject(expectedSource)
+  ) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_binding_invalid',
+      message: 'offline gate nonce or source binding is unavailable before provider start',
+    };
+  }
+  if (
+    !isObject(sourceBinding)
+    || sourceBinding.contract !== SOURCE_BINDING_CONTRACT
+    || typeof sourceBinding.root !== 'string'
+    || typeof sourceBinding.head !== 'string'
+    || typeof sourceBinding.tree !== 'string'
+    || !isFullGitObjectId(sourceBinding.head)
+    || !isFullGitObjectId(sourceBinding.tree)
+    || typeof sourceBinding.trackedClean !== 'boolean'
+    || typeof sourceBinding.trackedStatusDigest !== 'string'
+    || !/^[a-f0-9]{64}$/i.test(sourceBinding.trackedStatusDigest)
+  ) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_source_binding_invalid',
+      message: 'current source binding is malformed before provider start',
+    };
+  }
+  if (sourceBinding.root !== expectedSource.root) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_source_invalid',
+      message: 'current source root does not match the offline gate binding',
+    };
+  }
+  if (!sourceBinding.trackedClean) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_source_dirty',
+      message: 'tracked source tree is dirty before provider start',
+    };
+  }
+  if (
+    sourceBinding.head !== expectedSource.head
+    || sourceBinding.tree !== expectedSource.tree
+  ) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_source_changed',
+      message: 'source HEAD or tree changed after the offline gate',
+    };
+  }
+  const profileDigest = profileInspection?.profileDigest;
+  if (
+    profileInspection?.status !== 'ready'
+    || typeof profileDigest !== 'string'
+    || !/^[a-f0-9]{64}$/i.test(profileDigest)
+  ) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_profile_invalid',
+      message: 'provider profile is not ready before provider start',
+    };
+  }
+  if (profileDigest !== expectedProfileDigest) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_profile_changed',
+      message: 'provider profile changed after readiness inspection',
+    };
+  }
+  return {
+    status: 'verified',
+    code: null,
+    message: null,
+    sourceRoot: sourceBinding.root,
+    sourceHead: sourceBinding.head,
+    sourceTree: sourceBinding.tree,
+    profileDigest,
+    trackedClean: true,
+  };
+};
+
 const auditSuiteCaseEvidence = (suite) => {
   const evidence = suite?.caseEvidence;
   if (
@@ -565,7 +709,10 @@ const discoverSourceRoots = async ({ run = runProcess } = {}) => {
 const validateOfflineGateEvidence = async (value, {
   expectedNonce = null,
   expectedHead = null,
+  expectedTree = null,
   expectedSourceRoot = null,
+  expectedSourceStart = null,
+  expectedSourceEnd = null,
   suiteDigests = null,
   now = Date.now(),
 } = {}) => {
@@ -595,7 +742,7 @@ const validateOfflineGateEvidence = async (value, {
     }
     if (
       typeof value.sourceHead !== 'string'
-      || !/^[a-f0-9]{40,64}$/i.test(value.sourceHead)
+      || !isFullGitObjectId(value.sourceHead)
       || value.sourceHead !== expectedHead
     ) {
       fail('offline_gate_head_invalid', 'sourceHead does not match the current repository HEAD');
@@ -606,8 +753,103 @@ const validateOfflineGateEvidence = async (value, {
     ) {
       fail('offline_gate_source_invalid', 'sourceRoot does not match the current repository root');
     }
+    if (
+      typeof value.sourceTree !== 'string'
+      || !isFullGitObjectId(value.sourceTree)
+      || value.sourceTree !== expectedTree
+    ) {
+      fail('offline_gate_tree_invalid', 'sourceTree does not match the current repository tree');
+    }
     if (typeof value.gateRunId !== 'string' || !/^[0-9a-f-]{36}$/i.test(value.gateRunId)) {
       fail('offline_gate_run_invalid', 'gateRunId must be a UUID');
+    }
+  }
+
+  const sourceBinding = value?.sourceBinding;
+  const sourceStart = sourceBinding?.start;
+  const sourceEnd = sourceBinding?.end;
+  const bindingShapeValid = (
+    isObject(sourceBinding)
+    && sourceBinding.contract === SOURCE_BINDING_CONTRACT
+    && isObject(sourceStart)
+    && isObject(sourceEnd)
+    && sourceStart.contract === SOURCE_BINDING_CONTRACT
+    && sourceEnd.contract === SOURCE_BINDING_CONTRACT
+    && typeof sourceStart.root === 'string'
+    && typeof sourceEnd.root === 'string'
+    && typeof sourceStart.head === 'string'
+    && typeof sourceEnd.head === 'string'
+    && typeof sourceStart.tree === 'string'
+    && typeof sourceEnd.tree === 'string'
+    && typeof sourceStart.trackedClean === 'boolean'
+    && typeof sourceEnd.trackedClean === 'boolean'
+    && typeof sourceStart.trackedStatusDigest === 'string'
+    && typeof sourceEnd.trackedStatusDigest === 'string'
+  );
+  if (
+    !bindingShapeValid
+    || !isFullGitObjectId(sourceStart.head)
+    || !isFullGitObjectId(sourceEnd.head)
+    || !isFullGitObjectId(sourceStart.tree)
+    || !isFullGitObjectId(sourceEnd.tree)
+    || !/^[a-f0-9]{64}$/i.test(sourceStart.trackedStatusDigest)
+    || !/^[a-f0-9]{64}$/i.test(sourceEnd.trackedStatusDigest)
+  ) {
+    fail(
+      'offline_gate_source_binding_invalid',
+      'sourceBinding is missing or malformed',
+    );
+  } else if (
+    sourceBinding.root !== expectedSourceRoot
+    || sourceStart.root !== expectedSourceRoot
+    || sourceEnd.root !== expectedSourceRoot
+  ) {
+    fail('offline_gate_source_invalid', 'sourceBinding root does not match the current repository root');
+  } else {
+    const emptyStatusDigest = sha256('');
+    if (
+      value.sourceTrackedClean !== true
+      || sourceStart.trackedClean !== true
+      || sourceEnd.trackedClean !== true
+      || sourceStart.trackedStatusDigest !== emptyStatusDigest
+      || sourceEnd.trackedStatusDigest !== emptyStatusDigest
+    ) {
+      fail(
+        'offline_gate_source_dirty',
+        'tracked collaboration sources must be clean before and after the current gate',
+      );
+    } else if (
+      sourceStart.head !== sourceEnd.head
+      || sourceStart.tree !== sourceEnd.tree
+      || (
+        expectedSourceStart
+        && (
+          sourceStart.head !== expectedSourceStart.head
+          || sourceStart.tree !== expectedSourceStart.tree
+        )
+      )
+      || (
+        expectedSourceEnd
+        && (
+          sourceEnd.head !== expectedSourceEnd.head
+          || sourceEnd.tree !== expectedSourceEnd.tree
+        )
+      )
+    ) {
+      fail(
+        'offline_gate_source_changed',
+        'source HEAD or tree changed across the current gate',
+      );
+    } else if (
+      value.sourceHead !== sourceEnd.head
+      || sourceEnd.head !== expectedHead
+    ) {
+      fail('offline_gate_head_invalid', 'sourceBinding HEAD does not match the current repository HEAD');
+    } else if (
+      value.sourceTree !== sourceEnd.tree
+      || sourceEnd.tree !== expectedTree
+    ) {
+      fail('offline_gate_tree_invalid', 'sourceBinding tree does not match the current repository tree');
     }
   }
 
@@ -792,6 +1034,8 @@ const inspectOfflineGateEvidencePreflight = async ({
   expectedNonce,
   repoRoot = ROOT,
   sourceRoots = [],
+  expectedSourceStart = null,
+  expectedSourceEnd = null,
   now = Date.now(),
 } = {}) => {
   if (!evidencePath) {
@@ -851,24 +1095,29 @@ const inspectOfflineGateEvidencePreflight = async ({
       throw new Error('offline gate evidence changed while being validated');
     }
 
-    const sourceRoot = await realpath(path.resolve(repoRoot));
-    const headResult = await runProcess(
-      'git',
-      ['-C', sourceRoot, 'rev-parse', 'HEAD'],
-      {
-        cwd: sourceRoot,
-        timeoutMs: DEFAULT_ACTION_TIMEOUT_MS,
-      },
-    );
-    if (headResult.code !== 0) {
-      throw new Error(
-        `cannot resolve current HEAD: ${safeMessage(headResult.stderr || headResult.stdout)}`,
-      );
+    const currentSource = await inspectGitSourceBinding(repoRoot);
+    const sourceStart = expectedSourceStart || currentSource;
+    const sourceEnd = expectedSourceEnd || currentSource;
+    if (!currentSource.trackedClean) {
+      return {
+        status: 'blocked',
+        code: 'offline_gate_source_dirty_after',
+        message: 'tracked collaboration sources are dirty during evidence inspection',
+      };
     }
-    const expectedHead = headResult.stdout.trim();
-    if (!/^[a-f0-9]{40,64}$/i.test(expectedHead)) {
-      throw new Error('git rev-parse HEAD returned a damaged value');
+    if (
+      currentSource.head !== sourceEnd.head
+      || currentSource.tree !== sourceEnd.tree
+    ) {
+      return {
+        status: 'blocked',
+        code: 'offline_gate_source_changed',
+        message: 'source HEAD or tree changed after the current gate',
+      };
     }
+    const sourceRoot = currentSource.root;
+    const expectedHead = currentSource.head;
+    const expectedTree = currentSource.tree;
     const suiteDigests = new Map();
     for (const suite of OFFLINE_REQUIRED_SUITES) {
       const bytes = await readFile(path.join(sourceRoot, suite.path));
@@ -885,16 +1134,38 @@ const inspectOfflineGateEvidencePreflight = async ({
     const audit = await validateOfflineGateEvidence(parsed, {
       expectedNonce,
       expectedHead,
+      expectedTree,
       expectedSourceRoot: sourceRoot,
+      expectedSourceStart: sourceStart,
+      expectedSourceEnd: sourceEnd,
       suiteDigests,
       now,
     });
+    const finalSource = await inspectGitSourceBinding(repoRoot);
+    if (!finalSource.trackedClean) {
+      return {
+        status: 'blocked',
+        code: 'offline_gate_source_dirty_after',
+        message: 'tracked collaboration sources became dirty during evidence inspection',
+      };
+    }
+    if (
+      finalSource.head !== sourceEnd.head
+      || finalSource.tree !== sourceEnd.tree
+    ) {
+      return {
+        status: 'blocked',
+        code: 'offline_gate_source_changed',
+        message: 'source HEAD or tree changed during evidence inspection',
+      };
+    }
     return {
       status: audit.status,
       code: audit.code,
       message: audit.message,
       evidencePath: canonicalEvidence,
       evidenceSha256,
+      gateNonceVerified: parsed.gateNonce === expectedNonce,
       execution: {
         exitCode: 0,
         signal: null,
@@ -903,7 +1174,14 @@ const inspectOfflineGateEvidencePreflight = async ({
       },
       audit,
       sourceHead: expectedHead,
+      sourceTree: expectedTree,
       sourceRoot,
+      sourceBinding: {
+        contract: SOURCE_BINDING_CONTRACT,
+        root: sourceRoot,
+        start: sourceStart,
+        end: sourceEnd,
+      },
     };
   } catch (error) {
     return {
@@ -936,6 +1214,24 @@ const runFreshOfflineGate = async ({
       code: 'offline_gate_external_evidence_forbidden',
       message:
         `fresh offline gate evidence is required; remove ${forbiddenEnvironment.join(', ')}`,
+    };
+  }
+
+  let sourceStart;
+  try {
+    sourceStart = await inspectGitSourceBinding(repoRoot);
+  } catch (error) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_source_unavailable',
+      message: safeMessage(error?.message || String(error)),
+    };
+  }
+  if (!sourceStart.trackedClean) {
+    return {
+      status: 'blocked',
+      code: 'offline_gate_source_dirty',
+      message: 'tracked collaboration sources must be clean before the current offline gate',
     };
   }
 
@@ -985,11 +1281,37 @@ const runFreshOfflineGate = async ({
         },
       };
     }
+    let sourceEnd;
+    try {
+      sourceEnd = await inspectGitSourceBinding(repoRoot);
+    } catch (error) {
+      return {
+        status: 'blocked',
+        code: 'offline_gate_source_unavailable',
+        message: safeMessage(error?.message || String(error)),
+      };
+    }
+    if (!sourceEnd.trackedClean) {
+      return {
+        status: 'blocked',
+        code: 'offline_gate_source_dirty_after',
+        message: 'tracked collaboration sources were modified by the current offline gate',
+      };
+    }
+    if (sourceStart.head !== sourceEnd.head || sourceStart.tree !== sourceEnd.tree) {
+      return {
+        status: 'blocked',
+        code: 'offline_gate_source_changed',
+        message: 'the offline gate changed the source HEAD or tree',
+      };
+    }
     const preflight = await inspectOfflineGateEvidencePreflight({
       evidencePath,
       expectedNonce: gateNonce,
       repoRoot,
       sourceRoots,
+      expectedSourceStart: sourceStart,
+      expectedSourceEnd: sourceEnd,
       now,
     });
     return {
@@ -2874,7 +3196,7 @@ const verifyOfflineGate = async (context, report, preflight) => {
   };
   const accepted = preflight?.status === 'verified' && audit.status === 'verified';
   const message = accepted
-    ? 'structured P1-P7 gate evidence is bound to this invocation and HEAD'
+    ? 'structured P1-P7 gate evidence is bound to this invocation, HEAD/tree, and clean tracked sources'
     : preflight?.message || audit.code || 'offline gate evidence is unavailable';
   report.acceptance.offlineGateAccepted = accepted;
   const evidence = await writeEvidence(context, report, {
@@ -2884,10 +3206,13 @@ const verifyOfflineGate = async (context, report, preflight) => {
       accepted,
       reusedEvidence: preflight?.execution?.reusedEvidence === true,
       freshExecution: preflight?.execution?.reusedEvidence === false,
+      gateNonceVerified: preflight?.gateNonceVerified === true,
       evidenceRetained: preflight?.evidenceRetained === true,
       evidencePath: preflight?.evidencePath || null,
       evidenceSha256: preflight?.evidenceSha256 || null,
       sourceHead: preflight?.sourceHead || null,
+      sourceTree: preflight?.sourceTree || null,
+      sourceBinding: preflight?.sourceBinding || null,
       execution: preflight?.execution || null,
       audit,
       message,
@@ -5078,6 +5403,8 @@ const planOutput = (args) => {
     offlineEvidenceBinding: {
       gateNonce: true,
       sourceHead: true,
+      sourceTree: true,
+      trackedExecutionSourcesCleanBeforeAfter: true,
       suiteFileDigests: true,
       outputAndResultSummaries: true,
       caseInventory: true,
@@ -5085,6 +5412,14 @@ const planOutput = (args) => {
       providerTripwire: true,
       realAcceptanceRequiresContainment: true,
       maxAgeMs: OFFLINE_GATE_MAX_AGE_MS,
+    },
+    preProviderBinding: {
+      gateNonce: true,
+      sourceRoot: true,
+      sourceHead: true,
+      sourceTree: true,
+      trackedStatusDigest: true,
+      providerProfileDigest: true,
     },
     freshOfflineGateRequired: true,
     externalOfflineEvidenceAccepted: false,
@@ -5156,13 +5491,25 @@ const buildOfflineGateFixtureForSelfTest = async (
   const canonicalSourceRoot = await realpath(sourceRoot);
   const head = await runProcess(
     'git',
-    ['-C', canonicalSourceRoot, 'rev-parse', 'HEAD'],
+    ['-C', canonicalSourceRoot, 'rev-parse', 'HEAD', 'HEAD^{tree}'],
     {
       cwd: canonicalSourceRoot,
       timeoutMs: DEFAULT_ACTION_TIMEOUT_MS,
     },
   );
   if (head.code !== 0) throw new Error(head.stderr || head.stdout || 'cannot read fixture HEAD');
+  const [fixtureHead, fixtureTree, ...extraRevisions] = head.stdout
+    .trim()
+    .split(/\r?\n/);
+  if (!fixtureHead || !fixtureTree || extraRevisions.length > 0) {
+    throw new Error('offline evidence fixture has a damaged HEAD or tree');
+  }
+  const fixtureSourceBinding = createSourceBinding({
+    root: canonicalSourceRoot,
+    head: fixtureHead,
+    tree: fixtureTree,
+    trackedStatus: '',
+  });
   const gitVersion = await runProcess('git', ['--version'], {
     cwd: canonicalSourceRoot,
     timeoutMs: DEFAULT_ACTION_TIMEOUT_MS,
@@ -5208,7 +5555,15 @@ const buildOfflineGateFixtureForSelfTest = async (
     gateStartedAt,
     generatedAt: new Date().toISOString(),
     sourceRoot: canonicalSourceRoot,
-    sourceHead: head.stdout.trim(),
+    sourceHead: fixtureHead,
+    sourceTree: fixtureTree,
+    sourceTrackedClean: true,
+    sourceBinding: {
+      contract: SOURCE_BINDING_CONTRACT,
+      root: canonicalSourceRoot,
+      start: fixtureSourceBinding,
+      end: fixtureSourceBinding,
+    },
     caseManifestDigest: CASE_INVENTORY.manifestDigest,
     runtime: {
       node: process.version,
@@ -5254,8 +5609,10 @@ const buildOfflineGateFixtureForSelfTest = async (
 const selfTestPreflight = async (parsed) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-preflight-'));
   let externalLaunchControls = null;
+  let preProviderControls = null;
   try {
     const repoRoot = path.join(root, 'source');
+    const trackedSourcePath = path.join(repoRoot, 'tracked-source.txt');
     const acceptanceRoot = path.join(root, 'acceptance');
     const reportPath = path.join(acceptanceRoot, 'report.json');
     const profiles = path.join(root, 'profiles.json');
@@ -5273,6 +5630,7 @@ const selfTestPreflight = async (parsed) => {
     });
     await git(repoRoot, ['config', 'user.name', 'Relay Offline Fixture']);
     await git(repoRoot, ['config', 'user.email', 'offline@example.invalid']);
+    await writeFile(trackedSourcePath, 'clean\n');
     await git(repoRoot, ['add', '.']);
     await git(repoRoot, ['commit', '-qm', 'offline evidence fixture']);
 
@@ -5309,6 +5667,70 @@ const selfTestPreflight = async (parsed) => {
     assert.equal(freshGateCalls, 1);
     assert.equal(freshGateFailure.status, 'blocked');
     assert.equal(freshGateFailure.code, 'offline_gate_execution_failed');
+
+    await writeFile(trackedSourcePath, 'dirty before gate\n');
+    let dirtyBeforeCalls = 0;
+    const dirtyBefore = await runFreshOfflineGate({
+      repoRoot,
+      sourceRoots: [repoRoot],
+      env: {},
+      runner: async () => {
+        dirtyBeforeCalls += 1;
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          stdout: '',
+          stderr: '',
+        };
+      },
+    });
+    assert.equal(dirtyBeforeCalls, 0);
+    assert.equal(dirtyBefore.code, 'offline_gate_source_dirty');
+    await writeFile(trackedSourcePath, 'clean\n');
+
+    let dirtyAfterCalls = 0;
+    const dirtyAfter = await runFreshOfflineGate({
+      repoRoot,
+      sourceRoots: [repoRoot],
+      env: {},
+      runner: async () => {
+        dirtyAfterCalls += 1;
+        await writeFile(trackedSourcePath, 'dirty after gate\n');
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          stdout: '',
+          stderr: '',
+        };
+      },
+    });
+    assert.equal(dirtyAfterCalls, 1);
+    assert.equal(dirtyAfter.code, 'offline_gate_source_dirty_after');
+    await writeFile(trackedSourcePath, 'clean\n');
+
+    let changedAfterCalls = 0;
+    const changedAfter = await runFreshOfflineGate({
+      repoRoot,
+      sourceRoots: [repoRoot],
+      env: {},
+      runner: async () => {
+        changedAfterCalls += 1;
+        await writeFile(trackedSourcePath, 'committed source change\n');
+        await git(repoRoot, ['add', 'tracked-source.txt']);
+        await git(repoRoot, ['commit', '-qm', 'source changed during gate']);
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          stdout: '',
+          stderr: '',
+        };
+      },
+    });
+    assert.equal(changedAfterCalls, 1);
+    assert.equal(changedAfter.code, 'offline_gate_source_changed');
 
     let freshReportGateCalls = 0;
     const freshReportPreflight = await runFreshOfflineGate({
@@ -5367,7 +5789,15 @@ const selfTestPreflight = async (parsed) => {
     assert.equal(offlineEvidenceRecord.freshExecution, true);
     assert.equal(offlineEvidenceRecord.evidencePath, null);
     assert.equal(offlineEvidenceRecord.evidenceRetained, false);
+    assert.equal(offlineEvidenceRecord.gateNonceVerified, true);
     assert.match(offlineEvidenceRecord.evidenceSha256, /^[a-f0-9]{64}$/);
+    assert.match(offlineEvidenceRecord.sourceTree, /^[a-f0-9]{40,64}$/);
+    assert.equal(
+      offlineEvidenceRecord.sourceBinding.contract,
+      SOURCE_BINDING_CONTRACT,
+    );
+    assert.equal(offlineEvidenceRecord.sourceBinding.start.trackedClean, true);
+    assert.equal(offlineEvidenceRecord.sourceBinding.end.trackedClean, true);
 
     let manualGateRunnerCalls = 0;
     const invalidEvidence = await realAcceptance({
@@ -5493,6 +5923,112 @@ const selfTestPreflight = async (parsed) => {
       assert.equal(ready.acceptance.required[key].status, 'unverified');
     }
     assert.ok(Object.values(ready.runs).every(({ status }) => status === 'not_started'));
+
+    const initialProfileInspection = await inspectProviderProfiles({
+      profilesPath: profiles,
+      sourceRoots: [repoRoot],
+      models: parsed.models,
+    });
+    assert.equal(initialProfileInspection.stage.status, 'ready');
+    const initialProfileDigest = initialProfileInspection.stage.profileDigest;
+    const cleanPreProviderSource = await inspectGitSourceBinding(repoRoot);
+    const cleanPreProvider = auditPreProviderBinding({
+      offlinePreflight: freshReportPreflight,
+      sourceBinding: cleanPreProviderSource,
+      profileInspection: initialProfileInspection.stage,
+      expectedProfileDigest: initialProfileDigest,
+    });
+    assert.equal(cleanPreProvider.status, 'verified');
+    const nonceUnverified = auditPreProviderBinding({
+      offlinePreflight: {
+        ...freshReportPreflight,
+        gateNonceVerified: false,
+      },
+      sourceBinding: cleanPreProviderSource,
+      profileInspection: initialProfileInspection.stage,
+      expectedProfileDigest: initialProfileDigest,
+    });
+    assert.equal(nonceUnverified.code, 'offline_gate_binding_invalid');
+    const profileInvalid = auditPreProviderBinding({
+      offlinePreflight: freshReportPreflight,
+      sourceBinding: cleanPreProviderSource,
+      profileInspection: {
+        status: 'blocked',
+        profileDigest: null,
+      },
+      expectedProfileDigest: initialProfileDigest,
+    });
+    assert.equal(profileInvalid.code, 'offline_gate_profile_invalid');
+
+    const changedProfileFixture = structuredClone(fixture);
+    changedProfileFixture.codex.profile.version = '1.2.4';
+    await writeFile(profiles, JSON.stringify(changedProfileFixture), { mode: 0o600 });
+    const changedProfileInspection = await inspectProviderProfiles({
+      profilesPath: profiles,
+      sourceRoots: [repoRoot],
+      models: parsed.models,
+    });
+    assert.equal(changedProfileInspection.stage.status, 'ready');
+    const profileChanged = auditPreProviderBinding({
+      offlinePreflight: freshReportPreflight,
+      sourceBinding: cleanPreProviderSource,
+      profileInspection: changedProfileInspection.stage,
+      expectedProfileDigest: initialProfileDigest,
+    });
+    assert.equal(profileChanged.code, 'offline_gate_profile_changed');
+    await writeFile(profiles, JSON.stringify(fixture), { mode: 0o600 });
+
+    await writeFile(trackedSourcePath, 'dirty before provider\n');
+    const dirtyPreProviderSource = await inspectGitSourceBinding(repoRoot);
+    const dirtyPreProvider = auditPreProviderBinding({
+      offlinePreflight: freshReportPreflight,
+      sourceBinding: dirtyPreProviderSource,
+      profileInspection: initialProfileInspection.stage,
+      expectedProfileDigest: initialProfileDigest,
+    });
+    assert.equal(dirtyPreProvider.code, 'offline_gate_source_dirty');
+    await writeFile(trackedSourcePath, 'pre-provider source change\n');
+
+    await git(repoRoot, ['add', 'tracked-source.txt']);
+    await git(repoRoot, ['commit', '-qm', 'source changed before provider']);
+    const changedPreProviderSource = await inspectGitSourceBinding(repoRoot);
+    const changedPreProvider = auditPreProviderBinding({
+      offlinePreflight: freshReportPreflight,
+      sourceBinding: changedPreProviderSource,
+      profileInspection: initialProfileInspection.stage,
+      expectedProfileDigest: initialProfileDigest,
+    });
+    assert.equal(changedPreProvider.code, 'offline_gate_source_changed');
+    await assert.rejects(access(launchMarker), { code: 'ENOENT' });
+    const providerMarkerCreated = existsSync(launchMarker);
+    assert.equal(providerMarkerCreated, false);
+    preProviderControls = {
+      clean: {
+        status: cleanPreProvider.status,
+        code: cleanPreProvider.code,
+      },
+      nonceUnverified: {
+        status: nonceUnverified.status,
+        code: nonceUnverified.code,
+      },
+      profileInvalid: {
+        status: profileInvalid.status,
+        code: profileInvalid.code,
+      },
+      profileChanged: {
+        status: profileChanged.status,
+        code: profileChanged.code,
+      },
+      sourceDirty: {
+        status: dirtyPreProvider.status,
+        code: dirtyPreProvider.code,
+      },
+      sourceChanged: {
+        status: changedPreProvider.status,
+        code: changedPreProvider.code,
+      },
+      providerMarkerCreated,
+    };
 
     const invalidFactoryFixture = structuredClone(fixture);
     invalidFactoryFixture.claude.profile.allowedTools = ['Bash(*)'];
@@ -5626,7 +6162,24 @@ const selfTestPreflight = async (parsed) => {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-  return externalLaunchControls;
+  return {
+    externalLaunchControls,
+    preProviderControls,
+    sourceControls: {
+      dirtyBefore: {
+        status: 'blocked',
+        code: 'offline_gate_source_dirty',
+      },
+      dirtyAfter: {
+        status: 'blocked',
+        code: 'offline_gate_source_dirty_after',
+      },
+      changedAfter: {
+        status: 'blocked',
+        code: 'offline_gate_source_changed',
+      },
+    },
+  };
 };
 
 const selfTest = async () => {
@@ -5710,7 +6263,11 @@ const selfTest = async () => {
     evidenceReport.acceptance.required.offlineGate.evidence,
     ['offline-gate'],
   );
-  const externalLaunchControls = await selfTestPreflight(parsed);
+  const {
+    externalLaunchControls,
+    preProviderControls,
+    sourceControls,
+  } = await selfTestPreflight(parsed);
   const legacyOfflineAudit = await validateOfflineGateEvidence({
     schemaVersion: 1,
     status: 'passed',
@@ -5733,7 +6290,10 @@ const selfTest = async () => {
   const bindingContext = {
     expectedNonce: bindingNonce,
     expectedHead: boundEvidence.sourceHead,
+    expectedTree: boundEvidence.sourceTree,
     expectedSourceRoot: boundEvidence.sourceRoot,
+    expectedSourceStart: boundEvidence.sourceBinding.start,
+    expectedSourceEnd: boundEvidence.sourceBinding.end,
     suiteDigests: new Map(boundEvidence.suites.map((suite) => [
       suite.path,
       suite.fileSha256,
@@ -5744,25 +6304,50 @@ const selfTest = async () => {
     (await validateOfflineGateEvidence(boundEvidence, bindingContext)).status,
     'verified',
   );
+  const nonceMismatch = await validateOfflineGateEvidence(boundEvidence, {
+    ...bindingContext,
+    expectedNonce: randomBytes(32).toString('hex'),
+  });
+  assert.equal(nonceMismatch.code, 'offline_gate_binding_invalid');
+  const headMismatch = await validateOfflineGateEvidence(boundEvidence, {
+    ...bindingContext,
+    expectedHead: 'f'.repeat(boundEvidence.sourceHead.length),
+  });
+  assert.equal(headMismatch.code, 'offline_gate_head_invalid');
+  const sourceBindingMalformed = await validateOfflineGateEvidence({
+    ...boundEvidence,
+    sourceBinding: null,
+  }, bindingContext);
   assert.equal(
-    (await validateOfflineGateEvidence(boundEvidence, {
-      ...bindingContext,
-      expectedNonce: randomBytes(32).toString('hex'),
-    })).code,
-    'offline_gate_binding_invalid',
-  );
-  assert.equal(
-    (await validateOfflineGateEvidence(boundEvidence, {
-      ...bindingContext,
-      expectedHead: 'f'.repeat(boundEvidence.sourceHead.length),
-    })).code,
-    'offline_gate_head_invalid',
+    sourceBindingMalformed.code,
+    'offline_gate_source_binding_invalid',
   );
   const sourceMismatch = await validateOfflineGateEvidence(boundEvidence, {
     ...bindingContext,
     expectedSourceRoot: path.join(os.tmpdir(), 'relay-e2e-other-source'),
   });
   assert.equal(sourceMismatch.code, 'offline_gate_source_invalid');
+  const sourceTreeMismatch = await validateOfflineGateEvidence({
+    ...boundEvidence,
+    sourceTree: 'c'.repeat(boundEvidence.sourceHead.length),
+  }, bindingContext);
+  assert.equal(sourceTreeMismatch.code, 'offline_gate_tree_invalid');
+  const sourceDirty = await validateOfflineGateEvidence({
+    ...boundEvidence,
+    sourceTrackedClean: false,
+    sourceBinding: {
+      ...boundEvidence.sourceBinding,
+      start: {
+        ...boundEvidence.sourceBinding.start,
+        trackedClean: false,
+      },
+      end: {
+        ...boundEvidence.sourceBinding.end,
+        trackedClean: false,
+      },
+    },
+  }, bindingContext);
+  assert.equal(sourceDirty.code, 'offline_gate_source_dirty');
   const caseMismatch = await validateOfflineGateEvidence({
     ...boundEvidence,
     suites: [{
@@ -6219,10 +6804,23 @@ const selfTest = async () => {
   assert.equal(plan.offlineEvidenceContract, OFFLINE_GATE_CONTRACT);
   assert.equal(plan.offlineEvidenceBinding.gateNonce, true);
   assert.equal(plan.offlineEvidenceBinding.sourceHead, true);
+  assert.equal(plan.offlineEvidenceBinding.sourceTree, true);
+  assert.equal(
+    plan.offlineEvidenceBinding.trackedExecutionSourcesCleanBeforeAfter,
+    true,
+  );
   assert.equal(plan.offlineEvidenceBinding.caseInventory, true);
   assert.equal(plan.offlineEvidenceBinding.explicitEnvironmentAllowlist, true);
   assert.equal(plan.offlineEvidenceBinding.providerTripwire, true);
   assert.equal(plan.offlineEvidenceBinding.realAcceptanceRequiresContainment, true);
+  assert.deepEqual(plan.preProviderBinding, {
+    gateNonce: true,
+    sourceRoot: true,
+    sourceHead: true,
+    sourceTree: true,
+    trackedStatusDigest: true,
+    providerProfileDigest: true,
+  });
   assert.equal(plan.freshOfflineGateRequired, true);
   assert.equal(plan.externalOfflineEvidenceAccepted, false);
   assert.equal(plan.smokeRealDelegatesToE2e, true);
@@ -6330,9 +6928,29 @@ const selfTest = async () => {
     status: 'passed',
     providerRunsStarted: false,
     offlineGateControls: {
+      nonceMismatch: {
+        status: nonceMismatch.status,
+        code: nonceMismatch.code,
+      },
+      headMismatch: {
+        status: headMismatch.status,
+        code: headMismatch.code,
+      },
+      sourceBindingMalformed: {
+        status: sourceBindingMalformed.status,
+        code: sourceBindingMalformed.code,
+      },
       sourceMismatch: {
         status: sourceMismatch.status,
         code: sourceMismatch.code,
+      },
+      sourceTreeMismatch: {
+        status: sourceTreeMismatch.status,
+        code: sourceTreeMismatch.code,
+      },
+      sourceDirty: {
+        status: sourceDirty.status,
+        code: sourceDirty.code,
       },
       caseMismatch: {
         status: caseMismatch.status,
@@ -6348,6 +6966,8 @@ const selfTest = async () => {
       },
     },
     externalLaunchControls,
+    preProviderControls,
+    sourceControls,
     reportKeys: REQUIRED_REPORT_KEYS.length,
     planRuns: Object.keys(plan.runs),
     missingFileFailClosed: missing.length,
@@ -6555,6 +7175,43 @@ const realAcceptance = async (args, reportPath, {
     const offlineReady = await verifyOfflineGate(context, report, offlinePreflight);
     if (!offlineReady) {
       report.status = 'failed';
+      return report;
+    }
+    let preProviderSource = null;
+    let preProviderSourceError = null;
+    try {
+      preProviderSource = await inspectGitSourceBinding(repoRoot);
+    } catch (error) {
+      preProviderSourceError = error;
+    }
+    const preProviderProfiles = await inspectProviderProfiles({
+      profilesPath: args.profiles,
+      sourceRoots: args.sourceRoots || [],
+      models: args.models,
+    });
+    const preProviderBinding = preProviderSource
+      ? auditPreProviderBinding({
+          offlinePreflight,
+          sourceBinding: preProviderSource,
+          profileInspection: preProviderProfiles.stage,
+          expectedProfileDigest: profileInspection.stage.profileDigest,
+        })
+      : {
+          status: 'blocked',
+          code: 'offline_gate_source_unavailable',
+          message: safeMessage(
+            preProviderSourceError?.message || 'cannot inspect source before provider start',
+          ),
+        };
+    report.preProviderBinding = jsonClone(preProviderBinding);
+    if (preProviderBinding.status !== 'verified') {
+      addBlocker(report, {
+        category: 'offline-gate',
+        code: preProviderBinding.code,
+        status: 'blocked',
+        message: preProviderBinding.message,
+      });
+      report.status = 'blocked';
       return report;
     }
     await detectVersions(context, report);

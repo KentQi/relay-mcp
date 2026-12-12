@@ -10,13 +10,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   COLLAB_GATE_SUITES,
+  SOURCE_BINDING_CONTRACT,
   capabilityStatusesForPlatform,
   createOfflineExecutionEnvironment,
+  createSourceBinding,
   evaluateSuiteRun,
+  isFullGitObjectId,
   loadCaseInventory,
 } from './collab-gate-evidence.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const EMPTY_SHA256 = createHash('sha256').update('').digest('hex');
 const argv = process.argv.slice(2);
 const DEFAULT_SUITE_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_REAL_TIMEOUT_MS = 6 * 60 * 60_000;
@@ -235,6 +239,41 @@ const runFixtureSuite = async (
 };
 
 const runGateSelfTest = async () => {
+  const fixtureRoot = realpathSync(ROOT);
+  const cleanSource = createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+  });
+  const dirtySource = createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: ' M scripts/smoke-collab.mjs\0',
+  });
+  const changedSource = createSourceBinding({
+    root: fixtureRoot,
+    head: 'c'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+  });
+  const sourceEvidence = (start, end = start) => ({
+    evidence: {
+      sourceBinding: {
+        contract: SOURCE_BINDING_CONTRACT,
+        root: start.root === end.root ? end.root : null,
+        start,
+        end,
+      },
+    },
+  });
+  const sourceEligibility = {
+    clean: inspectRealSourceEligibility(sourceEvidence(cleanSource)),
+    dirty: inspectRealSourceEligibility(sourceEvidence(dirtySource)),
+    changed: inspectRealSourceEligibility(sourceEvidence(cleanSource, changedSource)),
+    invalid: inspectRealSourceEligibility({ evidence: { sourceBinding: null } }),
+  };
   const missingFixture = inspectSuiteManifest(requiredSuites, {
     fileExists: () => false,
   });
@@ -300,6 +339,10 @@ const runGateSelfTest = async () => {
     || Object.entries(controlCodes).some(([name, code]) => (
       controlEvidence[name].code !== code
     ))
+    || sourceEligibility.clean !== null
+    || sourceEligibility.dirty?.code !== 'offline_gate_source_dirty'
+    || sourceEligibility.changed?.code !== 'offline_gate_source_changed'
+    || sourceEligibility.invalid?.code !== 'offline_gate_source_binding_invalid'
     || Object.values(controlEvidence).some(({ providerLaunchAttempts }) => (
       providerLaunchAttempts > 0
     ))
@@ -354,6 +397,24 @@ const runGateSelfTest = async () => {
       missingOutput: {
         status: 'rejected',
         code: controlEvidence.missingOutput.code,
+      },
+    },
+    sourceBindingControls: {
+      clean: {
+        status: 'allowed',
+        code: null,
+      },
+      dirty: {
+        status: 'blocked',
+        code: sourceEligibility.dirty?.code || null,
+      },
+      changed: {
+        status: 'blocked',
+        code: sourceEligibility.changed?.code || null,
+      },
+      invalid: {
+        status: 'blocked',
+        code: sourceEligibility.invalid?.code || null,
       },
     },
     externalLaunchAccounting: {
@@ -602,16 +663,50 @@ const sha256Value = (value) => createHash('sha256')
   .update(Buffer.isBuffer(value) ? value : String(value))
   .digest('hex');
 
-const buildOfflineEvidence = async (
-  suiteResults,
-  { gateNonce, gateStartedAt, launchAccounting },
-) => {
+const readSourceBinding = () => {
   const sourceRoot = realpathSync(ROOT);
-  const sourceHead = execFileSync(
+  const revision = execFileSync(
     'git',
-    ['-C', ROOT, 'rev-parse', 'HEAD'],
+    ['-C', ROOT, 'rev-parse', 'HEAD', 'HEAD^{tree}'],
     { encoding: 'utf8' },
   ).trim();
+  const [head, tree, ...extraRevisions] = revision.split(/\r?\n/);
+  if (!head || !tree || extraRevisions.length > 0) {
+    throw new Error('git rev-parse HEAD and tree returned a damaged value');
+  }
+  const trackedStatus = execFileSync(
+    'git',
+    [
+      '-C',
+      ROOT,
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--untracked-files=no',
+      '--ignore-submodules=none',
+    ],
+    {
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
+  return createSourceBinding({
+    root: sourceRoot,
+    head,
+    tree,
+    trackedStatus,
+  });
+};
+
+const buildOfflineEvidence = async (
+  suiteResults,
+  {
+    gateNonce,
+    gateStartedAt,
+    launchAccounting,
+    sourceStart,
+  },
+) => {
   const suites = [];
   for (const result of suiteResults) {
     const fileBytes = await readFile(path.join(ROOT, result.path));
@@ -637,6 +732,19 @@ const buildOfflineEvidence = async (
       runtime: result.evidence?.runtime || null,
     });
   }
+  let sourceEnd = null;
+  try {
+    sourceEnd = readSourceBinding();
+  } catch {
+    // Offline diagnostics remain available even when source identity cannot be bound.
+  }
+  const sourceRoot = sourceEnd?.root || sourceStart?.root || realpathSync(ROOT);
+  const sourceHead = sourceEnd?.head || sourceStart?.head || null;
+  const sourceTree = sourceEnd?.tree || sourceStart?.tree || null;
+  const sourceTrackedClean = Boolean(
+    sourceStart?.trackedClean === true
+    && sourceEnd?.trackedClean === true,
+  );
   const generatedAt = new Date().toISOString();
   const suiteManifestDigest = sha256Value(JSON.stringify(suites.map((suite) => ({
     path: suite.path,
@@ -652,6 +760,16 @@ const buildOfflineEvidence = async (
     generatedAt,
     sourceRoot,
     sourceHead,
+    sourceTree,
+    sourceTrackedClean,
+    sourceBinding: sourceStart && sourceEnd
+      ? {
+        contract: SOURCE_BINDING_CONTRACT,
+        root: sourceStart.root === sourceEnd.root ? sourceEnd.root : null,
+        start: sourceStart,
+        end: sourceEnd,
+      }
+      : null,
     caseManifestDigest: caseInventory.manifestDigest,
     runtime: {
       node: process.version,
@@ -707,6 +825,12 @@ const executeOfflineGate = async () => {
   }
   const gateNonce = requestedGateNonce || randomBytes(32).toString('hex');
   const gateStartedAt = new Date().toISOString();
+  let sourceStart = null;
+  try {
+    sourceStart = readSourceBinding();
+  } catch {
+    // A dirty worktree can still produce useful offline diagnostics.
+  }
   // Keep the temporary root short enough for Unix-domain sockets on macOS.
   const offlineRoot = await mkdtemp(path.join(os.tmpdir(), 'rel-'));
   const offlineEnvironment = await createOfflineExecutionEnvironment(offlineRoot);
@@ -760,6 +884,7 @@ const executeOfflineGate = async () => {
       gateNonce,
       gateStartedAt,
       launchAccounting,
+      sourceStart,
     });
     const requestedEvidencePath = process.env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
     if (requestedEvidencePath) {
@@ -785,7 +910,71 @@ const executeOfflineGate = async () => {
   }
 };
 
+function inspectRealSourceEligibility(offline) {
+  const sourceBinding = offline?.evidence?.sourceBinding;
+  const sourceStart = sourceBinding?.start;
+  const sourceEnd = sourceBinding?.end;
+  const emptyStatusDigest = EMPTY_SHA256;
+  if (
+    sourceBinding?.contract !== SOURCE_BINDING_CONTRACT
+    || typeof sourceStart?.root !== 'string'
+    || typeof sourceEnd?.root !== 'string'
+    || typeof sourceStart?.head !== 'string'
+    || typeof sourceEnd?.head !== 'string'
+    || typeof sourceStart?.tree !== 'string'
+    || typeof sourceEnd?.tree !== 'string'
+    || !isFullGitObjectId(sourceStart?.head)
+    || !isFullGitObjectId(sourceEnd?.head)
+    || !isFullGitObjectId(sourceStart?.tree)
+    || !isFullGitObjectId(sourceEnd?.tree)
+    || typeof sourceStart?.trackedClean !== 'boolean'
+    || typeof sourceEnd?.trackedClean !== 'boolean'
+  ) {
+    return {
+      code: 'offline_gate_source_binding_invalid',
+      message: 'the offline source binding is missing',
+    };
+  }
+  if (
+    sourceStart.trackedClean !== true
+    || sourceEnd.trackedClean !== true
+    || sourceStart.trackedStatusDigest !== emptyStatusDigest
+    || sourceEnd.trackedStatusDigest !== emptyStatusDigest
+  ) {
+    return {
+      code: 'offline_gate_source_dirty',
+      message: 'tracked source changes are only available for offline diagnosis',
+    };
+  }
+  if (
+    sourceBinding.root !== sourceEnd.root
+    || sourceStart.root !== sourceEnd.root
+  ) {
+    return {
+      code: 'offline_gate_source_invalid',
+      message: 'the source root changed during the offline gate',
+    };
+  }
+  if (
+    sourceStart.head !== sourceEnd.head
+    || sourceStart.tree !== sourceEnd.tree
+  ) {
+    return {
+      code: 'offline_gate_source_changed',
+      message: 'source HEAD or tree changed during the offline gate',
+    };
+  }
+  return null;
+}
+
 const executeRealGate = async (offline) => {
+  const sourceFailure = inspectRealSourceEligibility(offline);
+  if (sourceFailure) {
+    console.error(
+      `Strict real acceptance is blocked (${sourceFailure.code}): ${sourceFailure.message}.`,
+    );
+    return 1;
+  }
   if (!offline.evidence.summary.strictReady) {
     console.error(
       'Strict real acceptance is blocked until every declared platform fence case executes.',

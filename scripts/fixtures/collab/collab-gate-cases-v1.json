@@ -299,6 +299,7 @@
         "gate_plan_is_inert_and_lists_the_strict_required_suites",
         "gate_plan_binds_static_case_inventory_and_platform_policy",
         "gate_distinguishes_capability_unavailable_reasons",
+        "gate_source_binding_records_head_tree_and_tracked_cleanliness",
         "gate_normalizes_node22_runner_diagnostics_and_string_skips",
         "gate_node22_diagnostic_fallback_remains_failed_on_nonzero_exit_counts",
         "gate_qualifies_node22_nested_cases_by_active_parent",
