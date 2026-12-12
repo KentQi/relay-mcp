@@ -357,7 +357,7 @@ rl.on('line', (line) => {
       turn: { id: activeTurn.id, status: 'inProgress', items: [], error: null },
     });
     setTimeout(() => {
-      if (scenario === 'permission') {
+      if (['permission', 'double-permission'].includes(scenario)) {
         const requestId = 'permission-request-' + turnNumber;
         permissions.set(String(requestId), activeTurn.id);
         send({
@@ -378,7 +378,7 @@ rl.on('line', (line) => {
         emitFailure();
       } else if (scenario === 'missing-result') {
         emitMissingResult();
-      } else if (scenario !== 'cancel') {
+      } else if (!['cancel', 'hang'].includes(scenario)) {
         emitSuccess();
       }
     }, 5);
@@ -404,7 +404,26 @@ rl.on('line', (line) => {
         threadId,
         requestId: message.id,
       });
-      setTimeout(emitSuccess, 5);
+      if (scenario === 'double-permission' && String(message.id) === 'permission-request-1') {
+        setTimeout(() => {
+          const requestId = 'permission-request-2';
+          permissions.set(requestId, activeTurn.id);
+          send({
+            id: requestId,
+            method: 'item/commandExecution/requestApproval',
+            params: {
+              itemId: 'command-2',
+              threadId,
+              turnId: activeTurn.id,
+              command: 'touch second.txt',
+              cwd,
+              availableDecisions: ['accept', 'decline', 'cancel'],
+            },
+          });
+        }, 5);
+      } else {
+        setTimeout(emitSuccess, 5);
+      }
       return;
     }
     send({
@@ -921,6 +940,89 @@ test('cancel_interrupts_the_current_official_turn_and_returns_terminal_evidence'
     threadId: 'thread-fixture-1',
     turnId: 'turn-fixture-1',
   });
+});
+
+test('second_permission_request_is_returned_for_authorization', async (t) => {
+  const fixture = makeAppServerFixture(t, 'double-permission');
+  fixture.adapterOptions.continuationTimeoutMs = 100;
+  const adapter = await fixture.createAdapter();
+  await adapter.probe({ runVerification: true });
+  const opened = await adapter.openSession({
+    sessionId: 'session-double-permission',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+    userId: 'user-1',
+    grantVersion: 1,
+    permissionApprovals: [],
+  });
+  const session = opened.session;
+  const pending = await adapter.startTurn(session, inputFor('relay-double-permission'));
+  const first = pending.turn.permissionRequests[0];
+  const approvalFor = (permission, id) => ({
+    approvalId: id,
+    officialRequestId: permission.data.officialRequestId,
+    turnId: pending.turn.turnId,
+    actionDigest: permission.data.actionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 30_000,
+    userId: 'user-1',
+    adapterId: 'codex',
+    participantId: 'participant-1',
+  });
+  const decisionFor = (permission, approval, decision) => ({
+    trustedChannel: true,
+    actor: { kind: 'user', id: 'user-1', authenticated: true },
+    turnId: pending.turn.turnId,
+    approvalId: approval.approvalId,
+    actionDigest: approval.actionDigest,
+    grantVersion: 1,
+    expiresAt: approval.expiresAt,
+    decision,
+  });
+  const firstApproval = approvalFor(first, 'approval-double-1');
+  session.permissionApprovals.push(firstApproval);
+  const next = await adapter.respondPermission(
+    first,
+    decisionFor(first, firstApproval, 'allow'),
+  );
+  assert.equal(next.ok, true, JSON.stringify(next));
+  assert.equal(next.status, 'permission_required');
+  const second = next.permissionRequests[0];
+  assert.equal(second.data.officialRequestId, 'permission-request-2');
+  const secondApproval = approvalFor(second, 'approval-double-2');
+  session.permissionApprovals.push(secondApproval);
+  const completed = await adapter.respondPermission(
+    second,
+    decisionFor(second, secondApproval, 'deny'),
+  );
+  assert.equal(completed.ok, true, JSON.stringify(completed));
+  assert.equal(completed.status, 'denied');
+  await adapter.closeSession(session);
+});
+
+test('turn_timeout_clears_active_turn_and_closes_the_session_transport', async (t) => {
+  const fixture = makeAppServerFixture(t, 'hang');
+  fixture.adapterOptions.turnTimeoutMs = 50;
+  const adapter = await fixture.createAdapter();
+  await adapter.probe({ runVerification: true });
+  const opened = await adapter.openSession({
+    sessionId: 'session-turn-timeout',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+  });
+  const failed = await adapter.startTurn(opened.session, inputFor('relay-turn-timeout'));
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.code, 'turn_timeout');
+  assert.equal(opened.session.activeTurn, null);
+  assert.equal(opened.session.closed, true);
 });
 
 test('legacy_read_only_access_and_caller_sandbox_fields_are_rejected_before_thread_start', async (t) => {

@@ -726,7 +726,7 @@ export const createKimiAcpAdapter = (options = {}) => {
     `${KIMI_ACP_ADAPTER_ID}: ${message}`,
   );
 
-  const selectModel = async (sessionId, configOptions, requestedModel) => {
+  const selectModel = async (sessionId, configOptions, requestedModel, activeTransport = null) => {
     const parsed = parseModelConfig(configOptions);
     if (!parsed.ok) return modelConfigFailure(parsed.message);
     const model = requestedModel || parsed.currentModel;
@@ -739,7 +739,7 @@ export const createKimiAcpAdapter = (options = {}) => {
     }
     let selectedOptions = configOptions;
     if (model !== parsed.currentModel) {
-      const rpc = await ensureTransport();
+      const rpc = activeTransport || await ensureTransport();
       const selected = await rpc.request('session/set_config_option', {
         sessionId,
         configId: parsed.option.id,
@@ -806,6 +806,7 @@ export const createKimiAcpAdapter = (options = {}) => {
       created.sessionId,
       created.configOptions,
       input.model || profile.defaultModel || null,
+      rpc,
     );
     if (!selected.ok) {
       revoked(
@@ -2000,7 +2001,23 @@ export const createKimiAcpAdapter = (options = {}) => {
           turn,
         };
       }
-      const receipt = await runtime.finalizePromise;
+      let cancelTimer;
+      const receipt = await Promise.race([
+        runtime.finalizePromise,
+        new Promise((resolve) => {
+          cancelTimer = setTimeout(() => resolve(null), controlTimeoutMs);
+        }),
+      ]);
+      clearTimeout(cancelTimer);
+      if (!receipt) {
+        const evidence = await transport.close({ force: true }).catch(() => null);
+        return failure(
+          'effect_unknown',
+          'cancel_timeout',
+          `Kimi cancellation did not settle within ${controlTimeoutMs}ms`,
+          { turn, termination: evidence, sideEffect: 'unknown' },
+        );
+      }
       if (!receipt.ok && receipt.status === 'cancelled') {
         return success('cancelled', {
           result: {
@@ -2041,6 +2058,12 @@ export const createKimiAcpAdapter = (options = {}) => {
         let transportEvidence = null;
         if (sessions.size === 0) {
           transportEvidence = await rpc.close();
+          transport = null;
+          transportPromise = null;
+          initialized = false;
+          initializePromise = null;
+          initializeResult = null;
+          protocolFailure = null;
         }
         return success('closed', {
           result: {

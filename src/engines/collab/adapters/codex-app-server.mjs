@@ -822,16 +822,31 @@ export const createCodexAppServerAdapter = (options = {}) => {
         { rpcCode: -32600 },
       );
     }
-    const actionDigest = digestText({
+    const providerActionDigest = digestText({
       method: message.method,
       params,
     });
+    const action = message.method === 'item/commandExecution/requestApproval'
+      ? {
+          kind: 'subprocess',
+          argv: [String(params.command || '')],
+          ...(params.cwd ? { cwd: String(params.cwd) } : {}),
+        }
+      : message.method === 'item/fileChange/requestApproval'
+        ? {
+            kind: 'file_write',
+            path: String(params.path || params.filePath || params.itemId || ''),
+          }
+        : { kind: 'control_plane' };
+    const actionDigest = collabConstraintsDigest(action);
     const data = {
       officialRequestId: String(message.id),
       officialRequestRawId: message.id,
       officialMethod: message.method,
       params,
       actionDigest,
+      providerActionDigest,
+      action,
     };
     const event = addEvent(
       turn,
@@ -1628,6 +1643,11 @@ export const createCodexAppServerAdapter = (options = {}) => {
       try {
         signal = await waitForTurn(turn, turnTimeoutMs);
       } catch (error) {
+        const closeEvidence = await runtime.rpc.close().catch(() => null);
+        session.closed = true;
+        session.status = 'effect_unknown';
+        session.activeTurn = null;
+        runtime.currentTurn = null;
         turn.status = 'effect_unknown';
         return failure(
           'effect_unknown',
@@ -1835,15 +1855,16 @@ export const createCodexAppServerAdapter = (options = {}) => {
         );
       }
       approval.usedAt = nowIso();
-      let terminal;
+      turn.permissionGate = deferred();
+      let signal;
       try {
-        terminal = await withTimeout(
-          turn.completion.promise,
-          continuationTimeoutMs,
-          'turn_timeout',
-          `permission continuation did not terminate within ${continuationTimeoutMs}ms`,
-        );
+        signal = await waitForTurn(turn, continuationTimeoutMs);
       } catch (error) {
+        const closeEvidence = await runtime.rpc.close().catch(() => null);
+        session.closed = true;
+        session.status = 'effect_unknown';
+        session.activeTurn = null;
+        runtime.currentTurn = null;
         turn.status = 'effect_unknown';
         return failure(
           'effect_unknown',
@@ -1854,10 +1875,24 @@ export const createCodexAppServerAdapter = (options = {}) => {
             turn,
             audit: {
               process: runtime.rpc.getEvidence(),
+              close: closeEvidence,
             },
           },
         );
       }
+      if (signal.type === 'permission') {
+        turn.status = 'permission_required';
+        return success('permission_required', {
+          result: null,
+          session,
+          turn,
+          events: turn.events,
+          permissionRequests: turn.permissionRequests.filter((item) => !item.respondedAt),
+          callRef: turn.officialTurnId,
+          audit: turn.audit,
+        });
+      }
+      const terminal = signal.terminal;
       turn.continuationRequestId = officialRequestId;
       turn.continuationTermination = terminal;
       const receipt = completeTurn(

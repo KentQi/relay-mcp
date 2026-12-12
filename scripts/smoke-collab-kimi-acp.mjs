@@ -403,6 +403,37 @@ test('session_new_uses_real_cwd_and_observed_model_config_options', async (t) =>
   assert.equal(closed.status, 'closed');
   assert.equal(harness.requests('session/close').length, 1);
   assert.equal(harness.closed, true);
+  const reopened = await adapter.openSession(openContext(cwd));
+  assert.equal(reopened.ok, true, JSON.stringify(reopened));
+  await adapter.closeSession(reopened.session);
+});
+
+test('probe_model_selection_uses_only_the_probe_transport', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-probe-session',
+      configOptions: modelOptions('kimi-k2'),
+    }),
+    'session/set_config_option': async () => ({
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/close': async () => ({}),
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    profile: measuredProfile(),
+  });
+  const probed = await adapter.probe({
+    runVerification: true,
+    workspaceRoot: cwd,
+    model: 'kimi-k2.5',
+  });
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  assert.equal(harness.factoryCalls, 1);
+  assert.equal(harness.requests('session/set_config_option').length, 1);
 });
 
 test('native_load_isolates_replayed_history_from_the_current_prompt_result', async (t) => {
@@ -556,6 +587,42 @@ test('cancel_uses_official_notification_and_requires_cancelled_stop_reason', asy
     harness.notifications('session/cancel')[0].params,
     { sessionId: 'official-session-1' },
   );
+});
+
+test('cancel_turn_has_an_independent_bounded_wait', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  let resolvePrompt;
+  const promptResult = new Promise((resolve) => { resolvePrompt = resolve; });
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-session-cancel-timeout',
+      configOptions: modelOptions('kimi-k2'),
+    }),
+    'session/set_config_option': async () => ({
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/prompt': async () => promptResult,
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+    controlTimeoutMs: 50,
+  });
+  await adapter.probe({});
+  const opened = await adapter.openSession(openContext(cwd));
+  const startedPromise = adapter.startTurn(opened.session, inputFor('turn-cancel-timeout'));
+  await waitFor(() => opened.session.activeTurn);
+  const startedAt = Date.now();
+  const cancelled = await adapter.cancelTurn(opened.session.activeTurn);
+  assert.equal(cancelled.ok, false, JSON.stringify(cancelled));
+  assert.equal(cancelled.code, 'cancel_timeout');
+  assert.ok(Date.now() - startedAt < 1000);
+  assert.equal(harness.closed, true);
+  resolvePrompt({ stopReason: 'cancelled' });
+  await startedPromise;
 });
 
 test('runtime_errors_map_to_provider_unavailable_and_effect_unknown', async (t) => {
