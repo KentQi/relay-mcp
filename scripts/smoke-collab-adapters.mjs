@@ -1040,23 +1040,62 @@ test('synthetic_adapter_exercises_permission_follow_up_cancel_and_close', async 
   const action = { kind: 'file_write', path: 'src/output.txt' };
   const digest = collabConstraintsDigest(action);
   const expiresAt = Date.now() + 60_000;
+  const responderTurns = [];
   const adapter = createSyntheticAdapter({
     binary: '/fixture/synthetic',
     profile: profile(),
-    runCommand: queuedRunner([[
-      { type: 'session.started', session_id: 'synthetic-session' },
-      {
-        type: 'permission.request',
-        request_id: 'permission-1',
-        turn_id: 'turn-permission',
-        grant_version: 1,
-        action,
-      },
-      { type: 'assistant.message', content: 'working' },
-      { type: 'turn.completed' },
-    ]]),
+    runCommand: queuedRunner([
+      [
+        { type: 'session.started', session_id: 'synthetic-session' },
+        {
+          type: 'permission.request',
+          request_id: 'permission-1',
+          turn_id: 'turn-permission',
+          grant_version: 1,
+          action,
+        },
+        { type: 'assistant.message', content: 'working' },
+        { type: 'turn.completed' },
+      ],
+      [
+        { type: 'session.started', session_id: 'synthetic-shared-run-a' },
+        {
+          type: 'permission.request',
+          request_id: 'provider-request-shared',
+          turn_id: 'turn-shared-run-a',
+          grant_version: 1,
+          action,
+        },
+      ],
+      [
+        { type: 'session.started', session_id: 'synthetic-shared-run-b' },
+        {
+          type: 'permission.request',
+          request_id: 'provider-request-shared',
+          turn_id: 'turn-shared-run-b',
+          grant_version: 1,
+          action,
+        },
+      ],
+    ]),
+    permissionResponder: async ({ request, decision }) => {
+      responderTurns.push(request.turnId);
+      return {
+        ok: true,
+        events: decision === 'allow'
+          ? [
+              { type: 'assistant.message', content: 'permission approved' },
+              { type: 'result', subtype: 'success', result: 'approved continuation' },
+              { type: 'turn.completed' },
+            ]
+          : [
+              { type: 'turn.failed', reason: 'permission denied' },
+            ],
+      };
+    },
   });
   const { session } = await openFixtureSession(adapter, 'synthetic-session', {
+    runId: 'run-synthetic-permission',
     permissionApprovals: [{
       approvalId: 'approval-1',
       officialRequestId: 'permission-1',
@@ -1072,6 +1111,23 @@ test('synthetic_adapter_exercises_permission_follow_up_cancel_and_close', async 
   assert.equal(pending.status, 'permission_required');
   const permission = pending.events.find((event) => event.type === 'permission_request');
   assert.ok(permission);
+  const wrongRun = await adapter.respondPermission(permission, {
+    decision: 'allow',
+    actor: { kind: 'user', id: 'user-1', authenticated: true },
+    trustedChannel: true,
+    runId: 'run-other',
+    turnId: 'turn-permission',
+    approvalId: 'approval-1',
+    actionDigest: digest,
+    grantVersion: 1,
+    expiresAt,
+  });
+  assert.equal(wrongRun.ok, false, JSON.stringify(wrongRun));
+  assert.equal(wrongRun.code, 'run_binding_mismatch', JSON.stringify(wrongRun));
+  assert.deepEqual(responderTurns, []);
+  assert.equal(session.permissionApprovals[0].usedAt, undefined);
+  assert.equal(permission.respondedAt, undefined);
+
   const denied = await adapter.respondPermission(permission, {
     decision: 'allow',
     actor: { kind: 'participant', id: 'participant-1' },
@@ -1106,6 +1162,7 @@ test('synthetic_adapter_exercises_permission_follow_up_cancel_and_close', async 
     decision: 'allow',
     actor: { kind: 'user', id: 'user-1', authenticated: true },
     trustedChannel: true,
+    runId: 'run-synthetic-permission',
     turnId: 'turn-permission',
     approvalId: 'approval-1',
     actionDigest: digest,
@@ -1156,6 +1213,7 @@ test('synthetic_adapter_exercises_permission_follow_up_cancel_and_close', async 
   assert.equal(allowed.ok, true);
   assert.equal(allowed.status, 'resumed');
   assert.equal(allowed.officialRequestId, 'permission-1');
+  assert.deepEqual(responderTurns, ['turn-permission']);
   assert.equal(pending.turn.status, 'completed');
   assert.equal(pending.turn.events.some(
     (event) => event.type === 'result' && event.data?.text === 'approved continuation',
@@ -1200,6 +1258,81 @@ test('synthetic_adapter_exercises_permission_follow_up_cancel_and_close', async 
   const closed = await cancelling.closeSession(opened.session);
   assert.equal(closed.ok, true);
   assert.equal(closed.status, 'closed');
+
+  const sharedExpiresAt = Date.now() + 60_000;
+  const openedRunA = await openFixtureSession(adapter, 'synthetic-shared-run-a', {
+    runId: 'run-shared-a',
+    permissionApprovals: [{
+      approvalId: 'approval-shared-run-a',
+      officialRequestId: 'provider-request-shared',
+      turnId: 'turn-shared-run-a',
+      actionDigest: digest,
+      grantVersion: 1,
+      expiresAt: sharedExpiresAt,
+      userId: 'user-1',
+    }],
+  });
+  const openedRunB = await openFixtureSession(adapter, 'synthetic-shared-run-b', {
+    runId: 'run-shared-b',
+    permissionApprovals: [{
+      approvalId: 'approval-shared-run-b',
+      officialRequestId: 'provider-request-shared',
+      turnId: 'turn-shared-run-b',
+      actionDigest: digest,
+      grantVersion: 1,
+      expiresAt: sharedExpiresAt,
+      userId: 'user-1',
+    }],
+  });
+  const pendingRunA = await adapter.startTurn(
+    openedRunA.session,
+    inputFor('turn-shared-run-a'),
+  );
+  const pendingRunB = await adapter.startTurn(
+    openedRunB.session,
+    inputFor('turn-shared-run-b'),
+  );
+  const permissionRunA = pendingRunA.events.find(
+    (event) => event.type === 'permission_request',
+  );
+  const permissionRunB = pendingRunB.events.find(
+    (event) => event.type === 'permission_request',
+  );
+  assert.ok(permissionRunA);
+  assert.ok(permissionRunB);
+
+  const allowedRunA = await adapter.respondPermission(permissionRunA, {
+    decision: 'allow',
+    actor: { kind: 'user', id: 'user-1', authenticated: true },
+    trustedChannel: true,
+    runId: 'run-shared-a',
+    turnId: 'turn-shared-run-a',
+    approvalId: 'approval-shared-run-a',
+    actionDigest: digest,
+    grantVersion: 1,
+    expiresAt: sharedExpiresAt,
+  });
+  const allowedRunB = await adapter.respondPermission(permissionRunB, {
+    decision: 'allow',
+    actor: { kind: 'user', id: 'user-1', authenticated: true },
+    trustedChannel: true,
+    runId: 'run-shared-b',
+    turnId: 'turn-shared-run-b',
+    approvalId: 'approval-shared-run-b',
+    actionDigest: digest,
+    grantVersion: 1,
+    expiresAt: sharedExpiresAt,
+  });
+
+  assert.equal(allowedRunA.ok, true, JSON.stringify(allowedRunA));
+  assert.equal(allowedRunB.ok, true, JSON.stringify(allowedRunB));
+  assert.deepEqual(responderTurns, [
+    'turn-permission',
+    'turn-shared-run-a',
+    'turn-shared-run-b',
+  ]);
+  assert.equal(pendingRunA.turn.status, 'completed');
+  assert.equal(pendingRunB.turn.status, 'completed');
 });
 
 test('denied_permission_is_only_denied_after_a_same_turn_terminal_event', async () => {
