@@ -10,6 +10,10 @@ import { run } from 'node:test';
 import { createNodeTestEvidenceAccumulator } from './collab-gate-evidence.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const requestedCaseTimeout = Number(process.env.RELAY_COLLAB_CASE_TIMEOUT_MS || 0);
+const caseTimeoutMs = Number.isSafeInteger(requestedCaseTimeout) && requestedCaseTimeout > 0
+  ? requestedCaseTimeout
+  : 120_000;
 
 const parseArgs = (argv) => {
   let suitePath = null;
@@ -53,11 +57,50 @@ const main = async () => {
     suitePath: relativeSuite,
     root: ROOT,
   });
+  const caseTimers = new Map();
+  let settled = false;
+  const clearCaseTimers = () => {
+    for (const timer of caseTimers.values()) clearTimeout(timer);
+    caseTimers.clear();
+  };
+  const finishCaseTimeout = async (data) => {
+    if (settled) return;
+    settled = true;
+    clearCaseTimers();
+    accumulator.observe({
+      type: 'test:fail',
+      data: {
+        ...data,
+        details: {
+          error: {
+            code: 'ERR_TEST_TIMEOUT',
+            failureType: 'testTimeout',
+            message: `test timed out after ${caseTimeoutMs}ms`,
+          },
+        },
+      },
+    });
+    await writeEvidence(options.outputPath, accumulator.finish());
+    process.exit(1);
+  };
+  const timerKey = (data) => data.testId
+    ?? `${data.name}\0${data.nesting ?? 0}`;
   const stream = run({
     files: [options.suitePath],
     concurrency: false,
   });
   for await (const event of stream) {
+    if (['test:dequeue', 'test:start'].includes(event.type) && event.data?.name) {
+      const key = timerKey(event.data);
+      clearTimeout(caseTimers.get(key));
+      caseTimers.set(key, setTimeout(() => {
+        void finishCaseTimeout(event.data);
+      }, caseTimeoutMs));
+    } else if (['test:pass', 'test:fail'].includes(event.type) && event.data?.name) {
+      const key = timerKey(event.data);
+      clearTimeout(caseTimers.get(key));
+      caseTimers.delete(key);
+    }
     accumulator.observe(event);
     if (event.type === 'test:stdout') {
       process.stdout.write(String(event.data?.message || ''));
@@ -65,6 +108,8 @@ const main = async () => {
       process.stderr.write(String(event.data?.message || ''));
     }
   }
+  settled = true;
+  clearCaseTimers();
   const evidence = accumulator.finish();
   await writeEvidence(options.outputPath, evidence);
   process.exitCode = evidence.summary?.success === true ? 0 : 1;
