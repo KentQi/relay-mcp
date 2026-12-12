@@ -17,6 +17,10 @@ import {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const GATE = path.join(ROOT, 'scripts', 'smoke-collab.mjs');
 const E2E = path.join(ROOT, 'scripts', 'e2e-collab.mjs');
+const GATE_SUITE = 'scripts/smoke-collab-gate.mjs';
+const GATE_SUITE_PATH = fileURLToPath(import.meta.url);
+const CI_WORKFLOW_PATH = path.join(ROOT, '.github', 'workflows', 'ci.yml');
+const WINDOWS_PROVIDER_CASE = 'gate_provider_tripwire_uses_argv_and_observes_every_provider';
 let e2eSelfTestPromise = null;
 
 const run = (args, env = {}) => {
@@ -36,6 +40,16 @@ const run = (args, env = {}) => {
 const runE2ESelfTest = () => {
   e2eSelfTestPromise ||= run([E2E, '--self-test']);
   return e2eSelfTestPromise;
+};
+
+const jobBlock = (workflow, name) => {
+  const lines = workflow.split(/\r?\n/);
+  const start = lines.findIndex((line) => line === `  ${name}:`);
+  assert.notEqual(start, -1, `missing workflow job: ${name}`);
+  const next = lines.findIndex((line, index) => (
+    index > start && /^  [A-Za-z0-9_-]+:$/.test(line)
+  ));
+  return lines.slice(start, next === -1 ? undefined : next).join('\n');
 };
 
 test('gate_plan_is_inert_and_lists_the_strict_required_suites', () => {
@@ -58,7 +72,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   const plan = JSON.parse(result.stdout);
   assert.equal(plan.caseInventory.contract, 'relay-collab-case-inventory-v1');
   assert.equal(plan.caseInventory.suiteCount, 15);
-  assert.equal(plan.caseInventory.caseCount, 430);
+  assert.equal(plan.caseInventory.caseCount, 431);
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P1 contract').cases,
     32,
@@ -69,7 +83,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   );
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P7 aggregator').cases,
-    20,
+    21,
   );
   assert.match(plan.caseInventory.manifestDigest, /^[a-f0-9]{64}$/);
   assert.equal(
@@ -143,6 +157,42 @@ test('gate_provider_tripwire_uses_argv_and_observes_every_provider', async () =>
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true });
   }
+});
+
+test('gate_windows_tripwire_requires_registered_case_execution', async () => {
+  const renamedPattern = '^gate_provider_tripwire_missing_after_rename$';
+  const result = run([
+    '--test',
+    `--test-name-pattern=${renamedPattern}`,
+    GATE_SUITE_PATH,
+  ], {
+    RELAY_COLLAB_REQUIRED_SUITE: GATE_SUITE,
+    RELAY_COLLAB_REQUIRED_CASE: WINDOWS_PROVIDER_CASE,
+  });
+  assert.notEqual(
+    result.status,
+    0,
+    `zero matching provider tests must fail\n${result.stdout}\n${result.stderr}`,
+  );
+  assert.match(
+    `${result.stdout}\n${result.stderr}`,
+    /required.*case.*did not execute/i,
+  );
+
+  const fence = jobBlock(await readFile(CI_WORKFLOW_PATH, 'utf8'), 'collab-fence');
+  assert.match(
+    fence,
+    /^ {4}env:\r?\n {6}RELAY_COLLAB_REQUIRED_SUITE: scripts\/smoke-collab-gate\.mjs\r?\n {6}RELAY_COLLAB_REQUIRED_CASE: gate_provider_tripwire_uses_argv_and_observes_every_provider$/m,
+  );
+  assert.match(
+    fence,
+    new RegExp(
+      '^ {6}- name: Windows provider tripwire\\r?\\n'
+      + " {8}if: runner\\.os == 'Windows'\\r?\\n"
+      + ' {8}run: node --test --test-name-pattern=gate_provider_tripwire_uses_argv_and_observes_every_provider scripts/smoke-collab-gate\\.mjs$',
+      'm',
+    ),
+  );
 });
 
 test('gate_source_binding_records_head_tree_and_tracked_cleanliness', () => {
