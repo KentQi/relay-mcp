@@ -194,7 +194,15 @@ test('CI exposes independent gate, protocol, and fence checks', () => {
     assert.match(job, /runs-on: \$\{\{ matrix\.runner \}\}/);
   }
   assert.match(protocol, /run: node --test scripts\/smoke-collab-contract\.mjs/);
+  assert.match(
+    fence,
+    /^ {6}- name: Check macOS fence availability\r?\n {8}if: runner\.os == 'macOS'\r?\n {8}run: test -x \/usr\/bin\/sandbox-exec$/m,
+  );
   assert.match(fence, /run: node --test scripts\/smoke-collab-boundaries\.mjs/);
+  assert.match(
+    fence,
+    /^ {6}- name: Windows provider tripwire\r?\n {8}if: runner\.os == 'Windows'\r?\n {8}run: node --test --test-name-pattern=gate_provider_tripwire_uses_argv_and_observes_every_provider scripts\/smoke-collab-gate\.mjs$/m,
+  );
   assert.match(
     fence,
     /- name: Full collaboration gate with native macOS fence\n        if: runner\.os == 'macOS'\n        env:\n          RELAY_COLLAB_SUITE_TIMEOUT_MS: '600000'\n        run: node scripts\/smoke-collab\.mjs/,

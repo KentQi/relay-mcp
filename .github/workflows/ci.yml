@@ -122,8 +122,14 @@ jobs:
           EXPECTED_ARCH: ${{ matrix.arch }}
           EXPECTED_NODE_MAJOR: ${{ matrix.node }}
         run: node .github/workflows/assert-runner.mjs
+      - name: Check macOS fence availability
+        if: runner.os == 'macOS'
+        run: test -x /usr/bin/sandbox-exec
       - name: Collaboration boundary fences
         run: node --test scripts/smoke-collab-boundaries.mjs
+      - name: Windows provider tripwire
+        if: runner.os == 'Windows'
+        run: node --test --test-name-pattern=gate_provider_tripwire_uses_argv_and_observes_every_provider scripts/smoke-collab-gate.mjs
       - name: Full collaboration gate with native macOS fence
         if: runner.os == 'macOS'
         env:

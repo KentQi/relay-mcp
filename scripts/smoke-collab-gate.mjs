@@ -114,7 +114,14 @@ test('gate_provider_tripwire_uses_argv_and_observes_every_provider', async () =>
   const providers = ['codex', 'claude', 'kimi'];
   try {
     const offline = await createOfflineExecutionEnvironment(specialRoot, {
-      processEnv: { PATH: process.env.PATH || '' },
+      processEnv: {
+        PATH: process.env.PATH || '',
+        ...(process.platform === 'win32' ? {
+          PATHEXT: process.env.PATHEXT,
+          ComSpec: process.env.ComSpec,
+          SystemRoot: process.env.SystemRoot,
+        } : {}),
+      },
     });
     for (const provider of providers) {
       const result = spawnSync(provider, [], {
