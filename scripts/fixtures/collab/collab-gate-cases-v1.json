@@ -48,8 +48,11 @@
         "rejects_truncated_committed_history_and_ignores_only_uncommitted_tail",
         "initialize_refuses_missing_or_empty_committed_ledgers",
         "initialize_fails_closed_when_committed_ledger_read_fails_after_stat",
-        "init_recovers_nonempty_ledger_without_boundary",
+        "init_restores_valid_single_init_boundary_without_truncating",
+        "init_rejects_multirecord_ledger_when_boundary_is_lost",
+        "init_rejects_a_symlink_ledger_without_truncating_its_target",
         "recovers_an_empty_stale_store_lock_after_a_process_interruption",
+        "stale_lock_with_a_reused_live_pid_can_be_reclaimed",
         "two_processes_cannot_both_acquire_stale_lock",
         "managed_binding_guards_legacy_writers_even_when_coordinator_is_offline",
         "coordinator_persists_accepted_commands_before_disconnect_and_control_plane_stays_responsive",
@@ -82,7 +85,7 @@
         "cancel_without_finalize_releases_only_own_binding",
         "different_task_can_claim_during_active_run",
         "lock_owner_publication_is_complete_and_rejects_nonregular_inputs",
-        "interrupted_stale_lock_recovery_fails_closed_and_preserves_legacy_lock"
+        "interrupted_stale_lock_recovery_is_adopted_without_manual_cleanup"
       ]
     },
     {
