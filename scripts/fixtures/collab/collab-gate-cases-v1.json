@@ -45,6 +45,7 @@
       "label": "P2 coordinator",
       "cases": [
         "single_writer_per_root_uses_private_socket_and_survives_aliases",
+        "coordinator_waits_for_a_live_owner_to_publish_the_endpoint",
         "retry_returns_original_receipt_after_durable_boundary",
         "rejects_truncated_committed_history_and_ignores_only_uncommitted_tail",
         "initialize_refuses_missing_or_empty_committed_ledgers",
