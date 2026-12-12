@@ -2421,6 +2421,16 @@ export class CollabScheduler {
     await this.#reconcileOrphanedTurns(runId);
     const maxTurns = Math.max(1, this.limits.maxTurns);
     const maxConcurrent = Math.max(1, this.limits.maxConcurrent);
+    const cancellationHit = (state) => (
+      cancellationCommitted(state)
+      || cancellationRequested(state)
+      || (state.run.turns || []).some((turn) => (
+        cancellationCommitted(state, turn) || cancellationRequested(state, turn)
+      ))
+      || (state.run.nodes || []).some((node) => (
+        cancellationCommitted(state, null, node) || cancellationRequested(state, null, node)
+      ))
+    );
     for (let iteration = 0; iteration < maxTurns + 2; iteration += 1) {
       await this.#applyInitiatorAction(runId);
       const recovered = await this.store.recover(runId);
@@ -2538,7 +2548,8 @@ export class CollabScheduler {
               now: this.now(),
             },
           );
-          await this.store.transact(runId, {}, (state) => {
+          const current = await this.store.transact(runId, {}, (state) => {
+            if (cancellationHit(state)) return { state, events: [] };
             state.run.status = 'blocked';
             state.run.blocked = clone(blocked);
             ensureSchedulerState(state.run).blocked = clone(blocked);
@@ -2547,6 +2558,7 @@ export class CollabScheduler {
               events: [{ type: 'run_blocked', code: blocked.code }],
             };
           });
+          if (cancellationHit(current)) return clone(current.run);
           return blockedResult(blocked);
         }
         if (waiting.length) {
@@ -2570,7 +2582,8 @@ export class CollabScheduler {
                 now: this.now(),
               },
             );
-            await this.store.transact(runId, {}, (state) => {
+            const current = await this.store.transact(runId, {}, (state) => {
+              if (cancellationHit(state)) return { state, events: [] };
               state.run.status = 'blocked';
               state.run.blocked = clone(blocked);
               ensureSchedulerState(state.run).blocked = clone(blocked);
@@ -2579,9 +2592,11 @@ export class CollabScheduler {
                 events: [{ type: 'run_blocked', code: blocked.code }],
               };
             });
+            if (cancellationHit(current)) return clone(current.run);
             return blockedResult(blocked);
           }
           const waitingState = await this.store.transact(runId, {}, (state) => {
+            if (cancellationHit(state)) return { state, events: [] };
             state.run.status = 'waiting';
             state.run.blocked = null;
             ensureSchedulerState(state.run).blocked = null;
@@ -2606,7 +2621,8 @@ export class CollabScheduler {
             now: this.now(),
           },
         );
-        await this.store.transact(runId, {}, (state) => {
+        const current = await this.store.transact(runId, {}, (state) => {
+          if (cancellationHit(state)) return { state, events: [] };
           state.run.status = 'blocked';
           state.run.blocked = clone(blocked);
           ensureSchedulerState(state.run).blocked = clone(blocked);
@@ -2615,6 +2631,7 @@ export class CollabScheduler {
             events: [{ type: 'run_blocked', code: blocked.code }],
           };
         });
+        if (cancellationHit(current)) return clone(current.run);
         return blockedResult(blocked);
       }
 
@@ -2649,7 +2666,8 @@ export class CollabScheduler {
         now: this.now(),
       },
     );
-    await this.store.transact(runId, {}, (state) => {
+    const current = await this.store.transact(runId, {}, (state) => {
+      if (cancellationHit(state)) return { state, events: [] };
       state.run.status = 'blocked';
       state.run.blocked = clone(blocked);
       ensureSchedulerState(state.run).blocked = clone(blocked);
@@ -2658,6 +2676,7 @@ export class CollabScheduler {
         events: [{ type: 'run_blocked', code: blocked.code }],
       };
     });
+    if (cancellationHit(current)) return clone(current.run);
     return blockedResult(blocked);
   }
 
