@@ -30,7 +30,10 @@ import {
 } from '../src/engines/collab/execution-fence.mjs';
 import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
 import { CollabScheduler } from '../src/engines/collab/scheduler.mjs';
+import { createClaudePermissionHostAdapter } from '../src/engines/collab/adapters/claude-permission-host.mjs';
+import { executionPolicyForProfile } from '../src/engines/collab/permissions.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
+import { createFakeClaudeOfficialHost } from './fixtures/collab/fake-claude-official-host.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
 
 const execFile = promisify(execFileCallback);
@@ -110,7 +113,7 @@ const planRequest = (root, runId, participant) => ({
     grantVersion: 1,
     dependsOn: [],
     inputRefs: [],
-    writeScope: ['src/**'],
+    writeScope: [...participant.writeScope],
   }],
   requestId: `${runId}-plan`,
 });
@@ -127,6 +130,7 @@ const setupRuntimeHarness = async ({
   task = null,
   now = () => Date.now(),
   runtimeFactory = null,
+  participant = workerParticipant,
 }) => {
   const fixture = await makeRuntimeRoot();
   let executionRoot = fixture.root;
@@ -161,7 +165,7 @@ const setupRuntimeHarness = async ({
     executionRoot = await realpath(executionRoot);
     executionBranch = `relay/${task}`;
   }
-  const constraints = constraintsFor(workerParticipant, mode);
+  const constraints = constraintsFor(participant, mode);
   const startGrant = withStartGrant
     ? {
         userId: 'user-1',
@@ -254,7 +258,7 @@ const setupRuntimeHarness = async ({
   const planned = await scheduler.plan(planRequest(
     fixture.root,
     runId,
-    workerParticipant,
+    participant,
   ));
   if (planShouldComplete) {
     assert.equal(planned.status, 'completed', JSON.stringify(planned));
@@ -3366,6 +3370,228 @@ test('second_permission_continuation_creates_a_new_pending_approval', async () =
   } finally {
     await harness.cleanup();
   }
+});
+
+test('claude_runtime_denies_consecutive_permissions_with_fresh_same_turn_events', async (t) => {
+  const runId = 'run-runtime-claude-consecutive-permissions';
+  assert.equal(executionPolicyForProfile('claude-code-permission-host').available, false);
+  const fake = await createFakeClaudeOfficialHost(t, 'two-reads');
+  const participant = {
+    ...workerParticipant,
+    adapterId: 'claude-code-permission-host',
+    writeScope: ['**'],
+  };
+  const adapter = createClaudePermissionHostAdapter({
+    binary: fake.binary,
+    profile: {
+      status: 'ready',
+      verified: true,
+      version: '2.1.325',
+      evidenceRef: 'fixture:claude-code:2.1.325:permission-host',
+      models: ['fixture-model'],
+      allowedTools: ['Read'],
+    },
+    env: { RELAY_FAKE_CLAUDE_SCENARIO: fake.scenario },
+    permissionTtlMs: 5000,
+    terminationGraceMs: 250,
+  });
+  const probed = await adapter.probe({ workspaceRoot: process.cwd() });
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    participant,
+    adapters: { [participant.participantId]: adapter },
+    runCommand: async () => assert.fail('the synthetic adapter must not run'),
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const firstPending = await harness.scheduler.status(runId);
+    const firstTurn = firstPending.run.turns[0];
+    assert.ok(firstTurn, JSON.stringify(firstPending.run));
+    assert.equal(firstTurn.status, 'permission_required', JSON.stringify(firstTurn));
+    const turnId = firstTurn.turnId;
+    const firstApproval = Object.values(firstPending.run.pendingApprovals || {})[0];
+    assert.ok(firstApproval, JSON.stringify(firstPending.run.pendingApprovals));
+    assert.ok(Array.isArray(firstTurn.permissionRequests), JSON.stringify(firstTurn));
+    const firstRequest = firstTurn.permissionRequests[0];
+    assert.ok(firstRequest, JSON.stringify(firstTurn.permissionRequests));
+    assert.equal(firstRequest.turnId, turnId);
+
+    const firstDecision = {
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: firstApproval.approvalId,
+      decision: 'deny',
+      requestId: 'authorize-claude-first-permission',
+    };
+    const continued = await harness.scheduler.authorize(firstDecision, { identity: user });
+    assert.equal(continued.status, 'completed', JSON.stringify(continued));
+    assert.equal(continued.details.permissionRequired, true);
+
+    const secondPending = await harness.scheduler.status(runId);
+    const pendingApprovals = Object.values(secondPending.run.pendingApprovals || {})
+      .filter((approval) => approval.status === 'pending');
+    assert.equal(pendingApprovals.length, 1, JSON.stringify(secondPending.run.pendingApprovals));
+    const secondApproval = pendingApprovals[0];
+    const secondRequest = secondPending.run.turns[0].permissionRequests.at(-1);
+    assert.notEqual(secondRequest.permissionRequestId, firstRequest.permissionRequestId);
+    assert.notEqual(secondRequest.officialRequestId, firstRequest.officialRequestId);
+    assert.equal(secondRequest.turnId, turnId);
+    const liveSecond = harness.scheduler.runtime.pendingPermissions.get(
+      `${runId}\0${secondRequest.officialRequestId}`,
+    );
+    assert.equal(liveSecond.event.type, 'permission_request');
+    assert.equal(liveSecond.event.turnId, turnId);
+    assert.deepEqual(liveSecond.event.data, secondRequest);
+
+    const completed = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: secondApproval.approvalId,
+      decision: 'deny',
+      requestId: 'authorize-claude-second-permission',
+    }, { identity: user });
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+
+    const final = await harness.scheduler.status(runId);
+    assert.equal(final.run.results.length, 0);
+    assert.equal(final.run.turns[0].status, 'denied');
+    assert.equal(final.run.nodes[0].status, 'failed');
+    assert.deepEqual(
+      final.run.turns[0].permissionEvidence.result.summary.calls
+        .map((call) => JSON.parse(call.content[0].text).behavior),
+      ['deny', 'deny'],
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('permission_continuation_rejects_duplicate_and_stale_next_requests', async () => {
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  const runCase = async (label, nextEvidence) => {
+    const runId = `run-runtime-permission-next-${label}`;
+    const expiresAt = Date.now() + 30_000;
+    let currentTurnId = null;
+    const base = createSyntheticAdapter({
+      runCommand: async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl([
+          { type: 'session.started', session_id: `official-session-next-${label}` },
+          {
+            type: 'permission.request',
+            request_id: `official-request-current-${label}`,
+            action: { kind: 'file_read', path: `src/current-${label}.txt` },
+            expiresAt,
+          },
+        ]),
+        stderr: '',
+      }),
+    });
+    const adapter = {
+      ...base,
+      async respondPermission() {
+        return nextEvidence({
+          runId,
+          turnId: currentTurnId,
+          nodeId: 'node-a',
+          expiresAt,
+        });
+      },
+    };
+    const harness = await setupRuntimeHarness({
+      runId,
+      withStartGrant: true,
+      adapters: { [workerParticipant.participantId]: adapter },
+      runCommand: async () => assert.fail('the synthetic adapter must not run twice'),
+    });
+    try {
+      await harness.scheduler.run(runId);
+      const pending = await harness.scheduler.status(runId);
+      currentTurnId = pending.run.turns[0].turnId;
+      const approval = Object.values(pending.run.pendingApprovals || {})[0];
+      assert.ok(approval);
+      const receipt = await harness.scheduler.authorize({
+        root: harness.root,
+        action: 'authorize',
+        runId,
+        approvalId: approval.approvalId,
+        decision: 'allow',
+        requestId: `authorize-next-${label}`,
+      }, { identity: user });
+      assert.equal(receipt.status, 'effect_unknown', `${label}: ${JSON.stringify(receipt)}`);
+      assert.equal(receipt.code, 'effect_unknown');
+
+      const after = await harness.scheduler.status(runId);
+      assert.equal(after.run.turns[0].status, 'effect_unknown');
+      assert.equal(after.run.results.length, 0);
+      assert.equal(
+        Object.values(after.run.pendingApprovals || {}).some(
+          (item) => item.officialRequestId === `official-request-next-${label}`,
+        ),
+        false,
+      );
+    } finally {
+      await harness.cleanup();
+    }
+  };
+  const nextRequest = ({
+    runId,
+    turnId,
+    nodeId,
+    expiresAt,
+    requestId,
+  }) => {
+    const request = {
+      officialRequestId: requestId,
+      runId,
+      participantId: workerParticipant.participantId,
+      nodeId,
+      turnId,
+      action: { kind: 'file_read', path: `src/${requestId}.txt` },
+      expiresAt,
+    };
+    const event = {
+      type: 'permission_request',
+      turnId,
+      data: request,
+    };
+    return { request, event };
+  };
+
+  await runCase('duplicate', (binding) => {
+    const next = nextRequest({
+      ...binding,
+      requestId: 'official-request-next-duplicate',
+    });
+    return {
+      ok: true,
+      status: 'permission_required',
+      permissionRequests: [next.request, next.request],
+      events: [next.event, next.event],
+      turn: { turnId: binding.turnId },
+    };
+  });
+  await runCase('stale', (binding) => {
+    const staleTurnId = 'turn-stale-from-another-request';
+    const next = nextRequest({
+      ...binding,
+      turnId: staleTurnId,
+      requestId: 'official-request-next-stale',
+    });
+    return {
+      ok: true,
+      status: 'permission_required',
+      permissionRequests: [next.request],
+      events: [next.event],
+      turn: { turnId: staleTurnId },
+    };
+  });
 });
 
 const assertSiblingTerminalConflict = async () => {

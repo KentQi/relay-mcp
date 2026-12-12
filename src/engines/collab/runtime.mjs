@@ -240,6 +240,103 @@ const permissionContinuationEvidence = (receipt, {
   });
 };
 
+const permissionBindingMatches = (value, expected) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  for (const [key, aliases] of Object.entries({
+    runId: ['runId', 'run_id'],
+    nodeId: ['nodeId', 'node_id'],
+    turnId: ['turnId', 'turn_id'],
+    participantId: ['participantId', 'participant_id'],
+    adapterId: ['adapterId', 'adapter_id'],
+  })) {
+    const present = aliases.find((alias) => own(value, alias));
+    if (present && value[present] !== expected[key]) return false;
+  }
+  return true;
+};
+
+const nextPermissionRequestsFromEvidence = (receipt, expected) => {
+  const listed = Array.isArray(receipt?.permissionRequests)
+    ? receipt.permissionRequests
+    : [];
+  const events = (Array.isArray(receipt?.events) ? receipt.events : [])
+    .filter((event) => event?.type === 'permission_request');
+  if (listed.length === 0 || listed.length !== events.length) {
+    return failure(
+      'effect_unknown',
+      'effect_unknown',
+      'next permission requests require one-to-one same-turn event evidence',
+    );
+  }
+  if (
+    receipt?.turn?.turnId !== undefined
+    && receipt.turn.turnId !== expected.turnId
+  ) {
+    return failure(
+      'effect_unknown',
+      'effect_unknown',
+      'permission continuation turn belongs to another turn',
+    );
+  }
+
+  const requests = [];
+  const seenIds = new Set();
+  const seenEvents = new Set();
+  for (const rawRequest of listed) {
+    const request = rawRequest?.officialRequestId ? rawRequest : rawRequest?.data;
+    const officialRequestId = request?.officialRequestId;
+    if (
+      !officialRequestId
+      || !request.action
+      || seenIds.has(officialRequestId)
+    ) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'next permission request must have a fresh unique ID and normalized action',
+      );
+    }
+    const matches = events.filter(
+      (event) => event.data?.officialRequestId === officialRequestId,
+    );
+    if (matches.length !== 1) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'next permission request must have unique same-turn event evidence',
+      );
+    }
+    const event = matches[0];
+    if (
+      event.turnId !== expected.turnId
+      || !permissionBindingMatches(event, expected)
+      || !permissionBindingMatches(event.data, expected)
+      || !permissionBindingMatches(request, expected)
+      || event.data?.action?.kind === undefined
+      || collabConstraintsDigest(event.data) !== collabConstraintsDigest(request)
+      || collabConstraintsDigest(event.data.action)
+        !== collabConstraintsDigest(request.action)
+    ) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'permission continuation evidence is not bound to the current turn',
+      );
+    }
+    seenIds.add(officialRequestId);
+    seenEvents.add(event);
+    requests.push({ event, request });
+  }
+  if (seenEvents.size !== events.length) {
+    return failure(
+      'effect_unknown',
+      'effect_unknown',
+      'permission continuation contains unclaimed or duplicate event evidence',
+    );
+  }
+  return success('validated', { requests });
+};
+
 export class CollabRuntime {
   constructor({
     controlRoot = null,
@@ -1103,28 +1200,26 @@ export class CollabRuntime {
       return normalizedFailure(responded, 'respondPermission');
     }
     if (responded.status === 'permission_required') {
+      const validatedNext = nextPermissionRequestsFromEvidence(responded, {
+        runId: pendingApproval.runId,
+        nodeId: pendingApproval.nodeId,
+        turnId: pendingApproval.turnId,
+        participantId: pendingApproval.participantId,
+        adapterId: pendingApproval.adapterId,
+      });
+      if (!validatedNext.ok) return validatedNext;
       const nextRequests = new Map();
-      for (const rawRequest of responded.permissionRequests || []) {
-        const request = rawRequest?.officialRequestId ? rawRequest : rawRequest?.data;
+      for (const { event, request } of validatedNext.requests) {
         const officialRequestId = request?.officialRequestId;
         const key = `${run.runId}\0${officialRequestId}`;
-        const event = (responded.events || []).find(
-          (item) => item.type === 'permission_request'
-            && item.data?.officialRequestId === officialRequestId,
-        );
         if (
-          typeof officialRequestId !== 'string'
-          || !officialRequestId
-          || !request.action
-          || !event?.data?.action
-          || collabConstraintsDigest(event.data.action) !== collabConstraintsDigest(request.action)
-          || nextRequests.has(key)
+          nextRequests.has(key)
           || this.pendingPermissions.has(key)
         ) {
           return failure(
             'effect_unknown',
             'effect_unknown',
-            'next permission request must have a fresh ID and matching continuation evidence',
+            'next permission request must have a fresh ID',
           );
         }
         nextRequests.set(key, {

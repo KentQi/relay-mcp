@@ -1544,6 +1544,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         );
       }
 
+      const eventCursor = pending.turn.events.length;
       if (!resolvePermission(pending, {
         status: decision.decision === 'allow' ? 'allowed' : 'denied',
         decision: decision.decision,
@@ -1558,7 +1559,11 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         );
       }
       notifyTurn(pending.turn);
-      return waitForTurnState(pending.session, pending.turn);
+      const continued = await waitForTurnState(pending.session, pending.turn);
+      return {
+        ...continued,
+        events: clone(pending.turn.events.slice(eventCursor)),
+      };
     },
 
     async cancelTurn(candidateTurn) {
