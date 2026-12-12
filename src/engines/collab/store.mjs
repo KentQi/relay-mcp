@@ -963,6 +963,48 @@ const readCommittedRun = async (controlRoot, runId, {
   };
 };
 
+const readRepairableInitialization = async (root, runId) => {
+  const ledgerPath = path.join(root, COLLAB_REL, runId, 'ledger.log');
+  const { bytes } = await readStableRunFile(ledgerPath, {
+    label: 'collaboration ledger without its boundary',
+    maxBytes: MAX_REPLAY_BYTES,
+    missingCode: 'run_not_initialized',
+    missingMessage: `collaboration run ${runId} is not initialized`,
+  });
+  if (bytes.length === 0) {
+    fail('committed_history_corrupt', 'collaboration ledger without its boundary is empty');
+  }
+  const lines = bytes.toString('utf8').split('\n');
+  if (lines.length !== 2 || lines[1] !== '') {
+    fail(
+      'committed_history_corrupt',
+      'a ledger without its boundary must contain exactly one complete initialization record',
+    );
+  }
+  let record;
+  try {
+    record = JSON.parse(lines[0]);
+  } catch (error) {
+    fail('committed_history_corrupt', `initialization record is invalid JSON: ${error?.message || String(error)}`);
+  }
+  if (
+    !record
+    || record.version !== RECORD_VERSION
+    || record.runId !== runId
+    || record.seq !== 1
+    || record.kind !== 'run_initialized'
+    || record.prevDigest !== ''
+    || recordDigest(record) !== record.digest
+  ) {
+    fail('committed_history_corrupt', 'initialization record failed its identity or digest check');
+  }
+  const reduced = reduceRecords([record]);
+  return {
+    state: reduced.state,
+    initializationOffset: bytes.length,
+  };
+};
+
 const findDurableRunEvidence = async (root) => {
   const collabDir = path.join(root, COLLAB_REL);
   const entries = await readdir(collabDir, { withFileTypes: true });
@@ -1048,9 +1090,13 @@ const findDurableRunEvidence = async (root) => {
         : null,
     };
     try {
-      const recovered = await readCommittedRun(root, entry.name, {
-        truncateUncommitted: false,
-      });
+      const recovered = ledgerInfo?.isFile()
+        && ledgerInfo.size > 0
+        && !boundaryInfo
+        ? await readRepairableInitialization(root, entry.name)
+        : await readCommittedRun(root, entry.name, {
+            truncateUncommitted: false,
+          });
       evidence.push({
         runId: entry.name,
         ...classifyDurableRunState({
@@ -1059,6 +1105,9 @@ const findDurableRunEvidence = async (root) => {
           root,
           currentRootIdentity,
         }),
+        ...(recovered.initializationOffset
+          ? { initializationOffset: recovered.initializationOffset }
+          : {}),
         ...fileEvidence,
       });
     } catch (error) {

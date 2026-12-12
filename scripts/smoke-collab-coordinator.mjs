@@ -4328,7 +4328,7 @@ test('empty_collab_directory_and_verified_result_runs_keep_legacy_writer_usable'
         task: 'T900',
         operation: 'claim',
       })).allowed,
-      false,
+      true,
     );
     await rm(runDir, { recursive: true, force: true });
     await writeFile(runDir, 'not a run directory', 'utf8');
