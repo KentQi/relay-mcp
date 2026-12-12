@@ -1094,6 +1094,139 @@ test('cancelled_run_cannot_resume_without_a_binding', async () => {
   }
 });
 
+test('cancel_replay_preserves_committed_run_and_boundary', async () => {
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  const fixture = await setupRun({
+    runId: 'run-cancel-replay-state',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    const options = { requestId: 'cancel-replay-state' };
+    const first = await fixture.scheduler.cancel(fixture.runId, options);
+    assert.equal(first.status, 'completed');
+    const before = await fixture.store.recover(fixture.runId);
+
+    const replay = await fixture.scheduler.cancel(fixture.runId, options);
+    const after = await fixture.store.recover(fixture.runId);
+    assert.deepEqual(replay, first);
+    assert.equal(after.state.run.status, 'cancelled');
+    assert.equal(after.state.cancelling, false);
+    assert.deepEqual(after.boundary, before.boundary);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('cancel_replay_repairs_a_legacy_polluted_cancellation', async () => {
+  const fixture = await setupRun({
+    runId: 'run-cancel-recover-polluted',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: createSyntheticAdapter({ adapterId: 'a' }) },
+  });
+  try {
+    const options = { requestId: 'cancel-recover-polluted' };
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, options);
+    assert.equal(cancelled.status, 'completed');
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.cancelling = true;
+      state.run.status = 'cancelling';
+      return { state };
+    });
+    assert.deepEqual(await fixture.scheduler.cancel(fixture.runId, options), cancelled);
+    const repaired = await fixture.store.recover(fixture.runId);
+    assert.equal(repaired.state.cancelled, true);
+    assert.equal(repaired.state.cancelling, false);
+    assert.equal(repaired.state.run.status, 'cancelled');
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('resume_probe_cannot_revive_a_run_cancelled_during_the_probe', async () => {
+  const probeStarted = deferred();
+  const probeReleased = deferred();
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.setStateProbe(async () => {
+    probeStarted.resolve();
+    await probeReleased.promise;
+    return { status: 'terminated', evidence: 'fixture exit' };
+  });
+  const fixture = await setupRun({
+    runId: 'run-resume-racing-cancel',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  let resuming;
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.run.nodes[0].status = 'effect_unknown';
+      state.run.turns = [{
+        turnId: 'old-turn',
+        nodeId: 'n1',
+        nodeRevision: 1,
+        participantId: 'a',
+        status: 'effect_unknown',
+        callRef: 'old-call',
+        attempt: 1,
+      }];
+      return { state };
+    });
+    resuming = fixture.scheduler.resume(fixture.runId, { requestId: 'resume-racing-cancel' });
+    await Promise.race([
+      probeStarted.promise,
+      resuming.then((receipt) => assert.fail(`resume did not probe: ${JSON.stringify(receipt)}`)),
+    ]);
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, { requestId: 'cancel-wins' });
+    assert.equal(cancelled.status, 'completed');
+    const before = await fixture.store.recover(fixture.runId);
+
+    probeReleased.resolve();
+    const resumed = await resuming;
+    const after = await fixture.store.recover(fixture.runId);
+    assert.equal(resumed.status, 'blocked');
+    assert.equal(resumed.blocked.code, 'run_cancelled');
+    assert.equal(after.state.run.status, 'cancelled');
+    assert.equal(after.state.run.turns[0].status, 'cancelled');
+    assert.deepEqual(after.state, before.state);
+    assert.equal(adapter.calls, 0);
+  } finally {
+    probeReleased.resolve();
+    await resuming?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('resume_without_probe_checks_cancellation_inside_its_commit', async () => {
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  const fixture = await setupRun({
+    runId: 'run-resume-before-cancel-commit',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    const transact = fixture.store.transact.bind(fixture.store);
+    fixture.store.transact = async (...args) => {
+      fixture.store.transact = transact;
+      const cancelled = await fixture.scheduler.cancel(fixture.runId, { requestId: 'cancel-before-resume' });
+      assert.equal(cancelled.status, 'completed');
+      return transact(...args);
+    };
+    const resumed = await fixture.scheduler.resume(fixture.runId, { requestId: 'resume-no-probe' });
+    assert.equal(resumed.status, 'blocked');
+    assert.equal(resumed.blocked.code, 'run_cancelled');
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.run.status, 'cancelled');
+    assert.equal(adapter.calls, 0);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('expired_turn_budget_and_stale_late_results_fail_closed', async () => {
   const adapter = createSyntheticAdapter({
     adapterId: 'a',
