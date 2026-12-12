@@ -274,6 +274,108 @@ const pathExists = async (target) => {
   }
 };
 
+// Data-only fixture. Runtime custody may retain this record only when the
+// injected workspace manager returns it directly from the current factory call.
+const portableExecutionFence = ({
+  workspaceRoot,
+  writeScope,
+  userId = null,
+  grantVersion = null,
+}) => {
+  const record = {
+    version: 1,
+    verified: true,
+    backend: 'sandbox-exec',
+    workspaceRoot,
+    writeScope: [...writeScope],
+    userId,
+    grantVersion,
+    denyReadRoots: [],
+    readMode: 'workspace',
+    readPaths: [],
+    network: false,
+    networkPolicy: 'denied',
+  };
+  return {
+    ...record,
+    wrapInvocation({ binary, args }) {
+      return {
+        binary,
+        args: [...args],
+        argv: [binary, ...args],
+      };
+    },
+    toRecord() {
+      return structuredClone(record);
+    },
+  };
+};
+
+const preparePortableExecutionFence = async ({
+  root,
+  runId,
+  writeScope = ['src/**'],
+  userId = 'user-1',
+  grantVersion = 1,
+}) => {
+  const legacyRecord = portableExecutionFence({
+    workspaceRoot: root,
+    writeScope,
+    userId,
+    grantVersion,
+  }).toRecord();
+  let managerCalls = 0;
+  const runtime = new CollabRuntime({
+    worktreeManager: {
+      async createResultWorkspace() {
+        managerCalls += 1;
+        return {
+          ok: true,
+          status: 'ready',
+          workspace: {
+            path: root,
+            executionFence: legacyRecord,
+          },
+        };
+      },
+    },
+  });
+  const prepared = await runtime.prepareWorkspace({
+    run: {
+      runId,
+      controlRoot: root,
+      mode: 'result',
+      userId,
+    },
+    node: {
+      nodeId: 'node-a',
+      writeScope,
+    },
+    participant: {
+      adapterId: 'portable-fixture',
+    },
+    turn: {
+      turnId: `turn-${runId}`,
+    },
+  });
+  return {
+    runtime,
+    legacyRecord,
+    prepared,
+    managerCalls: () => managerCalls,
+    context: {
+      runId,
+      participantId: 'worker-a',
+      role: 'worker',
+      cwd: root,
+      writeScope,
+      userId,
+      grantVersion,
+      executionFence: prepared.executionFence,
+    },
+  };
+};
+
 const successfulEvents = (
   body = { summary: 'adapter-bound result' },
   sessionId = 'official-session-1',
@@ -302,6 +404,234 @@ const permissionEvents = (expiresAt) => [
     expiresAt,
   },
 ];
+
+test('runtime_rejects_unissued_execution_fence_before_adapter_invocation', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  const writeScope = ['src/**'];
+  const executionFence = portableExecutionFence({
+    workspaceRoot: root,
+    writeScope,
+    userId: 'user-1',
+    grantVersion: 1,
+  });
+  let adapterCalls = 0;
+  const adapter = {
+    adapterId: 'portable-fixture',
+    async openSession(context) {
+      adapterCalls += 1;
+      return {
+        adapterId: context.adapterId || 'portable-fixture',
+        participantId: context.participantId,
+        role: context.role,
+        cwd: context.cwd,
+        executionFence: context.executionFence,
+      };
+    },
+  };
+  try {
+    const receipt = await new CollabRuntime().openSession(adapter, {
+      runId: 'run-unissued-fence',
+      participantId: 'worker-a',
+      role: 'worker',
+      cwd: root,
+      writeScope,
+      userId: 'user-1',
+      grantVersion: 1,
+      executionFence,
+    });
+
+    assert.equal(receipt.ok, false, JSON.stringify(receipt));
+    assert.equal(receipt.code, 'session_fence_mismatch');
+    assert.equal(receipt.details?.requirement, 'executionFence');
+    assert.equal(adapterCalls, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_accepts_a_legacy_record_only_from_the_workspace_manager_factory', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  try {
+    const {
+      legacyRecord,
+      prepared,
+      managerCalls,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-legacy-fence',
+    });
+
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    assert.equal(managerCalls(), 1);
+    assert.equal(prepared.executionFence, legacyRecord);
+    assert.equal(typeof prepared.executionFence.wrapInvocation, 'undefined');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_accepts_serialized_and_omitted_adapter_fences_after_context_custody', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  const makeAdapter = (adapterId, includeRecord) => ({
+    adapterId,
+    async openSession(context) {
+      return {
+        adapterId,
+        participantId: context.participantId,
+        role: context.role,
+        cwd: context.cwd,
+        ...(includeRecord
+          ? { executionFence: structuredClone(includeRecord) }
+          : {}),
+      };
+    },
+  });
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-adapter-fence-shapes',
+    });
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+
+    const serialized = await runtime.openSession(
+      makeAdapter('codex', structuredClone(prepared.executionFence)),
+      context,
+    );
+    const omitted = await runtime.openSession(
+      makeAdapter('claude-code-permission-host', null),
+      context,
+    );
+    let replayCalls = 0;
+    const replay = await runtime.openSession({
+      adapterId: 'serialized-replay',
+      async openSession(replayContext) {
+        replayCalls += 1;
+        return {
+          adapterId: replayContext.adapterId || 'serialized-replay',
+          participantId: replayContext.participantId,
+          role: replayContext.role,
+          cwd: replayContext.cwd,
+        };
+      },
+    }, {
+      ...context,
+      executionFence: serialized.session.executionFence,
+    });
+
+    assert.equal(serialized.ok, true, JSON.stringify(serialized));
+    assert.equal(omitted.ok, true, JSON.stringify(omitted));
+    assert.equal(replay.ok, false, JSON.stringify(replay));
+    assert.equal(replay.code, 'session_fence_mismatch');
+    assert.equal(replayCalls, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_validates_context_root_and_write_scope_before_adapter_invocation', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  const otherRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-other-')));
+  let adapterCalls = 0;
+  const adapter = {
+    adapterId: 'portable-fixture',
+    async openSession(context) {
+      adapterCalls += 1;
+      return {
+        adapterId: context.adapterId || 'portable-fixture',
+        participantId: context.participantId,
+        role: context.role,
+        cwd: context.cwd,
+      };
+    },
+  };
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-fence-context-binding',
+    });
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+
+    const wrongRoot = await runtime.openSession(adapter, {
+      ...context,
+      cwd: otherRoot,
+    });
+    const wrongScope = await runtime.openSession(adapter, {
+      ...context,
+      writeScope: ['docs/**'],
+    });
+
+    assert.equal(wrongRoot.ok, false, JSON.stringify(wrongRoot));
+    assert.equal(wrongRoot.code, 'session_fence_mismatch');
+    assert.equal(wrongScope.ok, false, JSON.stringify(wrongScope));
+    assert.equal(wrongScope.code, 'session_fence_mismatch');
+    assert.equal(adapterCalls, 0);
+  } finally {
+    await Promise.all([
+      rm(root, { recursive: true, force: true }),
+      rm(otherRoot, { recursive: true, force: true }),
+    ]);
+  }
+});
+
+test('runtime_resume_rejects_a_persisted_fence_before_adapter_invocation', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  const writeScope = ['src/**'];
+  const persistedFence = portableExecutionFence({
+    workspaceRoot: root,
+    writeScope,
+    userId: 'user-1',
+    grantVersion: 1,
+  }).toRecord();
+  const persistedSession = {
+    adapterId: 'portable-fixture',
+    participantId: 'worker-a',
+    role: 'worker',
+    cwd: root,
+    writeScope,
+    userId: 'user-1',
+    grantVersion: 1,
+    executionFence: persistedFence,
+  };
+  let adapterCalls = 0;
+  const adapter = {
+    adapterId: 'portable-fixture',
+    async resumeSession(session) {
+      adapterCalls += 1;
+      return session;
+    },
+  };
+  try {
+    const receipt = await new CollabRuntime().resumeSession(
+      adapter,
+      persistedSession,
+      {
+        runId: 'run-persisted-fence',
+        participantId: 'worker-a',
+        role: 'worker',
+        cwd: root,
+        writeScope,
+        userId: 'user-1',
+        grantVersion: 1,
+        executionFence: null,
+      },
+    );
+
+    assert.equal(receipt.ok, false, JSON.stringify(receipt));
+    assert.equal(receipt.code, 'session_fence_mismatch');
+    assert.equal(receipt.details?.requirement, 'executionFence');
+    assert.equal(adapterCalls, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test('scheduler_binds_real_p4_receipts_to_a_real_p5_workspace_and_fence', async () => {
   const runId = 'run-runtime-success';

@@ -1,5 +1,10 @@
 import { realpath } from 'node:fs/promises';
 import { collabConstraintsDigest } from './contract.mjs';
+import {
+  isTrustedCollabExecutionFence,
+  validateCollabExecutionFenceHandle,
+  validateCollabExecutionFenceObservation,
+} from './execution-fence.mjs';
 import { createApprovalStore } from './permissions.mjs';
 
 const clone = (value) => structuredClone(value);
@@ -253,6 +258,7 @@ export class CollabRuntime {
     this.pendingPermissions = new Map();
     this.liveSessions = new Map();
     this.liveTurns = new Map();
+    this.factoryFences = new WeakSet();
     this.trustedStates = new Map();
     this.now = now;
   }
@@ -416,7 +422,8 @@ export class CollabRuntime {
     if (
       !workspace
       || typeof workspace.path !== 'string'
-      || workspace.executionFence?.verified !== true
+      || !workspace.executionFence
+      || typeof workspace.executionFence !== 'object'
     ) {
       return failure(
         'runtime_state_corrupt',
@@ -424,13 +431,39 @@ export class CollabRuntime {
         'P5 workspace did not return a path and verified execution fence',
       );
     }
+    const executionFence = workspace.executionFence;
+    // Only the injected workspace manager reaches this branch. Persisted
+    // sessions and adapter output are checked later as observations.
+    const managerIssued = true;
+    const expectedWriteScope = run.mode === 'worktree'
+      ? node.writeScope || []
+      : (
+          workspace.writeScope
+          ?? workspace.executionFence.writeScope
+          ?? executionFence?.writeScope
+          ?? []
+        );
+    const fenceCheck = await validateCollabExecutionFenceHandle(
+      executionFence,
+      {
+        workspaceRoot: workspace.path,
+        writeScope: expectedWriteScope,
+        userId: common.userId,
+        grantVersion: common.grantVersion,
+        factoryVerified: managerIssued,
+      },
+    );
+    if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'prepareWorkspace');
+    if (!isTrustedCollabExecutionFence(executionFence)) {
+      this.factoryFences.add(executionFence);
+    }
     const materialized = workspace.materializedInputs;
     if (requestedArtifacts.length > 0 && (!materialized?.root || !materialized.manifestPath)) {
       return failure('paused', 'workspace_unavailable', 'accepted artifact input manifest is unavailable');
     }
     return success('ready', {
       workspace,
-      executionFence: workspace.executionFence,
+      executionFence,
       reused: prepared.reused === true,
       turnId: turn.turnId,
       ...(requestedArtifacts.length > 0 ? {
@@ -517,21 +550,26 @@ export class CollabRuntime {
         return failure('invalid_request', 'session_cwd_mismatch', 'session cwd does not match the P5 workspace');
       }
     }
-    if (
-      executionFence
-      && (
-        session.executionFence?.verified !== true
-        || session.executionFence.backend !== executionFence.backend
-        || session.executionFence.workspaceRoot !== executionFence.workspaceRoot
-        || collabConstraintsDigest(session.executionFence.writeScope)
-          !== collabConstraintsDigest(executionFence.writeScope)
-      )
-    ) {
-      return failure(
-        'invalid_request',
-        'session_fence_mismatch',
-        'session execution fence does not match the P5 workspace',
+    if (session.executionFence != null) {
+      if (!executionFence) {
+        return failure(
+          'invalid_request',
+          'session_fence_mismatch',
+          'adapter returned an execution fence without a live context handle',
+          { requirement: 'executionFence' },
+        );
+      }
+      const fenceCheck = await validateCollabExecutionFenceObservation(
+        session.executionFence,
+        {
+          expected: executionFence,
+          workspaceRoot: workspace?.path || executionFence.workspaceRoot,
+          writeScope: executionFence.writeScope,
+          userId: executionFence.userId,
+          grantVersion: executionFence.grantVersion,
+        },
       );
+      if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'openSession');
     }
     return success('bound', { session });
   }
@@ -539,6 +577,19 @@ export class CollabRuntime {
   async openSession(adapter, context) {
     if (typeof adapter?.openSession !== 'function') {
       return failure('capability_unavailable', 'capability_unavailable', 'adapter does not implement openSession');
+    }
+    if (context.executionFence) {
+      const fenceCheck = await validateCollabExecutionFenceHandle(
+        context.executionFence,
+        {
+          workspaceRoot: context.cwd,
+          writeScope: context.writeScope,
+          userId: context.userId,
+          grantVersion: context.grantVersion,
+          factoryVerified: this.factoryFences.has(context.executionFence),
+        },
+      );
+      if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'openSession');
     }
     try {
       const receipt = await adapter.openSession(context);
@@ -580,9 +631,22 @@ export class CollabRuntime {
 
   async resumeSession(adapter, sessionRecord, context) {
     if (!sessionRecord) return failure('not_found', 'session_missing', 'managed session is missing');
+    if (sessionRecord.executionFence || context.executionFence) {
+      const fenceCheck = await validateCollabExecutionFenceHandle(
+        context.executionFence,
+        {
+          workspaceRoot: context.cwd,
+          writeScope: context.writeScope,
+          userId: context.userId,
+          grantVersion: context.grantVersion,
+          factoryVerified: this.factoryFences.has(context.executionFence),
+        },
+      );
+      if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'resumeSession');
+    }
     const session = {
       ...clone(sessionRecord),
-      executionFence: context.executionFence || sessionRecord.executionFence || null,
+      executionFence: context.executionFence || null,
     };
     if (typeof adapter?.resumeSession !== 'function') {
       return success('native', { session, mode: 'resume-handle' });

@@ -3,7 +3,10 @@ import { existsSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { normalizeCollabRequest } from './contract.mjs';
+import {
+  collabConstraintsDigest,
+  normalizeCollabRequest,
+} from './contract.mjs';
 
 const execFileAsync = promisify(execFile);
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
@@ -25,6 +28,151 @@ const success = (status, details = {}) => ({
   status,
   ...details,
 });
+
+const sessionFenceMismatch = (message, details = null) =>
+  failure(
+    'invalid_request',
+    'session_fence_mismatch',
+    message,
+    {
+      requirement: 'executionFence',
+      ...(details || {}),
+    },
+  );
+
+export const validateCollabExecutionFenceHandle = async (
+  value,
+  {
+    workspaceRoot = null,
+    writeScope = null,
+    userId,
+    grantVersion,
+    factoryVerified = false,
+  } = {},
+) => {
+  const brandedFence = isTrustedCollabExecutionFence(value);
+  const executable = typeof value?.wrapInvocation === 'function';
+  if (
+    (!brandedFence && factoryVerified !== true)
+    || !value
+    || typeof value !== 'object'
+    || value.verified !== true
+    || value.backend !== 'sandbox-exec'
+    || value.network !== false
+    || value.networkPolicy !== 'denied'
+    || typeof value.workspaceRoot !== 'string'
+    || !Array.isArray(value.writeScope)
+    || (brandedFence && !executable)
+  ) {
+    return sessionFenceMismatch('a live trusted execution fence is required');
+  }
+  const expectedScope = writeScope ?? value.writeScope;
+  if (
+    !Array.isArray(expectedScope)
+    || collabConstraintsDigest(value.writeScope)
+      !== collabConstraintsDigest(expectedScope)
+  ) {
+    return sessionFenceMismatch('execution fence writeScope changed');
+  }
+  const expectedRoot = workspaceRoot ?? value.workspaceRoot;
+  const [liveRoot, requestedRoot] = await Promise.all([
+    realpath(value.workspaceRoot).catch(() => null),
+    realpath(expectedRoot).catch(() => null),
+  ]);
+  if (!liveRoot || !requestedRoot || liveRoot !== requestedRoot) {
+    return sessionFenceMismatch('execution fence workspace identity changed');
+  }
+  if (userId !== undefined && value.userId !== userId) {
+    return sessionFenceMismatch('execution fence user changed', {
+      expected: userId,
+      actual: value.userId,
+    });
+  }
+  if (grantVersion !== undefined && value.grantVersion !== grantVersion) {
+    return sessionFenceMismatch('execution fence grant version changed', {
+      expected: grantVersion,
+      actual: value.grantVersion,
+    });
+  }
+  return success('verified', {
+    requirement: 'executionFence',
+    live: brandedFence,
+    executable,
+    factoryIssued: !brandedFence,
+    workspaceRoot: liveRoot,
+    scopeDigest: collabConstraintsDigest(value.writeScope),
+  });
+};
+
+export const validateCollabExecutionFenceObservation = async (
+  value,
+  {
+    expected = null,
+    workspaceRoot = null,
+    writeScope = null,
+    userId,
+    grantVersion,
+  } = {},
+) => {
+  if (value == null) {
+    return success('omitted', {
+      requirement: 'executionFence',
+      live: false,
+      executable: false,
+    });
+  }
+  if (
+    typeof value !== 'object'
+    || Array.isArray(value)
+    || value.verified !== true
+    || typeof value.backend !== 'string'
+    || value.backend !== expected?.backend
+    || value.network !== false
+    || value.networkPolicy !== 'denied'
+    || typeof value.workspaceRoot !== 'string'
+    || !Array.isArray(value.writeScope)
+  ) {
+    return sessionFenceMismatch('session execution fence does not match the P5 workspace');
+  }
+  const expectedScope = writeScope ?? expected?.writeScope ?? value.writeScope;
+  if (
+    !Array.isArray(expectedScope)
+    || collabConstraintsDigest(value.writeScope)
+      !== collabConstraintsDigest(expectedScope)
+  ) {
+    return sessionFenceMismatch('session execution fence writeScope changed');
+  }
+  const expectedRoot = (
+    workspaceRoot
+    ?? expected?.workspaceRoot
+    ?? value.workspaceRoot
+  );
+  const [liveRoot, requestedRoot] = await Promise.all([
+    realpath(value.workspaceRoot).catch(() => null),
+    realpath(expectedRoot).catch(() => null),
+  ]);
+  if (!liveRoot || !requestedRoot || liveRoot !== requestedRoot) {
+    return sessionFenceMismatch('session execution fence workspace identity changed');
+  }
+  const expectedUser = userId ?? expected?.userId;
+  if (expectedUser !== undefined && value.userId !== expectedUser) {
+    return sessionFenceMismatch('session execution fence user changed');
+  }
+  const expectedGrantVersion = grantVersion ?? expected?.grantVersion;
+  if (
+    expectedGrantVersion !== undefined
+    && value.grantVersion !== expectedGrantVersion
+  ) {
+    return sessionFenceMismatch('session execution fence grant version changed');
+  }
+  return success('observed', {
+    requirement: 'executionFence',
+    live: false,
+    executable: false,
+    workspaceRoot: liveRoot,
+    scopeDigest: collabConstraintsDigest(value.writeScope),
+  });
+};
 
 const sbplString = (value) =>
   `"${String(value).replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
