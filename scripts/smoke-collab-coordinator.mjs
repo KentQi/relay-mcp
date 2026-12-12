@@ -17,6 +17,7 @@ import {
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import {
   createSyntheticAdapter,
@@ -36,6 +37,20 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const execFile = promisify(execFileCallback);
 
 const load = async (specifier) => import(`${specifier}?test=${Date.now()}-${Math.random()}`);
+
+const waitForPath = async (target, { timeoutMs = 10_000 } = {}) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      await stat(target);
+      return;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    await sleep(10);
+  }
+  assert.fail(`timed out waiting for ${target}`);
+};
 
 const makeRoot = async (prefix = 'relay-collab-p2-') => {
   const root = await mkdtemp(path.join(os.tmpdir(), prefix));
@@ -687,6 +702,39 @@ test('initialize_fails_closed_when_committed_ledger_read_fails_after_stat', asyn
   }
 });
 
+test('init_recovers_nonempty_ledger_without_boundary', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-init-boundary-crash';
+    const state = {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      marker: 'retry-after-crash',
+    };
+
+    await store.initializeRun(runId, state);
+    const runDir = await store.runDir(runId);
+    const ledger = path.join(runDir, 'ledger.log');
+    const boundary = path.join(runDir, 'boundary.json');
+    assert.ok((await stat(ledger)).size > 0);
+
+    // The first ledger record is durable here, but the boundary never arrived.
+    await rm(boundary);
+    await store.initializeRun(runId, state);
+
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.marker, state.marker);
+    assert.equal((await store.readBoundary(runId)).offset, (await stat(ledger)).size);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('recovers_an_empty_stale_store_lock_after_a_process_interruption', async () => {
   const root = await makeRoot();
   try {
@@ -714,6 +762,224 @@ test('recovers_an_empty_stale_store_lock_after_a_process_interruption', async ()
     assert.equal(updated.value, 1);
     await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('two_processes_cannot_both_acquire_stale_lock', async () => {
+  const root = await makeRoot();
+  const children = [];
+  try {
+    const { CollabStore, CollabStoreError } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-stale-lock-race';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      raceWriters: [],
+    });
+
+    const exited = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const stalePid = exited.pid;
+    await new Promise((resolve, reject) => {
+      exited.once('error', reject);
+      exited.once('close', resolve);
+    });
+
+    const raceDir = path.join(root, '.relay', 'stale-lock-race-fixture');
+    await mkdir(raceDir, { recursive: true });
+    const lockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+    const hookPath = path.join(raceDir, 'pause-after-stale-check.cjs');
+    const observedPath = path.join(raceDir, 'a-observed-stale');
+    const reclaimReleasePath = path.join(raceDir, 'release-a-reclaim');
+    const paths = {
+      aHolding: path.join(raceDir, 'a-holding'),
+      bHolding: path.join(raceDir, 'b-holding'),
+      aRelease: path.join(raceDir, 'release-a-update'),
+      bRelease: path.join(raceDir, 'release-b-update'),
+      aDone: path.join(raceDir, 'a-done'),
+      bDone: path.join(raceDir, 'b-done'),
+      aError: path.join(raceDir, 'a-error.json'),
+      bError: path.join(raceDir, 'b-error.json'),
+    };
+
+    await writeFile(
+      lockPath,
+      `${JSON.stringify({
+        pid: stalePid,
+        acquiredAt: '2026-12-10T00:00:00.000Z',
+        runId,
+      })}\n`,
+      { mode: 0o600 },
+    );
+    await writeFile(
+      hookPath,
+      [
+        "const fs = require('node:fs');",
+        'if (process.env.RELAY_RACE_PAUSE === "1") {',
+        '  const originalKill = process.kill;',
+        '  const stalePid = Number(process.env.RELAY_RACE_STALE_PID);',
+        '  let paused = false;',
+        '  process.kill = function patchedKill(pid, signal) {',
+        '    try {',
+        '      return originalKill.call(process, pid, signal);',
+        '    } catch (error) {',
+        '      if (!paused && error?.code === "ESRCH" && Number(pid) === stalePid && (signal === 0 || signal === "0")) {',
+        '        paused = true;',
+        '        fs.writeFileSync(process.env.RELAY_RACE_OBSERVED, `${process.pid}\\n`);',
+        '        const waiting = new Int32Array(new SharedArrayBuffer(4));',
+        '        while (!fs.existsSync(process.env.RELAY_RACE_RECLAIM_RELEASE)) {',
+        '          Atomics.wait(waiting, 0, 0, 10);',
+        '        }',
+        '      }',
+        '      throw error;',
+        '    }',
+        '  };',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const childSource = `
+      const { access, writeFile } = await import('node:fs/promises');
+      const { CollabStore } = await import(process.env.RELAY_RACE_STORE_URL);
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const exists = (target) => access(target).then(() => true, () => false);
+      const role = process.env.RELAY_RACE_ROLE;
+      const holdingPath = process.env.RELAY_RACE_HOLDING;
+      const releasePath = process.env.RELAY_RACE_UPDATE_RELEASE;
+      try {
+        const store = new CollabStore({ controlRoot: process.env.RELAY_RACE_ROOT });
+        await store.transact(process.env.RELAY_RACE_RUN_ID, {}, async (state) => {
+          await writeFile(holdingPath, \`\${process.pid}\\n\`, { mode: 0o600 });
+          while (!(await exists(releasePath))) await sleep(10);
+          state.raceWriters = [...(state.raceWriters || []), role];
+          return {
+            state,
+            events: [{ type: 'race_writer_acquired', writer: role }],
+          };
+        });
+        await writeFile(process.env.RELAY_RACE_DONE, \`\${process.pid}\\n\`, { mode: 0o600 });
+      } catch (error) {
+        await writeFile(process.env.RELAY_RACE_ERROR, JSON.stringify({
+          code: error?.code || null,
+          message: error?.message || String(error),
+        }));
+        process.exitCode = 2;
+      }
+    `;
+    const childEnv = (role) => ({
+      RELAY_RACE_ROOT: root,
+      RELAY_RACE_RUN_ID: runId,
+      RELAY_RACE_STORE_URL: pathToFileURL(STORE_MODULE).href,
+      RELAY_RACE_ROLE: role,
+      RELAY_RACE_HOLDING: paths[`${role.toLowerCase()}Holding`],
+      RELAY_RACE_UPDATE_RELEASE: paths[`${role.toLowerCase()}Release`],
+      RELAY_RACE_DONE: paths[`${role.toLowerCase()}Done`],
+      RELAY_RACE_ERROR: paths[`${role.toLowerCase()}Error`],
+    });
+    const childArgs = (role) => [
+      '--require',
+      hookPath,
+      '--input-type=module',
+      '-e',
+      childSource,
+    ];
+
+    const processA = runChild(process.execPath, childArgs('A'), {
+      env: {
+        ...childEnv('A'),
+        RELAY_RACE_PAUSE: '1',
+        RELAY_RACE_STALE_PID: String(stalePid),
+        RELAY_RACE_OBSERVED: observedPath,
+        RELAY_RACE_RECLAIM_RELEASE: reclaimReleasePath,
+      },
+    });
+    children.push(processA);
+    await waitForPath(observedPath);
+
+    const processB = runChild(process.execPath, childArgs('B'), {
+      env: childEnv('B'),
+    });
+    children.push(processB);
+    await waitForPath(paths.bHolding);
+    await writeFile(reclaimReleasePath, 'resume\n', { mode: 0o600 });
+
+    let doubleHeld = false;
+    const raceDeadline = Date.now() + 300;
+    while (Date.now() < raceDeadline) {
+      const [aHolding, bHolding] = await Promise.all([
+        stat(paths.aHolding).then(() => true, () => false),
+        stat(paths.bHolding).then(() => true, () => false),
+      ]);
+      if (aHolding && bHolding) {
+        doubleHeld = true;
+        break;
+      }
+      await sleep(10);
+    }
+
+    await Promise.all([
+      writeFile(paths.aRelease, 'release\n', { mode: 0o600 }),
+      writeFile(paths.bRelease, 'release\n', { mode: 0o600 }),
+    ]);
+    const [resultA, resultB] = await Promise.all([processA, processB]);
+    const readRaceFailure = async (target) => {
+      try {
+        return JSON.parse(await readFile(target, 'utf8'));
+      } catch (error) {
+        if (error?.code === 'ENOENT') return null;
+        throw error;
+      }
+    };
+    const [failureA, failureB] = await Promise.all([
+      readRaceFailure(paths.aError),
+      readRaceFailure(paths.bError),
+    ]);
+
+    let recoveryError = null;
+    let recovered = null;
+    try {
+      recovered = await store.recover(runId, { truncateUncommitted: true });
+    } catch (error) {
+      recoveryError = error;
+    }
+
+    assert.equal(
+      doubleHeld,
+      false,
+      'stale-lock reclaim let two processes hold the same run lock',
+    );
+    assert.equal(
+      recoveryError instanceof CollabStoreError ? recoveryError.code : recoveryError?.message || null,
+      null,
+      `ledger recovery failed after the stale-lock race: ${recoveryError?.message || ''}`,
+    );
+    assert.deepEqual(
+      recovered.state.raceWriters,
+      resultA.code === 0 ? ['B', 'A'] : ['B'],
+      'the two writers were not serialized through the durable ledger',
+    );
+    assert.equal(
+      failureB,
+      null,
+      `the first holder failed: ${JSON.stringify(failureB || resultB)}`,
+    );
+    assert.ok(
+      resultA.code === 0 || failureA?.code === 'run_busy',
+      `the competing writer failed outside the expected run_busy path: ${JSON.stringify(failureA || resultA)}`,
+    );
+  } finally {
+    await Promise.all([
+      writeFile(path.join(root, '.relay', 'stale-lock-race-fixture', 'release-a-reclaim'), '').catch(() => {}),
+      writeFile(path.join(root, '.relay', 'stale-lock-race-fixture', 'release-a-update'), '').catch(() => {}),
+      writeFile(path.join(root, '.relay', 'stale-lock-race-fixture', 'release-b-update'), '').catch(() => {}),
+    ]);
+    await Promise.all(children.map((child) => child.catch(() => {})));
     await rm(root, { recursive: true, force: true });
   }
 });

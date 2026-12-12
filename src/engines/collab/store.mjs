@@ -320,6 +320,25 @@ const reduceRecords = (records) => {
   return { state, events, receipts };
 };
 
+const readRunLockIdentity = async (lockPath) => {
+  const [content, stats] = await Promise.all([
+    readFile(lockPath, 'utf8').catch(() => null),
+    stat(lockPath).catch(() => null),
+  ]);
+  if (content === null || !stats) return null;
+  return {
+    content,
+    dev: stats.dev,
+    ino: stats.ino,
+    mtimeMs: stats.mtimeMs,
+  };
+};
+
+const sameRunLockIdentity = (left, right) => Boolean(left && right)
+  && left.dev === right.dev
+  && left.ino === right.ino
+  && left.content === right.content;
+
 const withRunLock = async (root, runId, callback) => {
   const collabDir = path.join(root, COLLAB_REL);
   const lockDir = path.join(collabDir, '.locks');
@@ -329,41 +348,48 @@ const withRunLock = async (root, runId, callback) => {
   await ensurePrivateDirectory(lockDir, 'collaboration lock directory');
 
   let acquired = false;
+  let ownedToken = null;
   for (let attempt = 0; attempt < 100 && !acquired; attempt += 1) {
     let handle;
     try {
+      const token = randomUUID();
       handle = await open(lockPath, 'wx', PRIVATE_FILE_MODE);
       await handle.writeFile(`${JSON.stringify({
         pid: process.pid,
         acquiredAt: nowIso(),
         runId,
+        token,
       })}\n`, 'utf8');
       await handle.sync();
       await handle.close();
       handle = null;
+      ownedToken = token;
       acquired = true;
     } catch (error) {
       await handle?.close().catch(() => {});
       if (error?.code !== 'EEXIST') throw error;
-      const lockInfo = await readFile(lockPath, 'utf8').catch(() => null);
+      const observed = await readRunLockIdentity(lockPath);
+      if (!observed) continue;
       let ownerPid = null;
-      try { ownerPid = JSON.parse(lockInfo || '{}').pid; } catch { /* corrupt lock stays closed */ }
+      try { ownerPid = JSON.parse(observed.content || '{}').pid; } catch { /* corrupt lock stays closed */ }
+      let stale = false;
       if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0) {
-        const lockStat = await stat(lockPath).catch(() => null);
-        const ageMs = lockStat ? Date.now() - lockStat.mtimeMs : Number.POSITIVE_INFINITY;
-        if (ageMs >= 120_000) {
-          await unlink(lockPath).catch(() => {});
-          continue;
-        }
-      }
-      if (Number.isSafeInteger(ownerPid) && ownerPid > 0) {
+        stale = Date.now() - observed.mtimeMs >= 120_000;
+      } else {
         try {
           process.kill(ownerPid, 0);
         } catch (killError) {
-          if (killError?.code === 'ESRCH') {
-            await unlink(lockPath).catch(() => {});
-            continue;
-          }
+          stale = killError?.code === 'ESRCH';
+        }
+      }
+      if (stale) {
+        // Another writer may have replaced the stale lock while this process
+        // was deciding, so the lock is reclaimed only while it is still the
+        // exact file that was judged stale.
+        const current = await readRunLockIdentity(lockPath);
+        if (sameRunLockIdentity(observed, current)) {
+          await unlink(lockPath).catch(() => {});
+          continue;
         }
       }
       await new Promise((resolve) => setTimeout(resolve, 10 + attempt));
@@ -375,7 +401,14 @@ const withRunLock = async (root, runId, callback) => {
   try {
     return await callback();
   } finally {
-    await unlink(lockPath).catch(() => {});
+    // Release only the lock this process still owns; a reclaimed lock that was
+    // already replaced by a new holder must survive.
+    const current = await readFile(lockPath, 'utf8').catch(() => null);
+    let currentToken = null;
+    try { currentToken = JSON.parse(current || '{}').token ?? null; } catch { /* unreadable lock is not ours */ }
+    if (currentToken === ownedToken) {
+      await unlink(lockPath).catch(() => {});
+    }
   }
 };
 
@@ -1358,6 +1391,21 @@ export class CollabStore {
           fail('committed_history_corrupt', `cannot inspect committed boundary: ${error?.message || String(error)}`);
         },
       );
+      if (ledgerInfo?.size > 0 && !boundaryExists) {
+        // Nothing was ever published without a committed boundary, so the whole
+        // ledger is an uncommitted tail left by a crash between the first
+        // durable record and boundary publication. Truncating it lets the same
+        // runId initialize again instead of failing closed forever.
+        const truncated = await open(ledger, 'w', PRIVATE_FILE_MODE);
+        try {
+          await truncated.sync();
+        } finally {
+          await truncated.close();
+        }
+        await chmod(ledger, PRIVATE_FILE_MODE);
+        await syncDirectory(dir);
+        ledgerInfo = { size: 0 };
+      }
       if (ledgerInfo?.size > 0) {
         try {
           return await this.#recoverUnlocked(id, { truncateUncommitted: false });
