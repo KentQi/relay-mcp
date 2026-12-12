@@ -1,0 +1,635 @@
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  readFileSync,
+  statSync,
+} from 'node:fs';
+import {
+  chmod,
+  mkdir,
+  writeFile,
+} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+export const COLLAB_GATE_SUITES = Object.freeze([
+  Object.freeze({ label: 'P1 contract', path: 'scripts/smoke-collab-contract.mjs' }),
+  Object.freeze({ label: 'P2 coordinator', path: 'scripts/smoke-collab-coordinator.mjs' }),
+  Object.freeze({ label: 'P3 scheduler', path: 'scripts/smoke-collab-scheduler.mjs' }),
+  Object.freeze({ label: 'managed initiator', path: 'scripts/smoke-collab-managed-initiator.mjs' }),
+  Object.freeze({ label: 'P4 adapters', path: 'scripts/smoke-collab-adapters.mjs' }),
+  Object.freeze({ label: 'P5 boundaries', path: 'scripts/smoke-collab-boundaries.mjs' }),
+  Object.freeze({ label: 'P6 finalize', path: 'scripts/smoke-collab-finalize.mjs' }),
+  Object.freeze({ label: 'P7 security', path: 'scripts/smoke-collab-security.mjs' }),
+  Object.freeze({ label: 'P7 aggregator', path: 'scripts/smoke-collab-gate.mjs' }),
+  Object.freeze({ label: 'runtime ABI', path: 'scripts/smoke-collab-runtime.mjs' }),
+  Object.freeze({ label: 'host boundary', path: 'scripts/smoke-collab-host.mjs' }),
+  Object.freeze({ label: 'official Codex App Server', path: 'scripts/smoke-collab-codex-app-server.mjs' }),
+  Object.freeze({ label: 'official Claude permission host', path: 'scripts/smoke-collab-claude-host.mjs' }),
+  Object.freeze({ label: 'official Kimi ACP', path: 'scripts/smoke-collab-kimi-acp.mjs' }),
+  Object.freeze({ label: 'official Kimi ACP stdio', path: 'scripts/smoke-collab-kimi-acp-stdio.mjs' }),
+]);
+
+const CASE_MANIFEST_RELATIVE_PATH = path.join(
+  'scripts',
+  'fixtures',
+  'collab',
+  'collab-gate-cases-v1.json',
+);
+
+const sha256Value = (value) => createHash('sha256')
+  .update(String(value))
+  .digest('hex');
+
+const canonicalManifest = (manifest) => ({
+  schemaVersion: manifest.schemaVersion,
+  contract: manifest.contract,
+  suites: manifest.suites.map((suite) => ({
+    path: suite.path,
+    label: suite.label,
+    cases: suite.cases,
+  })),
+  capabilities: manifest.capabilities,
+});
+
+export const loadCaseInventory = ({
+  root = process.cwd(),
+  readFile = readFileSync,
+  fileExists = existsSync,
+  statFile = statSync,
+} = {}) => {
+  const manifestPath = path.join(root, CASE_MANIFEST_RELATIVE_PATH);
+  if (!fileExists(manifestPath) || !statFile(manifestPath).isFile()) {
+    throw new Error(`collaboration case inventory is missing: ${CASE_MANIFEST_RELATIVE_PATH}`);
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(readFile(manifestPath, 'utf8'));
+  } catch (error) {
+    throw new Error(`collaboration case inventory is invalid JSON: ${error?.message || error}`);
+  }
+  if (manifest?.schemaVersion !== 1 || manifest?.contract !== 'relay-collab-case-inventory-v1') {
+    throw new Error('collaboration case inventory has an unsupported contract');
+  }
+  if (!Array.isArray(manifest.suites) || manifest.suites.length !== COLLAB_GATE_SUITES.length) {
+    throw new Error('collaboration case inventory must declare exactly 15 suites');
+  }
+  const expectedSuites = new Map(COLLAB_GATE_SUITES.map((suite) => [suite.path, suite.label]));
+  const observedPaths = manifest.suites.map((suite) => suite?.path);
+  if (new Set(observedPaths).size !== observedPaths.length) {
+    throw new Error('collaboration case inventory contains duplicate suites');
+  }
+  if (manifest.suites.some((suite) => expectedSuites.get(suite.path) !== suite.label)) {
+    throw new Error('collaboration case inventory suite paths or labels changed');
+  }
+  const allCases = [];
+  for (const suite of manifest.suites) {
+    if (
+      !Array.isArray(suite.cases)
+      || suite.cases.length === 0
+      || suite.cases.some((name) => typeof name !== 'string' || name.trim() === '')
+      || new Set(suite.cases).size !== suite.cases.length
+    ) {
+      throw new Error(`collaboration case inventory is invalid for ${suite.path}`);
+    }
+    allCases.push(...suite.cases);
+  }
+  const knownCases = new Set(allCases);
+  for (const [name, capability] of Object.entries(manifest.capabilities || {})) {
+    if (
+      !Array.isArray(capability?.platforms)
+      || !Array.isArray(capability?.positiveCases)
+      || !Array.isArray(capability?.negativeCases)
+      || capability.positiveCases.length === 0
+      || capability.negativeCases.length === 0
+    ) {
+      throw new Error(`collaboration capability policy is invalid: ${name}`);
+    }
+    for (const caseId of [...capability.positiveCases, ...capability.negativeCases]) {
+      if (!knownCases.has(caseId)) {
+        throw new Error(`collaboration capability ${name} references unknown case: ${caseId}`);
+      }
+    }
+  }
+  const canonical = canonicalManifest(manifest);
+  return {
+    ...canonical,
+    manifestPath,
+    manifestDigest: sha256Value(JSON.stringify(canonical)),
+    suiteCount: canonical.suites.length,
+    caseCount: allCases.length,
+  };
+};
+
+export const capabilityStatusesForPlatform = (inventory, {
+  platform = process.platform,
+  executableExists = existsSync,
+} = {}) => Object.fromEntries(
+  Object.entries(inventory.capabilities || {}).map(([name, capability]) => {
+    const platformSupported = capability.platforms.includes(platform);
+    const executableSupported = !capability.executable
+      || executableExists(capability.executable);
+    const reasonCode = !platformSupported
+      ? 'unsupported_platform'
+      : !executableSupported
+        ? 'missing_executable'
+        : null;
+    return [name, {
+      status: platformSupported && executableSupported ? 'ready' : 'blocked',
+      reasonCode,
+      reason: !platformSupported
+        ? `unsupported platform ${platform}`
+        : !executableSupported
+          ? `missing ${capability.executable}`
+          : null,
+      positiveCases: capability.positiveCases,
+      negativeCases: capability.negativeCases,
+    }];
+  }),
+);
+
+const OFFLINE_ENVIRONMENT_ALLOWLIST = Object.freeze([
+  'PATH',
+  'SHELL',
+  'LANG',
+  'LC_ALL',
+  'TERM',
+  'CI',
+  'GITHUB_ACTIONS',
+  'GITHUB_ACTOR',
+  'GITHUB_BASE_REF',
+  'GITHUB_HEAD_REF',
+  'GITHUB_REF',
+  'GITHUB_RUN_ATTEMPT',
+  'GITHUB_RUN_ID',
+  'GITHUB_SHA',
+  'GITHUB_WORKFLOW',
+  'GITHUB_WORKSPACE',
+  'RUNNER_ARCH',
+  'RUNNER_NAME',
+  'RUNNER_OS',
+  'RUNNER_TEMP',
+  'FORCE_COLOR',
+  'NO_COLOR',
+  'NODE_NO_WARNINGS',
+  'PATHEXT',
+  'ComSpec',
+  'SystemDrive',
+  'SystemRoot',
+  'WINDIR',
+]);
+
+export const createOfflineExecutionEnvironment = async (
+  root,
+  { processEnv = process.env } = {},
+) => {
+  const home = path.join(root, 'home');
+  const config = path.join(root, 'config');
+  const cache = path.join(root, 'cache');
+  const data = path.join(root, 'data');
+  const temp = path.join(root, 'tmp');
+  const bin = path.join(root, 'provider-tripwire');
+  const providerLaunchPath = path.join(root, 'provider-launch-attempts.log');
+  await Promise.all([
+    mkdir(home, { recursive: true, mode: 0o700 }),
+    mkdir(config, { recursive: true, mode: 0o700 }),
+    mkdir(cache, { recursive: true, mode: 0o700 }),
+    mkdir(data, { recursive: true, mode: 0o700 }),
+    mkdir(temp, { recursive: true, mode: 0o700 }),
+    mkdir(bin, { recursive: true, mode: 0o700 }),
+  ]);
+  for (const provider of ['codex', 'claude', 'kimi']) {
+    if (process.platform === 'win32') {
+      await writeFile(
+        path.join(bin, `${provider}.cmd`),
+        `@echo ${provider}>>"${providerLaunchPath}"\r\n@exit /b 86\r\n`,
+        { mode: 0o700 },
+      );
+    } else {
+      const target = path.join(bin, provider);
+      await writeFile(
+        target,
+        `#!/bin/sh\nprintf '%s\\n' '${provider}' >> '${providerLaunchPath}'\nexit 86\n`,
+        { mode: 0o700 },
+      );
+      await chmod(target, 0o700);
+    }
+  }
+  const env = {};
+  for (const name of OFFLINE_ENVIRONMENT_ALLOWLIST) {
+    if (processEnv[name] !== undefined) env[name] = processEnv[name];
+  }
+  Object.assign(env, {
+    PATH: `${bin}${path.delimiter}${processEnv.PATH || ''}`,
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: config,
+    XDG_CACHE_HOME: cache,
+    XDG_DATA_HOME: data,
+    TMPDIR: temp,
+    TMP: temp,
+    TEMP: temp,
+    NO_PROXY: '*',
+    no_proxy: '*',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: os.devNull,
+    GIT_TERMINAL_PROMPT: '0',
+    RELAY_COLLAB_OFFLINE_TEST: '1',
+  });
+  const sensitiveNames = Object.keys(processEnv).filter((name) => (
+    /(?:token|secret|password|passwd|credential|api[_-]?key|access[_-]?key|private[_-]?key|auth|openai|anthropic|moonshot)/i
+      .test(name)
+  ));
+  return {
+    root,
+    env,
+    providerLaunchPath,
+    providerCommands: ['codex', 'claude', 'kimi'],
+    sensitiveEnvironmentInherited: sensitiveNames.some((name) => env[name] !== undefined),
+    environmentPolicy: 'explicit-allowlist-v1',
+    temporaryHome: true,
+    arbitraryExternalExecution: 'not-enforced',
+    networkEgress: 'not-enforced',
+    realAcceptanceEligible: false,
+  };
+};
+
+const normalizePath = (value) =>
+  path.resolve(String(value || '')).replaceAll('\\', '/');
+
+const isLeafTestEvent = (data) => {
+  if (typeof data?.name !== 'string') return false;
+  if (typeof data.file !== 'string') return true;
+  return normalizePath(data.name) !== normalizePath(data.file);
+};
+
+const isTestMarkerSet = (value) =>
+  value === true || (typeof value === 'string' && value.trim() !== '');
+
+const normalizedCase = (data, status) => ({
+  name: data.name,
+  caseId: data.name,
+  file: data.file || null,
+  nesting: data.nesting ?? null,
+  testId: data.testId ?? null,
+  parentId: data.parentId ?? null,
+  status,
+  durationMs: data.details?.duration_ms ?? null,
+  skip: isTestMarkerSet(data.skip),
+  todo: isTestMarkerSet(data.todo),
+  signal: data.details?.error?.signal || null,
+  exitCode: data.details?.error?.exitCode ?? null,
+  failureType: data.details?.error?.failureType || null,
+  failureMessage: data.details?.error?.cause?.message
+    || data.details?.error?.message
+    || null,
+});
+
+export const createNodeTestEvidenceAccumulator = ({
+  suitePath,
+  root = process.cwd(),
+} = {}) => {
+  const startedAt = new Date().toISOString();
+  const completions = new Map();
+  const activeCaseNames = new Map();
+  const diagnosticCounts = {};
+  let diagnosticDurationMs = null;
+  const evidence = {
+    schemaVersion: 1,
+    contract: 'relay-collab-node-test-runner-v1',
+    suitePath,
+    root: path.resolve(root),
+    runtime: {
+      node: process.version,
+      platform: process.platform,
+      arch: process.arch,
+    },
+    startedAt,
+    finishedAt: null,
+    enqueued: [],
+    cases: [],
+    runnerFailures: [],
+    summary: null,
+    diagnostics: {
+      stdoutBytes: 0,
+      stderrBytes: 0,
+    },
+  };
+
+  const updateDiagnostics = (kind, message) => {
+    evidence.diagnostics[kind] += Buffer.byteLength(String(message || ''));
+  };
+
+  const observe = (event) => {
+    const data = event?.data;
+    if (event?.type === 'test:start' && isLeafTestEvent(data)) {
+      const nesting = Number.isInteger(data.nesting) ? data.nesting : 0;
+      activeCaseNames.set(nesting, data.name);
+      for (const level of activeCaseNames.keys()) {
+        if (level > nesting) activeCaseNames.delete(level);
+      }
+      return;
+    }
+    if (event?.type === 'test:enqueue' && isLeafTestEvent(data)) {
+      evidence.enqueued.push(normalizedCase(data, 'enqueued'));
+      return;
+    }
+    if (event?.type === 'test:pass' && isLeafTestEvent(data)) {
+      const item = normalizedCase(
+        data,
+        isTestMarkerSet(data.todo)
+          ? 'todo'
+          : isTestMarkerSet(data.skip)
+            ? 'skipped'
+            : 'passed',
+      );
+      if (data.parentId === undefined) {
+        const nesting = Number.isInteger(data.nesting) ? data.nesting : 0;
+        item.parentCaseId = Array.from({ length: nesting }, (_, level) => (
+          activeCaseNames.get(level)
+        )).filter(Boolean).join(' > ') || null;
+      }
+      evidence.cases.push(item);
+      return;
+    }
+    if (event?.type === 'test:complete' && isLeafTestEvent(data)) {
+      completions.set(`${data.name}\0${data.parentId ?? ''}`, data);
+      return;
+    }
+    if (event?.type === 'test:fail' && isLeafTestEvent(data)) {
+      const item = normalizedCase(data, 'failed');
+      if (data.parentId === undefined) {
+        const nesting = Number.isInteger(data.nesting) ? data.nesting : 0;
+        item.parentCaseId = Array.from({ length: nesting }, (_, level) => (
+          activeCaseNames.get(level)
+        )).filter(Boolean).join(' > ') || null;
+      }
+      evidence.cases.push(item);
+      return;
+    }
+    if (event?.type === 'test:fail') {
+      evidence.runnerFailures.push({
+        name: data?.name || null,
+        file: data?.file || null,
+        signal: data?.details?.error?.signal || null,
+        exitCode: data?.details?.error?.exitCode ?? null,
+        failureType: data?.details?.error?.failureType || null,
+      });
+      return;
+    }
+    if (event?.type === 'test:summary' && data?.counts) {
+      evidence.summary = data;
+      return;
+    }
+    if (event?.type === 'test:diagnostic') {
+      const match = /^(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+(\S+)\s*$/
+        .exec(String(data?.message || ''));
+      if (match) {
+        const value = Number(match[2]);
+        if (Number.isFinite(value) && value >= 0) {
+          if (match[1] === 'duration_ms') diagnosticDurationMs = value;
+          else diagnosticCounts[match[1]] = Math.trunc(value);
+        }
+      }
+      return;
+    }
+    if (event?.type === 'test:stdout') {
+      updateDiagnostics('stdoutBytes', data?.message);
+      return;
+    }
+    if (event?.type === 'test:stderr') {
+      updateDiagnostics('stderrBytes', data?.message);
+    }
+  };
+
+  const finish = () => {
+    const enqueuedById = new Map(
+      evidence.enqueued
+        .filter((item) => item.testId !== null)
+        .map((item) => [item.testId, item]),
+    );
+    const withCaseId = (item) => {
+      const names = [item.name];
+      const visited = new Set();
+      let parentId = item.parentId;
+      while (enqueuedById.has(parentId) && !visited.has(parentId)) {
+        visited.add(parentId);
+        const parent = enqueuedById.get(parentId);
+        names.unshift(parent.name);
+        parentId = parent.parentId;
+      }
+      if (item.parentCaseId) names.unshift(item.parentCaseId);
+      item.caseId = names.join(' > ');
+      return item;
+    };
+    evidence.enqueued.forEach(withCaseId);
+    evidence.cases.forEach(withCaseId);
+    const casesByName = new Map();
+    for (const item of evidence.cases) {
+      if (!casesByName.has(item.name)) casesByName.set(item.name, []);
+      casesByName.get(item.name).push(item);
+    }
+    const enqueuedOccurrences = new Map();
+    for (const item of evidence.enqueued) {
+      if (item.parentId !== null || item.testId !== null) continue;
+      const occurrence = enqueuedOccurrences.get(item.name) || 0;
+      enqueuedOccurrences.set(item.name, occurrence + 1);
+      const completed = casesByName.get(item.name)?.[occurrence];
+      if (!completed) continue;
+      item.parentCaseId = completed.parentCaseId;
+      item.caseId = completed.caseId;
+    }
+    for (const item of evidence.cases) {
+      const completion = completions.get(`${item.name}\0${item.parentId ?? ''}`);
+      if (!completion) continue;
+      item.skip ||= completion.skip === true;
+      item.todo ||= completion.todo === true;
+      if (item.skip) item.status = 'skipped';
+      if (item.todo) item.status = 'todo';
+      item.signal ||= completion.details?.error?.signal || null;
+      item.exitCode ??= completion.details?.error?.exitCode ?? null;
+    }
+    evidence.finishedAt = new Date().toISOString();
+    evidence.missingTerminal = evidence.enqueued
+      .filter((enqueued) => !evidence.cases.some((item) => item.caseId === enqueued.caseId))
+      .map((item) => item.caseId);
+    evidence.duplicates = [...new Set(
+      evidence.cases
+        .map((item) => item.caseId)
+        .filter((caseId, index, values) => values.indexOf(caseId) !== index),
+    )];
+    if (
+      !evidence.summary
+      && ['tests', 'suites', 'pass', 'fail', 'cancelled', 'skipped', 'todo']
+        .every((name) => Number.isSafeInteger(diagnosticCounts[name]))
+    ) {
+      evidence.summary = {
+        success: diagnosticCounts.fail === 0 && diagnosticCounts.cancelled === 0,
+        counts: {
+          tests: diagnosticCounts.tests,
+          suites: diagnosticCounts.suites,
+          passed: diagnosticCounts.pass,
+          failed: diagnosticCounts.fail,
+          cancelled: diagnosticCounts.cancelled,
+          skipped: diagnosticCounts.skipped,
+          todo: diagnosticCounts.todo,
+          topLevel: diagnosticCounts.tests,
+        },
+        duration_ms: diagnosticDurationMs,
+      };
+    }
+    return evidence;
+  };
+
+  return { evidence, observe, finish };
+};
+
+const evidenceFailure = (code, message, evidence = null) => ({
+  ok: false,
+  code,
+  message,
+  evidence,
+});
+
+export const evaluateSuiteRun = ({
+  suitePath,
+  requiredCases,
+  allowedSkips = [],
+  processResult = {},
+  evidence = null,
+} = {}) => {
+  if (processResult.timedOut === true) {
+    return evidenceFailure('suite_timeout', `${suitePath} exceeded its test budget`, evidence);
+  }
+  if (processResult.signal) {
+    return evidenceFailure(
+      'suite_signal',
+      `${suitePath} terminated by ${processResult.signal}`,
+      evidence,
+    );
+  }
+  if (!evidence) {
+    return evidenceFailure(
+      'structured_evidence_missing',
+      `${suitePath} produced no structured runner evidence`,
+    );
+  }
+  if (
+    evidence.contract !== 'relay-collab-node-test-runner-v1'
+    || evidence.suitePath !== suitePath
+    || !Array.isArray(evidence.cases)
+    || !Array.isArray(evidence.enqueued)
+  ) {
+    return evidenceFailure(
+      'structured_evidence_invalid',
+      `${suitePath} produced invalid structured runner evidence`,
+      evidence,
+    );
+  }
+  const innerSignal = evidence.cases.find((item) => item.signal)?.signal
+    || evidence.runnerFailures?.find((item) => item.signal)?.signal;
+  if (innerSignal) {
+    return evidenceFailure(
+      'suite_signal',
+      `${suitePath} terminated by ${innerSignal}`,
+      evidence,
+    );
+  }
+  if (processResult.exitCode !== 0) {
+    return evidenceFailure(
+      'suite_exit_nonzero',
+      `${suitePath} exited with code ${processResult.exitCode}`,
+      evidence,
+    );
+  }
+  if (!evidence.summary?.counts || evidence.summary.success !== true) {
+    return evidenceFailure(
+      'structured_evidence_incomplete',
+      `${suitePath} is missing a successful runner summary`,
+      evidence,
+    );
+  }
+  if (Array.isArray(evidence.missingTerminal) && evidence.missingTerminal.length > 0) {
+    return evidenceFailure(
+      'case_terminal_missing',
+      `${suitePath} has cases without terminal events: ${evidence.missingTerminal.join(', ')}`,
+      evidence,
+    );
+  }
+  if (evidence.cases.length === 0 || evidence.summary.counts.tests === 0) {
+    return evidenceFailure('case_set_empty', `${suitePath} executed no test cases`, evidence);
+  }
+  if ((evidence.duplicates || []).length > 0) {
+    return evidenceFailure(
+      'duplicate_case',
+      `${suitePath} reported duplicate cases: ${evidence.duplicates.join(', ')}`,
+      evidence,
+    );
+  }
+  const expected = new Set(requiredCases.map((item) => (
+    typeof item === 'string' ? item : item.caseId || item.name
+  )));
+  const observed = new Set(evidence.cases.map((item) => item.caseId));
+  const skipped = evidence.cases.filter((item) => item.skip).map((item) => item.caseId);
+  const allowedSkipSet = new Set(allowedSkips);
+  const blockedParents = skipped.filter((caseId) => allowedSkipSet.has(caseId));
+  const unobserved = [...expected].filter((name) => !observed.has(name));
+  const blockedChildren = unobserved.filter((name) => (
+    blockedParents.some((parent) => name.startsWith(`${parent} > `))
+  ));
+  const missing = unobserved.filter((name) => !blockedChildren.includes(name));
+  if (missing.length > 0) {
+    return evidenceFailure(
+      'required_case_missing',
+      `${suitePath} did not execute required cases: ${missing.join(', ')}`,
+      evidence,
+    );
+  }
+  const unexpected = [...observed].filter((name) => !expected.has(name));
+  if (unexpected.length > 0) {
+    return evidenceFailure(
+      'unexpected_case',
+      `${suitePath} executed unreviewed cases: ${unexpected.join(', ')}`,
+      evidence,
+    );
+  }
+  const todo = evidence.cases.filter((item) => item.todo).map((item) => item.caseId);
+  if (todo.length > 0 || evidence.summary.counts.todo > 0) {
+    return evidenceFailure(
+      'case_todo',
+      `${suitePath} contains todo cases${todo.length > 0 ? `: ${todo.join(', ')}` : ''}`,
+      evidence,
+    );
+  }
+  const disallowedNamedSkips = skipped.filter((caseId) => !allowedSkipSet.has(caseId));
+  const skippedCount = evidence.summary.counts.skipped;
+  if (
+    disallowedNamedSkips.length > 0
+    || skippedCount > allowedSkipSet.size
+  ) {
+    return evidenceFailure(
+      'case_skipped',
+      `${suitePath} skipped required cases${disallowedNamedSkips.length > 0
+        ? `: ${disallowedNamedSkips.join(', ')}`
+        : ''}`,
+      evidence,
+    );
+  }
+  const failed = evidence.cases.filter((item) => item.status === 'failed');
+  if (failed.length > 0 || evidence.summary.counts.failed > 0) {
+    return evidenceFailure(
+      'case_failed',
+      `${suitePath} contains failed cases`,
+      evidence,
+    );
+  }
+  return {
+    ok: true,
+    code: null,
+    message: null,
+    evidence,
+    observedCases: evidence.cases.map((item) => item.caseId),
+    notRunCases: [...blockedParents, ...blockedChildren],
+    strictReady: allowedSkipSet.size === 0,
+  };
+};
