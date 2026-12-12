@@ -21,7 +21,19 @@ const GATE_SUITE = 'scripts/smoke-collab-gate.mjs';
 const GATE_SUITE_PATH = fileURLToPath(import.meta.url);
 const CI_WORKFLOW_PATH = path.join(ROOT, '.github', 'workflows', 'ci.yml');
 const WINDOWS_PROVIDER_CASE = 'gate_provider_tripwire_uses_argv_and_observes_every_provider';
+const observedRequiredCases = new Set();
+const requiredSuite = String(process.env.RELAY_COLLAB_REQUIRED_SUITE || '')
+  .replaceAll('\\', '/');
+const requiredCase = String(process.env.RELAY_COLLAB_REQUIRED_CASE || '');
 let e2eSelfTestPromise = null;
+
+if (requiredSuite && requiredCase) {
+  process.on('exit', () => {
+    if (requiredSuite !== GATE_SUITE || observedRequiredCases.has(requiredCase)) return;
+    console.error(`Required collaboration gate case did not execute: ${requiredCase}`);
+    process.exitCode = 1;
+  });
+}
 
 const run = (args, env = {}) => {
   const childEnv = {
@@ -123,6 +135,7 @@ test('gate_distinguishes_capability_unavailable_reasons', () => {
 });
 
 test('gate_provider_tripwire_uses_argv_and_observes_every_provider', async () => {
+  observedRequiredCases.add(WINDOWS_PROVIDER_CASE);
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-tripwire-control-'));
   const specialRoot = path.join(fixtureRoot, "provider-'-&-%TEMP%-root");
   const providers = ['codex', 'claude', 'kimi'];

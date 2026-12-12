@@ -108,6 +108,9 @@ jobs:
           - {os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24.04, tier: informational}
           - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15, tier: informational}
           - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025, tier: informational}
+    env:
+      RELAY_COLLAB_REQUIRED_SUITE: scripts/smoke-collab-gate.mjs
+      RELAY_COLLAB_REQUIRED_CASE: gate_provider_tripwire_uses_argv_and_observes_every_provider
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
