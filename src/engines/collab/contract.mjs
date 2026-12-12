@@ -896,7 +896,12 @@ const authorizeRequest = (request, context) => {
 
   if (['status', 'send', 'inbox'].includes(request.action)) {
     const participantId = participantIdOf(identity);
-    if (identity.id !== initiatorId && !memberParticipantIds(run).has(participantId)) {
+    const initiatorAccess = ['user', 'initiator'].includes(identity.kind)
+      && identity.id === initiatorId;
+    const participantAccess = identity.kind === 'participant'
+      && participantId !== initiatorId
+      && memberParticipantIds(run).has(participantId);
+    if (!initiatorAccess && !participantAccess) {
       return failure(COLLAB_ERROR_CODES.UNAUTHORIZED, 'identity is not a member of this run');
     }
   }
@@ -1067,6 +1072,18 @@ const validateStart = (request, context) => {
     return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, 'worktree mode requires task');
   }
   const constraints = request.constraints;
+  const requestedParticipants = [
+    ...constraints.participants,
+    ...(constraints.allowedParticipants || []),
+  ];
+  if (requestedParticipants.some((participant) => (
+    participant.participantId === context?.identity?.id
+  ))) {
+    return failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      'participantId must not collide with the run initiator identity',
+    );
+  }
   if (constraints.allowedModes && !constraints.allowedModes.includes(request.mode)) {
     return failure(
       COLLAB_ERROR_CODES.UNSUPPORTED_MODE,
@@ -1141,6 +1158,14 @@ const validatePlan = (request, context) => {
     return failure(
       COLLAB_ERROR_CODES.DUPLICATE_ID,
       `duplicate participantId in plan: ${duplicateParticipant}`,
+    );
+  }
+  if (request.participants.some((participant) => (
+    participant.participantId === initiatorIdOf(run)
+  ))) {
+    return failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      'participantId must not collide with the run initiator identity',
     );
   }
   const planIds = new Set(request.participants.map((participant) => participant.participantId));
@@ -1376,10 +1401,12 @@ const validateInbox = (request, context) => {
       `inbox recipient is not bound to this run: ${request.recipient}`,
     );
   }
-  if (
-    identity.kind !== 'initiator'
-    && request.recipient !== participantIdOf(identity)
-  ) {
+  const initiatorAccess = ['user', 'initiator'].includes(identity.kind)
+    && identity.id === initiatorIdOf(run);
+  const participantAccess = identity.kind === 'participant'
+    && participantIdOf(identity) !== initiatorIdOf(run)
+    && request.recipient === participantIdOf(identity);
+  if (!initiatorAccess && !participantAccess) {
     return failure(
       COLLAB_ERROR_CODES.UNAUTHORIZED,
       'participant may only read its own relay_collab inbox',

@@ -1555,6 +1555,10 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
             terminationEvidence: {
               callRef: 'call-b-termination-private',
             },
+            inputSnapshot: { secret: 'private-input-snapshot' },
+            initiatorAction: { secret: 'private-initiator-action' },
+            initiatorReceipt: { secret: 'private-initiator-receipt' },
+            adapterEvidence: { secret: 'private-turn-evidence' },
           },
           {
             turnId: 'turn-a-historical',
@@ -1600,6 +1604,10 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
             participantId: 'worker-b',
             status: 'accepted',
             body: { value: 'private-node-body' },
+            officialResult: {
+              body: { value: 'private-official-body' },
+              adapterEvidence: { secret: 'private-result-evidence' },
+            },
           },
           {
             resultId: 'result-a-historical',
@@ -1675,6 +1683,16 @@ test('broker_status_filters_messages_and_sessions_to_the_caller', async () => {
     assert.equal(JSON.stringify(participantStatus).includes('call-dependency-visible'), false);
     assert.equal(JSON.stringify(participantStatus).includes('call-a-historical-private'), false);
     assert.equal(JSON.stringify(participantStatus).includes('historical-node-body'), false);
+    for (const privateValue of [
+      'private-input-snapshot',
+      'private-initiator-action',
+      'private-initiator-receipt',
+      'private-turn-evidence',
+      'private-official-body',
+      'private-result-evidence',
+    ]) {
+      assert.equal(JSON.stringify(participantStatus).includes(privateValue), false, privateValue);
+    }
     assert.deepEqual(
       participantRun.turns.map((turn) => [turn.turnId, turn.callRef ?? null]),
       [
@@ -3687,6 +3705,53 @@ test('cancel_without_finalize_releases_only_own_binding', async () => {
       ['node-a', deferred()],
       ['node-b', deferred()],
     ]);
+    const worktreeManagerFor = (root) => ({
+      async createWriterWorktree(request) {
+        const workspacePath = path.join(
+          root, '.relay', 'collab', request.runId, 'worktrees', request.nodeId,
+        );
+        const tempRoot = path.join(workspacePath, '.tmp');
+        await mkdir(tempRoot, { recursive: true });
+        const fenceRecord = {
+          version: 1,
+          verified: true,
+          backend: 'sandbox-exec',
+          workspaceRoot: workspacePath,
+          tempRoot,
+          writeScope: request.writeScope,
+          userId: request.userId,
+          grantVersion: request.grantVersion,
+          network: false,
+          networkPolicy: 'denied',
+        };
+        const executionFence = {
+          ...fenceRecord,
+          wrapInvocation({ binary, args }) {
+            return { binary, args: [...args], argv: [binary, ...args] };
+          },
+          toRecord() {
+            return structuredClone(fenceRecord);
+          },
+        };
+        return {
+          ok: true,
+          status: 'ready',
+          worktree: {
+            runId: request.runId,
+            nodeId: request.nodeId,
+            mode: 'worktree',
+            path: workspacePath,
+            absolutePath: workspacePath,
+            baseSha: request.baseSha,
+            executionRoot: request.executionRoot,
+            executionBranch: request.executionBranch,
+            writeScope: request.writeScope,
+            executionFence,
+            status: 'active',
+          },
+        };
+      },
+    });
     const terminatedAdapter = (adapterId) => {
       const adapter = createSyntheticAdapter({
         adapterId,
@@ -3715,6 +3780,7 @@ test('cancel_without_finalize_releases_only_own_binding', async () => {
         'worker-a': terminatedAdapter('synthetic-a'),
         'worker-b': terminatedAdapter('synthetic-b'),
       },
+      worktreeManager: worktreeManagerFor(terminatedRoot),
       writerInventory: async () => [],
     });
     const terminatedClient = terminatedHandle.createBrokerClient('initiator');
@@ -3843,6 +3909,7 @@ test('cancel_without_finalize_releases_only_own_binding', async () => {
       store: unknownStore,
       brokers: [initiatorBroker()],
       adapters: { 'worker-a': unknownAdapter },
+      worktreeManager: worktreeManagerFor(unknownRoot),
       writerInventory: async () => [],
     });
     const unknownClient = unknownHandle.createBrokerClient('initiator');
@@ -3923,6 +3990,7 @@ test('cancel_without_finalize_releases_only_own_binding', async () => {
       controlRoot: publishingRoot,
       store: publishingStore,
       brokers: [initiatorBroker()],
+      worktreeManager: worktreeManagerFor(publishingRoot),
       writerInventory: async () => [],
     });
     const publishingClient = publishingHandle.createBrokerClient('initiator');

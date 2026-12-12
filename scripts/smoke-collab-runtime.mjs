@@ -417,10 +417,75 @@ const permissionEvents = (expiresAt) => [
     action: {
       kind: 'file_write',
       path: 'src/permission-result.txt',
+      contentSha256: `sha256:${'c'.repeat(64)}`,
     },
     expiresAt,
   },
 ];
+
+test('permission_requests_unwrap_events_and_reject_missing_actions', async () => {
+  const runtime = new CollabRuntime();
+  const request = {
+    officialRequestId: 'official-wrapped-request',
+    action: {
+      kind: 'file_write',
+      path: 'src/wrapped.txt',
+      contentSha256: `sha256:${'a'.repeat(64)}`,
+    },
+    expiresAt: Date.now() + 60_000,
+  };
+  const event = { type: 'permission_request', data: request };
+  const session = {
+    adapterId: 'synthetic',
+    participantId: 'worker-a',
+    role: 'worker',
+    relaySessionId: 'relay-session-a',
+  };
+  const input = {
+    runId: 'run-wrapped-permission',
+    participantId: 'worker-a',
+    turnId: 'turn-wrapped-permission',
+    attempt: 1,
+    turn: { attempt: 1 },
+    node: { nodeId: 'node-a' },
+    messages: [],
+  };
+  const wrapped = await runtime.startTurn({
+    adapterId: 'synthetic',
+    async startTurn() {
+      return {
+        ok: true,
+        status: 'permission_required',
+        permissionRequests: [{ ...event }],
+        turn: { turnId: input.turnId, callRef: 'call-wrapped', events: [event] },
+      };
+    },
+  }, session, input);
+  assert.equal(wrapped.kind, 'permission_required', JSON.stringify(wrapped));
+  assert.deepEqual(wrapped.permissionRequests, [request]);
+  assert.equal(
+    runtime.pendingPermissions.get(`${input.runId}\0${request.officialRequestId}`)?.event,
+    event,
+  );
+
+  const malformed = await runtime.startTurn({
+    adapterId: 'synthetic',
+    async startTurn() {
+      const missingAction = { officialRequestId: 'official-missing-action' };
+      return {
+        ok: true,
+        status: 'permission_required',
+        permissionRequests: [missingAction],
+        turn: {
+          turnId: input.turnId,
+          events: [{ type: 'permission_request', data: missingAction }],
+        },
+      };
+    },
+  }, session, input);
+  assert.equal(malformed.ok, false, JSON.stringify(malformed));
+  assert.equal(malformed.code, 'invalid_adapter_receipt');
+});
 
 test('runtime_rejects_unissued_execution_fence_before_adapter_invocation', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
@@ -2714,6 +2779,7 @@ test('official_permission_request_binds_exact_user_turn_action_and_is_consumed_o
     assert.deepEqual(approval.action, {
       kind: 'file_write',
       path: 'src/permission-result.txt',
+      contentSha256: `sha256:${'c'.repeat(64)}`,
     });
 
     const wrongUser = await harness.scheduler.authorize({
@@ -3077,6 +3143,7 @@ test('normalized_permission_action_digest_remains_bound_to_the_live_official_req
           action: {
             kind: 'file_write',
             path: 'src\\permission-result.txt',
+            contentSha256: `sha256:${'c'.repeat(64)}`,
           },
           expiresAt,
         },
@@ -3111,6 +3178,7 @@ test('normalized_permission_action_digest_remains_bound_to_the_live_official_req
     assert.deepEqual(approval.action, {
       kind: 'file_write',
       path: 'src/permission-result.txt',
+      contentSha256: `sha256:${'c'.repeat(64)}`,
     });
 
     const authorized = await harness.scheduler.authorize({
@@ -3124,6 +3192,57 @@ test('normalized_permission_action_digest_remains_bound_to_the_live_official_req
     assert.equal(authorized.status, 'completed', JSON.stringify(authorized));
     const completed = await harness.scheduler.status(runId);
     assert.equal(completed.run.results.length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('permission_allow_requires_content_digest_before_provider_response', async () => {
+  const runId = 'run-runtime-permission-content-required';
+  const expiresAt = Date.now() + 30_000;
+  let providerResponses = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-content-required' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-content-required',
+          action: { kind: 'file_write', path: 'src/content-required.txt' },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      providerResponses += 1;
+      return { ok: true, events: [{ type: 'turn.completed' }] };
+    },
+  });
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const approval = Object.values(pending.run.pendingApprovals || {})[0];
+    assert.ok(approval);
+    const authorized = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-content-required',
+    }, {
+      identity: {
+        kind: 'user', id: 'user-1', authenticated: true,
+      },
+    });
+    assert.equal(authorized.status, 'rejected', JSON.stringify(authorized));
+    assert.equal(authorized.code, 'invalid_request');
+    assert.equal(providerResponses, 0);
   } finally {
     await harness.cleanup();
   }

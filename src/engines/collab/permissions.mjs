@@ -46,6 +46,13 @@ const EXECUTION_POLICIES = Object.freeze({
     subprocess: false,
     basis: 'P0 structured session blocked by repeated 429 responses',
   }),
+  'claude-code-permission-host': Object.freeze({
+    available: false,
+    fileWrite: false,
+    network: false,
+    subprocess: false,
+    basis: 'secure provider execution broker unavailable',
+  }),
   synthetic: Object.freeze({
     available: true,
     fileWrite: true,
@@ -66,6 +73,40 @@ export const executionPolicyForProfile = (adapterId) => {
         subprocess: false,
         basis: 'unknown adapter profile',
       };
+};
+
+export const validateExecutionAction = (adapterId, action) => {
+  const policy = executionPolicyForProfile(adapterId);
+  if (!policy.available) {
+    return failure(
+      'capability_unavailable',
+      'capability_unavailable',
+      `${adapterId}: ${policy.basis}`,
+    );
+  }
+  if (action.kind === 'file_write') {
+    if (policy.fileWrite !== true) {
+      return failure('capability_unavailable', 'capability_unavailable', 'file writes are not enabled');
+    }
+    if (!normalizeDigest(action.contentSha256)) {
+      return failure(
+        'invalid_request',
+        'invalid_request',
+        'file_write approval must bind contentSha256 before execution',
+      );
+    }
+  } else if (action.kind === 'network' && policy.network !== true) {
+    return failure('capability_unavailable', 'capability_unavailable', 'network execution has no verified isolation boundary');
+  } else if (action.kind === 'subprocess' && policy.subprocess !== true) {
+    return failure('capability_unavailable', 'capability_unavailable', 'subprocess execution has no verified isolation boundary');
+  } else if (['git_metadata', 'control_plane', 'credential'].includes(action.kind)) {
+    return failure(
+      'paused',
+      'protected_path',
+      `${action.kind} actions cross the Relay control boundary`,
+    );
+  }
+  return success('validated');
 };
 
 const failure = (status, code, message, details = null) => ({
@@ -731,7 +772,10 @@ export const createApprovalStore = async ({
       return failure('invalid_request', 'invalid_request', 'writeScope must be an array of paths');
     }
     const participantId = request.actor.participantId || request.actor.id;
-    const fixedParticipant = startGrant.constraints.participants.find(
+    const fixedParticipant = [
+      ...startGrant.constraints.participants,
+      ...(startGrant.constraints.allowedParticipants || []),
+    ].find(
       (participant) => participant.participantId === participantId,
     );
     if (!fixedParticipant || fixedParticipant.adapterId !== adapterId) {
@@ -883,18 +927,9 @@ export const createApprovalStore = async ({
     if (actionDigest(normalizedBinding.action) !== approval.actionDigest) {
       return failure('paused', 'action_changed', 'action changed after approval');
     }
-    const policy = executionPolicyForProfile(adapterId);
-    if (!policy.available) {
-      return failure(
-        'capability_unavailable',
-        'capability_unavailable',
-        `${adapterId}: ${policy.basis}`,
-      );
-    }
+    const policyCheck = validateExecutionAction(adapterId, normalizedBinding.action);
+    if (!policyCheck.ok) return policyCheck;
     if (normalizedBinding.action.kind === 'file_write') {
-      if (policy.fileWrite !== true) {
-        return failure('capability_unavailable', 'capability_unavailable', 'file writes are not enabled');
-      }
       return executeFencedFileWrite({
         startGrant,
         approval,
@@ -903,24 +938,6 @@ export const createApprovalStore = async ({
         content,
         claimApproval: () => claimApproval(approvalId, approval),
       });
-    } else if (normalizedBinding.action.kind === 'network' && policy.network !== true) {
-      return failure(
-        'capability_unavailable',
-        'capability_unavailable',
-        'network execution has no verified isolation boundary',
-      );
-    } else if (normalizedBinding.action.kind === 'subprocess' && policy.subprocess !== true) {
-      return failure(
-        'capability_unavailable',
-        'capability_unavailable',
-        'subprocess execution has no verified isolation boundary',
-      );
-    } else if (['git_metadata', 'control_plane', 'credential'].includes(normalizedBinding.action.kind)) {
-      return failure(
-        'paused',
-        'protected_path',
-        `${normalizedBinding.action.kind} actions cross the Relay control boundary`,
-      );
     }
     if (typeof execute !== 'function') {
       return failure('invalid_request', 'invalid_request', 'execute callback is required');

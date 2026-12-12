@@ -160,14 +160,14 @@ const runContext = () => ({
   trustedChannel: true,
   identity: {
     kind: 'initiator',
-    id: 'codex-backend',
+    id: 'initiator-1',
     authenticated: true,
   },
   run: {
     runId: 'run-1',
     mode: 'worktree',
     controlRoot: '/tmp/relay-collab-fixture',
-    initiatorId: 'codex-backend',
+    initiatorId: 'initiator-1',
     planRevision: 0,
     currentCandidateId: 'candidate-1',
     constraints: duties(),
@@ -209,7 +209,7 @@ const startRequest = () => ({
 });
 
 const startGrantContext = ({
-  initiatorId = 'codex-backend',
+  initiatorId = 'initiator-1',
   controlRoot = '/tmp/relay-collab-fixture',
   constraints = duties(),
   expiresAt = 1_900_000_100_000,
@@ -1227,6 +1227,38 @@ test('send_and_control_actions_enforce_recipient_and_operator_scope', async () =
     participantContext,
   );
   assertRejected(wrongInbox, 'unauthorized');
+});
+
+test('participant_ids_cannot_collide_with_the_initiator', async () => {
+  const { validateCollabRequest } = await loadCollab();
+  const start = validateCollabRequest(
+    startRequest(),
+    startGrantContext({ initiatorId: 'codex-backend' }),
+  );
+  assertRejected(start, 'invalid_request');
+
+  const plan = planArgs();
+  const planContext = runContext();
+  planContext.identity.id = 'codex-backend';
+  planContext.run.initiatorId = 'codex-backend';
+  assertRejected(validateCollabRequest(plan, planContext), 'invalid_request');
+
+  const inboxContext = runContext();
+  inboxContext.run.initiatorId = 'codex-backend';
+  inboxContext.run.participants = plan.participants;
+  inboxContext.identity = {
+    kind: 'participant',
+    id: 'codex-backend',
+    participantId: 'codex-backend',
+    authenticated: true,
+  };
+  const inbox = validateCollabRequest({
+    root: '/tmp/relay-collab-fixture',
+    action: 'inbox',
+    runId: 'run-1',
+    recipient: 'codex-backend',
+  }, inboxContext);
+  assertRejected(inbox, 'unauthorized');
 });
 
 test('kimi_effort_preserves_capability_unsupported', async () => {
