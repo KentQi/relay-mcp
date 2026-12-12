@@ -247,6 +247,7 @@ export const runPermissionMcpBroker = async ({
       || RELAY_PERMISSION_DEFAULT_CALL_TIMEOUT_MS,
   };
   let pending = '';
+  let discarding = false;
   const processLine = async (line) => {
     const value = line.trim();
     if (!value) return;
@@ -263,8 +264,18 @@ export const runPermissionMcpBroker = async ({
       && message.method.startsWith('notifications/');
     if (isNotification || hasId) await dispatchRequest(message, state);
   };
+  stdin.setEncoding('utf8');
   for await (const chunk of stdin) {
     pending += chunk.toString('utf8');
+    if (discarding) {
+      const newline = pending.indexOf('\n');
+      if (newline < 0) {
+        pending = '';
+        continue;
+      }
+      pending = pending.slice(newline + 1);
+      discarding = false;
+    }
     for (;;) {
       const newline = pending.indexOf('\n');
       if (newline < 0) break;
@@ -272,16 +283,17 @@ export const runPermissionMcpBroker = async ({
       pending = pending.slice(newline + 1);
       if (Buffer.byteLength(line, 'utf8') > MAX_FRAME_BYTES) {
         writeError(null, JSON_RPC_INVALID_REQUEST, 'request exceeded the frame limit');
-        return;
+        continue;
       }
       await processLine(line);
     }
     if (Buffer.byteLength(pending, 'utf8') > MAX_FRAME_BYTES) {
       writeError(null, JSON_RPC_INVALID_REQUEST, 'request exceeded the frame limit');
-      return;
+      pending = '';
+      discarding = true;
     }
   }
-  await processLine(pending);
+  if (!discarding) await processLine(pending);
 };
 
 const readSingleFrame = (socket, onValue, onError) => {
