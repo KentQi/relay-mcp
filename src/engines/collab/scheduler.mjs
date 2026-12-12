@@ -301,6 +301,27 @@ const cancellationRequested = (state, turn = null, node = null) => (
   || node?.status === 'cancelling'
 );
 
+const noLiveSessionCancellation = (cancellation) => {
+  const evidence = cancellation?.evidence;
+  const code = evidence?.code;
+  const message = cancellation?.message || evidence?.message || '';
+  return (
+    code === 'unknown_turn'
+    && /turn is not bound to an? (?:open adapter|managed(?: Claude)?) session/i.test(message)
+  ) || (
+    code === 'effect_unknown'
+    && /turn has no live ACP prompt evidence for cancellation/i.test(message)
+  );
+};
+
+const cancelIntentForTurn = (scheduler, runId, turnId) => (
+  Object.values(scheduler?.cancelIntents || {}).find((intent) => (
+    intent?.target?.runId === runId
+    && Array.isArray(intent.target.turnIds)
+    && intent.target.turnIds.includes(turnId)
+  )) || null
+);
+
 const siblingContinuationConflict = ({
   state,
   run,
@@ -420,7 +441,7 @@ const clearBlocked = (run) => {
 
 const allNodesComplete = (run) =>
   (run.nodes || []).length > 0
-  && run.nodes.every((node) => node.status === 'completed');
+  && run.nodes.every((node) => ['completed', 'cancelled'].includes(node.status));
 
 const writesTaskTree = (run, node) =>
   run.mode === 'worktree' && (node?.writeScope?.length || 0) > 0;
@@ -697,6 +718,18 @@ export class CollabScheduler {
               'plan',
               'finalize_in_progress',
               'the plan cannot change while finalization is publishing or published',
+              normalized.requestId,
+            ),
+          };
+        }
+        if (cancellationCommitted(state) || cancellationRequested(state)) {
+          return {
+            state,
+            events: [],
+            receipt: rejected(
+              'plan',
+              'run_cancelled',
+              'a cancelled or cancelling run cannot accept a new plan',
               normalized.requestId,
             ),
           };
@@ -2909,6 +2942,13 @@ export class CollabScheduler {
       'cancel idempotency key was reused with a different request or target',
       validated.details.request.requestId,
     );
+    const completedRunReceipt = rejected(
+      'cancel',
+      'run_completed',
+      'a completed run cannot be cancelled or rewritten',
+      validated.details.request.requestId,
+    );
+    if (run.status === 'completed') return completedRunReceipt;
     const cancelIntentTarget = (turnIds) => ({
       runId,
       nodeId: nodeId || null,
@@ -2941,14 +2981,17 @@ export class CollabScheduler {
     const pollutedCancellation = (state) => (
       state.cancelled === true
       && state.cancelling === true
-      && state.run.status === 'cancelling'
     );
     let requested;
     try {
       requested = await this.store.transact(runId, commitOptions, (state) => {
         const scheduler = ensureSchedulerState(state.run);
-        const cancelIntents = cancelIntentsFor(scheduler);
-        const existingIntent = cancelIntents[idempotencyKey] || null;
+        const existingCancelIntents = (
+          scheduler.cancelIntents
+          && typeof scheduler.cancelIntents === 'object'
+          && !Array.isArray(scheduler.cancelIntents)
+        ) ? scheduler.cancelIntents : {};
+        const existingIntent = existingCancelIntents[idempotencyKey] || null;
         if (existingIntent) {
           const existingTurns = intentTargetTurns(state, existingIntent);
           if (
@@ -2961,10 +3004,24 @@ export class CollabScheduler {
           return { state, result: { turns: clone(existingTurns) } };
         }
         if (cancellationCommitted(state)) return { state, receipt };
+        if (state.run.status === 'completed') {
+          return { state, result: completedRunReceipt };
+        }
         const targetTurns = state.run.turns.filter((turn) => !nodeId || turn.nodeId === nodeId);
         const unfinished = targetTurns.find((turn) => ['capturing', 'cancelling'].includes(turn.status));
         if (unfinished) {
-          return { state, result: { unfinished: clone(unfinished) } };
+          const stagedIntent = cancelIntentForTurn(
+            scheduler,
+            runId,
+            unfinished.turnId,
+          );
+          return {
+            state,
+            result: {
+              unfinished: clone(unfinished),
+              stagedRequestId: stagedIntent?.requestId || null,
+            },
+          };
         }
         if (!nodeId) {
           state.cancelling = true;
@@ -2981,7 +3038,9 @@ export class CollabScheduler {
           if (node) node.status = 'cancelling';
           if (turn.sessionKey) delete scheduler.executionSlots[turn.sessionKey];
         }
+        const cancelIntents = cancelIntentsFor(scheduler);
         cancelIntents[idempotencyKey] = {
+          requestId: validated.details.request.requestId,
           requestDigest: cancelDigest,
           target: cancelIntentTarget(
             requestedTurns.map((turn) => turn.turnId),
@@ -3001,6 +3060,7 @@ export class CollabScheduler {
       throw error;
     }
     if (requested.conflictReceipt) return requested.conflictReceipt;
+    if (requested.status === COLLAB_STATUSES.REJECTED) return requested;
     if (requested.status === COLLAB_STATUSES.COMPLETED) {
       if (!nodeId && pollutedCancellation(recovered.state)) {
         await this.store.transact(runId, {}, (state) => {
@@ -3016,7 +3076,9 @@ export class CollabScheduler {
       return blockedResult({
         code: 'effect_unknown',
         message: `turn ${requested.unfinished.turnId} is ${requested.unfinished.status}`,
-        continueCondition: 'wait for capture or reconcile the existing cancellation before retrying',
+        continueCondition: requested.stagedRequestId
+          ? `reuse the original requestId ${JSON.stringify(requested.stagedRequestId)} to finish the staged cancellation`
+          : 'wait for capture or reconcile the existing cancellation before retrying',
       });
     }
     const evidence = [];
@@ -3034,6 +3096,37 @@ export class CollabScheduler {
         cancellation = {
           status: ['terminated', 'isolated'].includes(error?.status) ? error.status : 'unknown',
           message: error?.message || String(error),
+          evidence: error?.evidence || null,
+          callRef: error?.callRef || turn.callRef || null,
+        };
+      }
+      if (!['terminated', 'isolated'].includes(cancellation?.status)) {
+        try {
+          const probe = await this.runtime.probeTurn(adapter, turn, {
+            runId,
+            participantId: participant.participantId,
+          });
+          if (['terminated', 'isolated'].includes(probe?.status)) {
+            cancellation = {
+              ...probe,
+              callRef: probe.callRef || cancellation.callRef || turn.callRef || null,
+              cancellation,
+            };
+          }
+        } catch (error) {
+          cancellation = {
+            ...cancellation,
+            probeError: error?.message || String(error),
+          };
+        }
+      }
+      if (noLiveSessionCancellation(cancellation)) {
+        cancellation = {
+          status: 'isolated',
+          callRef: cancellation.callRef || turn.callRef || null,
+          message: cancellation.message,
+          evidence: clone(cancellation.evidence),
+          isolationEvidence: clone(cancellation.evidence),
         };
       }
       evidence.push({ turnId: turn.turnId, cancellation });
@@ -3303,6 +3396,7 @@ export class CollabScheduler {
         const intent = currentScheduler.dispatchIntents.find(
           (item) => item.turnId === turn.turnId,
         );
+        if (cancelIntentForTurn(currentScheduler, runId, turn.turnId)) continue;
         turn.status = 'effect_unknown';
         turn.callRef = turn.callRef || intent?.callRef || null;
         turn.unknownReason = orphan.status === 'active'
