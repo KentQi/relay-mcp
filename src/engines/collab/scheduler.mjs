@@ -2305,6 +2305,15 @@ export class CollabScheduler {
     requestId = null,
     identity: suppliedIdentity = null,
   } = {}) {
+    const beforeResume = await this.store.recover(runId);
+    if (beforeResume.state.cancelled === true || beforeResume.state.run.status === 'cancelled') {
+      return blockedResult({
+        code: 'run_cancelled',
+        message: 'a cancelled run cannot resume without a new run and binding',
+        waitingOn: [],
+        continueCondition: 'start a new run instead of reactivating the settled binding',
+      });
+    }
     await this.#reconcileOrphanedTurns(runId);
     let recovered = await this.store.recover(runId);
     let run = recovered.state.run;
@@ -2463,14 +2472,14 @@ export class CollabScheduler {
     if (validated.status !== COLLAB_STATUSES.VALIDATED) return validated;
     const requested = await this.store.transact(runId, {}, (state) => {
       const scheduler = ensureSchedulerState(state.run);
-      if (!nodeId) {
-        state.cancelling = true;
-        state.run.status = 'cancelling';
-      }
       const targetTurns = state.run.turns.filter((turn) => !nodeId || turn.nodeId === nodeId);
       const unfinished = targetTurns.find((turn) => ['capturing', 'cancelling'].includes(turn.status));
       if (unfinished) {
         return { state, result: { unfinished: clone(unfinished) } };
+      }
+      if (!nodeId) {
+        state.cancelling = true;
+        state.run.status = 'cancelling';
       }
       const requestedTurns = targetTurns.filter((turn) => (
         ['active', 'waiting', 'effect_unknown', 'permission_required'].includes(turn.status)
@@ -2733,7 +2742,7 @@ export class CollabScheduler {
     const run = recovered.state.run;
     const scheduler = ensureSchedulerState(run);
     const orphans = run.turns.filter((turn) => {
-      if (turn.status !== 'active') return false;
+      if (!['active', 'capturing', 'cancelling'].includes(turn.status)) return false;
       const intent = scheduler.dispatchIntents.find((item) => item.turnId === turn.turnId);
       return (
         this.effectUnknownPending.has(turn.turnId)
@@ -2747,13 +2756,15 @@ export class CollabScheduler {
       const currentScheduler = ensureSchedulerState(state.run);
       for (const orphan of orphans) {
         const turn = state.run.turns.find((item) => item.turnId === orphan.turnId);
-        if (!turn || turn.status !== 'active') continue;
+        if (!turn || !['active', 'capturing', 'cancelling'].includes(turn.status)) continue;
         const intent = currentScheduler.dispatchIntents.find(
           (item) => item.turnId === turn.turnId,
         );
         turn.status = 'effect_unknown';
         turn.callRef = turn.callRef || intent?.callRef || null;
-        turn.unknownReason = 'scheduler process changed after the dispatch intent was committed';
+        turn.unknownReason = orphan.status === 'active'
+          ? 'scheduler process changed after the dispatch intent was committed'
+          : `scheduler process changed while the turn was ${orphan.status}`;
         const node = nodeOf(state.run, turn.nodeId);
         if (node) {
           node.status = 'effect_unknown';

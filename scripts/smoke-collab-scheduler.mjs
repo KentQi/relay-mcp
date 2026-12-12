@@ -988,6 +988,112 @@ test('node_cancel_preserves_global_scheduling_and_sibling_result_acceptance', as
   }
 });
 
+test('rejected_capture_cancel_does_not_persist_cancelling_state', async () => {
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  const fixture = await setupRun({
+    runId: 'run-rejected-capture-cancel',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.run.nodes[0].status = 'capturing';
+      state.run.turns = [{
+        turnId: 'turn-capturing-live',
+        nodeId: 'n1',
+        nodeRevision: 1,
+        participantId: 'a',
+        attempt: 1,
+        status: 'capturing',
+        runnerId: fixture.scheduler.runnerId,
+      }];
+      return { state };
+    });
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-live-capture',
+    });
+    assert.equal(cancelled.status, 'blocked');
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    assert.notEqual(snapshot.cancelling, true);
+    assert.equal(snapshot.run.status, 'active');
+    assert.equal(snapshot.run.turns[0].status, 'capturing');
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('resume_reconciles_orphaned_capturing_and_cancelling_turns', async () => {
+  for (const orphanedStatus of ['capturing', 'cancelling']) {
+    const adapter = createSyntheticAdapter({
+      adapterId: 'a',
+      script: async () => ({ outcome: 'propose', body: { recovered: orphanedStatus } }),
+    });
+    adapter.setStateProbe(() => ({ status: 'terminated', evidence: 'old runner exited' }));
+    const fixture = await setupRun({
+      runId: `run-orphan-${orphanedStatus}`,
+      participants: [participant('a')],
+      nodes: [node('n1', 'a')],
+      adapters: { a: adapter },
+    });
+    try {
+      await fixture.store.transact(fixture.runId, {}, (state) => {
+        state.run.nodes[0].status = orphanedStatus;
+        state.run.turns = [{
+          turnId: `turn-${orphanedStatus}-orphan`,
+          nodeId: 'n1',
+          nodeRevision: 1,
+          participantId: 'a',
+          attempt: 1,
+          status: orphanedStatus,
+          runnerId: 'crashed-runner',
+          sessionKey: 'a',
+        }];
+        return { state };
+      });
+      const resumed = await fixture.scheduler.resume(fixture.runId, {
+        requestId: `resume-${orphanedStatus}-orphan`,
+      });
+      assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+      assert.equal(adapter.calls, 1);
+      const snapshot = await fixture.scheduler.status(fixture.runId);
+      assert.equal(snapshot.run.turns[0].status, 'cancelled');
+      assert.equal(snapshot.run.results.filter((item) => item.status === 'accepted').length, 1);
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('cancelled_run_cannot_resume_without_a_binding', async () => {
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  const fixture = await setupRun({
+    runId: 'run-cancelled-resume',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.cancelled = true;
+      state.run.status = 'cancelled';
+      return { state };
+    });
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      requestId: 'resume-cancelled-run',
+    });
+    assert.equal(resumed.status, 'blocked');
+    assert.equal(resumed.blocked.code, 'run_cancelled');
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.cancelled, true);
+    assert.equal(snapshot.run.status, 'cancelled');
+    assert.equal(adapter.calls, 0);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('expired_turn_budget_and_stale_late_results_fail_closed', async () => {
   const adapter = createSyntheticAdapter({
     adapterId: 'a',
