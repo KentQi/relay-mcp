@@ -1,5 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import {
+  chmod,
+  lstat,
+  mkdtemp,
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  rmdir,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -476,6 +485,79 @@ const candidateRootFor = (controlRoot, runId, finalizeId) => path.join(
   finalizeId,
   'candidate',
 );
+
+const assertPrivateEmptyHooksDirectory = async (hooksRoot) => {
+  const hooksStat = await lstat(hooksRoot).catch((error) => {
+    if (error?.code === 'ENOENT') {
+      fail('candidate_hooks_unsafe', 'candidate Git hooks directory is missing');
+    }
+    throw error;
+  });
+  if (hooksStat.isSymbolicLink() || !hooksStat.isDirectory()) {
+    fail('candidate_hooks_unsafe', 'candidate Git hooks path is not a real directory');
+  }
+  if (
+    process.platform !== 'win32'
+    && (
+      (typeof process.getuid === 'function' && hooksStat.uid !== process.getuid())
+      || (hooksStat.mode & 0o077) !== 0
+      || (hooksStat.mode & 0o222) !== 0
+    )
+  ) {
+    fail('candidate_hooks_unsafe', 'candidate Git hooks directory is not private and non-writable');
+  }
+  const entries = await readdir(hooksRoot);
+  if (entries.length !== 0) {
+    fail(
+      'candidate_hooks_unsafe',
+      `candidate Git hooks directory is not empty (${entries.length} entr${entries.length === 1 ? 'y' : 'ies'})`,
+    );
+  }
+};
+
+const preparePrivateEmptyHooksDirectory = async (finalizeRoot) => {
+  const legacyHooksRoot = path.join(finalizeRoot, 'empty-hooks');
+  const legacy = await lstat(legacyHooksRoot).catch((error) => {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (legacy) {
+    if (legacy.isSymbolicLink() || !legacy.isDirectory()) {
+      fail('candidate_hooks_unsafe', 'legacy candidate Git hooks path is not a real directory');
+    }
+    const entries = await readdir(legacyHooksRoot);
+    if (entries.length !== 0) {
+      fail(
+        'candidate_hooks_unsafe',
+        `legacy candidate Git hooks directory is not empty (${entries.length} entr${entries.length === 1 ? 'y' : 'ies'})`,
+      );
+    }
+    try {
+      await rmdir(legacyHooksRoot);
+    } catch (error) {
+      fail(
+        'candidate_hooks_unsafe',
+        `legacy candidate Git hooks directory could not be removed safely: ${error?.message || error}`,
+      );
+    }
+  }
+  const hooksRoot = await mkdtemp(path.join(finalizeRoot, '.empty-hooks-'));
+  if (process.platform !== 'win32') {
+    await chmod(hooksRoot, 0o500);
+  }
+  await assertPrivateEmptyHooksDirectory(hooksRoot);
+  return hooksRoot;
+};
+
+const cleanupPrivateEmptyHooksDirectory = async (hooksRoot) => {
+  const hooksStat = await lstat(hooksRoot).catch((error) => {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!hooksStat) return;
+  await assertPrivateEmptyHooksDirectory(hooksRoot);
+  await rmdir(hooksRoot);
+};
 
 const claimForTask = async (controlRoot, task, {
   now = Date.now(),
@@ -1670,83 +1752,28 @@ export class CollabFinalizer {
         path.relative(this.controlRoot, finalizeRoot),
         'candidate finalize root',
       );
+      await assertNoSymlinkComponents(
+        this.controlRoot,
+        path.relative(this.controlRoot, candidateRoot),
+        'candidate leaf',
+      );
     } catch (error) {
       fail('symlink_escape', error?.message || String(error));
     }
     await mkdir(finalizeRoot, { recursive: true, mode: 0o700 });
-    const emptyHooks = path.join(finalizeRoot, 'empty-hooks');
-    await mkdir(emptyHooks, { recursive: true, mode: 0o700 });
-    const gitNoHooks = (...args) => gitRun(
-      binding.executionRoot,
-      '-c',
-      `core.hooksPath=${emptyHooks}`,
-      ...args,
-    );
-    if (await registeredWorktree(binding.executionRoot, candidateRoot)) {
-      const removed = await gitNoHooks(
-        'worktree',
-        'remove',
-        '--force',
-        candidateRoot,
-      );
-      if (!removed.ok) {
-        fail(
-          'candidate_cleanup_failed',
-          removed.stderr || removed.stdout || 'failed to remove owned candidate worktree',
+    let emptyHooks = null;
+    try {
+      emptyHooks = await preparePrivateEmptyHooksDirectory(finalizeRoot);
+      const gitNoHooks = async (...args) => {
+        await assertPrivateEmptyHooksDirectory(emptyHooks);
+        return gitRun(
+          binding.executionRoot,
+          '-c',
+          `core.hooksPath=${emptyHooks}`,
+          ...args,
         );
-      }
-    } else {
-      const existing = await lstat(candidateRoot).catch((error) => {
-        if (error?.code === 'ENOENT') return null;
-        throw error;
-      });
-      if (existing) {
-        fail(
-          'candidate_environment_orphan',
-          'candidate path exists without an exact Git worktree ownership record',
-        );
-      }
-    }
-
-    const headTree = await gitOrFail(
-      binding.executionRoot,
-      'rev-parse',
-      `${candidate.expectedHead}^{tree}`,
-    );
-    let candidateCommit = candidate.expectedHead;
-    if (headTree !== candidate.treeSha) {
-      candidateCommit = await gitOrFail(
-        binding.executionRoot,
-        'commit-tree',
-        candidate.treeSha,
-        '-p',
-        candidate.expectedHead,
-        '-m',
-        `relay collab candidate ${candidate.candidateId}`,
-      );
-    }
-    const added = await gitNoHooks(
-      'worktree',
-      'add',
-      '--detach',
-      candidateRoot,
-      candidateCommit,
-    );
-    if (!added.ok) {
-      fail('candidate_environment_failed', added.stderr || added.stdout || 'git worktree add failed');
-    }
-    return {
-      path: candidateRoot,
-      commit: candidateCommit,
-      cleanup: async () => {
-        const ownership = await this.store.recover(runId);
-        if (
-          ownership.state.finalize?.finalizeId !== finalizeId
-          || ownership.state.finalize?.publishIntent?.acceptanceRoot !== candidateRoot
-        ) {
-          return;
-        }
-        if (!await registeredWorktree(binding.executionRoot, candidateRoot)) return;
+      };
+      if (await registeredWorktree(binding.executionRoot, candidateRoot)) {
         const removed = await gitNoHooks(
           'worktree',
           'remove',
@@ -1759,8 +1786,81 @@ export class CollabFinalizer {
             removed.stderr || removed.stdout || 'failed to remove owned candidate worktree',
           );
         }
-      },
-    };
+      } else {
+        const existing = await lstat(candidateRoot).catch((error) => {
+          if (error?.code === 'ENOENT') return null;
+          throw error;
+        });
+        if (existing) {
+          fail(
+            'candidate_environment_orphan',
+            'candidate path exists without an exact Git worktree ownership record',
+          );
+        }
+      }
+
+      const headTree = await gitOrFail(
+        binding.executionRoot,
+        'rev-parse',
+        `${candidate.expectedHead}^{tree}`,
+      );
+      let candidateCommit = candidate.expectedHead;
+      if (headTree !== candidate.treeSha) {
+        candidateCommit = await gitOrFail(
+          binding.executionRoot,
+          'commit-tree',
+          candidate.treeSha,
+          '-p',
+          candidate.expectedHead,
+          '-m',
+          `relay collab candidate ${candidate.candidateId}`,
+        );
+      }
+      const added = await gitNoHooks(
+        'worktree',
+        'add',
+        '--detach',
+        candidateRoot,
+        candidateCommit,
+      );
+      if (!added.ok) {
+        fail('candidate_environment_failed', added.stderr || added.stdout || 'git worktree add failed');
+      }
+      return {
+        path: candidateRoot,
+        commit: candidateCommit,
+        cleanup: async () => {
+          try {
+            const ownership = await this.store.recover(runId);
+            if (
+              ownership.state.finalize?.finalizeId === finalizeId
+              && ownership.state.finalize?.publishIntent?.acceptanceRoot === candidateRoot
+              && await registeredWorktree(binding.executionRoot, candidateRoot)
+            ) {
+              const removed = await gitNoHooks(
+                'worktree',
+                'remove',
+                '--force',
+                candidateRoot,
+              );
+              if (!removed.ok) {
+                fail(
+                  'candidate_cleanup_failed',
+                  removed.stderr || removed.stdout || 'failed to remove owned candidate worktree',
+                );
+              }
+            }
+          } finally {
+            await cleanupPrivateEmptyHooksDirectory(emptyHooks);
+          }
+        },
+      };
+    } catch (error) {
+      if (emptyHooks) {
+        await cleanupPrivateEmptyHooksDirectory(emptyHooks).catch(() => {});
+      }
+      throw error;
+    }
   }
 
   async #commitReceipt(root, sha, label) {

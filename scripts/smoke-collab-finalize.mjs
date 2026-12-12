@@ -225,6 +225,28 @@ const freezeAndConfirm = async ({
   return frozen;
 };
 
+const pendingFinalizePaths = ({
+  controlRoot,
+  runId,
+  candidateId = 'candidate-1',
+  evidenceDigest = sha256('evidence'),
+}) => {
+  const finalizeId = collabFinalizeId({
+    runId,
+    candidateId,
+    evidenceDigest,
+  });
+  const runRoot = path.join(controlRoot, '.relay', 'collab', runId);
+  const finalizeRoot = path.join(runRoot, 'finalize', finalizeId);
+  return {
+    finalizeId,
+    runRoot,
+    finalizeRoot,
+    legacyHooksRoot: path.join(finalizeRoot, 'empty-hooks'),
+    candidateRoot: path.join(finalizeRoot, 'candidate'),
+  };
+};
+
 const setupManagedRun = async (tag, {
   task = 'T901',
   model = 'model-a',
@@ -1381,6 +1403,168 @@ test('candidate_root_symlink_component_is_rejected', async (t) => {
     `candidate materialization changed the local fixture (${fixtureKind})`,
   );
   assert.equal(existsSync(finalizePath), true);
+});
+
+test('candidate_leaf_sentinel_is_rejected_before_mutation', async () => {
+  const fixture = await setupManagedRun('candidate-leaf-sentinel', {
+    acceptance: 'test:scripts/acceptance.mjs',
+    files: {
+      'src/result.txt': 'candidate leaf fixture\n',
+      'scripts/acceptance.mjs': 'process.exit(0);\n',
+    },
+  });
+  let sessionCalls = 0;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => {
+      sessionCalls += 1;
+      return fakePublishResult(args, internal);
+    },
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'reject an existing candidate leaf',
+    requestId: 'finalize-candidate-leaf-sentinel',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const paths = pendingFinalizePaths(fixture);
+  mkdirSync(paths.finalizeRoot, { recursive: true });
+  writeFileSync(
+    paths.candidateRoot,
+    'ordinary candidate leaf sentinel\n',
+    'utf8',
+  );
+  const entriesBefore = readdirSync(paths.finalizeRoot).sort();
+
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+
+  assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal(receipt.status, 'paused', JSON.stringify(receipt));
+  assert.equal(receipt.code, 'symlink_escape', JSON.stringify(receipt));
+  assert.equal(sessionCalls, 0);
+  assert.equal(
+    readFileSync(paths.candidateRoot, 'utf8'),
+    'ordinary candidate leaf sentinel\n',
+  );
+  assert.deepEqual(readdirSync(paths.finalizeRoot).sort(), entriesBefore);
+});
+
+test('candidate_hooks_sentinel_is_rejected_before_git', async () => {
+  const fixture = await setupManagedRun('candidate-hooks-sentinel', {
+    acceptance: 'test:scripts/acceptance.mjs',
+    files: {
+      'src/result.txt': 'candidate hooks fixture\n',
+      'scripts/acceptance.mjs': 'process.exit(0);\n',
+    },
+  });
+  let sessionCalls = 0;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => {
+      sessionCalls += 1;
+      return fakePublishResult(args, internal);
+    },
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'reject non-empty legacy hooks',
+    requestId: 'finalize-candidate-hooks-sentinel',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const paths = pendingFinalizePaths(fixture);
+  mkdirSync(paths.legacyHooksRoot, { recursive: true });
+  const sentinelPath = path.join(paths.legacyHooksRoot, 'ordinary-sentinel.txt');
+  writeFileSync(sentinelPath, 'ordinary hooks sentinel\n', 'utf8');
+  const entriesBefore = readdirSync(paths.finalizeRoot).sort();
+  const worktreesBefore = git(fixture.executionRoot, 'worktree', 'list', '--porcelain');
+
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+
+  assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal(receipt.status, 'paused', JSON.stringify(receipt));
+  assert.equal(receipt.code, 'candidate_hooks_unsafe', JSON.stringify(receipt));
+  assert.equal(sessionCalls, 0);
+  assert.equal(readFileSync(sentinelPath, 'utf8'), 'ordinary hooks sentinel\n');
+  assert.deepEqual(readdirSync(paths.finalizeRoot).sort(), entriesBefore);
+  assert.equal(
+    git(fixture.executionRoot, 'worktree', 'list', '--porcelain'),
+    worktreesBefore,
+  );
+});
+
+test('candidate_hooks_empty_legacy_directory_is_replaced_and_cleaned', async () => {
+  const fixture = await setupManagedRun('candidate-hooks-fresh', {
+    acceptance: 'test:scripts/acceptance.mjs',
+    files: {
+      'src/result.txt': 'candidate fresh hooks fixture\n',
+      'scripts/acceptance.mjs': 'process.exit(0);\n',
+    },
+  });
+  let sessionCalls = 0;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => {
+      sessionCalls += 1;
+      return fakePublishResult(args, internal);
+    },
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'replace an empty legacy hooks directory',
+    requestId: 'finalize-candidate-hooks-fresh',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const paths = pendingFinalizePaths(fixture);
+  mkdirSync(paths.legacyHooksRoot, { recursive: true });
+  assert.deepEqual(readdirSync(paths.legacyHooksRoot), []);
+
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+
+  assert.equal(receipt.ok, true, JSON.stringify(receipt));
+  assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+  assert.equal(sessionCalls, 1);
+  assert.equal(existsSync(paths.legacyHooksRoot), false);
+  assert.equal(existsSync(paths.candidateRoot), false);
+  const hookEntries = existsSync(paths.finalizeRoot)
+    ? readdirSync(paths.finalizeRoot).filter((entry) => entry.includes('hook'))
+    : [];
+  assert.deepEqual(hookEntries, []);
 });
 
 test('result_workspace_release_uses_directory_cleanup', async () => {
