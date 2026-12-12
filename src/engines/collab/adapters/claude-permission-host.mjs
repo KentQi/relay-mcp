@@ -854,6 +854,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
 
   const adapter = {
     adapterId: 'claude-code-permission-host',
+    fenceCustody: 'context',
     binary,
 
     getCapability() {

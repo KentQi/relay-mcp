@@ -490,6 +490,12 @@ export class CollabRuntime {
     return session;
   }
 
+  withLiveFence(session, executionFence) {
+    return session && executionFence
+      ? { ...session, executionFence }
+      : session;
+  }
+
   rememberLiveTurn(runId, participantId, turn) {
     if (runId && participantId && turn) {
       this.liveTurns.set(`${runId}\0${participantId}`, turn);
@@ -546,6 +552,7 @@ export class CollabRuntime {
         return failure('invalid_request', 'session_cwd_mismatch', 'session cwd does not match the P5 workspace');
       }
     }
+    let fenceObservation = null;
     if (session.executionFence != null) {
       if (!executionFence) {
         return failure(
@@ -566,8 +573,25 @@ export class CollabRuntime {
         },
       );
       if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'openSession');
+      fenceObservation = { observed: true, omitted: false, custody: 'adapter' };
+    } else if (executionFence) {
+      if (adapter?.fenceCustody === 'context') {
+        fenceObservation = { observed: false, omitted: true, custody: 'context' };
+      } else if (session.fenceEnforced === true) {
+        fenceObservation = { observed: false, omitted: true, custody: 'attested' };
+      } else {
+        return failure(
+          'invalid_request',
+          'session_fence_mismatch',
+          'adapter omitted the execution fence without context custody or enforcement evidence',
+          { requirement: 'executionFence' },
+        );
+      }
     }
-    return success('bound', { session });
+    return success('bound', {
+      session,
+      ...(fenceObservation ? { fenceObservation } : {}),
+    });
   }
 
   async openSession(adapter, context) {
@@ -601,7 +625,11 @@ export class CollabRuntime {
           workspace: context.cwd ? { path: context.cwd } : null,
           executionFence: context.executionFence,
         });
-        if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, bound.session);
+        if (bound.ok) {
+          const session = this.withLiveFence(bound.session, context.executionFence);
+          this.rememberLiveSession(context.runId, context.participantId, session);
+          return { ...bound, session };
+        }
         return bound;
       }
       if (receipt.ok !== true) return normalizedFailure(receipt, 'openSession');
@@ -615,7 +643,11 @@ export class CollabRuntime {
         workspace: context.cwd ? { path: context.cwd } : null,
         executionFence: context.executionFence,
       });
-      if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, bound.session);
+      if (bound.ok) {
+        const session = this.withLiveFence(bound.session, context.executionFence);
+        this.rememberLiveSession(context.runId, context.participantId, session);
+        return { ...bound, session };
+      }
       return bound;
     } catch (error) {
       return failure(
@@ -646,10 +678,15 @@ export class CollabRuntime {
     }
     const session = {
       ...clone(sessionRecord),
-      executionFence: context.executionFence || null,
+      executionFence: context.executionFence
+        ? this.executionFenceRecord(context.executionFence)
+        : sessionRecord.executionFence || null,
     };
     if (typeof adapter?.resumeSession !== 'function') {
-      return success('native', { session, mode: 'resume-handle' });
+      return success('native', {
+        session: this.withLiveFence(session, context.executionFence),
+        mode: 'resume-handle',
+      });
     }
     try {
       const receipt = await adapter.resumeSession(session, {
@@ -670,9 +707,10 @@ export class CollabRuntime {
           workspace: { path: context.cwd },
           executionFence: context.executionFence,
         });
-        if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, bound.session);
+        const liveSession = this.withLiveFence(bound.session, context.executionFence);
+        if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, liveSession);
         return bound.ok
-          ? success('native', { session: bound.session, mode: 'resume-handle' })
+          ? success('native', { session: liveSession, mode: 'resume-handle' })
           : bound;
       }
       if (receipt.ok !== true) {
@@ -699,9 +737,10 @@ export class CollabRuntime {
         workspace: { path: context.cwd },
         executionFence: context.executionFence,
       });
-      if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, bound.session);
+      const liveSession = this.withLiveFence(bound.session, context.executionFence);
+      if (bound.ok) this.rememberLiveSession(context.runId, context.participantId, liveSession);
       return bound.ok
-        ? success('native', { session: bound.session, mode: receipt.mode || 'native' })
+        ? success('native', { session: liveSession, mode: receipt.mode || 'native' })
         : bound;
     } catch (error) {
       if (['native_resume_unavailable', 'capability_unsupported'].includes(error?.code)) {

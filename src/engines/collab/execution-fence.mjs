@@ -42,6 +42,8 @@ const sessionFenceMismatch = (message, details = null) =>
   );
 
 const directoryIdentity = async (target) => {
+  const requested = await lstat(target, { bigint: true });
+  if (requested.isSymbolicLink() || !requested.isDirectory()) return null;
   const real = await realpath(target);
   const metadata = await lstat(real, { bigint: true });
   if (metadata.isSymbolicLink() || !metadata.isDirectory()) return null;
@@ -51,6 +53,8 @@ const directoryIdentity = async (target) => {
     typeof metadata.dev !== 'bigint'
     || typeof metadata.ino !== 'bigint'
     || metadata.ino <= 0n
+    || requested.dev !== metadata.dev
+    || requested.ino !== metadata.ino
     || await realpath(target) !== real
   ) {
     return null;
@@ -97,7 +101,7 @@ export const validateCollabExecutionFenceHandle = async (
     || typeof value.workspaceRoot !== 'string'
     || !Array.isArray(value.writeScope)
     || typeof value.tempRoot !== 'string'
-    || (brandedFence && !executable)
+    || !executable
     || (captureIdentity && (brandedFence || factoryVerified !== true))
   ) {
     return sessionFenceMismatch('a live trusted execution fence is required');

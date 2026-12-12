@@ -1244,6 +1244,7 @@ export const createKimiAcpAdapter = (options = {}) => {
 
   const adapter = {
     adapterId: KIMI_ACP_ADAPTER_ID,
+    fenceCustody: 'context',
     getCapability: () => clone(capability),
     getCapabilityError: () => clone(capabilityErrorValue),
 

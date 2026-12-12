@@ -3,6 +3,7 @@ import { createCliAdapter } from '../../../src/engines/collab/adapters/registry.
 export const createSyntheticAdapter = (options = {}) =>
   createCliAdapter({
     adapterId: 'synthetic',
+    fenceCustody: 'context',
     binary: options.binary || '/fixture/synthetic-harness',
     version: 'fixture-1',
     evidenceRef: 'fixture://collab/synthetic-adapter',
