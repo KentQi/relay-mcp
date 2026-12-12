@@ -411,8 +411,8 @@ const collectLegacyReceiptCases = async () => {
 
     const tasksPath = path.join(root, 'TASKS.md');
     const tasks = readFileSync(tasksPath, 'utf8').replace(/\r?\n/g, '\r\n').replace(
-      '## 待办\n',
-      '## 待办\n- [ ] T900 Legacy acceptance failure\n  验收: npm test\n',
+      /^(## 待办)(\r?\n)/m,
+      (_, heading, eol) => [heading, '- [ ] T900 Legacy acceptance failure', '  验收: npm test', ''].join(eol),
     );
     writeFileSync(tasksPath, tasks);
 
