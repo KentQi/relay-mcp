@@ -211,6 +211,14 @@ const defaultCommandRunner = async ({
       if (signal.aborted) terminate();
       else signal.addEventListener('abort', terminate, { once: true });
     }
+    child.stdin.on('error', (error) => {
+      finish({
+        exitCode: null,
+        signal: null,
+        stdout,
+        stderr: `${stderr}${safeMessage(error)}`,
+      });
+    });
     if (typeof input === 'string' && input.length > 0) child.stdin.end(input);
     else child.stdin.end();
   });

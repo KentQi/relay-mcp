@@ -450,6 +450,26 @@ test('ordered_notifications_are_opt_in_and_bounded', async (t) => {
   assert.match(protocolError?.message || '', /maxPendingNotifications|notification backlog/i);
 });
 
+test('request_timeout_races_a_blocked_stdin_write', async () => {
+  const transport = spawnJsonlRpc({
+    command: process.execPath,
+    args: ['-e', 'process.stdin.pause(); setInterval(() => {}, 1000);'],
+    requestTimeoutMs: 100,
+  });
+  const startedAt = Date.now();
+  try {
+    await assert.rejects(
+      transport.request('session/prompt', {
+        prompt: [{ type: 'text', text: 'x'.repeat(8 * 1024 * 1024) }],
+      }, { timeoutMs: 100 }),
+      (error) => error?.code === 'rpc_timeout',
+    );
+    assert.ok(Date.now() - startedAt < 2_000, 'request remained blocked on stdin');
+  } finally {
+    await transport.close({ force: true });
+  }
+});
+
 test('kimi_initialize_success_does_not_hide_session_new_provider_failure', async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-stdio-fail-'));
   const workspace = await realpath(directory);
