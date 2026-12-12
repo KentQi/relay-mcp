@@ -787,7 +787,7 @@ const classifyDurableRunState = async ({
   if (run.rootIdentity == null && run.controlRoot !== root) {
     let storedRootState;
     try {
-      await lstat(run.controlRoot);
+      await lstat(path.resolve(run.controlRoot));
       storedRootState = 'present';
     } catch (error) {
       storedRootState = error?.code === 'ENOENT' ? 'missing' : 'unknown';
