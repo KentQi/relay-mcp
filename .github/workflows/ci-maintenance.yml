@@ -6,9 +6,6 @@ on:
 permissions:
   contents: read
 
-env:
-  NODE_TEST_CONTEXT: ""
-
 jobs:
   maintenance-core:
     name: relay-maintenance-core-linux-x64-node24

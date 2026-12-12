@@ -1,4 +1,9 @@
 #!/usr/bin/env node
+if (Object.hasOwn(process.env, 'NODE_TEST_CONTEXT')) {
+  console.error('Unset NODE_TEST_CONTEXT before running CI. Node can otherwise skip all test files.');
+  process.exit(1);
+}
+
 const expected = {
   platform: process.env.EXPECTED_PLATFORM,
   arch: process.env.EXPECTED_ARCH,

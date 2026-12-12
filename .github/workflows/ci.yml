@@ -8,9 +8,6 @@ on:
 permissions:
   contents: read
 
-env:
-  NODE_TEST_CONTEXT: ""
-
 jobs:
   workflow-hygiene:
     name: relay-workflow-hygiene
