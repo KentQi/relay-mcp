@@ -543,6 +543,62 @@ test('claude_host_bridges_real_mcp_tools_calls_to_exact_permission_decisions', a
   assert.equal(reused.result.code, 'approval_consumed');
 });
 
+test('claude_host_returns_pending_event_that_predates_the_decision_cursor', async (t) => {
+  const { createClaudePermissionHostAdapter } = await loadHostAdapter();
+  const fake = await createFakeClaude(t, 'two-reads');
+  const adapter = createClaudePermissionHostAdapter({
+    binary: fake.binary,
+    profile: trustedProfile(),
+    env: { RELAY_FAKE_CLAUDE_SCENARIO: fake.scenario },
+    permissionTtlMs: 5000,
+    terminationGraceMs: 250,
+  });
+  const session = await openSession(adapter);
+  const pending = await adapter.startTurn(session, {
+    runId: 'run-1',
+    nodeId: 'node-1',
+    turnId: 'turn-predecided-sibling',
+    messages: [{ messageId: 'msg-predecided-sibling', body: 'read two fixture files' }],
+    inputRefs: [],
+  });
+  assert.equal(pending.status, 'permission_required', JSON.stringify(pending));
+
+  const first = pending.turn.permissionRequests[0];
+  const siblingPath = `${ROOT}/sibling.txt`;
+  const siblingAction = { kind: 'file_read', path: siblingPath };
+  const sibling = {
+    ...structuredClone(first),
+    permissionRequestId: 'permission-predecided-sibling',
+    officialRequestId: 'toolu-predecided-sibling',
+    input: { file_path: siblingPath },
+    action: siblingAction,
+    actionDigest: collabConstraintsDigest(siblingAction),
+    issuedAt: first.issuedAt + 1,
+    status: 'pending',
+  };
+  const siblingEvent = {
+    type: 'permission_request',
+    turnId: pending.turn.turnId,
+    data: sibling,
+  };
+
+  pending.turn.permissionRequests.push(sibling);
+  pending.turn.events.push(siblingEvent);
+
+  try {
+    const continued = await adapter.respondPermission(
+      first,
+      trustedDecision(first, { decision: 'deny' }),
+    );
+    assert.equal(continued.ok, true, JSON.stringify(continued));
+    assert.equal(continued.status, 'permission_required', JSON.stringify(continued));
+    assert.deepEqual(continued.permissionRequests, [sibling]);
+    assert.deepEqual(continued.events, [siblingEvent]);
+  } finally {
+    await adapter.closeSession(session).catch(() => null);
+  }
+});
+
 test('claude_host_probe_rejects_a_version_that_differs_from_the_profile', async (t) => {
   const { createClaudePermissionHostAdapter } = await loadHostAdapter();
   const fake = await createFakeClaude(t, 'unused', { version: '2.1.324' });

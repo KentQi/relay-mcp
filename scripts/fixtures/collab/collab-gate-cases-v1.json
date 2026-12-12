@@ -489,7 +489,8 @@
         "claude_host_honors_custom_mcp_server_and_permission_tool_names",
         "claude_host_rejects_unsafe_mcp_server_and_permission_tool_overrides",
         "claude_host_requires_authenticated_user_and_integer_grant_bindings",
-        "claude_host_blocks_sessions_until_measurement_has_passed"
+        "claude_host_blocks_sessions_until_measurement_has_passed",
+        "claude_host_returns_pending_event_that_predates_the_decision_cursor"
       ]
     },
     {
