@@ -154,6 +154,7 @@ const runFixtureSuite = async (
   {
     runnerPath = path.join(ROOT, 'scripts', 'collab-gate-node-test-runner.mjs'),
     timeoutMs = 10_000,
+    caseTimeoutMs = null,
   } = {},
 ) => {
   const root = await mkdtemp(path.join(os.tmpdir(), `relay-gate-${mode}-`));
@@ -169,6 +170,9 @@ const runFixtureSuite = async (
   const env = {
     ...offlineEnvironment.env,
     RELAY_GATE_FIXTURE_MODE: mode,
+    ...(caseTimeoutMs
+      ? { RELAY_COLLAB_CASE_TIMEOUT_MS: String(caseTimeoutMs) }
+      : {}),
   };
   const execution = await new Promise((resolve, reject) => {
     let timedOut = false;
@@ -304,6 +308,11 @@ const runGateSelfTest = async () => {
       ['gate_fixture_required_timeout'],
       { timeoutMs: 250 },
     ),
+    caseTimeout: await runFixtureSuite(
+      'timeout',
+      ['gate_fixture_required_timeout'],
+      { timeoutMs: 5_000, caseTimeoutMs: 100 },
+    ),
     signal: await runFixtureSuite(
       'signal',
       ['gate_fixture_required_signal'],
@@ -327,6 +336,7 @@ const runGateSelfTest = async () => {
     skipped: 'case_skipped',
     duplicate: 'duplicate_case',
     timeout: 'suite_timeout',
+    caseTimeout: 'suite_exit_nonzero',
     signal: 'suite_signal',
     missingOutput: 'structured_evidence_missing',
   };
@@ -339,6 +349,11 @@ const runGateSelfTest = async () => {
     || Object.entries(controlCodes).some(([name, code]) => (
       controlEvidence[name].code !== code
     ))
+    || controlEvidence.caseTimeout.evidence?.cases?.find((item) => item.status === 'failed')?.name
+      !== 'gate_fixture_required_timeout'
+    || !/timed out|timeout/i.test(
+      controlEvidence.caseTimeout.evidence?.cases?.find((item) => item.status === 'failed')?.failureMessage || '',
+    )
     || sourceEligibility.clean !== null
     || sourceEligibility.dirty?.code !== 'offline_gate_source_dirty'
     || sourceEligibility.changed?.code !== 'offline_gate_source_changed'
@@ -617,6 +632,11 @@ const runNodeTest = async (label, relativePath, offlineEnvironment) => {
   });
   if (!evaluation.ok) {
     console.error(`${relativePath}: FAILED (${evaluation.code}: ${evaluation.message})`);
+    for (const item of evaluation.evidence?.cases || []) {
+      if (item.status === 'failed') {
+        console.error(`  ✖ ${item.caseId}: ${item.failureMessage || 'test failed'}`);
+      }
+    }
     return {
       ...result,
       ok: false,
