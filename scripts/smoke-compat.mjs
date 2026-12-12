@@ -167,6 +167,19 @@ try {
   }
 
   {
+    const root = await freshRepo('entry-eol-mixed');
+    const target = path.join(root, 'AGENTS.md');
+    const ruleText = '- 保留原始换行和字面文本 $&\r\n- 保留下一行\n';
+    const current = read(target).replace(/\r\n/g, '\n').replace('\n', '\n\nstale mixed projection\n');
+    const end = current.indexOf('<!-- relay:user-rules-end');
+    writeFileSync(target, current.slice(0, end) + ruleText + current.slice(end));
+    const synced = await dispatch('relay_sync', { root });
+    const syncedText = read(target);
+    ok(!synced.isError && !syncedText.includes('stale mixed projection') && syncedText.includes(ruleText),
+      'existing_eol_and_user_sections_are_preserved: mixed user rules are kept verbatim', txt(synced));
+  }
+
+  {
     console.log('\n== double_exit_reuses_existing_pair_and_reports_new_changes_correctly ==');
     const root = await freshRepo('double-exit', 'double exit 兼容');
     const claimed = await dispatch('relay_claim', { root, task: 'T003', model: 'double-exit-model' });
