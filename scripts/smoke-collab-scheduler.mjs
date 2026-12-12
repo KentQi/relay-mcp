@@ -393,7 +393,7 @@ test('mutual_wait_escalates_and_unrelated_messages_do_not_extend_no_progress', a
   }
 });
 
-test('initiator_can_execute_a_node_and_read_the_result_inbox', async () => {
+test('initiator_receives_result_from_same_harness_under_a_distinct_participant_id', async () => {
   const adapter = createSyntheticAdapter({
     adapterId: 'self',
     script: async () => ({
@@ -402,9 +402,9 @@ test('initiator_can_execute_a_node_and_read_the_result_inbox', async () => {
     }),
   });
   const fixture = await setupRun({
-    participants: [participant('initiator-1', 'self')],
-    nodes: [node('self-node', 'initiator-1')],
-    adapters: { 'initiator-1': adapter },
+    participants: [participant('self-worker', 'self')],
+    nodes: [node('self-node', 'self-worker')],
+    adapters: { 'self-worker': adapter },
   });
   try {
     await fixture.scheduler.run(fixture.runId);

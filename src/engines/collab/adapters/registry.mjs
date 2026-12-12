@@ -1643,14 +1643,20 @@ export const createCliAdapter = (spec) => {
       if (foreignTurn) {
         return failure('stale_turn', 'stale_turn', 'permission continuation belongs to another turn');
       }
-      if (decision.decision === 'allow' && (!continuation.result || !continuation.termination)) {
+      const nextPermission = answered.status === 'permission_required'
+        || continuation.permissionRequests.length > 0;
+      if (
+        decision.decision === 'allow'
+        && !nextPermission
+        && (!continuation.result || !continuation.termination)
+      ) {
         return failure(
           'effect_unknown',
           'effect_unknown',
           'allowed permission was not followed by a current-turn result and termination',
         );
       }
-      if (decision.decision === 'deny' && !continuation.termination) {
+      if (decision.decision === 'deny' && !nextPermission && !continuation.termination) {
         return failure(
           'effect_unknown',
           'effect_unknown',
@@ -1663,13 +1669,46 @@ export const createCliAdapter = (spec) => {
         seq: event.seq + offset,
         continuedAfterPermission: true,
       }));
+      const nextRequests = new Map();
+      for (const event of adjusted) {
+        if (event.type !== 'permission_request') continue;
+        const nextRequest = event.data;
+        const officialRequestId = nextRequest?.officialRequestId;
+        if (!officialRequestId || officialPermissions.has(officialRequestId) || nextRequests.has(officialRequestId)) {
+          return failure('effect_unknown', 'effect_unknown', 'permission continuation must use fresh request IDs');
+        }
+        nextRequests.set(officialRequestId, {
+          event,
+          turn: pending.turn,
+          session: pending.session,
+          actionDigest: permissionDigest(event),
+          grantVersion: nextRequest.grantVersion
+            ?? nextRequest.grant_version
+            ?? pending.session.grantVersion,
+        });
+      }
+      for (const [officialRequestId, nextRequest] of nextRequests) {
+        officialPermissions.set(officialRequestId, nextRequest);
+      }
       pending.turn.events.push(...adjusted);
+      pending.turn.permissionRequests.push(...continuation.permissionRequests);
       pending.turn.result = continuation.result || pending.turn.result;
       pending.turn.continuationTermination = continuation.termination;
       pending.turn.continuationRequestId = request.data.officialRequestId;
       approval.usedAt = new Date().toISOString();
       request.respondedAt = new Date().toISOString();
       request.decision = decision.decision;
+      if (nextPermission) {
+        pending.turn.status = 'permission_required';
+        return success('permission_required', {
+          officialRequestId: request.data.officialRequestId,
+          decision: decision.decision,
+          termination: continuation.termination,
+          events: adjusted,
+          turn: pending.turn,
+          permissionRequests: continuation.permissionRequests,
+        });
+      }
       if (decision.decision === 'allow') {
         pending.turn.status = 'completed';
         return success('resumed', {

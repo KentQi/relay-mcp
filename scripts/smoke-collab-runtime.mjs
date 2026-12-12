@@ -3248,6 +3248,93 @@ test('permission_allow_requires_content_digest_before_provider_response', async 
   }
 });
 
+test('second_permission_continuation_creates_a_new_pending_approval', async () => {
+  const runId = 'run-runtime-second-permission-continuation';
+  const expiresAt = Date.now() + 30_000;
+  let responses = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-second-permission' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-first-permission',
+          action: { kind: 'file_read', path: 'src/first.txt' },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      responses += 1;
+      if (responses === 1) {
+        return {
+          ok: true,
+          status: 'permission_required',
+          events: [{
+            type: 'permission.request',
+            request_id: 'official-request-second-permission',
+            action: { kind: 'file_read', path: 'src/second.txt' },
+            expiresAt,
+          }],
+        };
+      }
+      return { ok: true, events: [{ type: 'turn.completed' }] };
+    },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    const first = Object.values(pending.run.pendingApprovals || {})[0];
+    const firstDecision = {
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: first.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-first-permission-continuation',
+    };
+    const continued = await harness.scheduler.authorize(firstDecision, { identity: user });
+    assert.equal(continued.status, 'completed', JSON.stringify(continued));
+    assert.equal(continued.details.permissionRequired, true);
+    assert.deepEqual(
+      await harness.scheduler.authorize(firstDecision, { identity: user }),
+      continued,
+      'the first decision receipt should survive a retry while the second is pending',
+    );
+    const conflict = await harness.scheduler.authorize(
+      { ...firstDecision, decision: 'deny' },
+      { identity: user },
+    );
+    assert.equal(conflict.code, 'idempotency_conflict');
+    assert.equal(responses, 1);
+    const nextPending = await harness.scheduler.status(runId);
+    assert.equal(nextPending.run.approvals[first.approvalId].decision, 'allow');
+    const second = Object.values(nextPending.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-second-permission',
+    );
+    assert.ok(second, JSON.stringify(nextPending.run.pendingApprovals));
+    assert.equal(nextPending.run.turns[0].status, 'permission_required');
+    const denied = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: second.approvalId,
+      decision: 'deny',
+      requestId: 'authorize-second-permission-continuation',
+    }, { identity: user });
+    assert.equal(denied.status, 'completed', JSON.stringify(denied));
+    assert.equal(responses, 2);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test('denied_permission_converges_after_terminal_evidence_and_is_consumed_once', async () => {
   const runId = 'run-runtime-permission-denied';
   let responderCalls = 0;

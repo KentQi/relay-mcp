@@ -1092,6 +1092,7 @@ export class CollabRuntime {
       trustedChannel: true,
       actor: identity,
       decision,
+      runId: pendingApproval.runId,
       turnId: pendingApproval.turnId,
       approvalId: pendingApproval.approvalId,
       actionDigest: pendingApproval.actionDigest,
@@ -1100,6 +1101,56 @@ export class CollabRuntime {
     });
     if (!responded?.ok) {
       return normalizedFailure(responded, 'respondPermission');
+    }
+    if (responded.status === 'permission_required') {
+      const nextRequests = new Map();
+      for (const rawRequest of responded.permissionRequests || []) {
+        const request = rawRequest?.officialRequestId ? rawRequest : rawRequest?.data;
+        const officialRequestId = request?.officialRequestId;
+        const key = `${run.runId}\0${officialRequestId}`;
+        const event = (responded.events || []).find(
+          (item) => item.type === 'permission_request'
+            && item.data?.officialRequestId === officialRequestId,
+        );
+        if (
+          typeof officialRequestId !== 'string'
+          || !officialRequestId
+          || !request.action
+          || !event?.data?.action
+          || collabConstraintsDigest(event.data.action) !== collabConstraintsDigest(request.action)
+          || nextRequests.has(key)
+          || this.pendingPermissions.has(key)
+        ) {
+          return failure(
+            'effect_unknown',
+            'effect_unknown',
+            'next permission request must have a fresh ID and matching continuation evidence',
+          );
+        }
+        nextRequests.set(key, {
+          ...live,
+          officialTurn: responded.turn || live.officialTurn,
+          event,
+          requestedActionDigest: collabConstraintsDigest(request.action),
+          request: sanitize(request),
+        });
+      }
+      if (nextRequests.size === 0) {
+        return failure('effect_unknown', 'effect_unknown', 'continuation has no next permission request');
+      }
+      for (const [key, request] of nextRequests) {
+        this.pendingPermissions.set(key, request);
+      }
+      return success('permission_required', {
+        decision,
+        session: live.session,
+        permissionRequests: Array.from(nextRequests.values(), ({ request }) => request),
+        evidence: sanitize(responded),
+        termination: sanitize(responded.termination || {
+          exited: false,
+          status: 'permission_required',
+        }),
+      });
     }
     const continuation = permissionContinuationEvidence(responded, {
       turnId: pendingApproval.turnId,
