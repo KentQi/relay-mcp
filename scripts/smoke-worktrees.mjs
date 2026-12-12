@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { dispatch } from '../src/contract.mjs';
 import { listUnmergedTaskBranches } from '../src/engines/worktree.mjs';
+import { ensureBindingLedger, publishRootBinding, readClaimGeneration } from '../src/engines/collab/store.mjs';
 import { acquireRepoLock, releaseRepoLock, serializeLock, writeProtocolFile, __setLockTimingForTest } from '../src/util.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -60,6 +61,64 @@ const addWorktree = (root, task, recordPath = `.relay/worktrees/${task}`) => {
 };
 
 try {
+  console.log('\n== F-31: different_task_can_claim_during_active_run ==');
+  {
+    const root = await freshRepo('collab-dispatch-scope');
+    const bound = await dispatch('relay_claim', { root, task: 'T003', model: 'bound-model' });
+    if (bound.isError) throw new Error(resultText(bound));
+    const executionRoot = realpathSync(path.join(root, '.relay', 'worktrees', 'T003'));
+    await ensureBindingLedger(root);
+    await publishRootBinding({
+      controlRoot: root,
+      runId: 'run-dispatch-scope',
+      mode: 'worktree',
+      task: 'T003',
+      initiatorId: 'fixture',
+      executionRoot,
+      executionBranch: 'relay/T003',
+      baseSha: git(root, 'rev-parse', 'HEAD'),
+      claimGeneration: await readClaimGeneration(root, 'T003'),
+    });
+
+    const own = await dispatch('relay_claim', { root, task: 'T003', model: 'bound-model' });
+    ok(own.isError && /run-dispatch-scope/.test(resultText(own)), 'F-31: bound task remains protected', resultText(own));
+    const boundExit = await dispatch('relay_session_end', {
+      root: executionRoot,
+      done_task: 'T003',
+      model: 'bound-model',
+      summary: 'Bound task must stay active',
+    });
+    ok(boundExit.isError && /run-dispatch-scope/.test(resultText(boundExit)),
+      'F-31: bound task cannot complete through legacy dispatch', resultText(boundExit));
+    const other = await dispatch('relay_claim', { root, task: 'T004', model: 'other-model' });
+    ok(!other.isError, 'F-31: an unrelated task can still be claimed through dispatch', resultText(other));
+    if (!other.isError) {
+      const otherRoot = path.join(root, '.relay', 'worktrees', 'T004');
+      appendFileSync(path.join(otherRoot, 'README.md'), '\nIndependent fixture change.\n');
+      const ended = await dispatch('relay_session_end', {
+        root: otherRoot,
+        done_task: 'T004',
+        model: 'other-model',
+        summary: 'Independent task completed',
+      });
+      const tasks = readFileSync(path.join(root, 'TASKS.md'), 'utf8');
+      ok(!ended.isError && /\[x\] T004/.test(tasks) && /\[~\] T003/.test(tasks),
+        'F-31: unrelated managed exit leaves the bound task active', resultText(ended));
+    }
+    for (const [id, task, shouldBlock] of [
+      ['bound-card', 'T003', true],
+      ['independent-card', 'T004', false],
+      ['unscoped-card', null, true],
+    ]) {
+      const cardRoot = path.join(root, '.relay', 'rescue', id);
+      mkdirSync(cardRoot, { recursive: true });
+      writeFileSync(path.join(cardRoot, 'state.json'), JSON.stringify({ id, task }));
+      const dropped = await dispatch('relay_rescue', { root, action: 'drop', id, confirm: true });
+      ok((dropped.isError === true) === shouldBlock && existsSync(cardRoot) === shouldBlock,
+        `F-31: rescue drop applies the persisted card scope for ${id}`, resultText(dropped));
+    }
+  }
+
   console.log('\n== L1: TTL 接管与完成权限 ==');
   {
     const root = await freshRepo('ttl');

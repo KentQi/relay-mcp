@@ -11,7 +11,8 @@ import {
 } from './worktree.mjs';
 import { generateEntryFiles } from './sync.mjs';
 import {
-  collectUnknownManifestKeys, KNOWN_MANIFEST_KEYS, KNOWN_NESTED_KEYS, KNOWN_DEEP_KEYS, KNOWN_ARRAY_OBJECT_KEYS,
+  collectUnknownManifestKeys, DEFAULT_LEGACY_WRITER_GUARD_VERSION,
+  KNOWN_MANIFEST_KEYS, KNOWN_NESTED_KEYS, KNOWN_DEEP_KEYS, KNOWN_ARRAY_OBJECT_KEYS,
 } from '../config.mjs';
 import {
   collectCompletionEvidence, completedTaskIds, findArchiveBoundary, LOG_ARCHIVE_POINTER_RE,
@@ -138,7 +139,22 @@ const checkManifest = async (root) => {
     const hints = unknown.map((k) => { const s = suggestManifestKey(k); return s ? `${k}(是想写 ${s}?)` : k; });
     return warn('D2', 'manifest', `未知键:${hints.join(', ')}`, '拼错的键会被静默忽略;按 docs-design/CONTRACT.md 的 manifest schema 改名或删除该键');
   }
-  return ok('D2', 'manifest', 'schema 兼容,关键字段齐全');
+  const collabVersion = m.collab?.legacyWriterGuardVersion;
+  if (
+    m.collab !== undefined
+    && collabVersion !== DEFAULT_LEGACY_WRITER_GUARD_VERSION
+  ) {
+    return warn(
+      'D2',
+      'manifest',
+      `collab.legacyWriterGuardVersion=${JSON.stringify(collabVersion)}(期望 ${DEFAULT_LEGACY_WRITER_GUARD_VERSION})`,
+      '恢复受支持的静态 writer guard 版本并运行 relay_sync;活进程能力仍以 .relay/collab/writers.json 的受信登记为准',
+    );
+  }
+  const collabNote = collabVersion === DEFAULT_LEGACY_WRITER_GUARD_VERSION
+    ? `;collab guard 配置 v${collabVersion}(静态配置;活进程能力见 .relay/collab/writers.json)`
+    : ';旧项目未声明 collab guard 配置(兼容保留;启用协作前运行 relay_sync)';
+  return ok('D2', 'manifest', `schema 兼容,关键字段齐全${collabNote}`);
 };
 
 // D3 入口文件与模板投影漂移(只读 check 模式,绝不落盘)

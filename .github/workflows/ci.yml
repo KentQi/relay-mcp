@@ -1,41 +1,149 @@
-# relay-mcp 自身的 CI:结构检查(用自身引擎跑自身)+ 端到端冒烟
-# 版本矩阵对齐真实开发环境——单一旧版本会掩盖 node --test 之类的跨版本行为差异(三轮审计 N1 教训)
-name: ci
+name: relay-ci
+
 on:
   push:
   pull_request:
-# 最小权限:流水线只读仓库内容,不发 token 写权限
+  merge_group:
+
 permissions:
   contents: read
+
 jobs:
-  test:
-    # ── 本地 CI 切换 ───────────────────────────────────────────────
-    # runs-on 改为 runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}：
-    #   · 仓库变量 CI_RUNNER 未设置 -> 仍跑 GitHub 托管 runner（原行为）
-    #   · 仓库变量 CI_RUNNER=ci-local -> 跑本机自托管 runner（零托管分钟）
-    # 回退：gh variable delete CI_RUNNER -R <owner>/<repo>，无需改文件。
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        node-version: [22, 24, 26]
+  workflow-hygiene:
+    name: relay-workflow-hygiene
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # 协议本身要考古历史提交(R10 独立定位完成提交、事实行校验历史 sha、
-          # smoke-t021-decision 反查 DECISIONS 引用的提交)。默认 depth:1 的浅克隆
-          # 拿不到这些历史对象,会让协议在 CI 上与本地表现不一致。
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: ${{ matrix.node-version }}
-      - name: whitespace and conflict-marker check
+          node-version: 24
+      - name: Check whitespace and conflict markers
         shell: bash
         run: |
           base="$(git merge-base origin/main HEAD)"
           git diff --check "$base...HEAD"
           git diff-tree --check --root -r HEAD
-      - name: relay verify (structure, self-hosted engine)
+
+  core:
+    name: relay-core-${{ matrix.os }}-${{ matrix.arch }}-node${{ matrix.node }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: linux, platform: linux, arch: x64, node: 22, runner: ubuntu-24.04, tier: required}
+          - {os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24.04, tier: required}
+          - {os: linux, platform: linux, arch: x64, node: 26, runner: ubuntu-24.04, tier: required}
+          - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15, tier: informational}
+          - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025, tier: informational}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Assert actual runner platform, architecture, and Node version
+        env:
+          EXPECTED_PLATFORM: ${{ matrix.platform }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_NODE_MAJOR: ${{ matrix.node }}
+        run: node .github/workflows/assert-runner.mjs
+      - name: Relay verify
+        if: runner.os != 'Windows'
         run: node src/cli.mjs relay_verify --root .
-      - name: smoke tests (protocol, patches and worktree lifecycle)
-        run: npm test
+      - name: Core regression suite
+        if: runner.os != 'Windows'
+        run: npm run test:core
+      - name: Windows native core feasibility
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELAY_WINDOWS_FEASIBILITY_REQUIRE_NATIVE: '1'
+        run: node --test scripts/smoke-windows-core-feasibility.mjs
+      - name: Record W0 rule tier
+        run: |
+          node -e "require('node:fs').appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'W0 rule tier: ${{ matrix.tier }}\n')"
+
+  collab-protocol:
+    name: relay-collab-protocol-${{ matrix.os }}-${{ matrix.arch }}-node${{ matrix.node }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24.04, tier: informational}
+          - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15, tier: informational}
+          - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025, tier: informational}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Assert actual runner platform, architecture, and Node version
+        env:
+          EXPECTED_PLATFORM: ${{ matrix.platform }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_NODE_MAJOR: ${{ matrix.node }}
+        run: node .github/workflows/assert-runner.mjs
+      # Pre-W1 portable subset; replace with the gate's named protocol cases after handoff.
+      - name: Portable collaboration protocol contract
+        run: node --test scripts/smoke-collab-contract.mjs
+
+  collab-fence:
+    name: relay-fence-${{ matrix.os }}-${{ matrix.arch }}-node24
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24.04, tier: informational}
+          - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15, tier: informational}
+          - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025, tier: informational}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Assert actual runner platform, architecture, and Node version
+        env:
+          EXPECTED_PLATFORM: ${{ matrix.platform }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_NODE_MAJOR: ${{ matrix.node }}
+        run: node .github/workflows/assert-runner.mjs
+      - name: Collaboration boundary fences
+        run: node --test scripts/smoke-collab-boundaries.mjs
+
+  collab-gate-self-test:
+    name: relay-collab-gate-self-test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Assert actual runner platform, architecture, and Node version
+        env:
+          EXPECTED_PLATFORM: linux
+          EXPECTED_ARCH: x64
+          EXPECTED_NODE_MAJOR: 24
+        run: node .github/workflows/assert-runner.mjs
+      - name: CI workflow contract
+        run: node --test scripts/smoke-ci-workflow.mjs
+      - name: Collaboration gate self-test
+        run: node --test scripts/smoke-collab-gate.mjs
+      - name: End-to-end acceptance startup self-test
+        run: node scripts/e2e-collab.mjs --self-test

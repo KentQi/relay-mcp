@@ -170,8 +170,9 @@ export const startServer = async ({ onInit, onMethod }) => {
   "onboardedAt": "ISO", "relayHome": "<relay-mcp 绝对路径>" }
 ```
 - onboard 时 `allowedTopLevel` = 已有顶层条目 ∪ 默认集(不破坏现状),`docsPhases` 若项目已有 docs/ 布局则记实际布局
-- 完整配置面(行为由 `src/config.mjs` 与各检查器读取,缺省 = v1.0.0 行为):`codeRoots` / `docsRoots` / `docsIgnore` / `strictDocs` / `protectedPaths` / `acceptance.commands` / `acceptance.timeoutMs` / `commitMessageTemplate` / `autoCommit` / `entryFilesTakeover` / `facts` / `logBoundary` / `structure` / `contextBudget` / `rescue` / `worktree` / `runtimeTopLevel`;未知键静默忽略但 `relay_doctor` 会点名(见 2026-11-09 补充契约)。其中 `strictDocs:true` 开启 R3 命名+frontmatter 严格模式,`structure.strict:true` 把 R13 从 WARN 升 ERROR。
+- 完整配置面(行为由 `src/config.mjs` 与各检查器读取,缺省 = v1.0.0 行为):`codeRoots` / `docsRoots` / `docsIgnore` / `strictDocs` / `protectedPaths` / `acceptance.commands` / `acceptance.timeoutMs` / `commitMessageTemplate` / `autoCommit` / `entryFilesTakeover` / `facts` / `logBoundary` / `structure` / `contextBudget` / `rescue` / `worktree` / `runtimeTopLevel` / `collab.legacyWriterGuardVersion`;未知键静默忽略但 `relay_doctor` 会点名(见 2026-11-09 补充契约)。其中 `strictDocs:true` 开启 R3 命名+frontmatter 严格模式,`structure.strict:true` 把 R13 从 WARN 升 ERROR。
 - **`runtimeTopLevel`(R2 专用)**:声明本机运行时目录(如 `.claude` / `.v2c` / `.zcode` / `out`),R2 把它们从顶层集合排除。必须写进 manifest 而非只加 `.gitignore`——R2 的顶层集合由 readdir 与 git 并集构成,靠忽略规则隐藏目录会绕过白名单。
+- **`collab.legacyWriterGuardVersion`** 表示本地 writer 守卫协议版本。初始化、接入和同步会补齐缺失的版本。启用协作写入还需活进程登记与能力校验。
 - **兼容/元数据键而非行为开关**:`docsPhases`、`restructuredAt`、`preset` 仍可出现在已知键白名单中,以兼容历史 manifest;当前检查与运行路径不读取这三项。`facts.strict` 同样已废弃、不产生行为(仅保留解析兼容)。
 
 ### verify.sh(单源指针)

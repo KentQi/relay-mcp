@@ -13,7 +13,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { readManifestConfig } from '../../config.mjs';
+import { DEFAULT_LEGACY_WRITER_GUARD_VERSION, readManifestConfig } from '../../config.mjs';
 import {
   acquireRepoLock,
   assertNoSymlinkComponents,
@@ -27,7 +27,7 @@ export const COLLAB_REL = '.relay/collab';
 export const COLLAB_BINDING_REL = path.join(COLLAB_REL, 'bindings.json');
 export const COLLAB_WRITERS_REL = path.join(COLLAB_REL, 'writers.json');
 export const COLLAB_BINDING_VERSION = 1;
-export const LEGACY_WRITER_GUARD_VERSION = 1;
+export const LEGACY_WRITER_GUARD_VERSION = DEFAULT_LEGACY_WRITER_GUARD_VERSION;
 export const COLLAB_WRITER_REGISTRY_VERSION = 1;
 
 const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -320,6 +320,25 @@ const reduceRecords = (records) => {
   return { state, events, receipts };
 };
 
+const readRunLockIdentity = async (lockPath) => {
+  const [content, stats] = await Promise.all([
+    readFile(lockPath, 'utf8').catch(() => null),
+    stat(lockPath).catch(() => null),
+  ]);
+  if (content === null || !stats) return null;
+  return {
+    content,
+    dev: stats.dev,
+    ino: stats.ino,
+    mtimeMs: stats.mtimeMs,
+  };
+};
+
+const sameRunLockIdentity = (left, right) => Boolean(left && right)
+  && left.dev === right.dev
+  && left.ino === right.ino
+  && left.content === right.content;
+
 const withRunLock = async (root, runId, callback) => {
   const collabDir = path.join(root, COLLAB_REL);
   const lockDir = path.join(collabDir, '.locks');
@@ -329,41 +348,48 @@ const withRunLock = async (root, runId, callback) => {
   await ensurePrivateDirectory(lockDir, 'collaboration lock directory');
 
   let acquired = false;
+  let ownedToken = null;
   for (let attempt = 0; attempt < 100 && !acquired; attempt += 1) {
     let handle;
     try {
+      const token = randomUUID();
       handle = await open(lockPath, 'wx', PRIVATE_FILE_MODE);
       await handle.writeFile(`${JSON.stringify({
         pid: process.pid,
         acquiredAt: nowIso(),
         runId,
+        token,
       })}\n`, 'utf8');
       await handle.sync();
       await handle.close();
       handle = null;
+      ownedToken = token;
       acquired = true;
     } catch (error) {
       await handle?.close().catch(() => {});
       if (error?.code !== 'EEXIST') throw error;
-      const lockInfo = await readFile(lockPath, 'utf8').catch(() => null);
+      const observed = await readRunLockIdentity(lockPath);
+      if (!observed) continue;
       let ownerPid = null;
-      try { ownerPid = JSON.parse(lockInfo || '{}').pid; } catch { /* corrupt lock stays closed */ }
+      try { ownerPid = JSON.parse(observed.content || '{}').pid; } catch { /* corrupt lock stays closed */ }
+      let stale = false;
       if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0) {
-        const lockStat = await stat(lockPath).catch(() => null);
-        const ageMs = lockStat ? Date.now() - lockStat.mtimeMs : Number.POSITIVE_INFINITY;
-        if (ageMs >= 120_000) {
-          await unlink(lockPath).catch(() => {});
-          continue;
-        }
-      }
-      if (Number.isSafeInteger(ownerPid) && ownerPid > 0) {
+        stale = Date.now() - observed.mtimeMs >= 120_000;
+      } else {
         try {
           process.kill(ownerPid, 0);
         } catch (killError) {
-          if (killError?.code === 'ESRCH') {
-            await unlink(lockPath).catch(() => {});
-            continue;
-          }
+          stale = killError?.code === 'ESRCH';
+        }
+      }
+      if (stale) {
+        // Another writer may have replaced the stale lock while this process
+        // was deciding, so the lock is reclaimed only while it is still the
+        // exact file that was judged stale.
+        const current = await readRunLockIdentity(lockPath);
+        if (sameRunLockIdentity(observed, current)) {
+          await unlink(lockPath).catch(() => {});
+          continue;
         }
       }
       await new Promise((resolve) => setTimeout(resolve, 10 + attempt));
@@ -375,7 +401,14 @@ const withRunLock = async (root, runId, callback) => {
   try {
     return await callback();
   } finally {
-    await unlink(lockPath).catch(() => {});
+    // Release only the lock this process still owns; a reclaimed lock that was
+    // already replaced by a new holder must survive.
+    const current = await readFile(lockPath, 'utf8').catch(() => null);
+    let currentToken = null;
+    try { currentToken = JSON.parse(current || '{}').token ?? null; } catch { /* unreadable lock is not ours */ }
+    if (currentToken === ownedToken) {
+      await unlink(lockPath).catch(() => {});
+    }
   }
 };
 
@@ -414,6 +447,57 @@ const validateWriterRecord = (record) => (
   && record.guardVersion === LEGACY_WRITER_GUARD_VERSION
   && typeof record.registeredAt === 'string'
 );
+
+const findDurableRunEvidence = async (root) => {
+  const collabDir = path.join(root, COLLAB_REL);
+  const entries = await readdir(collabDir, { withFileTypes: true });
+  const evidence = [];
+  for (const entry of entries) {
+    if (
+      !RUN_ID_RE.test(entry.name)
+      || entry.name === '.locks'
+      || entry.name === 'artifacts'
+    ) {
+      continue;
+    }
+    if (!entry.isDirectory()) {
+      if (entry.name.startsWith('run-')) {
+        evidence.push({ runId: entry.name, invalidRunDirectory: true });
+      }
+      continue;
+    }
+    const runDir = path.join(collabDir, entry.name);
+    const ledgerPath = path.join(runDir, 'ledger.log');
+    const boundaryPath = path.join(runDir, 'boundary.json');
+    const ledgerInfo = await lstat(ledgerPath).catch((error) => {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    });
+    const boundaryInfo = await lstat(boundaryPath).catch((error) => {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    });
+    const durableLedger = ledgerInfo && (
+      ledgerInfo.isSymbolicLink()
+      || !ledgerInfo.isFile()
+      || ledgerInfo.size > 0
+    );
+    if (!durableLedger && !boundaryInfo) continue;
+    evidence.push({
+      runId: entry.name,
+      ledger: ledgerInfo
+        ? {
+            type: ledgerInfo.isSymbolicLink() ? 'symlink' : ledgerInfo.isFile() ? 'file' : 'other',
+            size: ledgerInfo.size,
+          }
+        : null,
+      boundary: boundaryInfo
+        ? { type: boundaryInfo.isSymbolicLink() ? 'symlink' : boundaryInfo.isFile() ? 'file' : 'other' }
+        : null,
+    });
+  }
+  return evidence.sort((left, right) => left.runId.localeCompare(right.runId));
+};
 
 const readBindings = async (controlRoot, { missing = 'empty' } = {}) => {
   const root = await canonicalRoot(controlRoot);
@@ -687,18 +771,12 @@ export const ensureBindingLedger = async (controlRoot) => {
       throw error;
     });
     if (!exists) {
-      const entries = await readdir(collabDir, { withFileTypes: true });
-      const durableRuns = [];
-      for (const entry of entries) {
-        if (!entry.isDirectory() || ['.locks', 'artifacts'].includes(entry.name)) continue;
-        const ledger = path.join(collabDir, entry.name, 'ledger.log');
-        const ledgerExists = await lstat(ledger).then(() => true).catch(() => false);
-        if (ledgerExists) durableRuns.push(entry.name);
-      }
-      if (durableRuns.length > 0) {
+      const durableEvidence = await findDurableRunEvidence(root);
+      if (durableEvidence.length > 0) {
         fail(
           'binding_store_missing',
-          `collaboration binding ledger is missing while durable runs exist: ${durableRuns.sort().join(', ')}`,
+          `collaboration binding ledger is missing while durable run evidence exists: ${durableEvidence.map((item) => item.runId).join(', ')}`,
+          { durableEvidence },
         );
       }
       await writeBindings(root, current.bindings);
@@ -714,7 +792,8 @@ export const assertLegacyWriterCoverage = async (controlRoot, {
 } = {}) => {
   const root = await canonicalRoot(controlRoot);
   const cfg = await readManifestConfig(root);
-  const version = cfg.manifest?.collab?.legacyWriterGuardVersion;
+  const version = cfg.collab?.legacyWriterGuardVersion
+    ?? cfg.manifest?.collab?.legacyWriterGuardVersion;
   if (cfg.manifestCorrupt || version !== LEGACY_WRITER_GUARD_VERSION) {
     fail(
       'writer_coverage_unknown',
@@ -953,6 +1032,8 @@ export const settleRootBinding = async ({
   runId,
   task = '',
   reason = '',
+  bindingId = '',
+  requireCurrentGeneration = false,
 }) => {
   const root = await canonicalRoot(controlRoot);
   const lock = await acquireRepoLock(root, `collab-binding-settle:${runId}`);
@@ -965,18 +1046,41 @@ export const settleRootBinding = async ({
       record.runId === runId
       && record.status === 'active'
       && (!task || record.task === task)
+      && (!bindingId || record.bindingId === bindingId)
     ));
     if (index < 0) {
       const settled = current.bindings.find((record) => (
         record.runId === runId
         && record.status === 'settled'
         && (!task || record.task === task)
+        && (!bindingId || record.bindingId === bindingId)
       ));
       if (settled) return { ...clone(settled), replayed: true };
       fail('binding_not_found', `active collaboration binding not found for ${runId}`);
     }
+    const binding = current.bindings[index];
+    if (binding.runId !== runId || (task && binding.task !== task)) {
+      fail('binding_identity_changed', `collaboration binding identity changed for ${runId}`);
+    }
+    if (requireCurrentGeneration && binding.mode !== 'worktree') {
+      fail('invalid_binding', 'current generation settlement requires a worktree binding');
+    }
+    if (requireCurrentGeneration) {
+      const claimGeneration = await readClaimGeneration(root, binding.task);
+      if (claimGeneration !== binding.claimGeneration) {
+        fail(
+          'stale_claim_generation',
+          `binding ${runId} no longer owns the current claim generation for ${binding.task}`,
+          {
+            bindingId: binding.bindingId,
+            expectedGeneration: binding.claimGeneration,
+            actualGeneration: claimGeneration,
+          },
+        );
+      }
+    }
     const settled = {
-      ...current.bindings[index],
+      ...binding,
       status: 'settled',
       settledAt: nowIso(),
       settleReason: String(reason || '').slice(0, 500),
@@ -1081,7 +1185,22 @@ export const checkLegacyWriter = async ({
       if (collabDir.isSymbolicLink() || !collabDir.isDirectory()) {
         fail('binding_store_corrupt', 'collaboration record directory must be a real directory');
       }
-      current = await readBindings(root, { missing: 'error' });
+      const bindingPath = path.join(root, COLLAB_BINDING_REL);
+      const bindingInfo = await lstat(bindingPath).catch((error) => {
+        if (error?.code === 'ENOENT') return null;
+        throw error;
+      });
+      if (bindingInfo) {
+        current = await readBindings(root, { missing: 'error' });
+      } else {
+        const durableEvidence = await findDurableRunEvidence(root);
+        current = {
+          controlRoot: root,
+          version: COLLAB_BINDING_VERSION,
+          bindings: [],
+          durableEvidence,
+        };
+      }
     }
   } catch (error) {
     return {
@@ -1127,6 +1246,17 @@ export const checkLegacyWriter = async ({
       task: binding.task,
       operation,
       message: `active collaboration run ${binding.runId} owns ${binding.task}; legacy ${operation} writes are blocked`,
+    };
+  }
+  const durableEvidence = current.durableEvidence?.[0];
+  if (durableEvidence) {
+    return {
+      allowed: false,
+      code: 'binding_store_missing_durable_run',
+      runId: durableEvidence.runId,
+      task: null,
+      operation,
+      message: `collaboration binding ledger is missing while durable run ${durableEvidence.runId} cannot be proven settled; legacy writes remain blocked until recovery`,
     };
   }
   return { allowed: true, code: null, operation };
@@ -1261,6 +1391,21 @@ export class CollabStore {
           fail('committed_history_corrupt', `cannot inspect committed boundary: ${error?.message || String(error)}`);
         },
       );
+      if (ledgerInfo?.size > 0 && !boundaryExists) {
+        // Nothing was ever published without a committed boundary, so the whole
+        // ledger is an uncommitted tail left by a crash between the first
+        // durable record and boundary publication. Truncating it lets the same
+        // runId initialize again instead of failing closed forever.
+        const truncated = await open(ledger, 'w', PRIVATE_FILE_MODE);
+        try {
+          await truncated.sync();
+        } finally {
+          await truncated.close();
+        }
+        await chmod(ledger, PRIVATE_FILE_MODE);
+        await syncDirectory(dir);
+        ledgerInfo = { size: 0 };
+      }
       if (ledgerInfo?.size > 0) {
         try {
           return await this.#recoverUnlocked(id, { truncateUncommitted: false });

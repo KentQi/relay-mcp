@@ -319,13 +319,20 @@ export const resolveRelayRoots = async (root) => {
   // 快路径(T022):普通仓库 root/.git 是**目录** → 直接返回,省 2 个 git。
   // linked worktree 的 .git 是**文件**,必须继续走下面的 git 解析——否则会把受管任务树
   // 误判成普通仓库(丢掉 controlRoot/executionRoot 双根语义)。
+  let rootHasGitEntry = false;
   try {
     const st = await stat(path.join(input, '.git'));
+    rootHasGitEntry = true;
     if (st.isDirectory()) {
       const rp = await realPath(input);
       return { controlRoot: rp, executionRoot: rp, managed: false, linkedWorktree: false, registryState: 'not-applicable' };
     }
   } catch { /* 无 .git(仓库子目录/裸仓库)→ 走原路径 */ }
+  // 显式 Relay 根优先于外层 Git 检出:项目可以只有 .relay/manifest.json 而没有自己的 .git。
+  // linked worktree 的 .git 是文件,必须继续走双根解析,不能被这条嵌套根规则截断。
+  if (!rootHasGitEntry && existsSync(path.join(input, '.relay', 'manifest.json'))) {
+    return { controlRoot: input, executionRoot: input, managed: false, linkedWorktree: false, registryState: 'not-applicable' };
+  }
   const top = await gitRun(input, 'rev-parse', '--show-toplevel');
   if (!top.ok || !top.stdout.trim()) {
     return { controlRoot: input, executionRoot: input, managed: false, linkedWorktree: false, registryState: 'not-applicable' };
@@ -613,41 +620,47 @@ const activeTaskIds = async (controlRoot, preloadedText = null) => {
 export const cleanupWorktrees = async (controlRoot, options = {}) => {
   const confirm = options.confirm === true;
   const report = { removed: [], candidates: [], kept: [], errors: [], stale: [] };
-  const collabGuard = await checkLegacyWriter({
-    controlRoot,
-    operation: 'cleanup',
-  });
-  if (!collabGuard.allowed) {
-    report.errors.push({
-      task: '(collab-binding)',
-      path: '.relay/collab/bindings.json',
-      reason: collabGuard.message,
-    });
-    return report;
-  }
-  let lock;
-  try {
-    lock = await acquireRepoLock(controlRoot, 'worktree-cleanup');
-  } catch (e) {
-    report.errors.push({ task: '(lock)', path: '.relay/relay.lock', reason: `无法获取仓库写锁(锁路径异常):${e?.message || String(e)}` });
-    return report;
-  }
-  if (!lock.ok) {
-    report.errors.push({ task: '(lock)', path: '.relay/relay.lock', reason: `仓库写锁被 ${lock.holder} 持有,请稍后重试` });
-    return report;
-  }
-  try {
-    const collabGuardLocked = await checkLegacyWriter({
+  if (confirm) {
+    const collabGuard = await checkLegacyWriter({
       controlRoot,
       operation: 'cleanup',
     });
-    if (!collabGuardLocked.allowed) {
+    if (!collabGuard.allowed) {
       report.errors.push({
         task: '(collab-binding)',
         path: '.relay/collab/bindings.json',
-        reason: collabGuardLocked.message,
+        reason: collabGuard.message,
       });
       return report;
+    }
+  }
+  let lock = null;
+  if (confirm) {
+    try {
+      lock = await acquireRepoLock(controlRoot, 'worktree-cleanup');
+    } catch (e) {
+      report.errors.push({ task: '(lock)', path: '.relay/relay.lock', reason: `无法获取仓库写锁(锁路径异常):${e?.message || String(e)}` });
+      return report;
+    }
+    if (!lock.ok) {
+      report.errors.push({ task: '(lock)', path: '.relay/relay.lock', reason: `仓库写锁被 ${lock.holder} 持有,请稍后重试` });
+      return report;
+    }
+  }
+  try {
+    if (confirm) {
+      const collabGuardLocked = await checkLegacyWriter({
+        controlRoot,
+        operation: 'cleanup',
+      });
+      if (!collabGuardLocked.allowed) {
+        report.errors.push({
+          task: '(collab-binding)',
+          path: '.relay/collab/bindings.json',
+          reason: collabGuardLocked.message,
+        });
+        return report;
+      }
     }
     const cfg = await readWorktreeConfig(controlRoot, { manifest: options.manifest });
     const ttlHours = Number.isFinite(Number(options.ttlHours)) && Number(options.ttlHours) >= 0
@@ -681,7 +694,7 @@ export const cleanupWorktrees = async (controlRoot, options = {}) => {
       const real = await realPath(abs);
       if (!gitEntries.some((entry) => entry.realPath === real)) unregisteredExisting.push(abs);
     }
-    if (unregisteredExisting.length) {
+    if (confirm && unregisteredExisting.length) {
       await gitRun(controlRoot, 'worktree', 'repair');
       for (const dir of unregisteredExisting.slice(0, 8)) await gitRun(dir, 'worktree', 'repair');
       const relisted = await gitRun(controlRoot, 'worktree', 'list', '--porcelain');
@@ -693,7 +706,7 @@ export const cleanupWorktrees = async (controlRoot, options = {}) => {
       }
     }
     // Git 侧幽灵记录(目录已被手工删除):prune 后重列,循环里再把注册表陈旧记录自动回收。
-    if (gitEntries.some((entry) => !existsSync(entry.path))) {
+    if (confirm && gitEntries.some((entry) => !existsSync(entry.path))) {
       await gitRun(controlRoot, 'worktree', 'prune');
       const relisted2 = await gitRun(controlRoot, 'worktree', 'list', '--porcelain');
       if (relisted2.ok) {
@@ -739,11 +752,18 @@ export const cleanupWorktrees = async (controlRoot, options = {}) => {
         if (!existsSync(absolute)) {
           // 记录指向的目录已不存在且 Git 也不再登记 → 纯陈旧记录:自动回收记录(分支保留),
           // 不再永久沉默地在每次自动清理里刷一条「保留」。
-          droppedKeys.add(`${task}\0${recordPath}`);
-          report.stale.push({
-            task, path: displayPath,
-            reason: '目录已不存在且 Git 未登记该 worktree:注册表陈旧记录已自动回收(任务分支保留,不受影响)',
-          });
+          if (confirm) {
+            droppedKeys.add(`${task}\0${recordPath}`);
+            report.stale.push({
+              task, path: displayPath,
+              reason: '目录已不存在且 Git 未登记该 worktree:注册表陈旧记录已自动回收(任务分支保留,不受影响)',
+            });
+          } else {
+            report.stale.push({
+              task, path: displayPath,
+              reason: '目录已不存在且 Git 未登记该 worktree:dry-run 未回收注册表陈旧记录;传 confirm:true 后回收(任务分支保留,不受影响)',
+            });
+          }
           continue;
         }
         report.stale.push({
@@ -821,7 +841,7 @@ export const cleanupWorktrees = async (controlRoot, options = {}) => {
       report.removed.push({ task, path: displayPath, branch: record.branch });
       removedKeys.add(`${task}\0${recordPath}`);
     }
-    if (removedKeys.size || droppedKeys.size) {
+    if (confirm && (removedKeys.size || droppedKeys.size)) {
       // fencing:cleanup 可能因逐 worktree git 检查而持锁较久,写回前复核锁仍属于本会话。
       const fence = await lock.check();
       if (!fence.held) {
@@ -882,9 +902,11 @@ export const cleanupWorktrees = async (controlRoot, options = {}) => {
     });
     return report;
   } finally {
-    const rel = await lock.release();
-    if (!rel.ok && rel.warning) {
-      report.errors.push({ task: '(lock)', path: '.relay/relay.lock', reason: `仓库锁释放失败:${rel.warning}` });
+    if (lock) {
+      const rel = await lock.release();
+      if (!rel.ok && rel.warning) {
+        report.errors.push({ task: '(lock)', path: '.relay/relay.lock', reason: `仓库锁释放失败:${rel.warning}` });
+      }
     }
   }
 };
