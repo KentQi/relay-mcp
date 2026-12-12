@@ -999,6 +999,31 @@ test('unsupported_mode_and_action_extra_fields_are_rejected', async () => {
   assert.equal(COLLAB_STATUSES.EFFECT_UNKNOWN, 'effect_unknown');
 });
 
+test('worktree_task_uses_the_core_task_identifier_shape', async () => {
+  const { normalizeCollabRequest } = await loadCollab();
+
+  for (const task of ['T1', 'T001', 'T9000']) {
+    const normalized = normalizeCollabRequest({
+      ...startRequest(),
+      mode: 'worktree',
+      task: ` ${task} `,
+    });
+    assert.equal(normalized.ok, true, `${task}: ${normalized.receipt?.error?.message}`);
+    assert.equal(normalized.request.task, task);
+  }
+
+  for (const task of ['t001', '../T001', 'T001/child']) {
+    const normalized = normalizeCollabRequest({
+      ...startRequest(),
+      mode: 'worktree',
+      task,
+    });
+    assert.equal(normalized.ok, false, task);
+    assertRejected(normalized.receipt, 'invalid_request');
+    assert.match(normalized.receipt.error.message, /task/i);
+  }
+});
+
 test('user_write_scope_override_is_rejected', async () => {
   const { validateCollabRequest } = await loadCollab();
   const receipt = validateCollabRequest(planArgs({ writeOutOfScope: true }), runContext());
@@ -1327,6 +1352,70 @@ test('adapter_operation_contract_is_explicit_and_fail_closed', async () => {
   });
   assertRejected(unknownOperation.receipt, 'invalid_request');
   assert.match(unknownOperation.receipt.error.message, /inventedOperation/);
+});
+
+test('model_effort_keys_are_safe_and_capability_behavior_is_preserved', async () => {
+  const {
+    normalizeAdapterCapability,
+    validateCollabRequest,
+  } = await loadCollab();
+  const capability = (modelEfforts, extra = {}) => ({
+    adapterId: 'fixture',
+    version: '1.0.0',
+    verified: false,
+    evidenceRef: 'fixture://model-fields',
+    operations: ['probe'],
+    modelEfforts,
+    ...extra,
+  });
+
+  const unsafePrototypeKey = normalizeAdapterCapability(
+    capability(JSON.parse('{"__proto__":["high"]}')),
+  );
+  assertRejected(unsafePrototypeKey.receipt, 'invalid_request');
+  assert.match(unsafePrototypeKey.receipt.error.message, /__proto__/);
+
+  const trimCollision = normalizeAdapterCapability(capability({
+    'explicit-model': ['low'],
+    ' explicit-model ': ['high'],
+  }));
+  assertRejected(trimCollision.receipt, 'invalid_request');
+  assert.match(trimCollision.receipt.error.message, /duplicate|collid/i);
+
+  const measured = normalizeAdapterCapability(capability({ 'explicit-model': ['low'] }));
+  assert.equal(measured.ok, true, measured.receipt?.error?.message);
+  assert.deepEqual(measured.capability.models, ['explicit-model']);
+  assert.deepEqual(measured.capability.modelEfforts['explicit-model'], ['low']);
+
+  const constraints = duties();
+  constraints.participants[0] = {
+    ...constraints.participants[0],
+    model: 'explicit-model',
+    effort: 'low',
+  };
+  const validated = validateCollabRequest(
+    { ...startRequest(), constraints },
+    userContext({
+      codex: {
+        verified: true,
+        version: '1.0.0',
+        evidenceRef: 'fixture://verified-model-efforts',
+        operations: [...FULL_ADAPTER_OPERATIONS],
+        models: ['explicit-model'],
+        supportsEffort: true,
+        modelEfforts: { 'explicit-model': ['low'] },
+        catalogEvidenceRef: 'fixture://model-catalog',
+        defaultModel: 'explicit-model',
+        defaultEffort: 'low',
+        effectiveConfigurations: [{
+          model: 'explicit-model',
+          effort: 'low',
+          evidenceRef: 'fixture://effective-configuration',
+        }],
+      },
+    }),
+  );
+  assert.equal(validated.status, 'validated', validated.error?.message);
 });
 
 test('model_and_effort_require_measured_capability_enums', async () => {
