@@ -41,6 +41,43 @@ const sha256Value = (value) => createHash('sha256')
   .update(String(value))
   .digest('hex');
 
+export const SOURCE_BINDING_CONTRACT = 'relay-collab-source-binding-v1';
+const FULL_GIT_OBJECT_ID_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+export const isFullGitObjectId = (value) => (
+  typeof value === 'string' && FULL_GIT_OBJECT_ID_RE.test(value)
+);
+
+export const createSourceBinding = ({
+  root,
+  head,
+  tree,
+  trackedStatus,
+}) => {
+  if (typeof root !== 'string' || root.trim() === '') {
+    throw new Error('source binding root must be non-empty');
+  }
+  if (!path.isAbsolute(root) || root !== path.normalize(root)) {
+    throw new Error('source binding root must be a normalized absolute root');
+  }
+  if (!isFullGitObjectId(head)) {
+    throw new Error('source binding HEAD must be a full Git object ID');
+  }
+  if (!isFullGitObjectId(tree)) {
+    throw new Error('source binding tree must be a full Git object ID');
+  }
+  if (typeof trackedStatus !== 'string') {
+    throw new Error('source binding tracked status must be a string');
+  }
+  return {
+    contract: SOURCE_BINDING_CONTRACT,
+    root,
+    head,
+    tree,
+    trackedClean: trackedStatus.length === 0,
+    trackedStatusDigest: sha256Value(trackedStatus),
+  };
+};
+
 const canonicalManifest = (manifest) => ({
   schemaVersion: manifest.schemaVersion,
   contract: manifest.contract,

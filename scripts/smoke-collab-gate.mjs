@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   capabilityStatusesForPlatform,
   createNodeTestEvidenceAccumulator,
+  createSourceBinding,
   evaluateSuiteRun,
 } from './collab-gate-evidence.mjs';
 
@@ -54,7 +55,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   const plan = JSON.parse(result.stdout);
   assert.equal(plan.caseInventory.contract, 'relay-collab-case-inventory-v1');
   assert.equal(plan.caseInventory.suiteCount, 15);
-  assert.equal(plan.caseInventory.caseCount, 360);
+  assert.equal(plan.caseInventory.caseCount, 361);
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P1 contract').cases,
     31,
@@ -65,7 +66,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   );
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P7 aggregator').cases,
-    17,
+    18,
   );
   assert.match(plan.caseInventory.manifestDigest, /^[a-f0-9]{64}$/);
   assert.equal(
@@ -102,6 +103,73 @@ test('gate_distinguishes_capability_unavailable_reasons', () => {
   assert.equal(missingExecutable.status, 'blocked');
   assert.equal(missingExecutable.reasonCode, 'missing_executable');
   assert.notEqual(unsupported.reasonCode, missingExecutable.reasonCode);
+});
+
+test('gate_source_binding_records_head_tree_and_tracked_cleanliness', () => {
+  const fixtureRoot = path.resolve('/fixture/repository');
+  const clean = createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+  });
+  const dirty = createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: ' M scripts/smoke-collab.mjs\0',
+  });
+
+  assert.deepEqual(
+    {
+      contract: clean.contract,
+      head: clean.head,
+      tree: clean.tree,
+      trackedClean: clean.trackedClean,
+    },
+    {
+      contract: 'relay-collab-source-binding-v1',
+      head: 'a'.repeat(40),
+      tree: 'b'.repeat(40),
+      trackedClean: true,
+    },
+  );
+  assert.equal(dirty.trackedClean, false);
+  assert.match(clean.trackedStatusDigest, /^[a-f0-9]{64}$/);
+  assert.match(dirty.trackedStatusDigest, /^[a-f0-9]{64}$/);
+  assert.notEqual(clean.trackedStatusDigest, dirty.trackedStatusDigest);
+
+  assert.doesNotThrow(() => createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(64),
+    tree: 'b'.repeat(64),
+    trackedStatus: '',
+  }));
+  for (const partialIdLength of [41, 63]) {
+    assert.throws(() => createSourceBinding({
+      root: fixtureRoot,
+      head: 'a'.repeat(partialIdLength),
+      tree: 'b'.repeat(40),
+      trackedStatus: '',
+    }), /full Git object ID/);
+    assert.throws(() => createSourceBinding({
+      root: fixtureRoot,
+      head: 'a'.repeat(40),
+      tree: 'b'.repeat(partialIdLength),
+      trackedStatus: '',
+    }), /full Git object ID/);
+  }
+  assert.throws(() => createSourceBinding({
+    root: 'relative/repository',
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+  }), /absolute root/);
+  assert.throws(() => createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+  }), /tracked status must be a string/);
 });
 
 test('gate_normalizes_node22_runner_diagnostics_and_string_skips', () => {
@@ -264,6 +332,19 @@ test('gate_self_test_rejects_missing_or_duplicate_suites_without_launching_child
   assert.equal(summary.offlineEvidenceContract, 'relay-collab-offline-gate-v2');
   assert.equal(summary.gateNonceBinding, true);
   assert.equal(summary.realDelegatesToE2e, true);
+  assert.equal(summary.sourceBindingControls.clean.status, 'allowed');
+  assert.equal(
+    summary.sourceBindingControls.dirty.code,
+    'offline_gate_source_dirty',
+  );
+  assert.equal(
+    summary.sourceBindingControls.changed.code,
+    'offline_gate_source_changed',
+  );
+  assert.equal(
+    summary.sourceBindingControls.invalid.code,
+    'offline_gate_source_binding_invalid',
+  );
 });
 
 test('gate_rejects_empty_or_skipped_required_case', () => {
@@ -302,7 +383,27 @@ test('real_entry_refuses_mismatched_source_and_evidence', () => {
   const result = runE2ESelfTest();
   assert.equal(result.status, 0, result.stderr);
   const summary = JSON.parse(result.stdout);
+  assert.equal(
+    summary.offlineGateControls.nonceMismatch.code,
+    'offline_gate_binding_invalid',
+  );
+  assert.equal(
+    summary.offlineGateControls.headMismatch.code,
+    'offline_gate_head_invalid',
+  );
+  assert.equal(
+    summary.offlineGateControls.sourceBindingMalformed.code,
+    'offline_gate_source_binding_invalid',
+  );
   assert.equal(summary.offlineGateControls.sourceMismatch.code, 'offline_gate_source_invalid');
+  assert.equal(
+    summary.offlineGateControls.sourceTreeMismatch.code,
+    'offline_gate_tree_invalid',
+  );
+  assert.equal(
+    summary.offlineGateControls.sourceDirty.code,
+    'offline_gate_source_dirty',
+  );
   assert.equal(summary.offlineGateControls.caseMismatch.code, 'offline_gate_case_set_invalid');
   assert.equal(
     summary.offlineGateControls.capabilityReasonMismatch.code,
@@ -312,6 +413,37 @@ test('real_entry_refuses_mismatched_source_and_evidence', () => {
     summary.offlineGateControls.containmentUnavailable.code,
     'offline_gate_containment_unverified',
   );
+  assert.equal(summary.sourceControls.dirtyBefore.code, 'offline_gate_source_dirty');
+  assert.equal(
+    summary.sourceControls.dirtyAfter.code,
+    'offline_gate_source_dirty_after',
+  );
+  assert.equal(
+    summary.sourceControls.changedAfter.code,
+    'offline_gate_source_changed',
+  );
+  assert.equal(summary.preProviderControls.clean.status, 'verified');
+  assert.equal(
+    summary.preProviderControls.nonceUnverified.code,
+    'offline_gate_binding_invalid',
+  );
+  assert.equal(
+    summary.preProviderControls.profileInvalid.code,
+    'offline_gate_profile_invalid',
+  );
+  assert.equal(
+    summary.preProviderControls.profileChanged.code,
+    'offline_gate_profile_changed',
+  );
+  assert.equal(
+    summary.preProviderControls.sourceDirty.code,
+    'offline_gate_source_dirty',
+  );
+  assert.equal(
+    summary.preProviderControls.sourceChanged.code,
+    'offline_gate_source_changed',
+  );
+  assert.equal(summary.preProviderControls.providerMarkerCreated, false);
   assert.equal(summary.providerRunsStarted, false);
 });
 
