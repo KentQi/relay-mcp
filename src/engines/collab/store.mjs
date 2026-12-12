@@ -13,6 +13,7 @@ import {
   stat,
   truncate,
   unlink,
+  utimes,
 } from 'node:fs/promises';
 import path from 'node:path';
 import { DEFAULT_LEGACY_WRITER_GUARD_VERSION, readManifestConfig } from '../../config.mjs';
@@ -41,6 +42,7 @@ const PRIVATE_FILE_MODE = 0o600;
 const MAX_REPLAY_BYTES = 64 * 1024 * 1024;
 const MAX_REPLAY_RECORDS = 100_000;
 const RUN_LOCK_STALE_MS = 120_000;
+const RUN_LOCK_HEARTBEAT_MS = 30_000;
 const RUN_RECLAIMER_VERSION = 1;
 const RUN_LOCK_READ_FLAGS = process.platform === 'win32'
   ? fsConstants.O_RDONLY
@@ -441,7 +443,8 @@ const isStaleRunOwner = (identity) => {
   if (ownerState === 'invalid') {
     return Date.now() - identity.mtimeMs >= RUN_LOCK_STALE_MS;
   }
-  return ownerState === 'dead';
+  return ownerState === 'dead'
+    || (ownerState === 'alive' && Date.now() - identity.mtimeMs >= RUN_LOCK_STALE_MS);
 };
 
 const interruptedReclaimer = (identity) => {
@@ -466,6 +469,25 @@ const assertReclaimerProgress = (identity, runId, reclaimPath) => {
       interrupted,
     );
   }
+  return true;
+};
+
+const quarantineInterruptedReclaimer = async (reclaimPath, expected) => {
+  const current = await readRunLockIdentity(reclaimPath);
+  if (
+    !sameRunLockIdentity(expected, current)
+    || !interruptedReclaimer(current)
+  ) {
+    return false;
+  }
+  const quarantine = `${reclaimPath}.${process.pid}.${randomUUID()}.orphan`;
+  try {
+    await rename(reclaimPath, quarantine);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return false;
+    throw error;
+  }
+  await unlink(quarantine).catch(() => {});
   return true;
 };
 
@@ -512,6 +534,10 @@ const withRunLock = async (root, runId, callback) => {
     // Leftovers are never aged out because interruption cannot prove the handoff finished.
     const observedReclaim = await readRunLockIdentity(reclaimPath);
     if (observedReclaim) {
+      if (interruptedReclaimer(observedReclaim)) {
+        await quarantineInterruptedReclaimer(reclaimPath, observedReclaim);
+        continue;
+      }
       reclaimPending = assertReclaimerProgress(observedReclaim, runId, reclaimPath);
       await new Promise((resolve) => setTimeout(resolve, 10 + attempt));
       continue;
@@ -543,11 +569,11 @@ const withRunLock = async (root, runId, callback) => {
     if (isStaleRunOwner(observed)) {
       const reclaimToken = await acquireStaleReclaimer(reclaimPath, runId);
       if (!reclaimToken) {
-        reclaimPending = assertReclaimerProgress(
-          await readRunLockIdentity(reclaimPath),
-          runId,
-          reclaimPath,
-        );
+        const pendingReclaim = await readRunLockIdentity(reclaimPath);
+        reclaimPending = Boolean(pendingReclaim);
+        if (pendingReclaim && !interruptedReclaimer(pendingReclaim)) {
+          assertReclaimerProgress(pendingReclaim, runId, reclaimPath);
+        }
         continue;
       }
       let reclaimed = false;
@@ -580,15 +606,30 @@ const withRunLock = async (root, runId, callback) => {
     }
     fail('run_busy', `collaboration run ${runId} is busy`);
   }
+  const heartbeat = setInterval(() => {
+    void (async () => {
+      const current = await readRunLockIdentity(lockPath).catch(() => null);
+      if (parseRunLockRecord(current)?.token !== ownedToken) return;
+      const now = new Date();
+      await utimes(lockPath, now, now).catch(() => {});
+    })();
+  }, RUN_LOCK_HEARTBEAT_MS);
+  heartbeat.unref();
   try {
     return await callback();
   } finally {
+    clearInterval(heartbeat);
     // Release only the lock this process still owns; a reclaimed lock that was
     // already replaced by a new holder must survive.
-    const current = await readRunLockIdentity(lockPath);
-    const currentToken = parseRunLockRecord(current)?.token ?? null;
-    if (currentToken === ownedToken) {
-      await unlink(lockPath).catch(() => {});
+    try {
+      const current = await readRunLockIdentity(lockPath);
+      const currentToken = parseRunLockRecord(current)?.token ?? null;
+      if (currentToken === ownedToken) {
+        await unlink(lockPath).catch(() => {});
+      }
+    } catch {
+      // A later lock scan can recover an unreadable release without replacing
+      // the callback's already committed result.
     }
   }
 };
@@ -641,12 +682,7 @@ const findDurableRunEvidence = async (root) => {
     ) {
       continue;
     }
-    if (!entry.isDirectory()) {
-      if (entry.name.startsWith('run-')) {
-        evidence.push({ runId: entry.name, invalidRunDirectory: true });
-      }
-      continue;
-    }
+    if (!entry.isDirectory()) continue;
     const runDir = path.join(collabDir, entry.name);
     const ledgerPath = path.join(runDir, 'ledger.log');
     const boundaryPath = path.join(runDir, 'boundary.json');
@@ -1371,10 +1407,13 @@ export const checkLegacyWriter = async ({
         if (error?.code === 'ENOENT') return null;
         throw error;
       });
+      const durableEvidence = await findDurableRunEvidence(root);
       if (bindingInfo) {
-        current = await readBindings(root, { missing: 'error' });
+        current = {
+          ...await readBindings(root, { missing: 'error' }),
+          durableEvidence,
+        };
       } else {
-        const durableEvidence = await findDurableRunEvidence(root);
         current = {
           controlRoot: root,
           version: COLLAB_BINDING_VERSION,
@@ -1429,7 +1468,9 @@ export const checkLegacyWriter = async ({
       message: `active collaboration run ${binding.runId} owns ${binding.task}; legacy ${operation} writes are blocked`,
     };
   }
-  const durableEvidence = current.durableEvidence?.[0];
+  const durableEvidence = current.durableEvidence?.find((evidence) => (
+    !current.bindings.some((record) => record.runId === evidence.runId)
+  ));
   if (durableEvidence) {
     return {
       allowed: false,
@@ -1437,7 +1478,7 @@ export const checkLegacyWriter = async ({
       runId: durableEvidence.runId,
       task: null,
       operation,
-      message: `collaboration binding ledger is missing while durable run ${durableEvidence.runId} cannot be proven settled; legacy writes remain blocked until recovery`,
+      message: `collaboration binding ledger has no record for durable run ${durableEvidence.runId}; legacy writes remain blocked until recovery`,
     };
   }
   return { allowed: true, code: null, operation };
@@ -1559,11 +1600,14 @@ export class CollabStore {
       const boundary = path.join(dir, 'boundary.json');
       let ledgerInfo = null;
       try {
-        ledgerInfo = await stat(ledger);
+        ledgerInfo = await lstat(ledger);
       } catch (error) {
         if (error?.code !== 'ENOENT') {
           fail('committed_history_corrupt', `cannot inspect collaboration ledger: ${error?.message || String(error)}`);
         }
+      }
+      if (ledgerInfo && (ledgerInfo.isSymbolicLink() || !ledgerInfo.isFile())) {
+        fail('committed_history_corrupt', 'collaboration ledger must be a regular, non-symlink file');
       }
       const boundaryExists = await lstat(boundary).then(
         () => true,
@@ -1573,19 +1617,54 @@ export class CollabStore {
         },
       );
       if (ledgerInfo?.size > 0 && !boundaryExists) {
-        // Nothing was ever published without a committed boundary, so the whole
-        // ledger is an uncommitted tail left by a crash between the first
-        // durable record and boundary publication. Truncating it lets the same
-        // runId initialize again instead of failing closed forever.
-        const truncated = await open(ledger, 'w', PRIVATE_FILE_MODE);
+        let handle;
         try {
-          await truncated.sync();
+          handle = await open(ledger, RUN_LOCK_READ_FLAGS);
+          const [allBytes, openedInfo] = await Promise.all([
+            handle.readFile(),
+            handle.stat(),
+          ]);
+          if (!openedInfo.isFile() || allBytes.length > MAX_REPLAY_BYTES) {
+            fail('committed_history_corrupt', 'collaboration ledger is not a bounded regular file');
+          }
+          const lines = allBytes.toString('utf8').split('\n');
+          if (lines.length !== 2 || lines[1] !== '') {
+            fail(
+              'committed_history_corrupt',
+              'a ledger without its boundary must contain exactly one complete initialization record',
+            );
+          }
+          let record;
+          try {
+            record = JSON.parse(lines[0]);
+          } catch (error) {
+            fail('committed_history_corrupt', `initialization record is invalid JSON: ${error?.message || String(error)}`);
+          }
+          if (
+            !record
+            || record.version !== RECORD_VERSION
+            || record.runId !== id
+            || record.seq !== 1
+            || record.kind !== 'run_initialized'
+            || record.prevDigest !== ''
+            || recordDigest(record) !== record.digest
+          ) {
+            fail('committed_history_corrupt', 'initialization record failed its identity or digest check');
+          }
+          await writeBoundary(boundary, makeBoundary({
+            runId: id,
+            seq: 1,
+            offset: allBytes.length,
+            headDigest: record.digest,
+          }));
+        } catch (error) {
+          if (error?.code === 'ELOOP') {
+            fail('committed_history_corrupt', 'collaboration ledger must not be a symbolic link');
+          }
+          throw error;
         } finally {
-          await truncated.close();
+          await handle?.close().catch(() => {});
         }
-        await chmod(ledger, PRIVATE_FILE_MODE);
-        await syncDirectory(dir);
-        ledgerInfo = { size: 0 };
       }
       if (ledgerInfo?.size > 0) {
         try {

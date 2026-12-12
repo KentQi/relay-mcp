@@ -704,7 +704,7 @@ test('initialize_fails_closed_when_committed_ledger_read_fails_after_stat', asyn
   }
 });
 
-test('init_recovers_nonempty_ledger_without_boundary', async () => {
+test('init_restores_valid_single_init_boundary_without_truncating', async () => {
   const root = await makeRoot();
   try {
     const { CollabStore } = await load(STORE_MODULE);
@@ -724,14 +724,69 @@ test('init_recovers_nonempty_ledger_without_boundary', async () => {
     const ledger = path.join(runDir, 'ledger.log');
     const boundary = path.join(runDir, 'boundary.json');
     assert.ok((await stat(ledger)).size > 0);
+    const committedBytes = await readFile(ledger, 'utf8');
 
-    // The first ledger record is durable here, but the boundary never arrived.
     await rm(boundary);
     await store.initializeRun(runId, state);
-
+    assert.equal(await readFile(ledger, 'utf8'), committedBytes);
     const recovered = await store.recover(runId);
     assert.equal(recovered.state.marker, state.marker);
-    assert.equal((await store.readBoundary(runId)).offset, (await stat(ledger)).size);
+    assert.equal((await store.readBoundary(runId)).offset, Buffer.byteLength(committedBytes));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('init_rejects_multirecord_ledger_when_boundary_is_lost', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore, CollabStoreError } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-first-init-crash';
+    const state = {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    };
+    await store.initializeRun(runId, state);
+    await store.transact(runId, {}, (current) => ({
+      state: { ...current, value: 1 },
+      events: [{ type: 'value_set', value: 1 }],
+    }));
+    const runDir = await store.runDir(runId);
+    const ledger = path.join(runDir, 'ledger.log');
+    const committedBytes = await readFile(ledger, 'utf8');
+    await rm(path.join(runDir, 'boundary.json'));
+    await assert.rejects(
+      store.initializeRun(runId, state),
+      (error) => error instanceof CollabStoreError
+        && error.code === 'committed_history_corrupt',
+    );
+    assert.equal(await readFile(ledger, 'utf8'), committedBytes);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('init_rejects_a_symlink_ledger_without_truncating_its_target', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore, CollabStoreError } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-symlink-ledger';
+    const runDir = await store.runDir(runId);
+    await mkdir(runDir, { recursive: true, mode: 0o700 });
+    const external = path.join(root, 'external-target.txt');
+    const original = 'must-not-be-truncated\n';
+    await writeFile(external, original, 'utf8');
+    await symlink(external, path.join(runDir, 'ledger.log'));
+    await assert.rejects(
+      store.initializeRun(runId, {
+        run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      }),
+      (error) => error instanceof CollabStoreError
+        && error.code === 'committed_history_corrupt',
+    );
+    assert.equal(await readFile(external, 'utf8'), original);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -860,7 +915,7 @@ test('lock_owner_publication_is_complete_and_rejects_nonregular_inputs', async (
   }
 });
 
-test('interrupted_stale_lock_recovery_fails_closed_and_preserves_legacy_lock', async () => {
+test('interrupted_stale_lock_recovery_is_adopted_without_manual_cleanup', async () => {
   const root = await makeRoot();
   try {
     const { CollabStore, CollabStoreError } = await load(STORE_MODULE);
@@ -898,20 +953,14 @@ test('interrupted_stale_lock_recovery_fails_closed_and_preserves_legacy_lock', a
     };
     await writeFile(lockPath, `${JSON.stringify(legacyLock)}\n`, { mode: 0o600 });
     await writeFile(reclaimPath, `${JSON.stringify(abandonedRecovery)}\n`, { mode: 0o600 });
-    const originalLock = await readFile(lockPath, 'utf8');
+    const adopted = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    });
+    assert.equal(adopted.value, 1);
+    await assert.rejects(stat(reclaimPath), (error) => error?.code === 'ENOENT');
+    await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
 
-    await assert.rejects(
-      store.transact(runId, {}, (state) => {
-        state.value = 1;
-        return { state };
-      }),
-      (error) => error instanceof CollabStoreError
-        && error.code === 'run_recovery_incomplete',
-    );
-    assert.equal(await readFile(lockPath, 'utf8'), originalLock);
-    assert.equal(JSON.parse(await readFile(lockPath, 'utf8')).pid, stalePid);
-
-    await rm(reclaimPath);
     const updated = await store.transact(runId, {}, (state) => {
       state.value = 2;
       return {
@@ -920,6 +969,36 @@ test('interrupted_stale_lock_recovery_fails_closed_and_preserves_legacy_lock', a
       };
     });
     assert.equal(updated.value, 2);
+    await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('stale_lock_with_a_reused_live_pid_can_be_reclaimed', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-pid-reuse';
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+    const lockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+    await writeFile(lockPath, `${JSON.stringify({
+      pid: process.pid,
+      acquiredAt: '2020-01-01T00:00:00.000Z',
+      runId,
+      token: 'reused-pid-owner',
+    })}\n`, { mode: 0o600 });
+    const staleAt = new Date('2020-01-01T00:00:00.000Z');
+    await utimes(lockPath, staleAt, staleAt);
+    const updated = await store.transact(runId, {}, (state) => ({
+      state: { ...state, value: 1 },
+      events: [{ type: 'pid_reuse_reclaimed' }],
+    }));
+    assert.equal(updated.value, 1);
     await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -3368,10 +3447,33 @@ test('empty_collab_directory_keeps_legacy_writer_usable', async () => {
       task: 'T900',
       operation: 'claim',
     });
-    assert.equal(corruptRun.allowed, false);
-    assert.equal(corruptRun.runId, 'run-active-evidence');
+    assert.equal(corruptRun.allowed, true);
+    assert.equal(corruptRun.runId, undefined);
     await rm(runDir);
     await ensureBindingLedger(root);
+
+    await store.initializeRun('run-durable-with-empty-bindings', {
+      run: {
+        runId: 'run-durable-with-empty-bindings',
+        controlRoot: await realpath(root),
+        mode: 'result',
+        task: 'T900',
+        status: 'active',
+      },
+      cancelled: false,
+    });
+    const durableWithBindings = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T900',
+      operation: 'claim',
+    });
+    assert.equal(durableWithBindings.allowed, false);
+    assert.equal(durableWithBindings.code, 'binding_store_missing_durable_run');
+    assert.equal(durableWithBindings.runId, 'run-durable-with-empty-bindings');
+    await rm(await store.runDir('run-durable-with-empty-bindings'), {
+      recursive: true,
+      force: true,
+    });
 
     const lock = await makeClaimFixture(root, { task: 'T900' });
     const executionRoot = path.join(root, '.relay', 'worktrees', 'T900');
