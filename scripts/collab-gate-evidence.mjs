@@ -263,6 +263,9 @@ const isLeafTestEvent = (data) => {
   return normalizePath(data.name) !== normalizePath(data.file);
 };
 
+const isTestMarkerSet = (value) =>
+  value === true || (typeof value === 'string' && value.trim() !== '');
+
 const normalizedCase = (data, status) => ({
   name: data.name,
   caseId: data.name,
@@ -272,8 +275,8 @@ const normalizedCase = (data, status) => ({
   parentId: data.parentId ?? null,
   status,
   durationMs: data.details?.duration_ms ?? null,
-  skip: data.skip === true,
-  todo: data.todo === true,
+  skip: isTestMarkerSet(data.skip),
+  todo: isTestMarkerSet(data.todo),
   signal: data.details?.error?.signal || null,
   exitCode: data.details?.error?.exitCode ?? null,
   failureType: data.details?.error?.failureType || null,
@@ -288,6 +291,9 @@ export const createNodeTestEvidenceAccumulator = ({
 } = {}) => {
   const startedAt = new Date().toISOString();
   const completions = new Map();
+  const activeCaseNames = new Map();
+  const diagnosticCounts = {};
+  let diagnosticDurationMs = null;
   const evidence = {
     schemaVersion: 1,
     contract: 'relay-collab-node-test-runner-v1',
@@ -316,15 +322,34 @@ export const createNodeTestEvidenceAccumulator = ({
 
   const observe = (event) => {
     const data = event?.data;
+    if (event?.type === 'test:start' && isLeafTestEvent(data)) {
+      const nesting = Number.isInteger(data.nesting) ? data.nesting : 0;
+      activeCaseNames.set(nesting, data.name);
+      for (const level of activeCaseNames.keys()) {
+        if (level > nesting) activeCaseNames.delete(level);
+      }
+      return;
+    }
     if (event?.type === 'test:enqueue' && isLeafTestEvent(data)) {
       evidence.enqueued.push(normalizedCase(data, 'enqueued'));
       return;
     }
     if (event?.type === 'test:pass' && isLeafTestEvent(data)) {
-      evidence.cases.push(normalizedCase(
+      const item = normalizedCase(
         data,
-        data.todo === true ? 'todo' : data.skip === true ? 'skipped' : 'passed',
-      ));
+        isTestMarkerSet(data.todo)
+          ? 'todo'
+          : isTestMarkerSet(data.skip)
+            ? 'skipped'
+            : 'passed',
+      );
+      if (data.parentId === undefined) {
+        const nesting = Number.isInteger(data.nesting) ? data.nesting : 0;
+        item.parentCaseId = Array.from({ length: nesting }, (_, level) => (
+          activeCaseNames.get(level)
+        )).filter(Boolean).join(' > ') || null;
+      }
+      evidence.cases.push(item);
       return;
     }
     if (event?.type === 'test:complete' && isLeafTestEvent(data)) {
@@ -332,7 +357,14 @@ export const createNodeTestEvidenceAccumulator = ({
       return;
     }
     if (event?.type === 'test:fail' && isLeafTestEvent(data)) {
-      evidence.cases.push(normalizedCase(data, 'failed'));
+      const item = normalizedCase(data, 'failed');
+      if (data.parentId === undefined) {
+        const nesting = Number.isInteger(data.nesting) ? data.nesting : 0;
+        item.parentCaseId = Array.from({ length: nesting }, (_, level) => (
+          activeCaseNames.get(level)
+        )).filter(Boolean).join(' > ') || null;
+      }
+      evidence.cases.push(item);
       return;
     }
     if (event?.type === 'test:fail') {
@@ -347,6 +379,18 @@ export const createNodeTestEvidenceAccumulator = ({
     }
     if (event?.type === 'test:summary' && data?.counts) {
       evidence.summary = data;
+      return;
+    }
+    if (event?.type === 'test:diagnostic') {
+      const match = /^(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+(\S+)\s*$/
+        .exec(String(data?.message || ''));
+      if (match) {
+        const value = Number(match[2]);
+        if (Number.isFinite(value) && value >= 0) {
+          if (match[1] === 'duration_ms') diagnosticDurationMs = value;
+          else diagnosticCounts[match[1]] = Math.trunc(value);
+        }
+      }
       return;
     }
     if (event?.type === 'test:stdout') {
@@ -374,11 +418,27 @@ export const createNodeTestEvidenceAccumulator = ({
         names.unshift(parent.name);
         parentId = parent.parentId;
       }
+      if (item.parentCaseId) names.unshift(item.parentCaseId);
       item.caseId = names.join(' > ');
       return item;
     };
     evidence.enqueued.forEach(withCaseId);
     evidence.cases.forEach(withCaseId);
+    const casesByName = new Map();
+    for (const item of evidence.cases) {
+      if (!casesByName.has(item.name)) casesByName.set(item.name, []);
+      casesByName.get(item.name).push(item);
+    }
+    const enqueuedOccurrences = new Map();
+    for (const item of evidence.enqueued) {
+      if (item.parentId !== null || item.testId !== null) continue;
+      const occurrence = enqueuedOccurrences.get(item.name) || 0;
+      enqueuedOccurrences.set(item.name, occurrence + 1);
+      const completed = casesByName.get(item.name)?.[occurrence];
+      if (!completed) continue;
+      item.parentCaseId = completed.parentCaseId;
+      item.caseId = completed.caseId;
+    }
     for (const item of evidence.cases) {
       const completion = completions.get(`${item.name}\0${item.parentId ?? ''}`);
       if (!completion) continue;
@@ -398,6 +458,26 @@ export const createNodeTestEvidenceAccumulator = ({
         .map((item) => item.caseId)
         .filter((caseId, index, values) => values.indexOf(caseId) !== index),
     )];
+    if (
+      !evidence.summary
+      && ['tests', 'suites', 'pass', 'fail', 'cancelled', 'skipped', 'todo']
+        .every((name) => Number.isSafeInteger(diagnosticCounts[name]))
+    ) {
+      evidence.summary = {
+        success: diagnosticCounts.fail === 0 && diagnosticCounts.cancelled === 0,
+        counts: {
+          tests: diagnosticCounts.tests,
+          suites: diagnosticCounts.suites,
+          passed: diagnosticCounts.pass,
+          failed: diagnosticCounts.fail,
+          cancelled: diagnosticCounts.cancelled,
+          skipped: diagnosticCounts.skipped,
+          todo: diagnosticCounts.todo,
+          topLevel: diagnosticCounts.tests,
+        },
+        duration_ms: diagnosticDurationMs,
+      };
+    }
     return evidence;
   };
 

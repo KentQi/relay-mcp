@@ -20,8 +20,16 @@ if (mode === 'duplicate') {
 }
 
 if (mode === 'timeout') {
-  test('gate_fixture_required_timeout', { timeout: 30_000 }, async () => {
-    await new Promise(() => {});
+  test('gate_fixture_required_timeout', { timeout: 30_000 }, async (t) => {
+    await new Promise((resolve, reject) => {
+      const keepAlive = setInterval(() => {}, 1_000);
+      const stop = () => {
+        clearInterval(keepAlive);
+        reject(t.signal.reason || new Error('controlled timeout'));
+      };
+      if (t.signal.aborted) stop();
+      else t.signal.addEventListener('abort', stop, { once: true });
+    });
   });
 }
 

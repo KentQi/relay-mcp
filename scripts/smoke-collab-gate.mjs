@@ -4,7 +4,10 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { capabilityStatusesForPlatform } from './collab-gate-evidence.mjs';
+import {
+  capabilityStatusesForPlatform,
+  createNodeTestEvidenceAccumulator,
+} from './collab-gate-evidence.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const GATE = path.join(ROOT, 'scripts', 'smoke-collab.mjs');
@@ -50,7 +53,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   const plan = JSON.parse(result.stdout);
   assert.equal(plan.caseInventory.contract, 'relay-collab-case-inventory-v1');
   assert.equal(plan.caseInventory.suiteCount, 15);
-  assert.equal(plan.caseInventory.caseCount, 340);
+  assert.equal(plan.caseInventory.caseCount, 343);
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P1 contract').cases,
     29,
@@ -61,7 +64,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   );
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P7 aggregator').cases,
-    14,
+    17,
   );
   assert.match(plan.caseInventory.manifestDigest, /^[a-f0-9]{64}$/);
   assert.equal(
@@ -98,6 +101,109 @@ test('gate_distinguishes_capability_unavailable_reasons', () => {
   assert.equal(missingExecutable.status, 'blocked');
   assert.equal(missingExecutable.reasonCode, 'missing_executable');
   assert.notEqual(unsupported.reasonCode, missingExecutable.reasonCode);
+});
+
+test('gate_normalizes_node22_runner_diagnostics_and_string_skips', () => {
+  const accumulator = createNodeTestEvidenceAccumulator({
+    suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
+    root: ROOT,
+  });
+  for (const event of [
+    { type: 'test:enqueue', data: { name: 'required_pass', file: '/fixture.mjs' } },
+    { type: 'test:pass', data: { name: 'required_pass', file: '/fixture.mjs' } },
+    {
+      type: 'test:enqueue',
+      data: { name: 'required_skip', file: '/fixture.mjs', skip: 'controlled skip' },
+    },
+    {
+      type: 'test:pass',
+      data: { name: 'required_skip', file: '/fixture.mjs', skip: 'controlled skip' },
+    },
+    { type: 'test:diagnostic', data: { message: 'tests 2' } },
+    { type: 'test:diagnostic', data: { message: 'suites 0' } },
+    { type: 'test:diagnostic', data: { message: 'pass 1' } },
+    { type: 'test:diagnostic', data: { message: 'fail 0' } },
+    { type: 'test:diagnostic', data: { message: 'cancelled 0' } },
+    { type: 'test:diagnostic', data: { message: 'skipped 1' } },
+    { type: 'test:diagnostic', data: { message: 'todo 0' } },
+    { type: 'test:diagnostic', data: { message: 'duration_ms 4' } },
+  ]) {
+    accumulator.observe(event);
+  }
+  const evidence = accumulator.finish();
+
+  assert.deepEqual(evidence.summary.counts, {
+    tests: 2,
+    suites: 0,
+    passed: 1,
+    failed: 0,
+    cancelled: 0,
+    skipped: 1,
+    todo: 0,
+    topLevel: 2,
+  });
+  assert.equal(evidence.summary.success, true);
+  assert.equal(evidence.cases[1].skip, true);
+  assert.equal(evidence.cases[1].status, 'skipped');
+});
+
+test('gate_node22_diagnostic_fallback_remains_failed_on_nonzero_exit_counts', () => {
+  const accumulator = createNodeTestEvidenceAccumulator({
+    suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
+    root: ROOT,
+  });
+  for (const event of [
+    { type: 'test:diagnostic', data: { message: 'tests 1' } },
+    { type: 'test:diagnostic', data: { message: 'suites 0' } },
+    { type: 'test:diagnostic', data: { message: 'pass 0' } },
+    { type: 'test:diagnostic', data: { message: 'fail 1' } },
+    { type: 'test:diagnostic', data: { message: 'cancelled 0' } },
+    { type: 'test:diagnostic', data: { message: 'skipped 0' } },
+    { type: 'test:diagnostic', data: { message: 'todo 0' } },
+  ]) {
+    accumulator.observe(event);
+  }
+  const evidence = accumulator.finish();
+
+  assert.equal(evidence.summary.counts.failed, 1);
+  assert.equal(evidence.summary.success, false);
+});
+
+test('gate_qualifies_node22_nested_cases_by_active_parent', () => {
+  const accumulator = createNodeTestEvidenceAccumulator({
+    suitePath: 'scripts/smoke-collab-finalize.mjs',
+    root: ROOT,
+  });
+  for (const event of [
+    { type: 'test:enqueue', data: { name: 'parent-a', file: '/fixture.mjs', nesting: 0 } },
+    { type: 'test:enqueue', data: { name: 'parent-b', file: '/fixture.mjs', nesting: 0 } },
+    { type: 'test:enqueue', data: { name: 'same-leaf', file: '/fixture.mjs', nesting: 1 } },
+    { type: 'test:enqueue', data: { name: 'same-leaf', file: '/fixture.mjs', nesting: 1 } },
+    { type: 'test:start', data: { name: 'parent-a', file: '/fixture.mjs', nesting: 0 } },
+    { type: 'test:start', data: { name: 'same-leaf', file: '/fixture.mjs', nesting: 1 } },
+    { type: 'test:pass', data: { name: 'same-leaf', file: '/fixture.mjs', nesting: 1 } },
+    { type: 'test:pass', data: { name: 'parent-a', file: '/fixture.mjs', nesting: 0 } },
+    { type: 'test:start', data: { name: 'parent-b', file: '/fixture.mjs', nesting: 0 } },
+    { type: 'test:start', data: { name: 'same-leaf', file: '/fixture.mjs', nesting: 1 } },
+    { type: 'test:pass', data: { name: 'same-leaf', file: '/fixture.mjs', nesting: 1 } },
+    { type: 'test:pass', data: { name: 'parent-b', file: '/fixture.mjs', nesting: 0 } },
+    { type: 'test:diagnostic', data: { message: 'tests 4' } },
+    { type: 'test:diagnostic', data: { message: 'suites 0' } },
+    { type: 'test:diagnostic', data: { message: 'pass 4' } },
+    { type: 'test:diagnostic', data: { message: 'fail 0' } },
+    { type: 'test:diagnostic', data: { message: 'cancelled 0' } },
+    { type: 'test:diagnostic', data: { message: 'skipped 0' } },
+    { type: 'test:diagnostic', data: { message: 'todo 0' } },
+  ]) {
+    accumulator.observe(event);
+  }
+  const evidence = accumulator.finish();
+
+  assert.deepEqual(
+    evidence.cases.filter(({ name }) => name === 'same-leaf').map(({ caseId }) => caseId),
+    ['parent-a > same-leaf', 'parent-b > same-leaf'],
+  );
+  assert.deepEqual(evidence.duplicates, []);
 });
 
 test('gate_help_is_inert', () => {
