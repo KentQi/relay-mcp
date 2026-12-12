@@ -338,6 +338,7 @@
         "gate_distinguishes_capability_unavailable_reasons",
         "gate_provider_tripwire_uses_argv_and_observes_every_provider",
         "gate_windows_tripwire_requires_registered_case_execution",
+        "gate_required_workflow_job_rejects_continue_on_error",
         "gate_source_binding_records_head_tree_and_tracked_cleanliness",
         "gate_normalizes_node22_runner_diagnostics_and_string_skips",
         "gate_node22_diagnostic_fallback_remains_failed_on_nonzero_exit_counts",
