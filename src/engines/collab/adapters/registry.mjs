@@ -8,6 +8,7 @@ import {
   collabConstraintsDigest,
   normalizeAdapterCapability,
 } from '../contract.mjs';
+import { validateCollabExecutionFenceHandle } from '../execution-fence.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 
 const ENV_KEYS = Object.freeze([
@@ -119,7 +120,7 @@ export const minimalAdapterEnvironment = (extra = {}) => {
   return env;
 };
 
-const defaultCommandRunner = async ({
+export const defaultCommandRunner = async ({
   binary,
   args,
   cwd,
@@ -756,6 +757,14 @@ export const createCliAdapter = (spec) => {
       };
       let executed = false;
       if (profileStatus() === 'ready' || runVerification) {
+        // A version probe runs the configured executable too. A profile or
+        // user-supplied argv cannot authorize an unsandboxed child process.
+        if (!spec.runCommand) {
+          return {
+            ...failure('capability_unavailable', 'execution_guard_required', 'a trusted probe launcher is required'),
+            audit: { executed: false },
+          };
+        }
         executed = true;
         try {
           response = await runCommand({
@@ -963,6 +972,15 @@ export const createCliAdapter = (spec) => {
       }
       const resolvedConfiguration = resolveSessionConfiguration(context);
       if (!resolvedConfiguration.ok) return resolvedConfiguration;
+      if (!spec.runCommand) {
+        const verified = await validateCollabExecutionFenceHandle(context.executionFence, {
+          workspaceRoot: cwd,
+          writeScope: context.writeScope,
+          userId: context.userId,
+          grantVersion: context.grantVersion,
+        });
+        if (!verified.ok) return failure('capability_unavailable', 'execution_guard_required', verified.message);
+      }
       let executionFence = null;
       if (spec.requiresExecutionFence !== false) {
         const candidate = context.executionFence;
@@ -1232,6 +1250,15 @@ export const createCliAdapter = (spec) => {
         }
       }
 
+      if (!spec.runCommand) {
+        const verified = await validateCollabExecutionFenceHandle(session.executionFence, {
+          workspaceRoot: session.cwd,
+          writeScope: session.writeScope,
+          userId: session.userId,
+          grantVersion: session.grantVersion,
+        });
+        if (!verified.ok) return failure('capability_unavailable', 'execution_guard_required', verified.message);
+      }
       const prompt = buildTurnPrompt(input, session);
       const expectedOfficialRef = session.officialRef;
       const resumed = Boolean(expectedOfficialRef);

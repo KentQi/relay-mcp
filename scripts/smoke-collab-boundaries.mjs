@@ -3,6 +3,7 @@
 // P1 writeScope reuse, independent writer worktrees, and artifact hashes.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import {
   existsSync,
   chmodSync,
@@ -152,6 +153,11 @@ test('native_execution_backend_observation_is_explicit', async () => {
       assert.equal(observed.fence.backend, 'sandbox-exec');
       assert.equal(Object.hasOwn(observed.fence, 'fixtureOnly'), false);
       assert.equal(isTrustedCollabExecutionFence(observed.fence), true);
+      assert.equal(isTrustedCollabExecutionFence(Object.create(observed.fence)), false);
+      assert.equal(isTrustedCollabExecutionFence(new Proxy(observed.fence, {})), false);
+      assert.throws(() => { observed.fence.wrapInvocation = (invocation) => invocation; }, TypeError);
+      assert.throws(() => observed.fence.writeScope.push('**'), TypeError);
+      assert.throws(() => { observed.fence.env.TMPDIR = repo.root; }, TypeError);
       const linkedWorkspace = path.join(repo.root, 'fence-linked-temp');
       mkdirSync(linkedWorkspace, { recursive: true });
       symlinkSync(tmpdir(), path.join(linkedWorkspace, '.tmp'), 'dir');
@@ -1122,22 +1128,17 @@ test('file_write_requires_current_fence_and_exact_content_before_effect', async 
     assert.equal(callbackEffects, 0);
     assert.equal(store.getApproval(requested.approval.approvalId).status, 'authorized');
 
-    let capturedInvocation = null;
-    const observedFence = new Proxy(actualFence.fence, {
-      get(target, property, receiver) {
-        if (property === 'wrapInvocation') {
-          return (invocation) => {
-            capturedInvocation = invocation;
-            return target.wrapInvocation(invocation);
-          };
-        }
-        return Reflect.get(target, property, receiver);
-      },
-    });
     const fencedBinding = {
       ...unsignedBinding,
-      executionFence: observedFence,
+      executionFence: actualFence.fence,
     };
+    const forged = await store.executeApproval({
+      approvalId: requested.approval.approvalId,
+      binding: { ...fencedBinding, executionFence: new Proxy(actualFence.fence, {}) },
+      content: 'allowed\n',
+    });
+    assert.equal(forged.code, 'execution_fence_required');
+    assert.equal(existsSync(allowed), false);
     const changedContent = await store.executeApproval({
       approvalId: requested.approval.approvalId,
       binding: fencedBinding,
@@ -1149,21 +1150,32 @@ test('file_write_requires_current_fence_and_exact_content_before_effect', async 
     assert.equal(existsSync(allowed), false);
     assert.equal(store.getApproval(requested.approval.approvalId).status, 'authorized');
 
-    const executed = await store.executeApproval({
-      approvalId: requested.approval.approvalId,
-      binding: fencedBinding,
-      content: Buffer.from('allowed\n'),
-    });
+    // Observe real argv without replacing the factory-owned launch method.
+    const children = [];
+    const launches = channel('child_process');
+    const observe = (event) => children.push(event.process);
+    launches.subscribe(observe);
+    let executed;
+    try {
+      executed = await store.executeApproval({
+        approvalId: requested.approval.approvalId,
+        binding: fencedBinding,
+        content: Buffer.from('allowed\n'),
+      });
+    } finally {
+      launches.unsubscribe(observe);
+    }
     assert.equal(executed.ok, true, executed.message);
     assert.equal(executed.status, 'executed');
     assert.equal(executed.result.sha256, sha256('allowed\n'));
     assert.equal(Object.hasOwn(executed.result.evidence.termination, 'stdout'), false);
     assert.equal(Object.hasOwn(executed.result.evidence.termination, 'stderr'), false);
     assert.doesNotMatch(JSON.stringify(executed.result.evidence), /allowed\\n/);
-    assert.ok(capturedInvocation);
-    assert.equal(JSON.stringify(capturedInvocation.args).includes('allowed\\n'), false);
+    const child = children.find((item) => item.spawnfile === '/usr/bin/sandbox-exec');
+    assert.ok(child);
+    assert.equal(JSON.stringify(child.spawnargs).includes('allowed\\n'), false);
     assert.equal(
-      capturedInvocation.args.includes(Buffer.from('allowed\n').toString('base64')),
+      child.spawnargs.includes(Buffer.from('allowed\n').toString('base64')),
       false,
     );
     assert.equal(readFileSync(allowed, 'utf8'), 'allowed\n');
@@ -1188,17 +1200,8 @@ test('file_write_requires_current_fence_and_exact_content_before_effect', async 
       approvalId: errorRequest.approval.approvalId,
       requestId: 'decision-error-receipt',
     }));
-    const failedFence = new Proxy(actualFence.fence, {
-      get(target, property, receiver) {
-        if (property === 'wrapInvocation') {
-          return () => target.wrapInvocation({
-            binary: process.execPath,
-            args: ['-e', "process.stderr.write('benign-stderr'); process.exit(9);"],
-          });
-        }
-        return Reflect.get(target, property, receiver);
-      },
-    });
+    // The trusted writer must report the child failure without copying stderr.
+    writeFileSync(path.join(made.worktree.path, errorAction.path), '', { mode: 0o400 });
     const failed = await store.executeApproval({
       approvalId: errorRequest.approval.approvalId,
       binding: {
@@ -1209,7 +1212,7 @@ test('file_write_requires_current_fence_and_exact_content_before_effect', async 
           action: errorAction,
           writeScope: ['src/a/**'],
         }),
-        executionFence: failedFence,
+        executionFence: actualFence.fence,
       },
       content: errorContent,
     });
@@ -1218,7 +1221,8 @@ test('file_write_requires_current_fence_and_exact_content_before_effect', async 
     assert.equal(Object.hasOwn(failed.details.evidence.termination, 'stdout'), false);
     assert.equal(Object.hasOwn(failed.details.evidence.termination, 'stderr'), false);
     assert.doesNotMatch(JSON.stringify(failed.details), /benign-error-content/);
-    assert.doesNotMatch(JSON.stringify(failed.details), /benign-stderr/);
+    assert.ok(failed.details.evidence.termination.stderrBytes > 0);
+    assert.doesNotMatch(JSON.stringify(failed.details), /EACCES/);
     assert.equal(
       JSON.stringify(failed.details).includes(
         Buffer.from(errorContent).toString('base64'),

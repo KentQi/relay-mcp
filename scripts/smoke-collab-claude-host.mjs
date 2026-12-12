@@ -38,7 +38,14 @@ const loadHostAdapter = async () => {
     assert.fail(`Claude permission host adapter is missing: ${error?.message || error}`);
   }
   assert.equal(typeof module.createClaudePermissionHostAdapter, 'function');
-  return module;
+  return {
+    ...module,
+    createClaudePermissionHostAdapter: (options) => module.createClaudePermissionHostAdapter({
+      probeCommand: module.defaultRunCommand,
+      runCommand: module.defaultRunCommand,
+      ...options,
+    }),
+  };
 };
 
 const trustedProfile = () => ({
@@ -1637,4 +1644,20 @@ test('claude_host_blocks_sessions_until_measurement_has_passed', async (t) => {
   assert.equal(opened.ok, false);
   assert.equal(opened.status, 'capability_unavailable');
   assert.equal(opened.result.code, 'probe_required');
+});
+
+test('claude_probe_never_starts_an_unfenced_configured_binary', async (t) => {
+  const { createClaudePermissionHostAdapter } = await import(
+    '../src/engines/collab/adapters/claude-permission-host.mjs'
+  );
+  const fake = await createFakeClaude(t, 'unused');
+  const adapter = createClaudePermissionHostAdapter({
+    binary: fake.binary,
+    profile: trustedProfile(),
+    executionFence: executionFence(),
+  });
+  const receipt = await adapter.probe({ workspaceRoot: ROOT, runVerification: true });
+  assert.equal(receipt.ok, false);
+  assert.equal(receipt.result.code, 'execution_guard_required');
+  assert.equal(adapter.getCapability().verified, false);
 });
