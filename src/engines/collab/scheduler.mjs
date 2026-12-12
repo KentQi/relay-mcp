@@ -2966,7 +2966,6 @@ export class CollabScheduler {
     const pollutedCancellation = (state) => (
       state.cancelled === true
       && state.cancelling === true
-      && state.run.status === 'cancelling'
     );
     let requested;
     try {

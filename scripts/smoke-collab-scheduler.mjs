@@ -1145,6 +1145,35 @@ test('cancel_replay_repairs_a_legacy_polluted_cancellation', async () => {
   }
 });
 
+test('cancel_replay_repairs_polluted_cancellation_for_run_status_variants', async () => {
+  for (const pollutedStatus of ['blocked', 'active']) {
+    const fixture = await setupRun({
+      runId: `run-cancel-repair-${pollutedStatus}`,
+      participants: [participant('a')],
+      nodes: [node('n1', 'a')],
+      adapters: { a: createSyntheticAdapter({ adapterId: 'a' }) },
+    });
+    try {
+      const options = { requestId: `cancel-repair-${pollutedStatus}` };
+      const cancelled = await fixture.scheduler.cancel(fixture.runId, options);
+      assert.equal(cancelled.status, 'completed');
+      await fixture.store.transact(fixture.runId, {}, (state) => {
+        state.cancelling = true;
+        state.run.status = pollutedStatus;
+        return { state };
+      });
+
+      assert.deepEqual(await fixture.scheduler.cancel(fixture.runId, options), cancelled);
+      const repaired = await fixture.store.recover(fixture.runId);
+      assert.equal(repaired.state.cancelled, true, pollutedStatus);
+      assert.equal(repaired.state.cancelling, false, pollutedStatus);
+      assert.equal(repaired.state.run.status, 'cancelled', pollutedStatus);
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  }
+});
+
 test('replanning_a_cancelled_run_preserves_terminal_state', async () => {
   const participants = [participant('a')];
   const nodes = [node('n1', 'a')];

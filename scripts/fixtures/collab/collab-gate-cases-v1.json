@@ -149,7 +149,8 @@
         "run_loop_reports_waiting_after_another_node_was_cancelled",
         "late_unknown_cancel_replays_the_retry_that_already_committed",
         "run_cancel_treats_explicit_no_live_adapter_session_as_isolation",
-        "replanning_a_cancelled_run_preserves_terminal_state"
+        "replanning_a_cancelled_run_preserves_terminal_state",
+        "cancel_replay_repairs_polluted_cancellation_for_run_status_variants"
       ]
     },
     {
