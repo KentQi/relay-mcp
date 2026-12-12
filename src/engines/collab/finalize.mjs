@@ -19,7 +19,12 @@ import {
   collabSessionEnd,
 } from './store.mjs';
 import { createCollabWorktreeManager } from './worktrees.mjs';
-import { claimLockExpiry, gitRun, parseLockContent } from '../../util.mjs';
+import {
+  assertNoSymlinkComponents,
+  claimLockExpiry,
+  gitRun,
+  parseLockContent,
+} from '../../util.mjs';
 import '../session.mjs';
 
 const FINALIZE_VERSION = 1;
@@ -1659,6 +1664,15 @@ export class CollabFinalizer {
       finalizeId,
     );
     const candidateRoot = candidateRootFor(this.controlRoot, runId, finalizeId);
+    try {
+      await assertNoSymlinkComponents(
+        this.controlRoot,
+        path.relative(this.controlRoot, finalizeRoot),
+        'candidate finalize root',
+      );
+    } catch (error) {
+      fail('symlink_escape', error?.message || String(error));
+    }
     await mkdir(finalizeRoot, { recursive: true, mode: 0o700 });
     const emptyHooks = path.join(finalizeRoot, 'empty-hooks');
     await mkdir(emptyHooks, { recursive: true, mode: 0o700 });
