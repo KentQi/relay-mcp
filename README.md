@@ -212,6 +212,7 @@ node scripts/smoke-collab.mjs --real --profiles <file>
 ```
 
 - 「在哪找、怎么读」全部由**格式描述符**声明：内置只有两份通用参考格式——`jsonl-agent`（kind `jsonl-message`，记录型）与 `json-meta`（kind `json-metadata`，元数据型），核心引擎不认识任何具体 harness 的安装路径或字段名；**没有内置的 Claude Code / ZCode 适配器**。加一个新 harness = 在 `manifest.rescue.profiles` 加一份描述（`jsonl-message` / `json-metadata` / `sqlite-conversation`），不改核心代码。
+- `sqlite-conversation` 需要当前运行时提供 `node:sqlite`。在 Node 22 系列中，22.13 起默认提供该模块。模块不可用时，Relay 会报告受影响的 SQLite 来源。 [Node.js SQLite 文档](https://nodejs.org/download/release/v22.23.0/docs/api/sqlite.html)
 - `sources` 每条是 `{ profile?, root }` 或裸路径；**为空时不扫描任何目录**（不读 home、不猜安装位置）。描述符里的 `roots` 不会被扫描器读取——来源只来自 `sources` 或显式 `source`，`roots` 不能绕过 `rescue.sources`。
 - 显式 `source` 的归属由调用者确认：卡片记录 `ownership: "explicit"` 并附警告，不伪装成自动发现。
 - `maxAgeDays` / `maxBytes` 非法时回退默认。

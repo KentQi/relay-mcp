@@ -1069,7 +1069,8 @@ test('host launch isolates credentials and keeps a fail-closed daemon boundary',
     "console.log(JSON.stringify({code,receipt:JSON.parse(out.trim())}));",
   ].join('');
   const probe = [
-    "-e",
+    '--input-type=module',
+    '-e',
     environmentProbe,
     'host-env-probe',
     COORDINATOR_MODULE,
@@ -1104,6 +1105,7 @@ test('host launch isolates credentials and keeps a fail-closed daemon boundary',
     }
 
     const stopped = await runHostedArgv([
+      '--input-type=module',
       '-e',
       failClosedProbe,
       'host-fail-closed-probe',

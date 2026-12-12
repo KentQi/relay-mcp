@@ -4,32 +4,25 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
-import { chmod, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  COLLAB_GATE_SUITES,
+  capabilityStatusesForPlatform,
+  createOfflineExecutionEnvironment,
+  evaluateSuiteRun,
+  loadCaseInventory,
+} from './collab-gate-evidence.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
 const DEFAULT_SUITE_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_REAL_TIMEOUT_MS = 6 * 60 * 60_000;
-const requiredSuites = [
-  ['P1 contract', 'scripts/smoke-collab-contract.mjs'],
-  ['P2 coordinator', 'scripts/smoke-collab-coordinator.mjs'],
-  ['P3 scheduler', 'scripts/smoke-collab-scheduler.mjs'],
-  ['managed initiator', 'scripts/smoke-collab-managed-initiator.mjs'],
-  ['P4 adapters', 'scripts/smoke-collab-adapters.mjs'],
-  ['P5 boundaries', 'scripts/smoke-collab-boundaries.mjs'],
-  ['P6 finalize', 'scripts/smoke-collab-finalize.mjs'],
-  ['P7 security', 'scripts/smoke-collab-security.mjs'],
-  ['P7 aggregator', 'scripts/smoke-collab-gate.mjs'],
-  ['runtime ABI', 'scripts/smoke-collab-runtime.mjs'],
-  ['host boundary', 'scripts/smoke-collab-host.mjs'],
-  ['official Codex App Server', 'scripts/smoke-collab-codex-app-server.mjs'],
-  ['official Claude permission host', 'scripts/smoke-collab-claude-host.mjs'],
-  ['official Kimi ACP', 'scripts/smoke-collab-kimi-acp.mjs'],
-  ['official Kimi ACP stdio', 'scripts/smoke-collab-kimi-acp-stdio.mjs'],
-];
+const requiredSuites = COLLAB_GATE_SUITES.map(({ label, path: relativePath }) => (
+  [label, relativePath]
+));
 
 if (argv.includes('--help') || argv.includes('-h')) {
   console.log([
@@ -79,9 +72,18 @@ if (unsupported.length > 0) {
   process.exit(2);
 }
 
+let caseInventory;
+try {
+  caseInventory = loadCaseInventory({ root: ROOT });
+} catch (error) {
+  console.error(error?.message || String(error));
+  process.exit(1);
+}
+
 const suiteManifest = requiredSuites.map(([label, relativePath]) => ({
   label,
   path: relativePath,
+  cases: caseInventory.suites.find((suite) => suite.path === relativePath).cases.length,
 }));
 
 const planOutput = () => ({
@@ -91,6 +93,15 @@ const planOutput = () => ({
   childProcessesStarted: false,
   realRequiresFlag: '--real',
   profilesProvided: profilesPath !== null,
+  nodeTestModeRunsFullGate: true,
+  selfTestUsesIsolatedFixtures: true,
+  caseInventory: {
+    contract: caseInventory.contract,
+    suiteCount: caseInventory.suiteCount,
+    caseCount: caseInventory.caseCount,
+    manifestDigest: caseInventory.manifestDigest,
+    capabilities: caseInventory.capabilities,
+  },
   requiredSuites: suiteManifest,
 });
 
@@ -133,7 +144,97 @@ const inspectSuiteManifest = (
   };
 };
 
-const runGateSelfTest = () => {
+const runFixtureSuite = async (
+  mode,
+  requiredCases,
+  {
+    runnerPath = path.join(ROOT, 'scripts', 'collab-gate-node-test-runner.mjs'),
+    timeoutMs = 10_000,
+  } = {},
+) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), `relay-gate-${mode}-`));
+  const evidencePath = path.join(root, 'evidence.json');
+  const fixturePath = path.join(
+    ROOT,
+    'scripts',
+    'fixtures',
+    'collab',
+    'gate-runner-cases.mjs',
+  );
+  const offlineEnvironment = await createOfflineExecutionEnvironment(root);
+  const env = {
+    ...offlineEnvironment.env,
+    RELAY_GATE_FIXTURE_MODE: mode,
+  };
+  const execution = await new Promise((resolve, reject) => {
+    let timedOut = false;
+    let settled = false;
+    const child = spawn(
+      process.execPath,
+      [runnerPath, '--suite', fixturePath, '--output', evidencePath],
+      {
+        cwd: ROOT,
+        detached: process.platform !== 'win32',
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    const finish = (exitCode, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        exitCode,
+        signal,
+        timedOut,
+        stdout,
+        stderr,
+      });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (process.platform === 'win32') {
+        child.kill('SIGKILL');
+      } else {
+        process.kill(-child.pid, 'SIGKILL');
+      }
+    }, timeoutMs);
+    child.on('close', finish);
+  });
+  let evidence = null;
+  try {
+    evidence = JSON.parse(await readFile(evidencePath, 'utf8'));
+  } catch {
+    // The evaluator reports missing structured evidence.
+  }
+  const evaluation = evaluateSuiteRun({
+    suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
+    requiredCases,
+    processResult: execution,
+    evidence,
+  });
+  const providerLaunchAttempts = existsSync(offlineEnvironment.providerLaunchPath)
+    ? (await readFile(offlineEnvironment.providerLaunchPath, 'utf8'))
+      .split(/\r?\n/).filter(Boolean).length
+    : 0;
+  await rm(root, { recursive: true, force: true });
+  return {
+    ...evaluation,
+    providerLaunchAttempts,
+    environmentPolicy: offlineEnvironment.environmentPolicy,
+    temporaryHome: offlineEnvironment.temporaryHome,
+    sensitiveEnvironmentInherited: offlineEnvironment.sensitiveEnvironmentInherited,
+  };
+};
+
+const runGateSelfTest = async () => {
   const missingFixture = inspectSuiteManifest(requiredSuites, {
     fileExists: () => false,
   });
@@ -146,14 +247,74 @@ const runGateSelfTest = () => {
   const kimiStdioRequired = requiredSuites.some(([, relativePath]) => (
     relativePath === 'scripts/smoke-collab-kimi-acp-stdio.mjs'
   ));
+  const controlEvidence = {
+    empty: await runFixtureSuite(
+      'empty',
+      ['gate_fixture_required_pass'],
+    ),
+    skipped: await runFixtureSuite(
+      'skipped',
+      ['gate_fixture_required_pass', 'gate_fixture_required_skip'],
+    ),
+    duplicate: await runFixtureSuite(
+      'duplicate',
+      ['gate_fixture_required_pass', 'gate_fixture_duplicate'],
+    ),
+    timeout: await runFixtureSuite(
+      'timeout',
+      ['gate_fixture_required_timeout'],
+      { timeoutMs: 250 },
+    ),
+    signal: await runFixtureSuite(
+      'signal',
+      ['gate_fixture_required_signal'],
+    ),
+    missingOutput: await runFixtureSuite(
+      'missing-output',
+      ['gate_fixture_required_pass'],
+      {
+        runnerPath: path.join(
+          ROOT,
+          'scripts',
+          'fixtures',
+          'collab',
+          'gate-missing-output-runner.mjs',
+        ),
+      },
+    ),
+  };
+  const controlCodes = {
+    empty: 'case_set_empty',
+    skipped: 'case_skipped',
+    duplicate: 'duplicate_case',
+    timeout: 'suite_timeout',
+    signal: 'suite_signal',
+    missingOutput: 'structured_evidence_missing',
+  };
   if (
     !kimiStdioRequired
     || missingFixture.ok !== false
     || missingFixture.missing.length !== requiredSuites.length
     || duplicateFixture.ok !== false
     || duplicateFixture.duplicates.length !== 1
+    || Object.entries(controlCodes).some(([name, code]) => (
+      controlEvidence[name].code !== code
+    ))
+    || Object.values(controlEvidence).some(({ providerLaunchAttempts }) => (
+      providerLaunchAttempts > 0
+    ))
   ) {
-    throw new Error('strict collaboration gate self-test failed');
+    throw new Error(
+      `strict collaboration gate self-test failed: ${JSON.stringify(
+        Object.fromEntries(Object.entries(controlEvidence).map(([name, result]) => [
+          name,
+          {
+            code: result.code,
+            providerLaunchAttempts: result.providerLaunchAttempts,
+          },
+        ])),
+      )}`,
+    );
   }
   return {
     status: 'passed',
@@ -164,40 +325,64 @@ const runGateSelfTest = () => {
     offlineEvidenceContract: 'relay-collab-offline-gate-v2',
     gateNonceBinding: true,
     realDelegatesToE2e: true,
+    fixtureProcessesStarted: Object.keys(controlEvidence).length,
+    controls: {
+      empty: {
+        status: 'rejected',
+        code: controlEvidence.empty.code,
+      },
+      skipped: {
+        status: 'rejected',
+        code: controlEvidence.skipped.code,
+      },
+      missingSuite: {
+        status: 'rejected',
+        code: 'suite_manifest_missing',
+      },
+      duplicateCase: {
+        status: 'rejected',
+        code: controlEvidence.duplicate.code,
+      },
+      timeout: {
+        status: 'rejected',
+        code: controlEvidence.timeout.code,
+      },
+      signal: {
+        status: 'rejected',
+        code: controlEvidence.signal.code,
+      },
+      missingOutput: {
+        status: 'rejected',
+        code: controlEvidence.missingOutput.code,
+      },
+    },
+    externalLaunchAccounting: {
+      fixtureRunnerLaunches: Object.keys(controlEvidence).length,
+      providerCommandsIntercepted: 3,
+      providerLaunchAttempts: Object.values(controlEvidence)
+        .reduce((total, result) => total + result.providerLaunchAttempts, 0),
+      environmentPolicy: 'explicit-allowlist-v1',
+      temporaryHome: Object.values(controlEvidence).every(({ temporaryHome }) => temporaryHome),
+      sensitiveEnvironmentInherited: Object.values(controlEvidence).some(({
+        sensitiveEnvironmentInherited,
+      }) => sensitiveEnvironmentInherited),
+      networkEgress: 'not-enforced',
+      arbitraryExternalExecution: 'not-enforced',
+      realAcceptanceEligible: false,
+    },
     requiredSuites: suiteManifest,
   };
 };
 
 if (argv.includes('--self-test')) {
-  console.log(JSON.stringify(runGateSelfTest(), null, 2));
+  console.log(JSON.stringify(await runGateSelfTest(), null, 2));
   process.exit(0);
 }
 
 const nodeTestMode = Boolean(process.env.NODE_TEST_CONTEXT);
-if (nodeTestMode) {
-  if (argv.length > 0) {
-    console.error('NODE_TEST_CONTEXT mode accepts no business arguments.');
-    process.exit(2);
-  }
-  const { default: test } = await import('node:test');
-  test('gate_plan_is_inert', () => {
-    const planned = planOutput();
-    if (
-      planned.childProcessesStarted !== false
-      || planned.providerRunsStarted !== false
-      || !planned.requiredSuites.some(({ label }) => label === 'official Kimi ACP stdio')
-    ) {
-      throw new Error('gate plan is not inert or is missing required suites');
-    }
-  });
-  test('gate_missing_suites_fail_closed', () => {
-    const result = inspectSuiteManifest(requiredSuites, {
-      fileExists: () => false,
-    });
-    if (result.ok !== false || result.missing.length !== requiredSuites.length) {
-      throw new Error('gate did not fail closed for missing suites');
-    }
-  });
+if (nodeTestMode && argv.length > 0) {
+  console.error('NODE_TEST_CONTEXT mode accepts no business arguments.');
+  process.exit(2);
 }
 
 const parseTimeout = (name, fallback) => {
@@ -221,12 +406,12 @@ const realTimeoutMs = parseTimeout(
 );
 
 const readiness = inspectSuiteManifest(requiredSuites);
-if (!nodeTestMode && readiness.duplicates.length > 0) {
+if (readiness.duplicates.length > 0) {
   console.error('Internal error: a collaboration suite was listed more than once.');
   process.exit(1);
 }
 
-if (!nodeTestMode && readiness.missing.length > 0) {
+if (readiness.missing.length > 0) {
   console.error('Collaboration gate is incomplete. Missing required suite(s):');
   for (const [label, relativePath] of readiness.missing) {
     console.error(`- ${label}: ${relativePath}`);
@@ -235,14 +420,16 @@ if (!nodeTestMode && readiness.missing.length > 0) {
   process.exit(1);
 }
 
-const childEnv = { ...process.env };
-// Relay itself may be launched by node --test. Each child must start as an
-// independent test runner instead of inheriting the parent test file context.
-delete childEnv.NODE_TEST_CONTEXT;
-delete childEnv.RELAY_COLLAB_OFFLINE_ACCEPTED;
-delete childEnv.RELAY_COLLAB_OFFLINE_EVIDENCE;
-delete childEnv.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
-delete childEnv.RELAY_COLLAB_OFFLINE_NONCE;
+const realChildEnv = { ...process.env };
+for (const name of [
+  'NODE_TEST_CONTEXT',
+  'RELAY_COLLAB_OFFLINE_ACCEPTED',
+  'RELAY_COLLAB_OFFLINE_EVIDENCE',
+  'RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT',
+  'RELAY_COLLAB_OFFLINE_NONCE',
+]) {
+  delete realChildEnv[name];
+}
 
 const signalProcessGroup = (child, signal) => {
   if (process.platform === 'win32') {
@@ -256,10 +443,13 @@ const signalProcessGroup = (child, signal) => {
   }
 };
 
-const runChild = (label, command, args, { timeoutMs }) => new Promise((resolve) => {
+const runChild = (label, command, args, {
+  timeoutMs,
+  env = realChildEnv,
+}) => new Promise((resolve) => {
   const child = spawn(command, args, {
     cwd: ROOT,
-    env: childEnv,
+    env,
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -314,39 +504,95 @@ const runChild = (label, command, args, { timeoutMs }) => new Promise((resolve) 
   }));
 });
 
-const runNodeTest = async (label, relativePath) => {
+const suiteCases = new Map(caseInventory.suites.map((suite) => [suite.path, new Set(suite.cases)]));
+const capabilityStatuses = capabilityStatusesForPlatform(caseInventory);
+const allowedSkipsBySuite = new Map();
+for (const capability of Object.values(capabilityStatuses)) {
+  if (capability.status === 'ready') continue;
+  for (const caseId of capability.positiveCases) {
+    const suite = caseInventory.suites.find((item) => item.cases.includes(caseId));
+    if (!suite) continue;
+    if (!allowedSkipsBySuite.has(suite.path)) allowedSkipsBySuite.set(suite.path, []);
+    allowedSkipsBySuite.get(suite.path).push(caseId);
+  }
+}
+
+const runNodeTest = async (label, relativePath, offlineEnvironment) => {
   console.log(`\n== ${label}: ${relativePath} ==`);
   const startedAt = new Date().toISOString();
+  const evidenceRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-suite-evidence-'));
+  const evidencePath = path.join(evidenceRoot, 'evidence.json');
+  const runnerPath = path.join(ROOT, 'scripts', 'collab-gate-node-test-runner.mjs');
   const result = await runChild(
     label,
     process.execPath,
-    ['--test', relativePath],
-    { timeoutMs: suiteTimeoutMs },
+    [runnerPath, '--suite', relativePath, '--output', evidencePath],
+    {
+      timeoutMs: suiteTimeoutMs,
+      env: offlineEnvironment.env,
+    },
   );
-  if (!result.ok) {
-    const reason = result.error
-      ? result.error.message
-      : result.timedOut
-        ? 'timeout'
-        : result.signal
-          ? `terminated by ${result.signal}`
-          : `exit code ${result.code ?? 1}`;
-    console.error(`${relativePath}: FAILED (${reason})`);
+  let evidence = null;
+  try {
+    evidence = JSON.parse(await readFile(evidencePath, 'utf8'));
+  } catch {
+    // The evaluator reports missing structured output.
+  } finally {
+    await rm(evidenceRoot, { recursive: true, force: true });
+  }
+  const cases = suiteCases.get(relativePath);
+  const allowedSkips = allowedSkipsBySuite.get(relativePath) || [];
+  const evaluation = evaluateSuiteRun({
+    suitePath: relativePath,
+    requiredCases: [...cases],
+    allowedSkips,
+    processResult: {
+      exitCode: result.code,
+      signal: result.signal,
+      timedOut: result.timedOut,
+    },
+    evidence,
+  });
+  if (!evaluation.ok) {
+    console.error(`${relativePath}: FAILED (${evaluation.code}: ${evaluation.message})`);
     return {
       ...result,
+      ok: false,
       label,
       path: relativePath,
       status: 'failed',
       startedAt,
       finishedAt: new Date().toISOString(),
-      failure: reason,
+      failure: evaluation.message,
+      failureCode: evaluation.code,
+      evidence,
+      caseEvidence: {
+        expectedCases: [...cases],
+        observedCases: evidence?.cases?.map((item) => item.caseId) || [],
+        notRunCases: allowedSkips,
+        caseSetDigest: sha256Value(JSON.stringify([...cases])),
+        strictReady: allowedSkips.length === 0,
+      },
     };
   }
   return {
     ...result,
+    ok: true,
     label,
     path: relativePath,
     status: 'passed',
+    failure: null,
+    failureCode: null,
+    evidence,
+    caseEvidence: {
+      contract: evidence.contract,
+      manifestContract: caseInventory.contract,
+      expectedCases: [...cases],
+      observedCases: evaluation.observedCases,
+      notRunCases: evaluation.notRunCases,
+      caseSetDigest: sha256Value(JSON.stringify([...cases])),
+      strictReady: evaluation.strictReady,
+    },
     startedAt,
     finishedAt: new Date().toISOString(),
   };
@@ -358,7 +604,7 @@ const sha256Value = (value) => createHash('sha256')
 
 const buildOfflineEvidence = async (
   suiteResults,
-  { gateNonce, gateStartedAt },
+  { gateNonce, gateStartedAt, launchAccounting },
 ) => {
   const sourceRoot = realpathSync(ROOT);
   const sourceHead = execFileSync(
@@ -387,6 +633,8 @@ const buildOfflineEvidence = async (
         0,
         Date.parse(result.finishedAt) - Date.parse(result.startedAt),
       ),
+      caseEvidence: result.caseEvidence,
+      runtime: result.evidence?.runtime || null,
     });
   }
   const generatedAt = new Date().toISOString();
@@ -404,14 +652,36 @@ const buildOfflineEvidence = async (
     generatedAt,
     sourceRoot,
     sourceHead,
+    caseManifestDigest: caseInventory.manifestDigest,
+    runtime: {
+      node: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      git: execFileSync('git', ['--version'], { encoding: 'utf8' }).trim(),
+    },
     status: 'passed',
     providerRunsStarted: false,
     realAcceptanceStarted: false,
+    capabilities: capabilityStatuses,
     summary: {
       suites: suites.length,
       passed: suites.filter((suite) => suite.status === 'passed').length,
       failed: suites.filter((suite) => suite.status !== 'passed').length,
+      expectedCases: suites.reduce(
+        (total, suite) => total + suite.caseEvidence.expectedCases.length,
+        0,
+      ),
+      observedCases: suites.reduce(
+        (total, suite) => total + suite.caseEvidence.observedCases.length,
+        0,
+      ),
+      notRunCases: suites.reduce(
+        (total, suite) => total + suite.caseEvidence.notRunCases.length,
+        0,
+      ),
+      strictReady: suites.every((suite) => suite.caseEvidence.strictReady === true),
     },
+    launchAccounting,
     suiteManifestDigest,
     suites,
   };
@@ -426,80 +696,164 @@ const writeOfflineEvidence = async (target, evidence) => {
   await chmod(target, 0o600);
 };
 
-if (!nodeTestMode) {
-  if (argv.includes('--real')) {
-    const e2ePath = path.join(ROOT, 'scripts', 'e2e-collab.mjs');
-    if (!existsSync(e2ePath) || !statSync(e2ePath).isFile()) {
-      console.error('--real requested, but scripts/e2e-collab.mjs is missing.');
-      process.exit(1);
-    }
-
-    const acceptanceRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-p8-'));
-    const reportPath = path.join(acceptanceRoot, 'report.json');
-    console.log(`\n== P8 real acceptance ==\nAcceptance root: ${acceptanceRoot}`);
-    const result = await runChild(
-      'P8 real acceptance',
-      process.execPath,
-      [
-        'scripts/e2e-collab.mjs',
-        '--real',
-        '--acceptance-root',
-        acceptanceRoot,
-        '--report',
-        reportPath,
-        '--profiles',
-        profilesPath,
-      ],
-      { timeoutMs: realTimeoutMs },
-    );
-    if (!result.ok) {
-      const reason = result.error
-        ? result.error.message
-        : result.timedOut
-          ? 'timeout'
-          : result.signal
-            ? `terminated by ${result.signal}`
-            : `exit code ${result.code ?? 1}`;
-      console.error(`P8 real acceptance failed (${reason}).`);
-      console.error(`Local report: ${reportPath}`);
-      process.exit(1);
-    }
-    console.log(`\nP8 real acceptance passed.\nLocal report: ${reportPath}`);
-    console.log(`Acceptance artifacts retained for review: ${acceptanceRoot}`);
-  } else {
-    const requestedGateNonce = String(process.env.RELAY_COLLAB_OFFLINE_NONCE || '').trim();
-    if (requestedGateNonce && !/^[a-f0-9]{32,128}$/i.test(requestedGateNonce)) {
-      console.error('RELAY_COLLAB_OFFLINE_NONCE must be 32-128 hexadecimal characters.');
-      process.exit(2);
-    }
-    const gateNonce = requestedGateNonce || randomBytes(32).toString('hex');
-    const gateStartedAt = new Date().toISOString();
-    const suiteResults = [];
-    let offlineFailed = false;
+const executeOfflineGate = async () => {
+  const requestedGateNonce = String(process.env.RELAY_COLLAB_OFFLINE_NONCE || '').trim();
+  if (requestedGateNonce && !/^[a-f0-9]{32,128}$/i.test(requestedGateNonce)) {
+    return {
+      ok: false,
+      exitCode: 2,
+      message: 'RELAY_COLLAB_OFFLINE_NONCE must be 32-128 hexadecimal characters.',
+    };
+  }
+  const gateNonce = requestedGateNonce || randomBytes(32).toString('hex');
+  const gateStartedAt = new Date().toISOString();
+  // Keep the temporary root short enough for Unix-domain sockets on macOS.
+  const offlineRoot = await mkdtemp(path.join(os.tmpdir(), 'rel-'));
+  const offlineEnvironment = await createOfflineExecutionEnvironment(offlineRoot);
+  const suiteResults = [];
+  try {
     for (const [label, suite] of requiredSuites) {
-      const result = await runNodeTest(label, suite);
+      const result = await runNodeTest(label, suite, offlineEnvironment);
       suiteResults.push(result);
       if (!result.ok) {
-        offlineFailed = true;
-        break;
+        console.error('\nCollaboration P1-P7 gate failed. Real acceptance was not started.');
+        return {
+          ok: false,
+          exitCode: 1,
+          message: `${suite} failed (${result.failureCode}: ${result.failure})`,
+          suiteResults,
+        };
       }
     }
 
-    if (offlineFailed) {
-      console.error('\nCollaboration P1-P7 gate failed. Real acceptance was not started.');
-      process.exit(1);
+    const providerLaunchAttempts = existsSync(offlineEnvironment.providerLaunchPath)
+      ? (await readFile(offlineEnvironment.providerLaunchPath, 'utf8'))
+        .split(/\r?\n/).filter(Boolean).length
+      : 0;
+    if (
+      providerLaunchAttempts > 0
+      || offlineEnvironment.sensitiveEnvironmentInherited
+    ) {
+      return {
+        ok: false,
+        exitCode: 1,
+        message: providerLaunchAttempts > 0
+          ? `offline suites attempted ${providerLaunchAttempts} provider-name launch(es)`
+          : 'offline suite environment inherited sensitive variables',
+        suiteResults,
+      };
     }
-
-    console.log('\nCollaboration P1-P7 offline gate passed.');
+    const launchAccounting = {
+      contract: 'relay-collab-launch-accounting-v1',
+      environmentPolicy: offlineEnvironment.environmentPolicy,
+      temporaryHome: offlineEnvironment.temporaryHome,
+      sensitiveEnvironmentInherited: offlineEnvironment.sensitiveEnvironmentInherited,
+      suiteRunnerLaunches: suiteResults.length,
+      providerCommandsIntercepted: offlineEnvironment.providerCommands.length,
+      providerLaunchAttempts,
+      arbitraryExternalExecution: offlineEnvironment.arbitraryExternalExecution,
+      networkEgress: offlineEnvironment.networkEgress,
+      realAcceptanceEligible: offlineEnvironment.realAcceptanceEligible,
+      realAcceptanceStarted: false,
+    };
     const offlineEvidence = await buildOfflineEvidence(suiteResults, {
       gateNonce,
       gateStartedAt,
+      launchAccounting,
     });
     const requestedEvidencePath = process.env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
     if (requestedEvidencePath) {
       await writeOfflineEvidence(path.resolve(requestedEvidencePath), offlineEvidence);
     }
-
-    process.exit(0);
+    if (offlineEvidence.summary.strictReady) {
+      console.log('\nCollaboration P1-P7 offline gate passed.');
+    } else {
+      console.log([
+        '',
+        'Collaboration P1-P7 offline contract passed.',
+        'Strict real acceptance is blocked because one or more platform fence positives did not run.',
+      ].join('\n'));
+    }
+    return {
+      ok: true,
+      exitCode: 0,
+      evidence: offlineEvidence,
+      suiteResults,
+    };
+  } finally {
+    await rm(offlineRoot, { recursive: true, force: true });
   }
+};
+
+const executeRealGate = async (offline) => {
+  if (!offline.evidence.summary.strictReady) {
+    console.error(
+      'Strict real acceptance is blocked until every declared platform fence case executes.',
+    );
+    return 1;
+  }
+  if (offline.evidence.launchAccounting.realAcceptanceEligible !== true) {
+    console.error(
+      'Strict real acceptance is blocked because arbitrary external execution and network containment were not verified.',
+    );
+    return 1;
+  }
+  const e2ePath = path.join(ROOT, 'scripts', 'e2e-collab.mjs');
+  if (!existsSync(e2ePath) || !statSync(e2ePath).isFile()) {
+    console.error('--real requested, but scripts/e2e-collab.mjs is missing.');
+    return 1;
+  }
+
+  const acceptanceRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-p8-'));
+  const reportPath = path.join(acceptanceRoot, 'report.json');
+  console.log(`\n== P8 real acceptance ==\nAcceptance root: ${acceptanceRoot}`);
+  const result = await runChild(
+    'P8 real acceptance',
+    process.execPath,
+    [
+      'scripts/e2e-collab.mjs',
+      '--real',
+      '--acceptance-root',
+      acceptanceRoot,
+      '--report',
+      reportPath,
+      '--profiles',
+      profilesPath,
+    ],
+    { timeoutMs: realTimeoutMs },
+  );
+  if (!result.ok) {
+    const reason = result.error
+      ? result.error.message
+      : result.timedOut
+        ? 'timeout'
+        : result.signal
+          ? `terminated by ${result.signal}`
+          : `exit code ${result.code ?? 1}`;
+    console.error(`P8 real acceptance failed (${reason}).`);
+    console.error(`Local report: ${reportPath}`);
+    return 1;
+  }
+  console.log(`\nP8 real acceptance passed.\nLocal report: ${reportPath}`);
+  console.log(`Acceptance artifacts retained for review: ${acceptanceRoot}`);
+  return 0;
+};
+
+if (nodeTestMode) {
+  const { default: test } = await import('node:test');
+  test('collaboration_gate_runs_all_required_cases', async () => {
+    const result = await executeOfflineGate();
+    if (!result.ok) {
+      throw new Error(result.message);
+    }
+  });
+} else {
+  const offline = await executeOfflineGate();
+  if (!offline.ok) {
+    process.exit(offline.exitCode);
+  }
+  if (argv.includes('--real')) {
+    process.exit(await executeRealGate(offline));
+  }
+  process.exit(0);
 }

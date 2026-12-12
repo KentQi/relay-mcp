@@ -15,7 +15,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from './fixtures/optional-node-sqlite.mjs';
 
 const RELAY = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
@@ -117,14 +117,7 @@ const buildFor = (repo, dbPath, opts) => {
   buildDb(dbPath, opts);
 };
 
-try {
-  console.log('== 1. 未声明 sources:默认零扫描 ==');
-  {
-    const repo = fresh('nosource');
-    const r = out(cli(repo, 'relay_rescue', { action: 'scan' }, {}));
-    ok(/可抢救\(0\)/.test(r), '未声明 SQLite 来源时不扫描任何库', r.slice(0, 300));
-  }
-
+const runDatabaseCases = () => {
   console.log('\n== 2. 只读发现 + 完整对话抢救(quota 分类) ==');
   {
     const repo = fresh('readonly');
@@ -250,6 +243,30 @@ try {
   {
     const src = readFileSync(path.join(RELAY, 'src', 'engines', 'rescue-sqlite-profile.mjs'), 'utf8');
     ok(/LIMIT \$\{s\.maxRows \+ 1\}/.test(src), 'SQL 查询带 LIMIT maxRows+1(审计 #13 回归)');
+  }
+};
+
+try {
+  console.log('== 1. 未声明 sources:默认零扫描 ==');
+  {
+    const repo = fresh('nosource');
+    const r = out(cli(repo, 'relay_rescue', { action: 'scan' }, {}));
+    ok(/可抢救\(0\)/.test(r), '未声明 SQLite 来源时不扫描任何库', r.slice(0, 300));
+  }
+
+  if (DatabaseSync) {
+    runDatabaseCases();
+  } else {
+    const repo = fresh('sqlite-unavailable');
+    const dbPath = path.join(mkTmp('db'), 'conversations.sqlite');
+    const fixtureContents = 'test fixture for unavailable SQLite module\n';
+    writeFileSync(dbPath, fixtureContents);
+    setSources(repo, dbPath);
+    const scan = cli(repo, 'relay_rescue', { action: 'scan' }, {});
+    ok(scan.status === 0 && /SQLite 会话来源暂不可用/.test(out(scan)),
+      'SQLite 缺失只影响已声明的 SQLite 来源', out(scan).slice(0, 800));
+    ok(readFileSync(dbPath, 'utf8') === fixtureContents, 'SQLite 不可用时不改写来源');
+    console.log('BLOCKED: SQLite positive database cases require node:sqlite.');
   }
 
   console.log('\n== 6. 架构:核心仍零 harness 专有名 ==');

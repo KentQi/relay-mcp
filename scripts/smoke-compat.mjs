@@ -236,6 +236,35 @@ try {
       git(executionRoot, 'status', '--porcelain', '-uall'));
   }
 
+  if (process.platform === 'win32') {
+    console.log('  - SKIP claim JSON receipt backslash fixture on Windows');
+  } else {
+    console.log('\n== claim_json_receipt_escapes_posix_backslash_path ==');
+    const root = await freshRepo('claim-json-backslash', 'claim JSON \\Users\\receipt');
+    const expectedRoot = realpathSync(root);
+    const claimed = await dispatch('relay_claim', {
+      root,
+      task: 'T003',
+      model: 'claim-json-model',
+      worktree: false,
+    });
+    const claimOut = txt(claimed);
+    const snippet = claimOut.match(/relay_session_end (\{.*\})`\(出场成功自动释放认领锁\)/)?.[1] || '';
+    let receipt = null;
+    let parseError = '';
+    try {
+      receipt = JSON.parse(snippet);
+    } catch (e) {
+      parseError = e?.message || String(e);
+    }
+    ok(!claimed.isError
+      && receipt?.root === expectedRoot
+      && receipt?.model === 'claim-json-model'
+      && receipt?.done_task === 'T003',
+    'claim_json_receipt_escapes_posix_backslash_path: completion JSON parses to the exact root/model/task',
+    parseError || snippet);
+  }
+
   console.log('\n== T088: 旧工具的公开输入契约 ==');
   {
     const { tools: baseline } = JSON.parse(read(path.join(RELAY, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json')));

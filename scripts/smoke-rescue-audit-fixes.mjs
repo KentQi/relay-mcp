@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from './fixtures/optional-node-sqlite.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -398,6 +398,10 @@ await fixture('legacy-binding-export', async ({ repo, source, rescue, cardDir })
 });
 
 await fixture('sqlite', async ({ temp }) => {
+  if (!DatabaseSync) {
+    console.log('BLOCKED: SQLite query and fallback checks require node:sqlite.');
+    return;
+  }
   const file = path.join(temp, 'fixture.db');
   const db = new DatabaseSync(file);
   const now = Math.floor(Date.now() / 1000);

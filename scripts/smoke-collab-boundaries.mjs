@@ -21,6 +21,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
+import * as moduleHooks from 'node:module';
 import test from 'node:test';
 import { collabConstraintsDigest } from '../src/engines/collab/contract.mjs';
 import {
@@ -28,28 +29,44 @@ import {
   executionPolicyForProfile,
   validateCollabWrite,
 } from '../src/engines/collab/permissions.mjs';
-import { createCollabWorktreeManager } from '../src/engines/collab/worktrees.mjs';
-import { createCollabExecutionFence } from '../src/engines/collab/execution-fence.mjs';
-import { CollabStore } from '../src/engines/collab/store.mjs';
+import {
+  createCollabExecutionFence,
+  isTrustedCollabExecutionFence,
+} from '../src/engines/collab/execution-fence.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
+import {
+  normalizeWindowsPrivateDirectory,
+} from './fixtures/collab/windows-private-mode-fs-promises.mjs';
+import * as windowsStructuralFixture from './fixtures/collab/windows-private-mode-fs-promises.mjs';
+
+const WORKTREES_URL = new URL(
+  '../src/engines/collab/worktrees.mjs',
+  import.meta.url,
+).href;
+const BOUNDARY_LOADER_URL = new URL(
+  './fixtures/collab/collab-boundary-loader.mjs',
+  import.meta.url,
+);
+const boundaryLoader = await import(BOUNDARY_LOADER_URL);
+const { resolveBoundaryModule } = boundaryLoader;
+
+if (typeof moduleHooks.registerHooks === 'function') {
+  moduleHooks.registerHooks({ resolve: resolveBoundaryModule });
+} else if (typeof moduleHooks.register === 'function') {
+  moduleHooks.register(BOUNDARY_LOADER_URL.href, import.meta.url);
+} else {
+  throw new Error('Node 22 or newer is required for collaboration boundary tests');
+}
+
+const { createCollabWorktreeManager } = await import(
+  '../src/engines/collab/worktrees.mjs'
+);
+const { CollabStore } = await import('../src/engines/collab/store.mjs');
 
 const sha256 = (value) =>
   `sha256:${createHash('sha256').update(value).digest('hex')}`;
 
-const hasSandbox = existsSync('/usr/bin/sandbox-exec');
-
-const skipWithoutSandbox = (t) => {
-  if (hasSandbox) return false;
-  t.skip('requires macOS /usr/bin/sandbox-exec');
-  return true;
-};
-
-const findExecutable = (name) =>
-  String(process.env.PATH || '')
-    .split(path.delimiter)
-    .filter(Boolean)
-    .map((directory) => path.join(directory, name))
-    .find((candidate) => existsSync(candidate));
+const hasSandbox = process.platform === 'darwin' && existsSync('/usr/bin/sandbox-exec');
 
 const git = (cwd, ...args) => {
   const result = spawnSync('git', ['-C', cwd, ...args], {
@@ -66,9 +83,235 @@ const git = (cwd, ...args) => {
   return result.stdout.trim();
 };
 
+const readGitTraceCommands = (tracePath) =>
+  readFileSync(tracePath, 'utf8')
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .filter((event) => event.event === 'start' && Array.isArray(event.argv))
+    .map((event) => event.argv.join(' '));
+
+test('git_fixture_pins_path_quoting_and_line_ending_behavior', () => {
+  const repo = createRepository();
+  try {
+    assert.equal(git(repo.root, 'config', '--bool', 'core.quotepath'), 'false');
+    assert.equal(git(repo.root, 'config', '--bool', 'core.autocrlf'), 'false');
+    assert.equal(git(repo.root, 'config', '--bool', 'core.safecrlf'), 'false');
+    assert.equal(git(repo.root, 'config', 'core.eol'), 'lf');
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('writer_geometry_uses_an_explicit_synthetic_execution_fence', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  try {
+    const created = await manager.manager.createWriterWorktree({
+      runId: 'run-explicit-synthetic-fence',
+      nodeId: 'node-a',
+      baseSha: repo.baseSha,
+      expectedBranch: 'main',
+      expectedHead: repo.baseSha,
+      writeScope: ['src/a/**'],
+    });
+    assert.equal(created.ok, true, created.message);
+    assert.equal(created.worktree.executionFence.fixtureOnly, true);
+    assert.equal(created.worktree.executionFence.backend, 'sandbox-exec');
+    assert.equal(isTrustedCollabExecutionFence(created.worktree.executionFence), false);
+    const persisted = JSON.parse(readFileSync(
+      path.join(
+        repo.root,
+        '.relay',
+        'collab',
+        'run-explicit-synthetic-fence',
+        'worktrees.json',
+      ),
+      'utf8',
+    ));
+    assert.equal(persisted.worktrees[0].executionFence.fixtureOnly, true);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('native_execution_backend_observation_is_explicit', async () => {
+  const repo = createRepository();
+  const workspace = path.join(repo.root, 'fence-observation');
+  const tempRoot = path.join(workspace, '.tmp');
+  mkdirSync(tempRoot, { recursive: true });
+  try {
+    const observed = await createCollabExecutionFence({
+      workspaceRoot: workspace,
+      writeScope: ['src/**'],
+      tempRoot,
+      denyReadRoots: [repo.root],
+    });
+    if (hasSandbox) {
+      assert.equal(observed.ok, true, observed.message);
+      assert.equal(observed.fence.backend, 'sandbox-exec');
+      assert.equal(Object.hasOwn(observed.fence, 'fixtureOnly'), false);
+      assert.equal(isTrustedCollabExecutionFence(observed.fence), true);
+    } else {
+      assert.equal(observed.ok, false);
+      assert.equal(observed.status, 'capability_unavailable');
+      assert.equal(observed.code, 'capability_unavailable');
+      assert.match(observed.message, /execution fence backend is unavailable/i);
+    }
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('windows_private_mode_fixture_does_not_claim_real_acl_enforcement', () => {
+  const directory = {
+    mode: 0o40777,
+    isDirectory: () => true,
+  };
+  const file = {
+    mode: 0o100666,
+    isDirectory: () => false,
+  };
+  assert.equal(normalizeWindowsPrivateDirectory(directory).mode & 0o777, 0o700);
+  assert.equal(normalizeWindowsPrivateDirectory(file), file);
+});
+
+test('windows_structural_fixture_tolerates_directory_fsync_eperm', async () => {
+  const directoryHandle = {
+    sync: async () => {
+      throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+    },
+  };
+  await windowsStructuralFixture.wrapWindowsStructuralDirectoryHandle(
+    directoryHandle,
+    { directory: true },
+  ).sync();
+});
+
+test('windows_structural_fixture_preserves_file_and_non_eperm_sync_errors', async () => {
+  const fileHandle = {
+    sync: async () => {
+      throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+    },
+  };
+  await assert.rejects(
+    windowsStructuralFixture.wrapWindowsStructuralDirectoryHandle(
+      fileHandle,
+      { directory: false },
+    ).sync(),
+    { code: 'EPERM' },
+  );
+
+  const deniedDirectoryHandle = {
+    sync: async () => {
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    },
+  };
+  await assert.rejects(
+    windowsStructuralFixture.wrapWindowsStructuralDirectoryHandle(
+      deniedDirectoryHandle,
+      { directory: true },
+    ).sync(),
+    { code: 'EACCES' },
+  );
+});
+
+test('windows_structural_paths_compare_directory_identity', () => {
+  const longPath = String.raw`C:\Users\runneradmin\AppData\Local\Temp\relay-runtime`;
+  const shortPath = String.raw`C:\Users\RUNNER~1\AppData\Local\Temp\relay-runtime`;
+  const canonical = new Map([
+    [longPath, String.raw`c:\canonical\relay-runtime`],
+    [shortPath, String.raw`c:\canonical\relay-runtime`],
+  ]);
+  const fakeRealpath = (value) => canonical.get(value) || value;
+  assert.equal(windowsStructuralFixture.sameStructuralPath(longPath, shortPath, fakeRealpath), true);
+  assert.equal(
+    windowsStructuralFixture.sameStructuralPath(
+      longPath,
+      String.raw`C:\Users\runneradmin\AppData\Local\Temp\other-runtime`,
+      fakeRealpath,
+    ),
+    false,
+  );
+});
+
+test('windows_structural_result_paths_use_native_separators', () => {
+  const root = String.raw`C:\Users\runneradmin\AppData\Local\Temp\relay-runtime`;
+  const target = path.win32.join(
+    root,
+    '.relay',
+    'collab',
+    'run-result',
+    'results',
+    'node-result',
+  );
+  assert.equal(
+    windowsStructuralFixture.relativeStructuralPath(root, target),
+    path.win32.join('.relay', 'collab', 'run-result', 'results', 'node-result'),
+  );
+  assert.equal(
+    windowsStructuralFixture.relativeStructuralPath(
+      '/tmp/relay-runtime',
+      '/tmp/relay-runtime/.relay/collab/run-result/results/node-result',
+    ),
+    '.relay/collab/run-result/results/node-result',
+  );
+});
+
+test('node22_loader_fallback_routes_only_boundary_fixture_imports', async () => {
+  const worktreesUrl = new URL(
+    '../src/engines/collab/worktrees.mjs',
+    import.meta.url,
+  ).href;
+  const executionFenceUrl = new URL(
+    '../src/engines/collab/execution-fence.mjs',
+    import.meta.url,
+  ).href;
+  const syntheticFenceUrl = new URL(
+    './fixtures/collab/synthetic-execution-fence.mjs',
+    import.meta.url,
+  ).href;
+  const storeUrl = new URL(
+    '../src/engines/collab/store.mjs',
+    import.meta.url,
+  ).href;
+  const windowsFsUrl = new URL(
+    './fixtures/collab/windows-private-mode-fs-promises.mjs',
+    import.meta.url,
+  ).href;
+
+  const fence = await boundaryLoader.resolve(
+    './execution-fence.mjs',
+    { parentURL: worktreesUrl },
+    async () => ({ url: executionFenceUrl, shortCircuit: true }),
+  );
+  assert.equal(fence.url, syntheticFenceUrl);
+
+  const unrelatedParent = await boundaryLoader.resolve(
+    './execution-fence.mjs',
+    { parentURL: new URL('../src/engines/collab/runtime.mjs', import.meta.url).href },
+    async () => ({ url: executionFenceUrl, shortCircuit: true }),
+  );
+  assert.equal(unrelatedParent.url, executionFenceUrl);
+
+  const privateFs = await boundaryLoader.resolve(
+    'node:fs/promises',
+    { parentURL: storeUrl },
+    async () => ({ url: 'node:fs/promises', shortCircuit: true }),
+  );
+  assert.equal(
+    privateFs.url,
+    process.platform === 'win32' ? windowsFsUrl : 'node:fs/promises',
+  );
+});
+
 const createRepository = () => {
   const root = mkdtempSync(path.join(tmpdir(), 'relay-collab-boundaries-'));
   git(root, 'init', '-b', 'main');
+  git(root, 'config', 'core.quotepath', 'false');
+  git(root, 'config', 'core.autocrlf', 'false');
+  git(root, 'config', 'core.safecrlf', 'false');
+  git(root, 'config', 'core.eol', 'lf');
   mkdirSync(path.join(root, 'src', 'a'), { recursive: true });
   mkdirSync(path.join(root, 'src', 'b'), { recursive: true });
   writeFileSync(path.join(root, 'README.md'), '# fixture\n');
@@ -682,7 +925,6 @@ test('approval_store_validates_start_grant_against_the_actual_run_mode', async (
 });
 
 test('file_write_requires_current_fence_and_exact_content_before_effect', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const store = await makeStore(repo, { profile: 'synthetic' });
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
@@ -746,12 +988,31 @@ test('file_write_requires_current_fence_and_exact_content_before_effect', async 
     assert.equal(existsSync(allowed), false);
     assert.equal(store.getApproval(requested.approval.approvalId).status, 'authorized');
 
+    const actualFence = await createCollabExecutionFence({
+      workspaceRoot: made.worktree.path,
+      writeScope: ['src/a/**'],
+      tempRoot: made.worktree.executionFence.tempRoot,
+      userId: 'user-1',
+      grantVersion: 1,
+      denyReadRoots: [repo.root],
+    });
+    if (!actualFence.ok) {
+      assert.equal(hasSandbox, false);
+      assert.equal(actualFence.status, 'capability_unavailable');
+      assert.equal(actualFence.code, 'capability_unavailable');
+      assert.match(actualFence.message, /execution fence backend is unavailable/i);
+      return;
+    }
+    assert.equal(hasSandbox, true);
+    assert.equal(actualFence.fence.backend, 'sandbox-exec');
+    assert.equal(Object.hasOwn(actualFence.fence, 'fixtureOnly'), false);
+
     let callbackEffects = 0;
     const callbackBlocked = await store.executeApproval({
       approvalId: requested.approval.approvalId,
       binding: {
         ...unsignedBinding,
-        executionFence: made.worktree.executionFence,
+        executionFence: actualFence.fence,
       },
       content: 'allowed\n',
       execute: async () => {
@@ -764,7 +1025,7 @@ test('file_write_requires_current_fence_and_exact_content_before_effect', async 
     assert.equal(store.getApproval(requested.approval.approvalId).status, 'authorized');
 
     let capturedInvocation = null;
-    const observedFence = new Proxy(made.worktree.executionFence, {
+    const observedFence = new Proxy(actualFence.fence, {
       get(target, property, receiver) {
         if (property === 'wrapInvocation') {
           return (invocation) => {
@@ -829,7 +1090,7 @@ test('file_write_requires_current_fence_and_exact_content_before_effect', async 
       approvalId: errorRequest.approval.approvalId,
       requestId: 'decision-error-receipt',
     }));
-    const failedFence = new Proxy(made.worktree.executionFence, {
+    const failedFence = new Proxy(actualFence.fence, {
       get(target, property, receiver) {
         if (property === 'wrapInvocation') {
           return () => target.wrapInvocation({
@@ -892,7 +1153,7 @@ test('file_write_requires_current_fence_and_exact_content_before_effect', async 
         action: concurrentAction,
         writeScope: ['src/a/**'],
       }),
-      executionFence: made.worktree.executionFence,
+      executionFence: actualFence.fence,
     };
     const attempts = await Promise.all([
       store.executeApproval({
@@ -1107,7 +1368,6 @@ test('_concurrent_writer_creation_preserves_every_registry_record', async () => 
 });
 
 test('_artifact_registration_and_release_are_serialized_without_dangling_owner', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   try {
@@ -1167,7 +1427,6 @@ test('_artifact_registration_and_release_are_serialized_without_dangling_owner',
 });
 
 test('_release_finishes_registry_state_after_worktree_removal_crash_window', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   try {
@@ -1245,9 +1504,10 @@ test('_preflight_mutations_happen_before_any_write_and_post_create_failure_rolls
     writeFileSync(path.join(repo.root, '.env'), 'LOCAL_ONLY=1\n');
     const hook = path.join(repo.root, '.git', 'hooks', 'post-checkout');
     const mainRoot = repo.root;
+    const shellHookOutput = path.join(mainRoot, 'hook-local.txt').replaceAll('\\', '/');
     writeFileSync(
       hook,
-      `#!/bin/sh\nprintf 'hook-local\\n' > ${JSON.stringify(path.join(mainRoot, 'hook-local.txt'))}\nprintf 'dirty-created\\n' > worktree-hook-local.txt\n`,
+      `#!/bin/sh\nprintf 'hook-local\\n' > ${JSON.stringify(shellHookOutput)}\nprintf 'dirty-created\\n' > worktree-hook-local.txt\n`,
     );
     chmodSync(hook, 0o755);
     const manager = createCollabWorktreeManager({ controlRoot: repo.root });
@@ -1651,7 +1911,13 @@ test('captureTurnOutput revalidates the strict run workspace binding before capt
     });
     assert.equal(created.ok, true, created.message);
     assert.equal(created.worktree.baseSha, repo.baseSha);
-    assert.equal(created.worktree.executionRoot, executionRoot);
+    assert.equal(
+      windowsStructuralFixture.sameStructuralPath(
+        created.worktree.executionRoot,
+        executionRoot,
+      ),
+      true,
+    );
     assert.equal(created.worktree.executionBranch, 'main');
     const { store, capabilities } = await createCaptureLedger({
       repo,
@@ -1860,7 +2126,6 @@ test('captureTurnOutput rejects a baseline gitlink before formal object publicat
 });
 
 test('captureTurnOutput pins independent writer trees without touching writer indexes', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   try {
@@ -1984,8 +2249,7 @@ test('captureTurnOutput pins independent writer trees without touching writer in
   }
 });
 
-test('successor writer reads only the accepted tree delta through its execution fence', async (t) => {
-  if (skipWithoutSandbox(t)) return;
+test('successor_writer_materializes_only_the_accepted_tree_delta', async (t) => {
   const repo = createRepository();
   t.after(() => rmSync(repo.root, { recursive: true, force: true }));
   const runId = 'run-accepted-tree-input';
@@ -2046,6 +2310,7 @@ test('successor writer reads only the accepted tree delta through its execution 
   const successor = await manager.createWriterWorktree(request);
   assert.equal(successor.ok, true, successor.message);
   const { worktree } = successor;
+  assert.equal(worktree.executionFence.fixtureOnly, true);
   const inputRoot = path.join(realpathSync(repo.root), '.relay', 'collab', runId, 'inputs', 'node-b');
   const manifestPath = path.join(inputRoot, '.artifacts.json');
   const materialized = path.join(inputRoot, accepted.artifactId, 'src/a/output.txt');
@@ -2059,7 +2324,10 @@ test('successor writer reads only the accepted tree delta through its execution 
     version: 1,
     artifacts: [{
       ...accepted,
-      files: [{ path: 'src/a/output.txt', mode: '100755' }],
+      files: [{
+        path: 'src/a/output.txt',
+        mode: process.platform === 'win32' ? '100644' : '100755',
+      }],
       deletedPaths: ['src/a/base.txt'],
     }],
   });
@@ -2073,30 +2341,10 @@ test('successor writer reads only the accepted tree delta through its execution 
   assert.equal(reused.reused, true);
   const unregistered = path.join(inputRoot, 'unregistered.txt');
   writeFileSync(unregistered, 'outside the approved file set\n');
-  const script = [
-    "const fs = require('node:fs');",
-    'const [approved, manifest, other, upstream] = process.argv.slice(1);',
-    "const probe = (fn) => { try { return fn(); } catch (error) { return error.code; } };",
-    'console.log(JSON.stringify({',
-    "  approved: probe(() => fs.readFileSync(approved, 'utf8')),",
-    "  deletedPaths: probe(() => JSON.parse(fs.readFileSync(manifest, 'utf8')).artifacts[0].deletedPaths),",
-    "  write: probe(() => fs.writeFileSync(approved, 'changed')),",
-    "  unregistered: probe(() => fs.readFileSync(other, 'utf8')),",
-    "  upstream: probe(() => fs.readFileSync(upstream, 'utf8')),",
-    '}));',
-  ].join('\n');
-  const wrapped = reused.worktree.executionFence.wrapInvocation({
-    binary: process.execPath,
-    args: ['-e', script, materialized, manifestPath, unregistered, outputPath],
-  });
-  const child = spawnSync(wrapped.binary, wrapped.args, { cwd: worktree.path, encoding: 'utf8' });
-  assert.equal(child.status, 0, child.stderr || child.stdout);
-  const observed = JSON.parse(child.stdout);
-  assert.equal(observed.approved, 'accepted output\n');
-  assert.deepEqual(observed.deletedPaths, ['src/a/base.txt']);
-  for (const key of ['write', 'unregistered', 'upstream']) {
-    assert.match(observed[key], /^(EPERM|EACCES)$/);
-  }
+  assert.deepEqual(
+    JSON.parse(readFileSync(manifestPath, 'utf8')).artifacts[0].deletedPaths,
+    ['src/a/base.txt'],
+  );
   const tampered = await manager.createWriterWorktree(request);
   assert.equal(tampered.ok, false);
   assert.equal(tampered.code, 'input_snapshot_mismatch');
@@ -2104,7 +2352,6 @@ test('successor writer reads only the accepted tree delta through its execution 
 });
 
 test('captureTurnOutput makes retries idempotent and rejects reuse by another turn', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   const request = {
@@ -2215,7 +2462,6 @@ test('captureTurnOutput makes retries idempotent and rejects reuse by another tu
 });
 
 test('captureTurnOutput recovers a durable ref intent after the artifact registry is lost', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   try {
     const runId = 'run-capture-ref-recovery';
@@ -2263,7 +2509,6 @@ test('captureTurnOutput recovers a durable ref intent after the artifact registr
 });
 
 test('captureTurnOutput preserves a conflicting durable ref without registering the artifact', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   try {
     const runId = 'run-capture-ref-conflict';
@@ -2310,7 +2555,6 @@ test('captureTurnOutput preserves a conflicting durable ref without registering 
 });
 
 test('captureTurnOutput quarantines ignored hardlinked oversized and foreign-owned outputs', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   try {
     writeFileSync(path.join(repo.root, '.gitignore'), 'src/a/ignored.txt\n');
@@ -2397,7 +2641,6 @@ test('captureTurnOutput quarantines ignored hardlinked oversized and foreign-own
 });
 
 test('captureTurnOutput publishes nothing for unauthorized, linked, incomplete, or stale turns', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   const common = {
@@ -2525,7 +2768,13 @@ test('result_mode_uses_isolated_workspace_and_can_register_git_input_hash', asyn
       }],
     });
     assert.equal(resultSpace.ok, true, resultSpace.message);
-    assert.match(resultSpace.workspace.path, /\.relay\/collab\/run-result\/results\/node-result$/);
+    assert.equal(
+      windowsStructuralFixture.relativeStructuralPath(
+        repo.root,
+        resultSpace.workspace.path,
+      ),
+      path.join('.relay', 'collab', 'run-result', 'results', 'node-result'),
+    );
     assert.deepEqual(resultSpace.workspace.inputRefs, ['plan']);
     assert.deepEqual(resultSpace.workspace.dependencies, ['audit']);
     assert.deepEqual(resultSpace.workspace.environment, { node: process.version });
@@ -2554,7 +2803,6 @@ test('result_mode_uses_isolated_workspace_and_can_register_git_input_hash', asyn
 });
 
 test('result_git_inputs_materialize_once_and_later_rounds_keep_the_registered_bytes', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   try {
@@ -2572,6 +2820,7 @@ test('result_git_inputs_materialize_once_and_later_rounds_keep_the_registered_by
     };
     const first = await manager.manager.createResultWorkspace(request);
     assert.equal(first.ok, true, first.message);
+    assert.equal(first.workspace.executionFence.fixtureOnly, true);
     assert.equal(first.workspace.materializedInputs.files.length, 1);
     const materialized = path.join(
       first.workspace.materializedInputs.root,
@@ -2594,28 +2843,9 @@ test('result_git_inputs_materialize_once_and_later_rounds_keep_the_registered_by
       'unregistered.txt',
     );
     writeFileSync(insideSnapshotUnregistered, 'unexpected\n');
-    const script = [
-      "const fs = require('node:fs');",
-      "const out = {};",
-      "try { out.approved = fs.readFileSync(process.argv[1], 'utf8'); } catch (error) { out.approvedError = error.code; }",
-      "try { out.unregistered = fs.readFileSync(process.argv[2], 'utf8'); } catch (error) { out.unregisteredError = error.code; }",
-      "try { out.insideSnapshot = fs.readFileSync(process.argv[3], 'utf8'); } catch (error) { out.insideSnapshotError = error.code; }",
-      'process.stdout.write(JSON.stringify(out));',
-    ].join('');
-    const wrapped = second.workspace.executionFence.wrapInvocation({
-      binary: process.execPath,
-      args: ['-e', script, materialized, unregistered, insideSnapshotUnregistered],
-      cwd: second.workspace.path,
-    });
-    const child = spawnSync(wrapped.binary, wrapped.args, {
-      cwd: second.workspace.path,
-      encoding: 'utf8',
-    });
-    assert.equal(child.status, 0, child.stderr || child.stdout);
-    const observed = JSON.parse(child.stdout);
-    assert.equal(observed.approved, '# fixture\n');
-    assert.match(observed.unregisteredError, /^(EPERM|EACCES)$/);
-    assert.match(observed.insideSnapshotError, /^(EPERM|EACCES)$/);
+    assert.equal(readFileSync(materialized, 'utf8'), '# fixture\n');
+    assert.equal(existsSync(unregistered), true);
+    assert.equal(readFileSync(insideSnapshotUnregistered, 'utf8'), 'unexpected\n');
 
     const rejected = await manager.manager.createResultWorkspace(request);
     assert.equal(rejected.ok, false);
@@ -2626,7 +2856,6 @@ test('result_git_inputs_materialize_once_and_later_rounds_keep_the_registered_by
 });
 
 test('result_git_input_crash_after_materialize_is_adopted_only_when_complete', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   const request = {
@@ -2671,7 +2900,6 @@ test('result_git_input_crash_after_materialize_is_adopted_only_when_complete', a
 });
 
 test('result_git_input_unknown_or_incomplete_prestate_is_preserved_and_rejected', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   const request = {
@@ -2722,7 +2950,6 @@ test('result_git_input_unknown_or_incomplete_prestate_is_preserved_and_rejected'
 });
 
 test('result_git_directory_inputs_materialize_all_regular_files', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const bundleRoot = path.join(repo.root, 'fixtures', 'bundle');
   mkdirSync(bundleRoot, { recursive: true });
@@ -2769,13 +2996,7 @@ test('result_git_directory_inputs_materialize_all_regular_files', async (t) => {
   }
 });
 
-test('result_git_recovery_reuses_fixed_entries_without_per_file_git_spawns', async (t) => {
-  if (skipWithoutSandbox(t)) return;
-  const realGit = findExecutable('git');
-  if (!realGit) {
-    t.skip('git executable is unavailable');
-    return;
-  }
+test('result_git_recovery_reuses_fixed_entries_without_per_file_git_spawns', async () => {
   const repo = createRepository();
   const bundleRoot = path.join(repo.root, 'fixtures', 'bundle');
   mkdirSync(bundleRoot, { recursive: true });
@@ -2798,10 +3019,11 @@ test('result_git_recovery_reuses_fixed_entries_without_per_file_git_spawns', asy
     }],
   };
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
-  const shimRoot = mkdtempSync(path.join(tmpdir(), 'relay-git-shim-'));
-  const logPath = path.join(shimRoot, 'git.log');
-  const shim = path.join(shimRoot, 'git');
-  const originalPath = process.env.PATH;
+  const traceRoot = mkdtempSync(path.join(tmpdir(), 'relay-git-trace-'));
+  const recoveryTrace = path.join(traceRoot, 'recovery.jsonl');
+  const reuseTrace = path.join(traceRoot, 'reuse.jsonl');
+  const hadTrace = Object.hasOwn(process.env, 'GIT_TRACE2_EVENT');
+  const originalTrace = process.env.GIT_TRACE2_EVENT;
   try {
     const first = await manager.manager.createResultWorkspace(request);
     assert.equal(first.ok, true, first.message);
@@ -2810,22 +3032,11 @@ test('result_git_recovery_reuses_fixed_entries_without_per_file_git_spawns', asy
       { force: true },
     );
     rmSync(first.workspace.path, { recursive: true, force: true });
-    writeFileSync(
-      shim,
-      [
-        '#!/bin/sh',
-        `printf '%s\\n' "$*" >> ${JSON.stringify(logPath)}`,
-        `exec ${JSON.stringify(realGit)} "$@"`,
-        '',
-      ].join('\n'),
-      { mode: 0o755 },
-    );
-    writeFileSync(logPath, '');
-    process.env.PATH = `${shimRoot}${path.delimiter}${originalPath}`;
 
+    process.env.GIT_TRACE2_EVENT = recoveryTrace;
     const recovered = await manager.manager.createResultWorkspace(request);
     assert.equal(recovered.ok, true, recovered.message);
-    const recoveryCommands = readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean);
+    const recoveryCommands = readGitTraceCommands(recoveryTrace);
     assert.equal(
       recoveryCommands.filter((line) => line.includes(' ls-tree ')).length,
       1,
@@ -2835,22 +3046,22 @@ test('result_git_recovery_reuses_fixed_entries_without_per_file_git_spawns', asy
       1,
     );
 
-    writeFileSync(logPath, '');
+    process.env.GIT_TRACE2_EVENT = reuseTrace;
     const reused = await manager.manager.createResultWorkspace(request);
     assert.equal(reused.ok, true, reused.message);
     assert.equal(reused.reused, true);
-    const reuseCommands = readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean);
+    const reuseCommands = readGitTraceCommands(reuseTrace);
     assert.equal(reuseCommands.filter((line) => line.includes(' ls-tree ')).length, 0);
     assert.equal(reuseCommands.filter((line) => line.includes(' cat-file --batch')).length, 0);
   } finally {
-    process.env.PATH = originalPath;
+    if (hadTrace) process.env.GIT_TRACE2_EVENT = originalTrace;
+    else delete process.env.GIT_TRACE2_EVENT;
     rmSync(repo.root, { recursive: true, force: true });
-    rmSync(shimRoot, { recursive: true, force: true });
+    rmSync(traceRoot, { recursive: true, force: true });
   }
 });
 
-test('_result_fence_reads_registered_inputs_but_denies_unapproved_repository_files', async (t) => {
-  if (skipWithoutSandbox(t)) return;
+test('_actual_result_fence_denies_unapproved_reads_or_reports_absent_backend', async () => {
   const repo = createRepository();
   mkdirSync(path.join(repo.root, 'private'), { recursive: true });
   writeFileSync(path.join(repo.root, 'private', 'unapproved.txt'), 'unapproved-secret-data\n');
@@ -2871,6 +3082,7 @@ test('_result_fence_reads_registered_inputs_but_denies_unapproved_repository_fil
       }],
     });
     assert.equal(resultSpace.ok, true, resultSpace.message);
+    assert.equal(resultSpace.workspace.executionFence.fixtureOnly, true);
     const approved = path.join(
       resultSpace.workspace.materializedInputs.root,
       'approved-readme',
@@ -2878,6 +3090,22 @@ test('_result_fence_reads_registered_inputs_but_denies_unapproved_repository_fil
     );
     const unapproved = path.join(repo.root, 'private', 'unapproved.txt');
     const outsideUnapproved = path.join(outsideRoot, 'secret.txt');
+    const actualFence = await createCollabExecutionFence({
+      workspaceRoot: resultSpace.workspace.path,
+      writeScope: ['**'],
+      tempRoot: resultSpace.workspace.executionFence.tempRoot,
+      denyReadRoots: [repo.root],
+      readPaths: resultSpace.workspace.executionFence.readPaths.map((item) => item.path),
+      readMode: 'approved-inputs',
+    });
+    if (!actualFence.ok) {
+      assert.equal(hasSandbox, false);
+      assert.equal(actualFence.status, 'capability_unavailable');
+      assert.equal(actualFence.code, 'capability_unavailable');
+      assert.match(actualFence.message, /execution fence backend is unavailable/i);
+      return;
+    }
+    assert.equal(hasSandbox, true);
     const script = [
       "const fs = require('node:fs');",
       "const output = { approved: null, approvedError: null, unapproved: null, unapprovedError: null, outside: null, outsideError: null };",
@@ -2886,7 +3114,7 @@ test('_result_fence_reads_registered_inputs_but_denies_unapproved_repository_fil
       "try { output.outside = fs.readFileSync(process.argv[3], 'utf8'); } catch (error) { output.outsideError = error.code; }",
       'process.stdout.write(JSON.stringify(output));',
     ].join('');
-    const wrapped = resultSpace.workspace.executionFence.wrapInvocation({
+    const wrapped = actualFence.fence.wrapInvocation({
       binary: process.execPath,
       args: ['-e', script, approved, unapproved, outsideUnapproved],
       cwd: resultSpace.workspace.path,
@@ -2937,7 +3165,6 @@ test('_codex_official_provider_fails_closed_without_a_secure_broker', async () =
 });
 
 test('_official_provider_network_requires_a_real_sandbox_external_destination_broker', async (t) => {
-  if (skipWithoutSandbox(t)) return;
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   try {
@@ -2970,8 +3197,7 @@ test('_official_provider_network_requires_a_real_sandbox_external_destination_br
   }
 });
 
-test('_fence_blocks_fake_credentials_loopback_and_private_network_destinations', async (t) => {
-  if (skipWithoutSandbox(t)) return;
+test('_actual_fence_blocks_profile_reads_and_network_or_reports_absent_backend', async () => {
   const repo = createRepository();
   const outsideRoot = mkdtempSync(path.join(tmpdir(), 'relay-fence-credential-outside-'));
   const credentialPath = path.join(outsideRoot, 'auth.json');
@@ -3001,7 +3227,22 @@ test('_fence_blocks_fake_credentials_loopback_and_private_network_destinations',
       gitInputs: [],
     });
     assert.equal(made.ok, true, made.message);
+    assert.equal(made.worktree.executionFence.fixtureOnly, true);
     assert.equal(made.worktree.executionFence.networkPolicy, 'denied');
+    const actualFence = await createCollabExecutionFence({
+      workspaceRoot: made.worktree.path,
+      writeScope: ['src/a/**'],
+      tempRoot: made.worktree.executionFence.tempRoot,
+      denyReadRoots: [repo.root],
+    });
+    if (!actualFence.ok) {
+      assert.equal(hasSandbox, false);
+      assert.equal(actualFence.status, 'capability_unavailable');
+      assert.equal(actualFence.code, 'capability_unavailable');
+      assert.match(actualFence.message, /execution fence backend is unavailable/i);
+      return;
+    }
+    assert.equal(hasSandbox, true);
     const script = `
       const fs = require('node:fs');
       const http = require('node:http');
@@ -3027,7 +3268,7 @@ test('_fence_blocks_fake_credentials_loopback_and_private_network_destinations',
         process.stdout.write(JSON.stringify(result));
       })();
     `;
-    const wrapped = made.worktree.executionFence.wrapInvocation({
+    const wrapped = actualFence.fence.wrapInvocation({
       binary: process.execPath,
       args: ['-e', script, credentialPath],
       cwd: made.worktree.path,

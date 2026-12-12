@@ -1,5 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import {
+  lstat,
+  mkdtemp,
+  mkdir,
+  readFile,
+  rm,
+  rmdir,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -19,7 +26,12 @@ import {
   collabSessionEnd,
 } from './store.mjs';
 import { createCollabWorktreeManager } from './worktrees.mjs';
-import { claimLockExpiry, gitRun, parseLockContent } from '../../util.mjs';
+import {
+  assertNoSymlinkComponents,
+  claimLockExpiry,
+  gitRun,
+  parseLockContent,
+} from '../../util.mjs';
 import '../session.mjs';
 
 const FINALIZE_VERSION = 1;
@@ -471,6 +483,20 @@ const candidateRootFor = (controlRoot, runId, finalizeId) => path.join(
   finalizeId,
   'candidate',
 );
+
+const gitWithFreshEmptyHooks = async (finalizeRoot, root, ...args) => {
+  const hooksRoot = await mkdtemp(path.join(finalizeRoot, '.candidate-hooks-'));
+  try {
+    return await gitRun(
+      root,
+      '-c',
+      `core.hooksPath=${hooksRoot}`,
+      ...args,
+    );
+  } finally {
+    await rmdir(hooksRoot);
+  }
+};
 
 const claimForTask = async (controlRoot, task, {
   now = Date.now(),
@@ -1659,17 +1685,25 @@ export class CollabFinalizer {
       finalizeId,
     );
     const candidateRoot = candidateRootFor(this.controlRoot, runId, finalizeId);
+    try {
+      await assertNoSymlinkComponents(
+        this.controlRoot,
+        path.relative(this.controlRoot, finalizeRoot),
+        'candidate finalize root',
+      );
+      await assertNoSymlinkComponents(
+        this.controlRoot,
+        path.relative(this.controlRoot, candidateRoot),
+        'candidate leaf',
+      );
+    } catch (error) {
+      fail('symlink_escape', error?.message || String(error));
+    }
     await mkdir(finalizeRoot, { recursive: true, mode: 0o700 });
-    const emptyHooks = path.join(finalizeRoot, 'empty-hooks');
-    await mkdir(emptyHooks, { recursive: true, mode: 0o700 });
-    const gitNoHooks = (...args) => gitRun(
-      binding.executionRoot,
-      '-c',
-      `core.hooksPath=${emptyHooks}`,
-      ...args,
-    );
     if (await registeredWorktree(binding.executionRoot, candidateRoot)) {
-      const removed = await gitNoHooks(
+      const removed = await gitWithFreshEmptyHooks(
+        finalizeRoot,
+        binding.executionRoot,
         'worktree',
         'remove',
         '--force',
@@ -1711,7 +1745,9 @@ export class CollabFinalizer {
         `relay collab candidate ${candidate.candidateId}`,
       );
     }
-    const added = await gitNoHooks(
+    const added = await gitWithFreshEmptyHooks(
+      finalizeRoot,
+      binding.executionRoot,
       'worktree',
       'add',
       '--detach',
@@ -1733,7 +1769,9 @@ export class CollabFinalizer {
           return;
         }
         if (!await registeredWorktree(binding.executionRoot, candidateRoot)) return;
-        const removed = await gitNoHooks(
+        const removed = await gitWithFreshEmptyHooks(
+          finalizeRoot,
+          binding.executionRoot,
           'worktree',
           'remove',
           '--force',

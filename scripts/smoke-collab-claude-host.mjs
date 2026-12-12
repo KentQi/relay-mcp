@@ -168,7 +168,7 @@ const callBrokerSocket = ({ socketPath, payload }) =>
 
 const createFakeClaude = async (t, scenario, { version = '2.1.325' } = {}) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-claude-host-test-'));
-  const binary = path.join(directory, 'claude');
+  const binary = path.join(directory, 'claude.mjs');
   await writeFile(binary, `#!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
@@ -1265,7 +1265,7 @@ test('claude_host_run_command_escalates_abort_and_timeout_to_sigkill', async (t)
   const { defaultRunCommand } = await loadHostAdapter();
   const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-claude-command-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const binary = path.join(directory, 'ignore-sigterm');
+  const binary = path.join(directory, 'ignore-sigterm.mjs');
   const readyPath = path.join(directory, 'ready');
   await writeFile(binary, `#!/usr/bin/env node
 import { writeFileSync } from 'node:fs';

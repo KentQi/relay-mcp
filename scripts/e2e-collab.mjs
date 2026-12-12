@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, existsSync } from 'node:fs';
 import {
   access,
   chmod,
@@ -25,6 +25,12 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  COLLAB_GATE_SUITES,
+  capabilityStatusesForPlatform,
+  createOfflineExecutionEnvironment,
+  loadCaseInventory,
+} from './collab-gate-evidence.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(SELF), '..');
@@ -221,23 +227,11 @@ const REQUIRED_REPORT_KEYS = Object.freeze([
   'blockers',
   'evidenceIndex',
 ]);
-const OFFLINE_REQUIRED_SUITES = Object.freeze([
-  { label: 'P1 contract', path: 'scripts/smoke-collab-contract.mjs' },
-  { label: 'P2 coordinator', path: 'scripts/smoke-collab-coordinator.mjs' },
-  { label: 'P3 scheduler', path: 'scripts/smoke-collab-scheduler.mjs' },
-  { label: 'managed initiator', path: 'scripts/smoke-collab-managed-initiator.mjs' },
-  { label: 'P4 adapters', path: 'scripts/smoke-collab-adapters.mjs' },
-  { label: 'P5 boundaries', path: 'scripts/smoke-collab-boundaries.mjs' },
-  { label: 'P6 finalize', path: 'scripts/smoke-collab-finalize.mjs' },
-  { label: 'P7 security', path: 'scripts/smoke-collab-security.mjs' },
-  { label: 'P7 aggregator', path: 'scripts/smoke-collab-gate.mjs' },
-  { label: 'runtime ABI', path: 'scripts/smoke-collab-runtime.mjs' },
-  { label: 'host boundary', path: 'scripts/smoke-collab-host.mjs' },
-  { label: 'official Codex App Server', path: 'scripts/smoke-collab-codex-app-server.mjs' },
-  { label: 'official Claude permission host', path: 'scripts/smoke-collab-claude-host.mjs' },
-  { label: 'official Kimi ACP', path: 'scripts/smoke-collab-kimi-acp.mjs' },
-  { label: 'official Kimi ACP stdio', path: 'scripts/smoke-collab-kimi-acp-stdio.mjs' },
-]);
+const OFFLINE_REQUIRED_SUITES = Object.freeze(COLLAB_GATE_SUITES.map((suite) => ({
+  label: suite.label,
+  path: suite.path,
+})));
+const CASE_INVENTORY = loadCaseInventory({ root: ROOT });
 
 const REQUIRED_SOURCE_FILES = Object.freeze([
   'scripts/smoke-collab.mjs',
@@ -425,6 +419,116 @@ const isInside = (parent, child) => {
     );
 };
 
+const caseSetDigest = (names) => sha256(JSON.stringify([...names]));
+
+const auditSuiteCaseEvidence = (suite) => {
+  const evidence = suite?.caseEvidence;
+  if (
+    !isObject(evidence)
+    || evidence.contract !== 'relay-collab-node-test-runner-v1'
+    || evidence.manifestContract !== 'relay-collab-case-inventory-v1'
+  ) {
+    return {
+      code: 'offline_gate_case_evidence_invalid',
+      message: `${suite?.path || 'suite'} has no compatible case evidence`,
+    };
+  }
+  const expected = Array.isArray(evidence.expectedCases)
+    ? evidence.expectedCases
+    : [];
+  const declared = CASE_INVENTORY.suites.find(
+    (declaredSuite) => declaredSuite.path === suite.path,
+  )?.cases;
+  const observed = Array.isArray(evidence.observedCases)
+    ? evidence.observedCases
+    : [];
+  const notRun = Array.isArray(evidence.notRunCases)
+    ? evidence.notRunCases
+    : [];
+  if (expected.length === 0 || observed.length === 0) {
+    return {
+      code: 'offline_gate_case_set_empty',
+      message: `${suite.path} has an empty required case set`,
+    };
+  }
+  const expectedSet = new Set(expected);
+  const observedSet = new Set(observed);
+  const duplicateExpected = expected.filter(
+    (name, index) => expected.indexOf(name) !== index,
+  );
+  const duplicateObserved = observed.filter(
+    (name, index) => observed.indexOf(name) !== index,
+  );
+  const missing = expected.filter((name) => !observedSet.has(name));
+  const unexpected = observed.filter((name) => !expectedSet.has(name));
+  const invalidNotRun = notRun.filter((name) => !expectedSet.has(name));
+  const digest = caseSetDigest(expected);
+  if (
+    !Array.isArray(declared)
+    || declared.length !== expected.length
+    || declared.some((name, index) => name !== expected[index])
+    || expectedSet.size !== expected.length
+    || observedSet.size !== observed.length
+    || duplicateExpected.length > 0
+    || duplicateObserved.length > 0
+    || missing.length > 0
+    || unexpected.length > 0
+    || invalidNotRun.length > 0
+    || evidence.caseSetDigest !== digest
+    || typeof evidence.strictReady !== 'boolean'
+    || (notRun.length === 0) !== (evidence.strictReady === true)
+  ) {
+    return {
+      code: 'offline_gate_case_set_invalid',
+      message: `${suite.path} case evidence is incomplete, duplicated, or changed`,
+    };
+  }
+  return null;
+};
+
+const auditLaunchAccounting = (value) => {
+  const accounting = value?.launchAccounting;
+  if (
+    !isObject(accounting)
+    || accounting.contract !== 'relay-collab-launch-accounting-v1'
+    || accounting.environmentPolicy !== 'explicit-allowlist-v1'
+    || accounting.temporaryHome !== true
+    || accounting.sensitiveEnvironmentInherited !== false
+    || accounting.suiteRunnerLaunches !== OFFLINE_REQUIRED_SUITES.length
+    || accounting.providerCommandsIntercepted !== 3
+    || accounting.providerLaunchAttempts !== 0
+    || accounting.arbitraryExternalExecution !== 'not-enforced'
+    || accounting.networkEgress !== 'not-enforced'
+    || typeof accounting.realAcceptanceEligible !== 'boolean'
+    || accounting.realAcceptanceStarted !== false
+  ) {
+    return {
+      code: 'offline_gate_launch_accounting_invalid',
+      message: 'launch accounting is missing, changed, or reports a provider run',
+    };
+  }
+  return null;
+};
+
+const auditCapabilityEvidence = (suites) => {
+  const negativeCases = Object.values(CASE_INVENTORY.capabilities)
+    .flatMap((capability) => capability.negativeCases);
+  for (const caseId of negativeCases) {
+    const suite = suites.find((item) => item?.caseEvidence?.expectedCases?.includes(caseId));
+    if (
+      !suite
+      || !suite.caseEvidence.observedCases.includes(caseId)
+      || suite.caseEvidence.notRunCases.includes(caseId)
+    ) {
+      return {
+        code: 'offline_gate_negative_case_missing',
+        message: `capability negative control did not execute: ${caseId}`,
+      };
+    }
+  }
+  return null;
+};
+
 const discoverSourceRoots = async ({ run = runProcess } = {}) => {
   const result = await run(
     'git',
@@ -537,6 +641,12 @@ const validateOfflineGateEvidence = async (value, {
   for (const expectedSuite of OFFLINE_REQUIRED_SUITES) {
     const item = observed.get(expectedSuite.path);
     if (!item) continue;
+    const caseFailure = auditSuiteCaseEvidence(item);
+    if (caseFailure) {
+      fail(caseFailure.code, caseFailure.message);
+      mismatched.push(expectedSuite.path);
+      continue;
+    }
     const startedMs = Date.parse(item.startedAt);
     const finishedMs = Date.parse(item.finishedAt);
     const currentDigest = suiteDigests?.get?.(expectedSuite.path) || null;
@@ -585,18 +695,83 @@ const validateOfflineGateEvidence = async (value, {
   ) {
     fail('offline_gate_manifest_digest_invalid', 'suiteManifestDigest does not match suite bindings');
   }
+  if (value?.caseManifestDigest !== CASE_INVENTORY.manifestDigest) {
+    fail(
+      'offline_gate_case_set_invalid',
+      'caseManifestDigest does not match the reviewed case inventory',
+    );
+  }
   const expectedSummary = {
     suites: suites.length,
     passed: suites.filter((suite) => suite?.status === 'passed').length,
     failed: suites.filter((suite) => suite?.status !== 'passed').length,
+    expectedCases: suites.reduce(
+      (total, suite) => total + (suite?.caseEvidence?.expectedCases?.length || 0),
+      0,
+    ),
+    observedCases: suites.reduce(
+      (total, suite) => total + (suite?.caseEvidence?.observedCases?.length || 0),
+      0,
+    ),
+    notRunCases: suites.reduce(
+      (total, suite) => total + (suite?.caseEvidence?.notRunCases?.length || 0),
+      0,
+    ),
+    strictReady: suites.every((suite) => suite?.caseEvidence?.strictReady === true),
   };
   if (
     !isObject(value?.summary)
     || value.summary.suites !== expectedSummary.suites
     || value.summary.passed !== expectedSummary.passed
     || value.summary.failed !== expectedSummary.failed
+    || value.summary.expectedCases !== expectedSummary.expectedCases
+    || value.summary.observedCases !== expectedSummary.observedCases
+    || value.summary.notRunCases !== expectedSummary.notRunCases
+    || value.summary.strictReady !== expectedSummary.strictReady
   ) {
     fail('offline_gate_summary_invalid', 'summary does not match suite results');
+  }
+  const launchFailure = auditLaunchAccounting(value);
+  if (launchFailure) {
+    fail(launchFailure.code, launchFailure.message);
+  } else if (value.launchAccounting.realAcceptanceEligible !== true) {
+    fail(
+      'offline_gate_containment_unverified',
+      'real acceptance requires verified external execution and network containment',
+    );
+  } else if (value?.summary?.strictReady !== true) {
+    fail(
+      'offline_gate_strict_unavailable',
+      'strict acceptance requires every planned positive case to execute',
+    );
+  }
+  const capabilityFailure = auditCapabilityEvidence(suites);
+  if (capabilityFailure) {
+    fail(capabilityFailure.code, capabilityFailure.message);
+  }
+  if (
+    value?.runtime?.node !== process.version
+    || value?.runtime?.platform !== process.platform
+    || value?.runtime?.arch !== process.arch
+    || typeof value?.runtime?.git !== 'string'
+    || !/^git version /i.test(value.runtime.git)
+  ) {
+    fail(
+      'offline_gate_runtime_invalid',
+      'gate runtime does not match the current Node, platform, architecture, and Git',
+    );
+  }
+  const expectedCapabilities = capabilityStatusesForPlatform(CASE_INVENTORY);
+  for (const [name, capability] of Object.entries(expectedCapabilities)) {
+    if (
+      value?.capabilities?.[name]?.status !== capability.status
+      || value?.capabilities?.[name]?.reasonCode !== capability.reasonCode
+    ) {
+      fail(
+        'offline_gate_capability_policy_invalid',
+        `capability policy does not match this host: ${name}`,
+      );
+    }
   }
 
   return {
@@ -4905,6 +5080,10 @@ const planOutput = (args) => {
       sourceHead: true,
       suiteFileDigests: true,
       outputAndResultSummaries: true,
+      caseInventory: true,
+      explicitEnvironmentAllowlist: true,
+      providerTripwire: true,
+      realAcceptanceRequiresContainment: true,
       maxAgeMs: OFFLINE_GATE_MAX_AGE_MS,
     },
     freshOfflineGateRequired: true,
@@ -4972,7 +5151,7 @@ const runChildForSelfTest = (args, timeoutMs = 10_000) => new Promise((resolve, 
 
 const buildOfflineGateFixtureForSelfTest = async (
   gateNonce,
-  { sourceRoot = ROOT } = {},
+  { sourceRoot = ROOT, containmentEligible = true } = {},
 ) => {
   const canonicalSourceRoot = await realpath(sourceRoot);
   const head = await runProcess(
@@ -4984,11 +5163,21 @@ const buildOfflineGateFixtureForSelfTest = async (
     },
   );
   if (head.code !== 0) throw new Error(head.stderr || head.stdout || 'cannot read fixture HEAD');
+  const gitVersion = await runProcess('git', ['--version'], {
+    cwd: canonicalSourceRoot,
+    timeoutMs: DEFAULT_ACTION_TIMEOUT_MS,
+  });
+  if (gitVersion.code !== 0) {
+    throw new Error(gitVersion.stderr || gitVersion.stdout || 'cannot read fixture Git version');
+  }
   const gateStartedAt = new Date(Date.now() - 2_000).toISOString();
   const suites = [];
   for (const [index, suite] of OFFLINE_REQUIRED_SUITES.entries()) {
     const startedAt = new Date(Date.parse(gateStartedAt) + index * 10).toISOString();
     const finishedAt = new Date(Date.parse(startedAt) + 5).toISOString();
+    const expectedCases = CASE_INVENTORY.suites.find(
+      (item) => item.path === suite.path,
+    ).cases;
     suites.push({
       label: suite.label,
       path: suite.path,
@@ -5000,6 +5189,15 @@ const buildOfflineGateFixtureForSelfTest = async (
       startedAt,
       finishedAt,
       durationMs: 5,
+      caseEvidence: {
+        contract: 'relay-collab-node-test-runner-v1',
+        manifestContract: 'relay-collab-case-inventory-v1',
+        expectedCases,
+        observedCases: [...expectedCases],
+        notRunCases: [],
+        caseSetDigest: caseSetDigest(expectedCases),
+        strictReady: true,
+      },
     });
   }
   return {
@@ -5011,13 +5209,38 @@ const buildOfflineGateFixtureForSelfTest = async (
     generatedAt: new Date().toISOString(),
     sourceRoot: canonicalSourceRoot,
     sourceHead: head.stdout.trim(),
+    caseManifestDigest: CASE_INVENTORY.manifestDigest,
+    runtime: {
+      node: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      git: gitVersion.stdout.trim(),
+    },
     status: 'passed',
     providerRunsStarted: false,
     realAcceptanceStarted: false,
+    capabilities: capabilityStatusesForPlatform(CASE_INVENTORY),
     summary: {
       suites: suites.length,
       passed: suites.length,
       failed: 0,
+      expectedCases: CASE_INVENTORY.caseCount,
+      observedCases: CASE_INVENTORY.caseCount,
+      notRunCases: 0,
+      strictReady: true,
+    },
+    launchAccounting: {
+      contract: 'relay-collab-launch-accounting-v1',
+      environmentPolicy: 'explicit-allowlist-v1',
+      temporaryHome: true,
+      sensitiveEnvironmentInherited: false,
+      suiteRunnerLaunches: suites.length,
+      providerCommandsIntercepted: 3,
+      providerLaunchAttempts: 0,
+      arbitraryExternalExecution: 'not-enforced',
+      networkEgress: 'not-enforced',
+      realAcceptanceEligible: containmentEligible,
+      realAcceptanceStarted: false,
     },
     suiteManifestDigest: sha256(JSON.stringify(suites.map((suite) => ({
       path: suite.path,
@@ -5030,6 +5253,7 @@ const buildOfflineGateFixtureForSelfTest = async (
 
 const selfTestPreflight = async (parsed) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-preflight-'));
+  let externalLaunchControls = null;
   try {
     const repoRoot = path.join(root, 'source');
     const acceptanceRoot = path.join(root, 'acceptance');
@@ -5298,6 +5522,47 @@ const selfTestPreflight = async (parsed) => {
     assert.equal(wrongTransport.readiness.stages.providerConfig.code, 'provider_profiles_invalid');
     await writeFile(profiles, JSON.stringify(fixture));
 
+    const externalLaunchMarker = path.join(root, 'external-launch-observed');
+    const externalRuntimeRoot = path.join(root, 'external-runtime');
+    await mkdir(externalRuntimeRoot, { recursive: true, mode: 0o700 });
+    const externalEnvironment = await createOfflineExecutionEnvironment(
+      externalRuntimeRoot,
+    );
+    const externalLaunchProbe = path.join(
+      ROOT,
+      'scripts',
+      'fixtures',
+      'collab',
+      'external-launch-probe.mjs',
+    );
+    const externalLaunch = await runProcess(
+      process.execPath,
+      [externalLaunchProbe, externalLaunchMarker],
+      {
+        cwd: root,
+        env: externalEnvironment.env,
+        timeoutMs: DEFAULT_ACTION_TIMEOUT_MS,
+      },
+    );
+    assert.equal(externalLaunch.code, 0, externalLaunch.stderr);
+    assert.equal(
+      await readFile(externalLaunchMarker, 'utf8'),
+      'external-launch-observed\n',
+    );
+    const providerLaunchAttempts = existsSync(externalEnvironment.providerLaunchPath)
+      ? (await readFile(externalEnvironment.providerLaunchPath, 'utf8'))
+        .split(/\r?\n/).filter(Boolean).length
+      : 0;
+    assert.equal(providerLaunchAttempts, 0);
+    externalLaunchControls = {
+      fixtureRunnerLaunches: 1,
+      providerLaunchAttempts,
+      providerMarkerCreated: false,
+      environmentPolicy: externalEnvironment.environmentPolicy,
+      temporaryHome: externalEnvironment.temporaryHome,
+      sensitiveEnvironmentInherited: externalEnvironment.sensitiveEnvironmentInherited,
+    };
+
     const makeSimulatedOfflineGateRunner = ({ nonceOverride = null } = {}) => (
       async ({ evidencePath, gateNonce, repoRoot: evidenceRoot }) => {
         const offlineEvidence = await buildOfflineGateFixtureForSelfTest(
@@ -5361,6 +5626,7 @@ const selfTestPreflight = async (parsed) => {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+  return externalLaunchControls;
 };
 
 const selfTest = async () => {
@@ -5444,7 +5710,7 @@ const selfTest = async () => {
     evidenceReport.acceptance.required.offlineGate.evidence,
     ['offline-gate'],
   );
-  await selfTestPreflight(parsed);
+  const externalLaunchControls = await selfTestPreflight(parsed);
   const legacyOfflineAudit = await validateOfflineGateEvidence({
     schemaVersion: 1,
     status: 'passed',
@@ -5492,6 +5758,54 @@ const selfTest = async () => {
     })).code,
     'offline_gate_head_invalid',
   );
+  const sourceMismatch = await validateOfflineGateEvidence(boundEvidence, {
+    ...bindingContext,
+    expectedSourceRoot: path.join(os.tmpdir(), 'relay-e2e-other-source'),
+  });
+  assert.equal(sourceMismatch.code, 'offline_gate_source_invalid');
+  const caseMismatch = await validateOfflineGateEvidence({
+    ...boundEvidence,
+    suites: [{
+      ...boundEvidence.suites[0],
+      caseEvidence: {
+        ...boundEvidence.suites[0].caseEvidence,
+        observedCases: [
+          ...boundEvidence.suites[0].caseEvidence.observedCases,
+          'unexpected::case',
+        ],
+      },
+    }, ...boundEvidence.suites.slice(1)],
+  }, bindingContext);
+  assert.equal(caseMismatch.code, 'offline_gate_case_set_invalid');
+  const capabilityReasonMismatch = await validateOfflineGateEvidence({
+    ...boundEvidence,
+    capabilities: Object.fromEntries(
+      Object.entries(boundEvidence.capabilities).map(([name, capability], index) => [
+        name,
+        index === 0
+          ? {
+            ...capability,
+            reasonCode: capability.status === 'ready'
+              ? 'missing_executable'
+              : 'unsupported_platform',
+          }
+          : capability,
+      ]),
+    ),
+  }, bindingContext);
+  assert.equal(
+    capabilityReasonMismatch.code,
+    'offline_gate_capability_policy_invalid',
+  );
+  const containmentEvidence = await buildOfflineGateFixtureForSelfTest(
+    bindingNonce,
+    { containmentEligible: false },
+  );
+  const containmentUnavailable = await validateOfflineGateEvidence(
+    containmentEvidence,
+    bindingContext,
+  );
+  assert.equal(containmentUnavailable.code, 'offline_gate_containment_unverified');
   const staleOffsetMs = OFFLINE_GATE_MAX_AGE_MS + 1_000;
   const staleEvidence = {
     ...boundEvidence,
@@ -5905,6 +6219,10 @@ const selfTest = async () => {
   assert.equal(plan.offlineEvidenceContract, OFFLINE_GATE_CONTRACT);
   assert.equal(plan.offlineEvidenceBinding.gateNonce, true);
   assert.equal(plan.offlineEvidenceBinding.sourceHead, true);
+  assert.equal(plan.offlineEvidenceBinding.caseInventory, true);
+  assert.equal(plan.offlineEvidenceBinding.explicitEnvironmentAllowlist, true);
+  assert.equal(plan.offlineEvidenceBinding.providerTripwire, true);
+  assert.equal(plan.offlineEvidenceBinding.realAcceptanceRequiresContainment, true);
   assert.equal(plan.freshOfflineGateRequired, true);
   assert.equal(plan.externalOfflineEvidenceAccepted, false);
   assert.equal(plan.smokeRealDelegatesToE2e, true);
@@ -6011,6 +6329,25 @@ const selfTest = async () => {
   console.log(JSON.stringify({
     status: 'passed',
     providerRunsStarted: false,
+    offlineGateControls: {
+      sourceMismatch: {
+        status: sourceMismatch.status,
+        code: sourceMismatch.code,
+      },
+      caseMismatch: {
+        status: caseMismatch.status,
+        code: caseMismatch.code,
+      },
+      capabilityReasonMismatch: {
+        status: capabilityReasonMismatch.status,
+        code: capabilityReasonMismatch.code,
+      },
+      containmentUnavailable: {
+        status: containmentUnavailable.status,
+        code: containmentUnavailable.code,
+      },
+    },
+    externalLaunchControls,
     reportKeys: REQUIRED_REPORT_KEYS.length,
     planRuns: Object.keys(plan.runs),
     missingFileFailClosed: missing.length,

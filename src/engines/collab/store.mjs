@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   open,
@@ -38,6 +40,15 @@ const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const MAX_REPLAY_BYTES = 64 * 1024 * 1024;
 const MAX_REPLAY_RECORDS = 100_000;
+const RUN_LOCK_STALE_MS = 120_000;
+const RUN_RECLAIMER_VERSION = 1;
+const RUN_LOCK_READ_FLAGS = process.platform === 'win32'
+  ? fsConstants.O_RDONLY
+  : (
+      fsConstants.O_RDONLY
+      | (fsConstants.O_NONBLOCK ?? 0)
+      | (fsConstants.O_NOFOLLOW ?? 0)
+    );
 
 const clone = (value) => structuredClone(value);
 
@@ -321,17 +332,82 @@ const reduceRecords = (records) => {
 };
 
 const readRunLockIdentity = async (lockPath) => {
-  const [content, stats] = await Promise.all([
-    readFile(lockPath, 'utf8').catch(() => null),
-    stat(lockPath).catch(() => null),
-  ]);
-  if (content === null || !stats) return null;
-  return {
-    content,
-    dev: stats.dev,
-    ino: stats.ino,
-    mtimeMs: stats.mtimeMs,
-  };
+  let pathInfo;
+  try {
+    pathInfo = await lstat(lockPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    fail('run_lock_unreadable', `cannot inspect run-lock state ${lockPath}: ${error?.message || String(error)}`);
+  }
+  if (!pathInfo.isFile()) {
+    fail('run_lock_unsafe', `run-lock state ${lockPath} must be a regular file`);
+  }
+
+  let handle;
+  try {
+    handle = await open(lockPath, RUN_LOCK_READ_FLAGS);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    if (error?.code === 'ELOOP') {
+      fail('run_lock_unsafe', `run-lock state ${lockPath} must not be a symbolic link`);
+    }
+    fail('run_lock_unreadable', `cannot inspect run-lock state ${lockPath}: ${error?.message || String(error)}`);
+  }
+  try {
+    const [content, stats] = await Promise.all([
+      handle.readFile({ encoding: 'utf8' }),
+      handle.stat(),
+    ]);
+    if (!stats.isFile()) {
+      fail('run_lock_unsafe', `run-lock state ${lockPath} must be a regular file`);
+    }
+    return {
+      content,
+      dev: stats.dev,
+      ino: stats.ino,
+      mtimeMs: stats.mtimeMs,
+    };
+  } catch (error) {
+    if (error instanceof CollabStoreError) throw error;
+    fail('run_lock_unreadable', `cannot read run-lock state ${lockPath}: ${error?.message || String(error)}`);
+  } finally {
+    await handle.close().catch(() => {});
+  }
+};
+
+// Same-directory hard-link CAS makes the canonical name appear only after the
+// complete owner record has been written and synced in a private temp file.
+const publishPrivateExclusiveRecord = async ({
+  directory,
+  target,
+  content,
+  failureCode,
+  label,
+}) => {
+  const temp = path.join(
+    directory,
+    `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
+  );
+  let handle = null;
+  try {
+    handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
+    await handle.writeFile(content, 'utf8');
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    try {
+      await link(temp, target);
+      return true;
+    } catch (error) {
+      if (error?.code === 'EEXIST') return false;
+      throw error;
+    }
+  } catch (error) {
+    fail(failureCode, `${label} publication failed: ${error?.message || String(error)}`);
+  } finally {
+    await handle?.close().catch(() => {});
+    await unlink(temp).catch(() => {});
+  }
 };
 
 const sameRunLockIdentity = (left, right) => Boolean(left && right)
@@ -339,63 +415,169 @@ const sameRunLockIdentity = (left, right) => Boolean(left && right)
   && left.ino === right.ino
   && left.content === right.content;
 
+const parseRunLockRecord = (identity) => {
+  try {
+    const parsed = JSON.parse(identity?.content || '');
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+const runLockOwnerState = (pid) => {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return 'invalid';
+  try {
+    process.kill(pid, 0);
+    return 'alive';
+  } catch (error) {
+    if (error?.code === 'ESRCH') return 'dead';
+    return 'unknown';
+  }
+};
+
+const isStaleRunOwner = (identity) => {
+  const ownerPid = parseRunLockRecord(identity)?.pid;
+  const ownerState = runLockOwnerState(ownerPid);
+  if (ownerState === 'invalid') {
+    return Date.now() - identity.mtimeMs >= RUN_LOCK_STALE_MS;
+  }
+  return ownerState === 'dead';
+};
+
+const interruptedReclaimer = (identity) => {
+  const record = parseRunLockRecord(identity);
+  const ownerState = runLockOwnerState(record?.pid);
+  if (ownerState === 'dead' || Date.now() - identity.mtimeMs >= RUN_LOCK_STALE_MS) {
+    return {
+      ownerPid: ownerState === 'invalid' ? null : record.pid,
+      acquiredAt: typeof record?.acquiredAt === 'string' ? record.acquiredAt : null,
+    };
+  }
+  return null;
+};
+
+const assertReclaimerProgress = (identity, runId, reclaimPath) => {
+  if (!identity) return false;
+  const interrupted = interruptedReclaimer(identity);
+  if (interrupted) {
+    fail(
+      'run_recovery_incomplete',
+      `collaboration run ${runId} has an interrupted stale-lock recovery; verify the run before removing ${reclaimPath}`,
+      interrupted,
+    );
+  }
+  return true;
+};
+
+const acquireStaleReclaimer = async (reclaimPath, runId) => {
+  const token = randomUUID();
+  const published = await publishPrivateExclusiveRecord({
+    directory: path.dirname(reclaimPath),
+    target: reclaimPath,
+    content: `${JSON.stringify({
+      version: RUN_RECLAIMER_VERSION,
+      pid: process.pid,
+      acquiredAt: nowIso(),
+      runId,
+      token,
+    })}\n`,
+    failureCode: 'run_recovery_incomplete',
+    label: `stale-lock reclaimer for ${runId}`,
+  });
+  return published ? token : null;
+};
+
+const releaseStaleReclaimer = async (reclaimPath, token) => {
+  const current = await readRunLockIdentity(reclaimPath);
+  if (parseRunLockRecord(current)?.token !== token) return;
+  await unlink(reclaimPath).catch((error) => {
+    if (error?.code !== 'ENOENT') throw error;
+  });
+};
+
 const withRunLock = async (root, runId, callback) => {
   const collabDir = path.join(root, COLLAB_REL);
   const lockDir = path.join(collabDir, '.locks');
   const lockPath = path.join(lockDir, `${runId}.lock`);
+  const reclaimPath = path.join(lockDir, `${runId}.reclaim`);
   await assertNoSymlinkComponents(root, COLLAB_REL, '协作记录目录');
   await ensurePrivateDirectory(collabDir, 'collaboration record directory');
   await ensurePrivateDirectory(lockDir, 'collaboration lock directory');
 
   let acquired = false;
   let ownedToken = null;
+  let reclaimPending = false;
   for (let attempt = 0; attempt < 100 && !acquired; attempt += 1) {
-    let handle;
-    try {
+    // The exclusive reclaimer serializes the stale-owner recheck and unlink.
+    // Leftovers are never aged out because interruption cannot prove the handoff finished.
+    const observedReclaim = await readRunLockIdentity(reclaimPath);
+    if (observedReclaim) {
+      reclaimPending = assertReclaimerProgress(observedReclaim, runId, reclaimPath);
+      await new Promise((resolve) => setTimeout(resolve, 10 + attempt));
+      continue;
+    }
+    reclaimPending = false;
+
+    const observed = await readRunLockIdentity(lockPath);
+    if (!observed) {
       const token = randomUUID();
-      handle = await open(lockPath, 'wx', PRIVATE_FILE_MODE);
-      await handle.writeFile(`${JSON.stringify({
-        pid: process.pid,
-        acquiredAt: nowIso(),
-        runId,
-        token,
-      })}\n`, 'utf8');
-      await handle.sync();
-      await handle.close();
-      handle = null;
-      ownedToken = token;
-      acquired = true;
-    } catch (error) {
-      await handle?.close().catch(() => {});
-      if (error?.code !== 'EEXIST') throw error;
-      const observed = await readRunLockIdentity(lockPath);
-      if (!observed) continue;
-      let ownerPid = null;
-      try { ownerPid = JSON.parse(observed.content || '{}').pid; } catch { /* corrupt lock stays closed */ }
-      let stale = false;
-      if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0) {
-        stale = Date.now() - observed.mtimeMs >= 120_000;
-      } else {
-        try {
-          process.kill(ownerPid, 0);
-        } catch (killError) {
-          stale = killError?.code === 'ESRCH';
-        }
+      const published = await publishPrivateExclusiveRecord({
+        directory: lockDir,
+        target: lockPath,
+        content: `${JSON.stringify({
+          pid: process.pid,
+          acquiredAt: nowIso(),
+          runId,
+          token,
+        })}\n`,
+        failureCode: 'run_lock_publish_failed',
+        label: `run lock for ${runId}`,
+      });
+      if (published) {
+        ownedToken = token;
+        acquired = true;
       }
-      if (stale) {
-        // Another writer may have replaced the stale lock while this process
-        // was deciding, so the lock is reclaimed only while it is still the
-        // exact file that was judged stale.
+      continue;
+    }
+
+    if (isStaleRunOwner(observed)) {
+      const reclaimToken = await acquireStaleReclaimer(reclaimPath, runId);
+      if (!reclaimToken) {
+        reclaimPending = assertReclaimerProgress(
+          await readRunLockIdentity(reclaimPath),
+          runId,
+          reclaimPath,
+        );
+        continue;
+      }
+      let reclaimed = false;
+      try {
         const current = await readRunLockIdentity(lockPath);
         if (sameRunLockIdentity(observed, current)) {
-          await unlink(lockPath).catch(() => {});
-          continue;
+          await unlink(lockPath).catch((error) => {
+            if (error?.code !== 'ENOENT') {
+              fail(
+                'run_lock_reclaim_failed',
+                `cannot reclaim the stale lock for ${runId}: ${error?.message || String(error)}`,
+              );
+            }
+          });
+          reclaimed = true;
         }
+      } finally {
+        await releaseStaleReclaimer(reclaimPath, reclaimToken);
       }
-      await new Promise((resolve) => setTimeout(resolve, 10 + attempt));
+      if (reclaimed) continue;
     }
+    await new Promise((resolve) => setTimeout(resolve, 10 + attempt));
   }
   if (!acquired) {
+    if (reclaimPending) {
+      fail(
+        'run_recovery_incomplete',
+        `collaboration run ${runId} still has an unfinished stale-lock recovery at ${reclaimPath}`,
+      );
+    }
     fail('run_busy', `collaboration run ${runId} is busy`);
   }
   try {
@@ -403,9 +585,8 @@ const withRunLock = async (root, runId, callback) => {
   } finally {
     // Release only the lock this process still owns; a reclaimed lock that was
     // already replaced by a new holder must survive.
-    const current = await readFile(lockPath, 'utf8').catch(() => null);
-    let currentToken = null;
-    try { currentToken = JSON.parse(current || '{}').token ?? null; } catch { /* unreadable lock is not ours */ }
+    const current = await readRunLockIdentity(lockPath);
+    const currentToken = parseRunLockRecord(current)?.token ?? null;
     if (currentToken === ownedToken) {
       await unlink(lockPath).catch(() => {});
     }
