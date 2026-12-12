@@ -312,7 +312,7 @@ export const createOfflineExecutionEnvironment = async (
 const normalizePath = (value) =>
   path.resolve(String(value || '')).replaceAll('\\', '/');
 
-const isLeafTestEvent = (data) => {
+export const isLeafTestEvent = (data) => {
   if (typeof data?.name !== 'string') return false;
   if (typeof data.file !== 'string') return true;
   return normalizePath(data.name) !== normalizePath(data.file);

@@ -7,7 +7,7 @@ import {
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { run } from 'node:test';
-import { createNodeTestEvidenceAccumulator } from './collab-gate-evidence.mjs';
+import { createNodeTestEvidenceAccumulator, isLeafTestEvent } from './collab-gate-evidence.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const requestedCaseTimeout = Number(process.env.RELAY_COLLAB_CASE_TIMEOUT_MS || 0);
@@ -90,13 +90,13 @@ const main = async () => {
     concurrency: false,
   });
   for await (const event of stream) {
-    if (['test:dequeue', 'test:start'].includes(event.type) && event.data?.name) {
+    if (['test:dequeue', 'test:start'].includes(event.type) && isLeafTestEvent(event.data)) {
       const key = timerKey(event.data);
       clearTimeout(caseTimers.get(key));
       caseTimers.set(key, setTimeout(() => {
         void finishCaseTimeout(event.data);
       }, caseTimeoutMs));
-    } else if (['test:pass', 'test:fail'].includes(event.type) && event.data?.name) {
+    } else if (['test:pass', 'test:fail'].includes(event.type) && isLeafTestEvent(event.data)) {
       const key = timerKey(event.data);
       clearTimeout(caseTimers.get(key));
       caseTimers.delete(key);
