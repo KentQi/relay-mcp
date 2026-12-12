@@ -1029,6 +1029,7 @@ export const startConfiguredCoordinator = async ({
   adapters = {},
   schedulerLimits = {},
   runtimeBaseDir = null,
+  worktreeManager = null,
 } = {}) => {
   const options = await loadConfiguredCoordinatorOptions({
     configPath,
@@ -1040,6 +1041,7 @@ export const startConfiguredCoordinator = async ({
   return startCoordinator({
     ...options,
     runtimeBaseDir,
+    worktreeManager,
   });
 };
 

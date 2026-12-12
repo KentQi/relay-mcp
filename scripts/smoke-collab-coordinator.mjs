@@ -10,6 +10,7 @@ import {
   readFile,
   realpath,
   readdir,
+  rename,
   rm,
   stat,
   symlink,
@@ -431,6 +432,29 @@ test('single_writer_per_root_uses_private_socket_and_survives_aliases', async ()
       await stopCoordinatorDaemon(root, { timeoutMs: 500 });
     } catch { /* best-effort fixture cleanup */ }
     await rm(alias, { force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_waits_for_a_live_owner_to_publish_the_endpoint', async () => {
+  const root = await makeRoot();
+  const { ensureCoordinator, stopCoordinatorDaemon } = await load(COORDINATOR_MODULE);
+  let restoreEndpoint = null;
+  try {
+    const endpoint = await ensureCoordinator(root, { timeoutMs: 5_000 });
+    const heldPath = `${endpoint.infoPath}.held`;
+    await rename(endpoint.infoPath, heldPath);
+    restoreEndpoint = (async () => {
+      await sleep(250);
+      await rename(heldPath, endpoint.infoPath);
+    })();
+
+    const observed = await ensureCoordinator(root, { timeoutMs: 5_000 });
+    assert.equal(observed.ownerPid, endpoint.ownerPid);
+    assert.equal(observed.generation, endpoint.generation);
+  } finally {
+    await restoreEndpoint;
+    await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
 });
