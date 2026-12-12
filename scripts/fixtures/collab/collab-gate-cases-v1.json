@@ -154,7 +154,8 @@
         "cancel_rejects_completed_run_without_rewriting_state",
         "run_completes_when_only_non_completed_nodes_are_cancelled",
         "node_scoped_staged_cancel_survives_orphan_reconcile",
-        "staged_node_cancel_requires_the_original_request_id"
+        "staged_node_cancel_requires_the_original_request_id",
+        "run_cancel_accepts_probe_terminal_evidence_for_a_persisted_turn"
       ]
     },
     {

@@ -3100,6 +3100,26 @@ export class CollabScheduler {
           callRef: error?.callRef || turn.callRef || null,
         };
       }
+      if (!['terminated', 'isolated'].includes(cancellation?.status)) {
+        try {
+          const probe = await this.runtime.probeTurn(adapter, turn, {
+            runId,
+            participantId: participant.participantId,
+          });
+          if (['terminated', 'isolated'].includes(probe?.status)) {
+            cancellation = {
+              ...probe,
+              callRef: probe.callRef || cancellation.callRef || turn.callRef || null,
+              cancellation,
+            };
+          }
+        } catch (error) {
+          cancellation = {
+            ...cancellation,
+            probeError: error?.message || String(error),
+          };
+        }
+      }
       if (noLiveSessionCancellation(cancellation)) {
         cancellation = {
           status: 'isolated',

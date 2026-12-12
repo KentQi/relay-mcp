@@ -1698,7 +1698,7 @@ test('concurrent_report_and_unknown_cancel_converge_on_effect_unknown', async ()
     assert.equal(adapter.calls, 1);
     assert.equal(
       adapter.events.filter((event) => event.type === 'probeTurn').length,
-      0,
+      1,
     );
     const pending = await fixture.store.recover(fixture.runId);
     assert.equal(pending.state.cancelling, true);
@@ -2342,6 +2342,54 @@ test('run_cancel_treats_explicit_no_live_adapter_session_as_isolation', async ()
     assert.equal(snapshot.run.turns[0].status, 'cancelled');
     assert.equal(snapshot.run.turns[0].terminationEvidence.status, 'isolated');
     assert.equal(cancelCalls, 1);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('run_cancel_accepts_probe_terminal_evidence_for_a_persisted_turn', async () => {
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.cancelTurn = async (turn) => ({
+    ok: false,
+    status: 'effect_unknown',
+    code: 'effect_unknown',
+    message: `live process state for ${turn.turnId} is unavailable`,
+    callRef: turn.callRef,
+  });
+  adapter.setStateProbe((callRef) => ({
+    ok: true,
+    status: 'terminated',
+    callRef,
+    evidence: 'persisted process exit observed',
+    termination: { exited: true, reason: 'process exited' },
+  }));
+  const fixture = await setupRun({
+    runId: 'run-cancel-probe-terminal',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await seedActiveCancelTurns(fixture, [
+      { turnId: 'turn-n1', nodeId: 'n1', participantId: 'a' },
+    ]);
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-probe-terminal',
+    });
+    assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    assert.equal(snapshot.run.status, 'cancelled');
+    assert.equal(snapshot.run.turns[0].status, 'cancelled');
+    assert.equal(snapshot.run.turns[0].terminationEvidence.status, 'terminated');
+    assert.equal(
+      snapshot.run.turns[0].terminationEvidence.termination.exited,
+      true,
+    );
+    assert.equal(
+      adapter.events.filter((event) => event.type === 'probeTurn').length,
+      1,
+    );
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
