@@ -70,6 +70,7 @@
         "plan_replays_committed_receipt_before_mutable_revision_validation",
         "omitted_node_versions_reach_dispatch_and_stale_reports_are_rejected",
         "start_persists_and_replays_the_trusted_start_grant_and_user_id",
+        "direct_user_start_binds_the_canonical_identity_instead_of_the_broker_id",
         "accepted_start_replay_repairs_preparing_run_after_commit_gap",
         "public_worktree_start_publishes_derived_binding_before_accept_and_guards_legacy_writers",
         "worktree_start_returns_structured_wait_when_registry_cannot_yield_binding",
