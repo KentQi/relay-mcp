@@ -259,11 +259,13 @@ const receiptText = (result) =>
 
 const realpathIfPresent = (target) => {
   try {
-    return realpathSync(target);
+    return realpathSync.native(target);
   } catch {
     return null;
   }
 };
+
+const jsonStringContents = (value) => JSON.stringify(String(value)).slice(1, -1);
 
 const normalizeLegacyReceipt = (result, { root, executionRoot }) => {
   const replacements = [
@@ -271,7 +273,9 @@ const normalizeLegacyReceipt = (result, { root, executionRoot }) => {
     [realpathIfPresent(executionRoot), '<EXECUTION_ROOT>'],
     [root, '<ROOT>'],
     [realpathIfPresent(root), '<ROOT>'],
-  ].filter(([actual]) => actual).sort((left, right) => right[0].length - left[0].length);
+  ].filter(([actual]) => actual)
+    .flatMap(([actual, marker]) => [[actual, marker], [jsonStringContents(actual), marker]])
+    .sort((left, right) => right[0].length - left[0].length);
   let normalizedText = receiptText(result);
   const seen = new Set();
   for (const [actual, marker] of replacements) {
@@ -309,7 +313,7 @@ const normalizeLegacyRescueShow = (result, paths, rescueId) => {
 
 const copyLegacyRescueFixture = (sourceRoot, targetRoot, replacementRoot) => {
   // <<ROOT>> sits inside JSON strings, so Windows path separators must be JSON-escaped.
-  const jsonReplacementRoot = JSON.stringify(String(replacementRoot)).slice(1, -1);
+  const jsonReplacementRoot = jsonStringContents(replacementRoot);
   const walk = (relativePath = '') => {
     const source = path.join(sourceRoot, relativePath);
     const target = path.join(targetRoot, relativePath);
