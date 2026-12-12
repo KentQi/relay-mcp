@@ -10,6 +10,7 @@ import {
   readdir,
   realpath,
   rm,
+  rmdir,
   stat,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -1652,6 +1653,25 @@ const validateWorkspaceRecord = async ({
   return success('valid', { absolute: actual, mode });
 };
 
+const unmanagedResultWorkspaceEntries = async (absolute) => {
+  const workspaceStat = await lstat(absolute);
+  if (workspaceStat.isSymbolicLink() || !workspaceStat.isDirectory()) {
+    return ['.'];
+  }
+  const unexpected = [];
+  for (const entry of await readdir(absolute)) {
+    if (entry !== '.tmp') {
+      unexpected.push(entry);
+      continue;
+    }
+    const tempStat = await lstat(path.join(absolute, entry));
+    if (tempStat.isSymbolicLink() || !tempStat.isDirectory()) {
+      unexpected.push(entry);
+    }
+  }
+  return unexpected.sort();
+};
+
 const validateRegisteredGitInputs = async (root, record) => {
   const refs = new Set(record.inputRefs || []);
   for (const input of record.gitInputs || []) {
@@ -3083,26 +3103,44 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
             'artifact_referenced',
           );
         }
-        const status = await gitRun(
-          workspace.absolute,
-          '-c',
-          'core.quotePath=false',
-          'status',
-          '--porcelain',
-          '-uall',
-          '--ignored=matching',
-        );
-        if (!status.ok) {
-          return restoreActive(
-            status.stderr || status.stdout || 'cannot inspect node worktree status',
-            'worktree_status_unavailable',
+        if (worktree.mode === 'result') {
+          let unexpected;
+          try {
+            unexpected = await unmanagedResultWorkspaceEntries(workspace.absolute);
+          } catch (error) {
+            return restoreActive(
+              error?.message || String(error),
+              'workspace_status_unavailable',
+            );
+          }
+          if (unexpected.length > 0) {
+            return restoreActive(
+              `result workspace contains user-owned or unregistered content (${unexpected.length} entr${unexpected.length === 1 ? 'y' : 'ies'})`,
+              'workspace_not_clean',
+            );
+          }
+        } else {
+          const status = await gitRun(
+            workspace.absolute,
+            '-c',
+            'core.quotePath=false',
+            'status',
+            '--porcelain',
+            '-uall',
+            '--ignored=matching',
           );
-        }
-        if (status.stdout.trim() !== '') {
-          return restoreActive(
-            'worktree has untracked, ignored, or modified local content and was preserved',
-            'worktree_not_clean',
-          );
+          if (!status.ok) {
+            return restoreActive(
+              status.stderr || status.stdout || 'cannot inspect node worktree status',
+              'worktree_status_unavailable',
+            );
+          }
+          if (status.stdout.trim() !== '') {
+            return restoreActive(
+              'worktree has untracked, ignored, or modified local content and was preserved',
+              'worktree_not_clean',
+            );
+          }
         }
         if (worktree.status === 'active') {
           worktree.status = 'releasing';
@@ -3122,13 +3160,42 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
             );
           }
         }
-        const removed = await gitRun(root, 'worktree', 'remove', workspace.absolute);
-        if (!removed.ok) {
-          return failure(
-            'preserved',
-            'worktree_remove_failed',
-            removed.stderr || removed.stdout,
-          );
+        if (worktree.mode === 'result') {
+          let unexpected;
+          try {
+            unexpected = await unmanagedResultWorkspaceEntries(workspace.absolute);
+          } catch (error) {
+            return restoreActive(
+              error?.message || String(error),
+              'workspace_status_unavailable',
+            );
+          }
+          if (unexpected.length > 0) {
+            return restoreActive(
+              `result workspace changed during release and contains ${unexpected.length} unmanaged entr${unexpected.length === 1 ? 'y' : 'ies'}`,
+              'workspace_not_clean',
+            );
+          }
+          const tempRoot = path.join(workspace.absolute, '.tmp');
+          try {
+            await rm(tempRoot, { recursive: true, force: true });
+            await rmdir(workspace.absolute);
+          } catch (error) {
+            await ensureDir(tempRoot).catch(() => {});
+            return restoreActive(
+              error?.message || String(error),
+              'workspace_remove_failed',
+            );
+          }
+        } else {
+          const removed = await gitRun(root, 'worktree', 'remove', workspace.absolute);
+          if (!removed.ok) {
+            return failure(
+              'preserved',
+              'worktree_remove_failed',
+              removed.stderr || removed.stdout,
+            );
+          }
         }
       }
 
