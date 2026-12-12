@@ -500,6 +500,10 @@ test('legacy_rescue_fixture_keeps_windows_paths_as_json_strings', () => {
     );
     const firstRecord = JSON.parse(readFileSync(transcriptPath, 'utf8').split('\n')[0]);
     assert.equal(firstRecord.cwd, windowsRoot);
+    const executionRoot = `${windowsRoot}\\.relay\\worktrees\\T900`;
+    const receipt = { content: [{ text: `- controlRoot: ${windowsRoot}\n${JSON.stringify({ root: executionRoot })}` }] };
+    assert.equal(normalizeLegacyReceipt(receipt, { root: windowsRoot, executionRoot }).text,
+      '- controlRoot: <ROOT>\n{"root":"<EXECUTION_ROOT>"}');
   } finally {
     rmSync(targetRoot, { recursive: true, force: true });
   }
