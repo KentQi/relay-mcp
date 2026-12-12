@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile as execFileCallback, spawn } from 'node:child_process';
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -787,6 +788,29 @@ test('init_rejects_a_symlink_ledger_without_truncating_its_target', async () => 
         && error.code === 'committed_history_corrupt',
     );
     assert.equal(await readFile(external, 'utf8'), original);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('init_refuses_an_empty_ledger_linked_to_another_file', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore, CollabStoreError } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-linked-ledger-init';
+    const runDir = await store.runDir(runId);
+    await mkdir(runDir, { recursive: true, mode: 0o700 });
+    const target = path.join(root, 'unrelated-file');
+    await writeFile(target, '', { mode: 0o600 });
+    await link(target, path.join(runDir, 'ledger.log'));
+
+    await assert.rejects(
+      store.initializeRun(runId, { value: 1 }),
+      (error) => error instanceof CollabStoreError && error.code === 'committed_history_corrupt',
+    );
+    assert.equal(await readFile(target, 'utf8'), '');
+    await assert.rejects(stat(path.join(runDir, 'boundary.json')), { code: 'ENOENT' });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
