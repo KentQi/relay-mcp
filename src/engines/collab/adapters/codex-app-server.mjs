@@ -1077,6 +1077,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
 
   const adapter = {
     adapterId: 'codex',
+    fenceCustody: 'context',
     binary,
     transport: CODEX_APP_SERVER_TRANSPORT,
     getCapability: () => structuredClone(state.currentCapability),

@@ -327,16 +327,18 @@ const preparePortableExecutionFence = async ({
   userId = 'user-1',
   grantVersion = 1,
   tempRoot = null,
+  bareRecord = false,
 }) => {
   const resolvedTempRoot = tempRoot || path.join(root, '.relay-collab-tmp');
   await mkdir(resolvedTempRoot, { recursive: true });
-  const legacyRecord = portableExecutionFence({
+  const liveFence = portableExecutionFence({
     workspaceRoot: root,
     tempRoot: resolvedTempRoot,
     writeScope,
     userId,
     grantVersion,
-  }).toRecord();
+  });
+  const legacyRecord = liveFence.toRecord();
   let managerCalls = 0;
   const runtime = new CollabRuntime({
     worktreeManager: {
@@ -348,7 +350,7 @@ const preparePortableExecutionFence = async ({
           workspace: {
             path: root,
             writeScope,
-            executionFence: legacyRecord,
+            executionFence: bareRecord ? legacyRecord : liveFence,
           },
         };
       },
@@ -374,6 +376,7 @@ const preparePortableExecutionFence = async ({
   });
   return {
     runtime,
+    liveFence,
     legacyRecord,
     prepared,
     managerCalls: () => managerCalls,
@@ -611,7 +614,7 @@ test('factory_fence_rejects_same_path_workspace_or_temp_replacement_or_recreatio
   }
 });
 
-test('runtime_accepts_a_legacy_record_only_from_the_workspace_manager_factory', async () => {
+test('runtime_rejects_a_factory_record_without_executable_proof', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
   try {
     const {
@@ -621,12 +624,13 @@ test('runtime_accepts_a_legacy_record_only_from_the_workspace_manager_factory', 
     } = await preparePortableExecutionFence({
       root,
       runId: 'run-legacy-fence',
+      bareRecord: true,
     });
 
-    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    assert.equal(prepared.ok, false, JSON.stringify(prepared));
+    assert.equal(prepared.code, 'session_fence_mismatch');
     assert.equal(managerCalls(), 1);
-    assert.equal(prepared.executionFence, legacyRecord);
-    assert.equal(typeof prepared.executionFence.wrapInvocation, 'undefined');
+    assert.equal(typeof legacyRecord.wrapInvocation, 'undefined');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -634,8 +638,12 @@ test('runtime_accepts_a_legacy_record_only_from_the_workspace_manager_factory', 
 
 test('runtime_accepts_serialized_and_omitted_adapter_fences_after_context_custody', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
-  const makeAdapter = (adapterId, includeRecord) => ({
+  const makeAdapter = (adapterId, includeRecord, {
+    contextCustody = false,
+    fenceEnforced = false,
+  } = {}) => ({
     adapterId,
+    ...(contextCustody ? { fenceCustody: 'context' } : {}),
     async openSession(context) {
       return {
         adapterId,
@@ -645,6 +653,7 @@ test('runtime_accepts_serialized_and_omitted_adapter_fences_after_context_custod
         ...(includeRecord
           ? { executionFence: structuredClone(includeRecord) }
           : {}),
+        ...(fenceEnforced ? { fenceEnforced: true } : {}),
       };
     },
   });
@@ -660,11 +669,19 @@ test('runtime_accepts_serialized_and_omitted_adapter_fences_after_context_custod
     assert.equal(prepared.ok, true, JSON.stringify(prepared));
 
     const serialized = await runtime.openSession(
-      makeAdapter('codex', structuredClone(prepared.executionFence)),
+      makeAdapter('codex', runtime.executionFenceRecord(prepared.executionFence)),
       context,
     );
     const omitted = await runtime.openSession(
-      makeAdapter('claude-code-permission-host', null),
+      makeAdapter('claude-code-permission-host', null, { contextCustody: true }),
+      context,
+    );
+    const unattested = await runtime.openSession(
+      makeAdapter('unattested-adapter', null),
+      context,
+    );
+    const attested = await runtime.openSession(
+      makeAdapter('attested-adapter', null, { fenceEnforced: true }),
       context,
     );
     let replayCalls = 0;
@@ -681,11 +698,18 @@ test('runtime_accepts_serialized_and_omitted_adapter_fences_after_context_custod
       },
     }, {
       ...context,
-      executionFence: serialized.session.executionFence,
+      executionFence: runtime.executionFenceRecord(serialized.session.executionFence),
     });
 
     assert.equal(serialized.ok, true, JSON.stringify(serialized));
     assert.equal(omitted.ok, true, JSON.stringify(omitted));
+    assert.equal(omitted.fenceObservation.observed, false);
+    assert.equal(omitted.fenceObservation.custody, 'context');
+    assert.equal(unattested.ok, false, JSON.stringify(unattested));
+    assert.equal(unattested.code, 'session_fence_mismatch');
+    assert.equal(attested.ok, true, JSON.stringify(attested));
+    assert.equal(attested.fenceObservation.observed, false);
+    assert.equal(attested.fenceObservation.custody, 'attested');
     assert.equal(replay.ok, false, JSON.stringify(replay));
     assert.equal(replay.code, 'session_fence_mismatch');
     assert.equal(replayCalls, 0);
@@ -920,10 +944,13 @@ test('persisted_official_receipt_without_live_handle_resumes_after_observation_v
       officialRef: 'thread-persisted',
     };
     let resumeCalls = 0;
+    let receivedFence = null;
     const resumed = await runtime.resumeSession({
       adapterId: 'codex',
-      async resumeSession(_session, expected) {
+      fenceCustody: 'context',
+      async resumeSession(session, expected) {
         resumeCalls += 1;
+        receivedFence = session.executionFence;
         assert.equal(expected.writeScope[0], 'src/**');
         return {
           ok: true,
@@ -936,8 +963,11 @@ test('persisted_official_receipt_without_live_handle_resumes_after_observation_v
 
     assert.equal(resumed.ok, true, JSON.stringify(resumed));
     assert.equal(resumeCalls, 1);
-    assert.equal(typeof resumed.session.executionFence?.wrapInvocation, 'undefined');
-    assert.deepEqual(JSON.parse(JSON.stringify(resumed.session)), persistedSession);
+    assert.deepEqual(receivedFence, runtime.executionFenceRecord(prepared.executionFence));
+    assert.equal(typeof receivedFence.wrapInvocation, 'undefined');
+    assert.equal(Object.hasOwn(receivedFence, 'profile'), false);
+    assert.equal(resumed.session.executionFence, context.executionFence);
+    assert.equal(resumed.session.officialRef, persistedSession.officialRef);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

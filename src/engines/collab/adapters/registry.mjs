@@ -726,6 +726,7 @@ export const createCliAdapter = (spec) => {
   };
   const adapter = {
     adapterId,
+    ...(spec.fenceCustody ? { fenceCustody: spec.fenceCustody } : {}),
     binary,
     getCapability: () => (capability ? structuredClone(capability) : null),
     getCapabilityError: () => capabilityError,

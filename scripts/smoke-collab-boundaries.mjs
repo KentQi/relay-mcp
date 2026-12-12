@@ -152,6 +152,16 @@ test('native_execution_backend_observation_is_explicit', async () => {
       assert.equal(observed.fence.backend, 'sandbox-exec');
       assert.equal(Object.hasOwn(observed.fence, 'fixtureOnly'), false);
       assert.equal(isTrustedCollabExecutionFence(observed.fence), true);
+      const linkedWorkspace = path.join(repo.root, 'fence-linked-temp');
+      mkdirSync(linkedWorkspace, { recursive: true });
+      symlinkSync(tmpdir(), path.join(linkedWorkspace, '.tmp'), 'dir');
+      const linked = await createCollabExecutionFence({
+        workspaceRoot: linkedWorkspace,
+        writeScope: ['src/**'],
+        tempRoot: path.join(linkedWorkspace, '.tmp'),
+      });
+      assert.equal(linked.ok, false, JSON.stringify(linked));
+      assert.equal(linked.code, 'invalid_request');
     } else {
       assert.equal(observed.ok, false);
       assert.equal(observed.status, 'capability_unavailable');
