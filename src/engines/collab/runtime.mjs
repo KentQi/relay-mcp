@@ -261,11 +261,11 @@ const nextPermissionRequestsFromEvidence = (receipt, expected) => {
     : [];
   const events = (Array.isArray(receipt?.events) ? receipt.events : [])
     .filter((event) => event?.type === 'permission_request');
-  if (listed.length === 0 || listed.length !== events.length) {
+  if (listed.length === 0) {
     return failure(
       'effect_unknown',
       'effect_unknown',
-      'next permission requests require one-to-one same-turn event evidence',
+      'next permission requests require same-turn event evidence',
     );
   }
   if (
@@ -281,7 +281,6 @@ const nextPermissionRequestsFromEvidence = (receipt, expected) => {
 
   const requests = [];
   const seenIds = new Set();
-  const seenEvents = new Set();
   for (const rawRequest of listed) {
     const request = rawRequest?.officialRequestId ? rawRequest : rawRequest?.data;
     const officialRequestId = request?.officialRequestId;
@@ -324,15 +323,7 @@ const nextPermissionRequestsFromEvidence = (receipt, expected) => {
       );
     }
     seenIds.add(officialRequestId);
-    seenEvents.add(event);
     requests.push({ event, request });
-  }
-  if (seenEvents.size !== events.length) {
-    return failure(
-      'effect_unknown',
-      'effect_unknown',
-      'permission continuation contains unclaimed or duplicate event evidence',
-    );
   }
   return success('validated', { requests });
 };
