@@ -3461,6 +3461,128 @@ const assertSiblingTerminalConflict = async () => {
   }
 };
 
+test('worktree_terminal_with_pending_sibling_fails_closed_before_capture', async () => {
+  const runId = 'run-runtime-worktree-pending-sibling';
+  const expiresAt = Date.now() + 30_000;
+  let responses = 0;
+  let captureCalls = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    mode: 'worktree',
+    task: 'T088',
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-worktree-pending-sibling' },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-worktree-sibling-first',
+          action: { kind: 'file_read', path: 'src/first.txt' },
+          expiresAt,
+        },
+        {
+          type: 'permission.request',
+          request_id: 'official-request-worktree-sibling-second',
+          action: { kind: 'file_read', path: 'src/second.txt' },
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async ({ request }) => {
+      responses += 1;
+      if (request.data.officialRequestId === 'official-request-worktree-sibling-first') {
+        return {
+          ok: true,
+          status: 'permission_required',
+          events: [{
+            type: 'permission.request',
+            request_id: 'official-request-worktree-sibling-third',
+            action: { kind: 'file_read', path: 'src/third.txt' },
+            expiresAt,
+          }],
+        };
+      }
+      return {
+        ok: true,
+        events: [
+          {
+            type: 'result',
+            subtype: 'success',
+            result: JSON.stringify({
+              outcome: 'propose',
+              body: { summary: 'terminal continuation with pending sibling' },
+            }),
+          },
+          { type: 'turn.completed' },
+        ],
+      };
+    },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.scheduler.status(runId);
+    assert.equal(pending.run.blocked.code, 'permission_required', JSON.stringify(pending));
+    const first = Object.values(pending.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-worktree-sibling-first',
+    );
+    const second = Object.values(pending.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-worktree-sibling-second',
+    );
+    assert.ok(first, JSON.stringify(pending.run.pendingApprovals));
+    assert.ok(second, JSON.stringify(pending.run.pendingApprovals));
+
+    const continued = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: first.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-worktree-sibling-first',
+    }, { identity: user });
+    assert.equal(continued.status, 'completed', JSON.stringify(continued));
+    assert.equal(continued.details.permissionRequired, true, JSON.stringify(continued));
+    assert.equal(responses, 1);
+
+    const capture = harness.manager.captureTurnOutput.bind(harness.manager);
+    harness.manager.captureTurnOutput = async (input) => {
+      captureCalls += 1;
+      return capture(input);
+    };
+    const terminal = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: second.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-worktree-sibling-second',
+    }, { identity: user });
+    assert.equal(terminal.status, 'effect_unknown', JSON.stringify(terminal));
+    assert.equal(terminal.code, 'effect_unknown');
+    assert.equal(captureCalls, 0);
+    assert.equal(responses, 2);
+
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'effect_unknown');
+    assert.equal(after.run.nodes[0].status, 'effect_unknown');
+    assert.equal(after.run.blocked.code, 'effect_unknown');
+    assert.equal(after.run.pendingApprovals[first.approvalId].status, 'consumed');
+    assert.equal(after.run.pendingApprovals[second.approvalId].status, 'consumed');
+    const third = Object.values(after.run.pendingApprovals || {}).find(
+      (approval) => approval.officialRequestId === 'official-request-worktree-sibling-third',
+    );
+    assert.ok(third, JSON.stringify(after.run.pendingApprovals));
+    assert.equal(third.status, 'effect_unknown');
+    assert.equal(after.run.approvals[second.approvalId].conflictingApprovalIds.length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 const assertConcurrentIdenticalPermissionReplay = async () => {
   const runId = 'run-runtime-permission-concurrent-replay';
   const expiresAt = Date.now() + 30_000;

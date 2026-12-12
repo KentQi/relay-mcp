@@ -2239,28 +2239,6 @@ export class CollabScheduler {
           };
         }
         const turn = run.turns.find((item) => item.turnId === intent.turnId) || null;
-        const node = turn ? nodeOf(run, turn.nodeId) : null;
-        const currentPending = run.pendingApprovals?.[normalized.approvalId] || null;
-        const pendingSiblings = turn
-          ? pendingApprovalsForTurn(run, turn.turnId).filter(
-              (approval) => approval.approvalId !== normalized.approvalId,
-            )
-          : [];
-        if (turn && node && currentPending && pendingSiblings.length > 0) {
-          return siblingContinuationConflict({
-            state,
-            run,
-            scheduler,
-            turn,
-            node,
-            currentPending,
-            intent,
-            normalized,
-            authorized,
-            siblings: pendingSiblings,
-            now: this.now,
-          });
-        }
         const result = turn
           ? run.results.find((item) => item.resultId === turn.resultId) || null
           : null;
@@ -2326,7 +2304,7 @@ export class CollabScheduler {
       authorizationDigest,
       idempotencyKey,
     });
-    if (!finalized.ok) return finalized.receipt;
+    if (!finalized.ok) return finalized.receipt || finalized;
     const recovered = await this.store.recover(runId);
     const run = recovered.state.run;
     const turn = run.turns.find((item) => item.turnId === finalized.turnId);
