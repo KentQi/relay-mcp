@@ -129,8 +129,14 @@ export const capabilityStatusesForPlatform = (inventory, {
     const platformSupported = capability.platforms.includes(platform);
     const executableSupported = !capability.executable
       || executableExists(capability.executable);
+    const reasonCode = !platformSupported
+      ? 'unsupported_platform'
+      : !executableSupported
+        ? 'missing_executable'
+        : null;
     return [name, {
       status: platformSupported && executableSupported ? 'ready' : 'blocked',
+      reasonCode,
       reason: !platformSupported
         ? `unsupported platform ${platform}`
         : !executableSupported

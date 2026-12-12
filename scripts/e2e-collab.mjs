@@ -763,7 +763,10 @@ const validateOfflineGateEvidence = async (value, {
   }
   const expectedCapabilities = capabilityStatusesForPlatform(CASE_INVENTORY);
   for (const [name, capability] of Object.entries(expectedCapabilities)) {
-    if (value?.capabilities?.[name]?.status !== capability.status) {
+    if (
+      value?.capabilities?.[name]?.status !== capability.status
+      || value?.capabilities?.[name]?.reasonCode !== capability.reasonCode
+    ) {
       fail(
         'offline_gate_capability_policy_invalid',
         `capability policy does not match this host: ${name}`,
@@ -5774,6 +5777,26 @@ const selfTest = async () => {
     }, ...boundEvidence.suites.slice(1)],
   }, bindingContext);
   assert.equal(caseMismatch.code, 'offline_gate_case_set_invalid');
+  const capabilityReasonMismatch = await validateOfflineGateEvidence({
+    ...boundEvidence,
+    capabilities: Object.fromEntries(
+      Object.entries(boundEvidence.capabilities).map(([name, capability], index) => [
+        name,
+        index === 0
+          ? {
+            ...capability,
+            reasonCode: capability.status === 'ready'
+              ? 'missing_executable'
+              : 'unsupported_platform',
+          }
+          : capability,
+      ]),
+    ),
+  }, bindingContext);
+  assert.equal(
+    capabilityReasonMismatch.code,
+    'offline_gate_capability_policy_invalid',
+  );
   const containmentEvidence = await buildOfflineGateFixtureForSelfTest(
     bindingNonce,
     { containmentEligible: false },
@@ -6314,6 +6337,10 @@ const selfTest = async () => {
       caseMismatch: {
         status: caseMismatch.status,
         code: caseMismatch.code,
+      },
+      capabilityReasonMismatch: {
+        status: capabilityReasonMismatch.status,
+        code: capabilityReasonMismatch.code,
       },
       containmentUnavailable: {
         status: containmentUnavailable.status,

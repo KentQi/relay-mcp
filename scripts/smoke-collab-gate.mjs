@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { capabilityStatusesForPlatform } from './collab-gate-evidence.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const GATE = path.join(ROOT, 'scripts', 'smoke-collab.mjs');
@@ -49,7 +50,19 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   const plan = JSON.parse(result.stdout);
   assert.equal(plan.caseInventory.contract, 'relay-collab-case-inventory-v1');
   assert.equal(plan.caseInventory.suiteCount, 15);
-  assert.equal(plan.caseInventory.caseCount, 332);
+  assert.equal(plan.caseInventory.caseCount, 340);
+  assert.equal(
+    plan.requiredSuites.find((suite) => suite.label === 'P1 contract').cases,
+    29,
+  );
+  assert.equal(
+    plan.requiredSuites.find((suite) => suite.label === 'P2 coordinator').cases,
+    38,
+  );
+  assert.equal(
+    plan.requiredSuites.find((suite) => suite.label === 'P7 aggregator').cases,
+    14,
+  );
   assert.match(plan.caseInventory.manifestDigest, /^[a-f0-9]{64}$/);
   assert.equal(
     plan.caseInventory.capabilities['macos-sandbox'].positiveCases.length,
@@ -58,6 +71,33 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   assert.ok(
     plan.caseInventory.capabilities['macos-sandbox'].negativeCases.length > 0,
   );
+});
+
+test('gate_distinguishes_capability_unavailable_reasons', () => {
+  const inventory = {
+    capabilities: {
+      fixture: {
+        platforms: ['darwin'],
+        executable: '/missing/fixture',
+        positiveCases: ['positive'],
+        negativeCases: ['negative'],
+      },
+    },
+  };
+  const unsupported = capabilityStatusesForPlatform(inventory, {
+    platform: 'linux',
+    executableExists: () => true,
+  }).fixture;
+  const missingExecutable = capabilityStatusesForPlatform(inventory, {
+    platform: 'darwin',
+    executableExists: () => false,
+  }).fixture;
+
+  assert.equal(unsupported.status, 'blocked');
+  assert.equal(unsupported.reasonCode, 'unsupported_platform');
+  assert.equal(missingExecutable.status, 'blocked');
+  assert.equal(missingExecutable.reasonCode, 'missing_executable');
+  assert.notEqual(unsupported.reasonCode, missingExecutable.reasonCode);
 });
 
 test('gate_help_is_inert', () => {
@@ -141,6 +181,10 @@ test('real_entry_refuses_mismatched_source_and_evidence', () => {
   const summary = JSON.parse(result.stdout);
   assert.equal(summary.offlineGateControls.sourceMismatch.code, 'offline_gate_source_invalid');
   assert.equal(summary.offlineGateControls.caseMismatch.code, 'offline_gate_case_set_invalid');
+  assert.equal(
+    summary.offlineGateControls.capabilityReasonMismatch.code,
+    'offline_gate_capability_policy_invalid',
+  );
   assert.equal(
     summary.offlineGateControls.containmentUnavailable.code,
     'offline_gate_containment_unverified',

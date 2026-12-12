@@ -7,6 +7,7 @@
       "label": "P1 contract",
       "cases": [
         "legacy_15_tools_unchanged_and_total_16",
+        "legacy_rescue_fixture_keeps_windows_paths_as_json_strings",
         "legacy_representative_receipts_match_c7db361_baseline",
         "all_collab_actions_have_one_normalized_shape",
         "send_preserves_message_body_bytes",
@@ -45,7 +46,9 @@
         "rejects_truncated_committed_history_and_ignores_only_uncommitted_tail",
         "initialize_refuses_missing_or_empty_committed_ledgers",
         "initialize_fails_closed_when_committed_ledger_read_fails_after_stat",
+        "init_recovers_nonempty_ledger_without_boundary",
         "recovers_an_empty_stale_store_lock_after_a_process_interruption",
+        "two_processes_cannot_both_acquire_stale_lock",
         "managed_binding_guards_legacy_writers_even_when_coordinator_is_offline",
         "coordinator_persists_accepted_commands_before_disconnect_and_control_plane_stays_responsive",
         "production_endpoint_rejects_unscoped_raw_status_and_cancel",
@@ -71,7 +74,11 @@
         "absolute_entry_writer_from_external_cwd_blocks_without_cross_repo_false_positive",
         "absolute_entry_writer_with_spaced_control_root_blocks_from_external_cwd",
         "concurrent_public_reports_accept_the_active_turn_once",
-        "missing_binding_ledger_fails_closed_once_collaboration_store_exists"
+        "missing_binding_ledger_fails_closed_once_collaboration_store_exists",
+        "empty_collab_directory_keeps_legacy_writer_usable",
+        "legacy_writer_guard_version_has_trusted_producer",
+        "cancel_without_finalize_releases_only_own_binding",
+        "different_task_can_claim_during_active_run"
       ]
     },
     {
@@ -274,6 +281,7 @@
       "cases": [
         "gate_plan_is_inert_and_lists_the_strict_required_suites",
         "gate_plan_binds_static_case_inventory_and_platform_policy",
+        "gate_distinguishes_capability_unavailable_reasons",
         "gate_help_is_inert",
         "gate_real_plan_accepts_explicit_profile_input_without_reading_it",
         "gate_real_without_profiles_fails_before_starting_suites",
