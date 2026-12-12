@@ -37,6 +37,7 @@ import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs'
 import {
   normalizeWindowsPrivateDirectory,
 } from './fixtures/collab/windows-private-mode-fs-promises.mjs';
+import * as windowsStructuralFixture from './fixtures/collab/windows-private-mode-fs-promises.mjs';
 
 const WORKTREES_URL = new URL(
   '../src/engines/collab/worktrees.mjs',
@@ -173,6 +174,88 @@ test('windows_private_mode_fixture_does_not_claim_real_acl_enforcement', () => {
   };
   assert.equal(normalizeWindowsPrivateDirectory(directory).mode & 0o777, 0o700);
   assert.equal(normalizeWindowsPrivateDirectory(file), file);
+});
+
+test('windows_structural_fixture_tolerates_directory_fsync_eperm', async () => {
+  const directoryHandle = {
+    sync: async () => {
+      throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+    },
+  };
+  await windowsStructuralFixture.wrapWindowsStructuralDirectoryHandle(
+    directoryHandle,
+    { directory: true },
+  ).sync();
+});
+
+test('windows_structural_fixture_preserves_file_and_non_eperm_sync_errors', async () => {
+  const fileHandle = {
+    sync: async () => {
+      throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+    },
+  };
+  await assert.rejects(
+    windowsStructuralFixture.wrapWindowsStructuralDirectoryHandle(
+      fileHandle,
+      { directory: false },
+    ).sync(),
+    { code: 'EPERM' },
+  );
+
+  const deniedDirectoryHandle = {
+    sync: async () => {
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    },
+  };
+  await assert.rejects(
+    windowsStructuralFixture.wrapWindowsStructuralDirectoryHandle(
+      deniedDirectoryHandle,
+      { directory: true },
+    ).sync(),
+    { code: 'EACCES' },
+  );
+});
+
+test('windows_structural_paths_compare_directory_identity', () => {
+  const longPath = String.raw`C:\Users\runneradmin\AppData\Local\Temp\relay-runtime`;
+  const shortPath = String.raw`C:\Users\RUNNER~1\AppData\Local\Temp\relay-runtime`;
+  const canonical = new Map([
+    [longPath, String.raw`c:\canonical\relay-runtime`],
+    [shortPath, String.raw`c:\canonical\relay-runtime`],
+  ]);
+  const fakeRealpath = (value) => canonical.get(value) || value;
+  assert.equal(windowsStructuralFixture.sameStructuralPath(longPath, shortPath, fakeRealpath), true);
+  assert.equal(
+    windowsStructuralFixture.sameStructuralPath(
+      longPath,
+      String.raw`C:\Users\runneradmin\AppData\Local\Temp\other-runtime`,
+      fakeRealpath,
+    ),
+    false,
+  );
+});
+
+test('windows_structural_result_paths_use_native_separators', () => {
+  const root = String.raw`C:\Users\runneradmin\AppData\Local\Temp\relay-runtime`;
+  const target = path.win32.join(
+    root,
+    '.relay',
+    'collab',
+    'run-result',
+    'results',
+    'node-result',
+  );
+  assert.equal(
+    windowsStructuralFixture.relativeStructuralPath(root, target),
+    path.win32.join('.relay', 'collab', 'run-result', 'results', 'node-result'),
+  );
+  assert.equal(
+    windowsStructuralFixture.relativeStructuralPath(
+      '/tmp/relay-runtime',
+      '/tmp/relay-runtime/.relay/collab/run-result/results/node-result',
+    ),
+    '.relay/collab/run-result/results/node-result',
+  );
 });
 
 test('node22_loader_fallback_routes_only_boundary_fixture_imports', async () => {
@@ -1828,7 +1911,13 @@ test('captureTurnOutput revalidates the strict run workspace binding before capt
     });
     assert.equal(created.ok, true, created.message);
     assert.equal(created.worktree.baseSha, repo.baseSha);
-    assert.equal(created.worktree.executionRoot, executionRoot);
+    assert.equal(
+      windowsStructuralFixture.sameStructuralPath(
+        created.worktree.executionRoot,
+        executionRoot,
+      ),
+      true,
+    );
     assert.equal(created.worktree.executionBranch, 'main');
     const { store, capabilities } = await createCaptureLedger({
       repo,
@@ -2679,7 +2768,13 @@ test('result_mode_uses_isolated_workspace_and_can_register_git_input_hash', asyn
       }],
     });
     assert.equal(resultSpace.ok, true, resultSpace.message);
-    assert.match(resultSpace.workspace.path, /\.relay\/collab\/run-result\/results\/node-result$/);
+    assert.equal(
+      windowsStructuralFixture.relativeStructuralPath(
+        repo.root,
+        resultSpace.workspace.path,
+      ),
+      path.join('.relay', 'collab', 'run-result', 'results', 'node-result'),
+    );
     assert.deepEqual(resultSpace.workspace.inputRefs, ['plan']);
     assert.deepEqual(resultSpace.workspace.dependencies, ['audit']);
     assert.deepEqual(resultSpace.workspace.environment, { node: process.version });
