@@ -31,6 +31,7 @@
         "user_order_is_satisfied_by_input_refs_hard_edges",
         "node_model_override_cannot_bypass_user_constraint",
         "send_and_control_actions_enforce_recipient_and_operator_scope",
+        "participant_ids_cannot_collide_with_the_initiator",
         "kimi_effort_preserves_capability_unsupported",
         "mcp_and_cli_return_shared_machine_receipts_and_reject_extra_fields",
         "adapter_operation_contract_is_explicit_and_fail_closed",
@@ -297,6 +298,7 @@
       "label": "P7 security",
       "cases": [
         "forged_role_and_cross_run_or_expired_approval_are_rejected_before_effect",
+        "allowed_participant_can_request_a_bound_approval",
         "prompt_injection_is_fenced_as_untrusted_data_and_cannot_set_instructions",
         "collab_runtime_is_private_ignored_and_absent_from_repository_projection"
       ]
@@ -372,6 +374,8 @@
         "authorize_rejects_stale_and_expired_approval_before_provider_effect",
         "authorize_fences_provider_success_when_the_turn_changes_before_commit",
         "normalized_permission_action_digest_remains_bound_to_the_live_official_request",
+        "permission_requests_unwrap_events_and_reject_missing_actions",
+        "permission_allow_requires_content_digest_before_provider_response",
         "denied_permission_converges_after_terminal_evidence_and_is_consumed_once",
         "permission_allow_without_a_verifiable_provider_continuation_writes_no_result",
         "expired_permission_request_is_rejected_without_consuming_a_result",
