@@ -665,17 +665,29 @@ const validateWriterRecord = (record) => (
 );
 
 const readRootIdentity = async (root) => {
-  const info = await lstat(root, { bigint: true });
-  return {
-    version: 1,
-    dev: info.dev.toString(),
-    ino: info.ino.toString(),
-    birthtimeNs: info.birthtimeNs.toString(),
-  };
+  try {
+    const info = await lstat(root, { bigint: true });
+    if (
+      typeof info.dev !== 'bigint'
+      || typeof info.ino !== 'bigint'
+      || typeof info.birthtimeNs !== 'bigint'
+    ) {
+      return null;
+    }
+    return {
+      version: 1,
+      dev: info.dev.toString(),
+      ino: info.ino.toString(),
+      birthtimeNs: info.birthtimeNs.toString(),
+    };
+  } catch {
+    return null;
+  }
 };
 
 const rootIdentityMatches = (recorded, current) => (
   recorded
+  && current
   && typeof recorded === 'object'
   && !Array.isArray(recorded)
   && recorded.version === 1
@@ -687,9 +699,10 @@ const rootIdentityMatches = (recorded, current) => (
   && recorded.birthtimeNs === current.birthtimeNs
 );
 
-const classifyDurableRunState = ({
+const classifyDurableRunState = async ({
   state,
   runId,
+  root,
   currentRootIdentity,
 }) => {
   if (!state || typeof state !== 'object' || Array.isArray(state)) {
@@ -770,6 +783,23 @@ const classifyDurableRunState = ({
       authority: 'ambiguous',
       reason: 'committed run root identity does not match the guarded root',
     };
+  }
+  if (run.rootIdentity == null && run.controlRoot !== root) {
+    let storedRootState;
+    try {
+      await lstat(run.controlRoot);
+      storedRootState = 'present';
+    } catch (error) {
+      storedRootState = error?.code === 'ENOENT' ? 'missing' : 'unknown';
+    }
+    if (storedRootState !== 'missing') {
+      return {
+        authority: 'ambiguous',
+        reason: storedRootState === 'present'
+          ? 'identity-less run controlRoot differs and still exists'
+          : 'identity-less run controlRoot absence could not be verified',
+      };
+    }
   }
   if (!['result', 'worktree'].includes(run.mode)) {
     return {
@@ -1107,9 +1137,10 @@ const findDurableRunEvidence = async (root) => {
           });
       evidence.push({
         runId: entry.name,
-        ...classifyDurableRunState({
+        ...await classifyDurableRunState({
           state: recovered.state,
           runId: entry.name,
+          root,
           currentRootIdentity,
         }),
         ...(recovered.initializationOffset
@@ -2056,7 +2087,7 @@ export class CollabStore {
       persistedState?.run
       && typeof persistedState.run === 'object'
       && !Array.isArray(persistedState.run)
-      && persistedState.run.rootIdentity == null
+      && !Object.hasOwn(persistedState.run, 'rootIdentity')
     ) {
       persistedState.run.rootIdentity = await readRootIdentity(root);
     }
