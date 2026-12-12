@@ -13,7 +13,6 @@ import {
   stat,
   truncate,
   unlink,
-  utimes,
 } from 'node:fs/promises';
 import path from 'node:path';
 import { DEFAULT_LEGACY_WRITER_GUARD_VERSION, readManifestConfig } from '../../config.mjs';
@@ -42,7 +41,6 @@ const PRIVATE_FILE_MODE = 0o600;
 const MAX_REPLAY_BYTES = 64 * 1024 * 1024;
 const MAX_REPLAY_RECORDS = 100_000;
 const RUN_LOCK_STALE_MS = 120_000;
-const RUN_LOCK_HEARTBEAT_MS = 30_000;
 const RUN_RECLAIMER_VERSION = 1;
 const SAFE_OPEN_FLAGS = process.platform === 'win32'
   ? 0
@@ -434,58 +432,23 @@ const runLockOwnerState = (pid) => {
   }
 };
 
-const isStaleRunOwner = (identity) => {
-  const ownerPid = parseRunLockRecord(identity)?.pid;
-  const ownerState = runLockOwnerState(ownerPid);
-  if (ownerState === 'invalid') {
-    return Date.now() - identity.mtimeMs >= RUN_LOCK_STALE_MS;
-  }
-  return ownerState === 'dead'
-    || (ownerState === 'alive' && Date.now() - identity.mtimeMs >= RUN_LOCK_STALE_MS);
-};
-
-const interruptedReclaimer = (identity) => {
-  const record = parseRunLockRecord(identity);
-  const ownerState = runLockOwnerState(record?.pid);
-  if (ownerState === 'dead' || Date.now() - identity.mtimeMs >= RUN_LOCK_STALE_MS) {
-    return {
-      ownerPid: ownerState === 'invalid' ? null : record.pid,
-      acquiredAt: typeof record?.acquiredAt === 'string' ? record.acquiredAt : null,
-    };
-  }
-  return null;
-};
+const isAgedUnverifiableLock = (identity, ownerState) => (
+  ownerState === 'invalid' && Date.now() - identity.mtimeMs >= RUN_LOCK_STALE_MS
+);
 
 const assertReclaimerProgress = (identity, runId, reclaimPath) => {
-  if (!identity) return false;
-  const interrupted = interruptedReclaimer(identity);
-  if (interrupted) {
+  const record = parseRunLockRecord(identity);
+  const ownerState = runLockOwnerState(record?.pid);
+  if (ownerState === 'dead' || isAgedUnverifiableLock(identity, ownerState)) {
     fail(
       'run_recovery_incomplete',
       `collaboration run ${runId} has an interrupted stale-lock recovery; verify the run before removing ${reclaimPath}`,
-      interrupted,
+      {
+        ownerPid: ownerState === 'invalid' ? null : record.pid,
+        acquiredAt: typeof record?.acquiredAt === 'string' ? record.acquiredAt : null,
+      },
     );
   }
-  return true;
-};
-
-const quarantineInterruptedReclaimer = async (reclaimPath, expected) => {
-  const current = await readRunLockIdentity(reclaimPath);
-  if (
-    !sameRunLockIdentity(expected, current)
-    || !interruptedReclaimer(current)
-  ) {
-    return false;
-  }
-  const quarantine = `${reclaimPath}.${process.pid}.${randomUUID()}.orphan`;
-  try {
-    await rename(reclaimPath, quarantine);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return false;
-    throw error;
-  }
-  await unlink(quarantine).catch(() => {});
-  return true;
 };
 
 const acquireStaleReclaimer = async (reclaimPath, runId) => {
@@ -527,15 +490,13 @@ const withRunLock = async (root, runId, callback) => {
   let ownedToken = null;
   let reclaimPending = false;
   for (let attempt = 0; attempt < 100 && !acquired; attempt += 1) {
-    // The exclusive reclaimer serializes the stale-owner recheck and unlink.
-    // Leftovers are never aged out because interruption cannot prove the handoff finished.
+    // The exclusive reclaimer serializes the dead-owner recheck and unlink.
+    // Preserve interrupted handoffs because renaming a marker by path cannot
+    // ensure the checked marker is still current.
     const observedReclaim = await readRunLockIdentity(reclaimPath);
     if (observedReclaim) {
-      if (interruptedReclaimer(observedReclaim)) {
-        await quarantineInterruptedReclaimer(reclaimPath, observedReclaim);
-        continue;
-      }
-      reclaimPending = assertReclaimerProgress(observedReclaim, runId, reclaimPath);
+      assertReclaimerProgress(observedReclaim, runId, reclaimPath);
+      reclaimPending = true;
       await new Promise((resolve) => setTimeout(resolve, 10 + attempt));
       continue;
     }
@@ -563,14 +524,17 @@ const withRunLock = async (root, runId, callback) => {
       continue;
     }
 
-    if (isStaleRunOwner(observed)) {
+    const ownerState = runLockOwnerState(parseRunLockRecord(observed)?.pid);
+    if (isAgedUnverifiableLock(observed, ownerState)) {
+      fail(
+        'run_recovery_incomplete',
+        `collaboration run ${runId} has an unverifiable owner; verify the run before removing ${lockPath}`,
+      );
+    }
+    if (ownerState === 'dead') {
       const reclaimToken = await acquireStaleReclaimer(reclaimPath, runId);
       if (!reclaimToken) {
-        const pendingReclaim = await readRunLockIdentity(reclaimPath);
-        reclaimPending = Boolean(pendingReclaim);
-        if (pendingReclaim && !interruptedReclaimer(pendingReclaim)) {
-          assertReclaimerProgress(pendingReclaim, runId, reclaimPath);
-        }
+        reclaimPending = true;
         continue;
       }
       let reclaimed = false;
@@ -603,21 +567,10 @@ const withRunLock = async (root, runId, callback) => {
     }
     fail('run_busy', `collaboration run ${runId} is busy`);
   }
-  const heartbeat = setInterval(() => {
-    void (async () => {
-      const current = await readRunLockIdentity(lockPath).catch(() => null);
-      if (parseRunLockRecord(current)?.token !== ownedToken) return;
-      const now = new Date();
-      await utimes(lockPath, now, now).catch(() => {});
-    })();
-  }, RUN_LOCK_HEARTBEAT_MS);
-  heartbeat.unref();
   try {
     return await callback();
   } finally {
-    clearInterval(heartbeat);
-    // Release only the lock this process still owns; a reclaimed lock that was
-    // already replaced by a new holder must survive.
+    // Release only the owner record managed by this callback.
     try {
       const current = await readRunLockIdentity(lockPath);
       const currentToken = parseRunLockRecord(current)?.token ?? null;
