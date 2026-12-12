@@ -4485,7 +4485,7 @@ test('empty_collab_directory_and_verified_result_runs_keep_legacy_writer_usable'
 });
 
 test('legacy_writer_guard_version_has_trusted_producer', async () => {
-  const root = await makeRoot();
+  const root = await makeRoot('rel-LtD2r8-');
   const initializedRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-init-config-'));
   let writer = null;
   try {
@@ -4538,7 +4538,9 @@ test('legacy_writer_guard_version_has_trusted_producer', async () => {
 
     const doctor = await dispatch('relay_doctor', { root });
     const doctorText = doctor.content?.[0]?.text || '';
-    const d2Line = doctorText.split('\n').find((line) => line.includes('D2'));
+    const manifestRows = doctorText.split('\n').filter((line) => /^\| D2 /.test(line));
+    assert.equal(manifestRows.length, 1, doctorText);
+    const [d2Line] = manifestRows;
     assert.match(d2Line || '', /OK/);
     assert.match(d2Line || '', /writers\.json|活进程/);
     assert.doesNotMatch(doctorText, /manifest.*未知键|未知键:collab/);
