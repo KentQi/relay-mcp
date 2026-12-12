@@ -10,6 +10,11 @@ const SYNTHETIC_FENCE_URL = new URL(
   './synthetic-execution-fence.mjs',
   import.meta.url,
 ).href;
+export const syntheticExecutionFenceWorktreesUrl = new URL(WORKTREES_URL);
+syntheticExecutionFenceWorktreesUrl.searchParams.set(
+  'execution-fence',
+  'synthetic',
+);
 const STORE_URL = new URL(
   '../../../src/engines/collab/store.mjs',
   import.meta.url,
@@ -20,7 +25,10 @@ const WINDOWS_PRIVATE_MODE_FS_URL = new URL(
 ).href;
 
 const redirect = (resolved, context) => {
-  if (context.parentURL === WORKTREES_URL && resolved.url === EXECUTION_FENCE_URL) {
+  if (
+    [WORKTREES_URL, syntheticExecutionFenceWorktreesUrl.href].includes(context.parentURL)
+    && resolved.url === EXECUTION_FENCE_URL
+  ) {
     return { ...resolved, url: SYNTHETIC_FENCE_URL, shortCircuit: true };
   }
   if (
