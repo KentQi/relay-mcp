@@ -44,13 +44,10 @@ const MAX_REPLAY_RECORDS = 100_000;
 const RUN_LOCK_STALE_MS = 120_000;
 const RUN_LOCK_HEARTBEAT_MS = 30_000;
 const RUN_RECLAIMER_VERSION = 1;
-const RUN_LOCK_READ_FLAGS = process.platform === 'win32'
-  ? fsConstants.O_RDONLY
-  : (
-      fsConstants.O_RDONLY
-      | (fsConstants.O_NONBLOCK ?? 0)
-      | (fsConstants.O_NOFOLLOW ?? 0)
-    );
+const SAFE_OPEN_FLAGS = process.platform === 'win32'
+  ? 0
+  : (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+const RUN_LOCK_READ_FLAGS = fsConstants.O_RDONLY | SAFE_OPEN_FLAGS;
 
 const clone = (value) => structuredClone(value);
 
@@ -1606,8 +1603,8 @@ export class CollabStore {
           fail('committed_history_corrupt', `cannot inspect collaboration ledger: ${error?.message || String(error)}`);
         }
       }
-      if (ledgerInfo && (ledgerInfo.isSymbolicLink() || !ledgerInfo.isFile())) {
-        fail('committed_history_corrupt', 'collaboration ledger must be a regular, non-symlink file');
+      if (ledgerInfo && (!ledgerInfo.isFile() || ledgerInfo.nlink !== 1)) {
+        fail('committed_history_corrupt', 'collaboration ledger must be a regular file with exactly one link');
       }
       const boundaryExists = await lstat(boundary).then(
         () => true,
@@ -1700,14 +1697,31 @@ export class CollabStore {
       };
       record.digest = recordDigest(record);
       const payload = `${JSON.stringify(record)}\n`;
-      const handle = await open(ledger, 'w', PRIVATE_FILE_MODE);
+      const handle = await open(
+        ledger,
+        ledgerInfo ? fsConstants.O_WRONLY | SAFE_OPEN_FLAGS : 'wx',
+        PRIVATE_FILE_MODE,
+      );
       try {
+        const opened = await handle.stat();
+        const current = await lstat(ledger);
+        if (
+          !current.isFile()
+          || !opened.isFile()
+          || opened.nlink !== 1
+          || opened.size !== 0
+          || opened.dev !== current.dev
+          || opened.ino !== current.ino
+          || (ledgerInfo && (opened.dev !== ledgerInfo.dev || opened.ino !== ledgerInfo.ino))
+        ) {
+          fail('committed_history_corrupt', 'collaboration ledger changed during initialization');
+        }
+        await handle.chmod(PRIVATE_FILE_MODE);
         await handle.writeFile(payload, 'utf8');
         await handle.sync();
       } finally {
         await handle.close();
       }
-      await chmod(ledger, PRIVATE_FILE_MODE);
       await syncDirectory(dir);
       await writeBoundary(boundary, makeBoundary({
         runId: id,
