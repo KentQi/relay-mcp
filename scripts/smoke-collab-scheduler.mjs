@@ -2179,6 +2179,43 @@ const seedActiveCancelTurns = async (fixture, targets) => {
   });
 };
 
+test('run_cancel_treats_explicit_no_live_adapter_session_as_isolation', async () => {
+  let cancelCalls = 0;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.cancelTurn = async () => {
+    cancelCalls += 1;
+    return {
+      ok: false,
+      status: 'invalid_request',
+      code: 'unknown_turn',
+      message: 'turn is not bound to an open adapter session',
+    };
+  };
+  const fixture = await setupRun({
+    runId: 'run-cancel-no-live-adapter-session',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await seedActiveCancelTurns(fixture, [
+      { turnId: 'turn-n1', nodeId: 'n1', participantId: 'a' },
+    ]);
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-no-live-adapter-session',
+    });
+    assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    assert.equal(snapshot.run.status, 'cancelled');
+    assert.equal(snapshot.run.turns[0].status, 'cancelled');
+    assert.equal(snapshot.run.turns[0].terminationEvidence.status, 'isolated');
+    assert.equal(cancelCalls, 1);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 
 // --- t088-cancel-runloop regressions ---
 const fallbackLimits = (fallback) => {

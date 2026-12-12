@@ -301,6 +301,19 @@ const cancellationRequested = (state, turn = null, node = null) => (
   || node?.status === 'cancelling'
 );
 
+const noLiveSessionCancellation = (cancellation) => {
+  const evidence = cancellation?.evidence;
+  const code = evidence?.code;
+  const message = cancellation?.message || evidence?.message || '';
+  return (
+    code === 'unknown_turn'
+    && /turn is not bound to an? (?:open adapter|managed(?: Claude)?) session/i.test(message)
+  ) || (
+    code === 'effect_unknown'
+    && /turn has no live ACP prompt evidence for cancellation/i.test(message)
+  );
+};
+
 const siblingContinuationConflict = ({
   state,
   run,
@@ -3034,6 +3047,17 @@ export class CollabScheduler {
         cancellation = {
           status: ['terminated', 'isolated'].includes(error?.status) ? error.status : 'unknown',
           message: error?.message || String(error),
+          evidence: error?.evidence || null,
+          callRef: error?.callRef || turn.callRef || null,
+        };
+      }
+      if (noLiveSessionCancellation(cancellation)) {
+        cancellation = {
+          status: 'isolated',
+          callRef: cancellation.callRef || turn.callRef || null,
+          message: cancellation.message,
+          evidence: clone(cancellation.evidence),
+          isolationEvidence: clone(cancellation.evidence),
         };
       }
       evidence.push({ turnId: turn.turnId, cancellation });

@@ -147,7 +147,8 @@
         "orphan_reconcile_cannot_downgrade_a_staged_cancellation_before_resume",
         "normal_resume_without_cancellation_still_dispatches_a_turn",
         "run_loop_reports_waiting_after_another_node_was_cancelled",
-        "late_unknown_cancel_replays_the_retry_that_already_committed"
+        "late_unknown_cancel_replays_the_retry_that_already_committed",
+        "run_cancel_treats_explicit_no_live_adapter_session_as_isolation"
       ]
     },
     {
