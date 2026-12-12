@@ -37,6 +37,9 @@ export const ADAPTER_OPERATIONS = Object.freeze([
   'closeSession',
 ]);
 
+// probeTurn is optional. Existing CLI adapters need not implement it.
+export const OBSERVABLE_ADAPTER_OPERATIONS = Object.freeze([...ADAPTER_OPERATIONS, 'probeTurn']);
+
 export const REQUIRED_CAPABILITY_OPERATIONS = Object.freeze([
   'probe',
   'openSession',
@@ -1567,7 +1570,7 @@ export const normalizeAdapterCapability = (value) => {
   if (!readOperations.ok) {
     return { ok: false, receipt: rejectedReceipt(null, readOperations) };
   }
-  const unsupported = readOperations.value.find((operation) => !ADAPTER_OPERATIONS.includes(operation));
+  const unsupported = readOperations.value.find((operation) => !OBSERVABLE_ADAPTER_OPERATIONS.includes(operation));
   if (unsupported) {
     const error = failure(
       COLLAB_ERROR_CODES.INVALID_REQUEST,

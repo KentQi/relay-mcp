@@ -3,8 +3,9 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { createTurnObservations } from './turn-observations.mjs';
 import {
-  ADAPTER_OPERATIONS,
+  OBSERVABLE_ADAPTER_OPERATIONS,
   collabConstraintsDigest,
   normalizeAdapterCapability,
 } from '../contract.mjs';
@@ -538,7 +539,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     verified,
     evidenceRef: profile.evidenceRef,
     transport: 'permission-host-stream-json',
-    operations: [...ADAPTER_OPERATIONS],
+    operations: [...OBSERVABLE_ADAPTER_OPERATIONS],
     models: [...profile.models],
     supportsEffort: profile.supportsEffort === true,
     ...(profile.supportsEffort === true ? { efforts: [...profile.efforts] } : {}),
@@ -549,6 +550,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
   }
   let currentCapability = initialCapability.capability;
 
+  const observations = createTurnObservations();
   const sessions = new Map();
   const pendingPermissions = new Map();
   const turnRuntime = new Map();
@@ -748,6 +750,9 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       turn.mcpClosed = true;
       if (turn.continuationRequestId) {
         turn.continuationTermination = clone(turn.processDone);
+      }
+      if (turn.processDone?.exited === true) {
+        observations.finish(turn, turn.status, { exited: true });
       }
       turn.finished = true;
       session.activeTurn = null;
@@ -1397,6 +1402,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           allowedTools: [...profile.allowedTools],
         },
       };
+      observations.bind(turn);
       session.activeTurn = turn;
       const runtime = {
         broker,
@@ -1589,6 +1595,8 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         events: clone(continuedEvents),
       };
     },
+
+    probeTurn: observations.probeTurn,
 
     async cancelTurn(candidateTurn) {
       if (!candidateTurn || candidateTurn.adapterId !== adapter.adapterId) {
