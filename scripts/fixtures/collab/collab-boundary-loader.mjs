@@ -1,3 +1,5 @@
+import * as moduleHooks from 'node:module';
+
 const WORKTREES_URL = new URL(
   '../../../src/engines/collab/worktrees.mjs',
   import.meta.url,
@@ -10,7 +12,7 @@ const SYNTHETIC_FENCE_URL = new URL(
   './synthetic-execution-fence.mjs',
   import.meta.url,
 ).href;
-export const syntheticExecutionFenceWorktreesUrl = new URL(WORKTREES_URL);
+const syntheticExecutionFenceWorktreesUrl = new URL(WORKTREES_URL);
 syntheticExecutionFenceWorktreesUrl.searchParams.set(
   'execution-fence',
   'synthetic',
@@ -49,3 +51,12 @@ export const resolveBoundaryModule = (specifier, context, nextResolve) =>
 export async function resolve(specifier, context, nextResolve) {
   return redirect(await nextResolve(specifier, context), context);
 }
+
+export const loadSyntheticFencedWorktrees = () => {
+  if (typeof moduleHooks.registerHooks === 'function') {
+    moduleHooks.registerHooks({ resolve: resolveBoundaryModule });
+  } else {
+    moduleHooks.register(import.meta.url, import.meta.url);
+  }
+  return import(syntheticExecutionFenceWorktreesUrl);
+};

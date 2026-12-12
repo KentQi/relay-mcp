@@ -16,7 +16,6 @@ import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { collabConstraintsDigest } from '../src/engines/collab/contract.mjs';
-import { createCollabWorktreeManager } from '../src/engines/collab/worktrees.mjs';
 import {
   CollabStore,
   ensureBindingLedger,
@@ -31,9 +30,13 @@ import {
 } from '../src/engines/collab/execution-fence.mjs';
 import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
 import { CollabScheduler } from '../src/engines/collab/scheduler.mjs';
+import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
 
 const execFile = promisify(execFileCallback);
+const {
+  createCollabWorktreeManager: createSyntheticFencedCollabWorktreeManager,
+} = await loadSyntheticFencedWorktrees();
 
 const jsonl = (events) => `${events.map((event) => JSON.stringify(event)).join('\n')}\n`;
 
@@ -219,7 +222,7 @@ const setupRuntimeHarness = async ({
       claimGeneration: await readClaimGeneration(fixture.root, task),
     });
   }
-  const managerReceipt = await createCollabWorktreeManager({
+  const managerReceipt = await createSyntheticFencedCollabWorktreeManager({
     controlRoot: fixture.root,
     captureAuthority: store.captureVerifier,
   });
@@ -676,6 +679,32 @@ test('factory_fence_rejects_same_path_workspace_or_temp_replacement_or_recreatio
     }
   } finally {
     await Promise.all(parents.map((parent) => rm(parent, { recursive: true, force: true })));
+  }
+});
+
+test('factory_fence_rejects_a_reused_inode_with_a_different_birthtime', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-fence-inode-reuse-')));
+  try {
+    const { runtime, context } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-fence-inode-reuse',
+    });
+    const fence = context.executionFence;
+    const current = runtime.factoryFenceIdentities.get(fence);
+    const snapshotBeforeReuse = {
+      ...current,
+      workspace: { ...current.workspace, birthtimeNs: '1' },
+    };
+    const checked = await validateCollabExecutionFenceHandle(fence, {
+      workspaceRoot: context.cwd,
+      writeScope: context.writeScope,
+      factoryVerified: true,
+      trustedIdentity: snapshotBeforeReuse,
+    });
+    assert.equal(checked.code, 'session_fence_mismatch');
+    assert.match(checked.message, /workspace identity changed/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -1166,7 +1195,7 @@ test('runtime_resume_rejects_a_persisted_fence_before_adapter_invocation', async
   }
 });
 
-test('scheduler_binds_real_p4_receipts_to_a_real_p5_workspace_and_fence', async () => {
+test('scheduler_binds_p4_receipts_to_a_p5_workspace_and_fixture_fence', async () => {
   const runId = 'run-runtime-success';
   const harness = await setupRuntimeHarness({
     runId,
@@ -1202,6 +1231,7 @@ test('scheduler_binds_real_p4_receipts_to_a_real_p5_workspace_and_fence', async 
     assert.equal(turn.sessionBinding.participantId, workerParticipant.participantId);
     assert.equal(turn.sessionBinding.cwd, turn.workspace.path);
     assert.equal(turn.executionFence.verified, true);
+    assert.equal(turn.executionFence.fixtureOnly, true);
     assert.equal(
       path.dirname(path.dirname(turn.workspace.path)),
       path.join(harness.root, '.relay', 'collab', runId),
@@ -2073,7 +2103,7 @@ test('normalized_reply_body_reaches_dependent_authorized_inputs', async () => {
     acceptance: 'fixture acceptance',
   };
   const store = new CollabStore({ controlRoot: fixture.root });
-  const managerReceipt = await createCollabWorktreeManager({
+  const managerReceipt = await createSyntheticFencedCollabWorktreeManager({
     controlRoot: fixture.root,
   });
   assert.equal(managerReceipt.ok, true, managerReceipt.message);
