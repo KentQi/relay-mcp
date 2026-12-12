@@ -53,8 +53,8 @@
         "init_rejects_multirecord_ledger_when_boundary_is_lost",
         "init_rejects_a_symlink_ledger_without_truncating_its_target",
         "init_refuses_an_empty_ledger_linked_to_another_file",
-        "recovers_an_empty_stale_store_lock_after_a_process_interruption",
-        "stale_lock_with_a_reused_live_pid_can_be_reclaimed",
+        "unverifiable_legacy_lock_is_preserved_after_aging",
+        "aged_lock_does_not_evict_a_live_owner",
         "two_processes_cannot_both_acquire_stale_lock",
         "managed_binding_guards_legacy_writers_even_when_coordinator_is_offline",
         "coordinator_persists_accepted_commands_before_disconnect_and_control_plane_stays_responsive",
@@ -88,7 +88,7 @@
         "cancel_without_finalize_releases_only_own_binding",
         "different_task_can_claim_during_active_run",
         "lock_owner_publication_is_complete_and_rejects_nonregular_inputs",
-        "interrupted_stale_lock_recovery_is_adopted_without_manual_cleanup"
+        "interrupted_stale_lock_recovery_marker_is_preserved"
       ]
     },
     {
