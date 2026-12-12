@@ -630,6 +630,45 @@ writeFileSync(at('--out'), JSON.stringify({
     ok(!out(tk).includes(OR_KEY), 'takeover 的接力提示词不含密钥原文', out(tk).slice(0, 800));
     ok(/REDACTED/.test(out(tk)), 'takeover 输出保留脱敏标记');
   }
+
+  // ==========================================================================
+  console.log('\n== 8. scan/show JSON examples escape absolute POSIX backslash paths ==');
+  // ==========================================================================
+  if (process.platform === 'win32') {
+    console.log('  - SKIP rescue JSON snippet backslash fixture on Windows');
+  } else {
+    const repo = freshRepo('rescue-json-backslash-\\Users\\receipt');
+    const expectedRoot = realpathSync(repo);
+    const home = mkTmp('rescue-json-backslash-home');
+    useMetaSource(repo, home, 'backslash-agent');
+    const findJsonAction = (text, action) => {
+      const blocks = [...text.matchAll(/```json\r?\n([\s\S]*?)\r?\n```/g)]
+        .map((match) => match[1]);
+      const candidate = blocks.find((block) => block.includes(`"action": "${action}"`));
+      if (!candidate) return { error: `missing ${action} JSON example` };
+      try {
+        return { value: JSON.parse(candidate) };
+      } catch (e) {
+        return { error: e?.message || String(e), candidate };
+      }
+    };
+
+    const scan = cli(repo, 'relay_rescue', { action: 'scan' });
+    const scanRequest = findJsonAction(out(scan), 'capture');
+    ok(scan.status === 0 && scanRequest.value?.root === expectedRoot,
+      'scan JSON example parses to the exact control root',
+      scanRequest.error || scanRequest.candidate || out(scan).slice(0, 700));
+
+    const capture = cli(repo, 'relay_rescue', { action: 'capture', id: 'backslash-agent', confirm: true });
+    const id = rescueIds(repo)[0];
+    const show = cli(repo, 'relay_rescue', { id });
+    const takeoverRequest = findJsonAction(out(show), 'takeover');
+    ok(capture.status === 0 && show.status === 0
+      && takeoverRequest.value?.root === expectedRoot
+      && takeoverRequest.value?.id === id,
+    'show takeover JSON example parses to the exact control root and rescue id',
+    takeoverRequest.error || takeoverRequest.candidate || out(show).slice(0, 700));
+  }
 } catch (e) {
   fail += 1;
   console.log(`\n✗ FATAL: 套件中途未捕获异常,判失败\n${e && e.stack ? e.stack : e}`);
