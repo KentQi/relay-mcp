@@ -1797,40 +1797,38 @@ export const ensureCoordinator = async (controlRoot, {
   const ownership = await readFile(paths.lockPath, 'utf8')
     .then(JSON.parse)
     .catch(() => null);
-  if (
-    ownership
-    && await processIdentityMatches(ownership.ownerPid, ownership.ownerStartToken)
+  const existingOwner = ownership
     && ownership.ownerPid !== process.pid
-  ) {
-    coordinatorFailure(
-      'coordinator_unavailable',
-      `coordinator is owned by a paused or unresponsive process ${ownership.ownerPid}`,
-      { retryable: true, ownerPid: ownership.ownerPid },
-    );
-  }
+    && await processIdentityMatches(ownership.ownerPid, ownership.ownerStartToken);
   if (!autoStart) {
     coordinatorFailure(
       'coordinator_unavailable',
-      lastError?.message || 'coordinator is offline and autoStart is disabled',
-      { retryable: true },
+      existingOwner
+        ? `coordinator endpoint for pid ${ownership.ownerPid} is not responding`
+        : lastError?.message || 'coordinator is offline and autoStart is disabled',
+      { retryable: true, ...(existingOwner ? { ownerPid: ownership.ownerPid } : {}) },
     );
   }
 
-  const args = [MODULE_PATH, '--serve', '--root', paths.controlRoot];
-  if (process.env.RELAY_COLLAB_HOST_CONFIG) {
-    args.push('--host-config', process.env.RELAY_COLLAB_HOST_CONFIG);
+  // A concurrent start can publish ownership before it publishes the socket.
+  // Give the existing process the same readiness window without launching a rival.
+  if (!existingOwner) {
+    const args = [MODULE_PATH, '--serve', '--root', paths.controlRoot];
+    if (process.env.RELAY_COLLAB_HOST_CONFIG) {
+      args.push('--host-config', process.env.RELAY_COLLAB_HOST_CONFIG);
+    }
+    if (runtimeBaseDir) args.push('--runtime-base-dir', paths.runtimeBaseDir);
+    const daemonEnv = { ...process.env };
+    delete daemonEnv.RELAY_COLLAB_BROKER_TOKEN;
+    delete daemonEnv.RELAY_COLLAB_HOST_CONFIG;
+    delete daemonEnv.RELAY_COLLAB_HOST_CONFIG_GENERATION;
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: 'ignore',
+      env: daemonEnv,
+    });
+    child.unref();
   }
-  if (runtimeBaseDir) args.push('--runtime-base-dir', paths.runtimeBaseDir);
-  const daemonEnv = { ...process.env };
-  delete daemonEnv.RELAY_COLLAB_BROKER_TOKEN;
-  delete daemonEnv.RELAY_COLLAB_HOST_CONFIG;
-  delete daemonEnv.RELAY_COLLAB_HOST_CONFIG_GENERATION;
-  const child = spawn(process.execPath, args, {
-    detached: true,
-    stdio: 'ignore',
-    env: daemonEnv,
-  });
-  child.unref();
 
   while (Date.now() - startedAt < timeoutMs) {
     await sleep(20);
@@ -1847,8 +1845,10 @@ export const ensureCoordinator = async (controlRoot, {
   }
   coordinatorFailure(
     'coordinator_unavailable',
-    lastError?.message || 'coordinator did not become ready before the timeout',
-    { retryable: true },
+    existingOwner
+      ? `coordinator endpoint for pid ${ownership.ownerPid} did not become ready before the timeout`
+      : lastError?.message || 'coordinator did not become ready before the timeout',
+    { retryable: true, ...(existingOwner ? { ownerPid: ownership.ownerPid } : {}) },
   );
 };
 
