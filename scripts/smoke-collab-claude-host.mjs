@@ -582,6 +582,8 @@ test('claude_host_returns_pending_event_that_predates_the_decision_cursor', asyn
     data: sibling,
   };
 
+  // The shared fake host serializes two-reads, so seed the sibling at the
+  // pre-decision turn state produced when another broker call arrives first.
   pending.turn.permissionRequests.push(sibling);
   pending.turn.events.push(siblingEvent);
 
