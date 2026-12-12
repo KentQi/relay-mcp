@@ -765,12 +765,13 @@ test(WINDOWS_CASE, {
     const beforeScan = {
       tasks: sha256(read(path.join(rescueRoot, 'TASKS.md'))),
       log: sha256(read(path.join(rescueRoot, 'LOG.md'))),
+      state: sha256(read(synthetic.statePath)),
     };
     const scan = await mcp.toolOk('relay_rescue', { root: rescueRoot, action: 'scan' }, 120_000);
-    assert.match(scan, /rs-winlegacy01/);
-    assert.match(scan, /synthetic-legacy-agent/);
+    assert.match(scan, /`rs-winlegacy01` status=failed/);
     assert.equal(sha256(read(path.join(rescueRoot, 'TASKS.md'))), beforeScan.tasks);
     assert.equal(sha256(read(path.join(rescueRoot, 'LOG.md'))), beforeScan.log);
+    assert.equal(sha256(read(synthetic.statePath)), beforeScan.state);
     const takeover = await mcp.toolOk('relay_rescue', {
       root: rescueRoot,
       action: 'takeover',
