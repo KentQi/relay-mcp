@@ -634,10 +634,10 @@ writeFileSync(at('--out'), JSON.stringify({
   // ==========================================================================
   console.log('\n== 8. scan/show JSON examples escape absolute POSIX backslash paths ==');
   // ==========================================================================
-  if (process.platform === 'win32') {
-    console.log('  - SKIP rescue JSON snippet backslash fixture on Windows');
-  } else {
-    const repo = freshRepo('rescue-json-backslash-\\Users\\receipt');
+  {
+    const repo = freshRepo(process.platform === 'win32'
+      ? 'rescue-json-backslash-Users-receipt'
+      : 'rescue-json-backslash-\\Users\\receipt');
     const expectedRoot = realpathSync(repo);
     const home = mkTmp('rescue-json-backslash-home');
     useMetaSource(repo, home, 'backslash-agent');
@@ -659,6 +659,22 @@ writeFileSync(at('--out'), JSON.stringify({
       'scan JSON example parses to the exact control root',
       scanRequest.error || scanRequest.candidate || out(scan).slice(0, 700));
 
+    const parseCommand = (text) => {
+      const candidate = text.match(/《(\{[^\r\n]*\})》/)?.[1];
+      try {
+        return { value: candidate ? JSON.parse(candidate) : null };
+      } catch (e) {
+        return { error: e?.message || String(e), candidate };
+      }
+    };
+    const capturePreview = cli(repo, 'relay_rescue', {
+      action: 'capture', id: 'backslash-agent',
+    });
+    const captureCommand = parseCommand(out(capturePreview));
+    ok(capturePreview.status !== 0 && captureCommand.value?.root === expectedRoot,
+      'capture dry-run JSON example parses to the exact control root',
+      captureCommand.error || captureCommand.candidate || out(capturePreview).slice(0, 700));
+
     const capture = cli(repo, 'relay_rescue', { action: 'capture', id: 'backslash-agent', confirm: true });
     const id = rescueIds(repo)[0];
     const show = cli(repo, 'relay_rescue', { id });
@@ -668,6 +684,13 @@ writeFileSync(at('--out'), JSON.stringify({
       && takeoverRequest.value?.id === id,
     'show takeover JSON example parses to the exact control root and rescue id',
     takeoverRequest.error || takeoverRequest.candidate || out(show).slice(0, 700));
+
+    const dropPreview = cli(repo, 'relay_rescue', { action: 'drop', id });
+    const dropCommand = parseCommand(out(dropPreview));
+    ok(dropPreview.status === 0 && dropCommand.value?.root === expectedRoot
+      && dropCommand.value?.id === id,
+    'drop dry-run JSON example parses to the exact control root and rescue id',
+    dropCommand.error || dropCommand.candidate || out(dropPreview).slice(0, 700));
   }
 } catch (e) {
   fail += 1;

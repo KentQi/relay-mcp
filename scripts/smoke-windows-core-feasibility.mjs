@@ -15,6 +15,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -376,7 +377,8 @@ const removeJunction = async (junction) => {
     if (!entry) return;
     assert.ok(entry.isSymbolicLink(), `fixture junction changed type: ${junction}`);
     try {
-      unlinkSync(junction);
+      if (process.platform === 'win32') rmdirSync(junction);
+      else unlinkSync(junction);
       return;
     } catch (error) {
       if (attempt === 4) throw error;

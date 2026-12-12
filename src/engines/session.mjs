@@ -56,6 +56,10 @@ const hasControlChars = (value) => CONTROL_CHAR_RE.test(String(value ?? ''));
 const controlCharError = (label) =>
   `\`${label}\` 含换行/控制字符(可伪造协议行或破坏锁文件结构),已拒绝。修复:改为单行纯文本后重试。`;
 const flattenText = (value) => String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+const safeStatusPath = (value) => {
+  const safe = flattenText(value).replaceAll('`', '\\`');
+  return safe.length > 160 ? `${safe.slice(0, 157)}...` : safe;
+};
 
 // —— 敏感内容闸(T014/R11)——
 // 协议文件写盘前扫描:summary/next/负结果 是模型自由文本,一旦写入就进 git 历史,事后不可撤回。
@@ -1598,7 +1602,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
         '',
         '从 controlRoot 完成会绕过 executionRoot 的代码提交与验收,属于假完成(无论工作树是否干净、分支是否仍等于 baseSha);'
           + '本次未更新 TASKS/LOG、未提交、未释放认领锁。', '',
-        `修复:cd ${ev.absPath || '<executionRoot>'} 后重跑 relay_session_end { "root": "${ev.absPath || '<executionRoot>'}", "model": "${model}", "summary": "…", "done_task": "${doneTask}" };`
+        `修复:cd ${ev.absPath || '<executionRoot>'} 后重跑 relay_session_end { "root": ${jsonStringLiteral(ev.absPath || '<executionRoot>')}, "model": ${jsonStringLiteral(model)}, "summary": "…", "done_task": ${jsonStringLiteral(doneTask)} };`
           + '若确认该任务确实没有代码内容,也必须在 executionRoot 完成(受管模式要求成对证据),不要从 controlRoot 单根完成。');
       return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
     }
@@ -1644,7 +1648,10 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
         '',
         '## 出场后未提交改动',
         '',
-        ...currentStatus.paths.map((p) => `- \`${p}\``),
+        ...currentStatus.paths.slice(0, 50).map((p) => `- \`${safeStatusPath(p)}\``),
+        ...(currentStatus.paths.length > 50
+          ? [`- … 另 ${currentStatus.paths.length - 50} 条路径未显示`]
+          : []),
         '',
         '上述路径保留在工作区,本次重复出场未提交、未改写。',
       );
