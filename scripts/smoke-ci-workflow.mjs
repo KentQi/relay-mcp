@@ -215,11 +215,13 @@ test('CI_RUNNER is isolated to a trusted manual maintenance workflow', () => {
 
 test('runner assertion checks the live platform, architecture, and Node major', () => {
   assert.ok(existsSync(RUNNER_ASSERTION_PATH), 'missing workflow runner assertion');
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
   const run = (overrides = {}) => spawnSync(process.execPath, [RUNNER_ASSERTION_PATH], {
     cwd: ROOT,
     encoding: 'utf8',
     env: {
-      ...process.env,
+      ...cleanEnv,
       EXPECTED_PLATFORM: process.platform,
       EXPECTED_ARCH: process.arch,
       EXPECTED_NODE_MAJOR: process.versions.node.split('.')[0],
@@ -235,6 +237,16 @@ test('runner assertion checks the live platform, architecture, and Node major', 
   });
   assert.notEqual(mismatch.status, 0);
   assert.match(`${mismatch.stdout}\n${mismatch.stderr}`, /platform/i);
+
+  const nestedRun = run({ NODE_TEST_CONTEXT: '' });
+  assert.notEqual(nestedRun.status, 0, 'an empty NODE_TEST_CONTEXT can cause a zero-case test run');
+  assert.match(nestedRun.stderr, /NODE_TEST_CONTEXT/);
+});
+
+test('CI does not set the internal Node test context', () => {
+  for (const file of [CI_PATH, MAINTENANCE_PATH]) {
+    assert.doesNotMatch(read(file), /^\s*NODE_TEST_CONTEXT\s*:/m, file);
+  }
 });
 
 test('workflow YAML parses with an independent YAML parser', () => {
