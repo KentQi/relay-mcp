@@ -327,7 +327,6 @@ const assertMeasuredCapabilityMatches = (measured, expected, label) => {
   for (const key of [
     'version',
     'transport',
-    'operations',
     'models',
     'supportsEffort',
     'efforts',
@@ -345,6 +344,31 @@ const assertMeasuredCapabilityMatches = (measured, expected, label) => {
       );
     }
   }
+  if (Object.hasOwn(expected, 'operations')) {
+    const measuredOperations = new Set(measured.operations);
+    const missingOperations = [...new Set(expected.operations)].filter(
+      (operation) => !measuredOperations.has(operation),
+    );
+    if (missingOperations.length > 0) {
+      hostFailure(
+        'adapter_capability_unavailable',
+        `${label}: measured operations are missing required operation(s): ${
+          missingOperations.join(', ')
+        }`,
+      );
+    }
+  }
+};
+
+const capabilityForController = (measured, expected) => {
+  const capability = structuredClone(measured);
+  if (expected?.operations) {
+    const authorized = new Set(expected.operations);
+    capability.operations = [...new Set(capability.operations)].filter(
+      (operation) => authorized.has(operation),
+    );
+  }
+  return capability;
 };
 
 const normalizeStartScope = (value, index, label) => {
@@ -884,10 +908,8 @@ export const loadConfiguredCoordinatorOptions = async ({
       || adapters[binding.participantId]
       || adapters[binding.adapterId]
       || null;
-    let factoryInstall = false;
-    if (!adapter && binding.adapter) {
-      const install = binding.adapter;
-      const definition = OFFICIAL_ADAPTER_FACTORIES[install.factory];
+    const install = binding.adapter;
+    if (install) {
       const profile = install.profile;
       const profileAuthentication = String(
         profile.authentication?.status
@@ -904,6 +926,11 @@ export const loadConfiguredCoordinatorOptions = async ({
           `${binding.adapterId}: trusted profile must be ready, verified, and authenticated`,
         );
       }
+    }
+    let factoryInstall = false;
+    if (!adapter && install) {
+      const definition = OFFICIAL_ADAPTER_FACTORIES[install.factory];
+      const profile = install.profile;
       try {
         adapter = definition.create({
           binary: install.binary,
@@ -961,7 +988,12 @@ export const loadConfiguredCoordinatorOptions = async ({
     if (!ready || !normalized.ok || normalized.capability.verified !== true) {
       hostFailure(
         'adapter_capability_unavailable',
-        `${binding.adapterId}: ${probe?.message || probe?.result?.message || 'measured capability verification is not ready'}`,
+        `${binding.adapterId}: ${
+          probe?.message
+          || probe?.result?.message
+          || normalized.receipt?.error?.message
+          || 'measured capability verification is not ready'
+        }`,
       );
     }
     if (adapter.adapterId !== binding.adapterId) {
@@ -972,16 +1004,19 @@ export const loadConfiguredCoordinatorOptions = async ({
         }`,
       );
     }
-    if (factoryInstall) {
+    if (install) {
       assertMeasuredCapabilityMatches(
         normalized.capability,
-        binding.adapter.expectedCapability,
+        install.expectedCapability,
         binding.adapterId,
       );
     }
     installedAdapters[binding.participantId] = adapter;
     capabilityByParticipant.set(binding.participantId, {
-      [binding.adapterId]: normalized.capability,
+      [binding.adapterId]: capabilityForController(
+        normalized.capability,
+        install?.expectedCapability,
+      ),
     });
   }
   const allCapabilities = Object.assign(
