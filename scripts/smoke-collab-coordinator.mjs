@@ -2396,6 +2396,97 @@ test('completed_authorize_schedules_the_next_scheduler_iteration', async () => {
   }
 });
 
+test('node_scoped_cancel_schedules_the_run_loop', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  let scheduledRunId = null;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const {
+      CollabStore,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    const runId = 'run-node-cancel-reschedule';
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        planRevision: 1,
+        constraints: {
+          version: 1,
+          participants: [{
+            participantId: 'worker-a',
+            adapterId: 'synthetic',
+            role: 'worker',
+            writeScope: [],
+          }],
+          allowedModes: ['result'],
+        },
+        participants: [{
+          participantId: 'worker-a',
+          adapterId: 'synthetic',
+          role: 'worker',
+          writeScope: [],
+        }],
+        nodes: [{
+          nodeId: 'n1',
+          participantId: 'worker-a',
+          role: 'worker',
+          nodeRevision: 1,
+          grantVersion: 1,
+          dependsOn: [],
+          inputRefs: [],
+          writeScope: [],
+          status: 'active',
+          attempt: 1,
+        }],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      sequence: 0,
+      cancelled: false,
+    });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      writerInventory: async () => [],
+    });
+    handle.scheduler.cancel = async (requestedRunId, options) => ({
+      status: 'completed',
+      runId: requestedRunId,
+      nodeId: options.nodeId,
+      cancelled: true,
+    });
+    handle.scheduler.run = async (requestedRunId) => {
+      scheduledRunId = requestedRunId;
+      return { status: 'waiting' };
+    };
+
+    const cancelled = await handle.createBrokerClient('initiator').invoke({
+      root,
+      action: 'cancel',
+      runId,
+      nodeId: 'n1',
+      requestId: 'node-cancel-triggers-scheduler',
+    });
+    assert.equal(cancelled.receipt.status, 'completed', JSON.stringify(cancelled));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(scheduledRunId, runId);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('plan_replays_committed_receipt_before_mutable_revision_validation', async () => {
   const root = await makeRoot();
   let handle = null;
@@ -2891,6 +2982,109 @@ test('worktree_start_returns_structured_wait_when_registry_cannot_yield_binding'
     assert.notEqual(response.receipt.status, 'accepted', JSON.stringify(response));
     assert.match(response.receipt.code, /binding|registry|worktree/);
     assert.equal(response.receipt.details?.retryable, true);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('failed_worktree_start_without_binding_does_not_lock_legacy_writers_across_retries', async () => {
+  const root = await makeRoot();
+  await makeClaimFixture(root, { task: 'T940' });
+  await writeFile(
+    path.join(root, 'TASKS.md'),
+    [
+      '# 任务队列',
+      '',
+      '## 进行中',
+      '- [~] T940 fixture task  (fixture-model, 2026-12-10 08:00)',
+      '  验收: node --test fixture.mjs',
+      '',
+      '## 待办',
+      '- [ ] T941 unrelated legacy task',
+      '  验收: node --test fixture.mjs',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  let handle = null;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const {
+      CollabStore,
+      checkLegacyWriter,
+    } = await load(STORE_MODULE);
+    const { relayClaim } = await load(SESSION_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+    });
+    const client = handle.createBrokerClient('initiator');
+    const request = {
+      root: await realpath(root),
+      action: 'start',
+      mode: 'worktree',
+      task: 'T940',
+      constraints: {
+        version: 1,
+        participants: [{
+          participantId: 'worker-a',
+          adapterId: 'synthetic',
+          role: 'worker',
+          writeScope: [],
+        }],
+        allowedModes: ['worktree'],
+        returnTo: 'managed',
+        acceptance: 'node --test fixture.mjs',
+      },
+      requestId: 'start-worktree-missing-registry-retryable',
+    };
+    const first = await client.invoke(request);
+    assert.equal(first.receipt.status, 'waiting', JSON.stringify(first));
+    const firstRunId = first.receipt.details.runId;
+
+    const sameRequest = await client.invoke(request);
+    assert.equal(sameRequest.receipt.status, 'waiting', JSON.stringify(sameRequest));
+    assert.equal(sameRequest.receipt.details.runId, firstRunId);
+
+    await store.initializeRun('run-worktree-crash-before-binding', {
+      run: {
+        runId: 'run-worktree-crash-before-binding',
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T942',
+        status: 'preparing',
+      },
+      sequence: 0,
+      cancelled: false,
+    });
+    const guard = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T941',
+      operation: 'claim',
+    });
+    assert.equal(guard.allowed, true, JSON.stringify(guard));
+    const claimed = await relayClaim({
+      root,
+      task: 'T941',
+      model: 'legacy-writer',
+      worktree: false,
+    });
+    assert.notEqual(claimed.isError, true, claimed.content?.[0]?.text);
+
+    const newRequest = await client.invoke({
+      ...request,
+      requestId: 'start-worktree-missing-registry-new-request',
+    });
+    assert.equal(newRequest.receipt.status, 'waiting', JSON.stringify(newRequest));
+    assert.notEqual(newRequest.receipt.details.runId, firstRunId);
+    const maintenance = await checkLegacyWriter({
+      controlRoot: root,
+      operation: 'maintenance',
+    });
+    assert.equal(maintenance.allowed, true, JSON.stringify(maintenance));
   } finally {
     if (handle) await handle.close().catch(() => {});
     await rm(root, { recursive: true, force: true });
@@ -3477,6 +3671,156 @@ test('missing_binding_ledger_fails_closed_once_collaboration_store_exists', asyn
     assert.equal(startup?.code, 'binding_store_missing');
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_guard_recovers_valid_single_init_record_without_boundary', async () => {
+  const root = await makeRoot();
+  try {
+    const {
+      CollabStore,
+      checkLegacyWriter,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-single-init-boundary-recovery';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        task: null,
+        status: 'active',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    const runDir = await store.runDir(runId);
+    const ledger = path.join(runDir, 'ledger.log');
+    const ledgerBefore = await readFile(ledger);
+    await rm(path.join(runDir, 'boundary.json'));
+
+    const verdict = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T943',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, true, JSON.stringify(verdict));
+    assert.deepEqual(await readFile(ledger), ledgerBefore);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_guard_allows_pure_root_move_with_stable_identity_and_keeps_forged_identity_blocked', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T960' });
+  const movedRoot = `${root}-moved`;
+  let cleanupRoot = root;
+  try {
+    const {
+      CollabStore,
+      checkLegacyWriter,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+      settleRootBinding,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const runId = 'run-a-settled-root-move';
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T960',
+        status: 'active',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    await publishRootBinding({
+      controlRoot: root,
+      runId,
+      mode: 'worktree',
+      task: 'T960',
+      initiatorId: 'initiator-1',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T960',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T960'),
+    });
+    await settleRootBinding({
+      controlRoot: root,
+      runId,
+      task: 'T960',
+      reason: 'fixture settled before root move',
+      requireCurrentGeneration: true,
+    });
+
+    await rename(root, movedRoot);
+    cleanupRoot = movedRoot;
+    const movedStore = new CollabStore({ controlRoot: movedRoot });
+    const stable = await checkLegacyWriter({
+      controlRoot: movedRoot,
+      task: 'T960',
+      operation: 'claim',
+    });
+    assert.equal(stable.allowed, true, JSON.stringify(stable));
+
+    await movedStore.transact(runId, {}, (state) => {
+      delete state.run.rootIdentity;
+      return { state };
+    });
+    const legacyShape = await checkLegacyWriter({
+      controlRoot: movedRoot,
+      task: 'T960',
+      operation: 'claim',
+    });
+    assert.equal(legacyShape.allowed, true, JSON.stringify(legacyShape));
+
+    const orphanRunId = 'run-z-orphan-after-move';
+    await movedStore.initializeRun(orphanRunId, {
+      run: {
+        runId: orphanRunId,
+        controlRoot: await realpath(movedRoot),
+        mode: 'worktree',
+        task: 'T961',
+        status: 'active',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    const orphan = await checkLegacyWriter({
+      controlRoot: movedRoot,
+      task: 'T961',
+      operation: 'claim',
+    });
+    assert.equal(orphan.allowed, false, JSON.stringify(orphan));
+    assert.equal(orphan.code, 'binding_store_missing_durable_run');
+    await rm(await movedStore.runDir(orphanRunId), { recursive: true, force: true });
+
+    await movedStore.transact(runId, {}, (state) => {
+      state.run.rootIdentity = {
+        version: 1,
+        dev: 'forged-device',
+        ino: 'forged-inode',
+        birthtimeNs: 'forged-birthtime',
+      };
+      return { state };
+    });
+    const forged = await checkLegacyWriter({
+      controlRoot: movedRoot,
+      task: 'T960',
+      operation: 'claim',
+    });
+    assert.equal(forged.allowed, false, JSON.stringify(forged));
+    assert.equal(forged.code, 'durable_run_authority_ambiguous');
+    assert.equal(forged.runId, runId);
+  } finally {
+    await rm(cleanupRoot, { recursive: true, force: true });
   }
 });
 
