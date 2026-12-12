@@ -26,15 +26,19 @@ const WINDOWS_PRIVATE_MODE_FS_URL = new URL(
   import.meta.url,
 ).href;
 
-const redirect = (resolved, context) => {
+const redirect = (resolved, context, syntheticOnly = false) => {
   if (
-    [WORKTREES_URL, syntheticExecutionFenceWorktreesUrl.href].includes(context.parentURL)
+    (
+      context.parentURL === syntheticExecutionFenceWorktreesUrl.href
+      || (!syntheticOnly && context.parentURL === WORKTREES_URL)
+    )
     && resolved.url === EXECUTION_FENCE_URL
   ) {
     return { ...resolved, url: SYNTHETIC_FENCE_URL, shortCircuit: true };
   }
   if (
-    process.platform === 'win32'
+    !syntheticOnly
+    && process.platform === 'win32'
     && context.parentURL === STORE_URL
     && resolved.url === 'node:fs/promises'
   ) {
@@ -48,15 +52,25 @@ export const resolveBoundaryModule = (specifier, context, nextResolve) =>
   redirect(nextResolve(specifier, context), context);
 
 // Node 22.0-22.14 use module.register() with this asynchronous loader hook.
+const syntheticOnly = new URL(import.meta.url).searchParams.get('scope') === 'synthetic';
+
 export async function resolve(specifier, context, nextResolve) {
-  return redirect(await nextResolve(specifier, context), context);
+  return redirect(await nextResolve(specifier, context), context, syntheticOnly);
 }
 
+let syntheticFencedWorktrees;
 export const loadSyntheticFencedWorktrees = () => {
-  if (typeof moduleHooks.registerHooks === 'function') {
-    moduleHooks.registerHooks({ resolve: resolveBoundaryModule });
-  } else {
-    moduleHooks.register(import.meta.url, import.meta.url);
+  if (!syntheticFencedWorktrees) {
+    if (typeof moduleHooks.registerHooks === 'function') {
+      moduleHooks.registerHooks({
+        resolve: (specifier, context, nextResolve) => (
+          redirect(nextResolve(specifier, context), context, true)
+        ),
+      });
+    } else {
+      moduleHooks.register(new URL('?scope=synthetic', import.meta.url), import.meta.url);
+    }
+    syntheticFencedWorktrees = import(syntheticExecutionFenceWorktreesUrl);
   }
-  return import(syntheticExecutionFenceWorktreesUrl);
+  return syntheticFencedWorktrees;
 };

@@ -18,6 +18,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
+import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createSyntheticAdapter, deferred } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -938,6 +939,13 @@ test('host config rotation reports a generation mismatch without stopping the ac
   }
 });
 
+const createHostFixtureWorktreeManager = async (controlRoot) => {
+  const { createCollabWorktreeManager } = await loadSyntheticFencedWorktrees();
+  const created = await createCollabWorktreeManager({ controlRoot });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  return created.manager;
+};
+
 test('same host runtime entry serves configured synthetic adapters through CLI and MCP', async () => {
   const root = await makeRoot('relay-collab-host-runtime-');
   const fixture = await makeHostFixture({
@@ -965,6 +973,7 @@ test('same host runtime entry serves configured synthetic adapters through CLI a
       configPath: fixture.configPath,
       controlRoot: root,
       adapters: { 'worker-a': adapter },
+      worktreeManager: await createHostFixtureWorktreeManager(root),
     });
 
     const started = await runHostedCli({
@@ -1005,7 +1014,17 @@ test('same host runtime entry serves configured synthetic adapters through CLI a
     });
     assert.equal(planned.code, 0, planned.stderr);
     assert.equal(planned.receipt?.status, 'completed');
-    await turnStarted.promise;
+    let observedTimer;
+    try {
+      await Promise.race([
+        turnStarted.promise,
+        new Promise((_, reject) => {
+          observedTimer = setTimeout(() => reject(new Error('synthetic host adapter did not start')), 5_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(observedTimer);
+    }
     releaseTurn.resolve();
 
     for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -1172,6 +1191,7 @@ test('a hosted start automatically runs the configured initiator and consumes a 
       configPath: fixture.configPath,
       controlRoot: root,
       adapters: { 'worker-a': adapter },
+      worktreeManager: await createHostFixtureWorktreeManager(root),
     });
     const auth = { configPath: fixture.configPath, broker: 'codex-initiator' };
     const started = await runHostedCli({
