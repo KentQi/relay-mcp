@@ -3955,6 +3955,7 @@ test('result_workspace_release_uses_directory_cleanup', async () => {
   const emptyWorkspace = await live.manager.createResultWorkspace({
     runId,
     nodeId: 'node-live-empty',
+    writeScope: ['**'],
     baseSha,
     inputRefs: [],
     dependencies: [],
@@ -3973,6 +3974,7 @@ test('result_workspace_release_uses_directory_cleanup', async () => {
   const writtenWorkspace = await live.manager.createResultWorkspace({
     runId,
     nodeId: 'node-live-written',
+    writeScope: ['**'],
     baseSha,
     inputRefs: [],
     dependencies: [],
@@ -4023,6 +4025,7 @@ test('result_workspace_release_uses_directory_cleanup', async () => {
   const unknownWorkspace = await live.manager.createResultWorkspace({
     runId,
     nodeId: 'node-live-unknown',
+    writeScope: ['**'],
     baseSha,
     inputRefs: [],
     dependencies: [],
@@ -4069,6 +4072,7 @@ test('result_workspace_release_uses_directory_cleanup', async () => {
   const legacyWorkspace = await live.manager.createResultWorkspace({
     runId,
     nodeId: 'node-live-legacy',
+    writeScope: ['**'],
     baseSha,
     inputRefs: [],
     dependencies: [],
@@ -4139,6 +4143,7 @@ const resultWorkspaceCreationPreservesReplacement = async () => {
     created = await live.manager.createResultWorkspace({
       runId,
       nodeId: 'node-create-race',
+      writeScope: ['**'],
       baseSha,
       inputRefs: [],
       dependencies: [],
@@ -4165,6 +4170,7 @@ const resultWorkspaceCleanupPreservesReplacement = async () => {
   const created = await live.manager.createResultWorkspace({
     runId,
     nodeId: 'node-release-race',
+    writeScope: ['**'],
     baseSha,
     inputRefs: [],
     dependencies: [],
@@ -4230,6 +4236,7 @@ test('result_workspace_release_never_enters_a_file_delete_window', async () => {
   const created = await live.manager.createResultWorkspace({
     runId,
     nodeId,
+    writeScope: ['**'],
     baseSha,
     inputRefs: [],
     dependencies: [],

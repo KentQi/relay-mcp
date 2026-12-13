@@ -1015,6 +1015,18 @@ export const createApprovalStore = async ({
       providerEventSeq: Number.isSafeInteger(request.providerEventSeq)
         ? request.providerEventSeq
         : null,
+      providerEventIdentity: {
+        seq: Number.isSafeInteger(request.providerEventSeq)
+          ? request.providerEventSeq
+          : null,
+        officialRequestId: request.officialRequestId,
+        actionDigest: digest,
+        providerActionDigest,
+        turnId: request.turnId,
+        nodeId: request.nodeId,
+        participantId,
+        adapterId,
+      },
       policy,
       policyDigest,
       expiresAt: request.expiresAt,

@@ -2,6 +2,7 @@ import { realpath } from 'node:fs/promises';
 import {
   collabConstraintsDigest,
   collabWriteScopeAllows,
+  normalizeCollabWriteScope,
 } from './contract.mjs';
 import {
   isTrustedCollabExecutionFence,
@@ -15,6 +16,11 @@ import {
   executionPolicyForProfile,
   validateExecutionAction,
 } from './permissions.mjs';
+import {
+  completeRecoveryAcknowledgement,
+  recoveryAcknowledgementMatches,
+  recoveryCursor,
+} from './adapters/recovery-window.mjs';
 
 const clone = (value) => structuredClone(value);
 
@@ -172,6 +178,40 @@ const nonEmptyString = (value) => (
   typeof value === 'string' && value.trim() !== ''
 );
 
+const trustedNodeProjection = (node) => {
+  const scope = normalizeCollabWriteScope(
+    node?.writeScope,
+    'trustedNode.writeScope',
+  );
+  if (
+    !node
+    || typeof node !== 'object'
+    || !nonEmptyString(node.nodeId)
+    || !nonEmptyString(node.participantId)
+    || !Number.isInteger(node.nodeRevision)
+    || node.nodeRevision < 1
+    || !Number.isInteger(node.grantVersion)
+    || node.grantVersion < 1
+    || !scope.ok
+  ) {
+    return null;
+  }
+  return {
+    nodeId: node.nodeId,
+    participantId: node.participantId,
+    nodeRevision: node.nodeRevision,
+    grantVersion: node.grantVersion,
+    writeScope: scope.value,
+  };
+};
+
+const receiptCode = (receipt) => {
+  for (const code of [receipt?.code, receipt?.result?.code]) {
+    if (nonEmptyString(code)) return code.trim();
+  }
+  return null;
+};
+
 const CLEANUP_CAPABILITY_FIELDS = Object.freeze([
   'adapterId',
   'version',
@@ -276,6 +316,199 @@ const terminationEvidenceOf = (receipt) => {
   );
 };
 
+const permissionResultBindingMismatch = (result, { turnId, adapterId }) => {
+  if (!result || typeof result !== 'object') return null;
+  const resultTurnIds = [result.turnId, result.turn_id];
+  if (resultTurnIds.some((value) => (
+    value !== undefined
+    && value !== null
+    && value !== turnId
+  ))) {
+    return 'turn';
+  }
+  const resultAdapterIds = [result.adapterId, result.adapter_id];
+  if (resultAdapterIds.some((value) => (
+    value !== undefined
+    && value !== null
+    && value !== adapterId
+  ))) {
+    return 'adapter';
+  }
+  return null;
+};
+
+const permissionResultContent = (value) => (
+  value
+  && typeof value === 'object'
+  && !Array.isArray(value)
+  && !explicitReplyEnvelope(value)
+  && own(value, 'result')
+    ? value.result
+    : value
+);
+
+const normalizePermissionResult = (value, { turnId, adapterId }) => {
+  const payload = parseStructuredResult(permissionResultContent(value), {
+    adapterId,
+  });
+  return {
+    payload,
+    bindingMismatch: (
+      permissionResultBindingMismatch(value, { turnId, adapterId })
+      || permissionResultBindingMismatch(payload, { turnId, adapterId })
+    ),
+  };
+};
+
+const earliestTerminationAfterAcknowledgement = (
+  events,
+  acknowledgement,
+  {
+    acknowledgementMatches,
+    postCursorStartIndex = -1,
+    allowUnanchoredPostCursor = false,
+  } = {},
+) => {
+  const acknowledgementSeq = acknowledgement?.seq;
+  const acknowledgementIndex = events.findIndex((event) => (
+    event === acknowledgement
+    || (
+      Number.isSafeInteger(acknowledgementSeq)
+      && event?.seq === acknowledgementSeq
+      && (
+        event?.type === 'authorization_ack'
+        || event?.type === 'authorization.ack'
+      )
+      && (
+        typeof acknowledgementMatches !== 'function'
+        || acknowledgementMatches(event)
+      )
+    )
+  ));
+  const localAcknowledgementIndex = (
+    typeof acknowledgementMatches === 'function'
+      ? events.findIndex(acknowledgementMatches)
+      : -1
+  );
+  let earliest = null;
+  let orderingUnproven = false;
+  events.forEach((event, index) => {
+    if (event?.type !== 'termination') return;
+    let followsAcknowledgement = false;
+    if (
+      Number.isSafeInteger(acknowledgementSeq)
+      && Number.isSafeInteger(event.seq)
+    ) {
+      followsAcknowledgement = event.seq > acknowledgementSeq;
+    } else if (acknowledgementIndex >= 0) {
+      followsAcknowledgement = index > acknowledgementIndex;
+    } else if (localAcknowledgementIndex >= 0) {
+      if (index > localAcknowledgementIndex) {
+        followsAcknowledgement = true;
+      } else {
+        orderingUnproven = true;
+      }
+    } else if (index > postCursorStartIndex) {
+      if (allowUnanchoredPostCursor) {
+        followsAcknowledgement = true;
+      } else {
+        orderingUnproven = true;
+      }
+    }
+    if (!followsAcknowledgement) return;
+    if (!earliest) {
+      earliest = { event, index };
+      return;
+    }
+    if (
+      Number.isSafeInteger(event.seq)
+      && Number.isSafeInteger(earliest.event.seq)
+      && event.seq < earliest.event.seq
+    ) {
+      earliest = { event, index };
+    }
+  });
+  return {
+    boundary: earliest,
+    orderingUnproven,
+  };
+};
+
+const earliestTerminationBoundary = (window, persisted) => {
+  if (!window) return { boundary: persisted, orderingUnproven: false };
+  if (!persisted) return { boundary: window, orderingUnproven: false };
+  if (
+    window.event === persisted.event
+    || (
+      Number.isSafeInteger(window.event.seq)
+      && Number.isSafeInteger(persisted.event.seq)
+    )
+  ) {
+    return {
+      boundary: (
+        Number.isSafeInteger(window.event.seq)
+        && Number.isSafeInteger(persisted.event.seq)
+        && persisted.event.seq < window.event.seq
+      ) ? persisted : window,
+      orderingUnproven: false,
+    };
+  }
+  return {
+    boundary: null,
+    orderingUnproven: true,
+  };
+};
+
+const permissionResultOrdering = ({
+  resultEntry,
+  resultIndex,
+  terminationBoundary,
+  source,
+  windowTermination,
+  persistedTermination,
+  persistedEvents,
+}) => {
+  if (!resultEntry || !terminationBoundary) return { unproven: false, late: false };
+  if (
+    Number.isSafeInteger(resultEntry.seq)
+    && Number.isSafeInteger(terminationBoundary.event.seq)
+  ) {
+    return {
+      unproven: false,
+      late: resultEntry.seq > terminationBoundary.event.seq,
+    };
+  }
+  if (
+    source === 'window'
+    && terminationBoundary === windowTermination
+  ) {
+    return {
+      unproven: false,
+      late: resultIndex > terminationBoundary.index,
+    };
+  }
+  if (
+    source === 'persisted'
+    && terminationBoundary === persistedTermination
+  ) {
+    const persistedResultIndex = persistedEvents.findIndex((event) => (
+      event === resultEntry
+      || (
+        event?.type === 'result'
+        && Number.isSafeInteger(event.seq)
+        && event.seq === resultEntry.seq
+      )
+    ));
+    if (persistedResultIndex >= 0) {
+      return {
+        unproven: false,
+        late: persistedResultIndex > terminationBoundary.index,
+      };
+    }
+  }
+  return { unproven: true, late: false };
+};
+
 const permissionContinuationEvidence = (receipt, {
   turnId,
   adapterId,
@@ -322,32 +555,21 @@ const permissionContinuationEvidence = (receipt, {
     ?? receipt?.turn?.result
     ?? resultEntry?.event?.data
     ?? null;
-  const resultTurnId = (
-    result
-    && typeof result === 'object'
-    && (result.turnId ?? result.turn_id)
-  );
-  if (
-    resultTurnId !== undefined
-    && resultTurnId !== null
-    && resultTurnId !== turnId
-  ) {
+  const {
+    payload,
+    bindingMismatch,
+  } = normalizePermissionResult(result, {
+    turnId,
+    adapterId,
+  });
+  if (bindingMismatch === 'turn') {
     return failure('stale_turn', 'stale_turn', 'permission result payload belongs to another turn');
   }
-  const resultAdapterId = (
-    result
-    && typeof result === 'object'
-    && result.adapterId
-  );
-  if (
-    resultAdapterId !== undefined
-    && resultAdapterId !== null
-    && resultAdapterId !== adapterId
-  ) {
+  if (bindingMismatch === 'adapter') {
     return failure('stale_turn', 'stale_turn', 'permission result payload belongs to another adapter');
   }
   if (decision === 'allow') {
-    if (!result) {
+    if (!payload) {
       return failure(
         'effect_unknown',
         'effect_unknown',
@@ -367,7 +589,7 @@ const permissionContinuationEvidence = (receipt, {
     }
   }
   return success('continued', {
-    result,
+    result: payload,
     termination,
     permissionDenials: Array.isArray(receipt?.permissionDenials)
       ? clone(receipt.permissionDenials)
@@ -388,6 +610,79 @@ const permissionBindingMatches = (value, expected) => {
     if (present && value[present] !== expected[key]) return false;
   }
   return true;
+};
+
+const permissionEventIdentity = (event, approval) => {
+  const data = event?.data && typeof event.data === 'object'
+    ? event.data
+    : event;
+  const actionDigest = data?.action
+    ? collabConstraintsDigest(data.action)
+    : data?.actionDigest;
+  const providerEvidence = collabProviderEvidenceDigest({
+    ...(data?.providerAction !== undefined
+      ? { providerAction: data.providerAction }
+      : {}),
+    ...(data?.providerActionDigest !== undefined
+      ? { providerActionDigest: data.providerActionDigest }
+      : {}),
+  });
+  return {
+    seq: event?.seq ?? null,
+    officialRequestId: data?.officialRequestId ?? null,
+    actionDigest: actionDigest ?? null,
+    providerActionDigest: providerEvidence?.digest ?? null,
+    turnId: event?.turnId ?? data?.turnId ?? null,
+    nodeId: event?.nodeId ?? data?.nodeId ?? approval?.nodeId ?? null,
+    participantId:
+      event?.participantId
+      ?? data?.participantId
+      ?? approval?.participantId
+      ?? null,
+    adapterId:
+      event?.adapterId
+      ?? data?.adapterId
+      ?? approval?.adapterId
+      ?? null,
+  };
+};
+
+const permissionEventMatchesApproval = (event, approval) => {
+  if (
+    event?.type !== 'permission_request'
+    || !Number.isSafeInteger(event.seq)
+    || event.seq !== approval?.providerEventSeq
+  ) {
+    return false;
+  }
+  const expected = approval?.providerEventIdentity || {
+    seq: approval?.providerEventSeq ?? null,
+    officialRequestId: approval?.officialRequestId ?? null,
+    actionDigest: approval?.actionDigest ?? null,
+    providerActionDigest: approval?.providerActionDigest ?? null,
+    turnId: approval?.turnId ?? null,
+    nodeId: approval?.nodeId ?? null,
+    participantId: approval?.participantId ?? null,
+    adapterId: approval?.adapterId ?? null,
+  };
+  const actual = permissionEventIdentity(event, approval);
+  if (event?.permissionIdentity && typeof event.permissionIdentity === 'object') {
+    Object.assign(actual, clone(event.permissionIdentity));
+  }
+  return [
+    'seq',
+    'officialRequestId',
+    'actionDigest',
+    'providerActionDigest',
+    'turnId',
+    'nodeId',
+    'participantId',
+    'adapterId',
+  ].every((key) => (
+    !Object.hasOwn(expected, key)
+    || expected[key] === null
+    || expected[key] === actual[key]
+  ));
 };
 
 const nextPermissionRequestsFromEvidence = (receipt, expected) => {
@@ -497,6 +792,45 @@ export class CollabRuntime {
       return failure('invalid_request', 'invalid_request', 'run state is required');
     }
     const runId = state.run.runId;
+    const invalidateTrustedState = () => {
+      this.trustedStates.delete(runId);
+      this.startGrants.delete(runId);
+      for (const key of this.approvalStores.keys()) {
+        if (key.startsWith(`${runId}\0`)) this.approvalStores.delete(key);
+      }
+    };
+    const projectedNodes = Array.isArray(state.run.nodes)
+      ? state.run.nodes.map(trustedNodeProjection)
+      : [];
+    if (projectedNodes.some((node) => node === null)) {
+      invalidateTrustedState();
+      return failure(
+        'runtime_state_corrupt',
+        'runtime_state_corrupt',
+        'trusted run contains an invalid node authorization',
+      );
+    }
+    const managedNode = state.run.managedInitiator?.node;
+    if (managedNode) {
+      const projectedManagedNode = trustedNodeProjection(managedNode);
+      const managedParticipantId = state.run.managedInitiator?.participant?.participantId;
+      if (
+        !projectedManagedNode
+        || projectedManagedNode.participantId !== managedParticipantId
+      ) {
+        invalidateTrustedState();
+        return failure(
+          'runtime_state_corrupt',
+          'runtime_state_corrupt',
+          'managed initiator node authorization is invalid',
+        );
+      }
+      const existing = projectedNodes.findIndex(
+        (node) => node.nodeId === projectedManagedNode.nodeId,
+      );
+      if (existing >= 0) projectedNodes[existing] = projectedManagedNode;
+      else projectedNodes.push(projectedManagedNode);
+    }
     if (state.startGrant) {
       this.startGrants.set(runId, sanitize(state.startGrant));
     } else {
@@ -505,6 +839,10 @@ export class CollabRuntime {
     this.trustedStates.set(runId, {
       userId: state.userId || state.startGrant?.userId || null,
       startGrant: state.startGrant ? sanitize(state.startGrant) : null,
+      nodes: (
+        Array.isArray(state.run.nodes)
+        || projectedNodes.length > 0
+      ) ? projectedNodes : null,
     });
     return success('captured', { runId });
   }
@@ -624,6 +962,71 @@ export class CollabRuntime {
         return failure('paused', 'artifact_input_mismatch', 'accepted artifacts do not match the current turn dependencies');
       }
     }
+    const trustedState = this.trustedStates.get(run.runId);
+    const authorizedNodes = Array.isArray(trustedState?.nodes)
+      ? trustedState.nodes
+      : (Array.isArray(run.nodes) ? run.nodes : null);
+    if (run.mode === 'result' && !authorizedNodes) {
+      return failure(
+        'paused',
+        'workspace_authorization_unavailable',
+        'result workspace requires a trusted run node authorization',
+      );
+    }
+    const authorizedNode = authorizedNodes
+      ? authorizedNodes.find((candidate) => candidate?.nodeId === node?.nodeId)
+      : null;
+    const nodeScope = normalizeCollabWriteScope(
+      node?.writeScope ?? [],
+      'node.writeScope',
+    );
+    const authorizedNodeScope = authorizedNode
+      ? normalizeCollabWriteScope(
+          authorizedNode.writeScope ?? [],
+          'trustedNode.writeScope',
+        )
+      : null;
+    if (!nodeScope.ok || (authorizedNode && !authorizedNodeScope?.ok)) {
+      return normalizedFailure(
+        !nodeScope.ok ? nodeScope : authorizedNodeScope,
+        'prepareWorkspace',
+        'invalid_request',
+      );
+    }
+    if (run.mode === 'result' && authorizedNodes) {
+      if (!authorizedNode) {
+        return failure(
+          'stale_turn',
+          'stale_turn',
+          'result workspace node is absent from the trusted run plan',
+        );
+      }
+      if (
+        node?.participantId !== authorizedNode.participantId
+        || node?.nodeRevision !== authorizedNode.nodeRevision
+        || (node?.grantVersion ?? run.grantVersion ?? 1)
+          !== (authorizedNode.grantVersion ?? run.grantVersion ?? 1)
+      ) {
+        return failure(
+          'stale_turn',
+          'stale_turn',
+          'result workspace node no longer matches the trusted run plan',
+        );
+      }
+      if (
+        collabConstraintsDigest(nodeScope.value)
+        !== collabConstraintsDigest(authorizedNodeScope.value)
+      ) {
+        return failure(
+          'paused',
+          'write_scope_mismatch',
+          'result workspace node scope differs from the trusted run plan',
+        );
+      }
+    }
+    const resultWriteScope = run.mode === 'result'
+      ? [...authorizedNodeScope.value]
+      : [...nodeScope.value];
     const startGrant = this.startGrantFor(run.runId);
     const common = {
       runId: run.runId,
@@ -636,19 +1039,24 @@ export class CollabRuntime {
       environment: run.environment || {},
       adapterId: participant.adapterId,
       userId: startGrant?.userId || run.userId || null,
-      grantVersion: node.grantVersion || run.grantVersion || 1,
+      grantVersion:
+        authorizedNode?.grantVersion
+        || node.grantVersion
+        || run.grantVersion
+        || 1,
     };
     const prepared = run.mode === 'worktree'
       ? await this.worktreeManager.createWriterWorktree({
           ...common,
           expectedBranch: run.branch || null,
           expectedHead: run.expectedHead || null,
-          writeScope: node.writeScope || [],
+          writeScope: nodeScope.value,
           gitInputs: run.gitInputs || [],
           acceptedArtifacts: requestedArtifacts,
         })
       : await this.worktreeManager.createResultWorkspace({
           ...common,
+          writeScope: resultWriteScope,
           gitInputs: run.gitInputs || [],
         });
     if (!prepared?.ok) return normalizedFailure(prepared, 'prepareWorkspace', 'workspace_unavailable');
@@ -671,8 +1079,19 @@ export class CollabRuntime {
     // Only the injected workspace manager reaches this branch. Persisted
     // sessions and adapter output are checked later as observations.
     const expectedWriteScope = run.mode === 'worktree'
-      ? node.writeScope
-      : workspace.writeScope;
+      ? nodeScope.value
+      : resultWriteScope;
+    if (
+      run.mode === 'result'
+      && collabConstraintsDigest(workspace.writeScope || [])
+        !== collabConstraintsDigest(expectedWriteScope || [])
+    ) {
+      return failure(
+        'invalid_request',
+        'session_fence_mismatch',
+        'result workspace scope does not match the trusted run node',
+      );
+    }
     const brandedFence = isTrustedCollabExecutionFence(executionFence);
     const fenceCheck = await validateCollabExecutionFenceHandle(
       executionFence,
@@ -1606,7 +2025,10 @@ export class CollabRuntime {
           : bound;
       }
       if (receipt.ok !== true) {
-        if (['native_resume_unavailable', 'capability_unsupported'].includes(receipt.code)) {
+        if (
+          ['native_resume_unavailable', 'capability_unsupported']
+            .includes(receiptCode(receipt))
+        ) {
           this.releaseSessionBindings({
             runId: context.runId,
             participantId: context.participantId,
@@ -1649,7 +2071,10 @@ export class CollabRuntime {
         ? success('native', { session: bound.session, mode: receipt.mode || 'native' })
         : bound;
     } catch (error) {
-      if (['native_resume_unavailable', 'capability_unsupported'].includes(error?.code)) {
+      if (
+        ['native_resume_unavailable', 'capability_unsupported']
+          .includes(receiptCode(error))
+      ) {
         this.releaseSessionBindings({
           runId: context.runId,
           participantId: context.participantId,
@@ -1942,7 +2367,7 @@ export class CollabRuntime {
     };
   }
 
-  async readEvents(adapter, turn, cursor = 0) {
+  async readEvents(adapter, turn, cursor = 0, recovery = null) {
     if (typeof adapter?.readEvents !== 'function') {
       return failure(
         'capability_unavailable',
@@ -1951,7 +2376,7 @@ export class CollabRuntime {
       );
     }
     try {
-      return await adapter.readEvents(turn, cursor);
+      return await adapter.readEvents(turn, cursor, recovery);
     } catch (error) {
       return failure(
         'error',
@@ -2045,6 +2470,19 @@ export class CollabRuntime {
       if (expiresAt <= now) {
         return failure('paused', 'approval_expired', 'official permission request has expired');
       }
+      const providerEventSeq = Number.isSafeInteger(live.event.seq)
+        ? live.event.seq
+        : null;
+      const providerEventIdentity = {
+        seq: providerEventSeq,
+        officialRequestId,
+        actionDigest: collabConstraintsDigest(request.action),
+        providerActionDigest: providerEvidence.digest,
+        turnId: turn.turnId,
+        nodeId: node.nodeId,
+        participantId: participant.participantId,
+        adapterId: participant.adapterId,
+      };
       const requested = await storeReceipt.store.requestApproval({
         trustedChannel: true,
         actor: {
@@ -2067,9 +2505,7 @@ export class CollabRuntime {
         workspaceHandle,
         ...(providerAction !== undefined ? { providerAction } : {}),
         providerActionDigest: providerEvidence.digest,
-        providerEventSeq: Number.isSafeInteger(live.event.seq)
-          ? live.event.seq
-          : null,
+        providerEventSeq,
         action: request.action,
         expiresAt,
       });
@@ -2092,6 +2528,10 @@ export class CollabRuntime {
       live.approvalId = approval.approvalId;
       live.expiresAt = approval.expiresAt;
       live.sessionKey = approval.sessionKey;
+      live.providerEventIdentity = clone(
+        approval.providerEventIdentity || providerEventIdentity,
+      );
+      live.event.permissionIdentity = clone(live.providerEventIdentity);
       this.approvalBindings.set(approval.approvalId, {
         runId: run.runId,
         nodeId: node.nodeId,
@@ -2099,6 +2539,8 @@ export class CollabRuntime {
         participantId: participant.participantId,
         adapterId: participant.adapterId,
         officialRequestId,
+        providerEventSeq,
+        providerEventIdentity: clone(live.providerEventIdentity),
         sessionKey: approval.sessionKey,
         actionDigest: approval.actionDigest,
         providerActionDigest: approval.providerActionDigest,
@@ -2434,6 +2876,7 @@ export class CollabRuntime {
       for (const [key, request] of nextRequests) {
         this.pendingPermissions.set(key, request);
       }
+      this.releaseApprovalBinding(pendingApproval.approvalId);
       return success('permission_required', {
         decision,
         session: live.session,
@@ -2452,15 +2895,14 @@ export class CollabRuntime {
     });
     if (!continuation.ok) return continuation;
     if (decision === 'deny') {
+      this.releaseApprovalBinding(pendingApproval.approvalId);
       return success('denied', {
         decision,
         evidence: sanitize(responded),
         termination: sanitize(continuation.termination),
       });
     }
-    const payload = parseStructuredResult(continuation.result, {
-      adapterId: pendingApproval.adapterId,
-    });
+    const payload = continuation.result;
     if (!payload) {
       return failure(
         'error',
@@ -2468,6 +2910,7 @@ export class CollabRuntime {
         'allowed permission did not produce a current-turn result',
       );
     }
+    this.releaseApprovalBinding(pendingApproval.approvalId);
     return success('resumed', {
       decision,
       outcome: ['wait', 'propose', 'fail'].includes(payload.outcome)
@@ -2489,6 +2932,7 @@ export class CollabRuntime {
     adapter,
     session = null,
     cursor = 0,
+    durableAcknowledgements = [],
   }) {
     const binding = this.approvalBindings.get(pendingApproval?.approvalId) || null;
     const live = this.pendingPermissions.get(
@@ -2522,13 +2966,49 @@ export class CollabRuntime {
       adapterId: pendingApproval.adapterId,
       events: [],
     };
-    const read = await this.readEvents(adapter, officialTurn, cursor);
+    const durableSessionIds = new Set([
+      officialTurn.officialRef,
+      officialTurn.sessionId,
+      session?.officialRef,
+      session?.officialSessionId,
+      session?.relaySessionId,
+    ].filter(nonEmptyString));
+    if (nonEmptyString(pendingApproval?.sessionKey)) {
+      durableSessionIds.add(pendingApproval.sessionKey);
+    }
+    const recoveryBinding = {
+      officialRequestId: pendingApproval?.officialRequestId,
+      approvalId: pendingApproval?.approvalId,
+      runId: pendingApproval?.runId,
+      nodeId: pendingApproval?.nodeId,
+      turnId: pendingApproval?.turnId,
+      participantId: pendingApproval?.participantId,
+      decision: pendingApproval?.decision,
+      actionDigest: pendingApproval?.actionDigest,
+      providerActionDigest: pendingApproval?.providerActionDigest,
+      providerEventSeq: pendingApproval?.providerEventSeq,
+      providerEventIdentity: clone(
+        pendingApproval?.providerEventIdentity || null,
+      ),
+      grantVersion: pendingApproval?.grantVersion,
+      expiresAt: pendingApproval?.expiresAt,
+      sessionIds: [...durableSessionIds],
+    };
+    const read = await this.readEvents(
+      adapter,
+      officialTurn,
+      cursor,
+      recoveryBinding,
+    );
     if (!read?.ok) return normalizedFailure(read, 'readEvents');
     const events = Array.isArray(read.events)
       ? sanitize(read.events)
       : (Array.isArray(read.result?.events)
           ? sanitize(read.result.events)
           : (Array.isArray(read.data?.events) ? sanitize(read.data.events) : []));
+    const persistedEvents = Array.isArray(officialTurn.events)
+      ? officialTurn.events
+      : [];
     const foreignTurn = events.find((event) => (
       event?.turnId !== undefined
       && event.turnId !== pendingApproval.turnId
@@ -2540,44 +3020,31 @@ export class CollabRuntime {
         'official event evidence belongs to another turn',
       );
     }
-    const acknowledgements = events.filter((event) => (
+    const providerAcknowledgements = events.filter((event) => (
       event?.type === 'authorization_ack'
       || event?.type === 'authorization.ack'
     ));
-    const expectedSessionId = officialTurn.sessionId
-      || session?.officialSessionId
-      || session?.officialRef
-      || session?.relaySessionId
-      || null;
-    const acknowledgementMatches = (event) => {
-      const data = event.data || {};
-      const rawAction = data.action || null;
-      const providerEvidence = collabProviderEvidenceDigest({
-        ...(rawAction ? { providerAction: rawAction } : {}),
-        ...(data.providerActionDigest !== undefined
-          ? { providerActionDigest: data.providerActionDigest }
-          : {}),
-      });
-      return (
-        Number.isSafeInteger(event.seq)
-        && event.seq > cursor
-        && event.turnId === pendingApproval.turnId
-        && data.officialRequestId === pendingApproval.officialRequestId
-        && data.approvalId === pendingApproval.approvalId
-        && data.runId === pendingApproval.runId
-        && data.nodeId === pendingApproval.nodeId
-        && data.turnId === pendingApproval.turnId
-        && data.sessionId
-        && data.sessionId === expectedSessionId
-        && data.participantId === pendingApproval.participantId
-        && data.decision === pendingApproval.decision
-        && data.actionDigest === pendingApproval.actionDigest
-        && data.grantVersion === pendingApproval.grantVersion
-        && data.expiresAt === pendingApproval.expiresAt
-        && providerEvidence?.digest === pendingApproval.providerActionDigest
-      );
-    };
-    const conflictingAcknowledgement = acknowledgements.find((event) => {
+    const persistedAcknowledgements = persistedEvents.filter((event) => (
+      event?.type === 'authorization_ack'
+      || event?.type === 'authorization.ack'
+    ));
+    const durableAckEvidence = Array.isArray(durableAcknowledgements)
+      ? durableAcknowledgements.filter((event) => (
+          event?.type === 'authorization_ack'
+          || event?.type === 'authorization.ack'
+        ))
+      : [];
+    const acknowledgements = [
+      ...providerAcknowledgements,
+      ...persistedAcknowledgements,
+      ...durableAckEvidence,
+    ];
+    const completeAcknowledgements = acknowledgements.filter(
+      completeRecoveryAcknowledgement,
+    );
+    const acknowledgementMatches = (event) =>
+      recoveryAcknowledgementMatches(event, recoveryBinding);
+    const conflictingAcknowledgement = completeAcknowledgements.find((event) => {
       const data = event.data || {};
       const sameRequest = (
         data.officialRequestId === pendingApproval.officialRequestId
@@ -2592,30 +3059,137 @@ export class CollabRuntime {
         'official acknowledgement reused the request with different approval evidence',
       );
     }
-    const exactAcknowledgement = acknowledgements.find(acknowledgementMatches);
+    const exactAcknowledgement = completeAcknowledgements.reduce(
+      (earliest, event) => (
+        acknowledgementMatches(event)
+        && (
+          !earliest
+          || event.seq < earliest.seq
+        )
+          ? event
+          : earliest
+      ),
+      null,
+    );
     if (!exactAcknowledgement) {
       return failure(
         'paused',
-        acknowledgements.length > 0
+        completeAcknowledgements.length > 0
           ? 'permission_recovery_mismatch'
           : 'permission_decision_unconfirmed',
-        acknowledgements.length > 0
+        completeAcknowledgements.length > 0
           ? 'official acknowledgement does not match the exact pending approval'
           : 'official events do not prove that the decision was delivered',
       );
     }
-
-    const resultEntry = events.findLast((event) => event?.type === 'result') || null;
-    const terminationEntry = events.findLast(
-      (event) => event?.type === 'termination',
-    ) || null;
+    const acknowledgementOrderingSequence = exactAcknowledgement.seq;
+    const resultIndex = events.findLastIndex((event) => event?.type === 'result');
+    const resultEntry = resultIndex >= 0 ? events[resultIndex] : null;
+    const recoveryCursorValue = (
+      Number.isSafeInteger(cursor)
+      && cursor >= 0
+    ) ? cursor : 0;
+    const allowUnanchoredPostCursor = (
+      acknowledgementOrderingSequence <= recoveryCursorValue
+    );
+    const windowTerminationOrdering = earliestTerminationAfterAcknowledgement(
+      events,
+      exactAcknowledgement,
+      {
+        acknowledgementMatches,
+        postCursorStartIndex: -1,
+        allowUnanchoredPostCursor,
+      },
+    );
+    const persistedCursorIndex = persistedEvents.reduce(
+      (found, event, index) => (
+        Number.isSafeInteger(event?.seq)
+        && event.seq <= recoveryCursorValue
+          ? index
+          : found
+      ),
+      -1,
+    );
+    const persistedTerminationOrdering = earliestTerminationAfterAcknowledgement(
+      persistedEvents,
+      exactAcknowledgement,
+      {
+        acknowledgementMatches,
+        postCursorStartIndex: persistedCursorIndex,
+        allowUnanchoredPostCursor,
+      },
+    );
+    if (
+      windowTerminationOrdering.orderingUnproven
+      || persistedTerminationOrdering.orderingUnproven
+    ) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'official termination ordering cannot be proven across mixed event sources',
+      );
+    }
+    const windowTermination = windowTerminationOrdering.boundary;
+    const persistedTermination = persistedTerminationOrdering.boundary;
+    const combinedTermination = earliestTerminationBoundary(
+      windowTermination,
+      persistedTermination,
+    );
+    if (combinedTermination.orderingUnproven) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'official termination ordering is ambiguous across mixed event sources',
+      );
+    }
+    const terminationBoundary = combinedTermination.boundary;
+    const terminationBoundarySource = (
+      terminationBoundary
+      && terminationBoundary === windowTermination
+    ) ? 'window' : 'persisted';
+    const terminationEntry = terminationBoundary?.event || null;
     const termination = terminationEntry?.data
       ?? terminationEvidenceOf({ turn: officialTurn });
-    const permissionEvents = events.filter((event) => (
-      event?.type === 'permission_request'
-      && Number.isSafeInteger(event.seq)
-      && event.seq > exactAcknowledgement.seq
-    ));
+    if (!Number.isSafeInteger(pendingApproval.providerEventSeq)) {
+      return failure(
+        'effect_unknown',
+        'runtime_state_corrupt',
+        'durable permission approval has no exact provider event sequence',
+      );
+    }
+    const allPermissionEvents = events.filter(
+      (event) => event?.type === 'permission_request',
+    );
+    const permissionSequenceCounts = new Map();
+    for (const event of allPermissionEvents) {
+      if (!Number.isSafeInteger(event.seq)) continue;
+      permissionSequenceCounts.set(
+        event.seq,
+        (permissionSequenceCounts.get(event.seq) || 0) + 1,
+      );
+    }
+    if ([...permissionSequenceCounts.values()].some((count) => count > 1)) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'official permission events reused a provider sequence and cannot be consumed exactly',
+      );
+    }
+    const consumedPermissionEvents = allPermissionEvents.filter((event) =>
+      permissionEventMatchesApproval(event, pendingApproval));
+    if (consumedPermissionEvents.length !== 1) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        consumedPermissionEvents.length === 0
+          ? 'official permission event matching the durable approval is missing'
+          : 'official permission event identity is ambiguous',
+      );
+    }
+    const consumedPermissionEvent = consumedPermissionEvents[0];
+    const permissionEvents = allPermissionEvents.filter(
+      (event) => event !== consumedPermissionEvent,
+    );
     if (permissionEvents.length > 0) {
       const permissionRequests = permissionEvents.map((event) => event.data);
       const validated = nextPermissionRequestsFromEvidence({
@@ -2695,7 +3269,7 @@ export class CollabRuntime {
           acknowledgement: clone(exactAcknowledgement),
         },
         termination: clone(terminationEntry?.data || null),
-        cursor: events.at(-1)?.seq ?? cursor,
+        cursor: recoveryCursor(read, events, cursor),
       });
     }
     if (!termination) {
@@ -2706,7 +3280,7 @@ export class CollabRuntime {
           events: clone(events),
           acknowledgement: clone(exactAcknowledgement),
         },
-        cursor: events.at(-1)?.seq ?? cursor,
+        cursor: recoveryCursor(read, events, cursor),
       });
     }
     if (pendingApproval.decision === 'deny') {
@@ -2718,7 +3292,7 @@ export class CollabRuntime {
           acknowledgement: clone(exactAcknowledgement),
         },
         termination: clone(termination),
-        cursor: events.at(-1)?.seq ?? cursor,
+        cursor: recoveryCursor(read, events, cursor),
       });
     }
     if (!resultEntry) {
@@ -2728,10 +3302,37 @@ export class CollabRuntime {
         'official decision was acknowledged without a current-turn result',
       );
     }
-    const result = resultEntry.data?.result
-      ?? resultEntry.data?.text
-      ?? resultEntry.data;
-    const payload = parseStructuredResult(result, {
+    const resultOrdering = permissionResultOrdering({
+      resultEntry,
+      resultIndex,
+      terminationBoundary,
+      source: terminationBoundarySource,
+      windowTermination,
+      persistedTermination,
+      persistedEvents,
+    });
+    if (resultOrdering.unproven) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'permission result and termination ordering cannot be proven across mixed event sources',
+      );
+    }
+    if (resultOrdering.late) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'permission result was observed after turn termination',
+      );
+    }
+    const result = resultEntry.data
+      ?? resultEntry.result
+      ?? resultEntry.text;
+    const {
+      payload,
+      bindingMismatch,
+    } = normalizePermissionResult(result, {
+      turnId: pendingApproval.turnId,
       adapterId: pendingApproval.adapterId,
     });
     if (!payload) {
@@ -2739,6 +3340,13 @@ export class CollabRuntime {
         'effect_unknown',
         'effect_unknown',
         'official continuation result could not be normalized',
+      );
+    }
+    if (bindingMismatch) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        `permission result payload belongs to another ${bindingMismatch}`,
       );
     }
     return success('resumed', {
@@ -2754,7 +3362,7 @@ export class CollabRuntime {
         acknowledgement: clone(exactAcknowledgement),
       },
       termination: clone(termination),
-      cursor: events.at(-1)?.seq ?? cursor,
+      cursor: recoveryCursor(read, events, cursor),
     });
   }
 

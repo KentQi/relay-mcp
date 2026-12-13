@@ -29,6 +29,7 @@ import {
   writeFileAtomic,
 } from '../../util.mjs';
 import { ensureGitignoreBaseline } from '../../config.mjs';
+import { normalizeCollabWriteScope } from './contract.mjs';
 import {
   isGitObjectId,
   readGitObjectFormat,
@@ -49,6 +50,13 @@ import { validateCollabWrite } from './permissions.mjs';
 const execFileAsync = promisify(execFile);
 const COLLAB_ROOT = '.relay/collab';
 const MAX_ARTIFACT_BYTES = 64 * 1024 * 1024;
+
+const sameStringSet = (left, right) => {
+  const leftValues = [...new Set(Array.isArray(left) ? left : [])].sort();
+  const rightValues = [...new Set(Array.isArray(right) ? right : [])].sort();
+  return leftValues.length === rightValues.length
+    && leftValues.every((value, index) => value === rightValues[index]);
+};
 const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 const MAX_CAPTURE_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_CAPTURE_TOTAL_BYTES = 64 * 1024 * 1024;
@@ -3290,6 +3298,15 @@ export const createCollabWorktreeManager = ({
     if (!Array.isArray(writeScope) || writeScope.some((item) => typeof item !== 'string')) {
       return failure('invalid_request', 'invalid_request', 'writeScope must be an array of paths');
     }
+    const normalizedWriteScope = normalizeCollabWriteScope(writeScope);
+    if (!normalizedWriteScope.ok) {
+      return failure(
+        'invalid_request',
+        'invalid_request',
+        normalizedWriteScope.message || 'writeScope is invalid',
+      );
+    }
+    writeScope = normalizedWriteScope.value;
     if (userId !== null && (typeof userId !== 'string' || userId.trim() === '')) {
       return failure('invalid_request', 'invalid_request', 'userId must be a non-empty string');
     }
@@ -3489,7 +3506,18 @@ export const createCollabWorktreeManager = ({
             'active node worktree belongs to another execution root or branch',
           );
         }
-        if (JSON.stringify(previous.writeScope) !== JSON.stringify(writeScope)) {
+        const previousScope = normalizeCollabWriteScope(
+          previous.writeScope,
+          'previous.executionFence.writeScope',
+        );
+        if (!previousScope.ok) {
+          return failure(
+            'paused',
+            'runtime_state_corrupt',
+            previousScope.message || 'active node worktree has an invalid writeScope',
+          );
+        }
+        if (!sameStringSet(previousScope.value, writeScope)) {
           return failure('paused', 'write_scope_changed', 'active node worktree has another writeScope');
         }
         if (JSON.stringify(previous.acceptedArtifacts || []) !== JSON.stringify(acceptedRead.value)) {
@@ -3519,7 +3547,7 @@ export const createCollabWorktreeManager = ({
         }
         const restored = await createCollabExecutionFence({
           workspaceRoot: valid.absolute,
-          writeScope: previous.writeScope,
+          writeScope,
           tempRoot: materializedInputs ? tempRoot : previous.executionFence?.tempRoot,
           userId: previous.executionFence?.userId || null,
           grantVersion: previous.executionFence?.grantVersion || null,
@@ -3527,8 +3555,41 @@ export const createCollabWorktreeManager = ({
           readPaths: materializedReadPaths(materializedInputs),
         });
         if (!restored.ok) return restored;
+        const previousFenceScope = normalizeCollabWriteScope(
+          previous.executionFence?.writeScope,
+          'previous.executionFence.writeScope',
+        );
+        const canonicalScopePersisted = (
+          previousFenceScope.ok
+          && JSON.stringify(previous.writeScope) === JSON.stringify(writeScope)
+          && JSON.stringify(previousFenceScope.value)
+            === JSON.stringify(writeScope)
+          && JSON.stringify(previous.executionFence?.writeScope)
+            === JSON.stringify(writeScope)
+        );
+        if (!canonicalScopePersisted) {
+          previous.writeScope = [...writeScope];
+          previous.executionFence = restored.fence.toRecord();
+          try {
+            await writeJsonState(paths.worktrees, worktreeState, {
+              expectedHash: readWorktrees.hash,
+            });
+          } catch (error) {
+            return failure(
+              'error',
+              'worktree_state_write_failed',
+              error?.message || String(error),
+            );
+          }
+        }
         return success('ready', {
-          worktree: publicWorktree(previous, restored.fence),
+          worktree: publicWorktree(
+            {
+              ...previous,
+              writeScope: [...writeScope],
+            },
+            restored.fence,
+          ),
           reused: true,
         });
       }
@@ -3641,6 +3702,7 @@ export const createCollabWorktreeManager = ({
     adapterId = null,
     userId = null,
     grantVersion = 1,
+    writeScope,
   } = {}) => {
     if (!safeId(runId) || !safeId(nodeId)) {
       return failure('invalid_request', 'invalid_request', 'runId and nodeId must be safe ids');
@@ -3658,6 +3720,18 @@ export const createCollabWorktreeManager = ({
     if (!Number.isInteger(grantVersion) || grantVersion < 1) {
       return failure('invalid_request', 'invalid_request', 'grantVersion must be a positive integer');
     }
+    if (!Array.isArray(writeScope) || writeScope.some((item) => typeof item !== 'string')) {
+      return failure('invalid_request', 'invalid_request', 'writeScope must be an array of paths');
+    }
+    const normalizedWriteScope = normalizeCollabWriteScope(writeScope);
+    if (!normalizedWriteScope.ok) {
+      return failure(
+        'invalid_request',
+        'invalid_request',
+        normalizedWriteScope.message || 'writeScope is invalid',
+      );
+    }
+    writeScope = normalizedWriteScope.value;
     const root = await resolveRoot();
     const objectFormat = await readGitObjectFormat(root);
     if (!objectFormat) {
@@ -3699,7 +3773,7 @@ export const createCollabWorktreeManager = ({
     }
     const fencePreflight = await preflightCollabExecutionFence({
       workspaceRoot: target,
-      writeScope: ['**'],
+      writeScope,
       denyReadRoots: [root],
       readPaths: [],
       readMode: 'approved-inputs',
@@ -3762,6 +3836,13 @@ export const createCollabWorktreeManager = ({
         if (previous.mode !== 'result') {
           return failure('paused', 'workspace_conflict', 'node already owns an active worktree');
         }
+        if (!sameStringSet(previous.writeScope, writeScope)) {
+          return failure(
+            'paused',
+            'write_scope_changed',
+            'active result workspace has another writeScope',
+          );
+        }
         if (
           JSON.stringify(previous.inputRefs || []) !== JSON.stringify(inputRefsRead.value)
           || JSON.stringify(previous.gitInputs || []) !== JSON.stringify(gitInputsRead.value)
@@ -3803,7 +3884,10 @@ export const createCollabWorktreeManager = ({
         });
         if (!restored.ok) return restored;
         return success('ready', {
-          workspace: publicWorktree(previous, restored.fence),
+          workspace: publicWorktree({
+            ...previous,
+            writeScope,
+          }, restored.fence),
           reused: true,
         });
       }
@@ -3837,7 +3921,7 @@ export const createCollabWorktreeManager = ({
         if (!contained(runBase, actual)) throw new Error('result workspace realpath escaped its run directory');
         const fenced = await createCollabExecutionFence({
           workspaceRoot: actual,
-          writeScope: ['**'],
+          writeScope,
           denyReadRoots: [root],
           readPaths: materializedReadPaths(materializedInputs),
           readMode: 'approved-inputs',

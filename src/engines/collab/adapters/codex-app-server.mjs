@@ -17,6 +17,10 @@ import {
   minimalAdapterEnvironment,
   resolveAdapterBinary,
 } from './registry.mjs';
+import {
+  recoveryEventWindow,
+  recoveryNextCursor,
+} from './recovery-window.mjs';
 
 export const CODEX_APP_SERVER_DEFAULT_BINARY = 'codex';
 export const CODEX_APP_SERVER_TRANSPORT = 'app-server';
@@ -1863,13 +1867,12 @@ export const createCodexAppServerAdapter = (options = {}) => {
       return completeTurn(session, turn);
     },
 
-    async readEvents(turn, cursor = 0) {
+    async readEvents(turn, cursor = 0, recovery = null) {
       if (!turn || !Array.isArray(turn.events)) {
         return failure('invalid_request', 'invalid_request', 'turn is missing its event log');
       }
-      const last = Number.isInteger(cursor) && cursor >= 0 ? cursor : 0;
-      const events = turn.events.filter((event) => event.seq > last);
-      const nextCursor = events.length ? events.at(-1).seq : last;
+      const events = recoveryEventWindow(turn.events, cursor, recovery);
+      const nextCursor = recoveryNextCursor(events, cursor);
       return success('events', {
         result: { events, nextCursor },
         events,

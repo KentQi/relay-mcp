@@ -17,6 +17,10 @@ import {
   minimalAdapterEnvironment,
   resolveAdapterBinary,
 } from './registry.mjs';
+import {
+  recoveryEventWindow,
+  recoveryNextCursor,
+} from './recovery-window.mjs';
 import { validateCollabExecutionFenceHandle } from '../execution-fence.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 
@@ -160,6 +164,50 @@ const parseJsonLines = (stdout) => {
   return events;
 };
 
+const appendNormalizedEvent = (turn, raw) => {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw
+    : { type: 'event', data: raw };
+  const data = source.data && typeof source.data === 'object'
+    ? source.data
+    : Object.fromEntries(
+        Object.entries(source).filter(([key]) => ![
+          'seq',
+          'turnId',
+          'type',
+          'data',
+          'rawType',
+          'sourceLine',
+          'at',
+          'respondedAt',
+        ].includes(key)),
+      );
+  const lastSeq = turn.events.reduce(
+    (current, event) => (
+      Number.isSafeInteger(event?.seq)
+        ? Math.max(current, event.seq)
+        : current
+    ),
+    0,
+  );
+  const event = {
+    seq: lastSeq + 1,
+    turnId: turn.turnId,
+    type: source.type || 'event',
+    data,
+    ...(source.rawType ? { rawType: source.rawType } : {}),
+    ...(Number.isSafeInteger(source.sourceLine)
+      ? { sourceLine: source.sourceLine }
+      : {}),
+    ...(typeof source.at === 'string' ? { at: source.at } : {}),
+    ...(typeof source.respondedAt === 'string'
+      ? { respondedAt: source.respondedAt }
+      : {}),
+  };
+  turn.events.push(event);
+  return event;
+};
+
 const resultFromEvents = (events) => {
   const final = [...events].reverse().find((event) => event?.type === 'result');
   if (!final) {
@@ -175,7 +223,10 @@ const resultFromEvents = (events) => {
       stopReason: null,
     };
   }
-  let summary = final.result;
+  const finalData = final.data && typeof final.data === 'object'
+    ? final.data
+    : final;
+  let summary = finalData.result ?? finalData.text ?? finalData;
   if (typeof summary === 'string') {
     try {
       summary = JSON.parse(summary);
@@ -184,20 +235,20 @@ const resultFromEvents = (events) => {
     }
   }
   return {
-    ok: final.is_error !== true,
-    status: final.is_error === true ? 'error' : 'completed',
+    ok: finalData.is_error !== true,
+    status: finalData.is_error === true ? 'error' : 'completed',
     result: {
       summary,
-      permissionDenials: Array.isArray(final.permission_denials)
-        ? clone(final.permission_denials)
+      permissionDenials: Array.isArray(finalData.permission_denials)
+        ? clone(finalData.permission_denials)
         : [],
-      raw: clone(final),
+      raw: clone(finalData),
     },
-    termination: final,
+    termination: finalData,
     stopReason:
-      final.stop_reason
-      || final.stopReason
-      || final.subtype
+      finalData.stop_reason
+      || finalData.stopReason
+      || finalData.subtype
       || null,
   };
 };
@@ -696,9 +747,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     const approval = pending.session.permissionApprovals?.find(
       (item) => item.approvalId === authorization.approvalId,
     );
-    const ack = {
-      seq: pending.turn.events.length + 1,
-      turnId: pending.turn.turnId,
+    const ack = appendNormalizedEvent(pending.turn, {
       type: 'authorization_ack',
       data: {
         officialRequestId: pending.request.officialRequestId,
@@ -714,8 +763,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         grantVersion: pending.request.grantVersion,
         expiresAt: pending.request.expiresAt,
       },
-    };
-    pending.turn.events.push(ack);
+    });
     return ack;
   };
 
@@ -748,7 +796,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     if (value === '' || !runtime) return;
     runtime.stdoutLinesObserved += 1;
     try {
-      runtime.turn.events.push(JSON.parse(value));
+      appendNormalizedEvent(runtime.turn, JSON.parse(value));
     } catch (error) {
       runtime.stdoutParseError = new Error(
         `invalid Claude stream-json line: ${safeMessage(error)}`,
@@ -771,9 +819,9 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       try {
         if (runtime?.stdoutParseError) throw runtime.stdoutParseError;
         const observedStdoutLines = runtime?.stdoutLinesObserved || 0;
-        turn.events.push(
-          ...parseJsonLines(response?.stdout).slice(observedStdoutLines),
-        );
+        for (const event of parseJsonLines(response?.stdout).slice(observedStdoutLines)) {
+          appendNormalizedEvent(turn, event);
+        }
       } catch (parseError) {
         turn.status = 'error';
         turn.result = {
@@ -785,11 +833,15 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       }
 
       const init = turn.events.find(
-        (event) => event?.type === 'system' && nonEmptyString(event.session_id),
+        (event) => (
+          event?.type === 'system'
+          && nonEmptyString(event.data?.session_id ?? event.session_id)
+        ),
       );
       if (init) {
-        session.officialRef = init.session_id;
-        turn.officialSessionId = init.session_id;
+        const sessionId = init.data?.session_id ?? init.session_id;
+        session.officialRef = sessionId;
+        turn.officialSessionId = sessionId;
       }
 
       const outcome = resultFromEvents(turn.events);
@@ -1055,10 +1107,8 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     pending.timer.unref?.();
     pendingPermissions.set(permissionRequestId, pending);
     turn.permissionRequests.push(request);
-    turn.events.push({
-      seq: turn.events.length + 1,
+    appendNormalizedEvent(turn, {
       type: 'permission_request',
-      turnId: turn.turnId,
       data: request,
     });
     notifyTurn(turn);
@@ -1618,16 +1668,17 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       return waitForTurnState(session, turn);
     },
 
-    async readEvents(turn, cursor = 0) {
+    async readEvents(turn, cursor = 0, recovery = null) {
       if (!turn || !Array.isArray(turn.events)) {
         return failure('invalid_request', 'invalid_turn', 'turn event log is unavailable');
       }
-      const start = Number.isInteger(cursor) && cursor >= 0 ? cursor : 0;
-      const events = clone(turn.events.slice(start));
+      const events = clone(
+        recoveryEventWindow(turn.events, cursor, recovery),
+      );
       return success('events', {
         result: {
           events,
-          nextCursor: start + events.length,
+          nextCursor: recoveryNextCursor(events, cursor),
         },
         turn,
       });

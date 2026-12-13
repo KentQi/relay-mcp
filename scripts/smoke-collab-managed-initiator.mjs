@@ -100,9 +100,159 @@ const setup = async (t, script, options = {}) => {
       }),
       ...options.adapters,
     },
+    worktreeManager: options.worktreeManager,
   });
   return { store, runId, scheduler, initiator };
 };
+
+test('managed_initiator_result_workspace_uses_its_trusted_control_node', async (t) => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-managed-manager-'));
+  t.after(() => rm(fixtureRoot, { recursive: true, force: true }));
+  const workspaceRoot = await realpath(await mkdtemp(path.join(fixtureRoot, 'workspace-')));
+  const tempRoot = path.join(workspaceRoot, '.tmp');
+  await mkdir(tempRoot);
+  let managerCalls = 0;
+  const manager = {
+    async createResultWorkspace(input) {
+      managerCalls += 1;
+      assert.deepEqual(input.writeScope, []);
+      const record = {
+        version: 1,
+        verified: true,
+        backend: 'sandbox-exec',
+        workspaceRoot,
+        tempRoot,
+        writeScope: [],
+        userId: input.userId ?? null,
+        grantVersion: input.grantVersion,
+        denyReadRoots: [],
+        readMode: 'workspace',
+        readPaths: [],
+        network: false,
+        networkPolicy: 'denied',
+      };
+      return {
+        ok: true,
+        status: 'ready',
+        reused: managerCalls > 1,
+        workspace: {
+          path: workspaceRoot,
+          writeScope: [],
+          executionFence: {
+            ...record,
+            wrapInvocation({ binary, args }) {
+              return { binary, args: [...args], argv: [binary, ...args] };
+            },
+            toRecord() {
+              return structuredClone(record);
+            },
+          },
+        },
+      };
+    },
+    async releaseWorkspace() {
+      return { ok: true, status: 'released' };
+    },
+  };
+  let calls = 0;
+  const fixture = await setup(t, async ({ input }) => {
+    calls += 1;
+    if (calls === 1) return { body: { action: plan, processedMessageIds: [] } };
+    return {
+      body: {
+        action: null,
+        processedMessageIds: input.inputSnapshot.messageIds,
+      },
+    };
+  }, {
+    worktreeManager: manager,
+  });
+
+  await fixture.scheduler.run(fixture.runId);
+  const { run } = (await fixture.store.recover(fixture.runId)).state;
+  assert.equal(managerCalls > 0, true);
+  assert.equal(run.planRevision, 1);
+  assert.notEqual(run.blocked?.code, 'stale_turn');
+});
+
+test('scheduler_authorize_blocks_an_invalid_trusted_projection_after_a_valid_capture', async (t) => {
+  const fixture = await setup(t, async () => ({
+    body: { action: null, processedMessageIds: [] },
+  }));
+  const initial = await fixture.store.recover(fixture.runId);
+  const captured = fixture.scheduler.runtime.captureTrustedState(initial.state);
+  assert.equal(captured.ok, true, JSON.stringify(captured));
+
+  await fixture.store.transact(fixture.runId, {}, (state) => {
+    state.run.managedInitiator.node.writeScope = ['src/**', 7];
+    return { state, events: [] };
+  });
+  const rejected = await fixture.scheduler.authorize({
+    root: initial.state.run.controlRoot,
+    action: 'authorize',
+    runId: fixture.runId,
+    approvalId: 'approval-after-invalid-trusted-state',
+    decision: 'allow',
+    requestId: 'authorize-after-invalid-trusted-state',
+  }, {
+    identity: {
+      kind: 'user',
+      id: 'user-1',
+      authenticated: true,
+    },
+  });
+
+  assert.equal(rejected.status, 'rejected', JSON.stringify(rejected));
+  assert.equal(rejected.code, 'runtime_state_corrupt');
+  assert.equal(fixture.scheduler.runtime.trustedStates.has(fixture.runId), false);
+  const recovered = await fixture.store.recover(fixture.runId);
+  assert.equal(recovered.state.run.blocked?.code, 'runtime_state_corrupt');
+});
+
+test('scheduler_dispatch_blocks_invalid_managed_and_ordinary_projections_before_manager', async (t) => {
+  for (const projection of ['ordinary', 'managed']) {
+    let managerCalls = 0;
+    const fixture = await setup(t, async () => ({
+      body: { action: null, processedMessageIds: [] },
+    }), {
+      worktreeManager: {
+        async createResultWorkspace() {
+          managerCalls += 1;
+          return {
+            ok: false,
+            status: 'paused',
+            code: 'unexpected_manager_call',
+            message: 'manager must not run after trusted projection failure',
+          };
+        },
+      },
+    });
+    const initial = await fixture.store.recover(fixture.runId);
+    const captured = fixture.scheduler.runtime.captureTrustedState(initial.state);
+    assert.equal(captured.ok, true, JSON.stringify(captured));
+
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      if (projection === 'ordinary') {
+        state.run.nodes = [{
+          nodeId: 'ordinary-invalid',
+          participantId: 'forged-ordinary-participant',
+          nodeRevision: 1,
+          grantVersion: 1,
+          writeScope: ['src/**', 7],
+        }];
+      } else {
+        state.run.managedInitiator.node.nodeRevision = 1.5;
+      }
+      return { state, events: [] };
+    });
+
+    await fixture.scheduler.run(fixture.runId);
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(managerCalls, 0, projection);
+    assert.equal(recovered.state.run.blocked?.code, 'runtime_state_corrupt');
+    assert.equal(fixture.scheduler.runtime.trustedStates.has(fixture.runId), false);
+  }
+});
 
 test('a managed initiator plans and consumes a worker result without an execution node', async (t) => {
   const calls = [];

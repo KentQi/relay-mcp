@@ -5,7 +5,10 @@ import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
+import {
+  ADAPTER_OPERATIONS,
+  collabConstraintsDigest,
+} from '../src/engines/collab/contract.mjs';
 import { createAdapterRegistry } from '../src/engines/collab/adapters/registry.mjs';
 import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
 
@@ -678,9 +681,20 @@ test('runtime_kimi_open_and_resume_route_updates_to_the_bound_session', async (t
       controlRoot: cwd,
       mode: 'result',
       userId: 'user-1',
+      grantVersion: 1,
+      nodes: [{
+        nodeId: 'node-kimi',
+        participantId: 'participant-1',
+        nodeRevision: 1,
+        grantVersion: 1,
+        writeScope: ['src/**'],
+      }],
     },
     node: {
       nodeId: 'node-kimi',
+      participantId: 'participant-1',
+      nodeRevision: 1,
+      grantVersion: 1,
       writeScope: ['src/**'],
     },
     participant: {
@@ -761,6 +775,126 @@ test('runtime_kimi_open_and_resume_route_updates_to_the_bound_session', async (t
       .map((event) => event.data.text),
     ['bound restore answer'],
   );
+});
+
+test('kimi_read_events_preserves_all_pre_cursor_permissions_without_adapter_ack_filtering', async (t) => {
+  const { createKimiAcpAdapter } = await loadAdapterModule();
+  const adapter = createKimiAcpAdapter({
+    binary: '/fixture/kimi',
+    profile: {
+      version: '2.9.1',
+      verified: true,
+      evidenceRef: 'fixture://kimi-recovery-window',
+      transport: 'kimi-acp-jsonl',
+      authentication: {
+        status: 'authenticated',
+        evidenceRef: 'fixture://kimi-recovery-auth',
+      },
+      operations: ['probe', 'openSession', 'startTurn', 'readEvents', 'respondPermission'],
+      supportsEffort: false,
+    },
+  });
+  const turnId = 'turn-kimi-recovery-window';
+  const actionDigest = collabConstraintsDigest({
+    kind: 'file_read',
+    path: 'src/kimi-recovery-window.txt',
+  });
+  const providerActionDigest = collabConstraintsDigest({
+    raw: 'kimi-recovery-window-provider-action',
+  });
+  const recovery = {
+    officialRequestId: 'permission-kimi-consumed',
+    approvalId: 'approval-kimi-consumed',
+    runId: 'run-kimi-recovery-window',
+    nodeId: 'node-kimi-recovery-window',
+    turnId,
+    participantId: 'kimi-worker',
+    decision: 'deny',
+    actionDigest,
+    providerActionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 30_000,
+    sessionIds: ['session-kimi-recovery-window'],
+  };
+  const turn = {
+    adapterId: 'kimi-code',
+    turnId,
+    events: [
+      {
+        seq: 4,
+        turnId,
+        type: 'authorization_ack',
+        data: { officialRequestId: 'permission-kimi-unconsumed' },
+      },
+      {
+        seq: 5,
+        turnId,
+        type: 'permission_request',
+        data: { officialRequestId: 'permission-kimi-unconsumed' },
+      },
+      {
+        seq: 7,
+        turnId,
+        type: 'permission_request',
+        data: { officialRequestId: 'permission-kimi-consumed' },
+      },
+      {
+        seq: 8,
+        turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: 'permission-kimi-unrelated',
+          approvalId: 'approval-kimi-unrelated',
+          turnId,
+        },
+      },
+      {
+        seq: 9,
+        turnId: 'turn-kimi-foreign',
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: 'permission-kimi-consumed',
+          approvalId: 'approval-kimi-consumed',
+          turnId: 'turn-kimi-foreign',
+        },
+      },
+      {
+        seq: 10,
+        turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: recovery.officialRequestId,
+          approvalId: recovery.approvalId,
+          runId: recovery.runId,
+          nodeId: recovery.nodeId,
+          turnId: recovery.turnId,
+          sessionId: recovery.sessionIds[0],
+          participantId: recovery.participantId,
+          decision: recovery.decision,
+          actionDigest: recovery.actionDigest,
+          providerActionDigest: recovery.providerActionDigest,
+          grantVersion: recovery.grantVersion,
+          expiresAt: recovery.expiresAt,
+        },
+      },
+    ],
+  };
+
+  const read = await adapter.readEvents(turn, 10, recovery);
+  assert.equal(read.ok, true, JSON.stringify(read));
+  assert.deepEqual(
+    read.result.events
+      .filter((event) => event.type === 'permission_request')
+      .map((event) => event.data.officialRequestId),
+    ['permission-kimi-unconsumed', 'permission-kimi-consumed'],
+  );
+  assert.deepEqual(
+    read.result.events
+      .filter((event) => event.type === 'authorization_ack')
+      .map((event) => event.seq),
+    [10],
+  );
+  assert.equal(read.result.nextCursor, 10);
 });
 
 test('failed_kimi_restore_keeps_the_previous_session_callback_binding', async (t) => {

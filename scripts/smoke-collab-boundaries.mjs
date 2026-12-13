@@ -55,6 +55,9 @@ import {
   normalizeWindowsPrivateDirectory,
 } from './fixtures/collab/windows-private-mode-fs-promises.mjs';
 import * as windowsStructuralFixture from './fixtures/collab/windows-private-mode-fs-promises.mjs';
+import {
+  setSyntheticExecutionFenceHook,
+} from './fixtures/collab/synthetic-execution-fence.mjs';
 
 const WORKTREES_URL = new URL(
   '../src/engines/collab/worktrees.mjs',
@@ -3756,6 +3759,7 @@ test('result_mode_uses_isolated_workspace_and_can_register_git_input_hash', asyn
     const resultSpace = await manager.manager.createResultWorkspace({
       runId: 'run-result',
       nodeId: 'node-result',
+      writeScope: ['**'],
       inputRefs: ['plan'],
       dependencies: ['audit'],
       environment: { node: process.version },
@@ -3808,6 +3812,7 @@ test('result_git_inputs_materialize_once_and_later_rounds_keep_the_registered_by
     const request = {
       runId: 'run-result-snapshot',
       nodeId: 'node-result-snapshot',
+      writeScope: ['**'],
       inputRefs: ['plan'],
       dependencies: [],
       environment: { node: process.version },
@@ -3854,12 +3859,133 @@ test('result_git_inputs_materialize_once_and_later_rounds_keep_the_registered_by
   }
 });
 
+test('result_workspace_reuse_accepts_reordered_equivalent_write_scope', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const baseRequest = {
+    runId: 'run-result-reordered-scope',
+    nodeId: 'node-result-reordered-scope',
+    baseSha: repo.baseSha,
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+  };
+  try {
+    const first = await manager.manager.createResultWorkspace({
+      ...baseRequest,
+      writeScope: ['src/**', 'docs/**'],
+    });
+    assert.equal(first.ok, true, first.message);
+
+    const reused = await manager.manager.createResultWorkspace({
+      ...baseRequest,
+      writeScope: ['docs/**', 'src/**'],
+    });
+    assert.equal(reused.ok, true, reused.message);
+    assert.equal(reused.reused, true);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('writer_workspace_reuse_adopts_precanonical_write_scope_order', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const request = {
+    runId: 'run-writer-legacy-scope-order',
+    nodeId: 'node-writer-legacy-scope-order',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/**', 'docs/**'],
+  };
+  try {
+    const created = await manager.manager.createWriterWorktree(request);
+    assert.equal(created.ok, true, created.message);
+    const statePath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      request.runId,
+      'worktrees.json',
+    );
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    state.worktrees[0].writeScope = ['src/**', 'docs/**'];
+    state.worktrees[0].executionFence.writeScope = ['src/**', 'docs/**'];
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+
+    const reused = await manager.manager.createWriterWorktree(request);
+    assert.equal(reused.ok, true, reused.message);
+    assert.equal(reused.reused, true);
+    assert.deepEqual(reused.worktree.writeScope, ['docs/**', 'src/**']);
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8')).worktrees[0];
+    assert.deepEqual(persisted.writeScope, ['docs/**', 'src/**']);
+    assert.deepEqual(
+      persisted.executionFence.writeScope,
+      ['docs/**', 'src/**'],
+    );
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('writer_legacy_scope_adoption_fails_closed_on_state_cas_conflict', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const request = {
+    runId: 'run-writer-legacy-scope-cas',
+    nodeId: 'node-writer-legacy-scope-cas',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/**', 'docs/**'],
+  };
+  try {
+    const created = await manager.manager.createWriterWorktree(request);
+    assert.equal(created.ok, true, created.message);
+    const statePath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      request.runId,
+      'worktrees.json',
+    );
+    const legacy = JSON.parse(readFileSync(statePath, 'utf8'));
+    legacy.worktrees[0].writeScope = ['src/**', 'docs/**'];
+    legacy.worktrees[0].executionFence.writeScope = ['src/**', 'docs/**'];
+    writeFileSync(statePath, `${JSON.stringify(legacy, null, 2)}\n`);
+
+    setSyntheticExecutionFenceHook(() => {
+      const concurrent = JSON.parse(readFileSync(statePath, 'utf8'));
+      concurrent.concurrentWriter = 'preserved';
+      writeFileSync(statePath, `${JSON.stringify(concurrent, null, 2)}\n`);
+    });
+    const conflicted = await manager.manager.createWriterWorktree(request);
+    setSyntheticExecutionFenceHook(null);
+
+    assert.equal(conflicted.ok, false, JSON.stringify(conflicted));
+    assert.equal(conflicted.code, 'worktree_state_write_failed');
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(persisted.concurrentWriter, 'preserved');
+    assert.deepEqual(
+      persisted.worktrees[0].writeScope,
+      ['src/**', 'docs/**'],
+      'the losing writer must not overwrite the concurrent state',
+    );
+  } finally {
+    setSyntheticExecutionFenceHook(null);
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
 test('result_git_input_crash_after_materialize_is_adopted_only_when_complete', async (t) => {
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   const request = {
     runId: 'run-result-crash-window',
     nodeId: 'node-result-crash-window',
+    writeScope: ['**'],
     inputRefs: ['plan'],
     dependencies: [],
     environment: { node: process.version },
@@ -3904,6 +4030,7 @@ test('result_git_input_unknown_or_incomplete_prestate_is_preserved_and_rejected'
   const request = {
     runId: 'run-result-unknown-input',
     nodeId: 'node-result-unknown-input',
+    writeScope: ['**'],
     inputRefs: ['plan'],
     dependencies: [],
     environment: { node: process.version },
@@ -3966,6 +4093,7 @@ test('result_git_directory_inputs_materialize_all_regular_files', async (t) => {
     const workspace = await manager.manager.createResultWorkspace({
       runId: 'run-result-directory',
       nodeId: 'node-result-directory',
+      writeScope: ['**'],
       inputRefs: ['bundle'],
       dependencies: [],
       environment: { node: process.version },
@@ -4008,6 +4136,7 @@ test('result_git_recovery_reuses_fixed_entries_without_per_file_git_spawns', asy
   const request = {
     runId: 'run-result-git-spawns',
     nodeId: 'node-result-git-spawns',
+    writeScope: ['**'],
     inputRefs: ['bundle'],
     dependencies: [],
     environment: { node: process.version },
@@ -4071,6 +4200,7 @@ test('_actual_result_fence_denies_unapproved_reads_or_reports_absent_backend', a
     const resultSpace = await manager.manager.createResultWorkspace({
       runId: 'run-result-read-fence',
       nodeId: 'node-result-read-fence',
+      writeScope: ['**'],
       inputRefs: ['approved-readme'],
       dependencies: [],
       environment: { node: process.version },
