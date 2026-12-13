@@ -1565,7 +1565,10 @@ export const createCodexAppServerAdapter = (options = {}) => {
       const verifiedSession = await verifySession(session, expected);
       if (!verifiedSession.ok) return verifiedSession;
       const launchFence = await validateLaunchFence(
-        executionFenceHandles.get(session) || options.executionFence || null,
+        expected.executionFence
+          || executionFenceHandles.get(session)
+          || options.executionFence
+          || null,
         {
           workspaceRoot: session.cwd,
           writeScope: session.writeScope || [],
@@ -1575,6 +1578,21 @@ export const createCodexAppServerAdapter = (options = {}) => {
         },
       );
       if (!launchFence.ok) return launchFence;
+      const liveFenceRecord = executionFenceRecord(launchFence.handle);
+      if (
+        session.executionFenceBinding
+        && (
+          !liveFenceRecord
+          || collabConstraintsDigest(liveFenceRecord)
+            !== session.executionFenceBinding.digest
+        )
+      ) {
+        return failure(
+          'capability_unavailable',
+          'execution_fence_mismatch',
+          'live execution fence does not match the persisted session binding',
+        );
+      }
       if (launchFence.handle && !executionFenceHandles.has(session)) {
         executionFenceHandles.set(session, launchFence.handle);
       }

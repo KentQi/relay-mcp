@@ -19,6 +19,7 @@ import {
   collabConstraintsDigest,
 } from '../src/engines/collab/contract.mjs';
 import { createAdapterRegistry } from '../src/engines/collab/adapters/registry.mjs';
+import { createCollabExecutionFence } from '../src/engines/collab/execution-fence.mjs';
 import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
 import {
   createJsonlRpcChildTransport,
@@ -106,10 +107,14 @@ const inputFor = (turnId, body = 'registered collaboration message') => ({
   inputRefs: [`ref-${turnId}`],
 });
 
-const makeAppServerFixture = (t, scenario = 'success') => {
+const makeAppServerFixture = (t, scenario = 'success', { fenceTempRootName = null } = {}) => {
   const directory = mkdtempSync(path.join(tmpdir(), 'relay-codex-app-server-'));
   const workspace = path.join(directory, 'workspace');
-  const logPath = path.join(directory, 'fixture.jsonl');
+  const fenceTempRoot = fenceTempRootName
+    ? path.join(directory, fenceTempRootName)
+    : null;
+  if (fenceTempRoot) mkdirSync(fenceTempRoot, { recursive: true });
+  const logPath = path.join(fenceTempRoot || directory, 'fixture.jsonl');
   mkdirSync(workspace, { recursive: true });
   t.after(() => rmSync(directory, { recursive: true, force: true }));
 
@@ -468,12 +473,16 @@ rl.on('line', (line) => {
   return {
     directory,
     workspace: realpathSync(workspace),
+    fenceTempRoot,
     logPath,
     binary: script,
     adapterOptions,
-    async createAdapter(module = null) {
+    async createAdapter(module = null, overrides = {}) {
       const loaded = module || await adapterModulePromise;
-      return loaded.createCodexAppServerAdapter(adapterOptions);
+      return loaded.createCodexAppServerAdapter({
+        ...adapterOptions,
+        ...overrides,
+      });
     },
     async createUntrustedAdapter(module = null) {
       const loaded = module || await adapterModulePromise;
@@ -1571,5 +1580,168 @@ test('runtime_session_fence_contract_is_persisted_and_revalidated_before_each_tu
       entry.kind === 'received'
       && entry.message?.method === 'turn/start'),
     false,
+  );
+});
+
+test('codex_resume_uses_live_runtime_fence_without_injected_transport', async (t) => {
+  if (process.platform !== 'darwin' || !existsSync('/usr/bin/sandbox-exec')) {
+    t.skip('requires the macOS sandbox-exec execution fence');
+    return;
+  }
+  const fixture = makeAppServerFixture(t, 'success', {
+    fenceTempRootName: 'fence-temp',
+  });
+  const created = await createCollabExecutionFence({
+    workspaceRoot: fixture.workspace,
+    writeScope: [],
+    tempRoot: fixture.fenceTempRoot,
+    readPaths: [fixture.binary],
+    userId: 'user-1',
+    grantVersion: 1,
+  });
+  assert.equal(created.ok, true, created.message);
+
+  const sessionInput = {
+    sessionId: 'session-live-fence-resume',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+    userId: 'user-1',
+    grantVersion: 1,
+    executionFence: created.fence,
+  };
+  const openedAdapter = await fixture.createAdapter();
+  const openedProbe = await openedAdapter.probe({
+    runVerification: true,
+    executionFence: created.fence,
+  });
+  assert.equal(openedProbe.ok, true, openedProbe.message);
+  const opened = await openedAdapter.openSession(sessionInput);
+  assert.equal(opened.ok, true, opened.message);
+  const persisted = structuredClone(opened.session);
+  await openedAdapter.closeSession(opened.session);
+
+  const resumedAdapter = await fixture.createAdapter(null, {
+    transportFactory: undefined,
+  });
+  const resumedProbe = await resumedAdapter.probe({
+    runVerification: true,
+    executionFence: created.fence,
+  });
+  assert.equal(
+    resumedProbe.ok,
+    true,
+    `${resumedProbe.message}\n${JSON.stringify(fixture.log())}`,
+  );
+
+  const launchesBefore = fixture.log().filter((entry) => entry.kind === 'launch').length;
+  const resumed = await resumedAdapter.resumeSession(persisted, {
+    participantId: sessionInput.participantId,
+    role: sessionInput.role,
+    cwd: sessionInput.cwd,
+    model: sessionInput.model,
+    effort: sessionInput.effort,
+    writeScope: sessionInput.writeScope,
+    userId: sessionInput.userId,
+    grantVersion: sessionInput.grantVersion,
+    executionFence: created.fence,
+  });
+  t.after(() => (
+    resumed.session
+      ? resumedAdapter.closeSession(resumed.session).catch(() => null)
+      : null
+  ));
+
+  assert.equal(resumed.ok, true, resumed.message);
+  assert.equal(resumed.status, 'resumed');
+  assert.equal(resumed.result.thread.id, persisted.officialRef);
+  assert.equal(
+    fixture.log().filter((entry) => entry.kind === 'launch').length,
+    launchesBefore + 1,
+  );
+});
+
+test('codex_resume_rejects_a_live_fence_that_does_not_match_the_persisted_binding', async (t) => {
+  if (process.platform !== 'darwin' || !existsSync('/usr/bin/sandbox-exec')) {
+    t.skip('requires the macOS sandbox-exec execution fence');
+    return;
+  }
+  const fixture = makeAppServerFixture(t, 'success', {
+    fenceTempRootName: 'persisted-fence-temp',
+  });
+  const extraReadPath = path.join(fixture.directory, 'extra-read.txt');
+  writeFileSync(extraReadPath, 'fixture only\n', 'utf8');
+  const persistedFence = await createCollabExecutionFence({
+    workspaceRoot: fixture.workspace,
+    writeScope: [],
+    tempRoot: fixture.fenceTempRoot,
+    readPaths: [fixture.binary],
+    userId: 'user-1',
+    grantVersion: 1,
+  });
+  const otherFence = await createCollabExecutionFence({
+    workspaceRoot: fixture.workspace,
+    writeScope: [],
+    tempRoot: fixture.fenceTempRoot,
+    readPaths: [fixture.binary, extraReadPath],
+    userId: 'user-1',
+    grantVersion: 1,
+  });
+  assert.equal(persistedFence.ok, true, persistedFence.message);
+  assert.equal(otherFence.ok, true, otherFence.message);
+
+  const sessionInput = {
+    sessionId: 'session-mismatched-live-fence-resume',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+    userId: 'user-1',
+    grantVersion: 1,
+    executionFence: persistedFence.fence,
+  };
+  const openedAdapter = await fixture.createAdapter();
+  const openedProbe = await openedAdapter.probe({
+    runVerification: true,
+    executionFence: persistedFence.fence,
+  });
+  assert.equal(openedProbe.ok, true, openedProbe.message);
+  const opened = await openedAdapter.openSession(sessionInput);
+  assert.equal(opened.ok, true, opened.message);
+  const persisted = structuredClone(opened.session);
+  await openedAdapter.closeSession(opened.session);
+
+  const resumedAdapter = await fixture.createAdapter(null, {
+    transportFactory: undefined,
+  });
+  const resumedProbe = await resumedAdapter.probe({
+    runVerification: true,
+    executionFence: otherFence.fence,
+  });
+  assert.equal(resumedProbe.ok, true, resumedProbe.message);
+
+  const launchesBefore = fixture.log().filter((entry) => entry.kind === 'launch').length;
+  const resumed = await resumedAdapter.resumeSession(persisted, {
+    participantId: sessionInput.participantId,
+    role: sessionInput.role,
+    cwd: sessionInput.cwd,
+    model: sessionInput.model,
+    effort: sessionInput.effort,
+    writeScope: sessionInput.writeScope,
+    userId: sessionInput.userId,
+    grantVersion: sessionInput.grantVersion,
+    executionFence: otherFence.fence,
+  });
+
+  assert.equal(resumed.ok, false, resumed.message);
+  assert.equal(resumed.code, 'execution_fence_mismatch');
+  assert.equal(
+    fixture.log().filter((entry) => entry.kind === 'launch').length,
+    launchesBefore,
   );
 });
