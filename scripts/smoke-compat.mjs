@@ -187,6 +187,12 @@ try {
     const repeated = await dispatch('relay_sync', { root });
     ok(repeated.isError && txt(repeated).includes('被协作绑定阻止'),
       'upgrade_preserves_live_and_settled_records: 配置已迁移后仍不放行一般协议写入');
+    const invalidManifest = manifestOf(root);
+    invalidManifest.collab = 'invalid';
+    writeManifest(root, invalidManifest);
+    const invalid = await dispatch('relay_sync', { root });
+    ok(invalid.isError && txt(invalid).includes('manifest.collab 必须是 JSON 对象'),
+      'upgrade_preserves_live_and_settled_records: 损坏的协作配置给出明确修复错误', txt(invalid));
   }
 
   {

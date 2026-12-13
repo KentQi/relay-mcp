@@ -52,10 +52,10 @@ const relaySyncCollabConfigUpgrade = async (root, initialGuard) => {
     if (manifestCorrupt) return err(`${manifestError}。修复:恢复可读的 manifest JSON 后重跑 relay_sync。`);
     if (!manifest) return collabWriteBlocked(initialGuard);
     const collabConfig = ensureCollabManifestConfig(manifest);
-    if (!collabConfig.updated) return collabWriteBlocked(initialGuard);
     if (collabConfig.invalid) {
       return err('manifest.collab 必须是 JSON 对象;修复该配置后重跑 relay_sync。');
     }
+    if (!collabConfig.updated) return collabWriteBlocked(initialGuard);
     manifest.collab = collabConfig.manifest.collab;
     const backup = await writeManifestAtomic(
       join(root, '.relay', 'manifest.json'),
