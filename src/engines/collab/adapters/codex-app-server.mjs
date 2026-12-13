@@ -17,6 +17,10 @@ import {
   minimalAdapterEnvironment,
   resolveAdapterBinary,
 } from './registry.mjs';
+import {
+  recoveryEventWindow,
+  recoveryNextCursor,
+} from './recovery-window.mjs';
 
 export const CODEX_APP_SERVER_DEFAULT_BINARY = 'codex';
 export const CODEX_APP_SERVER_TRANSPORT = 'app-server';
@@ -1874,35 +1878,8 @@ export const createCodexAppServerAdapter = (options = {}) => {
       if (!turn || !Array.isArray(turn.events)) {
         return failure('invalid_request', 'invalid_request', 'turn is missing its event log');
       }
-      const last = Number.isInteger(cursor) && cursor >= 0 ? cursor : 0;
-      const acknowledgedRequestIds = new Set(
-        turn.events
-          .filter((event) => (
-            event?.type === 'authorization_ack'
-            || event?.type === 'authorization.ack'
-          ))
-          .map((event) => event.data?.officialRequestId)
-          .filter((officialRequestId) => (
-            typeof officialRequestId === 'string' && officialRequestId
-          )),
-      );
-      const events = turn.events.filter((event) => (
-        event?.seq > last
-        || (
-          event?.type === 'permission_request'
-          && !event.respondedAt
-          && !event.data?.respondedAt
-          && !acknowledgedRequestIds.has(event.data?.officialRequestId)
-        )
-      ));
-      const nextCursor = events.reduce(
-        (current, event) => (
-          Number.isSafeInteger(event?.seq)
-            ? Math.max(current, event.seq)
-            : current
-        ),
-        last,
-      );
+      const events = recoveryEventWindow(turn.events, cursor);
+      const nextCursor = recoveryNextCursor(events, cursor);
       return success('events', {
         result: { events, nextCursor },
         events,

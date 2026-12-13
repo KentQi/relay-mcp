@@ -15,6 +15,10 @@ import {
   registerProcessTree,
 } from '../platform.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
+import {
+  recoveryEventWindow,
+  recoveryNextCursor,
+} from './recovery-window.mjs';
 
 const ENV_KEYS = Object.freeze([
   'PATH',
@@ -1809,11 +1813,10 @@ export const createCliAdapter = (spec) => {
       if (!turn || !Array.isArray(turn.events)) {
         return failure('invalid_request', 'invalid_request', 'turn is missing its event log');
       }
-      const last = Number.isInteger(cursor) && cursor >= 0 ? cursor : 0;
-      const events = turn.events.filter((event) => event.seq > last);
+      const events = recoveryEventWindow(turn.events, cursor);
       return success('events', {
         events,
-        nextCursor: events.length ? events.at(-1).seq : last,
+        nextCursor: recoveryNextCursor(events, cursor),
       });
     },
 

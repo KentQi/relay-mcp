@@ -219,6 +219,47 @@ test('registry_rejects_incomplete_capability_with_p1_receipt', () => {
   assert.match(registered.message, /readEvents|closeSession/);
 });
 
+test('generic_registry_read_events_preserves_unconsumed_permission_before_cursor', async () => {
+  const adapter = createCliAdapter({
+    adapterId: 'generic-registry-recovery',
+    binary: '/fixture/generic-registry',
+  });
+  const turn = {
+    adapterId: 'generic-registry-recovery',
+    turnId: 'turn-generic-registry-recovery',
+    events: [
+      {
+        seq: 5,
+        turnId: 'turn-generic-registry-recovery',
+        type: 'permission_request',
+        data: { officialRequestId: 'permission-generic-unconsumed' },
+      },
+      {
+        seq: 7,
+        turnId: 'turn-generic-registry-recovery',
+        type: 'permission_request',
+        data: { officialRequestId: 'permission-generic-consumed' },
+      },
+      {
+        seq: 10,
+        turnId: 'turn-generic-registry-recovery',
+        type: 'authorization_ack',
+        data: { officialRequestId: 'permission-generic-consumed' },
+      },
+    ],
+  };
+
+  const read = await adapter.readEvents(turn, 10);
+  assert.equal(read.ok, true, JSON.stringify(read));
+  assert.deepEqual(
+    read.events
+      .filter((event) => event.type === 'permission_request')
+      .map((event) => event.data.officialRequestId),
+    ['permission-generic-unconsumed'],
+  );
+  assert.equal(read.nextCursor, 10);
+});
+
 test('real_adapters_do_not_advertise_a_missing_host_permission_transport', async () => {
   const runCommand = async () => ({
     exitCode: 0,

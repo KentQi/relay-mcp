@@ -774,6 +774,59 @@ test('runtime_kimi_open_and_resume_route_updates_to_the_bound_session', async (t
   );
 });
 
+test('kimi_read_events_preserves_unconsumed_permission_before_cursor', async (t) => {
+  const { createKimiAcpAdapter } = await loadAdapterModule();
+  const adapter = createKimiAcpAdapter({
+    binary: '/fixture/kimi',
+    profile: {
+      version: '2.9.1',
+      verified: true,
+      evidenceRef: 'fixture://kimi-recovery-window',
+      transport: 'kimi-acp-jsonl',
+      authentication: {
+        status: 'authenticated',
+        evidenceRef: 'fixture://kimi-recovery-auth',
+      },
+      operations: ['probe', 'openSession', 'startTurn', 'readEvents', 'respondPermission'],
+      supportsEffort: false,
+    },
+  });
+  const turn = {
+    adapterId: 'kimi-code',
+    turnId: 'turn-kimi-recovery-window',
+    events: [
+      {
+        seq: 5,
+        turnId: 'turn-kimi-recovery-window',
+        type: 'permission_request',
+        data: { officialRequestId: 'permission-kimi-unconsumed' },
+      },
+      {
+        seq: 7,
+        turnId: 'turn-kimi-recovery-window',
+        type: 'permission_request',
+        data: { officialRequestId: 'permission-kimi-consumed' },
+      },
+      {
+        seq: 10,
+        turnId: 'turn-kimi-recovery-window',
+        type: 'authorization_ack',
+        data: { officialRequestId: 'permission-kimi-consumed' },
+      },
+    ],
+  };
+
+  const read = await adapter.readEvents(turn, 10);
+  assert.equal(read.ok, true, JSON.stringify(read));
+  assert.deepEqual(
+    read.result.events
+      .filter((event) => event.type === 'permission_request')
+      .map((event) => event.data.officialRequestId),
+    ['permission-kimi-unconsumed'],
+  );
+  assert.equal(read.result.nextCursor, 10);
+});
+
 test('failed_kimi_restore_keeps_the_previous_session_callback_binding', async (t) => {
   const adapterModule = await loadAdapterModule();
   const cwd = await tempWorkspace(t);

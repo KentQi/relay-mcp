@@ -3744,6 +3744,36 @@ test('result_git_inputs_materialize_once_and_later_rounds_keep_the_registered_by
   }
 });
 
+test('result_workspace_reuse_accepts_reordered_equivalent_write_scope', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const baseRequest = {
+    runId: 'run-result-reordered-scope',
+    nodeId: 'node-result-reordered-scope',
+    baseSha: repo.baseSha,
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+  };
+  try {
+    const first = await manager.manager.createResultWorkspace({
+      ...baseRequest,
+      writeScope: ['src/**', 'docs/**'],
+    });
+    assert.equal(first.ok, true, first.message);
+
+    const reused = await manager.manager.createResultWorkspace({
+      ...baseRequest,
+      writeScope: ['docs/**', 'src/**'],
+    });
+    assert.equal(reused.ok, true, reused.message);
+    assert.equal(reused.reused, true);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
 test('result_git_input_crash_after_materialize_is_adopted_only_when_complete', async (t) => {
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });

@@ -172,6 +172,30 @@ const nonEmptyString = (value) => (
   typeof value === 'string' && value.trim() !== ''
 );
 
+const trustedNodeProjection = (node) => {
+  if (
+    !node
+    || typeof node !== 'object'
+    || !nonEmptyString(node.nodeId)
+    || !nonEmptyString(node.participantId)
+    || !Number.isInteger(node.nodeRevision)
+    || node.nodeRevision < 1
+    || !Number.isInteger(node.grantVersion)
+    || node.grantVersion < 1
+    || !Array.isArray(node.writeScope)
+    || node.writeScope.some((scope) => typeof scope !== 'string')
+  ) {
+    return null;
+  }
+  return {
+    nodeId: node.nodeId,
+    participantId: node.participantId,
+    nodeRevision: node.nodeRevision,
+    grantVersion: node.grantVersion,
+    writeScope: [...node.writeScope],
+  };
+};
+
 const receiptCode = (receipt) => {
   for (const code of [receipt?.code, receipt?.result?.code]) {
     if (nonEmptyString(code)) return code.trim();
@@ -504,6 +528,36 @@ export class CollabRuntime {
       return failure('invalid_request', 'invalid_request', 'run state is required');
     }
     const runId = state.run.runId;
+    const projectedNodes = Array.isArray(state.run.nodes)
+      ? state.run.nodes.map(trustedNodeProjection)
+      : [];
+    if (projectedNodes.some((node) => node === null)) {
+      return failure(
+        'runtime_state_corrupt',
+        'runtime_state_corrupt',
+        'trusted run contains an invalid node authorization',
+      );
+    }
+    const managedNode = state.run.managedInitiator?.node;
+    if (managedNode) {
+      const projectedManagedNode = trustedNodeProjection(managedNode);
+      const managedParticipantId = state.run.managedInitiator?.participant?.participantId;
+      if (
+        !projectedManagedNode
+        || projectedManagedNode.participantId !== managedParticipantId
+      ) {
+        return failure(
+          'runtime_state_corrupt',
+          'runtime_state_corrupt',
+          'managed initiator node authorization is invalid',
+        );
+      }
+      const existing = projectedNodes.findIndex(
+        (node) => node.nodeId === projectedManagedNode.nodeId,
+      );
+      if (existing >= 0) projectedNodes[existing] = projectedManagedNode;
+      else projectedNodes.push(projectedManagedNode);
+    }
     if (state.startGrant) {
       this.startGrants.set(runId, sanitize(state.startGrant));
     } else {
@@ -512,9 +566,10 @@ export class CollabRuntime {
     this.trustedStates.set(runId, {
       userId: state.userId || state.startGrant?.userId || null,
       startGrant: state.startGrant ? sanitize(state.startGrant) : null,
-      nodes: Array.isArray(state.run.nodes)
-        ? sanitize(state.run.nodes)
-        : null,
+      nodes: (
+        Array.isArray(state.run.nodes)
+        || projectedNodes.length > 0
+      ) ? projectedNodes : null,
     });
     return success('captured', { runId });
   }
@@ -2650,7 +2705,6 @@ export class CollabRuntime {
       ].find(nonEmptyString) || null;
       return (
         Number.isSafeInteger(event.seq)
-        && event.seq > cursor
         && event.turnId === pendingApproval.turnId
         && data.officialRequestId === pendingApproval.officialRequestId
         && data.approvalId === pendingApproval.approvalId

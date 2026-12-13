@@ -48,6 +48,13 @@ import { validateCollabWrite } from './permissions.mjs';
 const execFileAsync = promisify(execFile);
 const COLLAB_ROOT = '.relay/collab';
 const MAX_ARTIFACT_BYTES = 64 * 1024 * 1024;
+
+const sameStringSet = (left, right) => {
+  const leftValues = [...new Set(Array.isArray(left) ? left : [])].sort();
+  const rightValues = [...new Set(Array.isArray(right) ? right : [])].sort();
+  return leftValues.length === rightValues.length
+    && leftValues.every((value, index) => value === rightValues[index]);
+};
 const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 const MAX_CAPTURE_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_CAPTURE_TOTAL_BYTES = 64 * 1024 * 1024;
@@ -2808,7 +2815,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
         if (previous.mode !== 'result') {
           return failure('paused', 'workspace_conflict', 'node already owns an active worktree');
         }
-        if (JSON.stringify(previous.writeScope) !== JSON.stringify(writeScope)) {
+        if (!sameStringSet(previous.writeScope, writeScope)) {
           return failure(
             'paused',
             'write_scope_changed',

@@ -100,9 +100,80 @@ const setup = async (t, script, options = {}) => {
       }),
       ...options.adapters,
     },
+    worktreeManager: options.worktreeManager,
   });
   return { store, runId, scheduler, initiator };
 };
+
+test('managed_initiator_result_workspace_uses_its_trusted_control_node', async (t) => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-managed-manager-'));
+  t.after(() => rm(fixtureRoot, { recursive: true, force: true }));
+  const workspaceRoot = await realpath(await mkdtemp(path.join(fixtureRoot, 'workspace-')));
+  const tempRoot = path.join(workspaceRoot, '.tmp');
+  await mkdir(tempRoot);
+  let managerCalls = 0;
+  const manager = {
+    async createResultWorkspace(input) {
+      managerCalls += 1;
+      assert.deepEqual(input.writeScope, []);
+      const record = {
+        version: 1,
+        verified: true,
+        backend: 'sandbox-exec',
+        workspaceRoot,
+        tempRoot,
+        writeScope: [],
+        userId: input.userId ?? null,
+        grantVersion: input.grantVersion,
+        denyReadRoots: [],
+        readMode: 'workspace',
+        readPaths: [],
+        network: false,
+        networkPolicy: 'denied',
+      };
+      return {
+        ok: true,
+        status: 'ready',
+        reused: managerCalls > 1,
+        workspace: {
+          path: workspaceRoot,
+          writeScope: [],
+          executionFence: {
+            ...record,
+            wrapInvocation({ binary, args }) {
+              return { binary, args: [...args], argv: [binary, ...args] };
+            },
+            toRecord() {
+              return structuredClone(record);
+            },
+          },
+        },
+      };
+    },
+    async releaseWorkspace() {
+      return { ok: true, status: 'released' };
+    },
+  };
+  let calls = 0;
+  const fixture = await setup(t, async ({ input }) => {
+    calls += 1;
+    if (calls === 1) return { body: { action: plan, processedMessageIds: [] } };
+    return {
+      body: {
+        action: null,
+        processedMessageIds: input.inputSnapshot.messageIds,
+      },
+    };
+  }, {
+    worktreeManager: manager,
+  });
+
+  await fixture.scheduler.run(fixture.runId);
+  const { run } = (await fixture.store.recover(fixture.runId)).state;
+  assert.equal(managerCalls > 0, true);
+  assert.equal(run.planRevision, 1);
+  assert.notEqual(run.blocked?.code, 'stale_turn');
+});
 
 test('a managed initiator plans and consumes a worker result without an execution node', async (t) => {
   const calls = [];

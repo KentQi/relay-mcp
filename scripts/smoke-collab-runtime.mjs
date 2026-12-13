@@ -449,6 +449,202 @@ const permissionEvents = (expiresAt) => [
   },
 ];
 
+const createPermissionRecoveryFixture = async ({
+  adapter,
+  sessionId,
+  siblingId,
+  consumedId,
+  includeSibling = true,
+  includeTermination = true,
+}) => {
+  const runId = `run-${consumedId}`;
+  const nodeId = 'node-a';
+  const turnId = `turn-${consumedId}`;
+  const participantId = 'worker-a';
+  const expiresAt = Date.now() + 30_000;
+  const action = { kind: 'file_read', path: 'src/recovery-window.txt' };
+  const providerActionDigest = collabConstraintsDigest({
+    raw: `${consumedId}-provider-action`,
+  });
+  const permissionRequest = (officialRequestId) => ({
+    officialRequestId,
+    runId,
+    nodeId,
+    turnId,
+    participantId,
+    adapterId: adapter.adapterId,
+    sessionId,
+    action,
+    actionDigest: collabConstraintsDigest(action),
+    providerActionDigest,
+    expiresAt,
+    grantVersion: 1,
+  });
+  const siblingRequest = permissionRequest(siblingId);
+  const consumedRequest = permissionRequest(consumedId);
+  const siblingEvent = {
+    seq: 5,
+    turnId,
+    type: 'permission_request',
+    data: siblingRequest,
+  };
+  const consumedEvent = {
+    seq: 7,
+    turnId,
+    type: 'permission_request',
+    data: consumedRequest,
+  };
+  const turn = {
+    adapterId: adapter.adapterId,
+    turnId,
+    sessionId: null,
+    officialRef: sessionId,
+    permissionRequests: [],
+    events: [
+      ...(includeSibling ? [siblingEvent] : []),
+      consumedEvent,
+    ],
+    nodeRevision: 1,
+    grantVersion: 1,
+  };
+  const session = {
+    adapterId: adapter.adapterId,
+    participantId,
+    role: 'worker',
+    cwd: process.cwd(),
+    officialRef: sessionId,
+    officialSessionId: sessionId,
+    relaySessionId: null,
+    activeTurn: turn,
+    turns: [turn],
+  };
+  const run = {
+    runId,
+    controlRoot: path.join(os.tmpdir(), 'relay-runtime-recovery'),
+    mode: 'result',
+    userId: 'user-1',
+    grantVersion: 1,
+    nodes: [{
+      nodeId,
+      participantId,
+      nodeRevision: 1,
+      grantVersion: 1,
+      writeScope: [],
+    }],
+    constraints: constraintsFor({
+      participantId,
+      adapterId: adapter.adapterId,
+      role: 'worker',
+      writeScope: [],
+    }, 'result'),
+  };
+  const node = run.nodes[0];
+  const participant = run.constraints.participants[0];
+  const approvals = new Map();
+  const store = {
+    async requestApproval(request) {
+      const approval = {
+        approvalId: `approval-${consumedId}`,
+        userId: 'user-1',
+        participantId: request.actor.participantId,
+        adapterId: adapter.adapterId,
+        nodeRevision: request.turnId === turnId ? 1 : null,
+        actionDigest: collabConstraintsDigest(request.action),
+        policyDigest: collabConstraintsDigest({ policy: 'fixture' }),
+        workspaceDigest: collabConstraintsDigest(request.workspaceHandle),
+        ...request,
+      };
+      approvals.set(approval.approvalId, approval);
+      return { ok: true, status: 'pending', approval };
+    },
+    getApproval(approvalId) {
+      return approvals.get(approvalId) || null;
+    },
+  };
+  const runtime = new CollabRuntime({
+    approvalStoreFactory: async () => ({
+      ok: true,
+      status: 'ready',
+      store,
+    }),
+  });
+  runtime.captureTrustedState({
+    run,
+    userId: 'user-1',
+    startGrant: {
+      userId: 'user-1',
+      controlRoot: run.controlRoot,
+      expiresAt,
+      generation: 1,
+    },
+  });
+  runtime.pendingPermissions.set(
+    `${runId}\0${consumedId}`,
+    {
+      runId,
+      nodeId,
+      turnId,
+      participantId,
+      adapterId: adapter.adapterId,
+      adapter,
+      session,
+      officialTurn: turn,
+      event: consumedEvent,
+      requestedActionDigest: collabConstraintsDigest(action),
+      providerActionDigest,
+      approvalId: null,
+      expiresAt,
+      request: consumedRequest,
+    },
+  );
+  const created = await runtime.createPermissionApprovals({
+    run,
+    node,
+    turn,
+    participant,
+    session,
+    permissionRequests: [consumedRequest],
+  });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const [approval] = created.approvals;
+  turn.events.push({
+    seq: 10,
+    turnId,
+    type: 'authorization_ack',
+    data: {
+      officialRequestId: approval.officialRequestId,
+      approvalId: approval.approvalId,
+      runId,
+      nodeId,
+      turnId,
+      sessionId,
+      participantId,
+      decision: 'deny',
+      actionDigest: approval.actionDigest,
+      providerActionDigest: approval.providerActionDigest,
+      grantVersion: approval.grantVersion,
+      expiresAt: approval.expiresAt,
+    },
+  });
+  if (includeTermination) {
+    turn.events.push({
+      seq: 11,
+      turnId,
+      type: 'termination',
+      data: { completed: true },
+    });
+  }
+  return {
+    runtime,
+    run,
+    approval: { ...approval, decision: 'deny' },
+    session,
+    turn,
+    siblingRequest,
+    consumedRequest,
+  };
+};
+
 test('permission_requests_unwrap_events_and_reject_missing_actions', async () => {
   const runtime = new CollabRuntime();
   const request = {
@@ -1053,7 +1249,83 @@ test('workspace_manager_must_supply_the_expected_result_write_scope', async () =
   }
 });
 
-test('result_mode_os_fence_uses_the_trusted_run_node_write_scope', async () => {
+test('result_mode_trusted_scope_reaches_a_production_shaped_manager', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-result-scope-portable-')));
+  const tempRoot = path.join(root, '.tmp');
+  await mkdir(tempRoot);
+  const writeScope = ['src/**'];
+  let managerInput = null;
+  const executionFence = portableExecutionFence({
+    workspaceRoot: root,
+    tempRoot,
+    writeScope,
+    userId: 'user-1',
+    grantVersion: 1,
+  });
+  const runtime = new CollabRuntime({
+    worktreeManager: {
+      async createResultWorkspace(input) {
+        managerInput = input;
+        return {
+          ok: true,
+          status: 'ready',
+          workspace: {
+            path: root,
+            writeScope,
+            executionFence,
+          },
+        };
+      },
+    },
+  });
+  const participant = {
+    participantId: 'worker-a',
+    adapterId: 'synthetic',
+    role: 'worker',
+    writeScope,
+  };
+  const node = {
+    nodeId: 'node-a',
+    participantId: participant.participantId,
+    role: participant.role,
+    nodeRevision: 1,
+    grantVersion: 1,
+    writeScope,
+  };
+  const run = {
+    runId: 'run-result-portable-trusted-scope',
+    controlRoot: root,
+    mode: 'result',
+    userId: 'user-1',
+    grantVersion: 1,
+    nodes: [node],
+    constraints: constraintsFor(participant, 'result'),
+  };
+  try {
+    const prepared = await runtime.prepareWorkspace({
+      run,
+      node,
+      participant,
+      turn: {
+        turnId: 'turn-result-portable-trusted-scope',
+        inputSnapshot: { dependencyVersions: [] },
+      },
+    });
+
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    assert.deepEqual(managerInput.writeScope, writeScope);
+    assert.deepEqual(prepared.workspace.writeScope, writeScope);
+    assert.deepEqual(prepared.executionFence.writeScope, writeScope);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('result_mode_os_fence_uses_the_trusted_run_node_write_scope_on_macos', async (t) => {
+  if (process.platform !== 'darwin' || !await pathExists('/usr/bin/sandbox-exec')) {
+    t.skip('requires the macOS sandbox-exec branded factory');
+    return;
+  }
   const fixture = await makeRuntimeRoot();
   try {
     const participant = {
@@ -5959,107 +6231,25 @@ test('sessionless_turn_locks_are_scoped_by_run_and_participant', async () => {
 });
 
 test('recovery_with_provider_cursor_delivers_unconsumed_sibling_without_replaying_consumed_request', async () => {
-  const sessionId = 'session-recovery-prior-sibling';
-  const action = { kind: 'file_read', path: 'src/a.txt' };
-  const approval = {
-    approvalId: 'approval-recovery-prior-sibling',
-    officialRequestId: 'official-recovery-prior-sibling',
-    runId: 'run-recovery-prior-sibling',
-    nodeId: 'node-a',
-    turnId: 'turn-recovery-prior-sibling',
-    participantId: 'worker-a',
-    adapterId: 'codex',
-    decision: 'allow',
-    actionDigest: collabConstraintsDigest(action),
-    providerActionDigest: collabConstraintsDigest({ raw: 'provider-action-current' }),
-    providerEventSeq: 7,
-    expiresAt: Date.now() + 30_000,
-    grantVersion: 1,
-  };
-  const permissionRequest = (officialRequestId, rawAction) => ({
-    officialRequestId,
-    runId: approval.runId,
-    nodeId: approval.nodeId,
-    turnId: approval.turnId,
-    participantId: approval.participantId,
-    adapterId: approval.adapterId,
-    action,
-    providerActionDigest: collabConstraintsDigest({ raw: rawAction }),
-    expiresAt: approval.expiresAt,
-    sessionId,
+  const adapter = createCodexAppServerAdapter();
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-codex-recovery-prior-sibling',
+    siblingId: 'official-codex-recovery-unconsumed',
+    consumedId: 'official-codex-recovery-consumed',
   });
-  const siblingRequest = permissionRequest(
-    'official-recovery-prior-sibling-unconsumed',
-    'provider-action-sibling',
-  );
-  const consumedRequest = permissionRequest(
-    approval.officialRequestId,
-    'provider-action-current',
-  );
-  const turn = {
-    adapterId: approval.adapterId,
-    turnId: approval.turnId,
-    sessionId,
-    permissionRequests: [],
-    events: [
-      {
-        seq: 5,
-        turnId: approval.turnId,
-        type: 'permission_request',
-        data: siblingRequest,
-      },
-      {
-        seq: 7,
-        turnId: approval.turnId,
-        type: 'permission_request',
-        data: {
-          ...consumedRequest,
-          respondedAt: new Date().toISOString(),
-          decision: 'allow',
-        },
-      },
-      {
-        seq: 10,
-        turnId: approval.turnId,
-        type: 'authorization_ack',
-        data: {
-          officialRequestId: approval.officialRequestId,
-          approvalId: approval.approvalId,
-          runId: approval.runId,
-          nodeId: approval.nodeId,
-          turnId: approval.turnId,
-          sessionId,
-          participantId: approval.participantId,
-          decision: 'allow',
-          actionDigest: approval.actionDigest,
-          providerActionDigest: approval.providerActionDigest,
-          grantVersion: 1,
-          expiresAt: approval.expiresAt,
-        },
-      },
-      {
-        seq: 11,
-        turnId: approval.turnId,
-        type: 'result',
-        data: {
-          text: JSON.stringify({ outcome: 'propose', body: { ok: true } }),
-        },
-      },
-      {
-        seq: 12,
-        turnId: approval.turnId,
-        type: 'termination',
-        data: { completed: true },
-      },
-    ],
-  };
+  const {
+    approval,
+    runtime,
+    session,
+    siblingRequest,
+  } = fixture;
   assert.equal(approval.providerEventSeq, 7);
-  const runtime = new CollabRuntime();
   const recovered = await runtime.reconcilePermissionDecision({
-    run: { runId: approval.runId },
+    run: fixture.run,
     pendingApproval: approval,
-    adapter: createCodexAppServerAdapter(),
-    session: { activeTurn: turn, turns: [turn], officialSessionId: sessionId },
+    adapter,
+    session,
     cursor: approval.providerEventSeq,
   });
   assert.equal(recovered.ok, true, JSON.stringify(recovered));
@@ -6068,6 +6258,99 @@ test('recovery_with_provider_cursor_delivers_unconsumed_sibling_without_replayin
     recovered.permissionRequests.map((request) => request.officialRequestId),
     [siblingRequest.officialRequestId],
   );
+});
+
+test('kimi_recovery_with_production_cursor_delivers_unconsumed_sibling', async () => {
+  const adapter = createKimiAcpAdapter({
+    binary: '/fixture/kimi',
+    profile: {
+      version: '2.9.1',
+      verified: true,
+      evidenceRef: 'fixture://kimi-runtime-recovery',
+      transport: 'kimi-acp-jsonl',
+      authentication: {
+        status: 'authenticated',
+        evidenceRef: 'fixture://kimi-runtime-recovery-auth',
+      },
+      operations: ['probe', 'openSession', 'startTurn', 'readEvents', 'respondPermission'],
+      supportsEffort: false,
+    },
+  });
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-kimi-recovery-prior-sibling',
+    siblingId: 'official-kimi-recovery-unconsumed',
+    consumedId: 'official-kimi-recovery-consumed',
+  });
+  const {
+    approval,
+    runtime,
+    session,
+    siblingRequest,
+  } = fixture;
+  assert.equal(approval.providerEventSeq, 7);
+  const recovered = await runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: approval,
+    adapter,
+    session,
+    cursor: approval.providerEventSeq,
+  });
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'permission_required');
+  assert.deepEqual(
+    recovered.permissionRequests.map((request) => request.officialRequestId),
+    [siblingRequest.officialRequestId],
+  );
+});
+
+test('recovery_after_ack_cursor_survives_until_delayed_result_and_termination', async () => {
+  const adapter = createCodexAppServerAdapter();
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-codex-delayed-continuation',
+    siblingId: 'official-codex-delayed-unconsumed',
+    consumedId: 'official-codex-delayed-consumed',
+    includeSibling: false,
+    includeTermination: false,
+  });
+  assert.equal(fixture.approval.providerEventSeq, 7);
+
+  const first = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter,
+    session: fixture.session,
+    cursor: fixture.approval.providerEventSeq,
+  });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(first.status, 'decision_delivered');
+  assert.equal(first.cursor, 10);
+
+  fixture.turn.events.push(
+    {
+      seq: 11,
+      turnId: fixture.turn.turnId,
+      type: 'result',
+      data: { text: JSON.stringify({ outcome: 'propose', body: { delayed: true } }) },
+    },
+    {
+      seq: 12,
+      turnId: fixture.turn.turnId,
+      type: 'termination',
+      data: { completed: true },
+    },
+  );
+  const second = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter,
+    session: fixture.session,
+    cursor: first.cursor,
+  });
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.equal(second.status, 'denied');
+  assert.equal(second.evidence.acknowledgement.seq, 10);
 });
 
 test('recovery_ack_requires_both_request_ids', async () => {

@@ -25,6 +25,10 @@ import {
   collabAdapterCapability,
   resolveAdapterBinary,
 } from './registry.mjs';
+import {
+  recoveryEventWindow,
+  recoveryNextCursor,
+} from './recovery-window.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 
 export const KIMI_ACP_ADAPTER_ID = 'kimi-code';
@@ -2114,13 +2118,12 @@ export const createKimiAcpAdapter = (options = {}) => {
           'turn belongs to another adapter',
         );
       }
-      const last = Number.isInteger(cursor) && cursor >= 0 ? cursor : 0;
-      const events = turn.events.filter((event) => event.seq > last);
+      const events = recoveryEventWindow(turn.events, cursor);
       return success('events', {
         turn,
         result: {
           events: clone(events),
-          nextCursor: events.length ? events.at(-1).seq : last,
+          nextCursor: recoveryNextCursor(events, cursor),
         },
       });
     },
