@@ -369,7 +369,12 @@
         "real_entry_refuses_mismatched_source_and_evidence",
         "offline_gate_accounts_for_external_launches",
         "gate_plan_declares_node_test_mode_runs_full_gate",
-        "node_test_context_rejects_real_workflow_arguments_before_gate_self_tests"
+        "node_test_context_rejects_real_workflow_arguments_before_gate_self_tests",
+        "gate_strict_plan_is_inert_and_declares_release_policy",
+        "gate_strict_policy_consumes_strict_blocking_capabilities",
+        "gate_offline_evidence_status_matches_diagnostic_and_strict_outcomes",
+        "gate_runner_negative_evidence_rejects_nonterminal_case_status",
+        "gate_production_runner_negative_evidence_is_mandatory"
       ]
     },
     {

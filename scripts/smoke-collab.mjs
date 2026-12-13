@@ -1119,16 +1119,16 @@ const executeRealGate = async (offline) => {
   return 0;
 };
 
+const strict = argv.includes('--strict') || argv.includes('--real');
 if (nodeTestMode) {
   const { default: test } = await import('node:test');
   test('collaboration_gate_runs_all_required_cases', async () => {
-    const result = await executeOfflineGate();
+    const result = await executeOfflineGate({ strict });
     if (!result.ok) {
       throw new Error(result.message);
     }
   });
 } else {
-  const strict = argv.includes('--strict');
   const offline = await executeOfflineGate({ strict });
   if (!offline.ok) {
     process.exit(offline.exitCode);

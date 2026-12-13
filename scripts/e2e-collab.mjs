@@ -730,6 +730,8 @@ const validateOfflineGateEvidence = async (value, {
     || value?.realAcceptanceStarted !== false
   ) {
     fail('offline_gate_status_invalid', 'gate evidence must be passed with no provider or real run started');
+  } else if (value.mode !== 'strict') {
+    fail('offline_gate_mode_invalid', 'real acceptance requires a fresh strict offline gate');
   }
 
   if (!failure) {
@@ -1248,7 +1250,7 @@ const runFreshOfflineGate = async ({
   try {
     const execute = runner || ((options) => runProcess(
       process.execPath,
-      ['scripts/smoke-collab.mjs'],
+      ['scripts/smoke-collab.mjs', '--strict'],
       {
         cwd: ROOT,
         env: options.env,
@@ -5571,6 +5573,7 @@ const buildOfflineGateFixtureForSelfTest = async (
       arch: process.arch,
       git: gitVersion.stdout.trim(),
     },
+    mode: 'strict',
     status: 'passed',
     providerRunsStarted: false,
     realAcceptanceStarted: false,
@@ -6304,6 +6307,10 @@ const selfTest = async () => {
     (await validateOfflineGateEvidence(boundEvidence, bindingContext)).status,
     'verified',
   );
+  for (const mode of [undefined, 'diagnostic']) {
+    const insecure = await validateOfflineGateEvidence({ ...boundEvidence, mode }, bindingContext);
+    assert.equal(insecure.code, 'offline_gate_mode_invalid');
+  }
   const silentSuiteEvidence = await validateOfflineGateEvidence({
     ...boundEvidence,
     suites: [{
