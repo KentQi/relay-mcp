@@ -92,6 +92,9 @@ const ensureSchedulerState = (run) => {
   scheduler.executionSlots = scheduler.executionSlots || {};
   scheduler.dispatchIntents = scheduler.dispatchIntents || [];
   scheduler.authorizationIntents = scheduler.authorizationIntents || {};
+  scheduler.removedNodes = Array.isArray(scheduler.removedNodes)
+    ? scheduler.removedNodes
+    : [];
   scheduler.turnCounter = Number.isSafeInteger(scheduler.turnCounter)
     ? scheduler.turnCounter
     : 0;
@@ -112,6 +115,35 @@ const nodeOf = (run, nodeId) =>
   (run.managedInitiator?.node?.nodeId === nodeId ? run.managedInitiator.node : null)
   || (run.nodes || []).find((item) => item.nodeId === nodeId)
   || null;
+
+const removedNodeRecordFor = (run, nodeId, nodeRevision = null) => {
+  const scheduler = ensureSchedulerState(run);
+  return scheduler.removedNodes.findLast((record) => (
+    record?.nodeId === nodeId
+    && (nodeRevision == null || record.nodeRevision === nodeRevision)
+    && !record.resolution
+  )) || null;
+};
+
+const recoveryContextFor = (run, nodeId, nodeRevision = null) => {
+  const currentNode = nodeOf(run, nodeId);
+  if (
+    currentNode
+    && (nodeRevision == null || currentNode.nodeRevision === nodeRevision)
+  ) {
+    return {
+      node: currentNode,
+      participant: participantOf(run, currentNode.participantId),
+      removedRecord: null,
+    };
+  }
+  const record = removedNodeRecordFor(run, nodeId, nodeRevision);
+  return {
+    node: record,
+    participant: record?.participant || null,
+    removedRecord: record,
+  };
+};
 
 const sessionKeyOf = (participant) =>
   participant.sessionRef || participant.participantId;
@@ -299,6 +331,17 @@ const cancellationRequested = (state, turn = null, node = null) => (
   || state?.run?.status === 'cancelling'
   || turn?.status === 'cancelling'
   || node?.status === 'cancelling'
+);
+
+const planCancellationRequested = (state) => (
+  cancellationRequested(state)
+  || (state?.run?.turns || []).some((turn) => turn.status === 'cancelling')
+  || (state?.run?.nodes || []).some((node) => node.status === 'cancelling')
+);
+
+const turnInputsCompatibleWithPlan = (run, turn) => (
+  turn?.inputSnapshot?.planRevision === run?.planRevision
+  || turn?.compatiblePlanRevision === run?.planRevision
 );
 
 const nonEmptyString = (value) => (
@@ -765,11 +808,11 @@ export class CollabScheduler {
             ),
           };
         }
-        if (cancellationCommitted(state) || cancellationRequested(state)) {
+        if (cancellationCommitted(state) || planCancellationRequested(state)) {
           return {
             state,
             events: [],
-            receipt: rejected(
+            result: rejected(
               'plan',
               'run_cancelled',
               'a cancelled or cancelling run cannot accept a new plan',
@@ -809,6 +852,7 @@ export class CollabScheduler {
         const newNodes = normalized.nodes;
         const oldById = new Map(oldNodes.map((node) => [node.nodeId, node]));
         const newById = new Map(newNodes.map((node) => [node.nodeId, node]));
+        const nextPlanRevision = normalized.expectedPlanRevision + 1;
         const changed = new Set();
         for (const newNode of newNodes) {
           const oldNode = oldById.get(newNode.nodeId);
@@ -824,6 +868,35 @@ export class CollabScheduler {
           if (!newById.has(oldNode.nodeId)) changed.add(oldNode.nodeId);
         }
         const affected = descendantsOf([...oldNodes, ...newNodes], changed);
+        const unresolvedStatuses = new Set([
+          'active',
+          'capturing',
+          'cancelling',
+          'effect_unknown',
+          'permission_required',
+        ]);
+        for (const oldNode of oldNodes) {
+          if (newById.has(oldNode.nodeId)) continue;
+          const unresolvedTurns = (run.turns || []).filter((turn) => (
+            turn.nodeId === oldNode.nodeId
+            && unresolvedStatuses.has(turn.status)
+          ));
+          if (unresolvedTurns.length === 0) continue;
+          const alreadyRecorded = scheduler.removedNodes.some((record) => (
+            record?.nodeId === oldNode.nodeId
+            && record.nodeRevision === oldNode.nodeRevision
+            && !record.resolution
+          ));
+          if (alreadyRecorded) continue;
+          scheduler.removedNodes.push({
+            ...clone(oldNode),
+            participant: clone(participantOf(run, oldNode.participantId)),
+            removedAt: new Date(this.now()).toISOString(),
+            removedReason: 'node removed while its turn remained unresolved',
+            turnIds: unresolvedTurns.map((turn) => turn.turnId),
+            turnStatuses: unresolvedTurns.map((turn) => turn.status),
+          });
+        }
         if (changed.size > 0) {
           for (const result of run.results || []) {
             if (affected.has(result.nodeId)) {
@@ -843,11 +916,15 @@ export class CollabScheduler {
             && candidate.status === 'invalidated'
           ));
           if (invalidCurrent) run.currentCandidateId = null;
-          for (const turn of run.turns || []) {
-            if (turn.status === 'active' && affected.has(turn.nodeId)) {
+        }
+        for (const turn of run.turns || []) {
+          if (affected.has(turn.nodeId)) {
+            if (turn.status === 'active') {
               turn.status = 'stale';
               if (turn.sessionKey) delete scheduler.executionSlots[turn.sessionKey];
             }
+          } else if (['active', 'capturing', 'permission_required'].includes(turn.status)) {
+            turn.compatiblePlanRevision = nextPlanRevision;
           }
         }
 
@@ -868,9 +945,26 @@ export class CollabScheduler {
             wakePending: false,
           };
         });
-        run.planRevision = normalized.expectedPlanRevision + 1;
-        run.status = 'active';
-        clearBlocked(run);
+        run.planRevision = nextPlanRevision;
+        if (run.turns.some((turn) => turn.status === 'effect_unknown')) {
+          const unresolved = scheduler.blocked?.code === 'effect_unknown'
+            ? clone(scheduler.blocked)
+            : setBlocked(
+                run,
+                'effect_unknown',
+                'an unresolved turn requires termination or isolation evidence before redispatch',
+                {
+                  continueCondition: 'resume the removed or current turn after confirming termination or isolation',
+                  now: this.now(),
+                },
+              );
+          scheduler.blocked = clone(unresolved);
+          run.status = 'blocked';
+          run.blocked = clone(unresolved);
+        } else {
+          run.status = 'active';
+          clearBlocked(run);
+        }
         if (normalized.expectedPlanRevision > 0 || scheduler.noProgressSince) {
           scheduler.noProgressSince = new Date(this.now()).toISOString();
         }
@@ -1020,7 +1114,7 @@ export class CollabScheduler {
           || activeTurn.nodeId !== normalized.nodeId
           || activeTurn.attempt !== normalized.attempt
           || activeTurn.nodeRevision !== node?.nodeRevision
-          || activeTurn.inputSnapshot?.planRevision !== run.planRevision
+          || !turnInputsCompatibleWithPlan(run, activeTurn)
           || participantIdOf(identity) !== activeTurn.participantId;
         if (stale) {
           return {
@@ -2901,8 +2995,19 @@ export class CollabScheduler {
     }
     const evidence = [];
     for (const turn of unknownTurns) {
-      const node = nodeOf(run, turn.nodeId);
-      const participant = participantOf(run, node.participantId);
+      const { node, participant } = recoveryContextFor(
+        run,
+        turn.nodeId,
+        turn.nodeRevision,
+      );
+      if (!node || !participant) {
+        return blockedResult({
+          code: 'effect_unknown',
+          message: `the unresolved turn ${turn.turnId} has no recoverable node or participant binding`,
+          waitingOn: [turn.nodeId],
+          continueCondition: 'restore the removed node and participant evidence before probing the turn',
+        });
+      }
       const adapter = this.#adapter(participant);
       const observedCallRef = this.runtime.observeTurnCallRef(adapter, turn, {
         runId,
@@ -2972,7 +3077,11 @@ export class CollabScheduler {
         observed,
         probe,
         turn: state.run.turns.find((item) => item.turnId === observed.turnId),
-        node: nodeOf(state.run, observed.nodeId),
+        ...recoveryContextFor(
+          state.run,
+          observed.nodeId,
+          observed.nodeRevision,
+        ),
         intent: ensureSchedulerState(state.run).dispatchIntents.find(
           (item) => item.turnId === observed.turnId,
         ) || null,
@@ -3007,7 +3116,12 @@ export class CollabScheduler {
         && !terminalResultForTurn(state.run, turn)
       ));
       if (unreconciledCompletion) {
-        const { turn, node, probe } = unreconciledCompletion;
+        const {
+          turn,
+          node,
+          probe,
+          removedRecord,
+        } = unreconciledCompletion;
         turn.status = 'effect_unknown';
         turn.terminationEvidence = clone(probe);
         turn.unknownReason =
@@ -3018,6 +3132,10 @@ export class CollabScheduler {
         if (node) {
           node.status = 'effect_unknown';
           node.wait = null;
+        }
+        if (removedRecord) {
+          removedRecord.unknownReason = turn.unknownReason;
+          removedRecord.probe = clone(probe);
         }
         const blockedValue = setBlocked(
           state.run,
@@ -3039,12 +3157,26 @@ export class CollabScheduler {
           result: { unreconciledCompletion: blockedValue },
         };
       }
-      for (const { turn, node, probe } of resolvedTurns) {
+      for (const {
+        turn,
+        node,
+        probe,
+        removedRecord,
+      } of resolvedTurns) {
         turn.status = probe.status === 'terminated' ? 'cancelled' : 'isolated';
         turn.terminationEvidence = clone(probe);
-        node.status = 'pending';
-        node.wait = null;
-        node.wakePending = false;
+        if (removedRecord) {
+          removedRecord.resolution = {
+            status: probe.status,
+            turnId: turn.turnId,
+            evidence: clone(probe),
+            resolvedAt: new Date(this.now()).toISOString(),
+          };
+        } else if (node) {
+          node.status = 'pending';
+          node.wait = null;
+          node.wakePending = false;
+        }
         if (turn.sessionKey) delete scheduler.executionSlots[turn.sessionKey];
       }
       scheduler.blocked = null;
@@ -3246,8 +3378,19 @@ export class CollabScheduler {
     }
     const evidence = [];
     for (const turn of requested.turns) {
-      const node = nodeOf(run, turn.nodeId);
-      const participant = participantOf(run, node.participantId);
+      const { node, participant } = recoveryContextFor(
+        run,
+        turn.nodeId,
+        turn.nodeRevision,
+      );
+      if (!node || !participant) {
+        return blockedResult({
+          code: 'effect_unknown',
+          message: `cancellation for ${turn.turnId} has no recoverable node or participant binding`,
+          waitingOn: [turn.nodeId],
+          continueCondition: 'restore the removed node and participant evidence before cancelling',
+        });
+      }
       const adapter = this.#adapter(participant);
       let observed = this.runtime.observeTurnCallRef(adapter, turn, {
         runId,
@@ -3449,6 +3592,7 @@ export class CollabScheduler {
             node.status = 'cancelled';
             node.wait = null;
           }
+          const removedRecord = removedNodeRecordFor(state.run, nodeId);
           for (const turn of state.run.turns) {
             if (
               turn.nodeId === nodeId
@@ -3461,6 +3605,14 @@ export class CollabScheduler {
               turn.terminationEvidence = clone(
                 evidence.find((item) => item.turnId === turn.turnId)?.cancellation || null,
               );
+              if (removedRecord) {
+                removedRecord.resolution = {
+                  status: turn.terminationEvidence?.status || 'cancelled',
+                  turnId: turn.turnId,
+                  evidence: clone(turn.terminationEvidence),
+                  resolvedAt: new Date(this.now()).toISOString(),
+                };
+              }
               if (turn.sessionKey) delete scheduler.executionSlots[turn.sessionKey];
             }
           }
@@ -3484,6 +3636,19 @@ export class CollabScheduler {
               turn.terminationEvidence = clone(
                 evidence.find((item) => item.turnId === turn.turnId)?.cancellation || null,
               );
+              const removedRecord = removedNodeRecordFor(
+                state.run,
+                turn.nodeId,
+                turn.nodeRevision,
+              );
+              if (removedRecord) {
+                removedRecord.resolution = {
+                  status: turn.terminationEvidence?.status || 'cancelled',
+                  turnId: turn.turnId,
+                  evidence: clone(turn.terminationEvidence),
+                  resolvedAt: new Date(this.now()).toISOString(),
+                };
+              }
             }
           }
         }
@@ -3701,6 +3866,7 @@ export class CollabScheduler {
       const node = nodeOf(run, nodeId);
       if (
         !node
+        || (run.managedInitiator?.node !== node && !isNodeReady(run, node))
         || cancellationCommitted(state)
         || cancellationRequested(state)
         || ['completed', 'preparing'].includes(run.status)
@@ -3890,7 +4056,7 @@ export class CollabScheduler {
         || turn.nodeId !== prepared.node.nodeId
         || turn.attempt !== prepared.turn.attempt
         || turn.nodeRevision !== prepared.turn.nodeRevision
-        || turn.inputSnapshot?.planRevision !== run.planRevision
+        || !turnInputsCompatibleWithPlan(run, turn)
         || participantIdOf(identity) !== turn.participantId
         || node?.nodeRevision !== turn.nodeRevision
       ) {
@@ -4621,7 +4787,7 @@ export class CollabScheduler {
       }
       const currentCandidate = managedInitiatorInput(run).candidate;
       if (
-        offered.planRevision !== run.planRevision
+        !turnInputsCompatibleWithPlan(run, turn)
         || (offered.candidate && structuralJson(offered.candidate) !== structuralJson(currentCandidate))
         || offered.resultIds.some((id) => (
           !run.results.some((result) => result.resultId === id && result.status === 'accepted')

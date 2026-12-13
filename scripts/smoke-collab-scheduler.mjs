@@ -3557,3 +3557,316 @@ test('orphaned_dispatch_without_any_observed_call_ref_never_invents_one', async 
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+test('unrelated_replan_preserves_active_turn_report_compatibility', async () => {
+  const started = deferred();
+  const release = deferred();
+  const adapters = {
+    a: createSyntheticAdapter({
+      adapterId: 'a',
+      script: async () => {
+        started.resolve();
+        await release.promise;
+        return { outcome: 'propose', body: { node: 'n1' } };
+      },
+    }),
+    b: createSyntheticAdapter({
+      adapterId: 'b',
+      script: async () => ({ outcome: 'propose', body: { node: 'n2' } }),
+    }),
+  };
+  const participants = [participant('a'), participant('b')];
+  const fixture = await setupRun({
+    runId: 'run-unrelated-active-replan',
+    participants,
+    nodes: [
+      node('n1', 'a'),
+      node('n2', 'b', { dependsOn: ['n1'] }),
+    ],
+    adapters,
+  });
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await started.promise;
+    const planned = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId: fixture.runId,
+      expectedPlanRevision: 1,
+      participants,
+      nodes: [
+        node('n1', 'a'),
+        node('n2', 'b', {
+          dependsOn: ['n1'],
+          title: 'revised downstream work',
+          acceptance: 'fixture acceptance',
+        }),
+      ],
+      requestId: 'replan-unrelated-active-turn',
+    });
+    assert.equal(planned.status, 'completed', JSON.stringify(planned));
+    release.resolve();
+
+    const result = await running;
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    const first = snapshot.run.results.find((item) => item.nodeId === 'n1');
+    assert.equal(first.status, 'accepted');
+    assert.equal(first.inputSnapshot.planRevision, 1);
+    assert.equal(snapshot.run.planRevision, 2);
+    const firstNode = snapshot.run.nodes.find((item) => item.nodeId === 'n1');
+    const firstTurn = snapshot.run.turns.find((turn) => turn.nodeId === 'n1');
+    assert.equal(firstNode.nodeRevision, 1);
+    assert.equal(firstTurn.compatiblePlanRevision, 2);
+    assert.equal(firstTurn.status, 'completed');
+  } finally {
+    release.resolve();
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('dispatch_transaction_rechecks_readiness_after_adapter_selection', async () => {
+  const selectionStarted = deferred();
+  const releaseSelection = deferred();
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  const participants = [participant('a')];
+  const fixture = await setupRun({
+    runId: 'run-dispatch-readiness-transaction',
+    participants,
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  let running = null;
+  try {
+    const getCapability = adapter.getCapability.bind(adapter);
+    let capabilityCalls = 0;
+    adapter.getCapability = async () => {
+      capabilityCalls += 1;
+      if (capabilityCalls === 1) {
+        selectionStarted.resolve();
+        await releaseSelection.promise;
+      }
+      return getCapability();
+    };
+    running = fixture.scheduler.run(fixture.runId);
+    await selectionStarted.promise;
+    const planned = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId: fixture.runId,
+      expectedPlanRevision: 1,
+      participants,
+      nodes: [node('n1', 'a', { grantVersion: 2 })],
+      requestId: 'grant-raised-after-adapter-selection',
+    });
+    assert.equal(planned.status, 'completed', JSON.stringify(planned));
+    releaseSelection.resolve();
+
+    const result = await running;
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked.code, 'no_runnable_nodes');
+    assert.equal(adapter.calls, 0);
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    assert.equal(snapshot.run.nodes[0].status, 'pending');
+    assert.equal(snapshot.run.nodes[0].grantVersion, 2);
+    assert.equal(snapshot.run.turns.length, 0);
+  } finally {
+    releaseSelection.resolve();
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('removed_effect_unknown_node_remains_probeable_until_resolved', async () => {
+  const adapterA = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => {
+      const error = new Error('turn timed out with unknown effects');
+      error.code = 'turn_timeout';
+      error.sideEffect = 'unknown';
+      error.callRef = 'call-removed-unknown';
+      throw error;
+    },
+  });
+  const adapterB = createSyntheticAdapter({
+    adapterId: 'b',
+    script: async () => ({ outcome: 'propose', body: { replacement: true } }),
+  });
+  const participants = [participant('a'), participant('b')];
+  const fixture = await setupRun({
+    runId: 'run-removed-effect-unknown',
+    participants,
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapterA, b: adapterB },
+  });
+  try {
+    const paused = await fixture.scheduler.run(fixture.runId);
+    assert.equal(paused.status, 'blocked', JSON.stringify(paused));
+    assert.equal(paused.blocked.code, 'effect_unknown');
+    const beforePlan = await fixture.scheduler.status(fixture.runId);
+    const unresolved = beforePlan.run.turns.find((turn) => turn.nodeId === 'n1');
+    assert.equal(unresolved.status, 'effect_unknown');
+
+    adapterA.setStateProbe(() => ({
+      status: 'terminated',
+      callRef: unresolved.callRef,
+      evidence: {
+        turnId: unresolved.turnId,
+        terminalStatus: 'interrupted',
+      },
+      termination: {
+        exited: true,
+        reason: 'fixture termination verified',
+      },
+    }));
+
+    const planned = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId: fixture.runId,
+      expectedPlanRevision: 1,
+      participants,
+      nodes: [node('n2', 'b')],
+      requestId: 'remove-effect-unknown-node',
+    });
+    assert.equal(planned.status, 'completed', JSON.stringify(planned));
+    const afterPlan = await fixture.scheduler.status(fixture.runId);
+    assert.equal(afterPlan.run.status, 'blocked');
+    assert.equal(afterPlan.run.blocked.code, 'effect_unknown');
+    assert.equal(afterPlan.run.scheduler.blocked.code, 'effect_unknown');
+    assert.equal(afterPlan.run.turns.find((turn) => turn.nodeId === 'n1').status, 'effect_unknown');
+    const removed = afterPlan.run.scheduler.removedNodes.find((item) => item.nodeId === 'n1');
+    assert.ok(removed, JSON.stringify(afterPlan.run.scheduler));
+    assert.deepEqual(removed.turnIds, [unresolved.turnId]);
+    assert.equal(removed.nodeRevision, unresolved.nodeRevision);
+
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-removed-effect-unknown',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(adapterA.calls, 1);
+    assert.equal(adapterB.calls, 1);
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(
+      recovered.state.run.turns.find((turn) => turn.nodeId === 'n1').status,
+      'cancelled',
+    );
+    assert.equal(
+      recovered.state.run.scheduler.removedNodes
+        .find((item) => item.nodeId === 'n1').resolution.status,
+      'terminated',
+    );
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('plan_replay_preserves_active_node_cancel_and_prior_receipt', async () => {
+  const turnStarted = deferred();
+  const cancelStarted = deferred();
+  const releaseTurn = deferred();
+  const releaseCancel = deferred();
+  let cancelCalls = 0;
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => {
+      turnStarted.resolve();
+      await releaseTurn.promise;
+      return { outcome: 'propose', body: { late: true } };
+    },
+  });
+  adapter.cancelTurn = async (turn) => {
+    cancelCalls += 1;
+    cancelStarted.resolve();
+    await releaseCancel.promise;
+    return {
+      ok: true,
+      status: 'terminated',
+      callRef: turn.callRef,
+      evidence: {
+        turnId: turn.turnId,
+        terminalStatus: 'interrupted',
+      },
+      termination: {
+        exited: true,
+        reason: 'fixture cancellation committed',
+      },
+    };
+  };
+  const participants = [participant('a')];
+  const nodes = [node('n1', 'a')];
+  const runId = 'run-plan-active-node-cancel';
+  const fixture = await setupRun({
+    runId,
+    participants,
+    nodes,
+    adapters: { a: adapter },
+  });
+  let running = null;
+  let cancelling = null;
+  try {
+    running = fixture.scheduler.run(runId);
+    await turnStarted.promise;
+    cancelling = fixture.scheduler.cancel(runId, {
+      nodeId: 'n1',
+      requestId: 'cancel-active-node-before-plan',
+    });
+    await cancelStarted.promise;
+
+    const boundaryBeforeReplay = await fixture.store.readBoundary(runId);
+    const priorReplay = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId,
+      expectedPlanRevision: 0,
+      participants,
+      nodes,
+      requestId: `${runId}-plan-1`,
+    });
+    assert.equal(priorReplay.status, 'completed', JSON.stringify(priorReplay));
+    assert.deepEqual(await fixture.store.readBoundary(runId), boundaryBeforeReplay);
+
+    const racingPlan = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId,
+      expectedPlanRevision: 1,
+      participants,
+      nodes,
+      requestId: 'plan-during-active-node-cancel',
+    });
+    assert.equal(racingPlan.status, 'rejected', JSON.stringify(racingPlan));
+    assert.equal(racingPlan.code, 'run_cancelled', JSON.stringify(racingPlan));
+    const staged = await fixture.scheduler.status(runId);
+    assert.equal(staged.run.planRevision, 1);
+    assert.equal(staged.run.turns[0].status, 'cancelling');
+    assert.equal(staged.run.nodes[0].status, 'cancelling');
+
+    releaseCancel.resolve();
+    const cancelledReceipt = await cancelling;
+    assert.equal(cancelledReceipt.status, 'completed', JSON.stringify(cancelledReceipt));
+    const replay = await fixture.scheduler.cancel(runId, {
+      nodeId: 'n1',
+      requestId: 'cancel-active-node-before-plan',
+    });
+    assert.deepEqual(replay, cancelledReceipt);
+    assert.equal(cancelCalls, 1);
+
+    releaseTurn.resolve();
+    const result = await running;
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    const after = await fixture.store.recover(runId);
+    assert.equal(after.state.run.planRevision, 1);
+    assert.equal(after.state.run.turns[0].status, 'cancelled');
+    assert.equal(after.state.run.nodes[0].status, 'cancelled');
+  } finally {
+    releaseTurn.resolve();
+    releaseCancel.resolve();
+    await cancelling?.catch(() => {});
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
