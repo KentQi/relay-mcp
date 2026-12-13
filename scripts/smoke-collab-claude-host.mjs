@@ -178,6 +178,76 @@ const callBrokerSocket = ({ socketPath, payload }) =>
     socket.on('error', reject);
   });
 
+const connectBrokerProvider = ({ socketPath, payload }) => {
+  const socket = net.createConnection({ path: socketPath });
+  let buffer = '';
+  let settled = false;
+  const response = new Promise((resolve, reject) => {
+    socket.setEncoding('utf8');
+    socket.on('connect', () => {
+      socket.write(`${JSON.stringify(payload)}\n`);
+    });
+    socket.on('data', (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf('\n');
+      if (newline < 0 || settled) return;
+      settled = true;
+      resolve(JSON.parse(buffer.slice(0, newline)));
+    });
+    socket.on('error', (error) => {
+      if (!settled) reject(error);
+    });
+    socket.on('close', () => {
+      if (!settled) reject(new Error('permission provider closed before broker response'));
+    });
+  });
+  return { socket, response };
+};
+
+const beginClaudeBrokerPermission = async ({
+  adapter,
+  session,
+  invocations,
+  turnId,
+  nodeId,
+}) => {
+  const turnPromise = adapter.startTurn(session, {
+    runId: 'run-1',
+    nodeId,
+    turnId,
+    messages: [{ messageId: `msg-${turnId}`, body: 'request the controlled permission' }],
+    inputRefs: [],
+  });
+  await waitFor(
+    () => invocations.length > 0,
+    { message: 'Claude turn did not create its permission broker' },
+  );
+  const { server, serverName } = mcpServerFromAudit({
+    audit: { argv: invocations.at(-1).argv },
+  });
+  const input = { file_path: path.join(ROOT, `${turnId}.txt`) };
+  const provider = connectBrokerProvider({
+    socketPath: server.env.RELAY_CLAUDE_PERMISSION_SOCKET,
+    payload: {
+      protocolVersion: 1,
+      token: server.env.RELAY_CLAUDE_PERMISSION_TOKEN,
+      serverName,
+      mcpToolName: server.env.RELAY_CLAUDE_PERMISSION_TOOL,
+      runId: server.env.RELAY_CLAUDE_PERMISSION_RUN,
+      nodeId: server.env.RELAY_CLAUDE_PERMISSION_NODE,
+      sessionId: server.env.RELAY_CLAUDE_PERMISSION_SESSION,
+      turnId: server.env.RELAY_CLAUDE_PERMISSION_TURN,
+      requestedToolName: 'Read',
+      input,
+      mcpToolUseId: `toolu-${turnId}`,
+      actionDigest: collabConstraintsDigest({ tool_name: 'Read', input }),
+    },
+  });
+  const pending = await turnPromise;
+  assert.equal(pending.status, 'permission_required', JSON.stringify(pending));
+  return { pending, provider };
+};
+
 test('claude_host_builds_locked_down_argv_and_reuses_native_session', async (t) => {
   const { createClaudePermissionHostAdapter } = await loadHostAdapter();
   const fake = await createFakeClaude(t, 'unused');
@@ -550,6 +620,133 @@ test('claude_host_bridges_real_mcp_tools_calls_to_exact_permission_decisions', a
   );
   assert.equal(reused.ok, false);
   assert.equal(reused.result.code, 'approval_consumed');
+});
+
+test('claude_host_disconnect_before_authorization_records_no_ack', async (t) => {
+  const { createClaudePermissionHostAdapter } = await loadHostAdapter();
+  const fake = await createFakeClaude(t, 'unused');
+  const invocations = [];
+  let settleRun;
+  const runResult = new Promise((resolve) => {
+    settleRun = resolve;
+  });
+  const adapter = createClaudePermissionHostAdapter({
+    binary: fake.binary,
+    profile: trustedProfile(),
+    runCommand: async () => runResult,
+    permissionTtlMs: 5000,
+    terminationGraceMs: 250,
+  });
+  await measureAdapter(adapter);
+  const opened = await adapter.openSession({
+    runId: 'run-1',
+    participantId: 'claude-audit',
+    role: 'audit',
+    cwd: ROOT,
+    model: 'fixture-model',
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 7,
+    executionFence: executionFence((invocation) => invocations.push(invocation)),
+    sessionId: HOST_SESSION_ID,
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+
+  const { pending, provider } = await beginClaudeBrokerPermission({
+    adapter,
+    session: opened.session,
+    invocations,
+    turnId: 'turn-disconnect-before-ack',
+    nodeId: 'node-disconnect-before-ack',
+  });
+  provider.response.catch(() => {});
+  const providerClosed = new Promise((resolve) => provider.socket.once('close', resolve));
+  provider.socket.destroy();
+  await providerClosed;
+
+  const permission = pending.turn.permissionRequests[0];
+  const authorization = adapter.respondPermission(
+    permission,
+    trustedDecision(permission, { decision: 'allow' }),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  settleRun({
+    exitCode: 1,
+    signal: null,
+    stdout: '',
+    stderr: 'provider socket closed before authorization',
+  });
+  const failed = await authorization;
+  const ack = failed.turn.events.find((event) => event.type === 'authorization_ack');
+  assert.equal(
+    ack,
+    undefined,
+    'a closed provider connection must not produce an authorization ACK',
+  );
+});
+
+test('claude_host_records_ack_after_provider_accepts_allow_continuation', async (t) => {
+  const { createClaudePermissionHostAdapter } = await loadHostAdapter();
+  const fake = await createFakeClaude(t, 'unused');
+  const invocations = [];
+  let settleRun;
+  const runResult = new Promise((resolve) => {
+    settleRun = resolve;
+  });
+  const adapter = createClaudePermissionHostAdapter({
+    binary: fake.binary,
+    profile: trustedProfile(),
+    runCommand: async () => runResult,
+    permissionTtlMs: 5000,
+    terminationGraceMs: 250,
+  });
+  await measureAdapter(adapter);
+  const opened = await adapter.openSession({
+    runId: 'run-1',
+    participantId: 'claude-audit',
+    role: 'audit',
+    cwd: ROOT,
+    model: 'fixture-model',
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 7,
+    executionFence: executionFence((invocation) => invocations.push(invocation)),
+    sessionId: HOST_SESSION_ID,
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+
+  const { pending, provider } = await beginClaudeBrokerPermission({
+    adapter,
+    session: opened.session,
+    invocations,
+    turnId: 'turn-accepted-allow',
+    nodeId: 'node-accepted-allow',
+  });
+  const permission = pending.turn.permissionRequests[0];
+  const authorization = adapter.respondPermission(
+    permission,
+    trustedDecision(permission, { decision: 'allow' }),
+  );
+  const providerReceipt = await provider.response;
+  const providerDecision = JSON.parse(providerReceipt.result.content[0].text);
+  assert.equal(providerDecision.behavior, 'allow');
+  const ackBeforeContinuation = pending.turn.events.some(
+    (event) => event.type === 'authorization_ack',
+  );
+
+  settleRun({
+    exitCode: 0,
+    signal: null,
+    stdout: jsonl(completionEvents(HOST_SESSION_ID, 'allow continuation accepted')),
+    stderr: '',
+  });
+  const completed = await authorization;
+  assert.equal(completed.ok, true, JSON.stringify(completed));
+  assert.equal(completed.status, 'completed');
+  assert.equal(ackBeforeContinuation, false, 'ACK must follow provider acceptance');
+  const ack = completed.turn.events.find((event) => event.type === 'authorization_ack');
+  assert.ok(ack, JSON.stringify(completed.turn.events));
+  assert.equal(ack.data.decision, 'allow');
 });
 
 test('claude_host_returns_pending_event_that_predates_the_decision_cursor', async (t) => {

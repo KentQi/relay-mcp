@@ -620,7 +620,6 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       decision,
       message,
     },
-    authorization = null,
   ) => {
     if (!pending || pending.consumedAt) return false;
     if (pending.timer) {
@@ -634,30 +633,6 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     pending.request.decidedAt = decidedAt;
     pending.turn.continuationRequestId = pending.request.permissionRequestId;
     pending.turn.continuationDecision = decision;
-    if (authorization?.approvalId) {
-      const approval = pending.session.permissionApprovals?.find(
-        (item) => item.approvalId === authorization.approvalId,
-      );
-      pending.turn.events.push({
-        seq: pending.turn.events.length + 1,
-        turnId: pending.turn.turnId,
-        type: 'authorization_ack',
-        data: {
-          officialRequestId: pending.request.officialRequestId,
-          approvalId: authorization.approvalId,
-          runId: pending.request.runId,
-          nodeId: approval?.nodeId ?? pending.turn.nodeId,
-          turnId: pending.turn.turnId,
-          sessionId: pending.request.sessionId,
-          participantId: approval?.participantId ?? pending.session.participantId,
-          decision,
-          actionDigest: pending.request.actionDigest,
-          providerActionDigest: pending.request.providerActionDigest,
-          grantVersion: pending.request.grantVersion,
-          expiresAt: pending.request.expiresAt,
-        },
-      });
-    }
     pending.responseResolve(mcpToolResult(
       decision === 'allow'
         ? {
@@ -670,6 +645,33 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           },
     ));
     return true;
+  };
+
+  const recordAuthorizationAck = (pending, authorization) => {
+    const approval = pending.session.permissionApprovals?.find(
+      (item) => item.approvalId === authorization.approvalId,
+    );
+    const ack = {
+      seq: pending.turn.events.length + 1,
+      turnId: pending.turn.turnId,
+      type: 'authorization_ack',
+      data: {
+        officialRequestId: pending.request.officialRequestId,
+        approvalId: authorization.approvalId,
+        runId: pending.request.runId,
+        nodeId: approval?.nodeId ?? pending.turn.nodeId,
+        turnId: pending.turn.turnId,
+        sessionId: pending.request.sessionId,
+        participantId: approval?.participantId ?? pending.session.participantId,
+        decision: pending.request.decision,
+        actionDigest: pending.request.actionDigest,
+        providerActionDigest: pending.request.providerActionDigest,
+        grantVersion: pending.request.grantVersion,
+        expiresAt: pending.request.expiresAt,
+      },
+    };
+    pending.turn.events.push(ack);
+    return ack;
   };
 
   const resolvePendingForTurn = (turn, status, message) => {
@@ -1618,7 +1620,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         status: decision.decision === 'allow' ? 'allowed' : 'denied',
         decision: decision.decision,
         message: denyMessage,
-      }, decision)) {
+      })) {
         return failure(
           'paused',
           'approval_consumed',
@@ -1629,6 +1631,17 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       }
       notifyTurn(pending.turn);
       const continued = await waitForTurnState(pending.session, pending.turn);
+      const continuationEvents = pending.turn.events.slice(eventCursor);
+      const providerAccepted = continuationEvents.some((event) => (
+        event.type !== 'permission_request'
+        && event.type !== 'authorization_ack'
+      )) || continuationEvents.some((event) => (
+        event.type === 'permission_request'
+        && event.data?.permissionRequestId !== pending.request.permissionRequestId
+      ));
+      if (providerAccepted) {
+        recordAuthorizationAck(pending, decision);
+      }
       const continuedEvents = continued.status === 'permission_required'
         ? permissionEventsForRequests(
             pending.turn,
