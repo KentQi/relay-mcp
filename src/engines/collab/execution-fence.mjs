@@ -10,11 +10,10 @@ import {
 
 const execFileAsync = promisify(execFile);
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
-const TRUSTED_FENCE_BRAND = Symbol('relay.collab.executionFence');
 const TRUSTED_FENCE_IDENTITY = new WeakMap();
 
 export const isTrustedCollabExecutionFence = (value) =>
-  value?.[TRUSTED_FENCE_BRAND] === true;
+  TRUSTED_FENCE_IDENTITY.has(value);
 
 const failure = (status, code, message, details = null) => ({
   ok: false,
@@ -538,10 +537,12 @@ export const createCollabExecutionFence = async ({
       };
     },
   };
-  Object.defineProperty(fence, TRUSTED_FENCE_BRAND, {
-    value: true,
-    enumerable: false,
-  });
+  // The launch method and its policy must stay bound to this exact object.
+  Object.freeze(normalizedScope);
+  Object.freeze(normalizedDenyReadRoots);
+  Object.freeze(normalizedReadPaths);
+  Object.freeze(fenceEnv);
+  Object.freeze(fence);
   TRUSTED_FENCE_IDENTITY.set(fence, Object.freeze({
     workspace: rootIdentity,
     temp: tempIdentity,

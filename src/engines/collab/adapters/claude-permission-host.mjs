@@ -17,6 +17,7 @@ import {
   minimalAdapterEnvironment,
   resolveAdapterBinary,
 } from './registry.mjs';
+import { validateCollabExecutionFenceHandle } from '../execution-fence.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 
 export const CLAUDE_PERMISSION_HOST_DEFAULT_BINARY = 'claude';
@@ -952,7 +953,11 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         );
       }
       const env = minimalAdapterEnvironment(options.env);
-      const versionRun = await defaultRunCommand({
+      if (typeof options.probeCommand !== 'function') {
+        currentCapability = measuredCapability(false).capability;
+        return failure('capability_unavailable', 'execution_guard_required', 'a trusted Claude probe launcher is required');
+      }
+      const versionRun = await options.probeCommand({
         binary,
         args: ['--version'],
         cwd,
@@ -1262,6 +1267,15 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       }
       const session = record.session;
       const fence = record.executionFence;
+      if (!options.runCommand && !options.runTransport) {
+        const checked = await validateCollabExecutionFenceHandle(fence, {
+          workspaceRoot: session.cwd,
+          writeScope: session.writeScope,
+          userId: session.userId,
+          grantVersion: session.grantVersion,
+        });
+        if (!checked.ok) return failure('capability_unavailable', 'execution_guard_required', checked.message);
+      }
       if (session.activeTurn) {
         return failure('invalid_request', 'turn_in_progress', 'session already has an active turn');
       }

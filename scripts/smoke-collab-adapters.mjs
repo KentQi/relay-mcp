@@ -13,6 +13,7 @@ import {
 import {
   createAdapterRegistry,
   createCliAdapter,
+  defaultCommandRunner,
 } from '../src/engines/collab/adapters/registry.mjs';
 import { createCodexAdapter } from '../src/engines/collab/adapters/codex.mjs';
 import { createKimiAdapter } from '../src/engines/collab/adapters/kimi.mjs';
@@ -506,6 +507,7 @@ test('model_and_effort_selection_uses_model_efforts_and_the_verified_default', a
   const adapter = createCliAdapter({
     adapterId: 'mapped',
     binary: '/fixture/mapped',
+    runCommand: async () => assert.fail('session configuration must not launch a command'),
     transport: 'fixture-transport',
     profile: {
       status: 'ready',
@@ -1532,6 +1534,7 @@ test('codex_uses_external_sandbox_bypass_only_when_a_verified_fence_is_attached'
 test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group', async () => {
   const signalFixture = new URL('./fixtures/collab/signal-ignore.mjs', import.meta.url).pathname;
   const makeAdapter = () => createCliAdapter({
+    runCommand: defaultCommandRunner,
     adapterId: 'synthetic',
     binary: process.execPath,
     version: 'fixture-1',
@@ -1579,4 +1582,19 @@ test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group',
     await new Promise((resolve) => setTimeout(resolve, 1100));
     assert.equal(existsSync(path.join(cwd, 'signal-survived.txt')), false);
   }
+});
+
+test('default_cli_launcher_rejects_untrusted_probe_and_live_fences', async () => {
+  const adapter = createCodexAdapter({ binary: process.execPath, profile: profile() });
+  const receipt = await adapter.probe({ runVerification: true, executionFence: executionFence(ROOT, []) });
+  assert.equal(receipt.ok, false);
+  assert.equal(receipt.code, 'execution_guard_required');
+  assert.equal(receipt.audit.executed, false);
+  const standalone = createCodexAdapter({ binary: process.execPath, profile: profile() });
+  const opened = await standalone.openSession({
+    cwd: ROOT, participantId: 'participant-1', role: 'backend', model: 'fixture-model',
+    effort: 'low', writeScope: [], executionFence: executionFence(ROOT, []),
+  });
+  assert.equal(opened.ok, false);
+  assert.equal(opened.code, 'execution_guard_required');
 });

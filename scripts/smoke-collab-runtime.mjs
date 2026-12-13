@@ -30,7 +30,7 @@ import {
 } from '../src/engines/collab/execution-fence.mjs';
 import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
 import { CollabScheduler } from '../src/engines/collab/scheduler.mjs';
-import { createClaudePermissionHostAdapter } from '../src/engines/collab/adapters/claude-permission-host.mjs';
+import { createClaudePermissionHostAdapter, defaultRunCommand } from '../src/engines/collab/adapters/claude-permission-host.mjs';
 import { executionPolicyForProfile } from '../src/engines/collab/permissions.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createFakeClaudeOfficialHost } from './fixtures/collab/fake-claude-official-host.mjs';
@@ -3445,6 +3445,8 @@ test('claude_runtime_denies_consecutive_permissions_with_fresh_same_turn_events'
     writeScope: ['**'],
   };
   const adapter = createClaudePermissionHostAdapter({
+    probeCommand: defaultRunCommand,
+    runCommand: defaultRunCommand,
     binary: fake.binary,
     profile: {
       status: 'ready',
