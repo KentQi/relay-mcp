@@ -576,10 +576,25 @@ test('claude_host_declares_cancel_turn_and_rejects_an_unknown_turn', async (t) =
   assert.equal(adapter.getCapability().operations.includes('cancelTurn'), true);
 });
 
-test('claude_host_bridges_real_mcp_tools_calls_to_exact_permission_decisions', async (t) => {
+const assertClaudeFollowUp = async (t, delayDelivery) => {
   const { createClaudePermissionHostAdapter } = await loadHostAdapter();
   const fake = await createFakeClaude(t, 'two-reads');
+  let releaseFirst;
+  const permissionBrokerFactory = (options) => createPermissionBroker({
+    ...options,
+    onPermission(request, observe) {
+      if (!releaseFirst) {
+        return options.onPermission(request, (observer) => observe((evidence) => {
+          releaseFirst = () => observer(evidence);
+        }));
+      }
+      const response = options.onPermission(request, observe);
+      releaseFirst();
+      return response;
+    },
+  });
   const adapter = createClaudePermissionHostAdapter({
+    ...(delayDelivery ? { permissionBrokerFactory } : {}),
     binary: fake.binary,
     profile: trustedProfile(),
     env: { RELAY_FAKE_CLAUDE_SCENARIO: fake.scenario },
@@ -643,6 +658,7 @@ test('claude_host_bridges_real_mcp_tools_calls_to_exact_permission_decisions', a
   assert.deepEqual(next.events[0].data, second);
   assert.deepEqual(next.permissionRequests, [second]);
   assert.equal(next.permissionRequests[0], second);
+  assert.equal(next.turn.events.filter((event) => event.type === 'authorization_ack').length, 1);
   const completed = await adapter.respondPermission(second, trustedDecision(second, {
     decision: 'deny',
   }));
@@ -676,7 +692,10 @@ test('claude_host_bridges_real_mcp_tools_calls_to_exact_permission_decisions', a
   );
   assert.equal(reused.ok, false);
   assert.equal(reused.result.code, 'approval_consumed');
-});
+};
+
+test('claude_host_bridges_real_mcp_tools_calls_to_exact_permission_decisions', (t) => assertClaudeFollowUp(t, false));
+test('claude_preserves_second_request_during_permission_write', (t) => assertClaudeFollowUp(t, true));
 
 test('claude_host_disconnect_before_authorization_records_no_ack', async (t) => {
   const { createClaudePermissionHostAdapter } = await loadHostAdapter();

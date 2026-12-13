@@ -609,7 +609,8 @@
         "claude_host_terminal_before_authorization_records_no_ack",
         "claude_permission_broker_reports_disconnected_socket_as_unwritten",
         "claude_permission_delivery_is_bounded_when_broker_never_reports",
-        "claude_permission_delivery_fails_closed_when_broker_terminates"
+        "claude_permission_delivery_fails_closed_when_broker_terminates",
+        "claude_preserves_second_request_during_permission_write"
       ]
     },
     {

@@ -1756,7 +1756,6 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       }
 
       const eventCursor = pending.turn.events.length;
-      const deliveryCursor = pending.turn.events.length;
       if (!resolvePermission(pending, {
         status: decision.decision === 'allow' ? 'allowed' : 'denied',
         decision: decision.decision,
@@ -1783,7 +1782,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           { session: pending.session, turn: pending.turn },
         );
       }
-      const eventsBeforeDelivery = pending.turn.events.slice(deliveryCursor);
+      const eventsBeforeDelivery = pending.turn.events.slice(eventCursor);
       if (
         pending.turn.finished === true
         || pending.turn.processDone?.exited === true
@@ -1798,9 +1797,10 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         );
       }
       notifyTurn(pending.turn);
-      const acceptanceCursor = pending.turn.events.length;
       const continued = await waitForTurnState(pending.session, pending.turn);
-      const continuationEvents = pending.turn.events.slice(acceptanceCursor);
+      // A new MCP request can race the first socket's write callback. Results
+      // observed before confirmed delivery have already been rejected above.
+      const continuationEvents = pending.turn.events.slice(eventCursor);
       const newPermission = continuationEvents.some((event) => (
         event?.type === 'permission_request'
         && event.data?.permissionRequestId !== pending.request.permissionRequestId
