@@ -22,7 +22,10 @@ import test from 'node:test';
 import { dispatch } from '../src/contract.mjs';
 import { CollabScheduler } from '../src/engines/collab/scheduler.mjs';
 import { startCoordinator } from '../src/engines/collab/coordinator.mjs';
-import { createCollabWorktreeManager } from '../src/engines/collab/worktrees.mjs';
+import {
+  createCollabTurnCaptureAuthority,
+  createCollabWorktreeManager,
+} from '../src/engines/collab/worktrees.mjs';
 import {
   CollabStore,
   ensureBindingLedger,
@@ -38,6 +41,12 @@ import {
   relayClaim,
   relaySessionEnd,
 } from '../src/engines/session.mjs';
+import {
+  deriveFacts,
+  formatFactLine,
+  parseFactLine,
+  recomputeCommitStats,
+} from '../src/engines/facts.mjs';
 import { deriveManagedWorktreeBinding } from '../src/engines/worktree.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
@@ -70,6 +79,26 @@ const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], {
     GIT_AUTHOR_EMAIL: FIXTURE_GIT_EMAIL,
     GIT_COMMITTER_NAME: FIXTURE_GIT_NAME,
     GIT_COMMITTER_EMAIL: FIXTURE_GIT_EMAIL,
+  },
+}).trim();
+
+const literalGit = (cwd, ...args) => execFileSync('git', [
+  '-C',
+  cwd,
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  `core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`,
+  ...args,
+], {
+  encoding: 'utf8',
+  env: {
+    ...process.env,
+    GIT_AUTHOR_NAME: FIXTURE_GIT_NAME,
+    GIT_AUTHOR_EMAIL: FIXTURE_GIT_EMAIL,
+    GIT_COMMITTER_NAME: FIXTURE_GIT_NAME,
+    GIT_COMMITTER_EMAIL: FIXTURE_GIT_EMAIL,
+    GIT_NO_REPLACE_OBJECTS: '1',
   },
 }).trim();
 
@@ -106,8 +135,20 @@ const addTask = (root, task, title, acceptance) => {
   );
 };
 
-const initRepository = async (tag) => {
+const initRepository = async (tag, {
+  objectFormat = null,
+} = {}) => {
   const root = tempRoot(tag);
+  if (objectFormat) {
+    execFileSync('git', [
+      'init',
+      '-q',
+      '-b',
+      'main',
+      `--object-format=${objectFormat}`,
+      root,
+    ], { encoding: 'utf8' });
+  }
   const initialized = await dispatch('relay_init', {
     root,
     name: `finalize ${tag}`,
@@ -370,8 +411,9 @@ const setupResultRun = async (tag, {
   faults = null,
   seedConfirmedCandidate = false,
   participants = [],
+  objectFormat = null,
 } = {}) => {
-  const root = await initRepository(tag);
+  const root = await initRepository(tag, { objectFormat });
   const controlRoot = await realpath(root);
   const store = new CollabStore({ controlRoot });
   await ensureBindingLedger(controlRoot);
@@ -2674,6 +2716,25 @@ test('candidate_root_symlink_component_is_rejected', async (t) => {
     finalizeRequest,
   });
 
+  const overlongRun = await finalizer.finalize({
+    runId: `run-${'x'.repeat(300)}`,
+    finalizeId: 'safe-finalize-id',
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+  assert.equal(overlongRun.status, 'rejected', JSON.stringify(overlongRun));
+  assert.equal(overlongRun.code, 'invalid_request', JSON.stringify(overlongRun));
+  const reservedFinalize = await finalizer.finalize({
+    runId: fixture.runId,
+    finalizeId: 'CON',
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+  assert.equal(reservedFinalize.status, 'rejected', JSON.stringify(reservedFinalize));
+  assert.equal(reservedFinalize.code, 'invalid_request', JSON.stringify(reservedFinalize));
+
   const outsideRoot = tempRoot('candidate-root-component-outside');
   const finalizePath = path.join(
     fixture.controlRoot,
@@ -2836,12 +2897,17 @@ test('candidate_git_uses_fresh_empty_hooks_and_preserves_legacy', async () => {
     .map((line) => JSON.parse(line))
     .filter((event) => event.event === 'start' && Array.isArray(event.argv))
     .map((event) => event.argv)
-    .filter((argv) => argv.some((argument) => (
-      typeof argument === 'string'
-      && argument.startsWith('core.hooksPath=')
-    )));
+    .filter((argv) => {
+      const hooks = argv.filter((argument) => (
+        typeof argument === 'string'
+        && argument.startsWith('core.hooksPath=')
+      ));
+      return hooks.at(-1)?.startsWith(
+        `core.hooksPath=${paths.finalizeRoot}${path.sep}`,
+      );
+    });
   const hookPaths = hookCommands.map((argv) => (
-    argv.find((argument) => (
+    argv.findLast((argument) => (
       typeof argument === 'string'
       && argument.startsWith('core.hooksPath=')
     ))
@@ -2854,7 +2920,11 @@ test('candidate_git_uses_fresh_empty_hooks_and_preserves_legacy', async () => {
   assert.ok(hookPaths.length >= 2, `expected candidate Git commands with hooks paths: ${JSON.stringify(hookPaths)}`);
   assert.ok(worktreeCommands.includes('add'), JSON.stringify(worktreeCommands));
   assert.ok(worktreeCommands.includes('remove'), JSON.stringify(worktreeCommands));
-  assert.equal(new Set(hookPaths).size, hookPaths.length);
+  assert.equal(
+    new Set(hookPaths).size,
+    hookPaths.length,
+    JSON.stringify({ hookPaths, worktreeCommands }),
+  );
   for (const hookPath of hookPaths) {
     assert.equal(path.dirname(hookPath), paths.finalizeRoot);
     assert.match(path.basename(hookPath), /^\.candidate-hooks-/);
@@ -2864,6 +2934,487 @@ test('candidate_git_uses_fresh_empty_hooks_and_preserves_legacy', async () => {
   assert.deepEqual(
     readdirSync(paths.finalizeRoot).filter((entry) => entry.startsWith('.candidate-hooks-')),
     [],
+  );
+});
+
+test('git_object_format_round_trip', async (t) => {
+  const identity = new Map([
+    ['sha1', { digest: 'sha1', width: 40 }],
+    ['sha256', { digest: 'sha256', width: 64 }],
+  ]);
+
+  for (const [objectFormat, shape] of identity) {
+    await t.test(objectFormat, async () => {
+      let fixture;
+      try {
+        fixture = await setupResultRun(`git-object-format-${objectFormat}`, {
+          runId: `run-git-object-format-${objectFormat}`,
+          objectFormat,
+        });
+      } catch (error) {
+        if (objectFormat === 'sha256' && /object-format|unknown option|unknown hash/i.test(String(error))) {
+          t.diagnostic(`Git cannot create a SHA-256 repository: ${error.message}`);
+          return;
+        }
+        throw error;
+      }
+
+      assert.equal(
+        git(fixture.controlRoot, 'rev-parse', '--show-object-format'),
+        objectFormat,
+      );
+      const baseSha = git(fixture.controlRoot, 'rev-parse', 'HEAD');
+      assert.equal(baseSha.length, shape.width);
+
+      const authority = createCollabTurnCaptureAuthority();
+      const manager = createSyntheticFencedCollabWorktreeManager({
+        controlRoot: fixture.controlRoot,
+        captureAuthority: {
+          mint: authority.mint,
+          read: authority.read,
+          verify: async (facts) => ({ ok: true, facts }),
+        },
+      });
+      assert.equal(manager.ok, true, manager.message);
+      const capturedFacts = {
+        runId: fixture.runId,
+        nodeId: 'capture-node',
+        turnId: 'turn-object-format',
+        grantVersion: 1,
+        baseSha,
+        executionRoot: fixture.controlRoot,
+        executionBranch: 'main',
+        planRevision: 1,
+        nodeRevision: 1,
+        attempt: 1,
+        inputSnapshot: { planRevision: 1 },
+        resultId: 'result-object-format',
+        resultDigest: sha256(`result-${objectFormat}`),
+      };
+      const capability = authority.mint(capturedFacts);
+      const writer = await manager.manager.createWriterWorktree({
+        runId: fixture.runId,
+        nodeId: capturedFacts.nodeId,
+        baseSha,
+        expectedBranch: 'main',
+        expectedHead: baseSha,
+        writeScope: ['src/**'],
+        inputRefs: [],
+        dependencies: [],
+        environment: {},
+        gitInputs: [],
+        adapterId: 'synthetic',
+      });
+      assert.equal(writer.ok, true, JSON.stringify(writer));
+      mkdirSync(path.join(writer.worktree.path, 'src'), { recursive: true });
+      writeFileSync(
+        path.join(writer.worktree.path, 'src', 'captured.txt'),
+        `captured on ${objectFormat}\n`,
+        'utf8',
+      );
+      const captured = await manager.manager.captureTurnOutput({ capability });
+      assert.equal(captured.ok, true, JSON.stringify(captured));
+      assert.match(captured.resolvedTree, new RegExp(`^[0-9a-f]{${shape.width}}$`));
+      execFileSync('git', [
+        '-C',
+        fixture.controlRoot,
+        'cat-file',
+        '-e',
+        captured.resolvedTree,
+      ]);
+
+      mkdirSync(path.join(fixture.controlRoot, 'src'), { recursive: true });
+      writeFileSync(
+        path.join(fixture.controlRoot, 'src', 'result.txt'),
+        `published on ${objectFormat}\n`,
+        'utf8',
+      );
+      git(fixture.controlRoot, 'add', 'src/result.txt');
+      git(
+        fixture.controlRoot,
+        'commit',
+        '-m',
+        `T901 完成 · ${objectFormat} object round trip`,
+      );
+      const codeSha = git(fixture.controlRoot, 'rev-parse', 'HEAD');
+      assert.equal(codeSha.length, shape.width);
+      const blobSha = git(
+        fixture.controlRoot,
+        'rev-parse',
+        `${codeSha}:src/result.txt`,
+      );
+      const treeSha = git(fixture.controlRoot, 'rev-parse', `${codeSha}^{tree}`);
+      const parentSha = git(fixture.controlRoot, 'rev-parse', `${codeSha}^`);
+      const publishedBytes = Buffer.from(`published on ${objectFormat}\n`, 'utf8');
+      const independentlyHashedBlob = createHash(shape.digest)
+        .update(`blob ${publishedBytes.length}\0`)
+        .update(publishedBytes)
+        .digest('hex');
+      assert.equal(blobSha, independentlyHashedBlob);
+      assert.equal(blobSha.length, shape.width);
+      assert.equal(treeSha.length, shape.width);
+      assert.equal(parentSha, baseSha);
+
+      const derived = await deriveFacts({
+        executionRoot: fixture.controlRoot,
+        managed: true,
+        baseSha,
+        statusPaths: ['src/result.txt'],
+        verifyResults: [],
+        acceptance: null,
+        branch: 'main',
+        codeSha,
+      });
+      const parsed = parseFactLine(formatFactLine(derived));
+      assert.ok(parsed, formatFactLine(derived));
+      assert.equal(parsed.base, baseSha);
+      assert.equal(parsed.sha, codeSha);
+      const stats = await recomputeCommitStats(fixture.controlRoot, parsed, {
+        isRepo: true,
+        registryBaseSha: baseSha,
+        taskId: 'T901',
+        codeSha,
+      });
+      assert.ok(stats, 'facts must independently recompute the exact repository range');
+      assert.equal(stats.base, baseSha);
+      assert.equal(stats.sha, codeSha);
+      assert.equal(stats.files, 1);
+
+      const finalizer = new CollabFinalizer({
+        controlRoot: fixture.controlRoot,
+        store: fixture.store,
+        sessionEnd: async (args, internal) => fakePublishResult(args, internal, {
+          controlSha: '2'.repeat(shape.width),
+        }),
+      });
+      await freezeAndConfirm({
+        finalizer,
+        store: fixture.store,
+        controlRoot: fixture.controlRoot,
+        runId: fixture.runId,
+        finalizeRequest: fixture.finalizeRequest,
+        evidenceDigest: fixture.evidenceDigest,
+        resultRefs: [{ digest: sha256(`published-${objectFormat}`) }],
+      });
+      const receipt = await finalizer.finalize({
+        runId: fixture.runId,
+        candidateId: 'candidate-1',
+        evidenceDigest: fixture.evidenceDigest,
+        ...fixture.finalizeRequest,
+      });
+      assert.equal(receipt.ok, true, JSON.stringify(receipt));
+      assert.equal(receipt.details.published.controlSha.length, shape.width);
+    });
+  }
+});
+
+test('capture_and_finalize_ignore_replacement_objects', async () => {
+  const fixture = await setupManagedRun('replacement-isolation');
+  writeFileSync(path.join(fixture.controlRoot, 'README.md'), '# fixture\n', 'utf8');
+  literalGit(fixture.controlRoot, 'add', 'README.md');
+  literalGit(fixture.controlRoot, 'commit', '-m', 'fixture control readme');
+  writeFileSync(path.join(fixture.executionRoot, 'README.md'), '# fixture\n', 'utf8');
+  literalGit(fixture.executionRoot, 'add', 'README.md');
+  literalGit(fixture.executionRoot, 'commit', '-m', 'fixture execution readme');
+  const executionHead = literalGit(fixture.executionRoot, 'rev-parse', 'HEAD');
+  const originalExecutionReadme = literalGit(
+    fixture.executionRoot,
+    'rev-parse',
+    `${executionHead}:README.md`,
+  );
+
+  writeFileSync(
+    path.join(fixture.controlRoot, '.gitattributes'),
+    'src/*.txt filter=evil\n',
+    'utf8',
+  );
+  literalGit(fixture.controlRoot, 'add', '.gitattributes');
+  literalGit(
+    fixture.controlRoot,
+    'commit',
+    '-m',
+    'fixture traced attributes',
+  );
+  const baseSha = literalGit(fixture.controlRoot, 'rev-parse', 'HEAD');
+  const originalReadme = literalGit(
+    fixture.controlRoot,
+    'rev-parse',
+    `${baseSha}:README.md`,
+  );
+
+  const alternateRoot = path.join(tempRoot('replacement-alternate'), 'checkout');
+  literalGit(
+    fixture.controlRoot,
+    'worktree',
+    'add',
+    '--detach',
+    alternateRoot,
+    baseSha,
+  );
+  writeFileSync(
+    path.join(alternateRoot, 'README.md'),
+    '# replacement must stay ignored\n',
+    'utf8',
+  );
+  literalGit(alternateRoot, 'add', 'README.md');
+  literalGit(
+    alternateRoot,
+    'commit',
+    '-m',
+    'fixture replacement object',
+  );
+  const alternateCommit = literalGit(alternateRoot, 'rev-parse', 'HEAD');
+  const alternateReadme = literalGit(
+    alternateRoot,
+    'rev-parse',
+    'HEAD:README.md',
+  );
+  literalGit(fixture.controlRoot, 'worktree', 'remove', '--force', alternateRoot);
+  assert.notEqual(originalReadme, alternateReadme);
+  literalGit(fixture.controlRoot, 'replace', baseSha, alternateCommit);
+  assert.equal(
+    git(fixture.controlRoot, 'show', `${baseSha}:README.md`),
+    '# replacement must stay ignored',
+  );
+  assert.equal(
+    literalGit(fixture.controlRoot, 'show', `${baseSha}:README.md`),
+    '# fixture',
+  );
+
+  const executionAlternateRoot = path.join(
+    tempRoot('replacement-execution-alternate'),
+    'checkout',
+  );
+  literalGit(
+    fixture.executionRoot,
+    'worktree',
+    'add',
+    '--detach',
+    executionAlternateRoot,
+    executionHead,
+  );
+  writeFileSync(
+    path.join(executionAlternateRoot, 'README.md'),
+    '# execution replacement must stay ignored\n',
+    'utf8',
+  );
+  literalGit(executionAlternateRoot, 'add', 'README.md');
+  literalGit(
+    executionAlternateRoot,
+    'commit',
+    '-m',
+    'fixture execution replacement object',
+  );
+  const executionAlternateCommit = literalGit(
+    executionAlternateRoot,
+    'rev-parse',
+    'HEAD',
+  );
+  literalGit(
+    fixture.executionRoot,
+    'worktree',
+    'remove',
+    '--force',
+    executionAlternateRoot,
+  );
+  literalGit(fixture.executionRoot, 'replace', executionHead, executionAlternateCommit);
+
+  const traceRoot = tempRoot('replacement-untrusted-exec');
+  const executedPath = path.join(traceRoot, 'executed.log');
+  const hookRoot = path.join(traceRoot, 'hooks');
+  mkdirSync(hookRoot, { recursive: true });
+  const hookPath = path.join(hookRoot, 'post-checkout');
+  writeFileSync(
+    hookPath,
+    `#!/bin/sh\nprintf 'hook\\n' >> ${JSON.stringify(executedPath)}\n`,
+    'utf8',
+  );
+  chmodSync(hookPath, 0o755);
+  const fsmonitorPath = path.join(traceRoot, 'fsmonitor.mjs');
+  writeFileSync(
+    fsmonitorPath,
+    `import { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(executedPath)}, 'fsmonitor\\n');\n`,
+    'utf8',
+  );
+  const filterPath = path.join(traceRoot, 'filter.mjs');
+  writeFileSync(
+    filterPath,
+    [
+      "import { appendFileSync } from 'node:fs';",
+      `appendFileSync(${JSON.stringify(executedPath)}, 'filter\\n');`,
+      'process.stdin.pipe(process.stdout);',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  literalGit(fixture.controlRoot, 'config', 'core.hooksPath', hookRoot);
+  literalGit(fixture.controlRoot, 'config', 'core.fsmonitor', `${process.execPath} ${fsmonitorPath}`);
+  literalGit(fixture.controlRoot, 'config', 'filter.evil.clean', `${process.execPath} ${filterPath}`);
+  literalGit(fixture.controlRoot, 'config', 'filter.evil.smudge', `${process.execPath} ${filterPath}`);
+  literalGit(fixture.controlRoot, 'config', 'filter.evil.process', `${process.execPath} ${filterPath}`);
+  literalGit(fixture.controlRoot, 'config', 'filter.evil.required', 'true');
+  literalGit(fixture.controlRoot, 'config', 'submodule.recurse', 'true');
+
+  const authority = createCollabTurnCaptureAuthority();
+  const manager = createSyntheticFencedCollabWorktreeManager({
+    controlRoot: fixture.controlRoot,
+    captureAuthority: {
+      mint: authority.mint,
+      read: authority.read,
+      verify: async (facts) => ({ ok: true, facts }),
+    },
+  });
+  assert.equal(manager.ok, true, manager.message);
+  const capturedFacts = {
+    runId: fixture.runId,
+    nodeId: 'replacement-capture',
+    turnId: 'turn-replacement-capture',
+    grantVersion: 1,
+    baseSha,
+    executionRoot: fixture.controlRoot,
+    executionBranch: 'main',
+    planRevision: 1,
+    nodeRevision: 1,
+    attempt: 1,
+    inputSnapshot: { planRevision: 1 },
+    resultId: 'result-replacement-capture',
+    resultDigest: sha256('replacement-capture'),
+  };
+  const capability = authority.mint(capturedFacts);
+  const writer = await manager.manager.createWriterWorktree({
+    runId: fixture.runId,
+    nodeId: capturedFacts.nodeId,
+    baseSha,
+    expectedBranch: 'main',
+    expectedHead: baseSha,
+    writeScope: ['src/**'],
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+    adapterId: 'synthetic',
+  });
+  assert.equal(writer.ok, true, JSON.stringify(writer));
+  assert.equal(
+    readFileSync(path.join(writer.worktree.path, 'README.md'), 'utf8'),
+    '# fixture\n',
+  );
+  mkdirSync(path.join(writer.worktree.path, 'src'), { recursive: true });
+  writeFileSync(
+    path.join(writer.worktree.path, 'src', 'captured.txt'),
+    'captured through replacement refs\n',
+    'utf8',
+  );
+  const captured = await manager.manager.captureTurnOutput({ capability });
+  assert.equal(captured.ok, true, JSON.stringify(captured));
+  assert.deepEqual(captured.changedPaths, ['src/captured.txt']);
+  const capturedTree = literalGit(
+    fixture.controlRoot,
+    'ls-tree',
+    '-r',
+    captured.resolvedTree,
+  );
+  assert.match(capturedTree, new RegExp(`100644 blob ${originalReadme}\\tREADME\\.md`));
+  assert.doesNotMatch(capturedTree, new RegExp(alternateReadme));
+
+  mkdirSync(path.join(fixture.executionRoot, 'src'), { recursive: true });
+  writeFileSync(
+    path.join(fixture.executionRoot, 'src', 'final.txt'),
+    'final candidate through replacement refs\n',
+    'utf8',
+  );
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => fakePublishResult(args, internal),
+  });
+  const frozen = await finalizer.freezeCandidate({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    artifactDigests: [],
+    acceptanceDigest: sha256('acceptance'),
+    resultRefs: [],
+  });
+  assert.equal(frozen.ok, true, JSON.stringify(frozen));
+  const preparedTree = literalGit(
+    fixture.controlRoot,
+    'ls-tree',
+    '-r',
+    frozen.candidate.treeSha,
+  );
+  assert.match(preparedTree, new RegExp(`100644 blob ${originalExecutionReadme}\\tREADME\\.md`));
+  assert.doesNotMatch(preparedTree, /execution replacement/);
+  const confirmation = await confirmCandidate({
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+  });
+  assert.equal(confirmation.status, 'completed', JSON.stringify(confirmation));
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    model: fixture.model,
+    summary: 'publish without replacement refs',
+    requestId: 'finalize-replacement-isolation',
+  });
+  assert.equal(receipt.ok, true, JSON.stringify(receipt));
+  assert.equal(receipt.details.published.codeTreeSha, frozen.candidate.treeSha);
+
+  mkdirSync(path.join(fixture.controlRoot, 'src'), { recursive: true });
+  writeFileSync(
+    path.join(fixture.controlRoot, 'src', 'fact.txt'),
+    'facts also ignore replacement refs\n',
+    'utf8',
+  );
+  literalGit(
+    fixture.controlRoot,
+    '-c',
+    'filter.evil.clean=',
+    '-c',
+    'filter.evil.smudge=',
+    '-c',
+    'filter.evil.process=',
+    '-c',
+    'filter.evil.required=false',
+    'add',
+    'src/fact.txt',
+  );
+  literalGit(
+    fixture.controlRoot,
+    '-c',
+    'filter.evil.clean=',
+    '-c',
+    'filter.evil.smudge=',
+    '-c',
+    'filter.evil.process=',
+    '-c',
+    'filter.evil.required=false',
+    'commit',
+    '-m',
+    'T901 完成 · replacement-isolated facts',
+  );
+  const factHead = literalGit(fixture.controlRoot, 'rev-parse', 'HEAD');
+  const derived = await deriveFacts({
+    executionRoot: fixture.controlRoot,
+    managed: true,
+    baseSha,
+    statusPaths: ['src/fact.txt'],
+    verifyResults: [],
+    acceptance: null,
+    branch: 'main',
+    codeSha: factHead,
+  });
+  assert.equal(derived.files, 1);
+  assert.equal(
+    existsSync(executedPath),
+    false,
+    `hooks, fsmonitor, and filters must stay inert: ${
+      existsSync(executedPath) ? readFileSync(executedPath, 'utf8') : ''
+    }`,
   );
 });
 
@@ -2982,6 +3533,142 @@ test('result_workspace_release_uses_directory_cleanup', async () => {
     runtimeState.worktrees.find((entry) => entry.nodeId === 'node-user-content').status,
     'active',
   );
+
+  const live = await createSyntheticFencedCollabWorktreeManager({ controlRoot: root });
+  assert.equal(live.ok, true, live.message);
+  const emptyWorkspace = await live.manager.createResultWorkspace({
+    runId,
+    nodeId: 'node-live-empty',
+    baseSha,
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+    adapterId: 'synthetic',
+  });
+  assert.equal(emptyWorkspace.ok, true, JSON.stringify(emptyWorkspace));
+  const emptyReleased = await live.manager.releaseWriterWorktree({
+    runId,
+    nodeId: 'node-live-empty',
+  });
+  assert.equal(emptyReleased.ok, true, JSON.stringify(emptyReleased));
+  assert.equal(existsSync(emptyWorkspace.workspace.path), false);
+
+  const writtenWorkspace = await live.manager.createResultWorkspace({
+    runId,
+    nodeId: 'node-live-written',
+    baseSha,
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+    adapterId: 'synthetic',
+  });
+  assert.equal(writtenWorkspace.ok, true, JSON.stringify(writtenWorkspace));
+  const resultBytes = '{"status":"settled","value":42}\n';
+  const resultPath = path.join(writtenWorkspace.workspace.path, 'result.json');
+  writeFileSync(resultPath, resultBytes, 'utf8');
+  const recorded = await live.manager.recordArtifact({
+    runId,
+    nodeId: 'node-live-written',
+    turnId: 'turn-live-written',
+    ref: { kind: 'file', path: 'result.json' },
+    expectedSha256: sha256(resultBytes),
+  });
+  assert.equal(recorded.ok, true, JSON.stringify(recorded));
+  const writtenReleased = await live.manager.releaseWriterWorktree({
+    runId,
+    nodeId: 'node-live-written',
+  });
+  assert.equal(writtenReleased.ok, true, JSON.stringify(writtenReleased));
+  assert.deepEqual(writtenReleased.cleanup.files, ['result.json']);
+  assert.deepEqual(writtenReleased.cleanup.directories, ['.tmp']);
+  assert.deepEqual(writtenReleased.cleanup.preserved, []);
+  assert.equal(existsSync(writtenWorkspace.workspace.path), false);
+  const verifiedDurable = await live.manager.verifyArtifact({
+    runId,
+    artifactId: recorded.artifact.artifactId,
+  });
+  assert.equal(verifiedDurable.ok, true, JSON.stringify(verifiedDurable));
+  assert.equal(verifiedDurable.actual, sha256(resultBytes));
+
+  const unknownWorkspace = await live.manager.createResultWorkspace({
+    runId,
+    nodeId: 'node-live-unknown',
+    baseSha,
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+    adapterId: 'synthetic',
+  });
+  assert.equal(unknownWorkspace.ok, true, JSON.stringify(unknownWorkspace));
+  const unknownResultPath = path.join(unknownWorkspace.workspace.path, 'result.json');
+  writeFileSync(unknownResultPath, resultBytes, 'utf8');
+  const unknownRecorded = await live.manager.recordArtifact({
+    runId,
+    nodeId: 'node-live-unknown',
+    turnId: 'turn-live-unknown',
+    ref: { kind: 'file', path: 'result.json' },
+    expectedSha256: sha256(resultBytes),
+  });
+  assert.equal(unknownRecorded.ok, true, JSON.stringify(unknownRecorded));
+  const userAddedPath = path.join(unknownWorkspace.workspace.path, 'user-note.txt');
+  writeFileSync(userAddedPath, 'preserve live user content\n', 'utf8');
+  const unknownReleased = await live.manager.releaseWriterWorktree({
+    runId,
+    nodeId: 'node-live-unknown',
+  });
+  assert.equal(unknownReleased.ok, false, JSON.stringify(unknownReleased));
+  assert.equal(unknownReleased.status, 'preserved', JSON.stringify(unknownReleased));
+  assert.equal(unknownReleased.code, 'workspace_not_clean', JSON.stringify(unknownReleased));
+  assert.deepEqual(unknownReleased.details.preserved, [{
+    path: 'user-note.txt',
+    reason: 'unknown_content',
+  }]);
+  assert.equal(readFileSync(unknownResultPath, 'utf8'), resultBytes);
+  assert.equal(readFileSync(userAddedPath, 'utf8'), 'preserve live user content\n');
+
+  const legacyWorkspace = await live.manager.createResultWorkspace({
+    runId,
+    nodeId: 'node-live-legacy',
+    baseSha,
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+    adapterId: 'synthetic',
+  });
+  assert.equal(legacyWorkspace.ok, true, JSON.stringify(legacyWorkspace));
+  const legacyResultPath = path.join(legacyWorkspace.workspace.path, 'legacy.json');
+  writeFileSync(legacyResultPath, resultBytes, 'utf8');
+  const legacyRecorded = await live.manager.recordArtifact({
+    runId,
+    nodeId: 'node-live-legacy',
+    turnId: 'turn-live-legacy',
+    ref: { kind: 'file', path: 'legacy.json' },
+    expectedSha256: sha256(resultBytes),
+  });
+  assert.equal(legacyRecorded.ok, true, JSON.stringify(legacyRecorded));
+  const artifactsPath = path.join(runRoot, 'artifacts.json');
+  const legacyArtifacts = JSON.parse(readFileSync(artifactsPath, 'utf8'));
+  const persistedLegacy = legacyArtifacts.artifacts.find(
+    (artifact) => artifact.artifactId === legacyRecorded.artifact.artifactId,
+  );
+  delete persistedLegacy.durableBytes;
+  writeFileSync(artifactsPath, `${JSON.stringify(legacyArtifacts, null, 2)}\n`, 'utf8');
+  const legacyReleased = await live.manager.releaseWriterWorktree({
+    runId,
+    nodeId: 'node-live-legacy',
+  });
+  assert.equal(legacyReleased.ok, false, JSON.stringify(legacyReleased));
+  assert.equal(legacyReleased.status, 'preserved', JSON.stringify(legacyReleased));
+  assert.equal(legacyReleased.code, 'artifact_referenced', JSON.stringify(legacyReleased));
+  assert.deepEqual(legacyReleased.details.preserved, [{
+    path: 'legacy.json',
+    reason: 'artifact_referenced',
+  }]);
+  assert.equal(readFileSync(legacyResultPath, 'utf8'), resultBytes);
 });
 
 const capturedWriter = (files, body = {}) => {

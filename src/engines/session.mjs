@@ -23,7 +23,11 @@ import {
 import { spawn } from 'node:child_process';
 import { runChecks, formatChecks, runTaskTreeChecks, TASK_LINE_RE, LOG_TITLE_RE, parseLogEntries, collectCompletionEvidence, completedTaskIds, completionWorktreePair } from './verify.mjs';
 import { readManifestConfig, DEFAULT_ACCEPTANCE_TIMEOUT_MS, DEFAULT_COMMIT_TEMPLATE } from '../config.mjs';
-import { deriveFacts, formatFactLine } from './facts.mjs';
+import {
+  GIT_OBJECT_ID_RE,
+  deriveFacts,
+  formatFactLine,
+} from './facts.mjs';
 import {
   cleanupWorktrees, ensureTaskWorktree, ensureWorktreeGitignore, findManagedWorktreeEvidence, formatUnmergedBranchesNote,
   listUnmergedTaskBranches, managedRecordBaseError, readWorktreeConfig, readWorktreeConfigRaw, readWorktreeRegistryState, registryRecoveryHint,
@@ -469,7 +473,7 @@ const taskWorktreeEvidence = async (controlRoot, record) => {
 const verifyDualEvidence = async ({ controlRoot, executionRoot, doneTask, codeSha, controlSha, branch, historical = false }) => {
   const fails = [];
   const lines = [];
-  if (!/^[0-9a-f]{40}$/.test(codeSha || '') || !/^[0-9a-f]{40}$/.test(controlSha || '')) {
+  if (!GIT_OBJECT_ID_RE.test(codeSha || '') || !GIT_OBJECT_ID_RE.test(controlSha || '')) {
     return { fails: ['缺少有效的代码或控制面提交 SHA'], lines };
   }
   const exHead = historical
@@ -507,7 +511,7 @@ const findControlCompletionCommit = async (controlRoot, executionRoot, doneTask,
   const ancestors = [];
   for (const line of candidates.stdout.split('\n')) {
     const [sha, subject = ''] = line.split('\t');
-    if (!/^[0-9a-f]{40}$/.test(sha || '') || !subject.includes(`${doneTask} 完成`)) continue;
+    if (!GIT_OBJECT_ID_RE.test(sha || '') || !subject.includes(`${doneTask} 完成`)) continue;
     const committedLog = await gitRun(controlRoot, 'show', `${sha}:LOG.md`);
     if (!committedLog.ok) continue;
     const pair = completionWorktreePair(committedLog.stdout, doneTask);
@@ -2338,8 +2342,8 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
   if (
     collabFinalizeActive
     && collabFinalize.mode === 'worktree'
-    && /^[0-9a-f]{40}$/.test(String(collabFinalize.treeSha || ''))
-    && /^[0-9a-f]{40}$/.test(String(collabFinalize.expectedHead || ''))
+    && GIT_OBJECT_ID_RE.test(String(collabFinalize.treeSha || ''))
+    && GIT_OBJECT_ID_RE.test(String(collabFinalize.expectedHead || ''))
   ) {
     const diff = await gitRun(
       executionRoot,
@@ -2460,7 +2464,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
     }
     const frozenTree = collabFinalizeActive
       && collabFinalize.mode === 'worktree'
-      && /^[0-9a-f]{40}$/.test(String(collabFinalize.treeSha || ''))
+      && GIT_OBJECT_ID_RE.test(String(collabFinalize.treeSha || ''))
       ? collabFinalize.treeSha
       : null;
     let collabCodeSha = null;
@@ -2514,7 +2518,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
           '-m',
           managedMessage,
         );
-        if (!treeCommit.ok || !/^[0-9a-f]{40}$/.test(treeCommit.stdout.trim())) {
+        if (!treeCommit.ok || !GIT_OBJECT_ID_RE.test(treeCommit.stdout.trim())) {
           return rejectCommit(
             `git commit-tree 失败:${treeCommit.stderr || treeCommit.stdout}`,
           );

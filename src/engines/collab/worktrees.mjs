@@ -21,17 +21,26 @@ import {
   assertNoSymlinkComponents,
   assertNotSymlinkFile,
   ensureDir,
-  gitRun,
   readFileSafe,
   sha256Hex,
   writeFileAtomic,
 } from '../../util.mjs';
 import { ensureGitignoreBaseline } from '../../config.mjs';
+import {
+  isGitObjectId,
+  readGitObjectFormat,
+} from '../facts.mjs';
 import { resolveRelayRoots } from '../worktree.mjs';
 import {
   createCollabExecutionFence,
   preflightCollabExecutionFence,
 } from './execution-fence.mjs';
+import {
+  LITERAL_GIT_ENV,
+  trustedGitArgs,
+  trustedGitEnvironment,
+  trustedGitRun as gitRun,
+} from './git.mjs';
 import { validateCollabWrite } from './permissions.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -42,7 +51,6 @@ const MAX_CAPTURE_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_CAPTURE_TOTAL_BYTES = 64 * 1024 * 1024;
 const MAX_CAPTURE_FILES = 2048;
 const ARTIFACT_INPUT_MANIFEST = '.artifacts.json';
-const literalGitObjects = { GIT_NO_REPLACE_OBJECTS: '1' };
 
 const failure = (status, code, message, details = null) => ({
   ok: false,
@@ -80,6 +88,9 @@ const safeId = (value) =>
   typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value);
 const sha256 = (buffer) =>
   `sha256:${createHash('sha256').update(buffer).digest('hex')}`;
+const objectIdPattern = (objectFormat) =>
+  objectFormat === 'sha256' ? '[0-9a-f]{64}' : '[0-9a-f]{40}';
+const objectIdWidth = (objectFormat) => (objectFormat === 'sha256' ? 64 : 40);
 
 const contained = (root, candidate, allowEqual = false) => {
   const relative = path.relative(root, candidate);
@@ -170,10 +181,125 @@ const runtimePaths = (controlRoot, runId) => {
     base,
     worktrees: path.join(base, 'worktrees.json'),
     artifacts: path.join(base, 'artifacts.json'),
+    artifactBytes: path.join(base, 'artifact-bytes'),
     checkouts: path.join(base, 'worktrees'),
     inputs: path.join(base, 'inputs'),
     results: path.join(base, 'results'),
   };
+};
+
+const durableFileArtifactRelative = (runId, artifactId) =>
+  path.posix.join(COLLAB_ROOT, runId, 'artifact-bytes', `${artifactId}.blob`);
+
+const durableFileArtifactMetadata = (runId, artifactId, bytes, digest) => ({
+  version: 1,
+  path: durableFileArtifactRelative(runId, artifactId),
+  bytes: bytes.length,
+  sha256: digest,
+});
+
+const readDurableFileArtifact = async ({ root, artifact }) => {
+  const durable = artifact?.durableBytes;
+  if (durable === undefined) return success('missing', { present: false });
+  if (
+    !durable
+    || durable.version !== 1
+    || durable.path !== durableFileArtifactRelative(artifact.runId, artifact.artifactId)
+    || !Number.isSafeInteger(durable.bytes)
+    || durable.bytes < 0
+    || !/^sha256:[0-9a-f]{64}$/.test(String(durable.sha256 || ''))
+    || durable.sha256 !== artifact.sha256
+  ) {
+    return failure(
+      'paused',
+      'runtime_state_corrupt',
+      'durable file artifact metadata is invalid',
+    );
+  }
+  const absolute = path.resolve(root, ...durable.path.split('/'));
+  if (!contained(root, absolute)) {
+    return failure('paused', 'path_escape', 'durable file artifact escapes the repository');
+  }
+  try {
+    await assertNoSymlinkComponents(root, path.posix.dirname(durable.path), 'durable file artifact');
+    await assertNotSymlinkFile(absolute, 'durable file artifact');
+  } catch (error) {
+    return failure('paused', 'symlink_escape', error?.message || String(error));
+  }
+  const info = await lstat(absolute).catch((error) => {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (
+    !info?.isFile()
+    || info.isSymbolicLink()
+    || info.nlink !== 1
+    || (process.getuid && info.uid !== process.getuid())
+  ) {
+    return failure('paused', 'artifact_bytes_missing', 'durable file artifact is missing or aliased');
+  }
+  if (info.size !== durable.bytes) {
+    return failure('paused', 'artifact_bytes_mismatch', 'durable file artifact size changed');
+  }
+  const bytes = await readFile(absolute, {
+    flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  }).catch(() => null);
+  if (!bytes || sha256(bytes) !== durable.sha256) {
+    return failure('paused', 'artifact_bytes_mismatch', 'durable file artifact bytes changed');
+  }
+  return success('ready', {
+    present: true,
+    path: absolute,
+    bytes,
+  });
+};
+
+const persistDurableFileArtifact = async ({
+  root,
+  runId,
+  artifactId,
+  bytes,
+  digest,
+}) => {
+  const relative = durableFileArtifactRelative(runId, artifactId);
+  const absolute = path.resolve(root, ...relative.split('/'));
+  if (!contained(root, absolute)) {
+    return failure('paused', 'path_escape', 'durable file artifact escapes the repository');
+  }
+  try {
+    await assertNoSymlinkComponents(root, path.posix.dirname(relative), 'durable file artifact');
+  } catch (error) {
+    return failure('paused', 'symlink_escape', error?.message || String(error));
+  }
+  await ensureDir(path.dirname(absolute));
+  const existing = await readFile(absolute, {
+    flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  }).catch((error) => {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (existing) {
+    if (!existing.equals(bytes)) {
+      return failure('paused', 'artifact_hash_mismatch', 'durable file artifact collides with different bytes');
+    }
+  } else {
+    await writeFileAtomic(absolute, bytes, {
+      label: 'durable collaboration file artifact',
+      mode: 0o400,
+    });
+  }
+  const durable = durableFileArtifactMetadata(runId, artifactId, bytes, digest);
+  const checked = await readDurableFileArtifact({
+    root,
+    artifact: {
+      runId,
+      artifactId,
+      sha256: digest,
+      durableBytes: durable,
+    },
+  });
+  if (!checked.ok) return checked;
+  return success('stored', { durableBytes: durable });
 };
 
 const assertRuntimeRoot = async (controlRoot, runId) => {
@@ -235,10 +361,17 @@ const gitOutput = async (cwd, object, filePath) => {
   try {
     const { stdout } = await execFileAsync(
       'git',
-      ['-C', cwd, 'show', `${object}:${filePath}`],
+      [
+        '-C',
+        cwd,
+        ...await trustedGitArgs(cwd),
+        'show',
+        `${object}:${filePath}`,
+      ],
       {
         encoding: 'buffer',
         maxBuffer: MAX_ARTIFACT_BYTES,
+        env: trustedGitEnvironment(),
       },
     );
     return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
@@ -267,19 +400,33 @@ const normalizeExpectedDigest = (value) => {
 };
 
 const treeManifest = async (root, tree, env = {}) => {
+  const objectFormat = await readGitObjectFormat(root);
+  if (!objectFormat) {
+    return failure('paused', 'git_tree_unreadable', 'Git object format is unavailable');
+  }
   try {
     const { stdout } = await execFileAsync(
       'git',
-      ['-C', root, 'ls-tree', '-r', '-l', '-z', '--full-tree', tree],
+      [
+        '-C',
+        root,
+        ...await trustedGitArgs(root),
+        'ls-tree',
+        '-r',
+        '-l',
+        '-z',
+        '--full-tree',
+        tree,
+      ],
       {
         encoding: 'buffer',
         timeout: 8000,
         maxBuffer: MAX_INPUT_BYTES,
-        env: { ...process.env, ...env, ...literalGitObjects },
+        env: trustedGitEnvironment(env, { literalLast: true }),
       },
     );
     const bytes = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
-    const validated = validateTreeManifest(bytes);
+    const validated = validateTreeManifest(bytes, objectFormat);
     if (!validated.ok) return validated;
     return success('read', {
       bytes,
@@ -298,11 +445,16 @@ const treeManifest = async (root, tree, env = {}) => {
 
 const gitBuffer = async (root, args, env = {}) => {
   try {
-    const { stdout } = await execFileAsync('git', ['-C', root, ...args], {
+    const { stdout } = await execFileAsync('git', [
+      '-C',
+      root,
+      ...await trustedGitArgs(root),
+      ...args,
+    ], {
       encoding: 'buffer',
       timeout: 8000,
       maxBuffer: MAX_CAPTURE_TOTAL_BYTES + (4 * 1024 * 1024),
-      env: { ...process.env, ...env },
+      env: trustedGitEnvironment(env),
     });
     return { ok: true, stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout) };
   } catch (error) {
@@ -344,7 +496,7 @@ const splitNullBuffer = (value) => {
   }
 };
 
-const validateTreeManifest = (bytes) => {
+const validateTreeManifest = (bytes, objectFormat) => {
   const records = splitNullBuffer(bytes);
   if (!records || records.length > MAX_CAPTURE_FILES) {
     return failure('paused', 'capture_file_count_exceeded', 'captured tree exceeds the file count or NUL layout budget');
@@ -353,7 +505,9 @@ const validateTreeManifest = (bytes) => {
   for (const record of records) {
     const tab = record.indexOf(0x09);
     const header = tab < 0 ? '' : record.subarray(0, tab).toString('ascii');
-    const match = header.match(/^([0-7]{6}) ([a-z]+) ([0-9a-f]{40}) +(\d+|-)$/);
+    const match = header.match(new RegExp(
+      `^([0-7]{6}) ([a-z]+) (${objectIdPattern(objectFormat)}) +(\\d+|-)$`,
+    ));
     const value = tab < 0 ? null : exactGitPath(record.subarray(tab + 1));
     if (!match || !value || match[2] !== 'blob' || !['100644', '100755'].includes(match[1])) {
       return failure(
@@ -482,7 +636,11 @@ const verifyCaptureSnapshots = async (workspace, snapshots) => {
   return true;
 };
 
-const promoteQuarantineObjects = async (quarantineObjects, formalObjects) => {
+const promoteQuarantineObjects = async (
+  quarantineObjects,
+  formalObjects,
+  objectFormat,
+) => {
   const fans = await readdir(quarantineObjects, { withFileTypes: true });
   for (const fan of fans) {
     if (!/^[0-9a-f]{2}$/.test(fan.name)) {
@@ -494,7 +652,12 @@ const promoteQuarantineObjects = async (quarantineObjects, formalObjects) => {
     const targetDir = path.join(formalObjects, fan.name);
     await ensureDir(targetDir);
     for (const entry of await readdir(sourceDir, { withFileTypes: true })) {
-      if (!entry.isFile() || entry.isSymbolicLink() || !/^[0-9a-f]{38}$/.test(entry.name)) {
+      const fanoutLength = objectIdWidth(objectFormat) - 2;
+      if (
+        !entry.isFile()
+        || entry.isSymbolicLink()
+        || !new RegExp(`^[0-9a-f]{${fanoutLength}}$`).test(entry.name)
+      ) {
         throw new Error('quarantine object is not a regular loose Git object');
       }
       const source = path.join(sourceDir, entry.name);
@@ -515,6 +678,10 @@ const captureWorkspaceTree = async ({ workspace, worktree }) => {
   let preserveQuarantine = false;
   try {
     tempRoot = await mkdtemp(path.join(tmpdir(), 'relay-collab-capture-'));
+    const objectFormat = await readGitObjectFormat(workspace);
+    if (!objectFormat) {
+      return failure('paused', 'git_tree_capture_failed', 'repository object format is unavailable');
+    }
     const objectPath = await gitRun(workspace, 'rev-parse', '--git-path', 'objects');
     if (!objectPath.ok) return failure('paused', 'git_tree_capture_failed', 'formal Git object directory is unavailable');
     const formalObjects = path.resolve(workspace, objectPath.stdout.trim());
@@ -679,7 +846,7 @@ const captureWorkspaceTree = async ({ workspace, worktree }) => {
       return failure('paused', 'capture_toctou', 'writer file bytes or metadata changed during capture');
     }
     const written = await gitRun(workspace, 'write-tree', gitOptions);
-    if (!written.ok || !/^[0-9a-f]{40}$/.test(written.stdout.trim())) {
+    if (!written.ok || !isGitObjectId(written.stdout.trim(), objectFormat)) {
       return failure(
         'paused',
         'git_tree_capture_failed',
@@ -689,6 +856,7 @@ const captureWorkspaceTree = async ({ workspace, worktree }) => {
     preserveQuarantine = true;
     return success('captured', {
       resolvedTree: written.stdout.trim(),
+      objectFormat,
       changedPaths,
       quarantineRoot: tempRoot,
       quarantineObjects,
@@ -746,6 +914,24 @@ const registerArtifactRecord = async ({
   if (previous) {
     if (previous.sha256 !== artifact.sha256) {
       return failure('paused', 'artifact_hash_mismatch', 'registered artifact changed');
+    }
+    if (
+      artifact.durableBytes
+      && JSON.stringify(previous.durableBytes || null)
+        !== JSON.stringify(artifact.durableBytes)
+    ) {
+      previous.durableBytes = structuredClone(artifact.durableBytes);
+      try {
+        await writeJsonState(runtimePaths(root, artifact.runId).artifacts, artifactState, {
+          expectedHash: readArtifacts.hash,
+        });
+      } catch (error) {
+        return failure(
+          'paused',
+          'registry_cas_failed',
+          `durable artifact metadata could not be registered: ${error?.message || error}`,
+        );
+      }
     }
     if (pinObject) {
       const expectedRef = `refs/relay/collab/${previous.runId}/artifacts/${previous.artifactId}`;
@@ -848,6 +1034,10 @@ const normalizeGitInputs = async ({
   }
   const refs = new Set(inputRefs);
   const normalized = [];
+  const objectFormat = await readGitObjectFormat(root);
+  if (!objectFormat) {
+    return failure('paused', 'git_input_unreadable', 'repository object format is unavailable');
+  }
   for (const input of gitInputs) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       return failure('invalid_request', 'invalid_request', 'git input must be an object');
@@ -872,6 +1062,13 @@ const normalizeGitInputs = async ({
       return failure('not_found', 'unknown_reference', 'git input object is not a commit');
     }
     const resolvedCommit = commit.stdout.trim();
+    const resolvedTree = tree.stdout.trim();
+    if (
+      !isGitObjectId(resolvedCommit, objectFormat)
+      || !isGitObjectId(resolvedTree, objectFormat)
+    ) {
+      return failure('paused', 'git_input_invalid', 'git input resolved to an unexpected object format');
+    }
     const ancestry = resolvedCommit === baseSha
       ? { ok: true }
       : await gitRun(root, 'merge-base', '--is-ancestor', resolvedCommit, baseSha);
@@ -890,7 +1087,7 @@ const normalizeGitInputs = async ({
       inputRef: input.inputRef,
       object: resolvedCommit,
       resolvedCommit,
-      resolvedTree: tree.stdout.trim(),
+      resolvedTree,
       path: inputPath,
     });
   }
@@ -926,10 +1123,14 @@ const normalizeAcceptedArtifacts = (artifacts, sources) => {
 };
 
 const artifactTreeChanges = async (root, baseSha, tree) => {
+  const objectFormat = await readGitObjectFormat(root);
+  if (!objectFormat) {
+    return failure('paused', 'artifact_input_invalid', 'repository object format is unavailable');
+  }
   const diff = await gitBuffer(root, [
     'diff-tree', '-r', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-commit-id',
     '--no-ext-diff', '--no-textconv', '--no-relative', baseSha, tree, '--',
-  ], literalGitObjects);
+  ], LITERAL_GIT_ENV);
   const records = diff.ok ? splitNullBuffer(diff.stdout) : null;
   if (!records || records.length % 2 !== 0 || records.length > 2 * MAX_CAPTURE_FILES) {
     return failure('paused', 'artifact_input_invalid', 'accepted tree delta is unreadable or exceeds the file budget');
@@ -938,7 +1139,10 @@ const artifactTreeChanges = async (root, baseSha, tree) => {
   const deletedPaths = [];
   for (let index = 0; index < records.length; index += 2) {
     const header = records[index].toString('ascii')
-      .match(/^:[0-7]{6} ([0-7]{6}) [0-9a-f]{40} ([0-9a-f]{40}) ([AMDT])$/);
+      .match(new RegExp(
+        `^:[0-7]{6} ([0-7]{6}) ${objectIdPattern(objectFormat)}`
+        + ` (${objectIdPattern(objectFormat)}) ([AMDT])$`,
+      ));
     const entryPath = exactGitPath(records[index + 1]);
     if (!header || !entryPath || entryPath !== relativePath(entryPath)) {
       return failure('paused', 'artifact_input_invalid', 'accepted tree delta contains an invalid Git path or mode');
@@ -956,13 +1160,19 @@ const artifactTreeChanges = async (root, baseSha, tree) => {
 };
 
 const gitInputBlobEntries = async (root, input) => {
+  const objectFormat = await readGitObjectFormat(root);
+  if (!objectFormat) {
+    return failure('paused', 'git_input_unreadable', 'repository object format is unavailable');
+  }
   let stdout;
+  const safetyArgs = await trustedGitArgs(root);
   try {
     ({ stdout } = await execFileAsync(
       'git',
       [
         '-C',
         root,
+        ...safetyArgs,
         'ls-tree',
         '-r',
         '-z',
@@ -974,6 +1184,7 @@ const gitInputBlobEntries = async (root, input) => {
       {
         encoding: 'buffer',
         maxBuffer: MAX_ARTIFACT_BYTES,
+        env: trustedGitEnvironment(),
       },
     ));
   } catch (error) {
@@ -987,7 +1198,10 @@ const gitInputBlobEntries = async (root, input) => {
   const entries = [];
   for (const record of output.toString('utf8').split('\0')) {
     if (!record) continue;
-    const match = record.match(/^([0-7]{6}) ([a-z]+) ([0-9a-f]{40})\t(.+)$/s);
+    const match = record.match(new RegExp(
+      `^([0-7]{6}) ([a-z]+) (${objectIdPattern(objectFormat)})\\t(.+)$`,
+      's',
+    ));
     if (!match) {
       return failure(
         'paused',
@@ -1029,17 +1243,22 @@ const gitInputBlobEntries = async (root, input) => {
   return success('ready', { entries });
 };
 
-const gitBlobBatch = (root, objectIds, { includeBytes = false } = {}) =>
-  new Promise((resolve) => {
+const gitBlobBatch = async (root, objectIds, { includeBytes = false } = {}) => {
+  const objectFormat = await readGitObjectFormat(root);
+  if (!objectFormat) {
+    return failure('paused', 'git_input_unreadable', 'repository object format is unavailable');
+  }
+  const safetyArgs = await trustedGitArgs(root);
+  return new Promise((resolve) => {
     const ids = [...new Set(objectIds)];
     if (ids.length === 0) {
       resolve(success('ready', { blobs: new Map(), totalBytes: 0 }));
       return;
     }
-    const child = spawn('git', ['-C', root, 'cat-file', '--batch'], {
+    const child = spawn('git', ['-C', root, ...safetyArgs, 'cat-file', '--batch'], {
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...literalGitObjects },
+      env: trustedGitEnvironment(),
     });
     const chunks = [];
     let outputBytes = 0;
@@ -1100,7 +1319,9 @@ const gitBlobBatch = (root, objectIds, { includeBytes = false } = {}) =>
         }
         const header = output.subarray(offset, headerEnd).toString('utf8');
         offset = headerEnd + 1;
-        const match = header.match(/^([0-9a-f]{40}) blob (\d+)$/);
+        const match = header.match(new RegExp(
+          `^(${objectIdPattern(objectFormat)}) blob (\\d+)$`,
+        ));
         if (!match || match[1] !== id) {
           finish(failure('paused', 'git_input_invalid', 'Git batch reader returned a non-blob object'));
           return;
@@ -1125,7 +1346,7 @@ const gitBlobBatch = (root, objectIds, { includeBytes = false } = {}) =>
           return;
         }
         const bytes = output.subarray(offset, offset + size);
-        const objectHash = createHash('sha1').update(`blob ${size}\0`).update(bytes).digest('hex');
+        const objectHash = createHash(objectFormat).update(`blob ${size}\0`).update(bytes).digest('hex');
         if (objectHash !== id) {
           finish(failure('paused', 'git_input_invalid', 'Git blob bytes do not match their object ID'));
           return;
@@ -1148,8 +1369,13 @@ const gitBlobBatch = (root, objectIds, { includeBytes = false } = {}) =>
     });
     child.stdin.end(`${ids.join('\n')}\n`);
   });
+};
 
 const buildGitInputSnapshot = async ({ root, gitInputs, artifactInputs, includeBytes = false }) => {
+  const objectFormat = await readGitObjectFormat(root);
+  if (!objectFormat) {
+    return failure('paused', 'git_input_unreadable', 'repository object format is unavailable');
+  }
   const pending = [];
   const storagePaths = new Set();
   const inputs = [
@@ -1202,6 +1428,7 @@ const buildGitInputSnapshot = async ({ root, gitInputs, artifactInputs, includeB
     );
   }
   return success('ready', {
+    objectFormat,
     files,
     blobs: batch.blobs,
   });
@@ -1231,6 +1458,7 @@ const materializedInputDigest = (files, manifest) =>
 
 const verifyMaterializedInputs = async ({ root, runId, nodeId, record, manifest = null }) => {
   const materialized = record?.materializedInputs;
+  const objectFormat = await readGitObjectFormat(root);
   const expectedRelative = path.posix.join(
     COLLAB_ROOT,
     runId,
@@ -1244,6 +1472,11 @@ const verifyMaterializedInputs = async ({ root, runId, nodeId, record, manifest 
     || typeof materialized.root !== 'string'
     || !Array.isArray(materialized.files)
     || !/^sha256:[0-9a-f]{64}$/.test(String(materialized.digest || ''))
+    || !objectFormat
+    || (
+      materialized.objectFormat !== undefined
+      && materialized.objectFormat !== objectFormat
+    )
   ) {
     return failure(
       'paused',
@@ -1285,7 +1518,7 @@ const verifyMaterializedInputs = async ({ root, runId, nodeId, record, manifest 
       || !filePath
       || file.path !== filePath
       || file.storagePath !== path.posix.join(file.inputRef, filePath)
-      || !/^[0-9a-f]{40}$/.test(String(file.gitObject || ''))
+      || !isGitObjectId(file.gitObject, objectFormat)
       || !['100644', '100755'].includes(file.mode)
       || !/^sha256:[0-9a-f]{64}$/.test(String(file.sha256 || ''))
       || !Number.isSafeInteger(file.bytes)
@@ -1424,6 +1657,7 @@ const materializeGitInputs = async ({
       path: relativeRoot,
       root: actualRoot,
       digest: materializedInputDigest(snapshot.files, manifest),
+      objectFormat: snapshot.objectFormat,
       files: snapshot.files,
       ...(manifest ? { manifestPath: path.join(actualRoot, ARTIFACT_INPUT_MANIFEST) } : {}),
     },
@@ -1564,8 +1798,10 @@ const validateWorkspaceRecord = async ({
 }) => {
   const mode = record?.mode === 'result' ? 'result' : 'worktree';
   const expected = expectedWorkspaceRelative(runId, nodeId, mode);
+  const objectFormat = await readGitObjectFormat(root);
   const workspaceBindingValid = mode !== 'worktree' || (
-    /^[0-9a-f]{40,64}$/.test(String(record?.baseSha || ''))
+    !!objectFormat
+    && isGitObjectId(record?.baseSha, objectFormat)
     && typeof record.executionRoot === 'string'
     && path.isAbsolute(record.executionRoot)
     && typeof record.executionBranch === 'string'
@@ -1653,26 +1889,120 @@ const validateWorkspaceRecord = async ({
   return success('valid', { absolute: actual, mode });
 };
 
-const unmanagedResultWorkspaceEntries = async (absolute) => {
-  const workspaceStat = await lstat(absolute);
-  if (workspaceStat.isSymbolicLink() || !workspaceStat.isDirectory()) {
-    return ['.'];
-  }
-  const unexpected = [];
-  for (const entry of await readdir(absolute)) {
-    if (entry !== '.tmp') {
-      unexpected.push(entry);
-      continue;
+const resultWorkspaceReleasePlan = async ({
+  root,
+  nodeId,
+  absolute,
+  artifacts,
+}) => {
+  const fileArtifacts = new Map(
+    artifacts
+      .filter((artifact) => artifact.nodeId === nodeId && artifact.ref?.kind === 'file')
+      .map((artifact) => [artifact.ref.path, artifact]),
+  );
+  const allowedFiles = [];
+  const allowedDirectories = new Set();
+  const preserved = [];
+  const walk = async (directory, relativeDirectory = '') => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const relative = relativeDirectory
+        ? `${relativeDirectory}/${entry.name}`
+        : entry.name;
+      const current = path.join(directory, entry.name);
+      const info = await lstat(current);
+      if (info.isSymbolicLink()) {
+        return failure(
+          'paused',
+          'symlink_escape',
+          `result workspace contains a symbolic link: ${relative}`,
+        );
+      }
+      if (info.isDirectory()) {
+        const artifactPrefix = [...fileArtifacts.keys()].some(
+          (artifactPath) => artifactPath.startsWith(`${relative}/`),
+        );
+        if (relative !== '.tmp' && !artifactPrefix) {
+          preserved.push({ path: relative, reason: 'unknown_directory' });
+          continue;
+        }
+        allowedDirectories.add(relative);
+        const nested = await walk(current, relative);
+        if (!nested.ok) return nested;
+        continue;
+      }
+      if (!info.isFile() || info.nlink !== 1) {
+        return failure(
+          'paused',
+          'workspace_not_clean',
+          `result workspace contains a linked or unsupported entry: ${relative}`,
+        );
+      }
+      if (
+        relative === '.tmp/termination-evidence.json'
+        && (process.getuid == null || info.uid === process.getuid())
+      ) {
+        try {
+          const evidence = JSON.parse(await readFile(current, 'utf8'));
+          if (evidence?.status === 'terminated') {
+            allowedFiles.push(relative);
+            continue;
+          }
+        } catch {
+          // Unknown temp content is preserved below.
+        }
+      }
+      const artifact = fileArtifacts.get(relative);
+      if (!artifact) {
+        preserved.push({ path: relative, reason: 'unknown_content' });
+        continue;
+      }
+      const durable = await readDurableFileArtifact({ root, artifact });
+      if (!durable.ok) return durable;
+      if (!durable.present) {
+        preserved.push({ path: relative, reason: 'artifact_referenced' });
+        continue;
+      }
+      const bytes = await readFile(current, {
+        flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      }).catch(() => null);
+      if (!bytes || sha256(bytes) !== artifact.sha256) {
+        preserved.push({ path: relative, reason: 'artifact_hash_mismatch' });
+        continue;
+      }
+      allowedFiles.push(relative);
     }
-    const tempStat = await lstat(path.join(absolute, entry));
-    if (tempStat.isSymbolicLink() || !tempStat.isDirectory()) {
-      unexpected.push(entry);
-    }
+    return success('ready');
+  };
+  const walked = await walk(absolute);
+  if (!walked.ok) return walked;
+  if (preserved.length > 0) {
+    const reason = preserved.some((item) => item.reason === 'artifact_referenced')
+      ? 'artifact_referenced'
+      : preserved.some((item) => item.reason === 'artifact_hash_mismatch')
+        ? 'artifact_hash_mismatch'
+        : 'workspace_not_clean';
+    return failure(
+      'preserved',
+      reason,
+      `result workspace contains ${preserved.length} preserved path${preserved.length === 1 ? '' : 's'}`,
+      { preserved },
+    );
   }
-  return unexpected.sort();
+  return success('ready', {
+    allowedFiles: allowedFiles.sort(),
+    allowedDirectories: [...allowedDirectories].sort(
+      (left, right) => right.split('/').length - left.split('/').length
+        || right.localeCompare(left),
+    ),
+    preserved,
+  });
 };
 
 const validateRegisteredGitInputs = async (root, record) => {
+  const objectFormat = await readGitObjectFormat(root);
+  if (!objectFormat) {
+    return failure('paused', 'runtime_state_corrupt', 'repository object format is unavailable');
+  }
   const refs = new Set(record.inputRefs || []);
   for (const input of record.gitInputs || []) {
     if (
@@ -1680,10 +2010,10 @@ const validateRegisteredGitInputs = async (root, record) => {
       || !safeId(input.inputRef)
       || !refs.has(input.inputRef)
       || !relativePath(input.path)
-      || !/^[0-9a-f]{40}$/.test(String(input.object || ''))
+      || !isGitObjectId(input.object, objectFormat)
       || input.object !== input.resolvedCommit
-      || !/^[0-9a-f]{40}$/.test(String(input.resolvedCommit || ''))
-      || !/^[0-9a-f]{40}$/.test(String(input.resolvedTree || ''))
+      || !isGitObjectId(input.resolvedCommit, objectFormat)
+      || !isGitObjectId(input.resolvedTree, objectFormat)
     ) {
       return failure('paused', 'runtime_state_corrupt', 'registered git input metadata is invalid');
     }
@@ -1792,8 +2122,14 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
         'Codex official-provider execution requires a sandbox-external credential and destination broker',
       );
     }
-    if (typeof baseSha !== 'string' || !/^[0-9a-f]{40}$/.test(baseSha)) {
-      return failure('invalid_request', 'invalid_request', 'baseSha must be a full 40-hex commit SHA');
+    const root = await resolveRoot();
+    const objectFormat = await readGitObjectFormat(root);
+    if (!objectFormat || !isGitObjectId(baseSha, objectFormat)) {
+      return failure(
+        'invalid_request',
+        'invalid_request',
+        `baseSha must be a full ${objectFormat || 'repository'}-format commit SHA`,
+      );
     }
     if (!Array.isArray(writeScope) || writeScope.some((item) => typeof item !== 'string')) {
       return failure('invalid_request', 'invalid_request', 'writeScope must be an array of paths');
@@ -1804,7 +2140,6 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
     if (!Number.isInteger(grantVersion) || grantVersion < 1) {
       return failure('invalid_request', 'invalid_request', 'grantVersion must be a positive integer');
     }
-    const root = await resolveRoot();
     const rootReal = await realpath(root);
     const resolvedExecutionRoot = executionRoot
       ? await realpath(path.resolve(String(executionRoot))).catch(() => null)
@@ -2104,6 +2439,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
           path: targetRelative,
           absolutePath: actual,
           baseSha,
+          objectFormat,
           executionRoot: resolvedExecutionRoot,
           executionBranch: expectedExecutionBranch,
           branch: 'detached',
@@ -2167,11 +2503,19 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
       return failure('invalid_request', 'invalid_request', 'grantVersion must be a positive integer');
     }
     const root = await resolveRoot();
+    const objectFormat = await readGitObjectFormat(root);
+    if (!objectFormat) {
+      return failure('paused', 'git_object_format_unavailable', 'repository object format is unavailable');
+    }
     const head = await gitRun(root, 'rev-parse', 'HEAD');
     if (!head.ok) return failure('error', 'git_error', head.stderr || head.stdout);
     const registeredBase = baseSha || head.stdout.trim();
-    if (!/^[0-9a-f]{40}$/.test(registeredBase)) {
-      return failure('invalid_request', 'invalid_request', 'result workspace baseSha is invalid');
+    if (!isGitObjectId(registeredBase, objectFormat)) {
+      return failure(
+        'invalid_request',
+        'invalid_request',
+        `result workspace baseSha must be a full ${objectFormat} commit SHA`,
+      );
     }
     const commit = await gitRun(root, 'cat-file', '-e', `${registeredBase}^{commit}`);
     if (!commit.ok) return failure('invalid_request', 'unknown_reference', 'result baseSha is unknown');
@@ -2353,6 +2697,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
           path: targetRelative,
           absolutePath: actual,
           baseSha: registeredBase,
+          objectFormat,
           branch: null,
           writeScope: fenced.fence.writeScope,
           inputRefs: inputRefsRead.value,
@@ -2386,6 +2731,10 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
 
   const artifactBytes = async ({ runId, nodeId, ref }) => {
     const root = await resolveRoot();
+    const objectFormat = await readGitObjectFormat(root);
+    if (!objectFormat) {
+      return failure('paused', 'git_object_format_unavailable', 'repository object format is unavailable');
+    }
     try {
       await assertRuntimeRoot(root, runId);
     } catch (error) {
@@ -2536,6 +2885,18 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
         }
         const resolvedCommit = commit.stdout.trim();
         const nodeHead = head.stdout.trim();
+        const resolvedTree = tree.stdout.trim();
+        if (
+          !isGitObjectId(resolvedCommit, objectFormat)
+          || !isGitObjectId(nodeHead, objectFormat)
+          || !isGitObjectId(resolvedTree, objectFormat)
+        ) {
+          return failure(
+            'paused',
+            'unapproved_git_output',
+            'node output resolved to an unexpected Git object format',
+          );
+        }
         const fromBase = resolvedCommit === worktree.baseSha
           ? { ok: false }
           : await gitRun(root, 'merge-base', '--is-ancestor', worktree.baseSha, resolvedCommit);
@@ -2564,7 +2925,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
           gitMeta: {
             source: 'output',
             resolvedCommit,
-            resolvedTree: tree.stdout.trim(),
+            resolvedTree,
             nodeHeadAtRegistration: nodeHead,
           },
         });
@@ -2620,6 +2981,8 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
       resultId,
       resultDigest,
     } = facts;
+    const root = await resolveRoot();
+    const objectFormat = await readGitObjectFormat(root);
     if (
       !safeId(runId)
       || !safeId(nodeId)
@@ -2627,7 +2990,8 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
       || !safeId(resultId)
       || !Number.isInteger(grantVersion)
       || grantVersion < 1
-      || !/^[0-9a-f]{40,64}$/.test(String(baseSha || ''))
+      || !objectFormat
+      || !isGitObjectId(baseSha, objectFormat)
       || typeof executionRoot !== 'string'
       || !path.isAbsolute(executionRoot)
       || typeof executionBranch !== 'string'
@@ -2641,7 +3005,6 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
     ) {
       return failure('unauthorized', 'capture_capability_invalid', 'capture capability facts are invalid');
     }
-    const root = await resolveRoot();
     return withRepoLock(root, `collab-capture:${runId}:${nodeId}:${turnId}`, async () => {
       try {
         await assertRuntimeRoot(root, runId);
@@ -2795,7 +3158,11 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
         registeredAt: new Date().toISOString(),
       };
       try {
-        await promoteQuarantineObjects(captured.quarantineObjects, captured.formalObjects);
+        await promoteQuarantineObjects(
+          captured.quarantineObjects,
+          captured.formalObjects,
+          captured.objectFormat,
+        );
         const promoted = await gitRun(root, 'cat-file', '-e', captured.resolvedTree);
         if (!promoted.ok) throw new Error('promoted Git tree is not readable from the formal object database');
       } catch (error) {
@@ -2878,6 +3245,18 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
         bytes: owned.bytes.length,
         registeredAt: new Date().toISOString(),
       };
+      if (ref.kind === 'file') {
+        artifact.artifactId = artifactIdentity(artifact);
+        const durable = await persistDurableFileArtifact({
+          root,
+          runId,
+          artifactId: artifact.artifactId,
+          bytes: owned.bytes,
+          digest,
+        });
+        if (!durable.ok) return durable;
+        artifact.durableBytes = durable.durableBytes;
+      }
       return registerArtifactRecord({
         root,
         readArtifacts,
@@ -2892,6 +3271,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
       return failure('invalid_request', 'invalid_request', 'runId and artifactId are required');
     }
     const root = await resolveRoot();
+    const objectFormat = await readGitObjectFormat(root);
     try {
       await assertRuntimeRoot(root, runId);
     } catch (error) {
@@ -2924,13 +3304,14 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
     if (artifact.ref.kind === 'git_tree') {
       if (
         artifact.ref.source !== 'output'
-        || !/^[0-9a-f]{40}$/.test(String(artifact.ref.baseSha || ''))
+        || !objectFormat
+        || !isGitObjectId(artifact.ref.baseSha, objectFormat)
         || !path.isAbsolute(String(artifact.ref.executionRoot || ''))
         || typeof artifact.ref.executionBranch !== 'string'
         || artifact.ref.executionBranch.trim() === ''
         || !Number.isInteger(artifact.ref.grantVersion)
         || artifact.ref.grantVersion < 1
-        || !/^[0-9a-f]{40}$/.test(String(artifact.ref.resolvedTree || ''))
+        || !isGitObjectId(artifact.ref.resolvedTree, objectFormat)
         || !/^sha256:[0-9a-f]{64}$/.test(String(artifact.ref.resultDigest || ''))
         || artifact.ref.durableRef
           !== `refs/relay/collab/${runId}/artifacts/${artifact.artifactId}`
@@ -2975,8 +3356,9 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
       const source = artifact.ref.source || 'input';
       if (
         !['input', 'output'].includes(source)
-        || !/^[0-9a-f]{40}$/.test(String(artifact.ref.resolvedCommit || ''))
-        || !/^[0-9a-f]{40}$/.test(String(artifact.ref.resolvedTree || ''))
+        || !objectFormat
+        || !isGitObjectId(artifact.ref.resolvedCommit, objectFormat)
+        || !isGitObjectId(artifact.ref.resolvedTree, objectFormat)
         || artifact.ref.durableRef
           !== `refs/relay/collab/${runId}/artifacts/${artifact.artifactId}`
         || (source === 'input' && !safeId(artifact.ref.inputRef))
@@ -2984,7 +3366,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
           source === 'output'
           && (
             artifact.ref.inputRef !== undefined
-            || !/^[0-9a-f]{40}$/.test(String(artifact.ref.nodeHeadAtRegistration || ''))
+            || !isGitObjectId(artifact.ref.nodeHeadAtRegistration, objectFormat)
           )
         )
       ) {
@@ -3008,13 +3390,19 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
       if (!bytes) return failure('not_found', 'artifact_not_found', 'durable git artifact is unreadable');
       actual = sha256(bytes);
     } else {
-      const current = await artifactBytes({
-        runId: artifact.runId,
-        nodeId: artifact.nodeId,
-        ref: artifact.ref,
-      });
-      if (!current.ok) return current;
-      actual = sha256(current.bytes);
+      const durable = await readDurableFileArtifact({ root, artifact });
+      if (!durable.ok) return durable;
+      if (durable.present) {
+        actual = sha256(durable.bytes);
+      } else {
+        const current = await artifactBytes({
+          runId: artifact.runId,
+          nodeId: artifact.nodeId,
+          ref: artifact.ref,
+        });
+        if (!current.ok) return current;
+        actual = sha256(current.bytes);
+      }
     }
     if (actual !== artifact.sha256) {
       return failure(
@@ -3071,7 +3459,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
       });
       if (!workspace.ok) return workspace;
 
-      const restoreActive = async (message, code) => {
+      const restoreActive = async (message, code, details = null) => {
         if (worktree.status === 'releasing') {
           worktree.status = 'active';
           delete worktree.releaseIntent;
@@ -3087,13 +3475,35 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
             );
           }
         }
-        return failure('preserved', code, message);
+        return failure('preserved', code, message, details);
       };
 
+      let releasePlan = null;
       if (!workspace.missing) {
         const readArtifacts = await readRuntimeState(paths.artifacts, emptyArtifactState(runId));
         if (!readArtifacts.ok) return readArtifacts;
-        if (
+        if (worktree.mode === 'result') {
+          try {
+            releasePlan = await resultWorkspaceReleasePlan({
+              root,
+              nodeId,
+              absolute: workspace.absolute,
+              artifacts: readArtifacts.state.artifacts,
+            });
+          } catch (error) {
+            return restoreActive(
+              error?.message || String(error),
+              'workspace_status_unavailable',
+            );
+          }
+          if (!releasePlan.ok) {
+            return restoreActive(
+              releasePlan.message,
+              releasePlan.code,
+              releasePlan.details,
+            );
+          }
+        } else if (
           readArtifacts.state.artifacts.some(
             (artifact) => artifact.nodeId === nodeId && artifact.ref.kind === 'file',
           )
@@ -3103,23 +3513,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
             'artifact_referenced',
           );
         }
-        if (worktree.mode === 'result') {
-          let unexpected;
-          try {
-            unexpected = await unmanagedResultWorkspaceEntries(workspace.absolute);
-          } catch (error) {
-            return restoreActive(
-              error?.message || String(error),
-              'workspace_status_unavailable',
-            );
-          }
-          if (unexpected.length > 0) {
-            return restoreActive(
-              `result workspace contains user-owned or unregistered content (${unexpected.length} entr${unexpected.length === 1 ? 'y' : 'ies'})`,
-              'workspace_not_clean',
-            );
-          }
-        } else {
+        if (worktree.mode !== 'result') {
           const status = await gitRun(
             workspace.absolute,
             '-c',
@@ -3161,32 +3555,56 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
           }
         }
         if (worktree.mode === 'result') {
-          let unexpected;
+          let confirmedPlan;
           try {
-            unexpected = await unmanagedResultWorkspaceEntries(workspace.absolute);
+            confirmedPlan = await resultWorkspaceReleasePlan({
+              root,
+              nodeId,
+              absolute: workspace.absolute,
+              artifacts: readArtifacts.state.artifacts,
+            });
           } catch (error) {
             return restoreActive(
               error?.message || String(error),
               'workspace_status_unavailable',
             );
           }
-          if (unexpected.length > 0) {
+          if (!confirmedPlan.ok) {
             return restoreActive(
-              `result workspace changed during release and contains ${unexpected.length} unmanaged entr${unexpected.length === 1 ? 'y' : 'ies'}`,
+              confirmedPlan.message,
+              confirmedPlan.code,
+              confirmedPlan.details,
+            );
+          }
+          if (
+            JSON.stringify(confirmedPlan.allowedFiles)
+              !== JSON.stringify(releasePlan.allowedFiles)
+            || JSON.stringify(confirmedPlan.allowedDirectories)
+              !== JSON.stringify(releasePlan.allowedDirectories)
+          ) {
+            return restoreActive(
+              'result workspace changed while release intent was persisted',
               'workspace_not_clean',
             );
           }
-          const tempRoot = path.join(workspace.absolute, '.tmp');
           try {
-            await rm(tempRoot, { recursive: true, force: true });
+            for (const relative of confirmedPlan.allowedFiles) {
+              await rm(path.join(workspace.absolute, ...relative.split('/')));
+            }
+            for (const relative of confirmedPlan.allowedDirectories) {
+              await rmdir(path.join(workspace.absolute, ...relative.split('/')));
+            }
             await rmdir(workspace.absolute);
           } catch (error) {
-            await ensureDir(tempRoot).catch(() => {});
             return restoreActive(
               error?.message || String(error),
               'workspace_remove_failed',
             );
           }
+          releasePlan = {
+            ...confirmedPlan,
+            preserved: [],
+          };
         } else {
           const removed = await gitRun(root, 'worktree', 'remove', workspace.absolute);
           if (!removed.ok) {
@@ -3212,7 +3630,19 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
           `worktree was removed but release state CAS failed: ${error?.message || error}`,
         );
       }
-      return success('released', { worktree: structuredClone(worktree) });
+      return success('released', {
+        worktree: structuredClone(worktree),
+        ...(worktree.mode === 'result'
+          ? {
+              cleanup: {
+                strategy: 'directory_entries',
+                files: releasePlan?.allowedFiles || [],
+                directories: releasePlan?.allowedDirectories || [],
+                preserved: releasePlan?.preserved || [],
+              },
+            }
+          : {}),
+      });
     });
   };
 
