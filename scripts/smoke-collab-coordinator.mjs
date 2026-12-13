@@ -441,6 +441,73 @@ const connectOnce = ({ socketPath, token, body, timeoutMs = 2_000, destroyAfterM
     });
   });
 
+const connectOnceAsChild = async ({ socketPath, token, body }) => {
+  const probe = `
+import net from 'node:net';
+const socket = net.createConnection(process.env.RELAY_TEST_SOCKET);
+const timer = setTimeout(() => {
+  console.error('child coordinator probe timed out');
+  process.exit(1);
+}, 3000);
+let buffer = '';
+let settled = false;
+const finish = (error, value) => {
+  if (settled) return;
+  settled = true;
+  clearTimeout(timer);
+  socket.destroy();
+  if (error) {
+    console.error(error);
+    process.exitCode = 1;
+    return;
+  }
+  process.stdout.write(JSON.stringify({ pid: process.pid, response: value }));
+};
+socket.setEncoding('utf8');
+socket.on('connect', () => {
+  socket.write(JSON.stringify({
+    protocol: 'relay-collab-coordinator',
+    version: 1,
+    auth: {
+      token: process.env.RELAY_TEST_ENDPOINT_TOKEN,
+      uid: process.getuid?.() ?? 0,
+      pid: process.pid,
+    },
+    ...JSON.parse(process.env.RELAY_TEST_BODY),
+  }) + '\\n');
+});
+socket.on('data', (chunk) => {
+  buffer += chunk;
+  const newline = buffer.indexOf('\\n');
+  if (newline < 0) return;
+  try {
+    finish(null, JSON.parse(buffer.slice(0, newline)));
+  } catch (error) {
+    finish(error);
+  }
+});
+socket.on('error', (error) => finish(error));
+socket.on('close', () => {
+  if (!settled) finish(new Error('coordinator closed before returning a response'));
+});
+`;
+  const { stdout } = await execFile(process.execPath, [
+    '--input-type=module',
+    '-e',
+    probe,
+  ], {
+    encoding: 'utf8',
+    timeout: 5_000,
+    env: {
+      ...process.env,
+      RELAY_TEST_SOCKET: socketPath,
+      RELAY_TEST_ENDPOINT_TOKEN: token,
+      RELAY_TEST_BODY: JSON.stringify(body),
+    },
+  });
+  return JSON.parse(stdout);
+};
+
 const callPermissionBroker = ({ socketPath, payload, timeoutMs = 2_000 }) =>
   new Promise((resolve, reject) => {
     const socket = net.createConnection({ path: socketPath });
@@ -3305,6 +3372,13 @@ test('broker_connections_release_after_one_shot_calls_timeouts_and_stale_tokens'
     const success = await client.invoke(request);
     assert.equal(success.ok, true, JSON.stringify(success));
     assert.equal(handle.connectionCount(), 0, 'successful invoke must release its connection');
+    const repeatedSuccess = await client.invoke(request);
+    assert.deepEqual(
+      repeatedSuccess,
+      success,
+      'a capable daemon broker_disconnect receipt must not corrupt the invoke result',
+    );
+    assert.equal(handle.connectionCount(), 0);
 
     const failure = await client.invoke({
       ...request,
@@ -3324,6 +3398,33 @@ test('broker_connections_release_after_one_shot_calls_timeouts_and_stale_tokens'
     });
     assert.equal(firstConnection.ok, true, JSON.stringify(firstConnection));
     assert.equal(handle.connectionCount(), 1);
+    const wrongProcess = await connectOnceAsChild({
+      socketPath: handle.socketPath,
+      token: handle.token,
+      body: {
+        kind: 'invoke',
+        connectionToken: firstConnection.connectionToken,
+        request,
+      },
+    });
+    assert.notEqual(wrongProcess.pid, process.pid);
+    assert.equal(wrongProcess.response.ok, false, JSON.stringify(wrongProcess));
+    assert.equal(wrongProcess.response.code, 'unauthorized');
+    assert.equal(
+      handle.connectionCount(),
+      1,
+      'a wrong-PID invoke must preserve the owner connection',
+    );
+    const ownerAfterWrongPid = await connectOnce({
+      socketPath: handle.socketPath,
+      token: handle.token,
+      body: {
+        kind: 'invoke',
+        connectionToken: firstConnection.connectionToken,
+        request,
+      },
+    });
+    assert.equal(ownerAfterWrongPid.ok, true, JSON.stringify(ownerAfterWrongPid));
     const firstDisconnect = await connectOnce({
       socketPath: handle.socketPath,
       token: handle.token,
@@ -3367,6 +3468,91 @@ test('broker_connections_release_after_one_shot_calls_timeouts_and_stale_tokens'
     });
     assert.equal(staleInvoke.ok, false, JSON.stringify(staleInvoke));
     assert.equal(staleInvoke.code, 'unauthorized');
+    assert.equal(handle.connectionCount(), 0);
+
+    const capacityTokens = [];
+    for (let index = 0; index < 64; index += 1) {
+      const connection = await connectOnce({
+        socketPath: handle.socketPath,
+        token: handle.token,
+        body: {
+          kind: 'broker_connect',
+          brokerToken: handle.brokerTokens.initiator,
+        },
+      });
+      assert.equal(connection.ok, true, JSON.stringify({ index, connection }));
+      capacityTokens.push(connection.connectionToken);
+    }
+    assert.equal(handle.connectionCount(), 64);
+    const overflow = await connectOnce({
+      socketPath: handle.socketPath,
+      token: handle.token,
+      body: {
+        kind: 'broker_connect',
+        brokerToken: handle.brokerTokens.initiator,
+      },
+    });
+    assert.equal(overflow.ok, false, JSON.stringify(overflow));
+    assert.equal(overflow.code, 'broker_connection_capacity');
+    assert.equal(handle.connectionCount(), 64, 'live connections must not be evicted for capacity');
+    const retainedOwner = await connectOnce({
+      socketPath: handle.socketPath,
+      token: handle.token,
+      body: {
+        kind: 'invoke',
+        connectionToken: capacityTokens[0],
+        request,
+      },
+    });
+    assert.equal(retainedOwner.ok, true, JSON.stringify(retainedOwner));
+    for (const connectionToken of capacityTokens) {
+      const disconnected = await connectOnce({
+        socketPath: handle.socketPath,
+        token: handle.token,
+        body: {
+          kind: 'broker_disconnect',
+          connectionToken,
+        },
+      });
+      assert.equal(disconnected.ok, true, JSON.stringify(disconnected));
+      assert.equal(disconnected.disconnected, true);
+    }
+    assert.equal(handle.connectionCount(), 0);
+
+    const staleTokens = [];
+    for (let index = 0; index < 2; index += 1) {
+      const connection = await connectOnce({
+        socketPath: handle.socketPath,
+        token: handle.token,
+        body: {
+          kind: 'broker_connect',
+          brokerToken: handle.brokerTokens.initiator,
+        },
+      });
+      assert.equal(connection.ok, true, JSON.stringify({ index, connection }));
+      staleTokens.push(connection.connectionToken);
+    }
+    handle.expireBrokerConnections();
+    const refreshed = await connectOnce({
+      socketPath: handle.socketPath,
+      token: handle.token,
+      body: {
+        kind: 'broker_connect',
+        brokerToken: handle.brokerTokens.initiator,
+      },
+    });
+    assert.equal(refreshed.ok, true, JSON.stringify(refreshed));
+    assert.equal(handle.connectionCount(), 1, 'expired connections must be swept before capacity admission');
+    assert.equal(staleTokens.every((item) => item !== refreshed.connectionToken), true);
+    const refreshedDisconnect = await connectOnce({
+      socketPath: handle.socketPath,
+      token: handle.token,
+      body: {
+        kind: 'broker_disconnect',
+        connectionToken: refreshed.connectionToken,
+      },
+    });
+    assert.equal(refreshedDisconnect.ok, true, JSON.stringify(refreshedDisconnect));
     assert.equal(handle.connectionCount(), 0);
 
     const persistent = handle.createBrokerClient('initiator', { persistent: true });

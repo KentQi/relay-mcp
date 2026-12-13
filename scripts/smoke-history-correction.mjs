@@ -215,6 +215,26 @@ try {
     const cat = spawnSync('git', ['cat-file', '-e', '0e7a544f1ae0ec1ccb6de47e1b8089a9c463e734'], { cwd: RELAY, encoding: 'utf8' });
     ok(cat.status === 0, '证据提交 0e7a544 在仓库对象库中真实存在', out(cat));
   }
+
+  console.log('\n== 11. 用户可见 SHA 指引同时覆盖 SHA-1 40 位与 SHA-256 64 位 ==');
+  for (const relativePath of [
+    'README.md',
+    'CHANGELOG.md',
+    'DECISIONS.md',
+    'docs-design/CONTRACT.md',
+    'templates/DECISIONS.md',
+    'skills/relay-protocol/SKILL.md',
+  ]) {
+    const text = read(path.join(RELAY, relativePath));
+    const stale = text
+      .split('\n')
+      .filter((line) => /<40位hex>|<40-hex>/.test(line));
+    ok(stale.length === 0, `${relativePath} 不再只写 40 位 SHA`, stale.join('\n'));
+    ok(
+      /40[\s\S]{0,40}64|64[\s\S]{0,40}40/.test(text),
+      `${relativePath} 明示 40/64 两种对象格式`,
+    );
+  }
 } catch (e) {
   fail += 1;
   console.log('\n✗ FATAL: 套件中途未捕获异常,判失败\n' + (e && e.stack ? e.stack : e));

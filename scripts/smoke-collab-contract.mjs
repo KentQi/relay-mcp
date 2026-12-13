@@ -1296,16 +1296,7 @@ test('kimi_effort_preserves_capability_unsupported', async () => {
 
 test('participant_ids_reject_unsafe_dynamic_keys_in_plan_and_cli', async () => {
   const { validateCollabRequest } = await loadCollab();
-  for (const participantId of ['__proto__', 'prototype', 'constructor']) {
-    const args = planArgs();
-    args.participants[0].participantId = participantId;
-    args.nodes[1].participantId = participantId;
-
-    const normalized = validateCollabRequest(args, runContext());
-    assertRejected(normalized, 'invalid_request');
-    assert.match(normalized.error.message, /unsupported dynamic key/i);
-    assert.equal(normalized.error.code, 'invalid_request');
-
+  const assertCliRejected = (args, expectedPath) => {
     const cli = spawnSync(
       process.execPath,
       [
@@ -1320,7 +1311,37 @@ test('participant_ids_reject_unsafe_dynamic_keys_in_plan_and_cli', async () => {
     const cliReceipt = JSON.parse(cli.stdout);
     assertRejected(cliReceipt, 'invalid_request');
     assert.match(cliReceipt.error.message, /unsupported dynamic key/i);
+    assert.equal(cliReceipt.details?.path, expectedPath);
     assert.doesNotMatch(cli.stdout, /turn_budget_exhausted/);
+  };
+  for (const participantId of ['__proto__', 'prototype', 'constructor']) {
+    const planParticipantArgs = planArgs();
+    planParticipantArgs.participants[0].participantId = participantId;
+
+    const planParticipant = validateCollabRequest(planParticipantArgs, runContext());
+    assertRejected(planParticipant, 'invalid_request');
+    assert.match(planParticipant.error.message, /unsupported dynamic key/i);
+    assert.equal(planParticipant.details?.path, 'participants[0].participantId');
+    assertCliRejected(planParticipantArgs, 'participants[0].participantId');
+
+    const startArgs = startRequest();
+    startArgs.constraints.participants[0].participantId = participantId;
+    const startParticipant = validateCollabRequest(startArgs, userContext());
+    assertRejected(startParticipant, 'invalid_request');
+    assert.match(startParticipant.error.message, /unsupported dynamic key/i);
+    assert.equal(
+      startParticipant.details?.path,
+      'constraints.participants[0].participantId',
+    );
+    assertCliRejected(startArgs, 'constraints.participants[0].participantId');
+
+    const planNodeArgs = planArgs();
+    planNodeArgs.nodes[1].participantId = participantId;
+    const planNode = validateCollabRequest(planNodeArgs, runContext());
+    assertRejected(planNode, 'invalid_request');
+    assert.match(planNode.error.message, /unsupported dynamic key/i);
+    assert.equal(planNode.details?.path, 'nodes[1].participantId');
+    assertCliRejected(planNodeArgs, 'nodes[1].participantId');
   }
 });
 

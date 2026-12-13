@@ -436,7 +436,9 @@ const normalizeNode = (value, label) => {
 
   const node = {};
   for (const key of ['nodeId', 'participantId']) {
-    const read = stringValue(value[key], `${label}.${key}`);
+    const read = key === 'participantId'
+      ? dynamicKeyValue(value[key], `${label}.${key}`)
+      : stringValue(value[key], `${label}.${key}`);
     if (!read.ok) return read;
     node[key] = read.value;
   }

@@ -218,7 +218,7 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **R2**:git 路径使用 `ls-files` 顶层并集;非 git 路径使用 `readdir` 并集。两者都排除 `.git`、`node_modules`、`*.relay-bak-*` 与明确运行时目录 `.v2c/`、`.zcode/`、`out/`,不能把这些本机工具目录误当项目宪法内容。
 - **R3**:默认宽松模式只查 YAML frontmatter 的 `title`/`status`;`strictDocs:true` 才同时强制 `NN-类型-主题-vX.Y.md` 命名。`docs/templates/`、`docs/archive/`、`docs/README.md` 与 `manifest.docsIgnore` 豁免。
 - **R4**:AGENTS.md 必查,不依赖它是否出现在 `entryFiles`;另查其余配置入口与 START.md,user-rules 保留区豁免。
-- **R9** 核对活跃 LOG 与仓库内 `docs/archive/LOG-*.md` 的完成标题，和 D8 共用证据读取。**历史校正**是独立证据类(T075):标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`,且 DECISIONS 有状态「现行」、标题以 `(T###)` 结尾的批准条目;校正标题不匹配 `DONE_TASK_RE`,因此不进入 R7/R10 的完成语义。
+- **R9** 核对活跃 LOG 与仓库内 `docs/archive/LOG-*.md` 的完成标题，和 D8 共用证据读取。**历史校正**是独立证据类(T075):标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>`,且 DECISIONS 有状态「现行」、标题以 `(T###)` 结尾的批准条目;校正标题不匹配 `DONE_TASK_RE`,因此不进入 R7/R10 的完成语义。
 - **R10** 受管模式从注册表取 `baseSha`，从同一 LOG 条目唯一的 `worktree` 成对证据取代码提交。单根模式在控制分支上查找修改 LOG 的唯一完成提交并使用其父代。两种模式都用独立的 Git 范围重算事实。
 - **R11**:扫描协议 8 文件与 `docs/archive/*.md` 单层全部 `.md`。`relay:secret-ok` 只影响 R11 检测,协议写入路径不接受该豁免。
 - **R12**:只认第一个有效归档指针;目标须是 `docs/archive/LOG-*.md`、真实存在且非空、realpath 在仓库内且目录组件非符号链接。失效指针使活跃区按全文计算并明确 WARN。
@@ -254,7 +254,7 @@ export const startServer = async ({ onInit, onMethod }) => {
   - 10.5 **无法定位提交 → WARN,永不 PASS**(fail-open 修复:未验证的确信比空白更危险);
   - 10.6 `facts.enabled` 和 `facts.since` 启用对账。`since` 之前的条目只有在引入提交是 `facts.baselineSha` 的祖先时才豁免，仍检查范围内最新的完成条目。提交时间与标题时间都不作为信任锚。
 - **配置**(`.relay/manifest.json`):
-  `"facts": { "enabled": true, "since": "YYYY-MM-DD HH:mm", "baselineSha": "<40-hex|null>" }`。
+  `"facts": { "enabled": true, "since": "YYYY-MM-DD HH:mm", "baselineSha": "<SHA-1 40 位或 SHA-256 64 位 hex|null>" }`。
   `relay_init` / `relay_onboard` 默认写入 `enabled:true`、启用时刻 `since` 与启用前 HEAD 的 `baselineSha`(空仓库为 `null`);缺 `baselineSha` 的旧项目不会按时间戳猜历史,须在 onboard 或人工升级时补拓扑锚点。
 - **为何拆段而不是全对账**:验收结果/verify 汇总/耗时是写时快照,检查时点重算不出;强行全对账只能产假绿或死锁。机检段必须可复算,叙述段显式不构成证据。
 - **冒烟**:`scripts/smoke-facts.mjs` 覆盖 v2 写入、机检段篡改、叙述段不误红、伪造 sha、managed ±、升级 SKIP、CONTRACT 一致性,已接入 `npm test` 链。
@@ -518,7 +518,7 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **离线总入口**:`scripts/smoke-collab.mjs` 固定运行 15 套协作测试,必跑集合与平台能力策略以 `scripts/fixtures/collab/collab-gate-cases-v1.json` 为准。套件或用例缺失、未登记用例、失败、超时、异常退出、非洁净进程回收及结构化证据缺失均失败;只有平台能力确实不可用时,清单中绑定该能力的用例才允许跳过。
 - **真实边界**:默认与 `npm test` 都不启动真实 Codex / Kimi Code / Claude Code。只有显式 `node scripts/smoke-collab.mjs --real` 才允许转交 P8 的 `scripts/e2e-collab.mjs --real`。
 - **安全断言**:安全套件覆盖签名约束被篡改、旧批准、跨 run 调用、提示注入数据化、协作运行时目录权限、账本中的凭据/用户路径不进入已跟踪文件、`.relay/collab/` 忽略和 R11 命中阻断。
-- **Broker 连接生命周期**:`createBrokerClient().invoke`、`invokeCoordinator` 与 host 预检每次 `broker_connect` 后都发送兼容的 `broker_disconnect`,成功、业务失败和超时路径都释放连接;需要多次调用的客户端可传 `{persistent:true}` 显式持有连接,并在 `close()` 时释放。daemon 对重复或陈旧 token 的 disconnect 按幂等成功处理。
+- **Broker 连接生命周期**:`createBrokerClient().invoke`、`invokeCoordinator` 与 host 预检每次 `broker_connect` 后都发送兼容的 `broker_disconnect`,成功、业务失败和超时路径都释放连接;需要多次调用的客户端可传 `{persistent:true}` 显式持有连接,并在 `close()` 时释放。daemon 对重复或陈旧 token 的 disconnect 按幂等成功处理。活动连接全局上限为 64,新 connect 先清理过期项,容量耗尽返回 `broker_connection_capacity`,不得为接纳新客户端驱逐存活连接。错误 PID 的 invoke/disconnect 都保留原 owner 连接。新客户端连接旧 daemon 时,旧 daemon 的未知 `broker_disconnect` 回执不改写 invoke 结果,残留 token 由旧 daemon 的 10 分钟 TTL 回收。
 - **本机运行时**:`.relay/collab/` 加入统一 `.gitignore` 基线。协作账本可保留本机绝对路径和短期凭据,但仓库摘要只接收结构化、脱敏且可复算的内容;R11 继续扫描协议面与 `docs/archive/*.md`。
 - **新旧链路复核**:普通 claim/出场、单根/双根提交、认领 TTL 接管、旧 rescue state、入口 projection 与 ignored worktree cleanup 继续由既有 `npm test` 套件验证。
 - **安装与升级**:插件与打包入口精确暴露旧 15 个工具加 `relay_collab`;开发验收脚本不作为安装包运行依赖。`relay_sync` 对旧配置、未启用和空目录只补静态 guard 版本,空目录不构成绑定。活跃 run 下只允许该向后兼容配置迁移,入口投影与其他协议写入继续阻断;活跃绑定、已结算摘要、claim 和 writer 代次不得改写,结算后重跑 sync 完成其余对账。禁用先停派并排空,降级先核对旧版能否识别写权,卸载只移除客户端注册;均不得删除账本或强杀不明进程来绕过保护。
