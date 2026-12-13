@@ -56,7 +56,8 @@ const setup = async (t, script, options = {}) => {
   await mkdir(path.join(root, '.relay'));
   const runId = 'run-managed';
   const store = new CollabStore({ controlRoot: root });
-  const initiator = asOfficialReceipt(createSyntheticAdapter({ adapterId: 'fixture-initiator', script }));
+  const initiator = options.initiator
+    || asOfficialReceipt(createSyntheticAdapter({ adapterId: 'fixture-initiator', script }));
   await store.initializeRun(runId, {
     run: {
       runId,
@@ -173,6 +174,75 @@ test('resuming a blocked managed initiator retries its plan in a new official tu
   assert.equal(controlTurns[0].status, 'failed');
   assert.equal(controlTurns[1].initiatorAction.action, 'plan');
   assert.notEqual(controlTurns[0].turnId, controlTurns[1].turnId);
+});
+
+test('managed_failure_is_not_unknown_effect', async (t) => {
+  const initiator = createSyntheticAdapter({
+    adapterId: 'fixture-initiator',
+    script: async () => ({
+      kind: 'failure',
+      ok: false,
+      status: 'failed',
+      code: 'fixture_known_failure',
+      message: 'the managed initiator failed before side effects',
+      sideEffect: 'none',
+    }),
+  });
+  const fixture = await setup(t, null, { initiator });
+  await fixture.scheduler.run(fixture.runId);
+  const { state } = await fixture.store.recover(fixture.runId);
+  const { run } = state;
+  const turn = run.turns.find((item) => item.purpose === 'initiator');
+  assert.equal(turn.status, 'failed');
+  assert.equal(turn.failure.code, 'fixture_known_failure');
+  assert.equal(turn.failureRecordedBy.kind, 'managed-initiator');
+  assert.equal(turn.failureRecordedBy.authenticated, true);
+  assert.equal(turn.failureRecordedBy.source, 'scheduler');
+  assert.equal(run.managedInitiator.node.status, 'failed');
+  assert.equal(run.blocked.code, 'node_failed');
+  assert.notEqual(run.blocked.code, 'effect_unknown');
+
+  const forged = await fixture.scheduler.report({
+    root: run.controlRoot,
+    action: 'report',
+    runId: fixture.runId,
+    nodeId: turn.nodeId,
+    attempt: turn.attempt,
+    turnId: turn.turnId,
+    outcome: 'fail',
+    requestId: 'forged-managed-failure-report',
+  }, {
+    identity: {
+      kind: 'participant',
+      id: 'control-run-managed',
+      participantId: 'control-run-managed',
+      adapterId: initiator.adapterId,
+      authenticated: true,
+    },
+  });
+  assert.equal(forged.status, 'rejected');
+  assert.equal(forged.code, 'unauthorized');
+});
+
+test('managed_effect_unknown_remains_blocked', async (t) => {
+  const initiator = createSyntheticAdapter({
+    adapterId: 'fixture-initiator',
+    script: async () => ({
+      kind: 'effect_unknown',
+      ok: false,
+      status: 'effect_unknown',
+      code: 'fixture_unknown_effect',
+      message: 'the managed initiator side effect is unknown',
+      sideEffect: 'unknown',
+    }),
+  });
+  const fixture = await setup(t, null, { initiator });
+  await fixture.scheduler.run(fixture.runId);
+  const { run } = (await fixture.store.recover(fixture.runId)).state;
+  const turn = run.turns.find((item) => item.purpose === 'initiator');
+  assert.equal(turn.status, 'effect_unknown');
+  assert.equal(run.managedInitiator.node.status, 'effect_unknown');
+  assert.equal(run.blocked.code, 'effect_unknown');
 });
 
 test('a recovered integration result is frozen and confirmed by the managed initiator', async (t) => {

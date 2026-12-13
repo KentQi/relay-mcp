@@ -9,6 +9,7 @@ import {
   validateCollabRequestAuthorization,
 } from './contract.mjs';
 import {
+  managedInitiatorFailureIdentity,
   managedInitiatorInput,
   nodesAwaitingAcceptance,
   normalizeInitiatorReply,
@@ -4467,6 +4468,123 @@ export class CollabScheduler {
     });
   }
 
+  async #recordManagedAdapterFailure(runId, prepared, failure) {
+    let lastError = null;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        await this.store.transact(runId, {}, (state) => {
+          const run = state.run;
+          const scheduler = ensureSchedulerState(run);
+          const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
+          const node = nodeOf(run, prepared.node.nodeId);
+          const identity = managedInitiatorFailureIdentity(run, turn);
+          if (
+            !prepared.managed
+            || !identity
+            || identity.nodeId !== prepared.node.nodeId
+            || identity.participantId !== prepared.participant.participantId
+            || identity.adapterId !== prepared.participant.adapterId
+          ) {
+            throw Object.assign(
+              new Error('managed adapter failure does not match the trusted local initiator binding'),
+              { code: 'managed_failure_identity_mismatch' },
+            );
+          }
+          const callRefBinding = bindTurnCallRef(run, turn, failure?.callRef);
+          if (!callRefBinding.ok) {
+            throw Object.assign(
+              new Error(callRefBinding.message),
+              { code: COLLAB_ERROR_CODES.STALE_TURN },
+            );
+          }
+          const recordedBy = {
+            ...identity,
+            callRef: callRefBinding.callRef || null,
+          };
+          if (turn.status === 'failed') {
+            if (
+              turn.failure?.code === (failure?.code || 'adapter_error')
+              && turn.failure?.message === (failure?.message || 'adapter failed before producing a result')
+              && turn.failureRecordedBy?.kind === recordedBy.kind
+              && turn.failureRecordedBy?.turnId === recordedBy.turnId
+            ) {
+              return { state, events: [], result: { replayed: true } };
+            }
+            throw Object.assign(
+              new Error('managed turn already reached a different terminal outcome'),
+              { code: COLLAB_ERROR_CODES.STALE_TURN },
+            );
+          }
+          if (
+            turn.status !== 'active'
+            || state.cancelling === true
+            || run.status === COLLAB_STATUSES.CANCELLED
+            || turn.nodeRevision !== node?.nodeRevision
+            || !turnInputsCompatibleWithPlan(run, turn)
+          ) {
+            throw Object.assign(
+              new Error('managed turn is no longer active'),
+              { code: COLLAB_ERROR_CODES.STALE_TURN },
+            );
+          }
+          const executedMessageIds = new Set(turn.inputSnapshot?.messageIds || []);
+          for (const message of run.messages || []) {
+            if (executedMessageIds.has(message.messageId) && !message.processedByTurn) {
+              message.processedByTurn = turn.turnId;
+              message.processedAt = new Date(this.now()).toISOString();
+            }
+          }
+          releaseTurnSlot(run, turn);
+          turn.status = 'failed';
+          turn.finishedAt = new Date(this.now()).toISOString();
+          turn.callRef = callRefBinding.callRef || null;
+          turn.failure = clone(failure);
+          turn.failureRecordedBy = clone(recordedBy);
+          turn.adapterStatus = failure?.status || null;
+          turn.adapterEvidence = clone(failure?.evidence || null);
+          node.status = 'failed';
+          node.wait = null;
+          node.failure = clone(failure);
+          node.failureRecordedBy = clone(recordedBy);
+          const blocked = setBlocked(
+            run,
+            'node_failed',
+            `node ${node.nodeId} failed: ${failure?.message || failure?.code || 'adapter failure'}`,
+            {
+              continueCondition: 'revise the plan, resume the node, or cancel the run',
+              failureCode: failure?.code || 'adapter_error',
+              now: this.now(),
+            },
+          );
+          scheduler.blocked = clone(blocked);
+          return {
+            state,
+            events: [{
+              type: 'managed_adapter_failure_recorded',
+              turnId: turn.turnId,
+              failureCode: failure?.code || 'adapter_error',
+              recordedBy: {
+                kind: recordedBy.kind,
+                id: recordedBy.id,
+                source: recordedBy.source,
+              },
+            }, {
+              type: 'turn_outcome_accepted',
+              turnId: turn.turnId,
+              outcome: 'fail',
+            }],
+            result: { recorded: true },
+          };
+        });
+        return;
+      } catch (error) {
+        lastError = error;
+        if (attempt < 2) await sleep(10 * attempt);
+      }
+    }
+    throw lastError;
+  }
+
   async #persistAdapterFailure(runId, prepared, adapterResult, error = null) {
     if (
       adapterResult?.sideEffect === 'unknown'
@@ -4478,6 +4596,15 @@ export class CollabScheduler {
       return null;
     }
     const failure = adapterResult || {};
+    if (prepared.managed) {
+      try {
+        await this.#recordManagedAdapterFailure(runId, prepared, failure);
+        return null;
+      } catch (persistenceError) {
+        await this.#markEffectUnknown(runId, prepared, persistenceError, failure);
+        return null;
+      }
+    }
     try {
       const receipt = await this.report({
         root: prepared.controlRoot,
