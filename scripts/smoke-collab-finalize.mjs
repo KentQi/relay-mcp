@@ -62,6 +62,7 @@ import {
   recomputeCommitStats,
 } from '../src/engines/facts.mjs';
 import { deriveManagedWorktreeBinding } from '../src/engines/worktree.mjs';
+import { acquireRepoLock } from '../src/util.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
 import {
@@ -6714,4 +6715,70 @@ test('auto_commit_enabled_retry_completes_and_replays_one_log_entry', async () =
   assert.equal(replayed.ok, true, JSON.stringify(replayed));
   const log = readFileSync(path.join(fixture.controlRoot, 'LOG.md'), 'utf8');
   assert.equal((log.match(/result result-auto-commit-retry/g) || []).length, 1);
+});
+
+test('session_end_admission_makes_exact_store_writes_reentrant', async () => {
+  const root = await initRepository('session-end-reentrant-store');
+  let lock = null;
+  try {
+    const controlRoot = await realpath(root);
+    const runId = 'run-session-end-reentrant-store';
+    const store = new CollabStore({ controlRoot });
+    await ensureBindingLedger(controlRoot);
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot, planRevision: 0 },
+      value: 0,
+    });
+    lock = await acquireRepoLock(controlRoot, 'session-end:model-a');
+    assert.equal(lock.ok, true, lock.warning);
+
+    const updated = await store.withSessionEndAdmission({
+      controlRoot,
+      lock,
+    }, async () => store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    }));
+
+    assert.equal(updated.value, 1);
+    assert.equal((await lock.check()).held, true);
+  } finally {
+    if (lock?.ok) await lock.release().catch(() => {});
+    await removeTemporaryRoot(root);
+  }
+});
+
+test('session_end_admission_fails_closed_when_lock_is_lost_mid_callback', async () => {
+  const root = await initRepository('session-end-lost-admission');
+  let lock = null;
+  try {
+    const controlRoot = await realpath(root);
+    const runId = 'run-session-end-lost-admission';
+    const store = new CollabStore({ controlRoot });
+    await ensureBindingLedger(controlRoot);
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot, planRevision: 0 },
+      value: 0,
+    });
+    lock = await acquireRepoLock(controlRoot, 'session-end:model-a');
+    assert.equal(lock.ok, true, lock.warning);
+
+    const failure = await store.withSessionEndAdmission({
+      controlRoot,
+      lock,
+    }, async () => {
+      await unlinkPromise(path.join(controlRoot, '.relay', 'relay.lock'));
+      return store.transact(runId, {}, (state) => {
+        state.value = 1;
+        return { state };
+      });
+    }).catch((error) => error);
+
+    assert.equal(failure?.code, 'collab_admission_busy', JSON.stringify(failure));
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.value, 0);
+  } finally {
+    if (lock?.ok) await lock.release().catch(() => {});
+    await removeTemporaryRoot(root);
+  }
 });
