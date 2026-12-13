@@ -31,6 +31,14 @@ import {
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const STORE_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs');
 const COORDINATOR_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'coordinator.mjs');
+const CLAUDE_BROKER_MODULE = path.join(
+  ROOT,
+  'src',
+  'engines',
+  'collab',
+  'adapters',
+  'claude-permission-broker.mjs',
+);
 const CONTRACT_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'contract.mjs');
 const SESSION_MODULE = path.join(ROOT, 'src', 'engines', 'session.mjs');
 const RESCUE_MODULE = path.join(ROOT, 'src', 'engines', 'rescue.mjs');
@@ -411,6 +419,42 @@ const connectOnce = ({ socketPath, token, body, timeoutMs = 2_000, destroyAfterM
     });
   });
 
+const callPermissionBroker = ({ socketPath, payload, timeoutMs = 2_000 }) =>
+  new Promise((resolve, reject) => {
+    const socket = net.createConnection({ path: socketPath });
+    let buffer = '';
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const timer = setTimeout(() => {
+      finish(new Error('permission broker response timeout'));
+    }, timeoutMs);
+    socket.setEncoding('utf8');
+    socket.on('connect', () => {
+      socket.write(`${JSON.stringify(payload)}\n`);
+    });
+    socket.on('data', (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf('\n');
+      if (newline < 0) return;
+      try {
+        finish(null, JSON.parse(buffer.slice(0, newline)));
+      } catch (error) {
+        finish(error);
+      }
+    });
+    socket.on('error', (error) => finish(error));
+    socket.on('close', () => {
+      if (!settled) finish(new Error('permission broker closed without a response'));
+    });
+  });
+
 test('single_writer_per_root_uses_private_socket_and_survives_aliases', async () => {
   const root = await makeRoot();
   const alias = `${root}-alias`;
@@ -501,6 +545,519 @@ test('single_writer_per_root_uses_private_socket_and_survives_aliases', async ()
       await stopCoordinatorDaemon(root, { timeoutMs: 500 });
     } catch { /* best-effort fixture cleanup */ }
     await rm(alias, { force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('private_endpoint_is_per_user_root_and_generation', {
+  skip: process.platform === 'win32'
+    ? 'POSIX endpoint assertions run here; native Windows evidence is gated separately'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay private endpoint 中文 ');
+  const runtimeBase = await mkdtemp(path.join(os.tmpdir(), 'relay endpoint base 中文 '));
+  const runtimeAlias = `${runtimeBase}-alias`;
+  await symlink(runtimeBase, runtimeAlias, 'dir');
+  const {
+    readCoordinatorEndpoint,
+    startCoordinator,
+  } = await load(COORDINATOR_MODULE);
+  const { createPermissionBroker } = await import(CLAUDE_BROKER_MODULE);
+  const { collabConstraintsDigest } = await import(CONTRACT_MODULE);
+  const {
+    endpointIdentityMatches,
+    endpointRootId,
+    principalPathKey,
+  } = await import(path.join(
+    ROOT,
+    'src',
+    'engines',
+    'collab',
+    'platform.mjs',
+  ));
+  const previousLedgerEnvironment =
+    process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR;
+  let running = null;
+  let broker = null;
+  let legacyRoot = null;
+  let legacyServer = null;
+  let legacyOwnerProcess = null;
+  try {
+    running = await startCoordinator({
+      controlRoot: root,
+      runtimeBaseDir: runtimeAlias,
+      endpointTtlMs: 10_000,
+      writerInventory: async () => [],
+    });
+    assert.equal(
+      running.endpointIdentity.ownerPrincipal,
+      `uid:${process.getuid()}`,
+    );
+    assert.equal(running.endpointIdentity.localOnly, true);
+    assert.equal(running.endpointIdentity.transport, 'unix-socket');
+    assert.match(running.endpointIdentity.rootId, /^[a-f0-9]{24}$/);
+    assert.equal(running.endpointIdentity.generation, running.generation);
+    assert.ok(Date.parse(running.endpointIdentity.expiresAt) > Date.now());
+    assert.ok(Buffer.byteLength(running.socketPath) <= 100);
+    assert.equal(
+      process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR,
+      running.processLedgerDir,
+    );
+    assert.equal(running.server.address(), running.socketPath);
+    assert.equal(Object.hasOwn(running.endpointIdentity, 'socketPath'), false);
+    assert.notEqual(principalPathKey('uid:501'), principalPathKey('uid:502'));
+    assert.equal(endpointIdentityMatches(
+      running.endpointIdentity,
+      running.endpointIdentity,
+    ), true);
+    assert.equal(endpointIdentityMatches(
+      running.endpointIdentity,
+      { ...running.endpointIdentity, generation: 'foreign-generation' },
+    ), false);
+
+    const byAlias = await readCoordinatorEndpoint(root, {
+      runtimeBaseDir: runtimeAlias,
+    });
+    const byReal = await readCoordinatorEndpoint(root, {
+      runtimeBaseDir: runtimeBase,
+    });
+    assert.equal(byAlias.socketPath, byReal.socketPath);
+    assert.equal(byAlias.generation, byReal.generation);
+
+    const ownerSource = await readFile(running.lockPath, 'utf8');
+    await writeFile(running.lockPath, `${JSON.stringify({
+      ...JSON.parse(ownerSource),
+      ownerPrincipal: 'uid:different-principal',
+    }, null, 2)}\n`, { mode: 0o600 });
+    await assert.rejects(
+      readCoordinatorEndpoint(root, { runtimeBaseDir: runtimeAlias }),
+      (error) => error?.code === 'endpoint_identity_mismatch',
+    );
+    await writeFile(running.lockPath, ownerSource, { mode: 0o600 });
+
+    for (const target of [running.infoPath]) {
+      const descriptor = JSON.parse(await readFile(target, 'utf8'));
+      const expiredAt = new Date(Date.now() - 1_000).toISOString();
+      await writeFile(target, `${JSON.stringify({
+        ...descriptor,
+        expiresAt: expiredAt,
+        endpointIdentity: {
+          ...descriptor.endpointIdentity,
+          expiresAt: expiredAt,
+        },
+      }, null, 2)}\n`, { mode: 0o600 });
+    }
+    for (const target of [running.credentialPath]) {
+      const descriptor = JSON.parse(await readFile(target, 'utf8'));
+      const expiredAt = new Date(Date.now() - 1_000).toISOString();
+      await writeFile(target, `${JSON.stringify({
+        ...descriptor,
+        expiresAt: expiredAt,
+        endpointIdentity: {
+          ...descriptor.endpointIdentity,
+          expiresAt: expiredAt,
+        },
+      }, null, 2)}\n`, { mode: 0o600 });
+    }
+    await assert.rejects(
+      readCoordinatorEndpoint(root, { runtimeBaseDir: runtimeAlias }),
+      (error) => error?.code === 'endpoint_expired',
+    );
+    assert.doesNotThrow(() => process.kill(running.ownerPid, 0));
+    await assert.rejects(
+      startCoordinator({
+        controlRoot: root,
+        runtimeBaseDir: runtimeAlias,
+        endpointTtlMs: 10_000,
+        writerInventory: async () => [],
+      }),
+      (error) => error?.code === 'coordinator_owned',
+    );
+
+    const firstGeneration = running.generation;
+    const firstToken = running.token;
+    await running.close('test-restart');
+    if (previousLedgerEnvironment === undefined) {
+      assert.equal(process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR, undefined);
+    } else {
+      assert.equal(
+        process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR,
+        previousLedgerEnvironment,
+      );
+    }
+    running = null;
+    running = await startCoordinator({
+      controlRoot: root,
+      runtimeBaseDir: runtimeBase,
+      endpointTtlMs: 10_000,
+      writerInventory: async () => [],
+    });
+    assert.equal(running.socketPath, byReal.socketPath);
+    assert.notEqual(running.generation, firstGeneration);
+    assert.notEqual(running.token, firstToken);
+
+    broker = await createPermissionBroker({
+      identity: {
+        serverName: 'relay_permission',
+        toolName: 'decide',
+        runId: 'endpoint-run',
+        nodeId: 'endpoint-node',
+        sessionId: 'endpoint-session',
+        turnId: 'endpoint-turn',
+        allowedTools: ['Read'],
+      },
+      token: 'synthetic-permission-token',
+      endpointRoot: root,
+      endpointTtlMs: 50,
+      connectionTimeoutMs: 1_000,
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    assert.equal(
+      broker.endpointIdentity.ownerPrincipal,
+      `uid:${process.getuid()}`,
+    );
+    assert.equal(broker.endpointIdentity.localOnly, true);
+    assert.equal(broker.endpointIdentity.transport, 'unix-socket');
+    assert.match(broker.endpointIdentity.rootId, /^[a-f0-9]{24}$/);
+    assert.ok(Buffer.byteLength(broker.socketPath) <= 100);
+    await sleep(80);
+    const expired = await callPermissionBroker({
+      socketPath: broker.socketPath,
+      payload: {
+        protocolVersion: 1,
+        token: 'synthetic-permission-token',
+        serverName: 'relay_permission',
+        mcpToolName: 'decide',
+        runId: 'endpoint-run',
+        nodeId: 'endpoint-node',
+        sessionId: 'endpoint-session',
+        turnId: 'endpoint-turn',
+        requestedToolName: 'Read',
+        input: {},
+        actionDigest: collabConstraintsDigest({ tool_name: 'Read', input: {} }),
+      },
+    });
+    assert.equal(expired.error?.code, 'endpoint_expired');
+    await broker.close();
+    broker = null;
+
+    legacyRoot = await makeRoot('relay legacy endpoint 中文 ');
+    const legacyRootIdentity = await realpath(legacyRoot);
+    const legacyRuntime = path.join(
+      path.parse(os.tmpdir()).root,
+      'tmp',
+      `relay-collab-coordinator-${process.getuid()}`,
+      endpointRootId(legacyRootIdentity).slice(0, 12),
+    );
+    await mkdir(legacyRuntime, { recursive: true, mode: 0o700 });
+    await chmod(legacyRuntime, 0o700);
+    const legacySocket = path.join(legacyRuntime, 'c.sock');
+    const legacyToken = 'a'.repeat(64);
+    legacyOwnerProcess = spawn(process.execPath, [
+      '-e',
+      'setInterval(() => {}, 1000);',
+    ], { stdio: 'ignore' });
+    const rawStart = (await execFile('/bin/ps', [
+      '-o',
+      'lstart=',
+      '-p',
+      String(legacyOwnerProcess.pid),
+    ])).stdout.trim();
+    await writeFile(path.join(legacyRuntime, 'cred.json'), `${JSON.stringify({
+      version: 1,
+      controlRoot: legacyRootIdentity,
+      ownerStartToken: rawStart,
+      ownerUid: process.getuid(),
+      generation: 'legacy-generation',
+      token: legacyToken,
+    })}\n`, { mode: 0o600 });
+    await writeFile(path.join(legacyRuntime, 'endpoint'), `${JSON.stringify({
+      version: 1,
+      protocol: 'relay-collab-coordinator',
+      controlRoot: legacyRootIdentity,
+      ownerPid: legacyOwnerProcess.pid,
+      ownerStartToken: rawStart,
+      ownerUid: process.getuid(),
+      generation: 'legacy-generation',
+      socketPath: legacySocket,
+      startedAt: new Date().toISOString(),
+    })}\n`, { mode: 0o600 });
+    await writeFile(path.join(legacyRuntime, 'owner'), `${JSON.stringify({
+      version: 1,
+      protocol: 'relay-collab-coordinator',
+      controlRoot: legacyRootIdentity,
+      ownerPid: legacyOwnerProcess.pid,
+      ownerStartToken: rawStart,
+      ownerUid: process.getuid(),
+      generation: 'legacy-generation',
+      startedAt: new Date().toISOString(),
+    })}\n`, { mode: 0o600 });
+    legacyServer = net.createServer((socket) => socket.end('{"ok":true}\n'));
+    await new Promise((resolve, reject) => {
+      legacyServer.once('error', reject);
+      legacyServer.listen(legacySocket, () => {
+        legacyServer.off('error', reject);
+        resolve();
+      });
+    });
+    await chmod(legacySocket, 0o600);
+    const legacyEndpoint = await readCoordinatorEndpoint(legacyRoot);
+    assert.equal(legacyEndpoint.generation, 'legacy-generation');
+    assert.equal(legacyEndpoint.token, legacyToken);
+    await assert.rejects(
+      startCoordinator({
+        controlRoot: legacyRoot,
+        writerInventory: async () => [],
+      }),
+      (error) => error?.code === 'coordinator_owned'
+        && error?.ownerPid === legacyOwnerProcess.pid,
+    );
+    await new Promise((resolve) => legacyServer.close(() => resolve()));
+    legacyServer = null;
+    await rm(legacyRuntime, { recursive: true, force: true });
+  } finally {
+    if (legacyServer?.listening) {
+      await new Promise((resolve) => legacyServer.close(() => resolve()));
+    }
+    if (legacyOwnerProcess && legacyOwnerProcess.exitCode == null) {
+      legacyOwnerProcess.kill('SIGTERM');
+      await new Promise((resolve) => legacyOwnerProcess.once('exit', resolve));
+    }
+    await broker?.close().catch(() => {});
+    await running?.close('test-cleanup').catch(() => {});
+    await rm(runtimeAlias, { force: true });
+    await rm(runtimeBase, { recursive: true, force: true });
+    if (legacyRoot) await rm(legacyRoot, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('process_tree_ownership_survives_controller_restart', {
+  skip: process.platform === 'win32'
+    ? 'native Windows process-tree evidence is gated separately'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay process tree 中文 ');
+  const ledgerDir = await mkdtemp(path.join(os.tmpdir(), 'relay process ledger 中文 '));
+  let transportDir = null;
+  let socketPath = null;
+  const readyPath = path.join(root, 'tree.ready');
+  const leaderPidPath = path.join(root, 'leader.pid');
+  const unrelatedReady = path.join(root, 'unrelated.ready');
+  let unrelated = null;
+  let ownedLeaderPid = null;
+  let ownedLaunchGeneration = null;
+  let result = null;
+  try {
+    const { recoverOwnedProcessTrees } = await load(COORDINATOR_MODULE);
+    const { preparePrivateEndpoint } = await import(path.join(
+      ROOT,
+      'src',
+      'engines',
+      'collab',
+      'platform.mjs',
+    ));
+    assert.equal(typeof recoverOwnedProcessTrees, 'function');
+    const transportEndpoint = await preparePrivateEndpoint({
+      namespace: 'relay-process-tree-fixture',
+      rootSource: await realpath(root),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    transportDir = transportEndpoint.runtimeDir;
+    socketPath = transportEndpoint.socketPath;
+
+    const grandchildSource = [
+      "import net from 'node:net';",
+      "import { writeFileSync } from 'node:fs';",
+      'const server = net.createServer((socket) => socket.end("alive\\n"));',
+      'server.listen(process.argv[1], () => writeFileSync(process.argv[2], String(process.pid)));',
+      'setInterval(() => {}, 1000);',
+    ].join('\n');
+    const leaderSource = [
+      "import { spawn } from 'node:child_process';",
+      "import { writeFileSync } from 'node:fs';",
+      'writeFileSync(process.env.LEADER_PID_PATH, String(process.pid));',
+      'spawn(process.execPath, ["--input-type=module", "-e", process.env.GRANDCHILD_SOURCE, process.env.SOCKET_PATH, process.env.READY_PATH], {',
+      '  stdio: "ignore",',
+      '});',
+      'setInterval(() => {}, 1000);',
+    ].join('\n');
+    const controllerSource = [
+      'const { defaultCommandRunner } = await import(process.env.REGISTRY_MODULE);',
+      'void defaultCommandRunner({',
+      '  binary: process.execPath,',
+      '  args: ["--input-type=module", "-e", process.env.LEADER_SOURCE],',
+      '  cwd: process.env.REPO_ROOT,',
+      '  env: process.env,',
+      '  input: null,',
+      '  signal: null,',
+      '});',
+      'await new Promise((resolve) => setTimeout(resolve, 500));',
+      'process.stdout.write(JSON.stringify({ registered: true }));',
+      'process.exit(0);',
+    ].join('\n');
+    const controller = spawn(process.execPath, ['--input-type=module', '-e', controllerSource], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        LEADER_SOURCE: leaderSource,
+        GRANDCHILD_SOURCE: grandchildSource,
+        SOCKET_PATH: socketPath,
+        READY_PATH: readyPath,
+        LEADER_PID_PATH: leaderPidPath,
+        LEDGER_DIR: ledgerDir,
+        ROOT_IDENTITY: await realpath(root),
+        CONTROLLER_GENERATION: 'controller-generation-old',
+        RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR: ledgerDir,
+        RELAY_COLLAB_PROCESS_TREE_ROOT: await realpath(root),
+        RELAY_COLLAB_PROCESS_TREE_CONTROLLER_GENERATION: 'controller-generation-old',
+        REGISTRY_MODULE: path.join(
+          ROOT,
+          'src',
+          'engines',
+          'collab',
+          'adapters',
+          'registry.mjs',
+        ),
+        REPO_ROOT: ROOT,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let controllerStdout = '';
+    let controllerStderr = '';
+    controller.stdout.setEncoding('utf8');
+    controller.stderr.setEncoding('utf8');
+    controller.stdout.on('data', (chunk) => { controllerStdout += chunk; });
+    controller.stderr.on('data', (chunk) => { controllerStderr += chunk; });
+    const controllerExit = await new Promise((resolve, reject) => {
+      controller.on('error', reject);
+      controller.on('close', (code) => resolve(code));
+    });
+    assert.equal(controllerExit, 0, controllerStderr);
+    const controllerReceipt = JSON.parse(controllerStdout);
+    assert.equal(controllerReceipt.registered, true);
+    await waitForPath(leaderPidPath);
+    ownedLeaderPid = Number(await readFile(leaderPidPath, 'utf8'));
+    const ledgerRecords = await Promise.all(
+      (await readdir(ledgerDir))
+        .filter((name) => name.endsWith('.json'))
+        .map(async (name) => JSON.parse(await readFile(path.join(ledgerDir, name), 'utf8'))),
+    );
+    const ownedRecord = ledgerRecords.find((record) => record.leaderPid === ownedLeaderPid);
+    assert.ok(ownedRecord, 'defaultCommandRunner did not persist the provider process tree');
+    ownedLaunchGeneration = ownedRecord.launchGeneration;
+    await waitForPath(readyPath);
+    const surviving = await new Promise((resolve, reject) => {
+      const socket = net.createConnection(socketPath);
+      let response = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk) => { response += chunk; });
+      socket.on('error', reject);
+      socket.on('close', () => resolve(response.trim()));
+    });
+    assert.equal(surviving, 'alive');
+
+    unrelated = spawn(process.execPath, [
+      '--input-type=module',
+      '-e',
+      [
+        "import { writeFileSync } from 'node:fs';",
+        'writeFileSync(process.env.READY, String(process.pid));',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'),
+    ], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        READY: unrelatedReady,
+      },
+      stdio: 'ignore',
+    });
+    await waitForPath(unrelatedReady);
+    const unrelatedStartToken = await processStartToken(unrelated.pid);
+    await writeFile(path.join(ledgerDir, 'reused.json'), `${JSON.stringify({
+      version: 1,
+      protocol: 'relay-process-tree-v1',
+      rootIdentity: await realpath(root),
+      controllerGeneration: 'controller-generation-old',
+      launchGeneration: 'tree-generation-reused',
+      leaderPid: unrelated.pid,
+      leaderStartToken: 'relay-process-start-v1:darwin:reused-pid',
+      processGroupId: unrelated.pid,
+      platform: process.platform,
+      transport: 'synthetic',
+    })}\n`, { mode: 0o600 });
+    await writeFile(path.join(ledgerDir, 'dead.json'), `${JSON.stringify({
+      version: 1,
+      protocol: 'relay-process-tree-v1',
+      rootIdentity: await realpath(root),
+      controllerGeneration: 'controller-generation-old',
+      launchGeneration: 'tree-generation-dead',
+      leaderPid: 2_147_483_646,
+      leaderStartToken: 'relay-process-start-v1:darwin:already-dead',
+      processGroupId: 2_147_483_646,
+      platform: process.platform,
+      transport: 'synthetic',
+    })}\n`, { mode: 0o600 });
+    await writeFile(path.join(ledgerDir, 'unknown.json'), `${JSON.stringify({
+      version: 1,
+      protocol: 'relay-process-tree-v1',
+      rootIdentity: await realpath(root),
+      controllerGeneration: 'controller-generation-old',
+      launchGeneration: 'tree-generation-unknown',
+      leaderPid: unrelated.pid,
+      leaderStartToken: null,
+      processGroupId: unrelated.pid,
+      platform: process.platform,
+      transport: 'synthetic',
+    })}\n`, { mode: 0o600 });
+
+    result = await recoverOwnedProcessTrees({
+      ledgerDir,
+      rootIdentity: await realpath(root),
+      controllerGeneration: 'controller-generation-new',
+      terminationGraceMs: 100,
+    });
+    assert.equal(result.reclaimed.includes(ownedLaunchGeneration), true);
+    assert.equal(
+      result.results.find((item) => item.launchGeneration === 'tree-generation-reused')?.state,
+      'reused',
+    );
+    assert.equal(
+      result.results.find((item) => item.launchGeneration === 'tree-generation-dead')?.state,
+      'dead',
+    );
+    assert.equal(
+      result.results.find((item) => item.launchGeneration === 'tree-generation-unknown')?.state,
+      'unconfirmable',
+    );
+    assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
+    assert.equal(
+      await new Promise((resolve) => {
+        const socket = net.createConnection(socketPath);
+        socket.on('connect', () => {
+          socket.destroy();
+          resolve(true);
+        });
+        socket.on('error', (error) => resolve(error?.code !== 'ECONNREFUSED'));
+      }),
+      false,
+    );
+    assert.ok(ownedLeaderPid > 0);
+    assert.match(unrelatedStartToken, /^relay-process-start-v1:/);
+  } finally {
+    if (unrelated && unrelated.exitCode == null) unrelated.kill('SIGKILL');
+    if (ownedLeaderPid) {
+      try { process.kill(-ownedLeaderPid, 'SIGKILL'); } catch { /* already reclaimed */ }
+    }
+    if (socketPath) await rm(socketPath, { force: true });
+    await rm(readyPath, { force: true });
+    await rm(leaderPidPath, { force: true });
+    await rm(unrelatedReady, { force: true });
+    await rm(ledgerDir, { recursive: true, force: true });
+    if (transportDir) await rm(transportDir, { recursive: true, force: true });
     await rm(root, { recursive: true, force: true });
   }
 });

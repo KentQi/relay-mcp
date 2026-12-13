@@ -1,0 +1,669 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  unlink,
+} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+
+export const PRIVATE_ENDPOINT_IDENTITY_VERSION = 1;
+export const PRIVATE_ENDPOINT_PROTOCOL = 'relay-private-ipc-v1';
+export const PRIVATE_DIR_MODE = 0o700;
+export const PRIVATE_FILE_MODE = 0o600;
+export const PRIVATE_ENDPOINT_MAX_PATH_BYTES = process.platform === 'darwin' ? 100 : 104;
+export const PROCESS_START_TOKEN_PREFIX = 'relay-process-start-v1:';
+export const PROCESS_START_TOKEN_VERSION = 1;
+export const PROCESS_TREE_LEDGER_VERSION = 1;
+export const PROCESS_TREE_PROTOCOL = 'relay-process-tree-v1';
+
+const sha256 = (value) => createHash('sha256').update(String(value), 'utf8').digest('hex');
+
+const platformFailure = (code, message, details = {}) => {
+  throw Object.assign(new Error(message), { code, ...details });
+};
+
+const safeUsername = () =>
+  os.userInfo().username || process.env.USER || process.env.USERNAME || 'unknown';
+
+export const currentPrincipal = () => {
+  if (typeof process.getuid === 'function') {
+    return Object.freeze({
+      id: `uid:${process.getuid()}`,
+      kind: 'posix-user',
+      uid: process.getuid(),
+      username: safeUsername(),
+    });
+  }
+  platformFailure(
+    'native_principal_unavailable',
+    'a native principal identity is required on this platform',
+  );
+};
+
+export const principalPathKey = (principalId) => sha256(principalId).slice(0, 8);
+
+export const endpointRootId = (rootSource) => sha256(rootSource).slice(0, 24);
+
+const endpointDirectoryKey = (rootId) => rootId.slice(0, 8);
+
+const generationKey = (generation) => {
+  const text = String(generation || '');
+  if (!text) platformFailure('invalid_endpoint_generation', 'endpoint generation is required');
+  return /^[a-zA-Z0-9-]{1,64}$/.test(text)
+    ? text.slice(0, 10)
+    : sha256(text).slice(0, 10);
+};
+
+const ensurePrivateDirectory = async (target, principal) => {
+  if (process.platform === 'win32') {
+    platformFailure(
+      'windows_native_security_unverified',
+      'native Windows private endpoints require measured SID, DACL, and handle-inheritance evidence',
+    );
+  }
+  await mkdir(target, { recursive: true, mode: PRIVATE_DIR_MODE });
+  await chmod(target, PRIVATE_DIR_MODE);
+  const info = await lstat(target);
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    platformFailure('private_directory_unsafe', `${target} must be a real directory`);
+  }
+  if (typeof principal.uid === 'number' && info.uid !== principal.uid) {
+    platformFailure('private_directory_unsafe', `${target} is owned by another principal`);
+  }
+  if ((info.mode & 0o777) !== PRIVATE_DIR_MODE) {
+    platformFailure('private_directory_unsafe', `${target} must have mode 0700`);
+  }
+  return info;
+};
+
+export const assertPrivateEndpointAddress = (target) => {
+  const address = path.resolve(String(target || ''));
+  if (Buffer.byteLength(address, 'utf8') > PRIVATE_ENDPOINT_MAX_PATH_BYTES) {
+    platformFailure(
+      'private_endpoint_path_too_long',
+      `private endpoint path is ${Buffer.byteLength(address, 'utf8')} bytes; `
+        + `the local backend supports at most ${PRIVATE_ENDPOINT_MAX_PATH_BYTES}`,
+    );
+  }
+  return address;
+};
+
+const endpointAddressForBase = ({
+  base,
+  principal,
+  rootId,
+  generation,
+  perGeneration,
+}) => path.join(
+  base,
+  `p-${principalPathKey(principal.id)}`,
+  endpointDirectoryKey(rootId),
+  ...(perGeneration ? [generationKey(generation)] : []),
+  's',
+);
+
+const platformTemporaryDirectory = () => {
+  const names = ['TMPDIR', 'TMP', 'TEMP'];
+  const previous = new Map(names.map((name) => [name, process.env[name]]));
+  try {
+    for (const name of names) delete process.env[name];
+    return os.tmpdir();
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+};
+
+const canonicalRuntimeBase = async ({
+  runtimeBaseDir,
+  namespace,
+  principal,
+  rootId,
+  generation,
+  perGeneration,
+}) => {
+  const requested = runtimeBaseDir
+    ? path.resolve(String(runtimeBaseDir))
+    : path.join(os.tmpdir(), namespace);
+  const candidates = [
+    requested,
+    path.join(os.tmpdir(), 'relay-ipc'),
+    path.join(platformTemporaryDirectory(), 'relay-ipc'),
+  ];
+  for (const candidate of candidates) {
+    await mkdir(candidate, { recursive: true, mode: PRIVATE_DIR_MODE });
+    const actual = await realpath(candidate);
+    const address = endpointAddressForBase({
+      base: actual,
+      principal,
+      rootId,
+      generation,
+      perGeneration,
+    });
+    if (Buffer.byteLength(address, 'utf8') <= PRIVATE_ENDPOINT_MAX_PATH_BYTES) {
+      return actual;
+    }
+  }
+  platformFailure(
+    'private_endpoint_path_too_long',
+    `no private endpoint base fits within ${PRIVATE_ENDPOINT_MAX_PATH_BYTES} bytes`,
+  );
+};
+
+export const createEndpointIdentity = ({
+  principal = currentPrincipal(),
+  rootSource,
+  ownerPid = process.pid,
+  ownerStartToken,
+  generation,
+  expiresAt,
+}) => {
+  const rootId = endpointRootId(rootSource);
+  const expiry = expiresAt instanceof Date ? expiresAt.toISOString() : String(expiresAt || '');
+  if (!Number.isFinite(Date.parse(expiry))) {
+    platformFailure('invalid_endpoint_expiry', 'endpoint expiry must be a valid ISO timestamp');
+  }
+  return Object.freeze({
+    version: PRIVATE_ENDPOINT_IDENTITY_VERSION,
+    protocol: PRIVATE_ENDPOINT_PROTOCOL,
+    ownerPrincipal: principal.id,
+    ownerPrincipalKind: principal.kind,
+    ownerPid,
+    ownerStartToken: String(ownerStartToken || ''),
+    rootId,
+    generation: String(generation || ''),
+    expiresAt: expiry,
+    localOnly: true,
+    transport: process.platform === 'win32' ? 'named-pipe' : 'unix-socket',
+  });
+};
+
+const IDENTITY_FIELDS = Object.freeze([
+  'version',
+  'protocol',
+  'ownerPrincipal',
+  'ownerPrincipalKind',
+  'ownerPid',
+  'ownerStartToken',
+  'rootId',
+  'generation',
+  'expiresAt',
+  'localOnly',
+  'transport',
+]);
+
+export const endpointIdentityMatches = (left, right) =>
+  Boolean(left && right)
+  && IDENTITY_FIELDS.every((field) => left[field] === right[field]);
+
+export const endpointIsExpired = (identity, now = Date.now()) => {
+  const expiresAt = Date.parse(String(identity?.expiresAt || ''));
+  return !Number.isFinite(expiresAt) || expiresAt <= now;
+};
+
+export const preparePrivateEndpoint = async ({
+  namespace,
+  rootSource,
+  generation = randomUUID(),
+  runtimeBaseDir = null,
+  perGeneration = true,
+  ownerStartToken = null,
+  expiresAt,
+  principal = currentPrincipal(),
+} = {}) => {
+  if (!namespace || !rootSource) {
+    platformFailure('invalid_private_endpoint', 'endpoint namespace and root source are required');
+  }
+  const endpointRoot = endpointRootId(rootSource);
+  const base = await canonicalRuntimeBase({
+    runtimeBaseDir,
+    namespace,
+    principal,
+    rootId: endpointRoot,
+    generation,
+    perGeneration,
+  });
+  const principalRoot = path.join(base, `p-${principalPathKey(principal.id)}`);
+  await ensurePrivateDirectory(principalRoot, principal);
+  const rootDirectory = path.join(principalRoot, endpointDirectoryKey(endpointRoot));
+  await ensurePrivateDirectory(rootDirectory, principal);
+  const runtimeDir = perGeneration
+    ? path.join(rootDirectory, generationKey(generation))
+    : rootDirectory;
+  await ensurePrivateDirectory(runtimeDir, principal);
+  const socketPath = assertPrivateEndpointAddress(path.join(runtimeDir, 's'));
+  const resolvedOwnerStartToken = ownerStartToken !== null
+    ? ownerStartToken || ''
+    : await readProcessStartToken(process.pid) || '';
+  const endpointIdentity = createEndpointIdentity({
+    principal,
+    rootSource,
+    ownerStartToken: resolvedOwnerStartToken,
+    generation,
+    expiresAt,
+  });
+  return Object.freeze({
+    endpointIdentity,
+    namespace,
+    principal,
+    principalRoot,
+    rootDirectory,
+    runtimeBaseDir: base,
+    runtimeDir,
+    socketPath,
+    transport: endpointIdentity.transport,
+  });
+};
+
+const processProbe = (pid, { processGroup = false } = {}) => {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return 'dead';
+  try {
+    process.kill(processGroup ? -pid : pid, 0);
+    return 'alive';
+  } catch (error) {
+    if (error?.code === 'ESRCH') return 'dead';
+    if (error?.code === 'EPERM') return 'alive';
+    return 'unknown';
+  }
+};
+
+const runCapture = async (command, args, { timeoutMs = 5_000 } = {}) =>
+  new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(command, args, {
+        windowsHide: true,
+        shell: false,
+        env: {
+          ...process.env,
+          LANG: 'C',
+          LC_ALL: 'C',
+          LC_TIME: 'C',
+          TZ: 'UTC',
+        },
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch (error) {
+      resolve({ state: 'unknown', output: '', error });
+      return;
+    }
+    let output = '';
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      finish({ state: 'unknown', output });
+    }, timeoutMs);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.once('error', (error) => finish({ state: 'unknown', output, error }));
+    child.once('close', (code) => finish({
+      state: code === 0 ? 'ok' : 'missing',
+      output,
+      exitCode: code,
+    }));
+  });
+
+const readLinuxProcessStartToken = async (pid) => {
+  try {
+    const [bootIdSource, statSource] = await Promise.all([
+      readFile('/proc/sys/kernel/random/boot_id', 'utf8'),
+      readFile(`/proc/${pid}/stat`, 'utf8'),
+    ]);
+    const bootId = bootIdSource.trim();
+    const closeParen = statSource.lastIndexOf(')');
+    if (!bootId || closeParen < 0) return undefined;
+    const fields = statSource.slice(closeParen + 1).trim().split(/\s+/);
+    const startTicks = fields[19];
+    if (!/^\d+$/.test(startTicks || '')) return undefined;
+    return `${PROCESS_START_TOKEN_PREFIX}linux:${bootId}:${startTicks}`;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    return undefined;
+  }
+};
+
+const readWindowsProcessStartToken = async (pid) => {
+  const root = process.env.SystemRoot;
+  if (!root || !path.isAbsolute(root)) return undefined;
+  const powershell = path.join(
+    root,
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+  const result = await runCapture(powershell, [
+    '-NoLogo',
+    '-NoProfile',
+    '-NonInteractive',
+    '-Command',
+    `try { $p = [System.Diagnostics.Process]::GetProcessById(${pid}); `
+      + '[Console]::WriteLine($p.StartTime.ToUniversalTime().Ticks) } '
+      + 'catch [System.ArgumentException] { exit 3 } catch { exit 2 }',
+  ]);
+  if (result.exitCode === 3) return null;
+  if (result.state !== 'ok') return undefined;
+  const ticks = result.output.trim();
+  return /^[1-9]\d{16,18}$/.test(ticks)
+    ? `${PROCESS_START_TOKEN_PREFIX}win32:${ticks}`
+    : undefined;
+};
+
+export const readProcessStartToken = async (pid) => {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  if (process.platform === 'linux') return readLinuxProcessStartToken(pid);
+  if (process.platform === 'win32') return readWindowsProcessStartToken(pid);
+  if (process.platform !== 'darwin') return undefined;
+  const result = await runCapture('/bin/ps', [
+    '-o',
+    'lstart=',
+    '-p',
+    String(pid),
+  ]);
+  if (result.state === 'missing') return null;
+  if (result.state !== 'ok') return undefined;
+  const token = result.output.trim();
+  return token ? `${PROCESS_START_TOKEN_PREFIX}darwin:${token}` : null;
+};
+
+let ownProcessStartTokenPromise = null;
+export const processStartTokenFor = (pid) => {
+  if (pid !== process.pid) return readProcessStartToken(pid);
+  ownProcessStartTokenPromise ??= readProcessStartToken(pid);
+  return ownProcessStartTokenPromise;
+};
+
+const writeJsonPrivate = async (target, value) => {
+  const directory = path.dirname(target);
+  await mkdir(directory, { recursive: true, mode: PRIVATE_DIR_MODE });
+  if (process.platform !== 'win32') {
+    await chmod(directory, PRIVATE_DIR_MODE);
+    const info = await lstat(directory);
+    if (
+      info.isSymbolicLink()
+      || !info.isDirectory()
+      || info.uid !== process.getuid?.()
+      || (info.mode & 0o777) !== PRIVATE_DIR_MODE
+    ) {
+      platformFailure('process_ledger_unsafe', 'process ledger must be a private owned directory');
+    }
+  }
+  const temporary = path.join(
+    directory,
+    `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
+  );
+  const handle = await open(temporary, 'wx', PRIVATE_FILE_MODE);
+  try {
+    await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  try {
+    await rename(temporary, target);
+    if (process.platform !== 'win32') await chmod(target, PRIVATE_FILE_MODE);
+  } finally {
+    await unlink(temporary).catch(() => {});
+  }
+};
+
+export const registerProcessTree = async (child, {
+  ledgerDir,
+  controllerPid = process.pid,
+  controllerGeneration,
+  launchGeneration = randomUUID(),
+  rootIdentity,
+  transport = 'stdio',
+} = {}) => {
+  if (!Number.isSafeInteger(child?.pid) || child.pid <= 0) {
+    platformFailure('invalid_process_tree', 'a spawned child with a positive pid is required');
+  }
+  if (!ledgerDir || !rootIdentity || !controllerGeneration || !launchGeneration) {
+    platformFailure(
+      'invalid_process_tree',
+      'process-tree registration requires ledgerDir, rootIdentity, and generations',
+    );
+  }
+  const [leaderStartToken, controllerStartToken] = await Promise.all([
+    readProcessStartToken(child.pid),
+    readProcessStartToken(controllerPid),
+  ]);
+  if (
+    process.platform !== 'win32'
+    && !leaderStartToken
+    && (child.exitCode !== null || child.signalCode !== null)
+  ) {
+    return Object.freeze({ record: null, recordPath: null });
+  }
+  if (process.platform !== 'win32' && !leaderStartToken) {
+    platformFailure(
+      'process_identity_unavailable',
+      `cannot establish start identity for child pid ${child.pid}`,
+    );
+  }
+  const record = Object.freeze({
+    version: PROCESS_TREE_LEDGER_VERSION,
+    protocol: PROCESS_TREE_PROTOCOL,
+    product: 'relay-mcp',
+    principal: currentPrincipal().id,
+    platform: process.platform,
+    rootIdentity: path.resolve(String(rootIdentity)),
+    controllerPid,
+    controllerStartToken: controllerStartToken || null,
+    controllerGeneration: String(controllerGeneration),
+    launchGeneration: String(launchGeneration),
+    leaderPid: child.pid,
+    leaderStartToken: leaderStartToken || null,
+    processGroupId: child.pid,
+    transport: String(transport),
+    createdAt: new Date().toISOString(),
+  });
+  const recordPath = path.join(ledgerDir, `${randomUUID()}.json`);
+  await writeJsonPrivate(recordPath, record);
+  return Object.freeze({ record, recordPath });
+};
+
+export const completeProcessTree = async (registeredTree) => {
+  if (!registeredTree?.recordPath) return { state: 'dead', reason: 'not_registered' };
+  const observed = await inspectProcessTree(registeredTree.record);
+  if (observed.state === 'dead' || observed.state === 'reused') {
+    await unlink(registeredTree.recordPath).catch(() => {});
+  }
+  return observed;
+};
+
+const windowsTreeProbe = async (record) => {
+  const token = await readWindowsProcessStartToken(record.leaderPid);
+  if (token === null) {
+    return record.exitObservedAt
+      ? { state: 'dead', reason: 'exit_observed' }
+      : { state: 'unconfirmable', reason: 'leader_missing_descendants_unknown' };
+  }
+  if (token === undefined) return { state: 'unconfirmable', reason: 'identity_probe_unavailable' };
+  if (!record.leaderStartToken) return { state: 'unconfirmable', reason: 'recorded_identity_missing' };
+  if (token !== record.leaderStartToken) return { state: 'reused', reason: 'start_identity_changed' };
+  return { state: 'alive', reason: 'start_identity_matches' };
+};
+
+export const inspectProcessTree = async (record) => {
+  if (
+    !record
+    || record.version !== PROCESS_TREE_LEDGER_VERSION
+    || record.protocol !== PROCESS_TREE_PROTOCOL
+  ) {
+    return { state: 'unconfirmable', reason: 'record_invalid' };
+  }
+  if (process.platform === 'win32') return windowsTreeProbe(record);
+  const leaderState = processProbe(record.leaderPid);
+  const currentStartToken = await readProcessStartToken(record.leaderPid);
+  if (leaderState === 'alive') {
+    if (!record.leaderStartToken || !currentStartToken) {
+      return { state: 'unconfirmable', reason: 'identity_unavailable' };
+    }
+    if (record.leaderStartToken !== currentStartToken) {
+      return { state: 'reused', reason: 'start_identity_changed' };
+    }
+    return { state: 'alive', reason: 'start_identity_matches' };
+  }
+  if (leaderState === 'unknown') {
+    return { state: 'unconfirmable', reason: 'leader_probe_unavailable' };
+  }
+  const groupState = processProbe(record.processGroupId, { processGroup: true });
+  if (groupState === 'alive') {
+    return { state: 'unconfirmable', reason: 'group_survived_leader' };
+  }
+  if (groupState === 'unknown') {
+    return { state: 'unconfirmable', reason: 'group_probe_unavailable' };
+  }
+  return { state: 'dead', reason: 'leader_and_group_missing' };
+};
+
+const waitForProcessTreeExit = async (record, timeoutMs) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const observed = await inspectProcessTree(record);
+    if (observed.state === 'dead' || observed.state === 'reused') return observed;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return inspectProcessTree(record);
+};
+
+const reclaimProcessTree = async (record, terminationGraceMs) => {
+  const observed = await inspectProcessTree(record);
+  if (observed.state !== 'alive') return observed;
+  if (process.platform === 'win32') {
+    const taskkill = path.join(process.env.SystemRoot || '', 'System32', 'taskkill.exe');
+    if (!path.isAbsolute(taskkill)) return { state: 'unconfirmable', reason: 'taskkill_unavailable' };
+    const killed = await runCapture(
+      taskkill,
+      ['/PID', String(record.leaderPid), '/T', '/F'],
+      { timeoutMs: Math.max(1_000, terminationGraceMs + 1_000) },
+    );
+    if (killed.state !== 'ok') {
+      return { state: 'unconfirmable', reason: 'native_tree_termination_failed' };
+    }
+    const stopped = await waitForProcessTreeExit(record, terminationGraceMs);
+    if (
+      stopped.state === 'unconfirmable'
+      && stopped.reason === 'leader_missing_descendants_unknown'
+    ) {
+      return { state: 'reclaimed', reason: 'native_taskkill_succeeded' };
+    }
+    return stopped.state === 'dead'
+      ? { state: 'reclaimed', reason: 'terminated' }
+      : stopped;
+  }
+  const reread = await inspectProcessTree(record);
+  if (reread.state !== 'alive') return reread;
+  try {
+    process.kill(-record.processGroupId, 'SIGTERM');
+  } catch (error) {
+    if (error?.code !== 'ESRCH') {
+      return { state: 'unconfirmable', reason: 'group_termination_failed' };
+    }
+  }
+  const stopped = await waitForProcessTreeExit(record, terminationGraceMs);
+  return stopped.state === 'dead'
+    ? { state: 'reclaimed', reason: 'terminated' }
+    : { state: 'unconfirmable', reason: 'group_survived_termination' };
+};
+
+export const recoverOwnedProcessTrees = async ({
+  ledgerDir,
+  rootIdentity,
+  controllerGeneration = null,
+  terminationGraceMs = 1_000,
+} = {}) => {
+  if (!ledgerDir || !rootIdentity) {
+    platformFailure(
+      'invalid_process_tree_recovery',
+      'process-tree recovery requires ledgerDir and rootIdentity',
+    );
+  }
+  const canonicalRoot = path.resolve(String(rootIdentity));
+  const entries = await readdir(ledgerDir, { withFileTypes: true }).catch((error) => {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  });
+  const results = [];
+  const reclaimed = [];
+  const preserved = [];
+  const boundedGrace = Number.isFinite(terminationGraceMs)
+    ? Math.max(25, Math.min(terminationGraceMs, 10_000))
+    : 1_000;
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const recordPath = path.join(ledgerDir, entry.name);
+    let record;
+    try {
+      record = JSON.parse(await readFile(recordPath, 'utf8'));
+    } catch {
+      results.push({
+        record: entry.name,
+        state: 'unconfirmable',
+        reason: 'record_unreadable',
+        launchGeneration: null,
+      });
+      preserved.push(entry.name);
+      continue;
+    }
+    if (
+      record.rootIdentity !== canonicalRoot
+      || controllerGeneration && record.controllerGeneration === controllerGeneration
+    ) {
+      continue;
+    }
+    if (record.principal && record.principal !== currentPrincipal().id) {
+      results.push({
+        record: entry.name,
+        state: 'unconfirmable',
+        reason: 'principal_mismatch',
+        controllerGeneration: record.controllerGeneration || null,
+        launchGeneration: record.launchGeneration || null,
+      });
+      preserved.push(entry.name);
+      continue;
+    }
+    const observed = await reclaimProcessTree(record, boundedGrace);
+    const result = {
+      record: entry.name,
+      controllerGeneration: record.controllerGeneration,
+      launchGeneration: record.launchGeneration,
+      leaderPid: record.leaderPid,
+      transport: record.transport,
+      state: observed.state,
+      reason: observed.reason,
+    };
+    results.push(result);
+    if (result.state === 'reclaimed') reclaimed.push(result.launchGeneration);
+    if (result.state === 'dead' || result.state === 'reused' || result.state === 'reclaimed') {
+      await unlink(recordPath).catch(() => {});
+    } else {
+      preserved.push(entry.name);
+    }
+  }
+  return {
+    checked: results.length,
+    controllerGeneration,
+    reclaimed,
+    preserved,
+    results,
+  };
+};
