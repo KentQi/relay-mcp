@@ -98,7 +98,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   const plan = JSON.parse(result.stdout);
   assert.equal(plan.caseInventory.contract, 'relay-collab-case-inventory-v1');
   assert.equal(plan.caseInventory.suiteCount, 15);
-  assert.equal(plan.caseInventory.caseCount, 516);
+  assert.equal(plan.caseInventory.caseCount, 517);
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P1 contract').cases,
     32,
@@ -109,12 +109,12 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   );
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P7 aggregator').cases,
-    32,
+    33,
   );
   assert.match(plan.caseInventory.manifestDigest, /^[a-f0-9]{64}$/);
   assert.equal(
     plan.caseInventory.capabilities['macos-sandbox'].positiveCases.length,
-    10,
+    12,
   );
   assert.deepEqual(
     plan.caseInventory.capabilities['posix-process-tree'].platforms,
@@ -157,6 +157,37 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   assert.ok(
     plan.caseInventory.capabilities['macos-sandbox'].negativeCases.length > 0,
   );
+});
+
+test('gate_live_codex_fence_cases_follow_macos_sandbox_platform_policy', () => {
+  const requiredCase = 'gate_live_codex_fence_cases_follow_macos_sandbox_platform_policy';
+  observedRequiredCases.add(requiredCase);
+  const inventory = gateEvidenceApi.loadCaseInventory({ root: ROOT });
+  const liveFenceCases = [
+    'codex_resume_uses_live_runtime_fence_without_injected_transport',
+    'codex_resume_rejects_a_live_fence_that_does_not_match_the_persisted_binding',
+  ];
+  const allowedSkipsFor = (platform, executableExists) => Object.values(
+    capabilityStatusesForPlatform(inventory, { platform, executableExists }),
+  ).filter((capability) => capability.status !== 'ready')
+    .flatMap((capability) => capability.positiveCases);
+
+  const linuxAllowedSkips = allowedSkipsFor('linux', () => false);
+  for (const caseId of liveFenceCases) {
+    assert.ok(
+      linuxAllowedSkips.includes(caseId),
+      `${caseId} must be allowed to skip when the macOS sandbox is unavailable`,
+    );
+  }
+
+  const macosAllowedSkips = allowedSkipsFor('darwin', () => true);
+  for (const caseId of liveFenceCases) {
+    assert.equal(
+      macosAllowedSkips.includes(caseId),
+      false,
+      `${caseId} must remain required when the macOS sandbox is ready`,
+    );
+  }
 });
 
 test('gate_distinguishes_capability_unavailable_reasons', () => {

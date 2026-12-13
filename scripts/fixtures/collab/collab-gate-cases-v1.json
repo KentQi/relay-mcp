@@ -386,6 +386,7 @@
       "cases": [
         "gate_plan_is_inert_and_lists_the_strict_required_suites",
         "gate_plan_binds_static_case_inventory_and_platform_policy",
+        "gate_live_codex_fence_cases_follow_macos_sandbox_platform_policy",
         "gate_distinguishes_capability_unavailable_reasons",
         "gate_provider_tripwire_uses_argv_and_observes_every_provider",
         "gate_windows_tripwire_requires_registered_case_execution",
@@ -626,7 +627,9 @@
         "candidate_tests_cannot_read_host_credentials",
         "candidate_tests_cannot_reach_network",
         "frozen_candidate_tests_cannot_modify_publish_roots",
-        "candidate_exact_whitelisted_npm_test_uses_staged_runtime"
+        "candidate_exact_whitelisted_npm_test_uses_staged_runtime",
+        "codex_resume_uses_live_runtime_fence_without_injected_transport",
+        "codex_resume_rejects_a_live_fence_that_does_not_match_the_persisted_binding"
       ],
       "negativeCases": [
         "p0_profile_limits_fail_closed_until_official_transport_is_verified",
