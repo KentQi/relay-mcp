@@ -178,6 +178,18 @@ const inputFor = (turnId, body = 'implement the assigned change') => ({
   inputRefs: [`ref-${turnId}`],
 });
 
+const permissionDecisionFor = (request, overrides = {}) => ({
+  decision: 'allow',
+  trustedChannel: true,
+  actor: { kind: 'user', authenticated: true, id: 'user-1' },
+  turnId: request.turnId,
+  approvalId: `approval-${request.officialRequestId}`,
+  actionDigest: request.actionDigest,
+  grantVersion: 1,
+  expiresAt: Date.now() + 60_000,
+  ...overrides,
+});
+
 const waitFor = async (predicate, timeoutMs = 1000) => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -1512,4 +1524,165 @@ test('permission_reply_is_bound_to_session_turn_request_and_exact_option', async
     }),
     (error) => error?.rpcCode === -32601,
   );
+});
+
+test('kimi_acp_disconnect_before_authorization_records_no_ack', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  let rejectPrompt;
+  const promptResult = new Promise((resolve, reject) => {
+    rejectPrompt = reject;
+  });
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-kimi-disconnect',
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/prompt': async (params, context) => {
+      context.dispatchRequest({
+        id: 'permission-kimi-disconnect',
+        method: 'session/request_permission',
+        params: {
+          sessionId: params.sessionId,
+          toolCall: {
+            toolCallId: 'tool-call-kimi-disconnect',
+            title: 'Run before disconnect',
+            kind: 'execute',
+            status: 'pending',
+            rawInput: { command: 'node --version', cwd },
+          },
+          options: [
+            { optionId: 'allow-kimi-disconnect', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny-kimi-disconnect', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      });
+      return promptResult;
+    },
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  await adapter.probe({});
+  const opened = await adapter.openSession(openContext(cwd));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+
+  const started = await adapter.startTurn(opened.session, inputFor('turn-kimi-disconnect'));
+  assert.equal(started.status, 'permission_required', JSON.stringify(started));
+  const request = started.turn.permissionRequests[0];
+  await harness.transport.close();
+  rejectPrompt(Object.assign(
+    new Error('Kimi ACP transport closed before authorization'),
+    { adapterCode: 'transport_closed' },
+  ));
+  await waitFor(() => opened.session.activeTurn === null);
+
+  const authorized = await adapter.respondPermission(
+    request,
+    permissionDecisionFor(request),
+  );
+  const ack = authorized.turn.events.find((event) => event.type === 'authorization_ack');
+  assert.equal(
+    ack,
+    undefined,
+    'a closed Kimi ACP transport must not produce an authorization ACK',
+  );
+});
+
+test('kimi_acp_records_ack_after_provider_accepts_allow_continuation', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  let resolveProviderAccepted;
+  let releaseAcceptance;
+  let permissionReply = null;
+  let resolvePrompt;
+  const providerAccepted = new Promise((resolve) => {
+    resolveProviderAccepted = resolve;
+  });
+  const acceptanceGate = new Promise((resolve) => {
+    releaseAcceptance = resolve;
+  });
+  const promptResult = new Promise((resolve) => {
+    resolvePrompt = resolve;
+  });
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-kimi-accepted-allow',
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/prompt': async (params, context) => {
+      context.dispatchRequest({
+        id: 'permission-kimi-accepted-allow',
+        method: 'session/request_permission',
+        params: {
+          sessionId: params.sessionId,
+          toolCall: {
+            toolCallId: 'tool-call-kimi-accepted-allow',
+            title: 'Run after allow',
+            kind: 'execute',
+            status: 'pending',
+            rawInput: { command: 'node --version', cwd },
+          },
+          options: [
+            { optionId: 'allow-kimi-accepted', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny-kimi-accepted', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      }).then(async (reply) => {
+        permissionReply = reply;
+        resolveProviderAccepted();
+        await acceptanceGate;
+        await context.dispatchNotification({
+          method: 'session/update',
+          params: {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'kimi-accepted-allow-result',
+              content: { type: 'text', text: 'allow continuation accepted' },
+            },
+          },
+        });
+        resolvePrompt({ stopReason: 'end_turn' });
+      });
+      return promptResult;
+    },
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  await adapter.probe({});
+  const opened = await adapter.openSession(openContext(cwd));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+
+  const started = await adapter.startTurn(opened.session, inputFor('turn-kimi-accepted-allow'));
+  assert.equal(started.status, 'permission_required', JSON.stringify(started));
+  const request = started.turn.permissionRequests[0];
+  const authorization = adapter.respondPermission(
+    request,
+    permissionDecisionFor(request),
+  );
+  await providerAccepted;
+  assert.deepEqual(permissionReply, {
+    outcome: 'selected',
+    optionId: 'allow-kimi-accepted',
+  });
+  const ackBeforeContinuation = started.turn.events.some(
+    (event) => event.type === 'authorization_ack',
+  );
+  releaseAcceptance();
+  const completed = await authorization;
+  assert.equal(completed.ok, true, JSON.stringify(completed));
+  assert.equal(completed.status, 'resumed');
+  assert.equal(completed.result.text, 'allow continuation accepted');
+  assert.equal(ackBeforeContinuation, false, 'ACK must follow provider acceptance');
+  const ack = completed.turn.events.find((event) => event.type === 'authorization_ack');
+  assert.ok(ack, JSON.stringify(completed.turn.events));
+  assert.equal(ack.data.decision, 'allow');
 });

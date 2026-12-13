@@ -1092,11 +1092,10 @@ export class CollabRuntime {
       return failure('capability_unavailable', 'capability_unavailable', 'adapter does not implement startTurn');
     }
     this.pruneExpiredPermissionBindings(input.runId);
-    const lockKey = [
-      input.runId || null,
-      input.participantId || session?.participantId || null,
-      this.sessionIdentityFor(session),
-    ].join('\0');
+    const sessionIdentity = this.sessionIdentityFor(session);
+    const lockKey = sessionIdentity === null
+      ? ['sessionless', input.runId || null, input.participantId || null].join('\0')
+      : `session\0${sessionIdentity}`;
     if (this.startTurnLocks.has(lockKey)) {
       return failure(
         'paused',
