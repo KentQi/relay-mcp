@@ -227,6 +227,183 @@ const CLAUDE_MODEL_USAGE = () => ({
 
 const CLAUDE_SAFE_INTEGER_OVERFLOW = Number.MAX_SAFE_INTEGER + 1;
 
+const CLAUDE_RESULT_DIRECT_INTEGER_FIELDS = [
+  'ttft_ms',
+  'ttft_stream_ms',
+  'time_to_request_ms',
+  'process_turn_index',
+  'time_to_request_cpu_ms',
+  'time_to_request_loop_lag_ms',
+  'time_to_request_major_faults',
+  'process_rss_mib_turn_start',
+  'process_anon_mib_turn_start',
+  'process_rss_mib_result',
+  'process_anon_mib_result',
+  'process_peak_rss_mib',
+  'process_cpu_ms_between_turns',
+  'process_wall_ms_between_turns',
+  'process_cpu_ms_turn',
+  'process_wall_ms_turn',
+  'shell_cpu_ms_turn',
+  'shell_cpu_ms_since_last_result',
+  'shell_wall_ms_since_last_result',
+  'process_cpu_ms_streaming',
+  'process_wall_ms_streaming',
+  'main_stream_count',
+  'main_stream_event_count',
+  'main_stream_chunk_count',
+  'tool_pool_build_count',
+  'tool_pool_build_lapsed_count',
+  'tool_pool_moved_at_lapse_count',
+  'tool_pool_limit_ms',
+  'first_request_input_tokens',
+  'first_request_cache_read_input_tokens',
+  'first_content_frame_ms',
+  'first_stream_post_ms',
+  'first_stream_post_ack_ms',
+  'first_stream_post_queue_wait_ms',
+  'turn_start_control_requests_ms',
+  'first_text_post_ms',
+  'first_text_post_queue_wait_ms',
+  'text_post_count',
+  'text_post_gap_over_500ms_count',
+  'text_post_flush_timer_max_late_ms',
+  'time_to_request_from_spawn_ms',
+  'process_start_tuning',
+  'process_start_purge_delay_ms',
+  'api_error_status',
+  'safety_stops',
+  'queued_turn_count',
+  'result_index',
+];
+
+const claudeSchemaIntegerDetails = () => ({
+  time_to_request_phases_ms: { other: 0 },
+  handoff_intake_phases_ms: { before_read: 0 },
+  process_turn_states: {
+    main_stream: { cpu_ms: 0, wall_ms: 0, entries: 0 },
+    side_stream: { cpu_ms: 0, wall_ms: 0, entries: 0 },
+    tool: { cpu_ms: 0, wall_ms: 0, entries: 0 },
+    agent_tool: { cpu_ms: 0, wall_ms: 0, entries: 0 },
+    first_event_wait: { cpu_ms: 0, wall_ms: 0, entries: 0 },
+    before_first_request: { cpu_ms: 0, wall_ms: 0, entries: 0 },
+    between_requests: { cpu_ms: 0, wall_ms: 0, entries: 0 },
+    after_last_request: { cpu_ms: 0, wall_ms: 0, entries: 0 },
+  },
+  process_turn_threads: { main: { fixture: 0 } },
+  input_attachments_detail: {
+    slowest_producer: 'fixture',
+    slowest_producer_ms: 0,
+    cpu_ms: 0,
+    major_faults: 0,
+    changed_files_reread: 0,
+    touch_compare: {
+      same: 0,
+      differs: 0,
+      partial_view: 0,
+      already_compared: 0,
+      link_on_path: 0,
+      leaf_link: 0,
+      nlink: 0,
+      not_regular: 0,
+      oversize: 0,
+      enoent: 0,
+      other: 0,
+    },
+    setup_ms: 0,
+    prompt_producers_ms: 0,
+    ambient_start_ms: 0,
+    ambient_wait_ms: 0,
+    render_ms: 0,
+    producers: 0,
+    token_counts: 0,
+    token_count_ms: 0,
+    changed_files_read_ms: 0,
+    differs_files: {
+      size_under_25_kb: 0,
+      size_25_to_50_kb: 0,
+      size_50_to_256_kb: 0,
+      size_over_256_kb: 0,
+      hash_only: 0,
+    },
+  },
+  resume_store_confirm_detail: {
+    write_ms: 0,
+    ahead_ms: 0,
+    post_ms: 0,
+    other_ms: 0,
+    posts: 0,
+    failed_posts: 0,
+    rows_ahead: 0,
+    rows: 0,
+  },
+  tool_schema_build_detail: {
+    betas_ms: 0,
+    waits_ms: 0,
+    placement_ms: 0,
+    render_ms: 0,
+    after_ms: 0,
+    other_ms: 0,
+    tools: 0,
+    new_schemas: 0,
+  },
+  message_normalization_detail: {
+    before_ms: 0,
+    normalize_ms: 0,
+    images_ms: 0,
+    post_process_ms: 0,
+    after_ms: 0,
+    other_ms: 0,
+    messages: 0,
+    wire_messages: 0,
+  },
+  request_build_detail: {
+    records_ms: 0,
+    system_ms: 0,
+    headers_ms: 0,
+    cache_break_record_ms: 0,
+    plans_ms: 0,
+    retry_setup_ms: 0,
+    sent_build_ms: 0,
+    record_attempt_ms: 0,
+    other_ms: 0,
+    sent_build_safety_context_ms: 0,
+    sent_build_cache_breakpoints_ms: 0,
+    sent_build_surrogate_scan_ms: 0,
+  },
+  frame_intake_phases_ms: { before_read: 0 },
+  turn_start_phases_ms: { before_read: 0 },
+  process_garbage_collections: {
+    to_first_message: {
+      eden: 0,
+      full: 0,
+      wall_ms: 0,
+      heap_after_mib: 0,
+    },
+    to_first_result: {
+      eden: 0,
+      full: 0,
+      wall_ms: 0,
+      heap_after_mib: 0,
+    },
+  },
+  model_usage_since_last_result: CLAUDE_MODEL_USAGE(),
+  subagent_stats: {
+    spawned: 0,
+    requested: { background: 0, foreground: 0, unset: 0 },
+    started_in_background: 0,
+    by_type: { fixture: 0 },
+    max_depth: 0,
+    spawned_by_subagents: 0,
+    completed: 0,
+    failed: 0,
+    killed: { parent: 0, user: 0, system: 0 },
+    refused: { depth_limit: 0, concurrency_limit: 0, budget: 0 },
+  },
+  safety_stops: 0,
+  queued_turn_count: 0,
+});
+
 const claudeBaseResult = ({
   subtype,
   isError,
@@ -1025,6 +1202,142 @@ test('claude_unsafe_integer_fields_make_result_malformed_without_revocation', as
         event.num_turns = CLAUDE_SAFE_INTEGER_OVERFLOW;
       },
     },
+    ...CLAUDE_RESULT_DIRECT_INTEGER_FIELDS.map((field) => ({
+      name: `result-field-${field}`,
+      mutate(event) {
+        event[field] = CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    })),
+    {
+      name: 'time-to-request-phase-record',
+      mutate(event) {
+        event.time_to_request_phases_ms.other =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'handoff-intake-phase-record',
+      mutate(event) {
+        event.handoff_intake_phases_ms.before_read =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'process-turn-state-cpu',
+      mutate(event) {
+        event.process_turn_states.main_stream.cpu_ms =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'process-turn-state-wall',
+      mutate(event) {
+        event.process_turn_states.main_stream.wall_ms =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'process-turn-state-entries',
+      mutate(event) {
+        event.process_turn_states.main_stream.entries =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'process-turn-threads',
+      mutate(event) {
+        event.process_turn_threads.main.fixture =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'input-attachments-detail',
+      mutate(event) {
+        event.input_attachments_detail.touch_compare.same =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'resume-store-confirm-detail',
+      mutate(event) {
+        event.resume_store_confirm_detail.rows =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'tool-schema-build-detail',
+      mutate(event) {
+        event.tool_schema_build_detail.new_schemas =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'message-normalization-detail',
+      mutate(event) {
+        event.message_normalization_detail.wire_messages =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'request-build-detail',
+      mutate(event) {
+        event.request_build_detail.sent_build_surrogate_scan_ms =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'frame-intake-phase-record',
+      mutate(event) {
+        event.frame_intake_phases_ms.before_read =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'turn-start-phase-record',
+      mutate(event) {
+        event.turn_start_phases_ms.before_read =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'process-garbage-collection',
+      mutate(event) {
+        event.process_garbage_collections.to_first_result.heap_after_mib =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'model-usage-since-last-result',
+      mutate(event) {
+        event.model_usage_since_last_result['fixture-model'].inputTokens =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'subagent-stats',
+      mutate(event) {
+        event.subagent_stats.spawned = CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'subagent-stats-nested',
+      mutate(event) {
+        event.subagent_stats.refused.depth_limit =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'negative-safety-stops',
+      mutate(event) {
+        event.safety_stops = -1;
+      },
+    },
+    {
+      name: 'negative-result-index',
+      mutate(event) {
+        event.result_index = -1;
+      },
+    },
     ...[
       'input_tokens',
       'output_tokens',
@@ -1111,6 +1424,7 @@ test('claude_unsafe_integer_fields_make_result_malformed_without_revocation', as
 
   for (const entry of cases) {
     const event = claudeSuccessResult({
+      ...claudeSchemaIntegerDetails(),
       isError: true,
       api_error_code: 'authentication_error',
     });
@@ -1144,6 +1458,67 @@ test('claude_unsafe_integer_fields_make_result_malformed_without_revocation', as
       entry.name,
     );
   }
+});
+
+test('claude_failure_subtype_is_terminal_when_is_error_is_false', async () => {
+  const adapter = createClaudeAdapter({
+    binary: '/fixture/claude',
+    profile: profile({ models: ['fixture-model'] }),
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
+        claudeFailureResult({
+          isError: false,
+          errors: ['fixture terminal failure'],
+        }),
+      ]),
+      stderr: '',
+    }),
+  });
+  const { session } = await openFixtureSession(adapter, CLAUDE_SESSION_ID);
+  const failed = await adapter.startTurn(
+    session,
+    inputFor('turn-claude-failure-subtype-is-error-false'),
+  );
+
+  assert.equal(failed.ok, false);
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.code, 'official_result_error');
+  assert.equal(adapter.getCapability().verified, true);
+  assert.equal(adapter.getCapability().operations.includes('openSession'), true);
+});
+
+test('claude_runner_exit_unsafe_integer_malforms_the_result', async () => {
+  const adapter = createClaudeAdapter({
+    binary: '/fixture/claude',
+    profile: profile({ models: ['fixture-model'] }),
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
+        claudeFailureResult({
+          runner_exit: {
+            phase: 'run',
+            exit_code: CLAUDE_SAFE_INTEGER_OVERFLOW,
+          },
+        }),
+      ]),
+      stderr: '',
+    }),
+  });
+  const { session } = await openFixtureSession(adapter, CLAUDE_SESSION_ID);
+  const failed = await adapter.startTurn(
+    session,
+    inputFor('turn-claude-runner-exit-overflow'),
+  );
+
+  assert.equal(failed.ok, false);
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.code, 'missing_result');
+  assert.equal(adapter.getCapability().verified, true);
 });
 
 test('claude_current_success_ignores_later_noncurrent_results', async () => {

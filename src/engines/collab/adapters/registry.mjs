@@ -752,6 +752,8 @@ const CLAUDE_RESULT_API_ERROR_VALUES = new Set([
 const MACHINE_IDENTIFIER_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const isRecord = (value) =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
+const hasOwn = (value, key) =>
+  Object.prototype.hasOwnProperty.call(value, key);
 const isSafeInteger = Number.isSafeInteger;
 const isSafeNonNegativeInteger = (value) =>
   Number.isSafeInteger(value) && value >= 0;
@@ -761,6 +763,269 @@ const isNullableString = (value) =>
   value === null || typeof value === 'string';
 const isMachineIdentifier = (value) =>
   typeof value === 'string' && MACHINE_IDENTIFIER_RE.test(value);
+
+const CLAUDE_RESULT_INTEGER_FIELDS = new Set([
+  'ttft_ms',
+  'ttft_stream_ms',
+  'time_to_request_ms',
+  'process_turn_index',
+  'time_to_request_cpu_ms',
+  'time_to_request_loop_lag_ms',
+  'time_to_request_major_faults',
+  'process_rss_mib_turn_start',
+  'process_anon_mib_turn_start',
+  'process_rss_mib_result',
+  'process_anon_mib_result',
+  'process_peak_rss_mib',
+  'process_cpu_ms_between_turns',
+  'process_wall_ms_between_turns',
+  'process_cpu_ms_turn',
+  'process_wall_ms_turn',
+  'shell_cpu_ms_turn',
+  'shell_cpu_ms_since_last_result',
+  'shell_wall_ms_since_last_result',
+  'process_cpu_ms_streaming',
+  'process_wall_ms_streaming',
+  'main_stream_count',
+  'main_stream_event_count',
+  'main_stream_chunk_count',
+  'tool_pool_build_count',
+  'tool_pool_build_lapsed_count',
+  'tool_pool_moved_at_lapse_count',
+  'tool_pool_limit_ms',
+  'first_request_input_tokens',
+  'first_request_cache_read_input_tokens',
+  'first_content_frame_ms',
+  'first_stream_post_ms',
+  'first_stream_post_ack_ms',
+  'first_stream_post_queue_wait_ms',
+  'turn_start_control_requests_ms',
+  'first_text_post_ms',
+  'first_text_post_queue_wait_ms',
+  'text_post_count',
+  'text_post_gap_over_500ms_count',
+  'text_post_flush_timer_max_late_ms',
+  'time_to_request_from_spawn_ms',
+  'process_start_tuning',
+  'process_start_purge_delay_ms',
+  'api_error_status',
+  'safety_stops',
+  'queued_turn_count',
+  'result_index',
+]);
+
+const CLAUDE_PROCESS_TURN_STATE_FIELDS = new Set([
+  'main_stream',
+  'side_stream',
+  'tool',
+  'agent_tool',
+  'first_event_wait',
+  'before_first_request',
+  'between_requests',
+  'after_last_request',
+]);
+
+const CLAUDE_INPUT_ATTACHMENT_INTEGER_FIELDS = new Set([
+  'slowest_producer_ms',
+  'cpu_ms',
+  'major_faults',
+  'changed_files_reread',
+  'setup_ms',
+  'prompt_producers_ms',
+  'ambient_start_ms',
+  'ambient_wait_ms',
+  'render_ms',
+  'producers',
+  'token_counts',
+  'token_count_ms',
+  'changed_files_read_ms',
+]);
+
+const CLAUDE_TOUCH_COMPARE_INTEGER_FIELDS = new Set([
+  'same',
+  'differs',
+  'partial_view',
+  'already_compared',
+  'link_on_path',
+  'leaf_link',
+  'nlink',
+  'not_regular',
+  'oversize',
+  'enoent',
+  'other',
+]);
+
+const CLAUDE_DIFFERS_FILES_INTEGER_FIELDS = new Set([
+  'size_under_25_kb',
+  'size_25_to_50_kb',
+  'size_50_to_256_kb',
+  'size_over_256_kb',
+  'hash_only',
+]);
+
+const safeIntegerFields = (value, fields) =>
+  isRecord(value)
+  && [...fields].every(
+    (field) => value[field] === undefined || Number.isSafeInteger(value[field]),
+  );
+
+const requiredSafeIntegerFields = (value, fields) =>
+  isRecord(value)
+  && [...fields].every(
+    (field) => hasOwn(value, field) && Number.isSafeInteger(value[field]),
+  );
+
+const optionalSafeIntegerMap = (value) =>
+  value === undefined
+  || (
+    isRecord(value)
+    && Object.values(value).every(Number.isSafeInteger)
+  );
+
+const optionalNestedSafeIntegerMap = (value) =>
+  value === undefined
+  || (
+    isRecord(value)
+    && Object.values(value).every(optionalSafeIntegerMap)
+  );
+
+const canonicalClaudeProcessTurnStates = (value) => {
+  if (value === undefined) return true;
+  if (!isRecord(value)) return false;
+  return [...CLAUDE_PROCESS_TURN_STATE_FIELDS].every((field) =>
+    value[field] === undefined
+    || requiredSafeIntegerFields(
+      value[field],
+      ['cpu_ms', 'wall_ms', 'entries'],
+    ));
+};
+
+const canonicalClaudeInputAttachmentsDetail = (value) => {
+  if (value === undefined) return true;
+  if (!isRecord(value)) return false;
+  if (!safeIntegerFields(value, CLAUDE_INPUT_ATTACHMENT_INTEGER_FIELDS)) {
+    return false;
+  }
+  if (
+    value.touch_compare !== undefined
+    && !safeIntegerFields(value.touch_compare, CLAUDE_TOUCH_COMPARE_INTEGER_FIELDS)
+  ) {
+    return false;
+  }
+  if (
+    value.differs_files !== undefined
+    && !safeIntegerFields(value.differs_files, CLAUDE_DIFFERS_FILES_INTEGER_FIELDS)
+  ) {
+    return false;
+  }
+  return true;
+};
+
+const canonicalClaudeTimingDetail = (value, requiredFields, optionalFields = []) => {
+  if (value === undefined) return true;
+  if (!requiredSafeIntegerFields(value, requiredFields)) return false;
+  return safeIntegerFields(value, optionalFields);
+};
+
+const canonicalClaudeGarbageCollections = (value) => {
+  if (value === undefined) return true;
+  if (!isRecord(value) || !hasOwn(value, 'to_first_result')) return false;
+  const fields = ['eden', 'full', 'wall_ms'];
+  const entry = (item) =>
+    requiredSafeIntegerFields(item, fields)
+    && safeIntegerFields(item, ['heap_after_mib']);
+  if (!entry(value.to_first_result)) return false;
+  return value.to_first_message === undefined || entry(value.to_first_message);
+};
+
+const canonicalClaudeSubagentStats = (value) => {
+  if (value === undefined) return true;
+  if (
+    !requiredSafeIntegerFields(
+      value,
+      [
+        'spawned',
+        'started_in_background',
+        'max_depth',
+        'spawned_by_subagents',
+        'completed',
+        'failed',
+      ],
+    )
+    || !requiredSafeIntegerFields(
+      value.requested,
+      ['background', 'foreground', 'unset'],
+    )
+    || !safeIntegerFields(value.by_type, Object.keys(value.by_type || {}))
+    || !requiredSafeIntegerFields(
+      value.killed,
+      ['parent', 'user', 'system'],
+    )
+    || !requiredSafeIntegerFields(
+      value.refused,
+      ['depth_limit', 'concurrency_limit', 'budget'],
+    )
+  ) {
+    return false;
+  }
+  return true;
+};
+
+const canonicalClaudeIntegerDetails = (raw) => {
+  for (const field of CLAUDE_RESULT_INTEGER_FIELDS) {
+    if (field === 'api_error_status' && raw[field] === null) continue;
+    if (raw[field] !== undefined && !Number.isSafeInteger(raw[field])) {
+      return false;
+    }
+  }
+  if (
+    !optionalSafeIntegerMap(raw.time_to_request_phases_ms)
+    || !optionalSafeIntegerMap(raw.handoff_intake_phases_ms)
+    || !optionalSafeIntegerMap(raw.frame_intake_phases_ms)
+    || !optionalSafeIntegerMap(raw.turn_start_phases_ms)
+    || !optionalNestedSafeIntegerMap(raw.process_turn_threads)
+    || !canonicalClaudeProcessTurnStates(raw.process_turn_states)
+    || !canonicalClaudeInputAttachmentsDetail(raw.input_attachments_detail)
+    || !canonicalClaudeTimingDetail(
+      raw.resume_store_confirm_detail,
+      ['write_ms', 'ahead_ms', 'post_ms', 'other_ms', 'posts', 'failed_posts', 'rows_ahead', 'rows'],
+    )
+    || !canonicalClaudeTimingDetail(
+      raw.tool_schema_build_detail,
+      ['betas_ms', 'waits_ms', 'placement_ms', 'render_ms', 'after_ms', 'other_ms'],
+      ['tools', 'new_schemas'],
+    )
+    || !canonicalClaudeTimingDetail(
+      raw.message_normalization_detail,
+      ['before_ms', 'normalize_ms', 'images_ms', 'post_process_ms', 'after_ms', 'other_ms'],
+      ['messages', 'wire_messages'],
+    )
+    || !canonicalClaudeTimingDetail(
+      raw.request_build_detail,
+      ['records_ms', 'system_ms', 'headers_ms', 'cache_break_record_ms', 'plans_ms', 'retry_setup_ms', 'sent_build_ms', 'record_attempt_ms', 'other_ms'],
+      ['sent_build_safety_context_ms', 'sent_build_cache_breakpoints_ms', 'sent_build_surrogate_scan_ms'],
+    )
+    || !canonicalClaudeGarbageCollections(raw.process_garbage_collections)
+    || !canonicalClaudeSubagentStats(raw.subagent_stats)
+    || (
+      raw.model_usage_since_last_result !== undefined
+      && !canonicalClaudeModelUsage(raw.model_usage_since_last_result)
+    )
+    || (
+      raw.runner_exit !== undefined
+      && (
+        !isRecord(raw.runner_exit)
+        || (
+          raw.runner_exit.exit_code !== undefined
+          && !isNullableSafeInteger(raw.runner_exit.exit_code)
+        )
+      )
+    )
+  ) {
+    return false;
+  }
+  return true;
+};
 
 const firstAllowlistedCapabilityCode = (...values) => {
   for (const value of values) {
@@ -916,6 +1181,7 @@ const canonicalClaudeResult = (raw, expectedSessionId) => {
     || !canonicalClaudeModelUsage(raw.modelUsage)
     || !Array.isArray(raw.permission_denials)
     || !raw.permission_denials.every(canonicalClaudePermissionDenial)
+    || !canonicalClaudeIntegerDetails(raw)
   ) {
     return null;
   }
@@ -925,8 +1191,7 @@ const canonicalClaudeResult = (raw, expectedSessionId) => {
   if (
     failure
     && (
-      raw.is_error !== true
-      || !Array.isArray(raw.errors)
+      !Array.isArray(raw.errors)
       || !raw.errors.every((value) => typeof value === 'string')
     )
   ) {
@@ -941,6 +1206,12 @@ const canonicalClaudeResult = (raw, expectedSessionId) => {
   if (
     raw.result_index !== undefined
     && !isSafeNonNegativeInteger(raw.result_index)
+  ) {
+    return null;
+  }
+  if (
+    raw.safety_stops !== undefined
+    && !isSafeNonNegativeInteger(raw.safety_stops)
   ) {
     return null;
   }
@@ -1001,7 +1272,7 @@ const canonicalClaudeResult = (raw, expectedSessionId) => {
         : undefined,
     apiErrorCode: success ? raw.api_error_code : undefined,
     apiErrorType: success ? raw.api_error_type : undefined,
-    isError: raw.is_error === true,
+    isError: failure || raw.is_error === true,
     originKind: raw.origin?.kind,
     parentToolUseId: raw.parent_tool_use_id ?? null,
     resultIndex:
