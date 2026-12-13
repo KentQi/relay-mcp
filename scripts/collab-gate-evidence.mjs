@@ -42,6 +42,8 @@ const sha256Value = (value) => createHash('sha256')
   .digest('hex');
 
 export const SOURCE_BINDING_CONTRACT = 'relay-collab-source-binding-v1';
+export const NODE_TEST_RUNNER_CONTRACT = 'relay-collab-node-test-runner-v1';
+export const NODE_TEST_RUNNER_RELATIVE_PATH = 'scripts/collab-gate-node-test-runner.mjs';
 const FULL_GIT_OBJECT_ID_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 export const isFullGitObjectId = (value) => (
   typeof value === 'string' && FULL_GIT_OBJECT_ID_RE.test(value)
@@ -173,6 +175,7 @@ export const capabilityStatusesForPlatform = (inventory, {
         : null;
     return [name, {
       status: platformSupported && executableSupported ? 'ready' : 'blocked',
+      strictBlocking: capability.strictBlocking === true,
       reasonCode,
       reason: !platformSupported
         ? `unsupported platform ${platform}`
@@ -184,6 +187,33 @@ export const capabilityStatusesForPlatform = (inventory, {
     }];
   }),
 );
+
+export const strictBlockingCapabilities = (statuses) => Object.entries(statuses || {})
+  .filter(([, status]) => status?.status !== 'ready' && status?.strictBlocking === true)
+  .map(([capability, status]) => ({
+    capability,
+    reasonCode: status.reasonCode || null,
+    cases: [...(status.positiveCases || [])],
+  }));
+
+export const offlineGateStatus = ({
+  strict = false,
+  strictReady = false,
+  strictBlocking = [],
+} = {}) => {
+  const blocked = strict && (
+    strictReady !== true
+    || !Array.isArray(strictBlocking)
+    || strictBlocking.length > 0
+  );
+  return {
+    mode: strict ? 'strict' : 'diagnostic',
+    status: blocked ? 'blocked' : 'passed',
+    strictReady: strictReady === true,
+    ok: !blocked,
+    exitCode: blocked ? 1 : 0,
+  };
+};
 
 const OFFLINE_ENVIRONMENT_ALLOWLIST = Object.freeze([
   'PATH',
@@ -351,7 +381,7 @@ export const createNodeTestEvidenceAccumulator = ({
   let diagnosticDurationMs = null;
   const evidence = {
     schemaVersion: 1,
-    contract: 'relay-collab-node-test-runner-v1',
+    contract: NODE_TEST_RUNNER_CONTRACT,
     suitePath,
     root: path.resolve(root),
     runtime: {
@@ -570,14 +600,29 @@ export const evaluateSuiteRun = ({
     );
   }
   if (
-    evidence.contract !== 'relay-collab-node-test-runner-v1'
+    evidence.contract !== NODE_TEST_RUNNER_CONTRACT
     || evidence.suitePath !== suitePath
     || !Array.isArray(evidence.cases)
     || !Array.isArray(evidence.enqueued)
+    || !Array.isArray(evidence.missingTerminal)
+    || !Array.isArray(evidence.duplicates)
   ) {
     return evidenceFailure(
       'structured_evidence_invalid',
       `${suitePath} produced invalid structured runner evidence`,
+      evidence,
+    );
+  }
+  const terminalStatuses = new Set(['passed', 'failed', 'skipped', 'todo']);
+  const nonterminal = evidence.cases.filter((item) => (
+    !terminalStatuses.has(item?.status)
+  ));
+  if (nonterminal.length > 0) {
+    return evidenceFailure(
+      'case_terminal_missing',
+      `${suitePath} has cases without terminal events: ${nonterminal
+        .map((item) => item.caseId || item.name)
+        .join(', ')}`,
       evidence,
     );
   }
