@@ -56,6 +56,7 @@ if (argv.includes('--help') || argv.includes('-h')) {
     '--real and --profiles are reserved for the gated P8 workflow.',
     '',
     'Environment:',
+    '  RELAY_COLLAB_GATE_TIMEOUT_MS   Offline job budget including cleanup (default 30 minutes).',
     '  RELAY_COLLAB_SUITE_TIMEOUT_MS  Per-suite timeout (default 30 minutes).',
     '  RELAY_COLLAB_REAL_TIMEOUT_MS   Real acceptance timeout (default 6 hours).',
   ].join('\n'));
@@ -948,6 +949,7 @@ const parseTimeout = (name, fallback) => {
   return Math.trunc(value);
 };
 
+const gateTimeoutMs = parseTimeout('RELAY_COLLAB_GATE_TIMEOUT_MS', 30 * 60_000);
 const suiteTimeoutMs = parseTimeout(
   'RELAY_COLLAB_SUITE_TIMEOUT_MS',
   DEFAULT_SUITE_TIMEOUT_MS,
@@ -1070,7 +1072,7 @@ for (const capability of Object.values(capabilityStatuses)) {
   }
 }
 
-const runNodeTest = async (label, relativePath, offlineEnvironment) => {
+const runNodeTest = async (label, relativePath, offlineEnvironment, timeoutMs) => {
   console.log(`\n== ${label}: ${relativePath} ==`);
   const startedAt = new Date().toISOString();
   const evidenceRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-suite-evidence-'));
@@ -1081,7 +1083,7 @@ const runNodeTest = async (label, relativePath, offlineEnvironment) => {
     process.execPath,
     [runnerPath, '--suite', relativePath, '--output', evidencePath],
     {
-      timeoutMs: suiteTimeoutMs,
+      timeoutMs,
       env: offlineEnvironment.env,
     },
   );
@@ -1325,6 +1327,15 @@ const writeOfflineEvidence = async (target, evidence) => {
 };
 
 const executeOfflineGate = async ({ strict = false } = {}) => {
+  const deadline = performance.now() + gateTimeoutMs;
+  const remaining = () => Math.floor(deadline - performance.now()
+    - PROCESS_CLEANUP_GRACE_MS - PROCESS_CLEANUP_DEADLINE_MS);
+  const expired = () => {
+    const message = 'gate_timeout: offline budget exhausted before cleanup';
+    console.error(message);
+    return { ok: false, exitCode: 1, message };
+  };
+  if (remaining() <= 0) return expired();
   const requestedGateNonce = String(process.env.RELAY_COLLAB_OFFLINE_NONCE || '').trim();
   if (requestedGateNonce && !/^[a-f0-9]{32,128}$/i.test(requestedGateNonce)) {
     return {
@@ -1348,7 +1359,9 @@ const executeOfflineGate = async ({ strict = false } = {}) => {
   try {
     const canaries = observeOfflineCanaries(offlineEnvironment);
     for (const [label, suite] of requiredSuites) {
-      const result = await runNodeTest(label, suite, offlineEnvironment);
+      const timeoutMs = Math.min(suiteTimeoutMs, remaining());
+      if (timeoutMs <= 0) return expired();
+      const result = await runNodeTest(label, suite, offlineEnvironment, timeoutMs);
       suiteResults.push(result);
       if (!result.ok) {
         console.error('\nCollaboration P1-P7 gate failed. Real acceptance was not started.');
@@ -1399,6 +1412,7 @@ const executeOfflineGate = async ({ strict = false } = {}) => {
       sourceStart,
       strict,
     });
+    if (performance.now() >= deadline) return expired();
     const requestedEvidencePath = process.env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
     if (requestedEvidencePath) {
       await writeOfflineEvidence(path.resolve(requestedEvidencePath), offlineEvidence);

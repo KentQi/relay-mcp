@@ -98,7 +98,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   const plan = JSON.parse(result.stdout);
   assert.equal(plan.caseInventory.contract, 'relay-collab-case-inventory-v1');
   assert.equal(plan.caseInventory.suiteCount, 15);
-  assert.equal(plan.caseInventory.caseCount, 501);
+  assert.equal(plan.caseInventory.caseCount, 502);
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P1 contract').cases,
     32,
@@ -109,7 +109,7 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   );
   assert.equal(
     plan.requiredSuites.find((suite) => suite.label === 'P7 aggregator').cases,
-    31,
+    32,
   );
   assert.match(plan.caseInventory.manifestDigest, /^[a-f0-9]{64}$/);
   assert.equal(
@@ -976,6 +976,16 @@ test('gate_rejects_missing_suite_and_duplicate_case', () => {
   assert.equal(summary.controls.missingSuite.code, 'suite_manifest_missing');
   assert.equal(summary.controls.duplicateCase.status, 'rejected');
   assert.equal(summary.controls.duplicateCase.code, 'duplicate_case');
+});
+
+test('gate_reserves_cleanup_time_before_starting_another_suite', () => {
+  const result = run([GATE], {
+    RELAY_COLLAB_GATE_TIMEOUT_MS: '1',
+    RELAY_COLLAB_SUITE_TIMEOUT_MS: '1',
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /gate_timeout/);
+  assert.doesNotMatch(result.stdout, /^== /m);
 });
 
 test('gate_fails_on_timeout_signal_or_missing_output', () => {

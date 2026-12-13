@@ -388,6 +388,7 @@
         "gate_self_test_rejects_missing_or_duplicate_suites_with_fixture_only_children",
         "gate_rejects_empty_or_skipped_required_case",
         "gate_rejects_missing_suite_and_duplicate_case",
+        "gate_reserves_cleanup_time_before_starting_another_suite",
         "gate_fails_on_timeout_signal_or_missing_output",
         "real_entry_refuses_mismatched_source_and_evidence",
         "offline_gate_accounts_for_external_launches",

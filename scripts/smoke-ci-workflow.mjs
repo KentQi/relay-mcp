@@ -217,7 +217,7 @@ test('CI exposes independent gate, protocol, and fence checks', () => {
   );
   assert.match(
     fence,
-    /- name: Full collaboration gate with native macOS fence\n        if: runner\.os == 'macOS'\n        env:\n          RELAY_COLLAB_SUITE_TIMEOUT_MS: '600000'\n        run: node scripts\/smoke-collab\.mjs/,
+    /- name: Full collaboration gate with native macOS fence\n        if: runner\.os == 'macOS'\n        env:\n          RELAY_COLLAB_GATE_TIMEOUT_MS: '900000'\n          RELAY_COLLAB_SUITE_TIMEOUT_MS: '600000'\n        run: node scripts\/smoke-collab\.mjs/,
   );
 });
 
