@@ -385,6 +385,25 @@ const runCapture = async (
     }, timeout);
   });
 
+export const readLinuxProcessStartToken = async (pid, { read = readFile } = {}) => {
+  try {
+    const [bootIdSource, statSource] = await Promise.all([
+      read('/proc/sys/kernel/random/boot_id', 'utf8'),
+      read(`/proc/${pid}/stat`, 'utf8'),
+    ]);
+    const bootId = bootIdSource.trim();
+    const closeParen = statSource.lastIndexOf(')');
+    if (!bootId || closeParen < 0) return undefined;
+    const fields = statSource.slice(closeParen + 1).trim().split(/\s+/);
+    const startTicks = fields[19];
+    if (!/^\d+$/.test(startTicks || '')) return undefined;
+    return `${PROCESS_START_TOKEN_PREFIX}linux:${bootId}:${startTicks}`;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    return undefined;
+  }
+};
+
 const boundedProbeOutput = (value) =>
   String(value || '').replace(/\s+/g, ' ').trim().slice(0, 2_048);
 

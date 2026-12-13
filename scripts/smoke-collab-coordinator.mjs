@@ -31,6 +31,7 @@ import {
   createCliAdapter,
   defaultCommandRunner,
 } from '../src/engines/collab/adapters/registry.mjs';
+import { readLinuxProcessStartToken } from '../src/engines/collab/platform.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const STORE_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs');
@@ -1039,6 +1040,67 @@ test('windows_process_start_probe_unavailability_preserves_tristate_and_diagnost
       await rm(systemRoot, { recursive: true, force: true });
     }
   }
+});
+
+test('linux_process_start_token_parses_boot_and_start_ticks_from_procfs', async () => {
+  const bootId = '11111111-2222-3333-4444-555555555555';
+  const statSource = (comm, startTicks) => (
+    `4242 (${comm}) S 1 4242 4242 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 2 0 ${startTicks} 0`
+  );
+  const procfsReader = (files) => async (target) => {
+    const content = files[target];
+    if (content === undefined) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    if (content instanceof Error) throw content;
+    return content;
+  };
+
+  const token = await readLinuxProcessStartToken(4242, {
+    read: procfsReader({
+      '/proc/sys/kernel/random/boot_id': `${bootId}\n`,
+      '/proc/4242/stat': statSource('node Worker) with ) parens', '987654'),
+    }),
+  });
+  assert.equal(token, `relay-process-start-v1:linux:${bootId}:987654`);
+
+  assert.equal(
+    await readLinuxProcessStartToken(4242, {
+      read: procfsReader({
+        '/proc/sys/kernel/random/boot_id': `${bootId}\n`,
+        '/proc/4242/stat': statSource('node', 'not-a-number'),
+      }),
+    }),
+    undefined,
+    'a malformed start time must be unavailable, not an empty identity',
+  );
+  assert.equal(
+    await readLinuxProcessStartToken(4242, {
+      read: procfsReader({
+        '/proc/sys/kernel/random/boot_id': `  \n`,
+        '/proc/4242/stat': statSource('node', '987654'),
+      }),
+    }),
+    undefined,
+    'a missing boot id must be unavailable',
+  );
+  assert.equal(
+    await readLinuxProcessStartToken(4242, {
+      read: procfsReader({
+        '/proc/sys/kernel/random/boot_id': `${bootId}\n`,
+      }),
+    }),
+    null,
+    'a process without a /proc entry is gone',
+  );
+  assert.equal(
+    await readLinuxProcessStartToken(4242, {
+      read: procfsReader({
+        '/proc/sys/kernel/random/boot_id': `${bootId}\n`,
+        '/proc/4242/stat': Object.assign(new Error('denied'), { code: 'EACCES' }),
+      }),
+    }),
+    undefined,
+    'an unreadable /proc entry is unavailable',
+  );
 });
 
 test('windows_process_tree_identity_probe_failure_is_unconfirmable', async () => {

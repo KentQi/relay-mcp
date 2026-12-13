@@ -117,6 +117,7 @@
         "process_tree_ownership_survives_controller_restart",
         "failed_process_tree_registration_is_not_reported_as_exited",
         "process_exit_observed_before_tree_registration_remains_exited",
+        "linux_process_start_token_parses_boot_and_start_ticks_from_procfs",
         "windows_process_start_probe_unavailability_preserves_tristate_and_diagnostic",
         "windows_process_tree_identity_probe_failure_is_unconfirmable",
         "store_process_start_probe_failure_is_collab_store_error",
