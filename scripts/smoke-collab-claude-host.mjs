@@ -1273,15 +1273,15 @@ test('claude_permission_broker_reports_disconnected_socket_as_unwritten', async 
   const writeEvidence = new Promise((resolve) => {
     resolveWriteEvidence = resolve;
   });
-  let writeObserver = null;
+  let writeObserverRegistered = false;
   const broker = await createPermissionBroker({
     identity,
     token: 'broker-write-token',
-    onPermission: async (_request, onResponseWrite) => {
-      writeObserver = (evidence) => {
+    onPermission: async (_request, observeResponseWrite) => {
+      observeResponseWrite?.((evidence) => {
         resolveWriteEvidence(evidence);
-        onResponseWrite?.(evidence);
-      };
+      });
+      writeObserverRegistered = typeof observeResponseWrite === 'function';
       return new Promise((resolve) => {
         releasePermission = resolve;
       });
@@ -1314,7 +1314,7 @@ test('claude_permission_broker_reports_disconnected_socket_as_unwritten', async 
   });
   response.catch(() => {});
   await waitFor(() => typeof releasePermission === 'function');
-  assert.equal(typeof writeObserver, 'function');
+  assert.equal(writeObserverRegistered, true);
   const socketClosed = new Promise((resolve) => socket.once('close', resolve));
   socket.destroy();
   await socketClosed;

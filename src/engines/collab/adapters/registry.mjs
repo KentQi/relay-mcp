@@ -131,6 +131,7 @@ export const defaultCommandRunner = async ({
   env,
   input,
   signal,
+  onStdoutLine = null,
   terminationGraceMs = 1000,
   registerTree = registerProcessTree,
 }) =>
@@ -143,6 +144,7 @@ export const defaultCommandRunner = async ({
       detached: process.platform !== 'win32',
     });
     let stdout = '';
+    let stdoutLineBuffer = '';
     let stderr = '';
     let aborted = false;
     let settled = false;
@@ -151,9 +153,36 @@ export const defaultCommandRunner = async ({
     let registeredTree = null;
     let registrationError = null;
     const sentSignals = [];
+    const emitStdoutLine = (line) => {
+      if (typeof onStdoutLine !== 'function') return;
+      const value = line.endsWith('\r') ? line.slice(0, -1) : line;
+      if (value.trim() === '') return;
+      try {
+        onStdoutLine(value);
+      } catch {
+        // The collector remains a bounded side channel to the result payload.
+      }
+    };
+    const consumeStdoutLines = (chunk) => {
+      stdoutLineBuffer += chunk;
+      let newline = stdoutLineBuffer.indexOf('\n');
+      while (newline >= 0) {
+        const line = stdoutLineBuffer.slice(0, newline);
+        stdoutLineBuffer = stdoutLineBuffer.slice(newline + 1);
+        emitStdoutLine(line);
+        newline = stdoutLineBuffer.indexOf('\n');
+      }
+    };
+    const flushStdoutLine = () => {
+      if (stdoutLineBuffer === '') return;
+      const line = stdoutLineBuffer;
+      stdoutLineBuffer = '';
+      emitStdoutLine(line);
+    };
 
     const finish = (value) => {
       if (settled) return;
+      flushStdoutLine();
       settled = true;
       if (killTimer) clearTimeout(killTimer);
       Promise.resolve(registration)
@@ -237,7 +266,9 @@ export const defaultCommandRunner = async ({
     };
 
     child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString('utf8');
+      const text = chunk.toString('utf8');
+      stdout += text;
+      consumeStdoutLines(text);
     });
     child.stderr.on('data', (chunk) => {
       stderr += chunk.toString('utf8');
