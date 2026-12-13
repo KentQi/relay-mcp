@@ -5796,6 +5796,102 @@ test('close_session_removes_live_participant_permission', async () => {
   }
 });
 
+test('close_session_failure_retains_open_handle_and_live_binding', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-reject-')));
+  try {
+    const { runtime, context } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-close-reject',
+    });
+    const adapter = {
+      adapterId: 'portable-fixture',
+      async openSession() {
+        return {
+          handle: 'close-reject-session',
+          adapterId: 'portable-fixture',
+          participantId: context.participantId,
+          cwd: context.cwd,
+          executionFence: context.executionFence,
+        };
+      },
+      async closeSession() {
+        const error = new Error('fixture close rejection');
+        error.code = 'fixture_close_rejected';
+        throw error;
+      },
+    };
+    const opened = await runtime.openSession(adapter, context);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const closed = await runtime.closeSession(adapter, opened.session, {
+      runId: context.runId,
+      participantId: context.participantId,
+    });
+    assert.equal(closed.ok, false, JSON.stringify(closed));
+    assert.equal(closed.code, 'fixture_close_rejected');
+    assert.notEqual(opened.session.closed, true);
+    assert.equal(
+      runtime.liveSessions.has(`${context.runId}\0${context.participantId}`),
+      true,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('close_session_timeout_retains_open_handle_and_live_binding', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-timeout-')));
+  let releaseClose;
+  const closeBlocked = new Promise((resolve) => {
+    releaseClose = resolve;
+  });
+  try {
+    const { runtime, context } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-close-timeout',
+    });
+    const adapter = {
+      adapterId: 'portable-fixture',
+      async openSession() {
+        return {
+          handle: 'close-timeout-session',
+          adapterId: 'portable-fixture',
+          participantId: context.participantId,
+          cwd: context.cwd,
+          executionFence: context.executionFence,
+        };
+      },
+      async closeSession() {
+        await closeBlocked;
+        return { ok: true, status: 'closed' };
+      },
+    };
+    const opened = await runtime.openSession(adapter, context);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const closing = runtime.closeSession(adapter, opened.session, {
+      runId: context.runId,
+      participantId: context.participantId,
+      timeoutMs: 25,
+    });
+    const order = await Promise.race([
+      closing.then(() => 'returned', () => 'returned'),
+      new Promise((resolve) => setTimeout(() => resolve('outer_timeout'), 500)),
+    ]);
+    releaseClose();
+    const closed = await closing;
+    assert.equal(order, 'returned');
+    assert.equal(closed.ok, false, JSON.stringify(closed));
+    assert.equal(closed.code, 'session_close_timeout');
+    assert.notEqual(opened.session.closed, true);
+    assert.equal(
+      runtime.liveSessions.has(`${context.runId}\0${context.participantId}`),
+      true,
+    );
+  } finally {
+    releaseClose?.();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('native_claude_serialized_session_recovers_exact_authorization', async (t) => {
   const runId = 'run-native-claude-serialized-recovery';
   const fake = await createFakeClaudeOfficialHost(t, 'one-read');
@@ -6082,3 +6178,170 @@ const exerciseNativeKimi = async (queued) => {
 
 test('native_kimi_serialized_session_recovers_exact_authorization', () => exerciseNativeKimi(false));
 test('native_kimi_scheduler_drains_prequeued_permissions_once', { timeout: 10000 }, () => exerciseNativeKimi(true));
+
+test('session_cleanup_ref_keeps_resumable_identity_without_process_identity_fallback', () => {
+  const runtime = new CollabRuntime();
+  const resumable = {
+    adapterId: 'codex',
+    participantId: 'a',
+    runId: 'run-cleanup-ref',
+    nodeId: 'n1',
+    turnId: 'turn-n1-r1-a1',
+    handle: 'provider-handle-a',
+    officialRef: 'thread-official-a',
+    officialSessionId: 'official-session-a',
+    relaySessionId: 'relay-session-a',
+    role: 'worker',
+    cwd: '/tmp/relay-cleanup-ref',
+    model: 'fixture-model',
+    effort: 'low',
+    permissionProfile: 'relay-read-only',
+    capabilityBinding: {
+      adapterId: 'codex',
+      version: 'fixture-1',
+      evidenceRef: 'fixture://capability',
+      configurationEvidenceRef: 'fixture://configuration',
+      transport: 'app-server',
+      model: 'fixture-model',
+      effort: 'low',
+      configurationDigest: 'fixture-digest',
+      privateProviderState: 'nested-private-must-not-persist',
+    },
+    configurationSource: {
+      model: 'fixture-model',
+      effort: 'low',
+      evidenceRef: 'fixture://configuration',
+      privateProviderState: 'nested-private-must-not-persist',
+    },
+    executionFenceBinding: {
+      digest: 'fixture-fence-digest',
+      writeScopeDigest: 'fixture-write-scope-digest',
+      backend: 'fixture-sandbox',
+      workspaceRoot: '/tmp/relay-cleanup-ref',
+      userId: 'user-1',
+      grantVersion: 1,
+      privateProviderState: 'nested-private-must-not-persist',
+    },
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+    privateProviderState: 'must-not-be-persisted',
+    transportGeneration: 7,
+  };
+  const ref = runtime.sessionCleanupRef('run-cleanup-ref', 'a', resumable);
+  assert.deepEqual(ref, {
+    refVersion: 2,
+    liveKey: 'run-cleanup-ref\0a',
+    runId: 'run-cleanup-ref',
+    nodeId: 'n1',
+    turnId: 'turn-n1-r1-a1',
+    handle: 'provider-handle-a',
+    handleSource: 'explicit',
+    adapterId: 'codex',
+    participantId: 'a',
+    officialRef: 'thread-official-a',
+    officialSessionId: 'official-session-a',
+    relaySessionId: 'relay-session-a',
+    role: 'worker',
+    cwd: '/tmp/relay-cleanup-ref',
+    model: 'fixture-model',
+    effort: 'low',
+    permissionProfile: 'relay-read-only',
+    capabilityBinding: {
+      adapterId: 'codex',
+      version: 'fixture-1',
+      evidenceRef: 'fixture://capability',
+      configurationEvidenceRef: 'fixture://configuration',
+      transport: 'app-server',
+      model: 'fixture-model',
+      effort: 'low',
+      configurationDigest: 'fixture-digest',
+    },
+    configurationSource: {
+      model: 'fixture-model',
+      effort: 'low',
+      evidenceRef: 'fixture://configuration',
+    },
+    executionFenceBinding: {
+      digest: 'fixture-fence-digest',
+      writeScopeDigest: 'fixture-write-scope-digest',
+      backend: 'fixture-sandbox',
+      workspaceRoot: '/tmp/relay-cleanup-ref',
+      userId: 'user-1',
+      grantVersion: 1,
+    },
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+  });
+  assert.equal(Object.hasOwn(ref, 'privateProviderState'), false);
+  assert.equal(Object.hasOwn(ref, 'transportGeneration'), false);
+
+  const processOnly = {
+    adapterId: 'portable-fixture',
+    participantId: 'b',
+  };
+  const processIdentity = runtime.sessionIdentityFor(processOnly);
+  const missing = runtime.sessionCleanupRef('run-cleanup-ref', 'b', processOnly);
+  assert.equal(missing.refVersion, 2);
+  assert.equal(missing.handle, null);
+  assert.equal(missing.handleSource, null);
+  assert.notEqual(missing.handle, processIdentity);
+
+  const officialOnly = {
+    adapterId: 'codex',
+    participantId: 'c',
+    officialRef: 'thread-official-only',
+  };
+  const officialRef = runtime.sessionCleanupRef('run-cleanup-ref', 'c', officialOnly);
+  assert.equal(officialRef.refVersion, 2);
+  assert.equal(officialRef.handle, null);
+  assert.equal(officialRef.handleSource, null);
+  assert.equal(officialRef.officialRef, 'thread-official-only');
+});
+
+test('legacy_synthesized_handle_does_not_mask_real_provider_identity', () => {
+  const runtime = new CollabRuntime();
+  const legacyRef = {
+    adapterId: 'codex',
+    participantId: 'a',
+    handle: 'thread-legacy-a',
+    officialRef: 'thread-legacy-a',
+    officialSessionId: null,
+    relaySessionId: null,
+  };
+  const matching = {
+    adapterId: 'codex',
+    participantId: 'a',
+    officialRef: 'thread-legacy-a',
+  };
+  assert.equal(
+    runtime.cleanupSessionIdentityMismatch(legacyRef, matching),
+    null,
+  );
+  assert.deepEqual(
+    runtime.cleanupSessionIdentityMismatch(legacyRef, {
+      ...matching,
+      officialRef: 'thread-other-a',
+    }),
+    {
+      field: 'officialRef',
+      expected: 'thread-legacy-a',
+      actual: 'thread-other-a',
+    },
+  );
+  assert.equal(
+    runtime.cleanupSessionIdentityMismatch(legacyRef, {
+      ...matching,
+      adapterId: 'other-adapter',
+    }).field,
+    'adapterId',
+  );
+  assert.equal(
+    runtime.cleanupSessionIdentityMismatch(legacyRef, {
+      ...matching,
+      participantId: 'b',
+    }).field,
+    'participantId',
+  );
+});

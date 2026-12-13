@@ -79,6 +79,10 @@ const setupRun = async ({
   limits = {},
   dependencies = [],
   faults = null,
+  authorizeDispatch = null,
+  worktreeManager = null,
+  cleanupTimeoutMs = 5_000,
+  cleanupLeaseMs = null,
 }) => {
   const root = await makeRoot();
   const { CollabStore } = await load(STORE_MODULE);
@@ -112,6 +116,10 @@ const setupRun = async ({
   const scheduler = new CollabScheduler({
     store,
     adapters,
+    authorizeDispatch,
+    worktreeManager,
+    cleanupTimeoutMs,
+    ...(cleanupLeaseMs ? { cleanupLeaseMs } : {}),
     limits: {
       maxConcurrent: 4,
       maxTurns: 20,
@@ -3978,6 +3986,2221 @@ test('plan_replay_preserves_active_node_cancel_and_prior_receipt', async () => {
     releaseCancel.resolve();
     await cancelling?.catch(() => {});
     await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('committed_cancel_ignores_a_late_adapter_report', async () => {
+  const started = deferred();
+  const releaseTurn = deferred();
+  const reportReady = deferred();
+  const releaseReport = deferred();
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => {
+      started.resolve();
+      await releaseTurn.promise;
+      return { outcome: 'propose', body: { late: true } };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-committed-cancel-late-report',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await started.promise;
+    const before = await fixture.scheduler.status(fixture.runId);
+    const activeTurn = before.run.turns.find((turn) => turn.status === 'active');
+    assert.ok(activeTurn);
+    assert.equal(before.run.scheduler.executionSlots.a, activeTurn.turnId);
+
+    const report = fixture.scheduler.report.bind(fixture.scheduler);
+    let delayed = false;
+    fixture.scheduler.report = async (request, options) => {
+      if (!delayed && request.requestId === `adapter-report-${activeTurn.turnId}`) {
+        delayed = true;
+        reportReady.resolve();
+        await releaseReport.promise;
+      }
+      return report(request, options);
+    };
+
+    releaseTurn.resolve();
+    await reportReady.promise;
+    // The adapter report passed its active-turn read and is now racing this
+    // committed cancellation transaction.
+    const cancellation = await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.cancelled = true;
+      state.cancelling = false;
+      state.run.status = 'cancelled';
+      state.run.blocked = null;
+      state.run.scheduler.executionSlots = {};
+      state.run.scheduler.blocked = null;
+      for (const turn of state.run.turns) {
+        if (turn.status === 'active') {
+          turn.status = 'cancelled';
+          turn.permissionStatus = 'cancelled';
+          turn.terminationEvidence = {
+            status: 'terminated',
+            callRef: turn.callRef,
+            termination: { exited: true, reason: 'fixture cancellation committed' },
+          };
+        }
+      }
+      for (const item of state.run.nodes) item.status = 'cancelled';
+      return {
+        state,
+        events: [{ type: 'cancel_committed' }],
+      };
+    });
+    assert.equal(cancellation.run.status, 'cancelled');
+    releaseReport.resolve();
+    const result = await running;
+    assert.equal(result.status, 'cancelled', JSON.stringify(result));
+
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.cancelled, true);
+    assert.equal(recovered.state.cancelling, false);
+    assert.equal(recovered.state.run.status, 'cancelled');
+    assert.equal(recovered.state.run.turns[0].status, 'cancelled');
+    assert.equal(recovered.state.run.nodes[0].status, 'cancelled');
+    assert.equal(recovered.state.run.scheduler.executionSlots.a, undefined);
+    assert.equal(recovered.state.run.results.length, 0);
+    assert.equal(
+      recovered.events.some((event) => (
+        event.type === 'late_effect_unknown_ignored_after_cancellation'
+        && event.turnId === activeTurn.turnId
+      )),
+      true,
+      JSON.stringify(recovered.events),
+    );
+  } finally {
+    releaseTurn.resolve();
+    releaseReport.resolve();
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('resume_retries_an_explicitly_failed_node_within_turn_budget', async () => {
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async ({ attempt }) => {
+      if (attempt === 1) {
+        return {
+          outcome: 'fail',
+          body: {
+            error: {
+              code: 'retryable_fixture_failure',
+              message: 'retry after an explicit resume',
+            },
+          },
+        };
+      }
+      return { outcome: 'propose', body: { retriedOnAttempt: attempt } };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-resume-failed-node',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    limits: { maxTurns: 2 },
+  });
+  try {
+    const failedRun = await fixture.scheduler.run(fixture.runId);
+    assert.equal(failedRun.status, 'blocked', JSON.stringify(failedRun));
+    assert.equal(failedRun.blocked.code, 'node_failed', JSON.stringify(failedRun));
+    const failed = await fixture.store.recover(fixture.runId);
+    assert.equal(failed.state.run.turns[0].status, 'failed');
+    assert.equal(failed.state.run.nodes[0].status, 'failed');
+    assert.equal(failed.state.run.scheduler.turnCounter, 1);
+    assert.equal(adapter.calls, 1);
+
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-failed-node',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 2);
+
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.run.status, 'completed');
+    assert.equal(recovered.state.run.nodes[0].status, 'completed');
+    assert.equal(recovered.state.run.turns[0].status, 'failed');
+    assert.equal(recovered.state.run.turns[1].status, 'completed');
+    assert.equal(recovered.state.run.scheduler.turnCounter, 2);
+    assert.equal(recovered.state.run.results.length, 1);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('failed_node_resume_does_not_waive_the_turn_budget', async () => {
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => ({
+      outcome: 'fail',
+      body: {
+        error: {
+          code: 'fixture_failure',
+          message: 'fixture failure consumes the turn budget',
+        },
+      },
+    }),
+  });
+  const fixture = await setupRun({
+    runId: 'run-resume-failed-node-budget',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    limits: { maxTurns: 1 },
+  });
+  try {
+    const failedRun = await fixture.scheduler.run(fixture.runId);
+    assert.equal(failedRun.status, 'blocked');
+    assert.equal(failedRun.blocked.code, 'node_failed');
+
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-failed-node-without-budget',
+    });
+    assert.equal(resumed.status, 'blocked', JSON.stringify(resumed));
+    assert.equal(resumed.blocked.code, 'turn_budget_exhausted', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 1);
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.run.scheduler.turnCounter, 1);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+const commitCancellationAtDispatchBoundary = async (fixture) => (
+  fixture.store.transact(fixture.runId, {}, (state) => {
+    state.cancelled = true;
+    state.cancelling = false;
+    state.run.status = 'cancelled';
+    state.run.blocked = null;
+    state.run.scheduler.executionSlots = {};
+    state.run.scheduler.blocked = null;
+    for (const turn of state.run.turns) {
+      turn.status = 'cancelled';
+      turn.permissionStatus = 'cancelled';
+      turn.terminationEvidence = {
+        status: 'terminated',
+        callRef: turn.callRef,
+        termination: { exited: true, reason: 'fixture cancellation committed' },
+      };
+    }
+    for (const item of state.run.nodes) item.status = 'cancelled';
+    return {
+      state,
+      events: [{ type: 'cancel_committed' }],
+    };
+  })
+);
+
+const createRetryableCleanupFixture = async ({
+  runId,
+  adapterId,
+  session,
+}) => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const seedAdapter = createSyntheticAdapter({ adapterId });
+  seedAdapter.openSession = async () => {
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return structuredClone(session);
+  };
+  seedAdapter.closeSession = async () => ({
+    ok: false,
+    code: 'seed_cleanup_failure',
+    message: 'seed retryable cleanup before restart',
+  });
+  const fixture = await setupRun({
+    runId,
+    participants: [participant('a', adapterId)],
+    nodes: [node('n1', 'a')],
+    adapters: { a: seedAdapter },
+    cleanupTimeoutMs: 500,
+  });
+  const running = fixture.scheduler.run(fixture.runId);
+  await openStarted.promise;
+  await commitCancellationAtDispatchBoundary(fixture);
+  releaseOpen.resolve();
+  await running;
+  const recovered = await fixture.store.recover(fixture.runId);
+  const record = recovered.state.run.scheduler.abandonedDispatches[0];
+  assert.equal(record.cleanup.status, 'retryable');
+  return { fixture, record, seedAdapter };
+};
+
+test('pre_start_guard_authorize_public_cancel_effect_unknown', async () => {
+  const authorizeStarted = deferred();
+  const releaseAuthorize = deferred();
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  const fixture = await setupRun({
+    runId: 'run-authorize-public-cancel',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    authorizeDispatch: async () => {
+      authorizeStarted.resolve();
+      await releaseAuthorize.promise;
+      return true;
+    },
+  });
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await authorizeStarted.promise;
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-during-authorize',
+    });
+    assert.equal(cancelled.status, 'blocked', JSON.stringify(cancelled));
+    assert.equal(cancelled.blocked.code, 'effect_unknown', JSON.stringify(cancelled));
+
+    releaseAuthorize.resolve();
+    await running;
+    assert.equal(adapter.calls, 0);
+    assert.equal(adapter.openCount, 0);
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.cancelling, true);
+    assert.equal(recovered.state.run.turns[0].status, 'effect_unknown');
+  } finally {
+    releaseAuthorize.resolve();
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+for (const boundary of ['authorize', 'workspace', 'session']) {
+  test(`pre_start_guard_committed_cancel_${boundary}`, async () => {
+    const boundaryStarted = deferred();
+    const releaseBoundary = deferred();
+    let closeCount = 0;
+    let releaseCount = 0;
+    let workspacePath = null;
+    const adapter = createSyntheticAdapter({ adapterId: 'a' });
+    adapter.closeSession = async () => {
+      closeCount += 1;
+      return { ok: true };
+    };
+    const worktreeManager = boundary === 'workspace'
+      ? {
+          async releaseWriterWorktree() {
+            releaseCount += 1;
+            if (workspacePath) await rm(workspacePath, { recursive: true, force: true });
+            return { ok: true, status: 'released' };
+          },
+        }
+      : null;
+    const fixture = await setupRun({
+      runId: `run-committed-cancel-${boundary}`,
+      participants: [participant('a')],
+      nodes: [node('n1', 'a')],
+      adapters: { a: adapter },
+      worktreeManager,
+      authorizeDispatch: boundary === 'authorize'
+        ? async () => {
+            boundaryStarted.resolve();
+            await releaseBoundary.promise;
+            return true;
+          }
+        : null,
+    });
+    if (boundary === 'workspace') {
+      workspacePath = path.join(fixture.root, 'abandoned-result-workspace');
+      fixture.scheduler.runtime.prepareWorkspace = async () => {
+        await mkdir(workspacePath, { recursive: true });
+        boundaryStarted.resolve();
+        await releaseBoundary.promise;
+        return {
+          ok: true,
+          status: 'ready',
+          workspace: {
+            path: workspacePath,
+            writeScope: [],
+            executionFence: {},
+          },
+          executionFence: {},
+        };
+      };
+    }
+    if (boundary === 'session') {
+      const openSession = adapter.openSession.bind(adapter);
+      adapter.openSession = async (context) => {
+        boundaryStarted.resolve();
+        await releaseBoundary.promise;
+        return openSession(context);
+      };
+    }
+
+    let running = null;
+    try {
+      running = fixture.scheduler.run(fixture.runId);
+      await boundaryStarted.promise;
+      const cancellation = await commitCancellationAtDispatchBoundary(fixture);
+      assert.equal(cancellation.run.status, 'cancelled');
+
+      releaseBoundary.resolve();
+      await running;
+      assert.equal(adapter.calls, 0);
+      assert.equal(adapter.openCount, boundary === 'session' ? 1 : 0);
+      assert.equal(releaseCount, boundary === 'workspace' ? 1 : 0);
+      assert.equal(closeCount, boundary === 'session' ? 1 : 0);
+      assert.equal(fixture.scheduler.runtime.liveSessions.size, 0);
+      if (workspacePath) {
+        await assert.rejects(access(workspacePath), { code: 'ENOENT' });
+      }
+      const recovered = await fixture.store.recover(fixture.runId);
+      assert.equal(recovered.state.cancelled, true);
+      assert.equal(recovered.state.cancelling, false);
+      assert.equal(recovered.state.run.status, 'cancelled');
+      assert.equal(recovered.state.run.turns[0].status, 'cancelled');
+      assert.equal(recovered.state.run.nodes[0].status, 'cancelled');
+      assert.equal(recovered.state.run.scheduler.executionSlots.a, undefined);
+      if (boundary !== 'authorize') {
+        assert.equal(recovered.state.run.scheduler.abandonedDispatches.length, 1);
+        assert.equal(
+          recovered.events.some((event) => (
+            event.type === 'dispatch_abandoned'
+            && event.cleanup?.[boundary === 'workspace' ? 'workspace' : 'session']?.ok === true
+          )),
+          true,
+          JSON.stringify(recovered.events),
+        );
+      }
+    } finally {
+      releaseBoundary.resolve();
+      await running?.catch(() => {});
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+}
+
+test('pre_start_guard_committed_cancel_resume_closes_reopened_session', async () => {
+  const resumeStarted = deferred();
+  const releaseResume = deferred();
+  let closeCount = 0;
+  let resumeCount = 0;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.resumeSession = async (handle, expected) => {
+    resumeCount += 1;
+    resumeStarted.resolve();
+    await releaseResume.promise;
+    return {
+      ...handle,
+      expected,
+      native: true,
+    };
+  };
+  adapter.closeSession = async () => {
+    closeCount += 1;
+    return { ok: true };
+  };
+  const fixture = await setupRun({
+    runId: 'run-committed-cancel-resume',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  await fixture.store.transact(fixture.runId, {}, (state) => {
+    state.run.scheduler.sessionHandles.a = {
+      handle: 'seed-session-a',
+      participantId: 'a',
+      adapterId: 'a',
+      expectedRoot: fixture.controlRoot,
+      cwd: fixture.controlRoot,
+    };
+    return { state };
+  });
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await resumeStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+
+    releaseResume.resolve();
+    await running;
+    assert.equal(resumeCount, 1);
+    assert.equal(adapter.calls, 0);
+    assert.equal(closeCount, 1);
+    assert.equal(fixture.scheduler.runtime.liveSessions.size, 0);
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.run.status, 'cancelled');
+    assert.equal(recovered.state.run.turns[0].status, 'cancelled');
+    assert.equal(recovered.state.run.scheduler.abandonedDispatches.length, 1);
+    assert.equal(
+      recovered.state.run.scheduler.abandonedDispatches[0].cleanup.session.ok,
+      true,
+    );
+  } finally {
+    releaseResume.resolve();
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('dispatch_admission_blocks_cancel_until_startTurn_entry', async () => {
+  const preludeStarted = deferred();
+  const releasePrelude = deferred();
+  const adapterEffectStarted = deferred();
+  const releaseAdapterEffect = deferred();
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async ({ attempt }) => {
+      if (attempt === 1) {
+        return {
+          outcome: 'fail',
+          body: {
+            error: {
+              code: 'retryable_fixture_failure',
+              message: 'resume after the first failure',
+            },
+          },
+        };
+      }
+      adapterEffectStarted.resolve();
+      await releaseAdapterEffect.promise;
+      return { outcome: 'propose', body: { attempt } };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-dispatch-admission-cancel',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  let resumePromise = null;
+  let cancelPromise = null;
+  try {
+    const failed = await fixture.scheduler.run(fixture.runId);
+    assert.equal(failed.status, 'blocked', JSON.stringify(failed));
+    assert.equal(failed.blocked.code, 'node_failed', JSON.stringify(failed));
+    assert.equal(adapter.calls, 1);
+
+    const startTurn = fixture.scheduler.runtime.startTurn.bind(fixture.scheduler.runtime);
+    fixture.scheduler.runtime.startTurn = async (...args) => {
+      preludeStarted.resolve();
+      await releasePrelude.promise;
+      return startTurn(...args);
+    };
+
+    resumePromise = fixture.scheduler.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-before-dispatch-admission-cancel',
+    });
+    await preludeStarted.promise;
+    cancelPromise = fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-before-adapter-entry',
+    });
+    const cancellationOrder = await Promise.race([
+      cancelPromise.then(() => 'settled', () => 'settled'),
+      new Promise((resolve) => setTimeout(() => resolve('waiting'), 75)),
+    ]);
+    assert.equal(cancellationOrder, 'waiting');
+
+    releasePrelude.resolve();
+    await adapterEffectStarted.promise;
+    const cancelled = await cancelPromise;
+    assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+    assert.equal(cancelled.details.cancelled, true);
+    releaseAdapterEffect.resolve();
+    const resumed = await resumePromise;
+    assert.equal(resumed.status, 'cancelled', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 2);
+    assert.equal(
+      adapter.events.filter((event) => event.type === 'startTurn').length,
+      2,
+    );
+  } finally {
+    releasePrelude.resolve();
+    releaseAdapterEffect.resolve();
+    await Promise.allSettled([resumePromise, cancelPromise].filter(Boolean));
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('store_with_run_effect_serializes_transactions_until_effect_entry', async () => {
+  const effectStarted = deferred();
+  const releaseEffect = deferred();
+  const fixture = await setupRun({
+    runId: 'run-store-effect-lock',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: createSyntheticAdapter({ adapterId: 'a' }) },
+  });
+  let transactionEntered = false;
+  try {
+    const effect = fixture.store.withRunEffect(fixture.runId, async ({
+      state,
+      assertOwned,
+    }) => {
+      assert.equal(state.run.runId, fixture.runId);
+      effectStarted.resolve();
+      await releaseEffect.promise;
+      await assertOwned();
+      return { entered: true };
+    });
+    await effectStarted.promise;
+    const transaction = fixture.store.transact(fixture.runId, {}, (state) => {
+      transactionEntered = true;
+      return { state };
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(transactionEntered, false);
+
+    releaseEffect.resolve();
+    assert.deepEqual(await effect, { entered: true });
+    await transaction;
+    assert.equal(transactionEntered, true);
+  } finally {
+    releaseEffect.resolve();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('abandonment_journal_precedes_bounded_session_cleanup_and_retries_original_handle', async () => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const closeStarted = deferred();
+  const releaseClose = deferred();
+  const receivedHandles = [];
+  let closeAttempts = 0;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.openSession = async (context) => {
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return {
+      handle: 'journal-session-a',
+      expectedRoot: context.controlRoot,
+      participantId: 'a',
+      adapterId: 'a',
+      cwd: context.cwd || null,
+    };
+  };
+  adapter.closeSession = async (session) => {
+    closeAttempts += 1;
+    receivedHandles.push(structuredClone(session));
+    if (closeAttempts === 1) {
+      closeStarted.resolve();
+      await releaseClose.promise;
+    }
+    return { ok: true, status: 'closed' };
+  };
+  const fixture = await setupRun({
+    runId: 'run-cleanup-journal-session',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    cleanupTimeoutMs: 250,
+  });
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await openStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releaseOpen.resolve();
+    await closeStarted.promise;
+
+    const pending = await fixture.store.recover(fixture.runId);
+    const pendingRecord = pending.state.run.scheduler.abandonedDispatches?.[0];
+    assert.ok(pendingRecord, JSON.stringify(pending.state.run.scheduler));
+    assert.equal(pendingRecord.cleanup.status, 'pending');
+    assert.equal(pendingRecord.session.handle, 'journal-session-a');
+
+    const bounded = await Promise.race([
+      running.then(() => 'settled', () => 'settled'),
+      new Promise((resolve) => setTimeout(() => resolve('timeout'), 1_000)),
+    ]);
+    assert.equal(bounded, 'settled');
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+    assert.equal(failedRecord.cleanup.session.code, 'session_close_timeout');
+    assert.equal(failedRecord.session.handle, 'journal-session-a');
+    assert.equal(fixture.scheduler.runtime.liveSessions.size, 1);
+    assert.notEqual(
+      [...fixture.scheduler.runtime.liveSessions.values()][0].closed,
+      true,
+    );
+
+    releaseClose.resolve();
+    const retried = await fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'completed', JSON.stringify(retried));
+    assert.equal(closeAttempts, 2);
+    assert.equal(receivedHandles[0].handle, 'journal-session-a');
+    assert.equal(receivedHandles[1].handle, 'journal-session-a');
+    assert.equal(fixture.scheduler.runtime.liveSessions.size, 0);
+    const completed = await fixture.store.recover(fixture.runId);
+    const completedRecord = completed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(completedRecord.cleanup.status, 'completed');
+    assert.equal(completedRecord.cleanup.session.status, 'closed');
+  } finally {
+    releaseOpen.resolve();
+    releaseClose.resolve();
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('abandonment_journal_precedes_bounded_workspace_release_and_retries_original_handle', async () => {
+  const prepareStarted = deferred();
+  const releasePrepare = deferred();
+  const releaseStarted = deferred();
+  const releaseFirst = deferred();
+  let releaseAttempts = 0;
+  let workspacePath = null;
+  const worktreeManager = {
+    async releaseWriterWorktree() {
+      releaseAttempts += 1;
+      if (releaseAttempts === 1) {
+        releaseStarted.resolve();
+        await releaseFirst.promise;
+      }
+      await rm(workspacePath, { recursive: true, force: true });
+      return { ok: true, status: 'released' };
+    },
+  };
+  const fixture = await setupRun({
+    runId: 'run-cleanup-journal-workspace',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: createSyntheticAdapter({ adapterId: 'a' }) },
+    worktreeManager,
+    cleanupTimeoutMs: 250,
+  });
+  workspacePath = path.join(fixture.root, 'journal-result-workspace');
+  fixture.scheduler.runtime.prepareWorkspace = async () => {
+    await mkdir(workspacePath, { recursive: true });
+    prepareStarted.resolve();
+    await releasePrepare.promise;
+    return {
+      ok: true,
+      status: 'ready',
+      workspace: {
+        path: workspacePath,
+        writeScope: [],
+        executionFence: {},
+      },
+      executionFence: {},
+    };
+  };
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await prepareStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releasePrepare.resolve();
+    await releaseStarted.promise;
+
+    const pending = await fixture.store.recover(fixture.runId);
+    const pendingRecord = pending.state.run.scheduler.abandonedDispatches?.[0];
+    assert.ok(pendingRecord, JSON.stringify(pending.state.run.scheduler));
+    assert.equal(pendingRecord.cleanup.status, 'pending');
+    assert.equal(pendingRecord.workspace.path, workspacePath);
+
+    const bounded = await Promise.race([
+      running.then(() => 'settled', () => 'settled'),
+      new Promise((resolve) => setTimeout(() => resolve('timeout'), 1_000)),
+    ]);
+    assert.equal(bounded, 'settled');
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+    assert.equal(failedRecord.cleanup.workspace.code, 'workspace_release_timeout');
+    assert.equal(failedRecord.workspace.path, workspacePath);
+    await access(workspacePath);
+
+    releaseFirst.resolve();
+    const retried = await fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'completed', JSON.stringify(retried));
+    assert.equal(releaseAttempts, 2);
+    await assert.rejects(access(workspacePath), { code: 'ENOENT' });
+  } finally {
+    releasePrepare.resolve();
+    releaseFirst.resolve();
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('cleanup_close_uses_the_original_live_session_object_for_weak_map_adapters', async () => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const sessionRuntimes = new WeakMap();
+  let closeCalls = 0;
+  let closeSawOriginal = false;
+  let providerClosed = false;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.openSession = async (context) => {
+    const session = {
+      handle: 'weakmap-session-a',
+      adapterId: 'a',
+      participantId: 'a',
+      cwd: context.cwd || null,
+      privateProviderState: 'must-not-enter-journal',
+    };
+    sessionRuntimes.set(session, { providerClosed: false });
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return session;
+  };
+  adapter.closeSession = async (session) => {
+    closeCalls += 1;
+    const runtime = sessionRuntimes.get(session);
+    closeSawOriginal ||= Boolean(runtime);
+    if (!runtime) {
+      return {
+        ok: false,
+        code: 'weakmap_session_missing',
+        message: 'cleanup must receive the original live session object',
+      };
+    }
+    runtime.providerClosed = true;
+    providerClosed = true;
+    return { ok: true, status: 'closed' };
+  };
+  const fixture = await setupRun({
+    runId: 'run-cleanup-weakmap-session',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    cleanupTimeoutMs: 250,
+  });
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await openStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releaseOpen.resolve();
+    await running;
+
+    assert.equal(closeCalls, 1);
+    assert.equal(closeSawOriginal, true);
+    assert.equal(providerClosed, true);
+    const recovered = await fixture.store.recover(fixture.runId);
+    const record = recovered.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(record.cleanup.status, 'completed', JSON.stringify(record));
+    assert.equal(record.session.privateProviderState, undefined);
+  } finally {
+    releaseOpen.resolve();
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('concurrent_cleanup_retries_are_claim_fenced_and_completed_is_terminal', async () => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const firstRetryStarted = deferred();
+  const releaseFirstRetry = deferred();
+  let closeCalls = 0;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.openSession = async (context) => {
+    const session = {
+      handle: 'claim-fence-session-a',
+      adapterId: 'a',
+      participantId: 'a',
+      cwd: context.cwd || null,
+    };
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return session;
+  };
+  adapter.closeSession = async () => {
+    closeCalls += 1;
+    if (closeCalls === 1) {
+      return {
+        ok: false,
+        code: 'seed_cleanup_failure',
+        message: 'seed retryable cleanup',
+      };
+    }
+    if (closeCalls === 2) {
+      firstRetryStarted.resolve();
+      await releaseFirstRetry.promise;
+      return {
+        ok: false,
+        code: 'late_failure',
+        message: 'late cleanup failure',
+      };
+    }
+    return { ok: true, status: 'closed' };
+  };
+  const fixture = await setupRun({
+    runId: 'run-cleanup-claim-fence',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    cleanupTimeoutMs: 1_000,
+  });
+  let running = null;
+  let firstRetry = null;
+  let competingRetry = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await openStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releaseOpen.resolve();
+    await running;
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+
+    firstRetry = fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    await firstRetryStarted.promise;
+    const active = await fixture.store.recover(fixture.runId);
+    const activeRecord = active.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(typeof activeRecord.claim.attemptId, 'string');
+    assert.equal(typeof activeRecord.claim.fence, 'string');
+    assert.ok(activeRecord.claim.leaseUntil);
+
+    competingRetry = await fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(competingRetry.status, 'rejected');
+    assert.equal(competingRetry.code, 'cleanup_claim_busy');
+    assert.equal(closeCalls, 2);
+
+    releaseFirstRetry.resolve();
+    const firstResult = await firstRetry;
+    assert.equal(firstResult.cleanup.status, 'retryable');
+    const finalRetry = await fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(finalRetry.cleanup.status, 'completed');
+    const terminal = await fixture.store.recover(fixture.runId);
+    const terminalRecord = terminal.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(terminalRecord.cleanup.status, 'completed');
+    const replay = await fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(replay.cleanup.status, 'completed');
+    assert.equal(closeCalls, 3);
+  } finally {
+    releaseOpen.resolve();
+    releaseFirstRetry.resolve();
+    await running?.catch(() => {});
+    await Promise.allSettled([firstRetry, competingRetry].filter(Boolean));
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('expired_cleanup_lease_rejects_stale_attempt_results_after_retry_completion', async () => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const oldAttemptStarted = deferred();
+  const releaseOldAttempt = deferred();
+  let closeCalls = 0;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.openSession = async (context) => {
+    const session = {
+      handle: 'lease-fence-session-a',
+      adapterId: 'a',
+      participantId: 'a',
+      cwd: context.cwd || null,
+    };
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return session;
+  };
+  adapter.closeSession = async () => {
+    closeCalls += 1;
+    if (closeCalls === 1) {
+      return {
+        ok: false,
+        code: 'seed_cleanup_failure',
+        message: 'seed retryable cleanup',
+      };
+    }
+    if (closeCalls === 2) {
+      oldAttemptStarted.resolve();
+      await releaseOldAttempt.promise;
+      return {
+        ok: false,
+        code: 'late_cleanup_failure',
+        message: 'old attempt failed after its lease expired',
+      };
+    }
+    return { ok: true, status: 'closed' };
+  };
+  const fixture = await setupRun({
+    runId: 'run-cleanup-lease-fence',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    cleanupTimeoutMs: 250,
+    cleanupLeaseMs: 25,
+  });
+  let running = null;
+  let oldAttempt = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await openStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releaseOpen.resolve();
+    await running;
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+
+    oldAttempt = fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    await oldAttemptStarted.promise;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const replacement = await fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(replacement.cleanup.status, 'completed', JSON.stringify(replacement));
+
+    releaseOldAttempt.resolve();
+    const stale = await oldAttempt;
+    assert.equal(stale.status, 'rejected', JSON.stringify(stale));
+    assert.equal(stale.code, 'cleanup_attempt_stale');
+    const terminal = await fixture.store.recover(fixture.runId);
+    const terminalRecord = terminal.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(terminalRecord.cleanup.status, 'completed');
+    assert.equal(closeCalls, 3);
+  } finally {
+    releaseOpen.resolve();
+    releaseOldAttempt.resolve();
+    await running?.catch(() => {});
+    await oldAttempt?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('cleanup_claim_lease_starts_after_waiting_for_the_store_lock', async () => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const retryCloseStarted = deferred();
+  const releaseRetryClose = deferred();
+  let closeCalls = 0;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.openSession = async (context) => {
+    const session = {
+      handle: 'lock-wait-session-a',
+      officialRef: 'thread-lock-wait-a',
+      adapterId: 'a',
+      participantId: 'a',
+      cwd: context.cwd || null,
+    };
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return session;
+  };
+  adapter.closeSession = async () => {
+    closeCalls += 1;
+    if (closeCalls === 1) {
+      return {
+        ok: false,
+        code: 'seed_cleanup_failure',
+        message: 'seed retryable cleanup',
+      };
+    }
+    if (closeCalls === 2) {
+      retryCloseStarted.resolve();
+      await releaseRetryClose.promise;
+    }
+    return { ok: true, status: 'closed' };
+  };
+  const fixture = await setupRun({
+    runId: 'run-cleanup-lock-wait-lease',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    cleanupTimeoutMs: 500,
+    cleanupLeaseMs: 200,
+  });
+  const lockEntered = deferred();
+  const releaseLock = deferred();
+  let lockEffect = null;
+  let retry = null;
+  let competingRetry = null;
+  try {
+    const openRun = fixture.scheduler.run(fixture.runId);
+    await openStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releaseOpen.resolve();
+    await openRun;
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+
+    lockEffect = fixture.store.withRunEffect(fixture.runId, async () => {
+      lockEntered.resolve();
+      await releaseLock.promise;
+      return { released: true };
+    });
+    await lockEntered.promise;
+    retry = fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const lockReleasedAt = Date.now();
+    releaseLock.resolve();
+    await lockEffect;
+    await retryCloseStarted.promise;
+
+    const active = await fixture.store.recover(fixture.runId);
+    const activeRecord = active.state.run.scheduler.abandonedDispatches[0];
+    const claimedAt = Date.parse(activeRecord.claim.claimedAt);
+    const leaseUntil = Date.parse(activeRecord.claim.leaseUntil);
+    assert.ok(claimedAt >= lockReleasedAt, JSON.stringify(activeRecord.claim));
+    assert.equal(leaseUntil - claimedAt, 200);
+
+    competingRetry = await fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(competingRetry.status, 'rejected', JSON.stringify(competingRetry));
+    assert.equal(competingRetry.code, 'cleanup_claim_busy');
+    assert.equal(closeCalls, 2);
+
+    releaseRetryClose.resolve();
+    const completed = await retry;
+    assert.equal(completed.cleanup.status, 'completed');
+    assert.equal(closeCalls, 2);
+  } finally {
+    releaseOpen.resolve();
+    releaseLock.resolve();
+    releaseRetryClose.resolve();
+    await lockEffect?.catch(() => {});
+    await retry?.catch(() => {});
+    await Promise.allSettled([competingRetry].filter(Boolean));
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('restart_cleanup_resumes_persisted_session_before_close', async () => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const seedAdapter = createSyntheticAdapter({ adapterId: 'a' });
+  seedAdapter.openSession = async (context) => {
+    const session = {
+      handle: 'restart-resume-session-a',
+      officialRef: 'thread-restart-resume-a',
+      adapterId: 'a',
+      participantId: 'a',
+      cwd: context.cwd || null,
+    };
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return session;
+  };
+  seedAdapter.closeSession = async () => ({
+    ok: false,
+    code: 'seed_cleanup_failure',
+    message: 'seed retryable cleanup before restart',
+  });
+  const fixture = await setupRun({
+    runId: 'run-cleanup-restart-resume',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: seedAdapter },
+    cleanupTimeoutMs: 500,
+  });
+  try {
+    const openRun = fixture.scheduler.run(fixture.runId);
+    await openStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releaseOpen.resolve();
+    await openRun;
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+
+    let resumeCalls = 0;
+    let closeCalls = 0;
+    let resumedHandle = null;
+    const restartedAdapter = createSyntheticAdapter({ adapterId: 'a' });
+    restartedAdapter.resumeSession = async (session) => {
+      resumeCalls += 1;
+      resumedHandle = structuredClone(session);
+      return {
+        ...session,
+        resumed: true,
+      };
+    };
+    restartedAdapter.closeSession = async (session) => {
+      closeCalls += 1;
+      return {
+        ok: session?.officialRef === 'thread-restart-resume-a',
+        status: 'closed',
+      };
+    };
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: fixture.store,
+      adapters: { a: restartedAdapter },
+      cleanupTimeoutMs: 500,
+    });
+    assert.equal(restarted.runtime.liveSessions.size, 0);
+
+    const retried = await restarted.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'completed', JSON.stringify(retried));
+    assert.equal(resumeCalls, 1);
+    assert.equal(closeCalls, 1);
+    assert.equal(resumedHandle.handle, 'restart-resume-session-a');
+    assert.equal(resumedHandle.officialRef, 'thread-restart-resume-a');
+    assert.equal(
+      restarted.runtime.liveSessions.has(`${fixture.runId}\0a`),
+      false,
+    );
+  } finally {
+    releaseOpen.resolve();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('restart_cleanup_resume_unavailable_becomes_terminal_recovery_required', async () => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const seedAdapter = createSyntheticAdapter({ adapterId: 'a' });
+  seedAdapter.openSession = async (context) => {
+    const session = {
+      handle: 'restart-unavailable-session-a',
+      officialRef: 'thread-restart-unavailable-a',
+      adapterId: 'a',
+      participantId: 'a',
+      cwd: context.cwd || null,
+    };
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return session;
+  };
+  seedAdapter.closeSession = async () => ({
+    ok: false,
+    code: 'seed_cleanup_failure',
+    message: 'seed retryable cleanup before restart',
+  });
+  const fixture = await setupRun({
+    runId: 'run-cleanup-restart-unavailable',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: seedAdapter },
+    cleanupTimeoutMs: 500,
+  });
+  try {
+    const openRun = fixture.scheduler.run(fixture.runId);
+    await openStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releaseOpen.resolve();
+    await openRun;
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+
+    let resumeCalls = 0;
+    let closeCalls = 0;
+    const restartedAdapter = createSyntheticAdapter({
+      adapterId: 'a',
+      resumeSupported: false,
+    });
+    restartedAdapter.resumeSession = async () => {
+      resumeCalls += 1;
+      const error = new Error('persisted provider continuation is unavailable');
+      error.code = 'native_resume_unavailable';
+      throw error;
+    };
+    restartedAdapter.closeSession = async () => {
+      closeCalls += 1;
+      return { ok: true, status: 'closed' };
+    };
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: fixture.store,
+      adapters: { a: restartedAdapter },
+      cleanupTimeoutMs: 500,
+    });
+
+    const first = await restarted.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(first.cleanup.status, 'recovery_required', JSON.stringify(first));
+    assert.equal(first.cleanup.retryable, false);
+    assert.equal(first.cleanup.session.code, 'session_recovery_required');
+    const replay = await restarted.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(replay.cleanup.status, 'recovery_required', JSON.stringify(replay));
+    assert.equal(replay.cleanup.retryable, false);
+    assert.equal(resumeCalls, 1);
+    assert.equal(closeCalls, 0);
+  } finally {
+    releaseOpen.resolve();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('restart_cleanup_rejects_mismatched_resumed_official_identity_before_close', async () => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const seedAdapter = createSyntheticAdapter({ adapterId: 'a' });
+  seedAdapter.openSession = async (context) => {
+    const session = {
+      handle: 'identity-mismatch-session-a',
+      officialRef: 'thread-identity-original-a',
+      adapterId: 'a',
+      participantId: 'a',
+      cwd: context.cwd || null,
+    };
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return session;
+  };
+  seedAdapter.closeSession = async () => ({
+    ok: false,
+    code: 'seed_cleanup_failure',
+    message: 'seed retryable cleanup before restart',
+  });
+  const fixture = await setupRun({
+    runId: 'run-cleanup-identity-mismatch',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: seedAdapter },
+    cleanupTimeoutMs: 500,
+  });
+  try {
+    const openRun = fixture.scheduler.run(fixture.runId);
+    await openStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releaseOpen.resolve();
+    await openRun;
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+
+    let closeCalls = 0;
+    const restartedAdapter = createSyntheticAdapter({ adapterId: 'a' });
+    restartedAdapter.resumeSession = async (session) => ({
+      ...session,
+      officialRef: 'thread-identity-wrong-a',
+    });
+    restartedAdapter.closeSession = async () => {
+      closeCalls += 1;
+      return { ok: true, status: 'closed' };
+    };
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: fixture.store,
+      adapters: { a: restartedAdapter },
+      cleanupTimeoutMs: 500,
+    });
+
+    const retried = await restarted.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'recovery_required', JSON.stringify(retried));
+    assert.equal(retried.cleanup.session.code, 'session_recovery_required');
+    assert.equal(
+      retried.cleanup.session.evidence.mismatchedField,
+      'officialRef',
+      JSON.stringify(retried.cleanup.session),
+    );
+    assert.equal(closeCalls, 0);
+    assert.equal(
+      restarted.runtime.liveSessions.has(`${fixture.runId}\0a`),
+      false,
+    );
+
+    const terminal = await fixture.store.recover(fixture.runId);
+    const terminalRecord = terminal.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(terminalRecord.cleanup.status, 'recovery_required');
+    assert.equal(terminalRecord.cleanup.session.closed, undefined);
+  } finally {
+    releaseOpen.resolve();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('cleanup_rejects_mismatched_live_official_identity_before_close', async () => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const seedAdapter = createSyntheticAdapter({ adapterId: 'a' });
+  seedAdapter.openSession = async (context) => {
+    const session = {
+      handle: 'live-identity-session-a',
+      officialRef: 'thread-live-identity-original-a',
+      adapterId: 'a',
+      participantId: 'a',
+      cwd: context.cwd || null,
+    };
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return session;
+  };
+  seedAdapter.closeSession = async () => ({
+    ok: false,
+    code: 'seed_cleanup_failure',
+    message: 'seed retryable cleanup before restart',
+  });
+  const fixture = await setupRun({
+    runId: 'run-cleanup-live-identity',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: seedAdapter },
+    cleanupTimeoutMs: 500,
+  });
+  try {
+    const openRun = fixture.scheduler.run(fixture.runId);
+    await openStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releaseOpen.resolve();
+    await openRun;
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+
+    let closeCalls = 0;
+    const restartedAdapter = createSyntheticAdapter({ adapterId: 'a' });
+    restartedAdapter.closeSession = async () => {
+      closeCalls += 1;
+      return { ok: true, status: 'closed' };
+    };
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: fixture.store,
+      adapters: { a: restartedAdapter },
+      cleanupTimeoutMs: 500,
+    });
+    restarted.runtime.liveSessions.set(`${fixture.runId}\0a`, {
+      handle: 'live-identity-session-a',
+      officialRef: 'thread-live-identity-wrong-a',
+      adapterId: 'a',
+      participantId: 'a',
+    });
+
+    const retried = await restarted.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'recovery_required', JSON.stringify(retried));
+    assert.equal(retried.cleanup.session.code, 'session_recovery_required');
+    assert.equal(
+      retried.cleanup.session.evidence.mismatchedField,
+      'officialRef',
+      JSON.stringify(retried.cleanup.session),
+    );
+    assert.equal(closeCalls, 0);
+  } finally {
+    releaseOpen.resolve();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+for (const scenario of [{
+  field: 'adapterId',
+  value: 'other-adapter',
+  label: 'adapter',
+}, {
+  field: 'participantId',
+  value: 'b',
+  label: 'participant',
+}]) {
+  test(`cleanup_rejects_mismatched_live_${scenario.label}_identity_before_close`, async () => {
+    const { fixture, record } = await createRetryableCleanupFixture({
+      runId: `run-cleanup-live-${scenario.label}-identity`,
+      adapterId: 'cleanup-a',
+      session: {
+        handle: 'live-composite-session-a',
+        officialRef: 'thread-live-composite-a',
+        adapterId: 'cleanup-a',
+        participantId: 'a',
+        cwd: null,
+      },
+    });
+    try {
+      let closeCalls = 0;
+      const restartedAdapter = createSyntheticAdapter({ adapterId: 'cleanup-a' });
+      restartedAdapter.closeSession = async () => {
+        closeCalls += 1;
+        return { ok: true, status: 'closed' };
+      };
+      const { CollabScheduler } = await load(SCHEDULER_MODULE);
+      const restarted = new CollabScheduler({
+        store: fixture.store,
+        adapters: { a: restartedAdapter },
+        cleanupTimeoutMs: 500,
+      });
+      restarted.runtime.liveSessions.set(`${fixture.runId}\0a`, {
+        ...structuredClone(record.session),
+        [scenario.field]: scenario.value,
+      });
+
+      const retried = await restarted.retryAbandonedDispatch(
+        fixture.runId,
+        record.cleanupId,
+      );
+      assert.equal(retried.cleanup.status, 'recovery_required', JSON.stringify(retried));
+      assert.equal(retried.cleanup.session.code, 'session_recovery_required');
+      assert.equal(
+        retried.cleanup.session.evidence.mismatchedField,
+        scenario.field,
+        JSON.stringify(retried.cleanup.session),
+      );
+      assert.equal(closeCalls, 0);
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+}
+
+test('legacy_synthesized_cleanup_handle_does_not_block_matching_provider_identity', async () => {
+  const { fixture, record } = await createRetryableCleanupFixture({
+    runId: 'run-cleanup-legacy-synthesized-handle',
+    adapterId: 'codex',
+    session: {
+      officialRef: 'thread-legacy-cleanup-a',
+      adapterId: 'codex',
+      participantId: 'a',
+      cwd: null,
+    },
+  });
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      const current = state.run.scheduler.abandonedDispatches.find(
+        (item) => item.cleanupId === record.cleanupId,
+      );
+      current.session.handle = current.session.officialRef;
+      delete current.session.refVersion;
+      delete current.session.handleSource;
+      return { state };
+    });
+
+    let closeCalls = 0;
+    let receivedSession = null;
+    const restartedAdapter = createSyntheticAdapter({ adapterId: 'codex' });
+    restartedAdapter.resumeSession = async (session) => {
+      receivedSession = structuredClone(session);
+      const { handle, ...providerSession } = session;
+      return providerSession;
+    };
+    restartedAdapter.closeSession = async () => {
+      closeCalls += 1;
+      return { ok: true, status: 'closed' };
+    };
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: fixture.store,
+      adapters: { a: restartedAdapter },
+      cleanupTimeoutMs: 500,
+    });
+
+    const retried = await restarted.retryAbandonedDispatch(
+      fixture.runId,
+      record.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'completed', JSON.stringify(retried));
+    assert.equal(receivedSession.officialRef, 'thread-legacy-cleanup-a');
+    assert.equal(receivedSession.adapterId, 'codex');
+    assert.equal(receivedSession.participantId, 'a');
+    assert.equal(closeCalls, 1);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('cleanup_journal_uses_scheduler_adapter_when_provider_session_omits_adapter_id', async () => {
+  const { fixture, record, seedAdapter } = await createRetryableCleanupFixture({
+    runId: 'run-cleanup-provider-omits-adapter-id',
+    adapterId: 'cleanup-a',
+    session: {
+      handle: 'provider-omits-adapter-session-a',
+      officialRef: 'thread-provider-omits-adapter-a',
+      participantId: 'a',
+      cwd: null,
+    },
+  });
+  try {
+    assert.equal(record.session.adapterId, 'cleanup-a');
+    assert.equal(record.session.participantId, 'a');
+    seedAdapter.closeSession = async () => ({ ok: true, status: 'closed' });
+    const retried = await fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      record.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'completed', JSON.stringify(retried));
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+for (const adapterField of ['adapterId', 'id']) {
+  test(`cleanup_rejects_wrong_actual_adapter_${adapterField}`, async () => {
+    const { fixture, record } = await createRetryableCleanupFixture({
+      runId: `run-cleanup-wrong-adapter-${adapterField}`,
+      adapterId: 'cleanup-a',
+      session: {
+        handle: 'wrong-actual-adapter-session-a',
+        officialRef: 'thread-wrong-actual-adapter-a',
+        adapterId: 'cleanup-a',
+        participantId: 'a',
+        cwd: null,
+      },
+    });
+    try {
+      let resumeCalls = 0;
+      let closeCalls = 0;
+      const wrongAdapter = createSyntheticAdapter({ adapterId: 'cleanup-a' });
+      if (adapterField === 'adapterId') {
+        wrongAdapter.adapterId = 'other-adapter';
+      } else {
+        delete wrongAdapter.adapterId;
+        wrongAdapter.id = 'other-adapter';
+      }
+      wrongAdapter.resumeSession = async (session) => {
+        resumeCalls += 1;
+        return session;
+      };
+      wrongAdapter.closeSession = async () => {
+        closeCalls += 1;
+        return { ok: true, status: 'closed' };
+      };
+      const { CollabScheduler } = await load(SCHEDULER_MODULE);
+      const restarted = new CollabScheduler({
+        store: fixture.store,
+        adapters: { a: wrongAdapter },
+        cleanupTimeoutMs: 500,
+      });
+
+      const retried = await restarted.retryAbandonedDispatch(
+        fixture.runId,
+        record.cleanupId,
+      );
+      assert.equal(retried.cleanup.status, 'recovery_required', JSON.stringify(retried));
+      assert.equal(retried.cleanup.session.code, 'session_recovery_required');
+      assert.equal(resumeCalls, 0);
+      assert.equal(closeCalls, 0);
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+}
+
+test('cleanup_rejects_actual_adapter_without_object_identity', async () => {
+  const { fixture, record } = await createRetryableCleanupFixture({
+    runId: 'run-cleanup-adapter-object-identity-missing',
+    adapterId: 'cleanup-a',
+    session: {
+      handle: 'adapter-object-identity-missing-session-a',
+      officialRef: 'thread-adapter-object-identity-missing-a',
+      adapterId: 'cleanup-a',
+      participantId: 'a',
+      cwd: null,
+    },
+  });
+  try {
+    let resumeCalls = 0;
+    let closeCalls = 0;
+    const adapterWithoutIdentity = createSyntheticAdapter({ adapterId: 'cleanup-a' });
+    delete adapterWithoutIdentity.adapterId;
+    adapterWithoutIdentity.resumeSession = async (session) => {
+      resumeCalls += 1;
+      return session;
+    };
+    adapterWithoutIdentity.closeSession = async () => {
+      closeCalls += 1;
+      return { ok: true, status: 'closed' };
+    };
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: fixture.store,
+      adapters: { a: adapterWithoutIdentity },
+      cleanupTimeoutMs: 500,
+    });
+
+    const retried = await restarted.retryAbandonedDispatch(
+      fixture.runId,
+      record.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'recovery_required', JSON.stringify(retried));
+    assert.equal(retried.cleanup.session.code, 'session_recovery_required');
+    assert.equal(resumeCalls, 0);
+    assert.equal(closeCalls, 0);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_cleanup_rejects_missing_durable_participant_adapter_binding', async () => {
+  const { fixture, record } = await createRetryableCleanupFixture({
+    runId: 'run-cleanup-participant-adapter-missing',
+    adapterId: 'cleanup-a',
+    session: {
+      handle: 'participant-adapter-missing-session-a',
+      officialRef: 'thread-participant-adapter-missing-a',
+      participantId: 'a',
+      cwd: null,
+    },
+  });
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      const current = state.run.scheduler.abandonedDispatches.find(
+        (item) => item.cleanupId === record.cleanupId,
+      );
+      current.session.adapterId = null;
+      const participant = state.run.participants[0];
+      participant.adapterId = null;
+      participant.adapterBinding = 'a';
+      return { state };
+    });
+    let resumeCalls = 0;
+    let closeCalls = 0;
+    const restartedAdapter = createSyntheticAdapter({ adapterId: 'cleanup-a' });
+    restartedAdapter.resumeSession = async (session) => {
+      resumeCalls += 1;
+      return session;
+    };
+    restartedAdapter.closeSession = async () => {
+      closeCalls += 1;
+      return { ok: true, status: 'closed' };
+    };
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: fixture.store,
+      adapters: { a: restartedAdapter },
+      cleanupTimeoutMs: 500,
+    });
+
+    const retried = await restarted.retryAbandonedDispatch(
+      fixture.runId,
+      record.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'recovery_required', JSON.stringify(retried));
+    assert.equal(retried.cleanup.session.code, 'session_recovery_required');
+    assert.equal(resumeCalls, 0);
+    assert.equal(closeCalls, 0);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_cleanup_adapter_identity_rejects_ambiguous_durable_reconstruction', async () => {
+  const { fixture, record } = await createRetryableCleanupFixture({
+    runId: 'run-cleanup-legacy-ambiguous-adapter',
+    adapterId: 'cleanup-a',
+    session: {
+      handle: 'legacy-ambiguous-adapter-session-a',
+      officialRef: 'thread-legacy-ambiguous-adapter-a',
+      participantId: 'a',
+      cwd: null,
+    },
+  });
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      const current = state.run.scheduler.abandonedDispatches.find(
+        (item) => item.cleanupId === record.cleanupId,
+      );
+      current.session.adapterId = null;
+      return { state };
+    });
+    let resumeCalls = 0;
+    let closeCalls = 0;
+    const wrongAdapter = createSyntheticAdapter({ adapterId: 'other-adapter' });
+    wrongAdapter.resumeSession = async (session) => {
+      resumeCalls += 1;
+      return session;
+    };
+    wrongAdapter.closeSession = async () => {
+      closeCalls += 1;
+      return { ok: true, status: 'closed' };
+    };
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: fixture.store,
+      adapters: { a: wrongAdapter },
+      cleanupTimeoutMs: 500,
+    });
+
+    const retried = await restarted.retryAbandonedDispatch(
+      fixture.runId,
+      record.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'recovery_required', JSON.stringify(retried));
+    assert.equal(retried.cleanup.session.code, 'session_recovery_required');
+    assert.equal(resumeCalls, 0);
+    assert.equal(closeCalls, 0);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_cleanup_adapter_identity_uses_durable_participant_and_adapter_object_id', async () => {
+  const { fixture, record } = await createRetryableCleanupFixture({
+    runId: 'run-cleanup-legacy-valid-adapter',
+    adapterId: 'cleanup-a',
+    session: {
+      handle: 'legacy-valid-adapter-session-a',
+      officialRef: 'thread-legacy-valid-adapter-a',
+      participantId: 'a',
+      cwd: null,
+    },
+  });
+  try {
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      const current = state.run.scheduler.abandonedDispatches.find(
+        (item) => item.cleanupId === record.cleanupId,
+      );
+      current.session.adapterId = null;
+      state.run.participants = [];
+      return { state };
+    });
+    let resumeCalls = 0;
+    let closeCalls = 0;
+    const restartedAdapter = createSyntheticAdapter({ adapterId: 'cleanup-a' });
+    delete restartedAdapter.adapterId;
+    restartedAdapter.id = 'cleanup-a';
+    restartedAdapter.resumeSession = async (session) => {
+      resumeCalls += 1;
+      const { adapterId, ...providerSession } = session;
+      return providerSession;
+    };
+    restartedAdapter.closeSession = async () => {
+      closeCalls += 1;
+      return { ok: true, status: 'closed' };
+    };
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: fixture.store,
+      adapters: { a: restartedAdapter },
+      cleanupTimeoutMs: 500,
+    });
+
+    const retried = await restarted.retryAbandonedDispatch(
+      fixture.runId,
+      record.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'completed', JSON.stringify(retried));
+    assert.equal(resumeCalls, 1);
+    assert.equal(closeCalls, 1);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+for (const scenario of [{
+  name: 'participants_missing',
+  mutate(state, record) {
+    state.run.participants = [];
+    state.run.constraints.participants = [];
+    return record;
+  },
+}, {
+  name: 'participant_lists_conflict',
+  mutate(state, record) {
+    const constrained = state.run.constraints.participants.find(
+      (item) => item.participantId === 'a',
+    );
+    constrained.adapterId = 'conflicting-adapter';
+    return record;
+  },
+}, {
+  name: 'top_level_adapter_conflict',
+  mutate(state, record) {
+    const current = state.run.scheduler.abandonedDispatches.find(
+      (item) => item.cleanupId === record.cleanupId,
+    );
+    current.adapterId = 'conflicting-adapter';
+    return current;
+  },
+}]) {
+  for (const mode of ['live', 'rehydrate']) {
+    test(`cleanup_${mode}_rejects_${scenario.name}_durable_identity`, async () => {
+      const created = await createRetryableCleanupFixture({
+        runId: `run-cleanup-${mode}-${scenario.name}`,
+        adapterId: 'cleanup-a',
+        session: {
+          handle: `${mode}-${scenario.name}-session-a`,
+          officialRef: `thread-${mode}-${scenario.name}-a`,
+          adapterId: 'cleanup-a',
+          participantId: 'a',
+          cwd: null,
+        },
+      });
+      const { fixture, record, seedAdapter } = created;
+      try {
+        let mutatedRecord = null;
+        await fixture.store.transact(fixture.runId, {}, (state) => {
+          mutatedRecord = scenario.mutate(state, record);
+          return { state };
+        });
+
+        let resumeCalls = 0;
+        let closeCalls = 0;
+        let scheduler = fixture.scheduler;
+        if (mode === 'live') {
+          seedAdapter.resumeSession = async (session) => {
+            resumeCalls += 1;
+            return session;
+          };
+          seedAdapter.closeSession = async () => {
+            closeCalls += 1;
+            return { ok: true, status: 'closed' };
+          };
+        } else {
+          const restartedAdapter = createSyntheticAdapter({ adapterId: 'cleanup-a' });
+          restartedAdapter.resumeSession = async (session) => {
+            resumeCalls += 1;
+            return session;
+          };
+          restartedAdapter.closeSession = async () => {
+            closeCalls += 1;
+            return { ok: true, status: 'closed' };
+          };
+          const { CollabScheduler } = await load(SCHEDULER_MODULE);
+          scheduler = new CollabScheduler({
+            store: fixture.store,
+            adapters: { a: restartedAdapter },
+            cleanupTimeoutMs: 500,
+          });
+        }
+
+        const retried = await scheduler.retryAbandonedDispatch(
+          fixture.runId,
+          mutatedRecord.cleanupId,
+        );
+        assert.equal(
+          retried.cleanup.status,
+          'recovery_required',
+          JSON.stringify(retried),
+        );
+        assert.equal(retried.cleanup.session.code, 'session_recovery_required');
+        assert.equal(resumeCalls, 0);
+        assert.equal(closeCalls, 0);
+      } finally {
+        await rm(fixture.root, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+test('timed_out_cleanup_resume_cannot_restore_live_map_and_closes_late_session', async () => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const seedAdapter = createSyntheticAdapter({ adapterId: 'a' });
+  seedAdapter.openSession = async (context) => {
+    const session = {
+      handle: 'late-resume-session-a',
+      officialRef: 'thread-late-resume-a',
+      adapterId: 'a',
+      participantId: 'a',
+      cwd: context.cwd || null,
+    };
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return session;
+  };
+  seedAdapter.closeSession = async () => ({
+    ok: false,
+    code: 'seed_cleanup_failure',
+    message: 'seed retryable cleanup before restart',
+  });
+  const fixture = await setupRun({
+    runId: 'run-cleanup-late-resume',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: seedAdapter },
+    cleanupTimeoutMs: 500,
+  });
+  const resumeStarted = deferred();
+  const releaseResume = deferred();
+  const lateCloseStarted = deferred();
+  try {
+    const openRun = fixture.scheduler.run(fixture.runId);
+    await openStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releaseOpen.resolve();
+    await openRun;
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+
+    let closeCalls = 0;
+    let returnedSession = null;
+    let closedSession = null;
+    const restartedAdapter = createSyntheticAdapter({ adapterId: 'a' });
+    restartedAdapter.resumeSession = async (session) => {
+      resumeStarted.resolve();
+      await releaseResume.promise;
+      returnedSession = {
+        ...structuredClone(session),
+        resumed: true,
+      };
+      return returnedSession;
+    };
+    restartedAdapter.closeSession = async (session) => {
+      closeCalls += 1;
+      closedSession = session;
+      lateCloseStarted.resolve();
+      return { ok: true, status: 'closed' };
+    };
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: fixture.store,
+      adapters: { a: restartedAdapter },
+      cleanupTimeoutMs: 30,
+    });
+
+    const first = await restarted.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(first.cleanup.status, 'recovery_required', JSON.stringify(first));
+    await resumeStarted.promise;
+    releaseResume.resolve();
+    await Promise.race([
+      lateCloseStarted.promise,
+      new Promise((_, reject) => setTimeout(
+        () => reject(new Error('late resumed session was not closed')),
+        500,
+      )),
+    ]);
+
+    assert.equal(closeCalls, 1);
+    assert.equal(closedSession, returnedSession);
+    assert.equal(
+      restarted.runtime.liveSessions.has(`${fixture.runId}\0a`),
+      false,
+    );
+    const deadline = Date.now() + 1_000;
+    let terminal = null;
+    let lateSettlementFound = false;
+    while (Date.now() < deadline) {
+      terminal = await fixture.store.recover(fixture.runId);
+      lateSettlementFound = terminal.events.some((event) => (
+        event.type === 'dispatch_cleanup_late_resume_settled'
+        && event.cleanupId === failedRecord.cleanupId
+        && event.closeStatus === 'closed'
+      ));
+      if (lateSettlementFound) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const terminalRecord = terminal.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(terminalRecord.cleanup.status, 'recovery_required');
+    assert.equal(terminalRecord.cleanup.session.closed, undefined);
+    assert.equal(lateSettlementFound, true, JSON.stringify(terminal.events));
+  } finally {
+    releaseOpen.resolve();
+    releaseResume.resolve();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('restart_cleanup_rehydrates_codex_resume_binding_from_durable_state', async () => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const capabilityBinding = {
+    adapterId: 'codex',
+    version: 'codex-fixture-1',
+    evidenceRef: 'fixture://codex-capability',
+    configurationEvidenceRef: 'fixture://codex-configuration',
+    transport: 'app-server',
+    model: 'fixture-model',
+    effort: 'low',
+    configurationDigest: 'fixture-configuration-digest',
+  };
+  const permissionProfile = 'relay-read-only';
+  let workspace = null;
+  let executionFence = null;
+  let executionFenceBinding = null;
+  const seedAdapter = createSyntheticAdapter({ adapterId: 'codex' });
+  seedAdapter.fenceCustody = 'context';
+  const baseCapability = await seedAdapter.getCapability();
+  seedAdapter.getCapability = async () => ({
+    ...baseCapability,
+    models: ['fixture-model'],
+    supportsEffort: true,
+    efforts: ['low'],
+    modelEfforts: { 'fixture-model': ['low'] },
+    defaultModel: 'fixture-model',
+    defaultEffort: 'low',
+    transport: 'app-server',
+    catalogEvidenceRef: 'fixture://codex-catalog',
+    configurationEvidenceRef: 'fixture://codex-configuration',
+    effectiveConfigurations: [{
+      model: 'fixture-model',
+      effort: 'low',
+      evidenceRef: 'fixture://codex-configuration',
+    }],
+  });
+  seedAdapter.openSession = async (context) => {
+    const session = {
+      handle: 'codex-resume-session-a',
+      officialRef: 'thread-codex-resume-a',
+      adapterId: 'codex',
+      participantId: 'a',
+      cwd: context.cwd || null,
+      role: context.role,
+      model: 'fixture-model',
+      effort: 'low',
+      permissionProfile,
+      capabilityBinding,
+      configurationSource: {
+        model: 'fixture-model',
+        effort: 'low',
+        evidenceRef: 'fixture://codex-configuration',
+      },
+      executionFenceBinding,
+      writeScope: [...(context.writeScope || [])],
+      userId: context.userId,
+      grantVersion: context.grantVersion,
+      privateProviderState: 'must-not-enter-the-journal',
+    };
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return session;
+  };
+  seedAdapter.closeSession = async () => ({
+    ok: false,
+    code: 'seed_cleanup_failure',
+    message: 'seed retryable cleanup before restart',
+  });
+  const fixture = await setupRun({
+    runId: 'run-cleanup-codex-binding',
+    participants: [participant('a', 'codex')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: seedAdapter },
+    cleanupTimeoutMs: 500,
+  });
+  workspace = path.join(fixture.root, 'codex-cleanup-workspace');
+  await mkdir(workspace, { recursive: true });
+  executionFence = {
+    version: 1,
+    verified: true,
+    backend: 'fixture-sandbox',
+    workspaceRoot: workspace,
+    writeScope: [],
+    userId: null,
+    grantVersion: 1,
+    network: false,
+    networkPolicy: 'denied',
+  };
+  executionFenceBinding = {
+    digest: 'fixture-fence-digest',
+    writeScopeDigest: 'fixture-write-scope-digest',
+    backend: executionFence.backend,
+    workspaceRoot: workspace,
+    userId: executionFence.userId,
+    grantVersion: executionFence.grantVersion,
+  };
+  try {
+    const openRun = fixture.scheduler.run(fixture.runId);
+    const openBoundary = await Promise.race([
+      openStarted.promise.then(() => ({ status: 'opened' })),
+      openRun.then((run) => ({ status: 'run_settled', run })),
+      new Promise((resolve) => setTimeout(
+        () => resolve({ status: 'timed_out' }),
+        1_000,
+      )),
+    ]);
+    assert.equal(openBoundary.status, 'opened', JSON.stringify(openBoundary));
+    await commitCancellationAtDispatchBoundary(fixture);
+    releaseOpen.resolve();
+    await openRun;
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+    assert.deepEqual(failedRecord.session.capabilityBinding, capabilityBinding);
+    assert.equal(failedRecord.session.permissionProfile, permissionProfile);
+    assert.equal(failedRecord.session.runId, fixture.runId);
+    assert.equal(failedRecord.session.nodeId, 'n1');
+    assert.equal(failedRecord.session.turnId, failedRecord.turnId);
+    assert.deepEqual(
+      failedRecord.session.executionFenceBinding,
+      executionFenceBinding,
+    );
+    assert.equal(
+      Object.hasOwn(failedRecord.session, 'privateProviderState'),
+      false,
+    );
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.run.scheduler.workspaceHandles.n1 = {
+        runId: fixture.runId,
+        nodeId: 'n1',
+        workspace: {
+          path: workspace,
+          writeScope: [],
+          executionFence,
+        },
+        executionFence,
+      };
+      return { state };
+    });
+
+    let receivedSession = null;
+    let receivedExpected = null;
+    const restartedAdapter = createSyntheticAdapter({ adapterId: 'codex' });
+    restartedAdapter.resumeSession = async (session, expected) => {
+      receivedSession = structuredClone(session);
+      receivedExpected = structuredClone(expected);
+      return {
+        ...session,
+        resumed: true,
+      };
+    };
+    restartedAdapter.closeSession = async () => ({ ok: true, status: 'closed' });
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: fixture.store,
+      adapters: { a: restartedAdapter },
+      cleanupTimeoutMs: 500,
+    });
+
+    const retried = await restarted.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'completed', JSON.stringify(retried));
+    assert.deepEqual(receivedSession.capabilityBinding, capabilityBinding);
+    assert.equal(receivedSession.permissionProfile, permissionProfile);
+    assert.equal(receivedSession.model, 'fixture-model');
+    assert.equal(receivedSession.effort, 'low');
+    assert.deepEqual(receivedSession.executionFence, executionFence);
+    assert.deepEqual(
+      receivedSession.executionFenceBinding,
+      executionFenceBinding,
+    );
+    assert.equal(receivedSession.runId, fixture.runId);
+    assert.equal(receivedSession.nodeId, 'n1');
+    assert.equal(receivedSession.turnId, failedRecord.turnId);
+    assert.deepEqual(receivedExpected.capabilityBinding, capabilityBinding);
+    assert.equal(receivedExpected.permissionProfile, permissionProfile);
+    assert.deepEqual(receivedExpected.executionFence, executionFence);
+    assert.equal(receivedExpected.runId, fixture.runId);
+    assert.equal(receivedExpected.nodeId, 'n1');
+    assert.equal(receivedExpected.turnId, failedRecord.turnId);
+  } finally {
+    releaseOpen.resolve();
     await rm(fixture.root, { recursive: true, force: true });
   }
 });

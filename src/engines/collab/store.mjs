@@ -2584,6 +2584,37 @@ export class CollabStore {
     });
   }
 
+  async withRunEffect(runId, effect) {
+    if (typeof effect !== 'function') {
+      fail('invalid_request', 'run effect callback is required');
+    }
+    const id = ensureRunId(runId);
+    const root = await canonicalRoot(this.controlRoot);
+    if (this.halted.has(id)) {
+      fail('store_halted', `collaboration store for ${id} is halted after an ambiguous history error`);
+    }
+    return withRunLock(root, id, async ({ assertOwned }) => {
+      if (this.halted.has(id)) {
+        fail('store_halted', `collaboration store for ${id} is halted after an ambiguous history error`);
+      }
+      let recovered;
+      try {
+        recovered = await this.#recoverUnlocked(id, { truncateUncommitted: true });
+      } catch (error) {
+        this.halted.set(id, error);
+        throw error;
+      }
+      await assertOwned();
+      // The callback owns this run's exclusive lock and must not call other
+      // store methods. It returns after the external effect has been entered.
+      return effect({
+        state: clone(recovered.state),
+        boundary: clone(recovered.boundary),
+        assertOwned,
+      });
+    });
+  }
+
   async readBoundary(runId) {
     const dir = await this.runDir(runId);
     return parseBoundary(path.join(dir, 'boundary.json'), ensureRunId(runId));
