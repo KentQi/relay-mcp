@@ -7100,6 +7100,7 @@ test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_execu
         trusted: true,
         tokens: new Map(pids.map((pid) => [pid, token])),
       }),
+      cwdProbe: async () => ({ state: 'ok', cwd: root }),
       argvProbe: async () => ({ state: 'missing', reason: 'EACCES' }),
     }).catch((error) => error);
     assert.equal(failure?.code, 'writer_coverage_unknown');
@@ -7267,6 +7268,7 @@ test('collab_store_write_fails_closed_when_admission_release_is_unsafe', {
   const signal = path.join(root, 'admission-release-signal');
   const go = path.join(root, 'admission-release-go');
   const lockPath = path.join(root, '.relay', 'relay.lock');
+  const runLockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
   const savedHooks = process.env.RELAY_TEST_HOOKS;
   const savedSignal = process.env.RELAY_TEST_RELEASE_LOCK_SIGNAL;
   const savedGo = process.env.RELAY_TEST_RELEASE_LOCK_GO;
@@ -7299,7 +7301,9 @@ test('collab_store_write_fails_closed_when_admission_release_is_unsafe', {
     await writeFile(go, 'go\n', { mode: 0o600 });
     const failure = await transaction.catch((error) => error);
     assert.equal(failure?.code, 'collab_admission_busy');
+    assert.equal((await stat(runLockPath)).isFile(), true);
     await rm(lockPath, { force: true });
+    await rm(runLockPath, { force: true });
     const recovered = await store.recover(runId);
     assert.equal(recovered.state.value, 0);
   } finally {
@@ -7311,6 +7315,486 @@ test('collab_store_write_fails_closed_when_admission_release_is_unsafe', {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_post_return_direct_writer_is_caught_before_publication', {
+  skip: process.platform === 'win32'
+    ? 'POSIX publication-boundary fixture'
+    : false,
+  timeout: 45_000,
+}, async () => {
+  const root = await makeRoot('relay writer post inventory publication ');
+  const runId = 'run-post-inventory-publication';
+  const entry = path.join(root, 'src', 'index.mjs');
+  const hook = path.join(root, 'writer-hook.cjs');
+  const writerResult = path.join(root, 'writer-result.json');
+  const listPath = path.join(root, 'stable-process-list');
+  const namesPath = path.join(root, 'stable-process-names');
+  let writer = null;
+  let writerObserved = false;
+  let inventoryCalls = 0;
+  let handle = null;
+  let restoreProcessInventory = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    await writeFile(hook, [
+      "const { writeFile } = require('node:fs/promises');",
+      "const { pathToFileURL } = require('node:url');",
+      'void (async () => {',
+      '  try {',
+      '    const { CollabStore } = await import(pathToFileURL(process.env.RELAY_WRITER_STORE).href);',
+      '    const store = new CollabStore({ controlRoot: process.env.RELAY_WRITER_ROOT });',
+      '    await store.transact(process.env.RELAY_WRITER_RUN, {}, (state) => {',
+      '      state.value = 1;',
+      '      return { state };',
+      '    });',
+      '    await writeFile(process.env.RELAY_WRITER_RESULT, JSON.stringify({ ok: true }));',
+      '  } catch (error) {',
+      '    await writeFile(process.env.RELAY_WRITER_RESULT, JSON.stringify({',
+      '      ok: false,',
+      '      code: error?.code || null,',
+      '      message: error?.message || String(error),',
+      '    }));',
+      '  }',
+      '})();',
+      '',
+    ].join('\n'), 'utf8');
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: testProcessSentinel.pid,
+      name: 'sleep',
+      command: '/bin/sleep 3600',
+    }]);
+    const { discoverLegacyWriterInventory, startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async (options) => {
+      const rows = await discoverLegacyWriterInventory(options);
+      inventoryCalls += 1;
+      if (inventoryCalls !== 2) return rows;
+      writer = spawn(process.execPath, [
+        '--require',
+        hook,
+        entry,
+      ], {
+        cwd: root,
+        env: {
+          ...process.env,
+          RELAY_WRITER_STORE: STORE_MODULE,
+          RELAY_WRITER_ROOT: root,
+          RELAY_WRITER_RUN: runId,
+          RELAY_WRITER_RESULT: writerResult,
+        },
+        stdio: 'ignore',
+      });
+      await new Promise((resolve, reject) => {
+        writer.once('spawn', resolve);
+        writer.once('error', reject);
+      });
+      const deadline = Date.now() + 5_000;
+      while (!writerObserved && Date.now() < deadline) {
+        const observed = await execFile('/bin/ps', [
+          '-o',
+          'command=',
+          '-p',
+          String(writer.pid),
+        ]).catch(() => ({ stdout: '' }));
+        writerObserved = observed.stdout.includes(entry);
+        if (!writerObserved) await sleep(20);
+      }
+      await waitForPath(writerResult);
+      await writeFile(listPath, [
+        `${testProcessSentinel.pid} /bin/sleep 3600`,
+        `${writer.pid} ${process.execPath} --require ${hook} ${entry}`,
+        '',
+      ].join('\n'), 'utf8');
+      await writeFile(namesPath, [
+        `${testProcessSentinel.pid} sleep`,
+        `${writer.pid} node`,
+        '',
+      ].join('\n'), 'utf8');
+      return rows;
+    };
+    const started = await startCoordinator({
+      controlRoot: root,
+      store,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.equal(writerObserved, true, 'the real direct Relay writer was not observable');
+    assert.equal(inventoryCalls, 3, 'the post-inventory publication closure did not run');
+    assert.equal(started?.code, 'writer_coverage_unknown', JSON.stringify({
+      code: started?.code,
+      message: started?.message,
+    }));
+    assert.match(started?.cause?.message || started?.message || '', /unregistered|active relay writers/i);
+    const writerOutcome = JSON.parse(await readFile(writerResult, 'utf8'));
+    assert.equal(writerOutcome.ok, false, JSON.stringify(writerOutcome));
+    assert.equal(writerOutcome.code, 'collab_admission_busy');
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    restoreProcessInventory?.();
+    if (writer && writer.exitCode == null) {
+      writer.kill('SIGTERM');
+      await new Promise((resolve) => writer.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('collab_store_transaction_admitted_before_coordinator_fails_at_commit_boundary', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 45_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator transaction commit admission ');
+  const runId = 'run-transaction-commit-admission';
+  const runLockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+  const updaterEntered = deferred();
+  const releaseUpdater = deferred();
+  let handle = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    const transaction = store.transact(runId, {}, async (state) => {
+      updaterEntered.resolve();
+      await releaseUpdater.promise;
+      state.value = 1;
+      return { state };
+    }).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    await updaterEntered.promise;
+    let inventoryCalls = 0;
+    let transactionOutcome = null;
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async () => {
+      inventoryCalls += 1;
+      if (inventoryCalls === 2) {
+        releaseUpdater.resolve();
+        transactionOutcome = await transaction;
+      }
+      return [];
+    };
+    const started = await startCoordinator({
+      controlRoot: root,
+      store,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    if (!transactionOutcome) {
+      releaseUpdater.resolve();
+      transactionOutcome = await transaction;
+    }
+    assert.equal(inventoryCalls, 3);
+    assert.equal(transactionOutcome.ok, false, JSON.stringify(transactionOutcome));
+    assert.equal(transactionOutcome.error?.code, 'collab_admission_busy');
+    assert.equal((await stat(runLockPath)).isFile(), true);
+    await rm(runLockPath, { force: true });
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.value, 0);
+  } finally {
+    releaseUpdater.resolve();
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('collab_store_does_not_create_run_lock_directory_during_coordinator_admission', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator directory admission ');
+  const runId = 'run-directory-admission';
+  const runLockDir = path.join(root, '.relay', 'collab', '.locks');
+  let lock = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const { acquireRepoLock } = await load(path.join(ROOT, 'src', 'util.mjs'));
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    await rm(runLockDir, { recursive: true, force: true });
+    lock = await acquireRepoLock(
+      root,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(lock.ok, true);
+    const outcome = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    }).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    assert.equal(outcome.ok, false, JSON.stringify(outcome));
+    assert.equal(outcome.error?.code, 'collab_admission_busy');
+    await assert.rejects(
+      stat(runLockDir),
+      (error) => error?.code === 'ENOENT',
+      'the run-lock directory changed while coordinator admission was active',
+    );
+  } finally {
+    const released = await lock?.release().catch((error) => ({
+      ok: false,
+      warning: error?.message || String(error),
+    }));
+    assert.equal(released?.ok, true, JSON.stringify(released ?? null));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('collab_store_does_not_reclaim_stale_run_lock_during_coordinator_admission', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator stale lock admission ');
+  const runId = 'run-stale-lock-admission';
+  const runLockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+  const reclaimPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.reclaim`);
+  let lock = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const { acquireRepoLock } = await load(path.join(ROOT, 'src', 'util.mjs'));
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    const staleRecord = {
+      version: 2,
+      pid: await findExitedPid(),
+      startToken: `relay-process-start-v${PROCESS_START_TOKEN_VERSION}:fixture:0`,
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
+      acquiredAt: new Date(Date.now() - 10_000).toISOString(),
+      runId,
+      token: 'stale-lock-admission-token',
+      generation: 'stale-lock-admission-token',
+    };
+    const staleContent = `${JSON.stringify(staleRecord)}\n`;
+    await writeFile(runLockPath, staleContent, { mode: 0o600 });
+    lock = await acquireRepoLock(
+      root,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(lock.ok, true);
+    const outcome = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    }).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    assert.equal(outcome.ok, false, JSON.stringify(outcome));
+    assert.equal(outcome.error?.code, 'collab_admission_busy');
+    assert.equal(await readFile(runLockPath, 'utf8'), staleContent);
+    await assert.rejects(
+      stat(reclaimPath),
+      (error) => error?.code === 'ENOENT',
+    );
+  } finally {
+    const released = await lock?.release().catch((error) => ({
+      ok: false,
+      warning: error?.message || String(error),
+    }));
+    assert.equal(released?.ok, true, JSON.stringify(released ?? null));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_owned_admission_is_reentrant_for_store_writes', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator reentrant admission ');
+  const runId = 'run-coordinator-reentrant-admission';
+  let lock = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const { acquireRepoLock } = await load(path.join(ROOT, 'src', 'util.mjs'));
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    lock = await acquireRepoLock(
+      root,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(lock.ok, true);
+    const updated = await store.withCoordinatorAdmission({
+      controlRoot: root,
+      lock,
+    }, async () => store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    }));
+    assert.equal(updated.value, 1);
+  } finally {
+    const released = await lock?.release().catch((error) => ({
+      ok: false,
+      warning: error?.message || String(error),
+    }));
+    assert.equal(released?.ok, true, JSON.stringify(released));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_fails_closed_when_node_cwd_observation_is_missing_or_unsupported', {
+  skip: process.platform === 'win32'
+    ? 'POSIX cwd-observation fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer missing cwd ');
+  const viewer = path.join(root, 'viewer.mjs');
+  let child = null;
+  let restoreProcessInventory = null;
+  try {
+    await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [viewer], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    await sleep(50);
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: child.pid,
+      name: 'node',
+      command: `node ${viewer}`,
+    }]);
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const failure = await discoverLegacyWriterInventory({
+      cwdProbe: async () => ({ state: 'missing', reason: 'EACCES' }),
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.match(failure?.message || '', /cwd.*missing|missing.*cwd/i);
+    const unsupported = await discoverLegacyWriterInventory({
+      cwdProbe: async () => ({ state: 'unsupported', reason: 'fixture' }),
+    }).catch((error) => error);
+    assert.equal(unsupported?.code, 'writer_coverage_unknown');
+    assert.match(unsupported?.message || '', /cwd.*unsupported|unsupported.*cwd/i);
+  } finally {
+    restoreProcessInventory?.();
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_admission_release_replacement_prevents_start_handle', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission-release fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator release replacement ');
+  const signal = path.join(root, 'coordinator-release-signal');
+  const go = path.join(root, 'coordinator-release-go');
+  const lockPath = path.join(root, '.relay', 'relay.lock');
+  const savedHooks = process.env.RELAY_TEST_HOOKS;
+  const savedSignal = process.env.RELAY_TEST_RELEASE_LOCK_SIGNAL;
+  const savedGo = process.env.RELAY_TEST_RELEASE_LOCK_GO;
+  let handle = null;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    let inventoryCalls = 0;
+    const writerInventory = async () => {
+      inventoryCalls += 1;
+      if (inventoryCalls === 2) {
+        process.env.RELAY_TEST_HOOKS = '1';
+        process.env.RELAY_TEST_RELEASE_LOCK_SIGNAL = signal;
+        process.env.RELAY_TEST_RELEASE_LOCK_GO = go;
+      }
+      return [];
+    };
+    const startup = startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    await waitForPath(signal, { timeoutMs: 5_000 });
+    await writeFile(lockPath, `${JSON.stringify({
+      holder: 'replacement-coordinator-admission',
+      token: 'replacement-coordinator-token',
+      acquiredAt: new Date().toISOString(),
+      ttlMinutes: 120,
+    })}\n`, { mode: 0o600 });
+    await writeFile(go, 'go\n', { mode: 0o600 });
+    const outcome = await startup;
+    if (outcome.ok) handle = outcome.value;
+    assert.equal(outcome.ok, false, JSON.stringify({
+      code: outcome.value?.code,
+      message: outcome.value?.message,
+    }));
+    assert.equal(outcome.error?.code, 'collab_admission_busy');
+    const replacement = JSON.parse(await readFile(lockPath, 'utf8'));
+    assert.equal(replacement.holder, 'replacement-coordinator-admission');
+  } finally {
+    for (const [name, value] of Object.entries({
+      RELAY_TEST_HOOKS: savedHooks,
+      RELAY_TEST_RELEASE_LOCK_SIGNAL: savedSignal,
+      RELAY_TEST_RELEASE_LOCK_GO: savedGo,
+    })) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    if (handle) await handle.close().catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -7385,7 +7869,7 @@ test('coordinator_admission_lock_orders_writer_registration_after_previous_closi
         started?.cause?.message || started?.message || ''
       }`,
     );
-    assert.equal(closingSnapshotCount, 2);
+    assert.equal(closingSnapshotCount, 3);
     assert.equal(registrationFinishedDuringBarrier, false);
     assert.ok(started && typeof started.close === 'function', JSON.stringify({
       code: started?.code,

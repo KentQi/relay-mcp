@@ -874,35 +874,67 @@ const processExecutableInventory = async (pids, {
   return { executables, observations, misses, trusted: psInventory.trusted };
 };
 
-const processCwdInventory = async (pids) => {
-  const directories = new Map();
-  if (pids.length === 0) return directories;
-  if (process.platform === 'linux') {
-    await Promise.all(pids.map(async (pid) => {
-      const cwd = await readlink(`/proc/${pid}/cwd`).catch(() => null);
-      if (cwd) directories.set(pid, cwd);
-    }));
-    return directories;
+const normalizeCwdObservation = (observation) => {
+  if (
+    observation?.state === 'ok'
+    && typeof observation.cwd === 'string'
+    && observation.cwd
+    && path.isAbsolute(observation.cwd)
+  ) {
+    return { state: 'ok', cwd: observation.cwd };
   }
-  for (let offset = 0; offset < pids.length; offset += 128) {
-    const chunk = pids.slice(offset, offset + 128);
-    const result = await spawnCapture(
-      process.platform === 'darwin' ? DARWIN_LSOF : 'lsof',
-      [
-        '-a',
-        '-d',
-        'cwd',
-        '-p',
-        chunk.join(','),
-        '-Fn',
-      ],
-    );
-    if (!result.output) continue;
-    for (const [pid, cwd] of lsofPathMap(result.output)) {
-      directories.set(pid, cwd);
+  if (observation?.state === 'missing' || observation?.state === 'unsupported') {
+    return {
+      state: observation.state,
+      ...(observation.reason ? { reason: String(observation.reason) } : {}),
+    };
+  }
+  return {
+    state: 'missing',
+    reason: observation && typeof observation === 'object'
+      ? 'cwd_probe_malformed'
+      : 'cwd_unavailable',
+  };
+};
+
+const processCwdObservation = async (pid, { platform = process.platform } = {}) => {
+  if (platform === 'linux') {
+    try {
+      const cwd = await readlink(`/proc/${pid}/cwd`);
+      return path.isAbsolute(cwd)
+        ? { state: 'ok', cwd }
+        : { state: 'missing', reason: 'invalid_procfs_cwd' };
+    } catch (error) {
+      return { state: 'missing', reason: error?.code || error?.message || 'unreadable_cwd' };
     }
   }
-  return directories;
+  if (platform === 'darwin') {
+    const result = await spawnCapture(DARWIN_LSOF, [
+      '-a',
+      '-d',
+      'cwd',
+      '-p',
+      String(pid),
+      '-Fn',
+    ]);
+    const cwd = lsofPathMap(result.output).get(pid);
+    return result.ok && cwd && path.isAbsolute(cwd)
+      ? { state: 'ok', cwd }
+      : { state: 'missing', reason: result.ok ? 'lsof_cwd_miss' : 'lsof_cwd_unavailable' };
+  }
+  return { state: 'unsupported', platform };
+};
+
+const requireCwdObservation = ({ observation, pid, platform }) => {
+  const normalized = normalizeCwdObservation(observation);
+  if (normalized.state !== 'ok') {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      `Node process cwd is ${normalized.state} for pid ${pid} on ${platform}; writer coverage is unknown`,
+      { retryable: false, pid, reason: normalized.reason || normalized.state },
+    );
+  }
+  return normalized;
 };
 
 const visibleNodeCommand = (command, executable) => {
@@ -1041,6 +1073,7 @@ export const discoverLegacyWriterInventory = async ({
   darwinLibprocCommand = '/usr/bin/python3',
   strongIdentityInventory = strongProcessIdentityInventory,
   argvProbe = processArgv,
+  cwdProbe = processCwdObservation,
   onInventoryBarrier = null,
 } = {}) => {
   if (platform === 'win32') {
@@ -1295,7 +1328,6 @@ export const discoverLegacyWriterInventory = async ({
   const nonNodeRecords = [];
   const nodeClassifications = [];
   const nodePids = verifiedNodePids;
-  const directories = await processCwdInventory(nodePids);
   for (const pid of verifiedPids) {
     const record = verifiedExecutables.get(pid);
     if (!isNodeExecutablePath(record.executable)) {
@@ -1322,7 +1354,12 @@ export const discoverLegacyWriterInventory = async ({
           { retryable: false, pid },
         );
       }
-      const cwd = directories.get(pid) || null;
+      const cwdObservation = requireCwdObservation({
+        observation: await cwdProbe(pid, { platform }),
+        pid,
+        platform,
+      });
+      const cwd = cwdObservation.cwd;
       const argvObservation = requireArgvObservation({
         observation: await argvProbe(pid, { platform }),
         pid,
@@ -1338,6 +1375,7 @@ export const discoverLegacyWriterInventory = async ({
         pid,
         record,
         cwd,
+        cwdObservation,
         command,
         argv,
         argvObservation,
@@ -1434,17 +1472,22 @@ export const discoverLegacyWriterInventory = async ({
   }
 
   const finalNodePids = nodeClassifications.map(({ pid }) => pid);
-  const finalDirectories = await processCwdInventory(finalNodePids);
   const finalClassifications = [];
   for (const decision of nodeClassifications) {
     const {
       pid,
       record,
+      cwdObservation: initialCwdObservation,
       argvObservation: initialArgvObservation,
       classification: initialClassification,
     } = decision;
     const command = finalCommands.get(pid) || null;
-    const cwd = finalDirectories.get(pid) || null;
+    const cwdObservation = requireCwdObservation({
+      observation: await cwdProbe(pid, { platform }),
+      pid,
+      platform,
+    });
+    const cwd = cwdObservation.cwd;
     const argvObservation = requireArgvObservation({
       observation: await argvProbe(pid, { platform }),
       pid,
@@ -1478,6 +1521,13 @@ export const discoverLegacyWriterInventory = async ({
         { retryable: false, pid },
       );
     }
+    if (cwdObservation.cwd !== initialCwdObservation.cwd) {
+      coordinatorFailure(
+        'writer_coverage_unknown',
+        `cwd changed at the inventory decision boundary for pid ${pid}`,
+        { retryable: false, pid },
+      );
+    }
     const classification = await isDirectRelayEntryExecution(command, {
       argv,
       cwd,
@@ -1500,6 +1550,7 @@ export const discoverLegacyWriterInventory = async ({
       pid,
       record,
       cwd,
+      cwdObservation,
       command,
       argv,
       argvObservation,
@@ -1583,11 +1634,22 @@ export const discoverLegacyWriterInventory = async ({
       );
     }
   }
-  const postDirectories = await processCwdInventory(finalNodePids);
   for (const decision of finalClassifications) {
-    const { pid, record, cwd, command, classification } = decision;
+    const {
+      pid,
+      record,
+      cwd,
+      cwdObservation,
+      command,
+      classification,
+    } = decision;
     const postCommand = postDecisionCommands.get(pid) || null;
-    const postCwd = postDirectories.get(pid) || null;
+    const postCwdObservation = requireCwdObservation({
+      observation: await cwdProbe(pid, { platform }),
+      pid,
+      platform,
+    });
+    const postCwd = postCwdObservation.cwd;
     const postArgvObservation = requireArgvObservation({
       observation: await argvProbe(pid, { platform }),
       pid,
@@ -1607,6 +1669,7 @@ export const discoverLegacyWriterInventory = async ({
       !postCommand
       || postCommand !== command
       || postCwd !== cwd
+      || postCwdObservation.cwd !== cwdObservation.cwd
       || !sameArgvObservation(postArgvObservation, decision.argvObservation)
       || postClassification.writer !== classification.writer
       || postClassification.ambiguous !== classification.ambiguous
@@ -1672,7 +1735,14 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false },
     );
   }
-  const closingDirectories = await processCwdInventory(finalNodePids);
+  const closingCwdObservations = new Map();
+  for (const pid of finalNodePids) {
+    closingCwdObservations.set(pid, requireCwdObservation({
+      observation: await cwdProbe(pid, { platform }),
+      pid,
+      platform,
+    }));
+  }
   const closingArgv = new Map();
   for (const pid of finalNodePids) {
     closingArgv.set(pid, requireArgvObservation({
@@ -1705,12 +1775,14 @@ export const discoverLegacyWriterInventory = async ({
       pid,
       record,
       cwd,
+      cwdObservation,
       command,
       argvObservation,
       classification,
     } = decision;
     const closingCommand = closingCommands.get(pid) ?? null;
-    const closingCwd = closingDirectories.get(pid) ?? null;
+    const closingCwdObservation = closingCwdObservations.get(pid);
+    const closingCwd = closingCwdObservation.cwd;
     const closingProcessArgv = closingArgv.get(pid);
     const closingExecutable = closingExecutables.executables.get(pid);
     const closingObservation = closingExecutables.observations.get(pid);
@@ -1720,6 +1792,7 @@ export const discoverLegacyWriterInventory = async ({
     if (
       closingCommand !== command
       || closingCwd !== cwd
+      || closingCwdObservation.cwd !== cwdObservation.cwd
       || !sameArgvObservation(closingProcessArgv, argvObservation)
       || closingExecutable !== record.executable
       || (
@@ -1752,6 +1825,7 @@ export const discoverLegacyWriterInventory = async ({
       pid,
       record,
       cwd: closingCwd,
+      cwdObservation: closingCwdObservation,
       command: closingCommand,
       argv: closingArgvValue,
       argvObservation: closingProcessArgv,
@@ -1780,9 +1854,14 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false },
     );
   }
-  const terminalDirectories = await processCwdInventory(finalNodePids);
+  const terminalCwdObservations = new Map();
   const terminalArgv = new Map();
   for (const pid of finalNodePids) {
+    terminalCwdObservations.set(pid, requireCwdObservation({
+      observation: await cwdProbe(pid, { platform }),
+      pid,
+      platform,
+    }));
     terminalArgv.set(pid, requireArgvObservation({
       observation: await argvProbe(pid, { platform }),
       pid,
@@ -1817,9 +1896,18 @@ export const discoverLegacyWriterInventory = async ({
   }
   const terminalClassifications = [];
   for (const decision of authoritativeClassifications) {
-    const { pid, record, cwd, command, argvObservation, classification } = decision;
+    const {
+      pid,
+      record,
+      cwd,
+      cwdObservation,
+      command,
+      argvObservation,
+      classification,
+    } = decision;
     const terminalCommand = terminalCommands.get(pid) ?? null;
-    const terminalCwd = terminalDirectories.get(pid) ?? null;
+    const terminalCwdObservation = terminalCwdObservations.get(pid);
+    const terminalCwd = terminalCwdObservation.cwd;
     const terminalProcessArgv = terminalArgv.get(pid);
     const terminalExecutable = terminalExecutables.executables.get(pid);
     const terminalObservation = terminalExecutables.observations.get(pid);
@@ -1829,6 +1917,7 @@ export const discoverLegacyWriterInventory = async ({
     if (
       terminalCommand !== command
       || terminalCwd !== cwd
+      || terminalCwdObservation.cwd !== cwdObservation.cwd
       || !sameArgvObservation(terminalProcessArgv, argvObservation)
       || terminalExecutable !== record.executable
       || (
@@ -3032,16 +3121,9 @@ const dispatchRequest = async ({
   if (testMode && request.kind === 'internal_cancel') {
     const requestId = request.requestId || `cancel-${randomUUID()}`;
     try {
-      const recovered = await store.recover(request.runId);
-      const identity = {
-        kind: 'initiator',
-        id: recovered.state.run.initiatorId,
-        authenticated: true,
-      };
       const receipt = await scheduler.cancel(request.runId, {
         nodeId: request.nodeId || null,
         requestId,
-        identity,
       });
       return {
         ok: true,
@@ -3238,6 +3320,7 @@ export const startCoordinator = async ({
   const expiresAt = new Date(Date.now() + boundedEndpointTtlMs).toISOString();
   const principalIdentity = currentPrincipal();
   const rootId = endpointRootId(paths.controlRoot);
+  const collabStore = store || new CollabStore({ controlRoot: paths.controlRoot });
   const legacyOwner = await readLiveCoordinatorOwner(
     await legacyEndpointPaths(paths.controlRoot),
   );
@@ -3262,15 +3345,45 @@ export const startCoordinator = async ({
     );
   }
   let ownerStartToken;
+  let admissionOperationError = null;
   try {
     await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
-    ownerStartToken = await acquireOwnership(paths, generation, {
+    // This bounded post-return scan closes the inventory callback boundary.
+    // File-backed writes remain blocked by the same admission lock beyond it.
+    await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
+    ownerStartToken = await collabStore.withCoordinatorAdmission({
+      controlRoot: paths.controlRoot,
+      lock: admissionLock,
+    }, async () => acquireOwnership(paths, generation, {
       expiresAt,
       ownerPrincipal: principalIdentity.id,
       rootId,
-    });
+    }));
+  } catch (error) {
+    admissionOperationError = error;
+    throw error;
   } finally {
-    await admissionLock.release();
+    let release = null;
+    let releaseError = null;
+    try {
+      release = await admissionLock.release();
+    } catch (error) {
+      releaseError = error;
+    }
+    if (!release?.ok || releaseError) {
+      await removeEndpointFiles(paths);
+      coordinatorFailure(
+        'collab_admission_busy',
+        `coordinator admission could not be released safely: ${
+          release?.warning || releaseError?.message || 'lock ownership changed during release'
+        }`,
+        {
+          retryable: true,
+          holder: release?.holder || null,
+          cause: admissionOperationError || releaseError || null,
+        },
+      );
+    }
   }
   let processTreeRecovery;
   try {
@@ -3339,7 +3452,6 @@ export const startCoordinator = async ({
     }
     throw error;
   }
-  const collabStore = store || new CollabStore({ controlRoot: paths.controlRoot });
   const gitRoot = await gitRun(paths.controlRoot, 'rev-parse', '--git-dir');
   let worktreeManager = suppliedWorktreeManager;
   if (gitRoot.ok && !worktreeManager) {
@@ -3538,31 +3650,39 @@ export const startCoordinator = async ({
         socket.end(`${JSON.stringify({ ok: false, code: 'invalid_json' })}\n`);
         return;
       }
-      let response;
+      let requestSettled;
+      const requestWork = new Promise((resolve) => { requestSettled = resolve; });
+      pendingWork.add(requestWork);
       try {
-        response = await dispatchRequest({
-          request,
-          endpoint,
-          store: collabStore,
-          scheduler,
-          finalizer: collabFinalizer,
-          brokerByToken,
-          connections,
-          authorizeStart,
-          testMode,
-          hostConfigGeneration,
-          close,
-          scheduleRun,
-          trackBackground,
-        });
-      } catch (error) {
-        response = {
-          ok: false,
-          code: error?.code || 'coordinator_error',
-          message: error?.message || String(error),
-        };
+        let response;
+        try {
+          response = await dispatchRequest({
+            request,
+            endpoint,
+            store: collabStore,
+            scheduler,
+            finalizer: collabFinalizer,
+            brokerByToken,
+            connections,
+            authorizeStart,
+            testMode,
+            hostConfigGeneration,
+            close,
+            scheduleRun,
+            trackBackground,
+          });
+        } catch (error) {
+          response = {
+            ok: false,
+            code: error?.code || 'coordinator_error',
+            message: error?.message || String(error),
+          };
+        }
+        if (!socket.destroyed) socket.end(`${JSON.stringify(response)}\n`);
+      } finally {
+        pendingWork.delete(requestWork);
+        requestSettled();
       }
-      if (!socket.destroyed) socket.end(`${JSON.stringify(response)}\n`);
     });
   });
 
