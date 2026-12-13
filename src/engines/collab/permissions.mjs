@@ -6,6 +6,7 @@ import {
   COLLAB_MODES,
   COLLAB_ERROR_CODES,
   collabConstraintsDigest,
+  collabProviderActionDigest,
   validateCollabRequest,
   collabWriteScopeAllows,
 } from './contract.mjs';
@@ -212,6 +213,7 @@ const normalizeAction = (raw) => {
 };
 
 const actionDigest = (action) => collabConstraintsDigest(action);
+const providerActionDigestFor = (action) => collabProviderActionDigest(action);
 const approvalDigest = (value) =>
   createHash('sha256')
     .update(collabConstraintsDigest(value))
@@ -219,6 +221,22 @@ const approvalDigest = (value) =>
 
 const sameJson = (left, right) =>
   collabConstraintsDigest(left) === collabConstraintsDigest(right);
+
+const officialRequestKey = ({
+  officialRequestId,
+  runId,
+  nodeId,
+  turnId,
+  grantVersion,
+  sessionKey = null,
+}) => [
+  officialRequestId,
+  runId,
+  nodeId,
+  turnId,
+  grantVersion,
+  sessionKey,
+].join('\0');
 
 const contained = (root, candidate, allowEqual = false) => {
   const relative = path.relative(root, candidate);
@@ -782,8 +800,8 @@ export const createApprovalStore = async ({
         'approval validity cannot exceed the user-bound startGrant expiry',
       );
     }
-    const writeScope = normalizedArray(request.writeScope);
-    if (!writeScope) {
+    const requestedWriteScope = normalizedArray(request.writeScope);
+    if (!requestedWriteScope) {
       return failure('invalid_request', 'invalid_request', 'writeScope must be an array of paths');
     }
     const participantId = request.actor.participantId || request.actor.id;
@@ -802,21 +820,96 @@ export const createApprovalStore = async ({
     }
     const normalized = normalizeAction(request.action);
     if (!normalized.ok) return normalized;
+    const providerAction = Object.hasOwn(request, 'providerAction')
+      ? request.providerAction
+      : request.action;
+    if (!providerAction || typeof providerAction !== 'object' || Array.isArray(providerAction)) {
+      return failure(
+        'invalid_request',
+        'provider_action_required',
+        'permission request must bind the original structured provider action',
+      );
+    }
+    const providerActionDigest = providerActionDigestFor(providerAction);
     const digest = actionDigest(normalized.action);
-    const officialKey = [
-      request.officialRequestId,
-      request.runId,
-      request.nodeId,
-      request.turnId,
-      request.grantVersion,
-    ].join('\0');
+    const participantWriteScope = normalizedArray(
+      request.participantWriteScope ?? fixedParticipant.writeScope ?? [],
+    );
+    const nodeWriteScope = normalizedArray(
+      request.nodeWriteScope ?? requestedWriteScope,
+    );
+    const executionFenceWriteScope = normalizedArray(
+      request.executionFenceWriteScope ?? requestedWriteScope,
+    );
+    const effectiveWriteScope = normalizedArray(
+      request.effectiveWriteScope ?? requestedWriteScope,
+    );
+    if (
+      !participantWriteScope
+      || !nodeWriteScope
+      || !executionFenceWriteScope
+      || !effectiveWriteScope
+    ) {
+      return failure(
+        'invalid_request',
+        'invalid_request',
+        'approval scopes must be arrays of repository-relative paths',
+      );
+    }
+    const workspaceHandle = request.workspaceHandle == null
+      ? null
+      : structuredClone(request.workspaceHandle);
+    const workspaceDigest = collabConstraintsDigest(workspaceHandle);
+    const policy = executionPolicyForProfile(adapterId);
+    const policyDigest = collabConstraintsDigest(policy);
+    const sessionKey = nonEmptyString(request.sessionKey)
+      ? request.sessionKey
+      : null;
+    const officialKey = officialRequestKey({
+      officialRequestId: request.officialRequestId,
+      runId: request.runId,
+      nodeId: request.nodeId,
+      turnId: request.turnId,
+      grantVersion: request.grantVersion,
+      sessionKey,
+    });
     const existingId = officialRequests.get(officialKey);
     if (existingId) {
       const existing = approvals.get(existingId);
-      if (sameJson(existing.action, normalized.action)) {
+      if (
+        existing
+        && existing.status === 'pending'
+        && existing.providerActionDigest === providerActionDigest
+        && sameJson(existing.action, normalized.action)
+        && sameJson(existing.participantWriteScope, participantWriteScope)
+        && sameJson(existing.nodeWriteScope, nodeWriteScope)
+        && sameJson(existing.executionFenceWriteScope, executionFenceWriteScope)
+        && sameJson(existing.effectiveWriteScope, effectiveWriteScope)
+        && existing.workspaceDigest === workspaceDigest
+        && existing.expiresAt === request.expiresAt
+        && existing.policyDigest === policyDigest
+      ) {
         return success('pending', { approval: structuredClone(existing), replayed: true });
       }
-      return failure('invalid_request', 'idempotency_conflict', 'official request was reused for a different action');
+      if (!existing?.providerActionDigest) {
+        return failure(
+          'paused',
+          'permission_rebind_required',
+          'legacy pending permission lacks exact provider-action evidence and must be requested again',
+        );
+      }
+      if (existing?.status === 'consumed') {
+        return failure(
+          'paused',
+          'approval_consumed',
+          'the official request ID was already consumed',
+        );
+      }
+      return failure(
+        'invalid_request',
+        'idempotency_conflict',
+        'official request was reused for a different action, scope, workspace, policy, or expiry',
+      );
     }
 
     counter += 1;
@@ -827,6 +920,8 @@ export const createApprovalStore = async ({
       grantVersion: request.grantVersion,
       officialRequestId: request.officialRequestId,
       action: normalized.action,
+      providerActionDigest,
+      policyDigest,
     }).slice(0, 16)}`;
     const approval = {
       approvalId,
@@ -838,9 +933,22 @@ export const createApprovalStore = async ({
       nodeId: request.nodeId,
       turnId: request.turnId,
       grantVersion: request.grantVersion,
-      writeScope: structuredClone(writeScope),
+      sessionKey,
+      writeScope: structuredClone(effectiveWriteScope),
+      participantWriteScope: structuredClone(participantWriteScope),
+      nodeWriteScope: structuredClone(nodeWriteScope),
+      executionFenceWriteScope: structuredClone(executionFenceWriteScope),
+      effectiveWriteScope: structuredClone(effectiveWriteScope),
+      workspaceHandle,
+      workspaceDigest,
       action: structuredClone(normalized.action),
       actionDigest: digest,
+      providerActionDigest,
+      providerEventSeq: Number.isSafeInteger(request.providerEventSeq)
+        ? request.providerEventSeq
+        : null,
+      policy,
+      policyDigest,
       expiresAt: request.expiresAt,
       requestedAt: new Date(current).toISOString(),
       decision: null,
@@ -870,6 +978,31 @@ export const createApprovalStore = async ({
     const approval = approvals.get(decision.approvalId);
     if (!approval) {
       return failure('not_found', 'not_found', 'approval request was not found');
+    }
+    if (
+      decision.actionDigest !== undefined
+      && decision.actionDigest !== approval.actionDigest
+    ) {
+      return failure('paused', 'approval_mismatch', 'normalized permission action changed');
+    }
+    if (!approval.providerActionDigest) {
+      return failure(
+        'paused',
+        'permission_rebind_required',
+        'legacy pending permission lacks exact provider-action evidence',
+      );
+    }
+    if (
+      decision.providerActionDigest !== undefined
+      && decision.providerActionDigest !== approval.providerActionDigest
+    ) {
+      return failure('paused', 'approval_mismatch', 'provider permission action changed');
+    }
+    if (
+      decision.policyDigest !== undefined
+      && decision.policyDigest !== approval.policyDigest
+    ) {
+      return failure('paused', 'policy_changed', 'permission execution policy changed');
     }
     if (now() >= approval.expiresAt) {
       approval.status = 'expired';
@@ -937,10 +1070,38 @@ export const createApprovalStore = async ({
     if (!sameJson(binding.writeScope, approval.writeScope)) {
       return failure('paused', 'write_scope_changed', 'writeScope changed after approval');
     }
+    for (const key of [
+      'participantWriteScope',
+      'nodeWriteScope',
+      'executionFenceWriteScope',
+      'effectiveWriteScope',
+    ]) {
+      if (
+        binding[key] !== undefined
+        && !sameJson(binding[key], approval[key])
+      ) {
+        return failure('paused', 'write_scope_changed', `${key} changed after approval`);
+      }
+    }
+    if (
+      binding.workspaceHandle !== undefined
+      && collabConstraintsDigest(binding.workspaceHandle) !== approval.workspaceDigest
+    ) {
+      return failure('paused', 'workspace_changed', 'workspace handle changed after approval');
+    }
     const normalizedBinding = normalizeAction(binding.action);
     if (!normalizedBinding.ok) return normalizedBinding;
     if (actionDigest(normalizedBinding.action) !== approval.actionDigest) {
       return failure('paused', 'action_changed', 'action changed after approval');
+    }
+    const providerBinding = Object.hasOwn(binding, 'providerAction')
+      ? providerActionDigestFor(binding.providerAction)
+      : binding.providerActionDigest;
+    if (
+      providerBinding !== undefined
+      && providerBinding !== approval.providerActionDigest
+    ) {
+      return failure('paused', 'action_changed', 'provider action changed after approval');
     }
     const policyCheck = validateExecutionAction(adapterId, normalizedBinding.action);
     if (!policyCheck.ok) return policyCheck;
@@ -987,6 +1148,13 @@ export const createApprovalStore = async ({
     }
     const approval = approvals.get(decision.approvalId);
     if (!approval) return failure('not_found', 'unknown_approval', 'approval request was not found');
+    if (!approval.providerActionDigest) {
+      return failure(
+        'paused',
+        'permission_rebind_required',
+        'legacy pending permission lacks exact provider-action evidence',
+      );
+    }
     if (approval.usedAt || approval.status === 'consumed') {
       return failure('paused', 'approval_consumed', 'approval has already been consumed');
     }
@@ -1000,7 +1168,19 @@ export const createApprovalStore = async ({
       approval.decision !== decision.decision
       || approval.turnId !== decision.turnId
       || approval.actionDigest !== decision.actionDigest
+      || (
+        decision.providerActionDigest !== undefined
+        && approval.providerActionDigest !== decision.providerActionDigest
+      )
       || approval.grantVersion !== decision.grantVersion
+      || (
+        decision.workspaceDigest !== undefined
+        && approval.workspaceDigest !== decision.workspaceDigest
+      )
+      || (
+        decision.policyDigest !== undefined
+        && approval.policyDigest !== decision.policyDigest
+      )
     ) {
       return failure('paused', 'approval_mismatch', 'permission continuation does not match pending approval');
     }
@@ -1017,6 +1197,29 @@ export const createApprovalStore = async ({
       authorizeApproval,
       executeApproval,
       consumePermissionApproval,
+      restoreApprovals(records = []) {
+        let restored = 0;
+        for (const record of records) {
+          if (
+            !record
+            || typeof record !== 'object'
+            || !nonEmptyString(record.approvalId)
+            || !nonEmptyString(record.officialRequestId)
+            || approvals.has(record.approvalId)
+          ) {
+            continue;
+          }
+          const approval = structuredClone(record);
+          approvals.set(approval.approvalId, approval);
+          officialRequests.set(officialRequestKey(approval), approval.approvalId);
+          const counterMatch = /^approval-(\d+)-/.exec(approval.approvalId);
+          if (counterMatch) {
+            counter = Math.max(counter, Number(counterMatch[1]) || 0);
+          }
+          restored += 1;
+        }
+        return restored;
+      },
       getApproval(approvalId) {
         const approval = approvals.get(approvalId);
         return approval ? structuredClone(approval) : null;

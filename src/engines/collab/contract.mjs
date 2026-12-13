@@ -1466,6 +1466,11 @@ const canonicalJson = (value) => JSON.stringify(canonicalValue(value));
 export const collabConstraintsDigest = (constraints) =>
   `sha256:${createHash('sha256').update(canonicalJson(constraints)).digest('hex')}`;
 
+// Provider actions are immutable evidence. Hash them exactly as emitted instead
+// of applying path, argument, or content normalization first.
+export const collabProviderActionDigest = (action) =>
+  `sha256:${createHash('sha256').update(canonicalJson(action)).digest('hex')}`;
+
 export const collabRequestDigest = (request) =>
   `sha256:${createHash('sha256').update(canonicalJson(request)).digest('hex')}`;
 

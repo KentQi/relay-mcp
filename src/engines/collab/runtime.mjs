@@ -1,15 +1,48 @@
 import { realpath } from 'node:fs/promises';
-import { collabConstraintsDigest } from './contract.mjs';
+import {
+  collabConstraintsDigest,
+  collabProviderActionDigest,
+  collabWriteScopeAllows,
+} from './contract.mjs';
 import {
   isTrustedCollabExecutionFence,
   validateCollabExecutionFenceHandle,
   validateCollabExecutionFenceObservation,
 } from './execution-fence.mjs';
-import { createApprovalStore, validateExecutionAction } from './permissions.mjs';
+import {
+  createApprovalStore,
+  executionPolicyForProfile,
+  validateExecutionAction,
+} from './permissions.mjs';
 
 const clone = (value) => structuredClone(value);
 
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value || {}, key);
+
+const livePermissionKey = (runId, officialRequestId) =>
+  `${runId}\0${officialRequestId}`;
+
+const startTurnKey = (input, session) => [
+  input?.runId || null,
+  input?.participantId || session?.participantId || null,
+  session?.relaySessionId
+    || session?.officialSessionId
+    || session?.officialRef
+    || session?.handle
+    || 'session',
+].join('\0');
+
+const intersectWriteScopes = (...scopes) => {
+  const normalized = scopes
+    .filter(Array.isArray)
+    .map((scope) => [...new Set(scope)]);
+  if (normalized.length === 0) return [];
+  const candidates = [...new Set(normalized.flat())];
+  return candidates.filter((candidate) =>
+    normalized.every((allowed) =>
+      allowed.some((scope) =>
+        collabWriteScopeAllows([scope], candidate))));
+};
 
 const receiptLike = (value) => (
   value
@@ -393,6 +426,8 @@ export class CollabRuntime {
     this.approvalStoreFactory = approvalStoreFactory;
     this.approvalStores = new Map();
     this.pendingPermissions = new Map();
+    this.approvalBindings = new Map();
+    this.startTurnLocks = new Map();
     this.liveSessions = new Map();
     this.liveSessionFenceBindings = new Map();
     this.liveTurns = new Map();
@@ -473,6 +508,13 @@ export class CollabRuntime {
     });
     if (!created?.ok || !created.store) {
       return normalizedFailure(created, 'createApprovalStore', 'permission_binding_unavailable');
+    }
+    const persisted = [
+      ...Object.values(run.pendingApprovals || {}),
+      ...Object.values(run.approvals || {}),
+    ];
+    if (typeof created.store.restoreApprovals === 'function') {
+      created.store.restoreApprovals(persisted);
     }
     this.approvalStores.set(key, {
       adapterId,
@@ -645,6 +687,112 @@ export class CollabRuntime {
       this.liveTurns.set(`${runId}\0${participantId}`, turn);
     }
     return turn;
+  }
+
+  releaseApprovalBinding(approvalId) {
+    const binding = this.approvalBindings.get(approvalId);
+    if (binding) {
+      this.pendingPermissions.delete(
+        livePermissionKey(binding.runId, binding.officialRequestId),
+      );
+      this.approvalBindings.delete(approvalId);
+    }
+    return Boolean(binding);
+  }
+
+  pruneExpiredPermissionBindings(runId) {
+    let removed = 0;
+    const now = this.now();
+    for (const [key, pending] of this.pendingPermissions) {
+      if (
+        pending?.runId === runId
+        && Number.isFinite(pending.expiresAt)
+        && now >= pending.expiresAt
+      ) {
+        this.pendingPermissions.delete(key);
+        if (pending.approvalId) this.approvalBindings.delete(pending.approvalId);
+        removed += 1;
+      }
+    }
+    for (const [approvalId, binding] of this.approvalBindings) {
+      if (
+        binding?.runId === runId
+        && Number.isFinite(binding.expiresAt)
+        && now >= binding.expiresAt
+      ) {
+        this.approvalBindings.delete(approvalId);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  releaseSessionBindings({ runId, participantId = null } = {}) {
+    if (!runId) return 0;
+    let removed = 0;
+    for (const [approvalId, binding] of this.approvalBindings) {
+      if (
+        binding?.runId === runId
+        && (!participantId || binding.participantId === participantId)
+      ) {
+        this.approvalBindings.delete(approvalId);
+        removed += 1;
+      }
+    }
+    for (const [key, pending] of this.pendingPermissions) {
+      if (
+        pending?.runId === runId
+        && (!participantId || pending.participantId === participantId)
+      ) {
+        this.pendingPermissions.delete(key);
+      }
+    }
+    for (const key of this.liveSessions.keys()) {
+      if (
+        key.startsWith(`${runId}\0`)
+        && (!participantId || key === `${runId}\0${participantId}`)
+      ) {
+        this.liveSessions.delete(key);
+        this.liveSessionFenceBindings.delete(key);
+        this.liveTurns.delete(key);
+      }
+    }
+    for (const key of this.startTurnLocks.keys()) {
+      if (
+        key.startsWith(`${runId}\0`)
+        && (!participantId || key.startsWith(`${runId}\0${participantId}\0`))
+      ) {
+        this.startTurnLocks.delete(key);
+      }
+    }
+    return removed;
+  }
+
+  async closeSession(adapter, session, {
+    runId = session?.runId || null,
+    participantId = session?.participantId || null,
+  } = {}) {
+    let receipt = success('closed');
+    try {
+      if (typeof adapter?.closeSession === 'function') {
+        const closed = await adapter.closeSession(session);
+        receipt = receiptLike(closed)
+          ? (closed.ok === true
+              ? closed
+              : normalizedFailure(closed, 'closeSession'))
+          : success('closed', { receipt: sanitize(closed ?? null) });
+      }
+      if (session && typeof session === 'object') session.closed = true;
+    } catch (error) {
+      receipt = failure(
+        'error',
+        error?.code || 'adapter_error',
+        error?.message || String(error),
+      );
+    } finally {
+      this.releaseSessionBindings({ runId, participantId });
+    }
+    return receipt;
   }
 
   sessionContext({ run, node, participant, workspace, executionFence }) {
@@ -880,6 +1028,10 @@ export class CollabRuntime {
       }
       if (receipt.ok !== true) {
         if (['native_resume_unavailable', 'capability_unsupported'].includes(receipt.code)) {
+          this.releaseSessionBindings({
+            runId: context.runId,
+            participantId: context.participantId,
+          });
           return success('rebuild', {
             session: null,
             reason: receipt.message,
@@ -889,6 +1041,10 @@ export class CollabRuntime {
         return normalizedFailure(receipt, 'resumeSession');
       }
       if (receipt.status === 'rebuild_required' || receipt.mode === 'rebuild') {
+        this.releaseSessionBindings({
+          runId: context.runId,
+          participantId: context.participantId,
+        });
         return success('rebuild', {
           session: null,
           reason: receipt.reason || 'native resume unavailable',
@@ -915,6 +1071,10 @@ export class CollabRuntime {
         : bound;
     } catch (error) {
       if (['native_resume_unavailable', 'capability_unsupported'].includes(error?.code)) {
+        this.releaseSessionBindings({
+          runId: context.runId,
+          participantId: context.participantId,
+        });
         return success('rebuild', {
           session: null,
           reason: error?.message || String(error),
@@ -936,6 +1096,22 @@ export class CollabRuntime {
     if (typeof adapter?.startTurn !== 'function') {
       return failure('capability_unavailable', 'capability_unavailable', 'adapter does not implement startTurn');
     }
+    this.pruneExpiredPermissionBindings(input.runId);
+    const lockKey = startTurnKey(input, session);
+    if (this.startTurnLocks.has(lockKey)) {
+      return failure(
+        'paused',
+        'turn_in_progress',
+        'the managed session already has an active turn',
+      );
+    }
+    const lock = {
+      runId: input.runId || null,
+      participantId: input.participantId || session?.participantId || null,
+      turnId: input.turnId || null,
+      startedAt: new Date(this.now()).toISOString(),
+    };
+    this.startTurnLocks.set(lockKey, lock);
     const liveFenceBinding = this.liveSessionFenceBindings.get(
       `${input.runId}\0${input.participantId}`,
     );
@@ -954,7 +1130,10 @@ export class CollabRuntime {
           trustedIdentity: factoryIdentity,
         },
       );
-      if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'startTurn');
+      if (!fenceCheck.ok) {
+        this.startTurnLocks.delete(lockKey);
+        return normalizedFailure(fenceCheck, 'startTurn');
+      }
     }
     const hadSessionFence = Object.hasOwn(session || {}, 'executionFence');
     const previousSessionFence = session?.executionFence;
@@ -964,6 +1143,7 @@ export class CollabRuntime {
         session.executionFence = liveFenceBinding.executionFence;
         attachedLiveFence = true;
       } catch {
+        this.startTurnLocks.delete(lockKey);
         return failure(
           'invalid_request',
           'session_fence_mismatch',
@@ -990,6 +1170,9 @@ export class CollabRuntime {
         sideEffect: error?.sideEffect || 'unknown',
       };
     } finally {
+      if (this.startTurnLocks.get(lockKey) === lock) {
+        this.startTurnLocks.delete(lockKey);
+      }
       if (attachedLiveFence) {
         if (hadSessionFence) {
           session.executionFence = previousSessionFence;
@@ -1077,18 +1260,26 @@ export class CollabRuntime {
               || item.data === rawRequest
               || item.data?.officialRequestId === request.officialRequestId),
         ) || null;
+        const providerAction = event?.data?.action ?? request.action;
+        const permissionKey = livePermissionKey(
+          input.runId,
+          request.officialRequestId,
+        );
         this.pendingPermissions.set(
-          `${input.runId}\0${request.officialRequestId}`,
+          permissionKey,
           {
             runId: input.runId,
             nodeId: input.node?.nodeId || null,
             turnId: input.turnId,
+            sessionKey: input.sessionKey || session?.relaySessionId || null,
             adapterId: adapter.adapterId || null,
             adapter,
             session,
             officialTurn: receipt.turn || null,
             event,
             requestedActionDigest: collabConstraintsDigest(request.action),
+            providerActionDigest: collabProviderActionDigest(providerAction),
+            expiresAt: request.expiresAt,
             request: sanitize(request),
           },
         );
@@ -1175,6 +1366,7 @@ export class CollabRuntime {
     executionFence,
     permissionRequests = [],
   }) {
+    this.pruneExpiredPermissionBindings(run.runId);
     const storeReceipt = await this.ensureApprovalStore({
       run,
       adapterId: participant.adapterId,
@@ -1185,7 +1377,15 @@ export class CollabRuntime {
     const approvals = [];
     for (const request of permissionRequests) {
       const officialRequestId = request?.officialRequestId;
-      const live = this.pendingPermissions.get(`${run.runId}\0${officialRequestId}`);
+      const live = this.pendingPermissions.get(
+        livePermissionKey(run.runId, officialRequestId),
+      );
+      const providerAction = live?.event?.data?.action
+        ?? live?.request?.action
+        ?? request?.action;
+      const providerActionDigest = providerAction
+        ? collabProviderActionDigest(providerAction)
+        : null;
       if (
         !officialRequestId
         || !live?.event
@@ -1195,6 +1395,8 @@ export class CollabRuntime {
         || live.turnId !== turn.turnId
         || live.adapterId !== participant.adapterId
         || live.requestedActionDigest !== collabConstraintsDigest(request.action)
+        || !providerActionDigest
+        || live.providerActionDigest !== providerActionDigest
       ) {
         return failure(
           'permission_binding_unavailable',
@@ -1202,6 +1404,36 @@ export class CollabRuntime {
           'official permission request must match the current run, node, turn, adapter, and action',
         );
       }
+      const fixedParticipant = [
+        ...(run.constraints?.participants || []),
+        ...(run.constraints?.allowedParticipants || []),
+      ].find((item) => item.participantId === participant.participantId);
+      const participantWriteScope = fixedParticipant?.writeScope || [];
+      const nodeWriteScope = node.writeScope || [];
+      const executionFenceWriteScope = executionFence?.writeScope || [];
+      const effectiveWriteScope = intersectWriteScopes(
+        participantWriteScope,
+        nodeWriteScope,
+        executionFenceWriteScope,
+      );
+      if (effectiveWriteScope.length === 0) {
+        return failure(
+          'paused',
+          'write_scope_intersection_empty',
+          'participant, node, and execution-fence scopes have no common write boundary',
+        );
+      }
+      const workspaceHandle = {
+        runId: run.runId,
+        nodeId: node.nodeId,
+        turnId: turn.turnId,
+        participantId: participant.participantId,
+        sessionKey: session?.relaySessionId
+          || session?.officialRef
+          || session?.handle
+          || null,
+        workspaceRoot: executionFence?.workspaceRoot || session?.cwd || null,
+      };
       const requestedExpiry = Number.isFinite(request.expiresAt)
         ? request.expiresAt
         : Math.min(now + 5 * 60_000, grant.expiresAt);
@@ -1222,7 +1454,17 @@ export class CollabRuntime {
         nodeId: node.nodeId,
         turnId: turn.turnId,
         grantVersion: node.grantVersion || 1,
-        writeScope: executionFence?.writeScope || node.writeScope || [],
+        sessionKey: workspaceHandle.sessionKey,
+        writeScope: effectiveWriteScope,
+        participantWriteScope,
+        nodeWriteScope,
+        executionFenceWriteScope,
+        effectiveWriteScope,
+        workspaceHandle,
+        providerAction,
+        providerEventSeq: Number.isSafeInteger(live.event.seq)
+          ? live.event.seq
+          : null,
         action: request.action,
         expiresAt,
       });
@@ -1238,6 +1480,27 @@ export class CollabRuntime {
         nodeRevision: turn.nodeRevision,
       };
       live.approvalActionDigest = approval.actionDigest;
+      live.providerActionDigest = approval.providerActionDigest;
+      live.policyDigest = approval.policyDigest;
+      live.workspaceDigest = approval.workspaceDigest;
+      live.executionFence = executionFence;
+      live.approvalId = approval.approvalId;
+      live.expiresAt = approval.expiresAt;
+      live.sessionKey = approval.sessionKey;
+      this.approvalBindings.set(approval.approvalId, {
+        runId: run.runId,
+        nodeId: node.nodeId,
+        turnId: turn.turnId,
+        participantId: participant.participantId,
+        adapterId: participant.adapterId,
+        officialRequestId,
+        sessionKey: approval.sessionKey,
+        actionDigest: approval.actionDigest,
+        providerActionDigest: approval.providerActionDigest,
+        policyDigest: approval.policyDigest,
+        workspaceDigest: approval.workspaceDigest,
+        expiresAt: approval.expiresAt,
+      });
       session.permissionApprovals ||= [];
       if (
         !session.permissionApprovals.some(
@@ -1258,13 +1521,28 @@ export class CollabRuntime {
     decision,
     requestId,
   }) {
+    this.pruneExpiredPermissionBindings(run.runId);
     const storeReceipt = await this.ensureApprovalStore({
       run,
       adapterId: pendingApproval.adapterId,
     });
     if (!storeReceipt.ok) return storeReceipt;
+    const binding = this.approvalBindings.get(pendingApproval.approvalId);
+    if (
+      !binding
+      || binding.runId !== run.runId
+      || binding.officialRequestId !== pendingApproval.officialRequestId
+      || binding.turnId !== pendingApproval.turnId
+      || binding.participantId !== pendingApproval.participantId
+    ) {
+      return failure(
+        'permission_binding_unavailable',
+        'permission_binding_unavailable',
+        'internal approvalId is not bound to the requested official request and turn',
+      );
+    }
     const live = this.pendingPermissions.get(
-      `${run.runId}\0${pendingApproval.officialRequestId}`,
+      livePermissionKey(run.runId, binding.officialRequestId),
     );
     if (!live?.event || !live.adapter) {
       return failure(
@@ -1279,6 +1557,8 @@ export class CollabRuntime {
       || live.turnId !== pendingApproval.turnId
       || live.adapterId !== pendingApproval.adapterId
       || live.approvalActionDigest !== pendingApproval.actionDigest
+      || live.providerActionDigest !== pendingApproval.providerActionDigest
+      || live.approvalId !== pendingApproval.approvalId
     ) {
       return failure(
         'permission_binding_unavailable',
@@ -1287,6 +1567,18 @@ export class CollabRuntime {
       );
     }
     const current = storeReceipt.store.getApproval(pendingApproval.approvalId);
+    const turn = (run.turns || []).find(
+      (item) => item.turnId === pendingApproval.turnId,
+    );
+    const node = turn
+      ? (run.nodes || []).find((item) => item.nodeId === turn.nodeId)
+      : null;
+    const participant = node
+      ? [
+          ...(run.constraints?.participants || []),
+          ...(run.constraints?.allowedParticipants || []),
+        ].find((item) => item.participantId === node.participantId)
+      : null;
     if (
       !current
       || current.runId !== pendingApproval.runId
@@ -1296,7 +1588,23 @@ export class CollabRuntime {
       || current.userId !== identity?.id
       || current.grantVersion !== pendingApproval.grantVersion
       || current.actionDigest !== pendingApproval.actionDigest
+      || current.providerActionDigest !== pendingApproval.providerActionDigest
       || current.expiresAt !== pendingApproval.expiresAt
+      || current.policyDigest !== pendingApproval.policyDigest
+      || current.workspaceDigest !== pendingApproval.workspaceDigest
+      || collabConstraintsDigest(current.participantWriteScope)
+        !== collabConstraintsDigest(pendingApproval.participantWriteScope)
+      || collabConstraintsDigest(current.nodeWriteScope)
+        !== collabConstraintsDigest(pendingApproval.nodeWriteScope)
+      || collabConstraintsDigest(current.executionFenceWriteScope)
+        !== collabConstraintsDigest(pendingApproval.executionFenceWriteScope)
+      || collabConstraintsDigest(current.effectiveWriteScope)
+        !== collabConstraintsDigest(pendingApproval.effectiveWriteScope)
+      || collabConstraintsDigest(current.workspaceHandle)
+        !== collabConstraintsDigest(pendingApproval.workspaceHandle)
+      || collabConstraintsDigest(current.action)
+        !== collabConstraintsDigest(pendingApproval.action)
+      || collabConstraintsDigest(current.action) !== current.actionDigest
     ) {
       return failure(
         'paused',
@@ -1304,12 +1612,105 @@ export class CollabRuntime {
         'approval no longer matches the official request, user, turn, action, grant, or TTL',
       );
     }
+    if (
+      !turn
+      || !node
+      || !participant
+      || turn.nodeId !== node.nodeId
+      || turn.nodeRevision !== pendingApproval.nodeRevision
+      || node.nodeRevision !== pendingApproval.nodeRevision
+      || node.participantId !== pendingApproval.participantId
+      || participant.adapterId !== pendingApproval.adapterId
+      || current.participantId !== pendingApproval.participantId
+      || current.userId !== identity?.id
+      || current.grantVersion !== (node.grantVersion || 1)
+    ) {
+      return failure(
+        'stale_turn',
+        'stale_turn',
+        'approval is not bound to the current user, participant, node, turn, or grant',
+      );
+    }
+    const liveProviderAction = live.event?.data?.action
+      ?? live.request?.action
+      ?? null;
+    if (
+      !liveProviderAction
+      || collabProviderActionDigest(liveProviderAction)
+        !== current.providerActionDigest
+    ) {
+      return failure(
+        'paused',
+        'permission_rebind_required',
+        'live provider action does not carry the exact approved digest and must be requested again',
+      );
+    }
+    const effectiveWriteScope = intersectWriteScopes(
+      participant.writeScope || [],
+      node.writeScope || [],
+      live.executionFence?.writeScope || [],
+    );
+    const workspaceHandle = {
+      runId: run.runId,
+      nodeId: node.nodeId,
+      turnId: turn.turnId,
+      participantId: node.participantId,
+      sessionKey: live.sessionKey || null,
+      workspaceRoot: live.executionFence?.workspaceRoot
+        || live.session?.cwd
+        || null,
+    };
+    if (
+      collabConstraintsDigest(effectiveWriteScope)
+        !== collabConstraintsDigest(current.effectiveWriteScope)
+      || collabConstraintsDigest(workspaceHandle) !== current.workspaceDigest
+    ) {
+      return failure(
+        'paused',
+        'permission_binding_changed',
+        'effective node scope or workspace handle changed after approval',
+      );
+    }
+    const currentPolicy = executionPolicyForProfile(pendingApproval.adapterId);
+    if (collabConstraintsDigest(currentPolicy) !== current.policyDigest) {
+      return failure(
+        'paused',
+        'policy_changed',
+        'execution policy changed after approval',
+      );
+    }
     if (decision === 'allow') {
+      if (
+        current.action.kind === 'file_write'
+        && !effectiveWriteScope.some((scope) =>
+          collabWriteScopeAllows([scope], current.action.path))
+      ) {
+        return failure(
+          'paused',
+          'user_constraint_violation',
+          'approved write path is outside the effective participant, node, and fence scope',
+        );
+      }
       const policyCheck = validateExecutionAction(
         pendingApproval.adapterId,
-        pendingApproval.action,
+        current.action,
       );
       if (!policyCheck.ok) return normalizedFailure(policyCheck, 'respondPermission');
+      if (live.executionFence) {
+        const factoryIdentity = this.factoryFenceIdentities.get(live.executionFence);
+        const fenceCheck = await validateCollabExecutionFenceHandle(
+          live.executionFence,
+          {
+            workspaceRoot: workspaceHandle.workspaceRoot,
+            writeScope: live.executionFence.writeScope,
+            userId: current.userId,
+            grantVersion: current.grantVersion,
+            factoryVerified: factoryIdentity !== undefined,
+            trustedIdentity: factoryIdentity,
+          },
+        );
+        if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'respondPermission');
+      }
     }
     const authorized = await storeReceipt.store.authorizeApproval({
       trustedChannel: true,
@@ -1317,6 +1718,9 @@ export class CollabRuntime {
       approvalId: pendingApproval.approvalId,
       decision,
       requestId,
+      actionDigest: current.actionDigest,
+      providerActionDigest: current.providerActionDigest,
+      policyDigest: current.policyDigest,
     });
     if (!authorized?.ok) {
       return normalizedFailure(authorized, 'authorizeApproval');
@@ -1329,6 +1733,9 @@ export class CollabRuntime {
       turnId: pendingApproval.turnId,
       approvalId: pendingApproval.approvalId,
       actionDigest: pendingApproval.actionDigest,
+      providerActionDigest: pendingApproval.providerActionDigest,
+      policyDigest: pendingApproval.policyDigest,
+      workspaceDigest: pendingApproval.workspaceDigest,
       grantVersion: pendingApproval.grantVersion,
       expiresAt: pendingApproval.expiresAt,
     });
@@ -1347,7 +1754,7 @@ export class CollabRuntime {
       const nextRequests = new Map();
       for (const { event, request } of validatedNext.requests) {
         const officialRequestId = request?.officialRequestId;
-        const key = `${run.runId}\0${officialRequestId}`;
+        const key = livePermissionKey(run.runId, officialRequestId);
         if (
           nextRequests.has(key)
           || this.pendingPermissions.has(key)
@@ -1363,6 +1770,11 @@ export class CollabRuntime {
           officialTurn: responded.turn || live.officialTurn,
           event,
           requestedActionDigest: collabConstraintsDigest(request.action),
+          providerActionDigest: collabProviderActionDigest(
+            event?.data?.action ?? request.action,
+          ),
+          approvalId: null,
+          expiresAt: request.expiresAt,
           request: sanitize(request),
         });
       }
@@ -1418,6 +1830,260 @@ export class CollabRuntime {
       ...(continuation.permissionDenials.length > 0
         ? { permissionDenials: clone(continuation.permissionDenials) }
         : {}),
+    });
+  }
+
+  async reconcilePermissionDecision({
+    run,
+    pendingApproval,
+    adapter,
+    session = null,
+    cursor = 0,
+  }) {
+    const binding = this.approvalBindings.get(pendingApproval?.approvalId) || null;
+    const live = this.pendingPermissions.get(
+      livePermissionKey(run.runId, pendingApproval?.officialRequestId),
+    ) || null;
+    if (
+      binding
+      && (
+        binding.officialRequestId !== pendingApproval.officialRequestId
+        || binding.turnId !== pendingApproval.turnId
+        || binding.providerActionDigest !== pendingApproval.providerActionDigest
+      )
+    ) {
+      return failure(
+        'paused',
+        'permission_recovery_mismatch',
+        'recovery approval binding changed before official-event reconciliation',
+      );
+    }
+    const officialTurn = live?.officialTurn
+      || session?.turns?.find((turn) => turn.turnId === pendingApproval.turnId)
+      || {
+        turnId: pendingApproval.turnId,
+        adapterId: pendingApproval.adapterId,
+        events: [],
+      };
+    const read = await this.readEvents(adapter, officialTurn, cursor);
+    if (!read?.ok) return normalizedFailure(read, 'readEvents');
+    const events = Array.isArray(read.events)
+      ? sanitize(read.events)
+      : (Array.isArray(read.data?.events) ? sanitize(read.data.events) : []);
+    const foreignTurn = events.find((event) => (
+      event?.turnId !== undefined
+      && event.turnId !== pendingApproval.turnId
+    ));
+    if (foreignTurn) {
+      return failure(
+        'paused',
+        'permission_recovery_mismatch',
+        'official event evidence belongs to another turn',
+      );
+    }
+    const acknowledgements = events.filter((event) => (
+      event?.type === 'authorization_ack'
+      || event?.type === 'authorization.ack'
+    ));
+    const persistedRequest = (officialTurn.permissionRequests || []).find(
+      (request) => request?.officialRequestId === pendingApproval.officialRequestId,
+    );
+    if (
+      officialTurn.continuationRequestId === pendingApproval.officialRequestId
+      && persistedRequest
+    ) {
+      acknowledgements.push({
+        seq: pendingApproval.providerEventSeq ?? 0,
+        turnId: pendingApproval.turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: persistedRequest.officialRequestId,
+          decision: persistedRequest.decision,
+          action: persistedRequest.action,
+        },
+      });
+    }
+    const acknowledgementMatches = (event) => {
+      const data = event.data || {};
+      const rawAction = data.action || null;
+      const providerDigest = data.providerActionDigest
+        || (rawAction ? collabProviderActionDigest(rawAction) : null);
+      return (
+        (data.officialRequestId === undefined
+          || data.officialRequestId === pendingApproval.officialRequestId)
+        && (data.approvalId === undefined
+          || data.approvalId === pendingApproval.approvalId)
+        && (data.decision === undefined
+          || data.decision === pendingApproval.decision)
+        && (data.actionDigest === undefined
+          || data.actionDigest === pendingApproval.actionDigest)
+        && providerDigest === pendingApproval.providerActionDigest
+      );
+    };
+    const conflictingAcknowledgement = acknowledgements.find((event) => {
+      const data = event.data || {};
+      const sameRequest = (
+        data.officialRequestId === pendingApproval.officialRequestId
+        || data.approvalId === pendingApproval.approvalId
+      );
+      return sameRequest && !acknowledgementMatches(event);
+    });
+    if (conflictingAcknowledgement) {
+      return failure(
+        'paused',
+        'permission_recovery_mismatch',
+        'official acknowledgement reused the request with different approval evidence',
+      );
+    }
+    const exactAcknowledgement = acknowledgements.find(acknowledgementMatches);
+    if (!exactAcknowledgement) {
+      return failure(
+        'paused',
+        acknowledgements.length > 0
+          ? 'permission_recovery_mismatch'
+          : 'permission_decision_unconfirmed',
+        acknowledgements.length > 0
+          ? 'official acknowledgement does not match the exact pending approval'
+          : 'official events do not prove that the decision was delivered',
+      );
+    }
+
+    const resultEntry = events.findLast((event) => event?.type === 'result') || null;
+    const terminationEntry = events.findLast(
+      (event) => event?.type === 'termination',
+    ) || null;
+    const permissionEvents = events.filter(
+      (event) => event?.type === 'permission_request',
+    );
+    if (permissionEvents.length > 0) {
+      const permissionRequests = permissionEvents.map((event) => event.data);
+      const validated = nextPermissionRequestsFromEvidence({
+        ok: true,
+        status: 'permission_required',
+        turn: { turnId: pendingApproval.turnId },
+        events,
+        permissionRequests,
+      }, {
+        runId: pendingApproval.runId,
+        nodeId: pendingApproval.nodeId,
+        turnId: pendingApproval.turnId,
+        participantId: pendingApproval.participantId,
+        adapterId: pendingApproval.adapterId,
+      });
+      if (!validated.ok) return validated;
+      for (const { event, request } of validated.requests) {
+        const key = livePermissionKey(run.runId, request.officialRequestId);
+        const providerActionDigest = collabProviderActionDigest(
+          event?.data?.action ?? request.action,
+        );
+        const existing = this.pendingPermissions.get(key);
+        if (
+          existing
+          && (
+            existing.turnId !== pendingApproval.turnId
+            || existing.providerActionDigest !== providerActionDigest
+          )
+        ) {
+          return failure(
+            'paused',
+            'permission_recovery_mismatch',
+            'recovered permission request reused an ID with different turn or content',
+          );
+        }
+        this.pendingPermissions.set(key, {
+          runId: run.runId,
+          nodeId: pendingApproval.nodeId,
+          turnId: pendingApproval.turnId,
+          sessionKey: session?.relaySessionId
+            || session?.officialRef
+            || session?.handle
+            || null,
+          adapterId: pendingApproval.adapterId,
+          adapter,
+          session,
+          officialTurn: {
+            ...officialTurn,
+            permissionRequests,
+          },
+          event,
+          requestedActionDigest: collabConstraintsDigest(request.action),
+          providerActionDigest,
+          approvalId: null,
+          expiresAt: request.expiresAt,
+          request: sanitize(request),
+        });
+      }
+      return success('recovered', {
+        decision: pendingApproval.decision,
+        status: 'permission_required',
+        permissionRequests: clone(permissionRequests),
+        session,
+        evidence: {
+          source: 'readEvents',
+          events: clone(events),
+          acknowledgement: clone(exactAcknowledgement),
+        },
+        termination: clone(terminationEntry?.data || null),
+        cursor: events.at(-1)?.seq ?? cursor,
+      });
+    }
+    if (!terminationEntry) {
+      return success('decision_delivered', {
+        decision: pendingApproval.decision,
+        evidence: {
+          source: 'readEvents',
+          events: clone(events),
+          acknowledgement: clone(exactAcknowledgement),
+        },
+        cursor: events.at(-1)?.seq ?? cursor,
+      });
+    }
+    if (pendingApproval.decision === 'deny') {
+      return success('denied', {
+        decision: 'deny',
+        evidence: {
+          source: 'readEvents',
+          events: clone(events),
+          acknowledgement: clone(exactAcknowledgement),
+        },
+        termination: clone(terminationEntry.data || null),
+        cursor: events.at(-1)?.seq ?? cursor,
+      });
+    }
+    if (!resultEntry) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'official decision was acknowledged without a current-turn result',
+      );
+    }
+    const result = resultEntry.data?.result
+      ?? resultEntry.data?.text
+      ?? resultEntry.data;
+    const payload = parseStructuredResult(result, {
+      adapterId: pendingApproval.adapterId,
+    });
+    if (!payload) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'official continuation result could not be normalized',
+      );
+    }
+    return success('resumed', {
+      decision: pendingApproval.decision,
+      outcome: ['wait', 'propose', 'fail'].includes(payload.outcome)
+        ? payload.outcome
+        : 'propose',
+      body: clone(payload.body ?? null),
+      waitingOn: clone(payload.waitingOn || []),
+      evidence: {
+        source: 'readEvents',
+        events: clone(events),
+        acknowledgement: clone(exactAcknowledgement),
+      },
+      termination: clone(terminationEntry.data || null),
+      cursor: events.at(-1)?.seq ?? cursor,
     });
   }
 
