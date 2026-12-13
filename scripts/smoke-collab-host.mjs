@@ -17,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { fixtureHostOptions } from './fixtures/collab/official-host-process.mjs';
 import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createSyntheticAdapter, deferred } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
@@ -544,6 +545,30 @@ const runHostedMcp = async (args, options) => {
   };
 };
 
+const startFixtureHost = async ({ configPath, binaries }, root) => {
+  const child = fork(new URL('./fixtures/collab/official-host-process.mjs', import.meta.url), [], {
+    cwd: ROOT,
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+  });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('fixture host did not become ready'));
+    }, 10000);
+    child.once('error', reject);
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error('fixture host exited before readiness: ' + code));
+    });
+    child.once('message', (message) => {
+      clearTimeout(timer);
+      if (message === 'ready') resolve();
+      else reject(new Error('invalid fixture host readiness'));
+    });
+    child.send({ fixture: { configPath, binaries }, root });
+  });
+};
+
 const stopDaemon = async (root) => {
   const { stopCoordinatorDaemon } = await import(COORDINATOR_MODULE);
   await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
@@ -561,6 +586,7 @@ test('installed host config survives daemon restart and rejects unbound starts',
     requestId: 'host-start-1',
   };
   try {
+    await startFixtureHost(fixture, root);
     const started = await runHostedCli(startRequest, {
       configPath: fixture.configPath,
       broker: 'codex-initiator',
@@ -690,6 +716,7 @@ test('installed host config survives daemon restart and rejects unbound starts',
 
     await stopDaemon(root);
 
+    await startFixtureHost(fixture, root);
     const restartedStatus = await runHostedCli({
       root,
       action: 'status',
@@ -821,16 +848,13 @@ test('host permits executable symlinks after canonical validation and rejects no
   participant.adapter.binary = symlinkPath;
   try {
     await writeFixtureConfig(fixture);
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
-    const options = await loadConfiguredCoordinatorOptions({
-      configPath: fixture.configPath,
-      controlRoot: root,
-    });
+    const options = await fixtureHostOptions(fixture, root);
     assert.equal(
       options.adapters['worker-a'].binary,
       await realpath(fixture.binaries.codex),
     );
 
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
     await chmod(fixture.binaries.codex, 0o600);
     await assert.rejects(
       loadConfiguredCoordinatorOptions({
@@ -853,6 +877,7 @@ test('offline official Kimi daemon probes from an isolated private scratch state
   configureKimiParticipant(fixture, root);
   try {
     await writeFixtureConfig(fixture);
+    await startFixtureHost(fixture, root);
     const result = await runHostedCli({
       root,
       action: 'status',
@@ -891,6 +916,7 @@ test('host config rotation reports a generation mismatch without stopping the ac
   configureKimiParticipant(fixture, root);
   try {
     await writeFixtureConfig(fixture);
+    await startFixtureHost(fixture, root);
     await runHostedCli({
       root,
       action: 'status',
@@ -1096,6 +1122,7 @@ test('host launch isolates credentials and keeps a fail-closed daemon boundary',
     root,
   ];
   try {
+    await startFixtureHost(fixture, root);
     for (const [broker, sentinel] of [
       ['local-user', true],
       ['codex-initiator', true],
@@ -1255,11 +1282,7 @@ test('host constructed Kimi adapter stays closed until tool isolation is verifie
   let adapter = null;
   let opened = null;
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
-    const options = await loadConfiguredCoordinatorOptions({
-      configPath: fixture.configPath,
-      controlRoot: root,
-    });
+    const options = await fixtureHostOptions(fixture, root);
     const kimiLaunches = async () => (
       await readFile(fixture.binaries.kimiLogPath, 'utf8')
     ).split('\n').filter(Boolean).length;
@@ -1310,6 +1333,7 @@ test('host constructed Kimi adapter stays closed until tool isolation is verifie
     const kimiBinding = fixture.config.bindings.find(
       (binding) => binding.id === 'kimi-participant',
     );
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
     kimiBinding.adapter.toolIsolation = { verify: 'allow' };
     await writeFixtureConfig(fixture);
     await assert.rejects(
@@ -1333,10 +1357,11 @@ test('host constructs each official adapter factory with the mapped adapterId an
   const fixture = await makeOfficialAdaptersHostFixture(root);
   try {
     const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
-    const options = await loadConfiguredCoordinatorOptions({
-      configPath: fixture.configPath,
-      controlRoot: root,
-    });
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({ configPath: fixture.configPath, controlRoot: root }),
+      (error) => error.code === 'adapter_capability_unavailable' && /fence/i.test(error.message),
+    );
+    const options = await fixtureHostOptions(fixture, root);
     assert.deepEqual(
       Object.fromEntries(
         Object.entries(options.adapters).map(([participantId, adapter]) => [
@@ -1417,14 +1442,10 @@ test('host rejects trusted profile authentication, capability drift, and missing
   const codex = fixture.config.bindings.find((binding) => binding.id === 'codex-participant');
   const originalProfile = structuredClone(codex.adapter.profile);
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
     codex.adapter.profile.authentication.status = 'expired';
     await writeFixtureConfig(fixture);
     await assert.rejects(
-      loadConfiguredCoordinatorOptions({
-        configPath: fixture.configPath,
-        controlRoot: root,
-      }),
+      fixtureHostOptions(fixture, root),
       (error) => error?.code === 'adapter_capability_unavailable'
         && /authenticated/.test(error.message),
     );
@@ -1435,10 +1456,7 @@ test('host rejects trusted profile authentication, capability drift, and missing
     codex.adapter.profile.version = '0.176.0-alpha.9';
     await writeFixtureConfig(fixture);
     await assert.rejects(
-      loadConfiguredCoordinatorOptions({
-        configPath: fixture.configPath,
-        controlRoot: root,
-      }),
+      fixtureHostOptions(fixture, root),
       (error) => error?.code === 'adapter_capability_unavailable'
         && /version|capability/.test(error.message),
     );
@@ -1449,20 +1467,14 @@ test('host rejects trusted profile authentication, capability drift, and missing
     );
     await writeFixtureConfig(fixture);
     await assert.doesNotReject(
-      loadConfiguredCoordinatorOptions({
-        configPath: fixture.configPath,
-        controlRoot: root,
-      }),
+      fixtureHostOptions(fixture, root),
     );
     codex.adapter.profile.operations = [...originalProfile.operations];
 
     delete codex.adapter.profile.evidenceRef;
     await writeFixtureConfig(fixture);
     await assert.rejects(
-      loadConfiguredCoordinatorOptions({
-        configPath: fixture.configPath,
-        controlRoot: root,
-      }),
+      fixtureHostOptions(fixture, root),
       (error) => error?.code === 'invalid_host_config'
         && /evidenceRef/.test(error.message),
     );
@@ -1471,10 +1483,7 @@ test('host rejects trusted profile authentication, capability drift, and missing
     delete codex.adapter.profile.models;
     await writeFixtureConfig(fixture);
     await assert.rejects(
-      loadConfiguredCoordinatorOptions({
-        configPath: fixture.configPath,
-        controlRoot: root,
-      }),
+      fixtureHostOptions(fixture, root),
       (error) => error?.code === 'invalid_host_config'
         && /models/.test(error.message),
     );
@@ -1483,10 +1492,7 @@ test('host rejects trusted profile authentication, capability drift, and missing
     delete codex.adapter.profile.transport;
     await writeFixtureConfig(fixture);
     await assert.rejects(
-      loadConfiguredCoordinatorOptions({
-        configPath: fixture.configPath,
-        controlRoot: root,
-      }),
+      fixtureHostOptions(fixture, root),
       (error) => error?.code === 'invalid_host_config'
         && /transport/.test(error.message),
     );
@@ -1514,11 +1520,7 @@ test('host accepts a reordered required operation subset and publishes no extras
   participant.adapter.profile.operations = [...requiredOperations];
   await writeFixtureConfig(fixture);
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
-    const options = await loadConfiguredCoordinatorOptions({
-      configPath: fixture.configPath,
-      controlRoot: root,
-    });
+    const options = await fixtureHostOptions(fixture, root);
     const participantBroker = options.brokers.find(
       (broker) => broker.id === 'worker-a',
     );

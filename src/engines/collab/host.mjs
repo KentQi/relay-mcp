@@ -884,6 +884,7 @@ export const loadConfiguredCoordinatorOptions = async ({
   configPath,
   controlRoot = null,
   adapters = {},
+  transports = new Map(),
   schedulerLimits = {},
 } = {}) => {
   const state = await loadInstalledHostState({ configPath, controlRoot });
@@ -932,7 +933,14 @@ export const loadConfiguredCoordinatorOptions = async ({
       const definition = OFFICIAL_ADAPTER_FACTORIES[install.factory];
       const profile = install.profile;
       try {
+        // Programmatic transport bindings are keyed by canonical executable.
+        // No entry in the private JSON profile can supply executable functions.
+        const transport = transports.get(install.binary);
         adapter = definition.create({
+          transportFactory: transport?.transportFactory,
+          versionProbe: transport?.versionProbe,
+          probeCommand: transport?.probeCommand,
+          runCommand: transport?.runCommand,
           binary: install.binary,
           profile: structuredClone(profile),
           workspaceRoot: install.workspaceRoot,
