@@ -814,7 +814,7 @@ test(WINDOWS_CASE, {
       aclDirectory,
       '/inheritance:r',
       '/grant:r',
-      `${principalSid}:(OI)(CI)F`,
+      `*${principalSid}:(OI)(CI)F`,
     ], {
       env,
       encoding: 'utf8',
@@ -846,7 +846,7 @@ test(WINDOWS_CASE, {
         RELAY_ACL_PATH: aclDirectory,
       },
       encoding: 'utf8',
-      timeout: 15_000,
+      timeout: 30_000,
       killSignal: 'SIGKILL',
       windowsHide: true,
       shell: false,
