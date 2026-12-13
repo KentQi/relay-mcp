@@ -1588,6 +1588,71 @@ test('command_runner_without_line_observer_keeps_baseline_stdout_semantics', asy
   assert.equal(result.stderr, '');
 });
 
+test('default_command_runner_distinguishes_exit_causes_and_preserves_process_status', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-process-exit-classification-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const common = {
+    binary: process.execPath,
+    cwd: root,
+    env: { PATH: process.env.PATH },
+    input: '',
+    terminationGraceMs: 1_000,
+  };
+
+  const natural = await defaultCommandRunner({
+    ...common,
+    args: ['-e', 'process.exit(7);'],
+    signal: null,
+  });
+  assert.equal(natural.exitCode, 7, JSON.stringify(natural));
+  assert.equal(natural.signal, null, JSON.stringify(natural));
+  assert.equal(natural.aborted, false, JSON.stringify(natural));
+  assert.equal(natural.inputError, null, JSON.stringify(natural));
+  assert.equal(natural.termination.terminationReason, null, JSON.stringify(natural.termination));
+
+  const readyPath = path.join(root, 'ready');
+  const controller = new AbortController();
+  const externalPromise = defaultCommandRunner({
+    ...common,
+    args: ['-e', [
+      "const fs = require('node:fs');",
+      `fs.writeFileSync(${JSON.stringify(readyPath)}, 'ready');`,
+      "process.on('SIGTERM', () => process.exit(9));",
+      'setInterval(() => {}, 1000);',
+    ].join('\n')],
+    signal: controller.signal,
+  });
+  const readyDeadline = Date.now() + 2_000;
+  while (!existsSync(readyPath) && Date.now() < readyDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(existsSync(readyPath), true, 'external-abort fixture did not become ready');
+  controller.abort();
+  const external = await externalPromise;
+  assert.equal(external.exitCode, 9, JSON.stringify(external));
+  assert.equal(external.signal, null, JSON.stringify(external));
+  assert.equal(external.aborted, true, JSON.stringify(external));
+  assert.equal(external.inputError, null, JSON.stringify(external));
+  assert.equal(
+    external.termination.terminationReason,
+    'external_abort',
+    JSON.stringify(external.termination),
+  );
+
+  if (process.platform !== 'win32') {
+    const signalled = await defaultCommandRunner({
+      ...common,
+      args: ['-e', "process.kill(process.pid, 'SIGTERM'); setInterval(() => {}, 1000);"],
+      signal: null,
+    });
+    assert.equal(signalled.exitCode, null, JSON.stringify(signalled));
+    assert.equal(signalled.signal, 'SIGTERM', JSON.stringify(signalled));
+    assert.equal(signalled.aborted, false, JSON.stringify(signalled));
+    assert.equal(signalled.inputError, null, JSON.stringify(signalled));
+    assert.equal(signalled.termination.terminationReason, null, JSON.stringify(signalled.termination));
+  }
+});
+
 test('kimi_prompt_timeout_cancels_and_retires_the_stale_transport_generation', async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'relay-kimi-timeout-'));
   const logPath = path.join(root, 'acp-method-log.jsonl');
@@ -1604,6 +1669,7 @@ test('kimi_prompt_timeout_cancels_and_retires_the_stale_transport_generation', a
     const logPath = process.argv[1];
     let loaded = false;
     let promptCount = 0;
+    let firstPromptId = null;
     let sessionId = 'official-kimi-timeout';
     const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
     const update = (kind, text) => send({
@@ -1673,7 +1739,8 @@ test('kimi_prompt_timeout_cancels_and_retires_the_stale_transport_generation', a
       if (message.method === 'session/prompt') {
         promptCount += 1;
         if (!loaded && promptCount === 1) {
-          setTimeout(() => update('stale-turn-1', 'STALE_TURN1_TEXT '), 150);
+          firstPromptId = message.id;
+          setTimeout(() => update('stale-turn-1', 'STALE_TURN1_TEXT '), 650);
           return;
         }
         setTimeout(() => {
@@ -1682,14 +1749,22 @@ test('kimi_prompt_timeout_cancels_and_retires_the_stale_transport_generation', a
             id: message.id,
             result: { stopReason: 'end_turn' },
           }), 20);
-        }, 55);
+        }, 350);
+      }
+      if (message.method === 'session/cancel') {
+        appendFileSync(logPath, JSON.stringify({ event: 'cancel_received' }) + '\n');
+        setTimeout(() => {
+          appendFileSync(logPath, JSON.stringify({ event: 'cancel_processed' }) + '\n');
+          send({ id: firstPromptId, result: { stopReason: 'cancelled' } });
+        }, 300);
       }
     });
+    process.stdin.on('end', () => process.exit(0));
     setInterval(() => {}, 1000);
   `;
   const adapter = createKimiAcpAdapter({
-    promptTimeoutMs: 100,
-    controlTimeoutMs: 500,
+    promptTimeoutMs: 500,
+    controlTimeoutMs: 1_000,
     transportFactory: async (handlers) => {
       const child = spawn(process.execPath, ['-e', peerScript, logPath], {
         cwd: root,
@@ -1736,25 +1811,59 @@ test('kimi_prompt_timeout_cancels_and_retires_the_stale_transport_generation', a
   });
   assert.equal(opened.ok, true, opened.message);
   try {
-    const timedOut = await adapter.startTurn(opened.session, inputFor('turn-timeout-1'));
-    assert.equal(timedOut.ok, false, JSON.stringify(timedOut));
-    assert.equal(timedOut.code, 'turn_timeout', JSON.stringify(timedOut));
+    const timedOutPromise = adapter.startTurn(opened.session, inputFor('turn-timeout-1'));
+    const cancelDeadline = Date.now() + 2_000;
+    while (Date.now() < cancelDeadline) {
+      if (
+        existsSync(logPath)
+        && readFileSync(logPath, 'utf8').includes('"event":"cancel_received"')
+      ) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(
+      readFileSync(logPath, 'utf8').includes('"event":"cancel_received"'),
+      true,
+      'the first prompt never observed session/cancel',
+    );
 
     const resumed = await adapter.resumeSession(opened.session, { cwd: root });
     assert.equal(resumed.ok, true, JSON.stringify(resumed));
-    const fresh = await adapter.startTurn(opened.session, inputFor('turn-fresh-2'));
+    const statusAfterResume = opened.session.status;
+    const freshPromise = adapter.startTurn(opened.session, inputFor('turn-fresh-2'));
+    const timedOut = await timedOutPromise;
+    assert.equal(timedOut.ok, false, JSON.stringify(timedOut));
+    assert.equal(timedOut.code, 'turn_timeout', JSON.stringify(timedOut));
+    assert.equal(timedOut.turn.timeoutIsolation?.cancelConfirmed, true, JSON.stringify(timedOut));
+    assert.equal(timedOut.turn.timeoutIsolation?.termination.exited, true, JSON.stringify(timedOut));
+    assert.equal(
+      opened.session.activeTurn?.turnId,
+      'turn-fresh-2',
+      'the retired turn cleared the active turn that replaced it',
+    );
+    const fresh = await freshPromise;
     assert.equal(fresh.ok, true, JSON.stringify(fresh));
     assert.equal(fresh.status, 'completed', JSON.stringify(fresh));
     assert.equal(fresh.result.text, 'FRESH_TURN2_TEXT');
 
-    const methods = readFileSync(logPath, 'utf8')
+    const peerLog = readFileSync(logPath, 'utf8')
       .trim()
       .split('\n')
       .filter(Boolean)
-      .map((line) => JSON.parse(line).method)
+      .map((line) => JSON.parse(line));
+    const methods = peerLog
+      .map((entry) => entry.method)
       .filter(Boolean);
     assert.equal(methods.includes('session/cancel'), true, methods.join(','));
     assert.equal(methods.includes('$/cancelRequest'), false, methods.join(','));
+    assert.equal(
+      peerLog.some((entry) => entry.event === 'cancel_processed'),
+      true,
+      JSON.stringify(peerLog),
+    );
+    assert.equal(statusAfterResume, 'ready');
+    assert.equal(opened.session.status, 'ready');
   } finally {
     await adapter.closeSession(opened.session).catch(() => {});
   }
@@ -1932,6 +2041,64 @@ test('registry_epipe_does_not_fake_child_exit_before_close', async (t) => {
   assert.equal(result.exitCode, 0, JSON.stringify(result));
   assert.equal(result.termination.exited, true, JSON.stringify(result.termination));
   assert.throws(() => process.kill(childPid, 0), (error) => error.code === 'ESRCH');
+});
+
+test('cli_adapter_stdin_failure_preserves_exit_code_instead_of_cancelling', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-epipe-exit-code-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const childScript = [
+    "const fs = require('node:fs');",
+    'fs.closeSync(0);',
+    "process.on('SIGTERM', () => process.exit(7));",
+    'setInterval(() => {}, 1000);',
+  ].join('\n');
+  const adapter = createCliAdapter({
+    adapterId: 'synthetic',
+    binary: process.execPath,
+    version: 'fixture-1',
+    evidenceRef: 'fixture://epipe-exit-code',
+    profile: profile(),
+    runCommand: defaultCommandRunner,
+    promptViaStdin: true,
+    terminationGraceMs: 100,
+    buildStartArgs: () => ['-e', childScript],
+    buildResumeArgs: () => ['-e', childScript],
+  });
+  const { session } = await openFixtureSession(adapter, 'epipe-exit-code');
+  const result = await adapter.startTurn(
+    session,
+    inputFor('turn-epipe-exit-code', 'x'.repeat(4 * 1024 * 1024)),
+  );
+
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.status, 'error', JSON.stringify(result));
+  assert.equal(result.code, 'turn_failed', JSON.stringify(result));
+  assert.equal(result.turn.processEvidence.exitCode, 7, JSON.stringify(result.turn.processEvidence));
+  assert.equal(result.turn.processEvidence.exited, true, JSON.stringify(result.turn.processEvidence));
+});
+
+test('cli_adapter_spawn_failure_is_deterministic_not_effect_unknown', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-spawn-failure-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const adapter = createCliAdapter({
+    adapterId: 'synthetic',
+    binary: '/definitely/not/a/relay-test-binary',
+    version: 'fixture-1',
+    evidenceRef: 'fixture://spawn-failure',
+    profile: profile(),
+    runCommand: defaultCommandRunner,
+    buildStartArgs: () => [],
+    buildResumeArgs: () => [],
+  });
+  const { session } = await openFixtureSession(adapter, 'spawn-failure');
+  const result = await adapter.startTurn(session, inputFor('turn-spawn-failure'));
+
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.status, 'error', JSON.stringify(result));
+  assert.equal(result.code, 'turn_failed', JSON.stringify(result));
+  assert.equal(result.turn.processEvidence.exited, false, JSON.stringify(result.turn.processEvidence));
+  assert.equal(result.turn.processEvidence.effect, 'spawn_failed', JSON.stringify(result.turn.processEvidence));
+  assert.match(result.turn.processEvidence.spawnError || result.details?.stderr || '', /ENOENT/);
 });
 
 test('windows_normal_close_observation_is_consumed_by_process_tree_completion', async (t) => {

@@ -1315,6 +1315,9 @@ export const createKimiAcpAdapter = (options = {}) => {
     if (runtime.finalized) return runtime.finalReceipt;
     runtime.finalized = true;
     const { session, turn, promptOutcome } = runtime;
+    const clearActiveTurn = () => {
+      if (session.activeTurn === turn) session.activeTurn = null;
+    };
     session.turns ||= [];
     if (!session.turns.includes(turn)) session.turns.push(turn);
     if (!promptOutcome.ok) {
@@ -1328,7 +1331,7 @@ export const createKimiAcpAdapter = (options = {}) => {
         code: mapped.code,
         message: mapped.message,
       };
-      session.activeTurn = null;
+      clearActiveTurn();
       runtime.finalReceipt = {
         ...mapped,
         result: null,
@@ -1346,7 +1349,7 @@ export const createKimiAcpAdapter = (options = {}) => {
     }
     if (stopReason === 'cancelled') {
       turn.status = 'cancelled';
-      session.activeTurn = null;
+      clearActiveTurn();
       runtime.finalReceipt = receiptFromOutcome(
         {
           ok: false,
@@ -1362,7 +1365,7 @@ export const createKimiAcpAdapter = (options = {}) => {
     }
     if (stopReason !== 'end_turn') {
       turn.status = stopReason === 'refusal' ? 'refused' : 'error';
-      session.activeTurn = null;
+      clearActiveTurn();
       runtime.finalReceipt = receiptFromOutcome(
         {
           ok: false,
@@ -1380,7 +1383,7 @@ export const createKimiAcpAdapter = (options = {}) => {
     const text = runtime.messageChunks.map((chunk) => chunk.text).join('');
     if (text.trim() === '') {
       turn.status = 'error';
-      session.activeTurn = null;
+      clearActiveTurn();
       runtime.finalReceipt = receiptFromOutcome(
         {
           ok: false,
@@ -1407,7 +1410,7 @@ export const createKimiAcpAdapter = (options = {}) => {
       stopReason,
       final: true,
     };
-    session.activeTurn = null;
+    clearActiveTurn();
     runtime.finalReceipt = receiptFromOutcome(
       {
         ok: true,
@@ -1421,33 +1424,21 @@ export const createKimiAcpAdapter = (options = {}) => {
     return runtime.finalReceipt;
   };
 
-  const retireTimedOutPrompt = async (runtime, error) => {
-    if (!isTimeout(error)) return null;
-    const { session, rpc } = runtime;
-    session.activeTurn = null;
-    session.status = 'effect_unknown';
-    let cancellationError = null;
-    try {
-      await rpc.notify('session/cancel', {
-        sessionId: session.officialSessionId,
-      });
-    } catch (failure) {
-      cancellationError = transportFailure(failure, 'session/cancel');
-    }
-    // The timed-out prompt can no longer carry a trustworthy turn identity.
-    // Retire this generation before closing so late notifications cannot
-    // attach to a prompt accepted by a rebuilt transport.
-    clearTransportGeneration();
-    const termination = await rpc.close({ force: true }).catch((closeError) => ({
+  const retireTimedOutPrompt = async (runtime, outcome) => {
+    if (!runtime.promptTimeoutError) return null;
+    const { session, turn, rpc } = runtime;
+    const termination = await rpc.close().catch((closeError) => ({
       exited: false,
       error: safeMessage(closeError),
     }));
     runtime.timeoutIsolation = {
       cancelMethod: 'session/cancel',
-      cancellationError,
+      cancelConfirmed: outcome.ok && outcome.response?.stopReason === 'cancelled',
+      cancellationError: outcome.ok ? null : transportFailure(outcome.error, 'session/cancel'),
       transportGeneration: session.transportGeneration ?? null,
       termination,
     };
+    turn.timeoutIsolation = runtime.timeoutIsolation;
     return runtime.timeoutIsolation;
   };
 
@@ -1928,6 +1919,7 @@ export const createKimiAcpAdapter = (options = {}) => {
         session.historyReplay = [];
         session.replayMode = null;
         session.activeTurn = null;
+        session.status = 'ready';
         return success('resumed', {
           result: {
             mode: method === 'session/load' ? 'native_loaded' : 'native_resumed',
@@ -2052,11 +2044,34 @@ export const createKimiAcpAdapter = (options = {}) => {
             }],
           }, {
             timeoutMs: promptTimeoutMs,
-            timeoutNotification: false,
+            timeoutGraceMs: controlTimeoutMs,
+            timeoutNotification: {
+              method: 'session/cancel',
+              params: { sessionId: session.officialSessionId },
+            },
+            onTimeout: () => {
+              runtime.promptTimeoutError = rpcError(
+                'rpc_timeout',
+                `session/prompt timed out after ${promptTimeoutMs}ms`,
+              );
+              session.activeTurn = null;
+              session.status = 'effect_unknown';
+              // Invalidate this generation at the logical deadline. The RPC
+              // request stays pending briefly so the peer can confirm cancel.
+              clearTransportGeneration();
+            },
           })
         ));
         runtime.finalizePromise = promptPromise.then(
-          (response) => {
+          async (response) => {
+            if (runtime.promptTimeoutError) {
+              runtime.promptOutcome = {
+                ok: false,
+                error: runtime.promptTimeoutError,
+              };
+              await retireTimedOutPrompt(runtime, { ok: true, response });
+              return finalizeTurn(runtime);
+            }
             runtime.promptOutcome = {
               ok: true,
               response,
@@ -2064,11 +2079,14 @@ export const createKimiAcpAdapter = (options = {}) => {
             return finalizeTurn(runtime);
           },
           async (error) => {
+            const promptError = runtime.promptTimeoutError || error;
             runtime.promptOutcome = {
               ok: false,
-              error,
+              error: promptError,
             };
-            await retireTimedOutPrompt(runtime, error);
+            if (runtime.promptTimeoutError) {
+              await retireTimedOutPrompt(runtime, { ok: false, error });
+            }
             return finalizeTurn(runtime);
           },
         );

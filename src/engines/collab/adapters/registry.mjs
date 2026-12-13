@@ -150,6 +150,8 @@ export const defaultCommandRunner = async ({
     let stdoutLineBuffer = '';
     let stderr = '';
     let aborted = false;
+    let terminationReason = null;
+    let inputError = null;
     let settled = false;
     let killTimer = null;
     let registration = null;
@@ -185,13 +187,16 @@ export const defaultCommandRunner = async ({
       emitStdoutLine(line);
     };
 
-    const finish = (value, { exitObserved = false } = {}) => {
+    const finish = (value, { exitObserved = false, spawnFailed = false } = {}) => {
       if (settled) return;
       flushStdoutLine();
       settled = true;
       if (killTimer) clearTimeout(killTimer);
       Promise.resolve(registration)
         .then(async () => {
+          if (spawnFailed) {
+            return { state: 'spawn_failed', reason: 'spawn_failed' };
+          }
           if (!registration) {
             return exitObserved
               ? { state: 'dead', reason: 'not_registered' }
@@ -240,9 +245,10 @@ export const defaultCommandRunner = async ({
         }))
         .then((completion) => {
           const exited = completion.state === 'dead' || completion.state === 'reused';
+          const spawnFailed = completion.state === 'spawn_failed';
           resolve({
             ...value,
-            ...(!exited ? {
+            ...(!exited && !spawnFailed ? {
               status: 'effect_unknown',
               code: 'effect_unknown',
               effect: 'effect_unknown',
@@ -250,9 +256,11 @@ export const defaultCommandRunner = async ({
             termination: {
               signals: [...sentSignals],
               exited,
-              effect: exited ? 'exited' : 'effect_unknown',
+              effect: spawnFailed ? 'spawn_failed' : exited ? 'exited' : 'effect_unknown',
               exitCode: value.exitCode ?? null,
               signal: value.signal ?? null,
+              spawnError: spawnFailed ? value.spawnError || stderr : null,
+              terminationReason: value.terminationReason || null,
               processTree: completedTree?.record || registeredTree?.record || null,
               processTreeState: completion.state,
               processTreeReason: completion.reason,
@@ -276,9 +284,10 @@ export const defaultCommandRunner = async ({
         }
       }
     };
-    const terminate = () => {
-      if (aborted || settled) return;
-      aborted = true;
+    const terminate = (reason) => {
+      if (terminationReason || settled) return;
+      terminationReason = reason;
+      if (reason === 'external_abort') aborted = true;
       signalGroup('SIGTERM');
       const grace = Number.isFinite(terminationGraceMs)
         ? Math.max(25, Math.min(terminationGraceMs, 10_000))
@@ -304,7 +313,8 @@ export const defaultCommandRunner = async ({
           signal: null,
           stdout,
           stderr,
-        }, { exitObserved: false });
+          spawnError: safeMessage(error),
+        }, { spawnFailed: true });
       }
     });
     child.on('close', (exitCode, childSignal) => {
@@ -315,19 +325,22 @@ export const defaultCommandRunner = async ({
         stderr: registrationError
           ? `${stderr}${safeMessage(registrationError)}`
           : stderr,
-        aborted: aborted || Boolean(registrationError),
+        aborted,
+        inputError,
+        terminationReason,
       }, { exitObserved: true });
     });
 
     if (signal) {
-      if (signal.aborted) terminate();
-      else signal.addEventListener('abort', terminate, { once: true });
+      if (signal.aborted) terminate('external_abort');
+      else signal.addEventListener('abort', () => terminate('external_abort'), { once: true });
     }
     child.stdin.on('error', (error) => {
+      inputError = safeMessage(error);
       stderr += safeMessage(error);
       // A closed stdin pipe only proves that the transport is unavailable.
       // Terminate the child, but wait for its close event before recording exit.
-      terminate();
+      terminate('stdin_write_failed');
     });
     const ledgerDir = process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR;
     const rootIdentity = process.env.RELAY_COLLAB_PROCESS_TREE_ROOT;
@@ -345,8 +358,8 @@ export const defaultCommandRunner = async ({
         return value;
       }).catch((error) => {
         registrationError = error;
-        if (!aborted && !settled) {
-          aborted = true;
+        if (!terminationReason && !settled) {
+          terminationReason = 'registration_failed';
           signalGroup('SIGTERM');
           killTimer = setTimeout(() => {
             if (!settled) signalGroup('SIGKILL');
@@ -1056,7 +1069,7 @@ export const createCliAdapter = (spec) => {
           audit,
         };
       }
-      if (response.exitCode !== 0) {
+      if (response.exitCode !== 0 || response.inputError) {
         const reason = `version probe failed: ${response.stderr || response.stdout}`;
         revokeCapability(reason);
         return {
