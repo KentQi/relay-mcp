@@ -168,7 +168,7 @@ const processAlive = (pid) => {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return error?.code === 'EPERM';
+    return error?.code !== 'ESRCH';
   }
 };
 
@@ -230,12 +230,12 @@ export const discoverLegacyWriterInventory = async () => {
     const pid = Number(match[1]);
     const command = match[2];
     if (pid === process.pid || !isRelayWriterCommand(command)) continue;
-    writers.push({
-      pid,
-      startToken: await processStartToken(pid),
-      cwd: await processCwd(pid),
-      command,
-    });
+    const startToken = await processStartToken(pid);
+    const cwd = await processCwd(pid);
+    // A short-lived CLI can exit between ps and either identity probe.
+    // Only a confirmed exit removes the entry. Unknown identities still block.
+    if (!processAlive(pid)) continue;
+    writers.push({ pid, startToken, cwd, command });
   }
   return writers;
 };

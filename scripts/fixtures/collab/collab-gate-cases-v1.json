@@ -111,7 +111,8 @@
         "empty_collab_directory_and_verified_result_runs_keep_legacy_writer_usable",
         "legacy_writer_guard_version_has_trusted_producer",
         "cancel_without_finalize_releases_only_own_binding",
-        "different_task_can_claim_during_active_run"
+        "different_task_can_claim_during_active_run",
+        "writer_inventory_ignores_only_confirmed_exits_during_identity_lookup"
       ]
     },
     {

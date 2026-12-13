@@ -5636,3 +5636,38 @@ test('different_task_can_claim_during_active_run', async (t) => {
   assert.notEqual(unrelated.isError, true, unrelated.content[0].text);
   assert.match(await readFile(taskFile, 'utf8'), /\[~\] T931.*other-model/);
 });
+
+test('writer_inventory_ignores_only_confirmed_exits_during_identity_lookup', async () => {
+  const root = await makeRoot();
+  try {
+    const { pid } = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+      child.once('error', reject);
+      child.once('exit', () => resolve(child));
+    });
+    // The initial process list still contains a now-exited writer. Identity
+    // probes fail for both it and a live writer. Only ESRCH permits omission.
+    const ps = path.join(root, 'ps');
+    await writeFile(ps, [
+      '#!/bin/sh',
+      '[ "$1" = "-axo" ] || exit 1',
+      `echo '${pid} node src/cli.mjs'`,
+      `echo '${process.pid} node src/index.mjs'`,
+      '',
+    ].join('\n'), { mode: 0o700 });
+    const { stdout } = await execFile(process.execPath, ['--input-type=module', '-e', [
+      `import { discoverLegacyWriterInventory } from ${JSON.stringify(pathToFileURL(COORDINATOR_MODULE).href)};`,
+      'console.log(JSON.stringify(await discoverLegacyWriterInventory()));',
+    ].join('\n')], { cwd: root, env: { PATH: root } });
+    const writers = JSON.parse(stdout);
+    assert.deepEqual(writers.map((writer) => writer.pid), [process.pid]);
+    assert.equal(writers[0].startToken, null);
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    await assert.rejects(
+      assertLegacyWriterCoverage(root, { writerInventory: async () => writers }),
+      { code: 'writer_coverage_unknown' },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
