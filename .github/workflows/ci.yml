@@ -130,6 +130,12 @@ jobs:
         run: test -x /usr/bin/sandbox-exec
       - name: Collaboration boundary fences
         run: node --test scripts/smoke-collab-boundaries.mjs
+      - name: Assert Windows process-tree policy is blocked
+        if: runner.os == 'Windows'
+        env:
+          RELAY_COLLAB_REQUIRED_SUITE: scripts/smoke-collab-gate.mjs
+          RELAY_COLLAB_REQUIRED_CASE: gate_plan_binds_static_case_inventory_and_platform_policy
+        run: node --test --test-name-pattern=gate_plan_binds_static_case_inventory_and_platform_policy scripts/smoke-collab-gate.mjs
       - name: Windows provider tripwire
         if: runner.os == 'Windows'
         run: node --test --test-name-pattern=gate_provider_tripwire_uses_argv_and_observes_every_provider scripts/smoke-collab-gate.mjs

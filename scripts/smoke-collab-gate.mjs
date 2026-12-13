@@ -11,6 +11,7 @@ import {
   createOfflineExecutionEnvironment,
   createNodeTestEvidenceAccumulator,
   createSourceBinding,
+  evaluateProcessCleanup,
   evaluateSuiteRun,
 } from './collab-gate-evidence.mjs';
 import * as gateEvidenceApi from './collab-gate-evidence.mjs';
@@ -22,6 +23,7 @@ const GATE_SUITE = 'scripts/smoke-collab-gate.mjs';
 const GATE_SUITE_PATH = fileURLToPath(import.meta.url);
 const CI_WORKFLOW_PATH = path.join(ROOT, '.github', 'workflows', 'ci.yml');
 const WINDOWS_PROVIDER_CASE = 'gate_provider_tripwire_uses_argv_and_observes_every_provider';
+const PROCESS_TREE_POLICY_CASE = 'gate_plan_binds_static_case_inventory_and_platform_policy';
 const observedRequiredCases = new Set();
 const requiredSuite = String(process.env.RELAY_COLLAB_REQUIRED_SUITE || '')
   .replaceAll('\\', '/');
@@ -90,6 +92,7 @@ test('gate_strict_plan_is_inert_and_declares_release_policy', () => {
 });
 
 test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
+  observedRequiredCases.add(PROCESS_TREE_POLICY_CASE);
   const result = run([GATE, '--plan']);
   assert.equal(result.status, 0, result.stderr);
   const plan = JSON.parse(result.stdout);
@@ -112,6 +115,44 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   assert.equal(
     plan.caseInventory.capabilities['macos-sandbox'].positiveCases.length,
     6,
+  );
+  assert.deepEqual(
+    plan.caseInventory.capabilities['posix-process-tree'].platforms,
+    ['darwin', 'linux'],
+  );
+  assert.equal(
+    plan.caseInventory.capabilities['posix-process-tree'].strictBlocking,
+    true,
+  );
+  assert.deepEqual(
+    plan.caseInventory.capabilities['posix-process-tree'].positiveCases,
+    ['timed_out_suite_reaps_descendants'],
+  );
+  const processTreeStatusFor = (platform) => capabilityStatusesForPlatform(
+    { capabilities: plan.caseInventory.capabilities },
+    { platform, executableExists: () => true },
+  )['posix-process-tree'];
+  for (const platform of ['darwin', 'linux']) {
+    assert.deepEqual(
+      {
+        status: processTreeStatusFor(platform).status,
+        reasonCode: processTreeStatusFor(platform).reasonCode,
+      },
+      {
+        status: 'ready',
+        reasonCode: null,
+      },
+    );
+  }
+  assert.deepEqual(
+    {
+      status: processTreeStatusFor('win32').status,
+      reasonCode: processTreeStatusFor('win32').reasonCode,
+    },
+    {
+      status: 'blocked',
+      reasonCode: 'unsupported_platform',
+    },
   );
   assert.ok(
     plan.caseInventory.capabilities['macos-sandbox'].negativeCases.length > 0,
@@ -143,6 +184,52 @@ test('gate_distinguishes_capability_unavailable_reasons', () => {
   assert.equal(missingExecutable.status, 'blocked');
   assert.equal(missingExecutable.reasonCode, 'missing_executable');
   assert.notEqual(unsupported.reasonCode, missingExecutable.reasonCode);
+});
+
+test('gate_rejects_residual_suite_cleanup', () => {
+  const result = evaluateProcessCleanup({
+    suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
+    cleanup: {
+      status: 'residual',
+      residualProcessGroup: true,
+    },
+  });
+
+  assert.deepEqual({
+    ok: result.ok,
+    code: result.code,
+    cleanup: result.cleanup,
+  }, {
+    ok: false,
+    code: 'suite_cleanup_residual',
+    cleanup: {
+      status: 'residual',
+      residualProcessGroup: true,
+    },
+  });
+});
+
+test('gate_rejects_platform_limitation_suite_cleanup', () => {
+  const result = evaluateProcessCleanup({
+    suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
+    cleanup: {
+      status: 'platform_limitation',
+      residualProcessGroup: null,
+    },
+  });
+
+  assert.deepEqual({
+    ok: result.ok,
+    code: result.code,
+    cleanup: result.cleanup,
+  }, {
+    ok: false,
+    code: 'suite_cleanup_platform_limitation',
+    cleanup: {
+      status: 'platform_limitation',
+      residualProcessGroup: null,
+    },
+  });
 });
 
 test('gate_strict_policy_consumes_strict_blocking_capabilities', () => {
@@ -251,6 +338,35 @@ test('gate_windows_tripwire_requires_registered_case_execution', async () => {
       + ' {8}run: node --test --test-name-pattern=gate_provider_tripwire_uses_argv_and_observes_every_provider scripts/smoke-collab-gate\\.mjs$',
       'm',
     ),
+  );
+  assert.match(
+    fence,
+    new RegExp(
+      '^ {6}- name: Assert Windows process-tree policy is blocked\\r?\\n'
+      + " {8}if: runner\\.os == 'Windows'\\r?\\n"
+      + ' {8}env:\\r?\\n'
+      + ' {10}RELAY_COLLAB_REQUIRED_SUITE: scripts/smoke-collab-gate\\.mjs\\r?\\n'
+      + ' {10}RELAY_COLLAB_REQUIRED_CASE: gate_plan_binds_static_case_inventory_and_platform_policy\\r?\\n'
+      + ' {8}run: node --test --test-name-pattern=gate_plan_binds_static_case_inventory_and_platform_policy scripts/smoke-collab-gate\\.mjs$',
+      'm',
+    ),
+  );
+  assert.doesNotMatch(
+    fence,
+    /^ {6}- name: Full collaboration gate[^\r\n]*\r?\n {8}if: runner\.os == 'Windows'$/m,
+  );
+  const processTreePolicyResult = run([
+    '--test',
+    '--test-name-pattern=gate_plan_binds_static_case_inventory_and_platform_policy',
+    GATE_SUITE_PATH,
+  ], {
+    RELAY_COLLAB_REQUIRED_SUITE: GATE_SUITE,
+    RELAY_COLLAB_REQUIRED_CASE: 'gate_plan_binds_static_case_inventory_and_platform_policy',
+  });
+  assert.equal(
+    processTreePolicyResult.status,
+    0,
+    `Windows process-tree policy case must register its execution\n${processTreePolicyResult.stdout}\n${processTreePolicyResult.stderr}`,
   );
 });
 
@@ -689,6 +805,42 @@ test('gate_self_test_rejects_missing_or_duplicate_suites_with_fixture_only_child
   assert.equal(summary.gateNonceBinding, true);
   assert.equal(summary.realDelegatesToE2e, true);
   assert.equal(summary.sourceBindingControls.clean.status, 'allowed');
+  assert.equal(summary.processCleanup.capability.name, 'posix-process-tree');
+  assert.equal(
+    summary.processCleanup.capability.status,
+    process.platform === 'win32' ? 'blocked' : 'ready',
+  );
+  if (process.platform === 'win32') {
+    assert.equal(
+      summary.processCleanup.capability.reasonCode,
+      'unsupported_platform',
+    );
+    assert.equal(summary.processCleanup.descendantReaping, 'blocked');
+    assert.equal(summary.processCleanup.timeout.status, 'blocked');
+  } else {
+    assert.equal(summary.processCleanup.capability.reasonCode, null);
+    assert.equal(summary.processCleanup.descendantReaping, 'process_group');
+    assert.equal(summary.processCleanup.timeout.status, 'passed');
+  }
+  assert.equal(summary.cleanupPolicyControls.reaped.status, 'accepted');
+  assert.equal(summary.cleanupPolicyControls.alreadyClean.status, 'accepted');
+  assert.equal(summary.cleanupPolicyControls.residual.status, 'rejected');
+  assert.equal(summary.cleanupPolicyControls.residual.code, 'suite_cleanup_residual');
+  assert.equal(summary.cleanupPolicyControls.platformLimitation.status, 'rejected');
+  assert.equal(
+    summary.cleanupPolicyControls.platformLimitation.code,
+    'suite_cleanup_platform_limitation',
+  );
+  assert.equal(summary.cleanupPolicyControls.unknown.status, 'rejected');
+  assert.equal(summary.cleanupPolicyControls.unknown.code, 'suite_cleanup_unverified');
+  assert.deepEqual(summary.offlineCleanupEvidence.reaped, {
+    status: 'reaped',
+    residualProcessGroup: false,
+  });
+  assert.deepEqual(summary.offlineCleanupEvidence.platformLimitation, {
+    status: 'platform_limitation',
+    residualProcessGroup: null,
+  });
   assert.equal(
     summary.sourceBindingControls.dirty.code,
     'offline_gate_source_dirty',
@@ -753,7 +905,7 @@ test('gate_production_runner_negative_evidence_is_mandatory', () => {
 
 test('timed_out_suite_reaps_descendants', {
   skip: process.platform === 'win32'
-    ? 'native Windows process-tree reaping is deferred to the task 12 process host'
+    ? 'posix-process-tree is blocked on win32: native process-tree reaping is unsupported'
     : false,
 }, () => {
   const result = run([GATE, '--self-test']);
