@@ -484,6 +484,8 @@ const committedStateAuthority = (state) => {
       runId: state.run.runId,
       controlRoot: state.run.controlRoot,
       mode: state.run.mode,
+      rootIdentity: state.run.rootIdentity ?? null,
+      repositoryIdentity: state.run.repositoryIdentity ?? null,
     };
   }
   if (!hasRun && hasStartIntents) {
@@ -498,9 +500,10 @@ const committedStateAuthority = (state) => {
 const reduceRecords = (records) => {
   let state = null;
   let authority = null;
+  let priorAuthoritySnapshotHead = null;
   const events = [];
   const receipts = new Map();
-  const observeStateAuthority = (nextState, transition = null) => {
+  const observeStateAuthority = (nextState, transition = null, priorHead = null) => {
     const next = committedStateAuthority(nextState);
     if (!next) return;
     if (authority == null) {
@@ -519,11 +522,17 @@ const reduceRecords = (records) => {
       && transition.toControlRoot === next.controlRoot
       && authority.runId === next.runId
       && authority.mode === next.mode
-      && rootIdentityMatches(fromIdentity, fromIdentity)
-      && rootIdentityMatches(toIdentity, toIdentity)
+      && rootIdentityMatches(fromIdentity, authority.rootIdentity)
+      && rootIdentityMatches(toIdentity, next.rootIdentity)
       && rootIdentityMatches(nextState.run?.rootIdentity, toIdentity)
-      && SHA256_RE.test(String(transition.fromBoundaryHead || ''))
-      && SHA256_RE.test(String(transition.repositoryDigest || ''))
+      && repositoryIdentityMatches(
+        authority.repositoryIdentity,
+        next.repositoryIdentity,
+      )
+      && transition.repositoryDigest === digestOf(authority.repositoryIdentity)
+      && transition.repositoryDigest === digestOf(next.repositoryIdentity)
+      && transition.fromBoundaryHead === priorHead
+      && SHA256_RE.test(String(priorHead || ''))
       && typeof transition.reboundAt === 'string'
       && transition.reboundAt.trim() !== ''
     );
@@ -539,12 +548,18 @@ const reduceRecords = (records) => {
     if (record.kind === 'run_initialized') {
       state = clone(record.data.state);
       observeStateAuthority(state);
+      priorAuthoritySnapshotHead = record.digest;
       events.push({ seq: record.seq, at: record.at, ...record.data.event });
     } else if (record.kind === 'event') {
       events.push({ seq: record.seq, at: record.at, ...record.data });
     } else if (record.kind === 'state_snapshot') {
       state = clone(record.data.state);
-      observeStateAuthority(state, record.data.authorityTransition || null);
+      observeStateAuthority(
+        state,
+        record.data.authorityTransition || null,
+        priorAuthoritySnapshotHead,
+      );
+      priorAuthoritySnapshotHead = record.digest;
     } else if (record.kind === 'receipt') {
       receipts.set(record.data.idempotencyKey, {
         requestDigest: record.data.requestDigest,
@@ -1231,6 +1246,67 @@ const readRepositoryIdentity = async (root) => {
   if (!topLevel.ok || !topLevel.stdout.trim()) return null;
   const topLevelReal = await realpath(topLevel.stdout.trim()).catch(() => null);
   if (!topLevelReal || topLevelReal !== root) return null;
+  const commonDirResult = await gitRun(root, 'rev-parse', '--git-common-dir');
+  if (!commonDirResult.ok || !commonDirResult.stdout.trim()) return null;
+  const commonDir = await realpath(path.resolve(
+    root,
+    commonDirResult.stdout.trim(),
+  )).catch(() => null);
+  if (!commonDir) return null;
+  const instancePath = path.join(commonDir, 'relay-mcp-repository-identity.json');
+  let instance = null;
+  const readInstance = async () => {
+    let parsed;
+    try {
+      const raw = await readFile(instancePath, 'utf8');
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null;
+      fail(
+        'repository_identity_corrupt',
+        `repository instance identity is unreadable: ${error?.message || String(error)}`,
+      );
+    }
+    if (
+      !parsed
+      || parsed.version !== 1
+      || !/^[a-f0-9-]{36}$/.test(String(parsed.instanceId || ''))
+      || typeof parsed.createdAt !== 'string'
+    ) {
+      fail('repository_identity_corrupt', 'repository instance identity has an invalid shape');
+    }
+    return parsed;
+  };
+  instance = await readInstance();
+  if (!instance) {
+    let handle = null;
+    try {
+      handle = await open(instancePath, 'wx', PRIVATE_FILE_MODE);
+      instance = {
+        version: 1,
+        instanceId: randomUUID(),
+        createdAt: nowIso(),
+      };
+      await handle.chmod(PRIVATE_FILE_MODE);
+      await handle.writeFile(`${JSON.stringify(instance, null, 2)}\n`, 'utf8');
+      await handle.sync();
+      await handle.close();
+      handle = null;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') {
+        fail(
+          'repository_identity_unavailable',
+          `cannot persist repository instance identity: ${error?.message || String(error)}`,
+        );
+      }
+    } finally {
+      await handle?.close().catch(() => {});
+    }
+    instance = await readInstance();
+  }
+  if (!instance) {
+    fail('repository_identity_unavailable', 'repository instance identity was not persisted');
+  }
   const roots = await gitRun(root, 'rev-list', '--max-parents=0', 'HEAD');
   if (!roots.ok) return null;
   const rootCommits = [...new Set(
@@ -1245,7 +1321,47 @@ const readRepositoryIdentity = async (root) => {
   ) {
     return null;
   }
-  return { version: 1, rootCommits };
+  const [remote, headRef, head, refs, objectFormat] = await Promise.all([
+    gitRun(root, 'config', '--get', 'remote.origin.url'),
+    gitRun(root, 'symbolic-ref', '-q', '--short', 'HEAD'),
+    gitRun(root, 'rev-parse', 'HEAD'),
+    gitRun(root, 'for-each-ref', '--format=%(refname) %(objectname)'),
+    gitRun(root, 'rev-parse', '--show-object-format'),
+  ]);
+  if (
+    !head.ok
+    || !head.stdout.trim()
+    || !refs.ok
+    || !objectFormat.ok
+    || refs.stdout.length > 4 * 1024 * 1024
+  ) {
+    return null;
+  }
+  const headCommit = head.stdout.trim();
+  if (!/^[a-f0-9]{40,64}$/.test(headCommit)) return null;
+  const refsText = refs.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .sort()
+    .join('\n');
+  return {
+    version: 2,
+    cloneInstanceId: instance.instanceId,
+    commonDirIdentity: digestOf({
+      cloneInstanceId: instance.instanceId,
+      objectFormat: objectFormat.stdout.trim(),
+    }),
+    remoteDigest: remote.ok && remote.stdout.trim()
+      ? digestOf({ origin: remote.stdout.trim() })
+      : null,
+    headRef: headRef.ok && headRef.stdout.trim()
+      ? headRef.stdout.trim()
+      : 'detached',
+    headCommit,
+    refsDigest: digestOf({ refs: refsText }),
+    rootCommits,
+  };
 };
 
 const rootIdentityMatches = (recorded, current) => (
@@ -1267,7 +1383,17 @@ const repositoryIdentityMatches = (recorded, current) => (
   && current
   && typeof recorded === 'object'
   && !Array.isArray(recorded)
-  && recorded.version === 1
+  && recorded.version === 2
+  && /^[a-f0-9-]{36}$/.test(String(recorded.cloneInstanceId || ''))
+  && SHA256_RE.test(String(recorded.commonDirIdentity || ''))
+  && (
+    recorded.remoteDigest === null
+    || SHA256_RE.test(String(recorded.remoteDigest || ''))
+  )
+  && typeof recorded.headRef === 'string'
+  && recorded.headRef.trim() !== ''
+  && /^[a-f0-9]{40,64}$/.test(String(recorded.headCommit || ''))
+  && SHA256_RE.test(String(recorded.refsDigest || ''))
   && Array.isArray(recorded.rootCommits)
   && recorded.rootCommits.length > 0
   && recorded.rootCommits.every((commit) => typeof commit === 'string')
@@ -2943,10 +3069,10 @@ export const rebindRunRoot = async ({
       'run root rebind requires the exact committed boundary head digest',
     );
   }
-  if (expectedRepositoryDigest && !SHA256_RE.test(String(expectedRepositoryDigest))) {
+  if (!SHA256_RE.test(String(expectedRepositoryDigest || ''))) {
     fail(
       'root_rebind_evidence_required',
-      'expectedRepositoryDigest must be a sha256 digest when supplied',
+      'run root rebind requires the exact durable repository identity digest',
     );
   }
 
@@ -2992,7 +3118,7 @@ export const rebindRunRoot = async ({
     );
   }
   const repositoryDigest = digestOf(run.repositoryIdentity);
-  if (expectedRepositoryDigest && repositoryDigest !== expectedRepositoryDigest) {
+  if (repositoryDigest !== expectedRepositoryDigest) {
     fail(
       'root_rebind_evidence_mismatch',
       `repository identity evidence changed for ${id}`,

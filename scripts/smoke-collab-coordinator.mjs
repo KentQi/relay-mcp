@@ -6668,7 +6668,7 @@ test('legacy_guard_recovers_valid_single_init_record_without_boundary', async ()
   }
 });
 
-test('legacy_guard_allows_pure_root_move_with_stable_identity_and_keeps_forged_identity_blocked', async () => {
+test('legacy_guard_allows_pure_root_move_with_stable_identity_and_rejects_identity_rewrite', async () => {
   const root = await makeRoot();
   const managed = await makeManagedWorktreeFixture(root, { task: 'T960' });
   const movedRoot = `${root}-moved`;
@@ -6730,55 +6730,28 @@ test('legacy_guard_allows_pure_root_move_with_stable_identity_and_keeps_forged_i
     });
     assert.equal(stable.allowed, true, JSON.stringify(stable));
 
+    assert.ok((await movedStore.recover(runId)).state.run.rootIdentity);
     await movedStore.transact(runId, {}, (state) => {
       delete state.run.rootIdentity;
       return { state };
     });
-    const legacyShape = await checkLegacyWriter({
+    const identityRewrite = await movedStore.recover(runId).then(
+      () => null,
+      (error) => error,
+    );
+    assert.equal(
+      identityRewrite?.code,
+      'committed_history_corrupt',
+      String(identityRewrite?.stack || ''),
+    );
+    const rewrittenGuard = await checkLegacyWriter({
       controlRoot: movedRoot,
       task: 'T960',
       operation: 'claim',
     });
-    assert.equal(legacyShape.allowed, true, JSON.stringify(legacyShape));
+    assert.equal(rewrittenGuard.allowed, false, JSON.stringify(rewrittenGuard));
+    assert.equal(rewrittenGuard.code, 'durable_run_authority_ambiguous');
 
-    const orphanRunId = 'run-z-orphan-after-move';
-    await movedStore.initializeRun(orphanRunId, {
-      run: {
-        runId: orphanRunId,
-        controlRoot: await realpath(movedRoot),
-        mode: 'worktree',
-        task: 'T961',
-        status: 'active',
-      },
-      acceptedCommands: {},
-      cancelled: false,
-    });
-    const orphan = await checkLegacyWriter({
-      controlRoot: movedRoot,
-      task: 'T961',
-      operation: 'claim',
-    });
-    assert.equal(orphan.allowed, false, JSON.stringify(orphan));
-    assert.equal(orphan.code, 'binding_store_missing_durable_run');
-    await rm(await movedStore.runDir(orphanRunId), { recursive: true, force: true });
-
-    await movedStore.transact(runId, {}, (state) => {
-      state.run.rootIdentity = {
-        version: 1,
-        dev: 'forged-device',
-        ino: 'forged-inode',
-        birthtimeNs: 'forged-birthtime',
-      };
-      return { state };
-    });
-    const forged = await checkLegacyWriter({
-      controlRoot: movedRoot,
-      task: 'T960',
-      operation: 'claim',
-    });
-    assert.equal(forged.allowed, false, JSON.stringify(forged));
-    assert.equal(forged.code, 'durable_run_authority_ambiguous');
-    assert.equal(forged.runId, runId);
   } finally {
     await rm(cleanupRoot, { recursive: true, force: true });
   }
@@ -6852,6 +6825,9 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
       controlRoot: unrelatedRoot,
       runId,
       expectedBoundaryHead: original.boundary.headDigest,
+      expectedRepositoryDigest: collabStoreInternals.digestOf(
+        original.state.run.repositoryIdentity,
+      ),
       confirm: true,
     }).then(() => null, (error) => error);
     assert.equal(unrelated?.code, 'root_rebind_repository_mismatch', unrelated?.stack);
@@ -6870,6 +6846,9 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
       controlRoot: corruptRoot,
       runId,
       expectedBoundaryHead: original.boundary.headDigest,
+      expectedRepositoryDigest: collabStoreInternals.digestOf(
+        original.state.run.repositoryIdentity,
+      ),
       confirm: true,
     }).then(() => null, (error) => error);
     assert.equal(corrupt?.code, 'committed_history_corrupt', corrupt?.stack);
@@ -6878,14 +6857,32 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
       controlRoot: movedRoot,
       runId,
       expectedBoundaryHead: `sha256:${'0'.repeat(64)}`,
+      expectedRepositoryDigest: collabStoreInternals.digestOf(
+        original.state.run.repositoryIdentity,
+      ),
       confirm: true,
     }).then(() => null, (error) => error);
     assert.equal(wrongEvidence?.code, 'root_rebind_evidence_mismatch', wrongEvidence?.stack);
+
+    const missingRepositoryEvidence = await rebindRunRoot({
+      controlRoot: movedRoot,
+      runId,
+      expectedBoundaryHead: original.boundary.headDigest,
+      confirm: true,
+    }).then(() => null, (error) => error);
+    assert.equal(
+      missingRepositoryEvidence?.code,
+      'root_rebind_evidence_required',
+      String(missingRepositoryEvidence?.stack || ''),
+    );
 
     const rebound = await rebindRunRoot({
       controlRoot: movedRoot,
       runId,
       expectedBoundaryHead: original.boundary.headDigest,
+      expectedRepositoryDigest: collabStoreInternals.digestOf(
+        original.state.run.repositoryIdentity,
+      ),
       confirm: true,
     });
     assert.equal(rebound.ok, true);
@@ -6910,6 +6907,172 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
     await rm(movedRoot, { recursive: true, force: true });
     await rm(unrelatedRoot, { recursive: true, force: true });
     await rm(corruptRoot, { recursive: true, force: true });
+  }
+});
+
+test('root_rebind_rejects_self_asserted_transition_against_prior_authority', async () => {
+  const root = await makeRoot();
+  const movedRoot = `${root}-forged-transition`;
+  let cleanupRoot = root;
+  try {
+    await execFile('git', ['init', '-q', root]);
+    await execFile('git', ['-C', root, 'config', 'user.name', 'Relay Fixture']);
+    await execFile('git', ['-C', root, 'config', 'user.email', 'relay@example.invalid']);
+    await writeFile(path.join(root, 'repo-marker.txt'), 'transition binding\n');
+    await execFile('git', ['-C', root, 'add', '.']);
+    await execFile('git', ['-C', root, 'commit', '-qm', 'transition baseline']);
+
+    const {
+      CollabStore,
+      ensureBindingLedger,
+      collabStoreInternals,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-forged-authority-transition';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        task: null,
+        status: 'completed',
+      },
+      value: 0,
+    });
+    await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    });
+    const before = await store.recover(runId);
+    const runDir = path.join(movedRoot, '.relay', 'collab', runId);
+    const ledgerPath = path.join(runDir, 'ledger.log');
+
+    await cp(root, movedRoot, { recursive: true });
+    await rm(root, { recursive: true, force: true });
+    cleanupRoot = movedRoot;
+    const ledgerBefore = await readFile(ledgerPath);
+    const movedInfo = await lstat(movedRoot, { bigint: true });
+    const movedStore = new CollabStore({ controlRoot: movedRoot });
+    const forgedState = structuredClone(before.state);
+    forgedState.run.controlRoot = await realpath(movedRoot);
+    forgedState.run.rootIdentity = {
+      version: 1,
+      dev: movedInfo.dev.toString(),
+      ino: movedInfo.ino.toString(),
+      birthtimeNs: movedInfo.birthtimeNs.toString(),
+    };
+    const forgedTransition = {
+      fromControlRoot: before.state.run.controlRoot,
+      fromRootIdentity: {
+        version: 1,
+        dev: 'forged-device',
+        ino: 'forged-inode',
+        birthtimeNs: 'forged-birthtime',
+      },
+      fromBoundaryHead: `sha256:${'0'.repeat(64)}`,
+      toControlRoot: forgedState.run.controlRoot,
+      toRootIdentity: forgedState.run.rootIdentity,
+      repositoryDigest: collabStoreInternals.digestOf(
+        forgedState.run.repositoryIdentity,
+      ),
+      reboundAt: new Date().toISOString(),
+    };
+    const record = {
+      version: 1,
+      runId,
+      seq: before.boundary.seq + 1,
+      at: new Date().toISOString(),
+      kind: 'state_snapshot',
+      data: {
+        state: forgedState,
+        authorityTransition: forgedTransition,
+      },
+      prevDigest: before.boundary.headDigest,
+    };
+    record.digest = collabStoreInternals.recordDigest(record);
+    const payload = Buffer.from(`${JSON.stringify(record)}\n`);
+    await writeFile(ledgerPath, Buffer.concat([ledgerBefore, payload]));
+    await writeFile(path.join(runDir, 'boundary.json'), `${JSON.stringify({
+      version: 1,
+      runId,
+      seq: record.seq,
+      offset: ledgerBefore.length + payload.length,
+      headDigest: record.digest,
+      committedAt: new Date().toISOString(),
+    }, null, 2)}\n`);
+
+    const replay = await movedStore.recover(runId).then(
+      () => null,
+      (error) => error,
+    );
+    assert.equal(
+      replay?.code,
+      'committed_history_corrupt',
+      String(replay?.stack || ''),
+    );
+  } finally {
+    await rm(cleanupRoot, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+    await rm(movedRoot, { recursive: true, force: true });
+  }
+});
+
+test('root_rebind_rejects_a_clone_with_the_same_root_commits', async () => {
+  const root = await makeRoot();
+  const cloneRoot = `${root}-clone`;
+  try {
+    await execFile('git', ['init', '-q', root]);
+    await execFile('git', ['-C', root, 'config', 'user.name', 'Relay Fixture']);
+    await execFile('git', ['-C', root, 'config', 'user.email', 'relay@example.invalid']);
+    await writeFile(path.join(root, 'repo-marker.txt'), 'clone identity\n');
+    await execFile('git', ['-C', root, 'add', '.']);
+    await execFile('git', ['-C', root, 'commit', '-qm', 'clone baseline']);
+    await execFile('git', ['clone', '-q', root, cloneRoot]);
+
+    const {
+      CollabStore,
+      ensureBindingLedger,
+      rebindRunRoot,
+      collabStoreInternals,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-same-root-clone';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        task: null,
+        status: 'completed',
+      },
+      cancelled: false,
+    });
+    const original = await store.recover(runId);
+    await cp(path.join(root, '.relay'), path.join(cloneRoot, '.relay'), {
+      recursive: true,
+      force: true,
+    });
+    await rm(root, { recursive: true, force: true });
+
+    const clone = await rebindRunRoot({
+      controlRoot: cloneRoot,
+      runId,
+      expectedBoundaryHead: original.boundary.headDigest,
+      expectedRepositoryDigest: collabStoreInternals.digestOf(
+        original.state.run.repositoryIdentity,
+      ),
+      confirm: true,
+    }).then(() => null, (error) => error);
+    assert.equal(
+      clone?.code,
+      'root_rebind_repository_mismatch',
+      String(clone?.stack || ''),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(cloneRoot, { recursive: true, force: true });
   }
 });
 
