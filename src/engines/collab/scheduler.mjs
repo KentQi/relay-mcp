@@ -441,7 +441,7 @@ const clearBlocked = (run) => {
 
 const allNodesComplete = (run) =>
   (run.nodes || []).length > 0
-  && run.nodes.every((node) => ['completed', 'cancelled'].includes(node.status));
+  && run.nodes.every((node) => node.status === 'completed');
 
 const writesTaskTree = (run, node) =>
   run.mode === 'worktree' && (node?.writeScope?.length || 0) > 0;
@@ -2529,6 +2529,9 @@ export class CollabScheduler {
             if (state.cancelling || ['cancelled', 'completed'].includes(state.run.status)) {
               return { state, events: [] };
             }
+            if (state.run.planRevision !== run.planRevision || !allNodesComplete(state.run)) {
+              return { state, events: [] };
+            }
             state.run.status = status;
             state.run.blocked = null;
             ensureSchedulerState(state.run).blocked = null;
@@ -2636,22 +2639,29 @@ export class CollabScheduler {
           });
           return clone(waitingState.run);
         }
-        const code = scheduler.turnCounter >= maxTurns
-          ? 'turn_budget_exhausted'
-          : 'no_runnable_nodes';
-        const blocked = setBlocked(
-          run,
-          code,
-          code === 'turn_budget_exhausted'
-            ? `turn budget ${maxTurns} is exhausted`
-            : 'no node is runnable with the current dependencies and grants',
-          {
-            continueCondition: 'revise the plan, resume a paused node, or cancel the run',
-            now: this.now(),
-          },
-        );
+        const cancelled = run.nodes.filter((node) => node.status === 'cancelled');
+        const exhausted = scheduler.turnCounter >= maxTurns;
+        const blocked = cancelled.length
+          ? setBlocked(run, 'required_node_cancelled', 'the current plan still requires cancelled nodes', {
+              waitingOn: cancelled.map((node) => node.nodeId),
+              continueCondition: 'revise the plan to replace or remove cancelled nodes, or cancel the run',
+              now: this.now(),
+            })
+          : setBlocked(
+              run,
+              exhausted ? 'turn_budget_exhausted' : 'no_runnable_nodes',
+              exhausted
+                ? `turn budget ${maxTurns} is exhausted`
+                : 'no node is runnable with the current dependencies and grants',
+              {
+                continueCondition: 'revise the plan, resume a paused node, or cancel the run',
+                now: this.now(),
+              },
+            );
         const current = await this.store.transact(runId, {}, (state) => {
-          if (cancellationHit(state)) return { state, events: [] };
+          if (cancellationHit(state) || state.run.planRevision !== run.planRevision) {
+            return { state, events: [] };
+          }
           state.run.status = 'blocked';
           state.run.blocked = clone(blocked);
           ensureSchedulerState(state.run).blocked = clone(blocked);
@@ -2660,7 +2670,7 @@ export class CollabScheduler {
             events: [{ type: 'run_blocked', code: blocked.code }],
           };
         });
-        if (cancellationHit(current)) return clone(current.run);
+        if (cancellationHit(current) || current.run.planRevision !== run.planRevision) return clone(current.run);
         return blockedResult(blocked);
       }
 
@@ -2948,7 +2958,11 @@ export class CollabScheduler {
       'a completed run cannot be cancelled or rewritten',
       validated.details.request.requestId,
     );
-    if (run.status === 'completed') return completedRunReceipt;
+    if (run.status === 'completed') {
+      const prior = recovered.receipts.get(idempotencyKey);
+      if (!prior) return completedRunReceipt;
+      return prior.requestDigest === cancelDigest ? clone(prior.receipt) : conflictReceipt;
+    }
     const cancelIntentTarget = (turnIds) => ({
       runId,
       nodeId: nodeId || null,

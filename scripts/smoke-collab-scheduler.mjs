@@ -988,7 +988,7 @@ test('node_cancel_preserves_global_scheduling_and_sibling_result_acceptance', as
   }
 });
 
-test('run_completes_when_only_non_completed_nodes_are_cancelled', async () => {
+test('cancelled_node_requires_replan_before_completion', async () => {
   const adapterA = createSyntheticAdapter({ adapterId: 'a' });
   const adapterB = createSyntheticAdapter({
     adapterId: 'b',
@@ -1008,11 +1008,31 @@ test('run_completes_when_only_non_completed_nodes_are_cancelled', async () => {
     assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
 
     const result = await fixture.scheduler.run(fixture.runId);
-    assert.equal(result.status, 'completed', JSON.stringify(result));
-    assert.equal(result.nodes.find((item) => item.nodeId === 'n1').status, 'cancelled');
-    assert.equal(result.nodes.find((item) => item.nodeId === 'n2').status, 'completed');
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked.code, 'required_node_cancelled');
+    assert.deepEqual(result.blocked.waitingOn, ['n1']);
+    const { run } = await fixture.scheduler.status(fixture.runId);
+    assert.equal(run.nodes.find((item) => item.nodeId === 'n1').status, 'cancelled');
+    assert.equal(run.nodes.find((item) => item.nodeId === 'n2').status, 'completed');
     assert.equal(adapterA.calls, 0);
     assert.equal(adapterB.calls, 1);
+
+    const revised = await fixture.scheduler.plan({
+      root: fixture.controlRoot, action: 'plan', runId: fixture.runId,
+      expectedPlanRevision: 1, requestId: 'drop-cancelled-node',
+      participants: [participant('a'), participant('b')],
+      nodes: [node('n2', 'b')],
+    });
+    assert.equal(revised.status, 'completed', JSON.stringify(revised));
+    assert.equal((await fixture.scheduler.run(fixture.runId)).status, 'completed');
+    assert.equal(adapterB.calls, 1);
+    const beforeReplay = await fixture.store.readBoundary(fixture.runId);
+    const replay = await fixture.scheduler.cancel(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'cancel-n1-terminal',
+    });
+    assert.deepEqual(replay, cancelled);
+    assert.deepEqual(await fixture.store.readBoundary(fixture.runId), beforeReplay);
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
