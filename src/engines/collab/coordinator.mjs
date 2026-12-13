@@ -15,7 +15,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gitRun } from '../../util.mjs';
+import { acquireRepoLock, gitRun } from '../../util.mjs';
 import {
   COLLAB_ERROR_CODES,
   COLLAB_STATUSES,
@@ -36,6 +36,7 @@ import {
   endpointIdentityMatches,
   endpointIsExpired,
   endpointRootId,
+  isStrongProcessStartToken,
   preparePrivateEndpoint,
   readDarwinProcessStartTokens,
   readLinuxProcessStartToken,
@@ -350,12 +351,6 @@ const processStartToken = async (pid) => {
   return token === undefined ? null : token;
 };
 
-const isStrongProcessStartToken = (token) => (
-  /^relay-process-start-v1:darwin:\d+:\d+$/.test(String(token || ''))
-  || /^relay-process-start-v1:linux:[0-9a-f-]+:\d+$/i.test(String(token || ''))
-  || /^relay-process-start-v1:win32:\d{17,19}$/.test(String(token || ''))
-);
-
 const strongProcessIdentityInventory = async (
   pids,
   { platform = process.platform } = {},
@@ -386,13 +381,16 @@ const processListSnapshot = async () => {
   if (!result.ok) return { ok: false, processes: [], pids: [] };
   const processes = [];
   for (const line of result.output.split('\n')) {
-    const match = line.match(/^\s*(\d+)\s+(.+)$/);
+    const match = line.match(/^\s*(\d+)(?:\s+(.*))?$/);
     if (!match) continue;
     const pid = Number(match[1]);
-    const command = match[2];
+    const command = match[2]?.trim() || null;
     if (
       pid === process.pid
-      || path.basename(readCommandToken(command)?.value || '') === 'ps'
+      || (
+        command
+        && path.basename(readCommandToken(command)?.value || '') === 'ps'
+      )
     ) {
       continue;
     }
@@ -412,14 +410,13 @@ const processKernelNameSnapshot = async () => {
   }
   const names = new Map();
   for (const line of result.output.split('\n')) {
-    const match = line.match(/^\s*(\d+)\s+(.+)$/);
+    const match = line.match(/^\s*(\d+)(?:\s+(.*))?$/);
     if (!match) continue;
     const pid = Number(match[1]);
-    const name = match[2].trim();
+    const name = match[2]?.trim() || null;
     if (
       pid !== process.pid
-      && path.basename(name) !== 'ps'
-      && name
+      && (!name || path.basename(name) !== 'ps')
     ) {
       names.set(pid, name);
     }
@@ -438,6 +435,14 @@ const pidSetDifference = (left, right) => {
     added: right.filter((pid) => !leftSet.has(pid)),
     removed: left.filter((pid) => !rightSet.has(pid)),
   };
+};
+
+const sameRawArgv = (left, right) => {
+  if (left == null || right == null) return left == null && right == null;
+  return Array.isArray(left)
+    && Array.isArray(right)
+    && left.length === right.length
+    && left.every((value, index) => value === right[index]);
 };
 
 const processArgv = async (pid) => {
@@ -971,6 +976,8 @@ export const discoverLegacyWriterInventory = async ({
   platform = process.platform,
   darwinLsofCommand = DARWIN_LSOF,
   darwinLibprocCommand = '/usr/bin/python3',
+  strongIdentityInventory = strongProcessIdentityInventory,
+  argvProbe = processArgv,
   onInventoryBarrier = null,
 } = {}) => {
   if (platform === 'win32') {
@@ -985,6 +992,9 @@ export const discoverLegacyWriterInventory = async ({
       await onInventoryBarrier(stage, details);
     }
   };
+  // Parse capabilities before taking the first PID snapshot. Otherwise the
+  // one-shot `node --help` probe appears as transient process churn.
+  await nodeOptionCapabilities();
   const initialList = await processListSnapshot();
   if (!initialList.ok) {
     coordinatorFailure(
@@ -1040,8 +1050,8 @@ export const discoverLegacyWriterInventory = async ({
   };
   const assertCommandFingerprintsClosed = (commands, stage) => {
     for (const pid of initialList.pids) {
-      const current = commands.get(pid);
-      if (current && current === initialCommands.get(pid)) continue;
+      const current = commands.get(pid) ?? null;
+      if (current === (initialCommands.get(pid) ?? null)) continue;
       coordinatorFailure(
         'writer_coverage_unknown',
         `command fingerprint changed at ${stage} for pid ${pid}`,
@@ -1058,14 +1068,14 @@ export const discoverLegacyWriterInventory = async ({
   const initialNodePids = inventoriedPids.filter((pid) => (
     isNodeExecutablePath(initialKernelNames.names.get(pid))
   ));
-  const initialIdentity = await strongProcessIdentityInventory(
-    initialNodePids,
+  const initialIdentity = await strongIdentityInventory(
+    inventoriedPids,
     { platform },
   );
   if (!initialIdentity.trusted) {
     coordinatorFailure(
       'writer_coverage_unknown',
-      'initial process start identities are unavailable; active Relay writers cannot be excluded',
+      'initial strong process start identities are unavailable; active Relay writers cannot be excluded',
       { retryable: false },
     );
   }
@@ -1090,14 +1100,14 @@ export const discoverLegacyWriterInventory = async ({
     'post-executable-probe-kernel-identity',
     initialKernelNames,
   );
-  const probedIdentity = await strongProcessIdentityInventory(
-    initialNodePids,
+  const probedIdentity = await strongIdentityInventory(
+    inventoriedPids,
     { platform },
   );
   if (!probedIdentity.trusted) {
     coordinatorFailure(
       'writer_coverage_unknown',
-      'post-probe process start identities are unavailable; active Relay writers cannot be excluded',
+      'post-probe strong process start identities are unavailable; active Relay writers cannot be excluded',
       { retryable: false },
     );
   }
@@ -1131,10 +1141,12 @@ export const discoverLegacyWriterInventory = async ({
     }
     const nodeExecutable = isNodeExecutablePath(kernelName);
     let reason = null;
-    if (nodeExecutable && beforeToken !== afterToken) {
+    if (beforeToken !== afterToken) {
       reason = 'process_identity_changed';
-    } else if (nodeExecutable && !beforeToken) {
-      reason = 'process_identity_unavailable';
+    } else if (!isStrongProcessStartToken(beforeToken, { platform })) {
+      reason = nodeExecutable
+        ? 'process_identity_unavailable'
+        : 'non_node_process_identity_unavailable';
     } else if (
       observation?.startToken
       && observation.startToken !== beforeToken
@@ -1150,7 +1162,7 @@ export const discoverLegacyWriterInventory = async ({
     }
     verifiedExecutables.set(pid, {
       executable,
-      startToken: nodeExecutable ? beforeToken : null,
+      startToken: beforeToken,
     });
   }
   if (verifiedExecutables.size === 0) {
@@ -1165,18 +1177,18 @@ export const discoverLegacyWriterInventory = async ({
   const verifiedNodePids = verifiedPids.filter((pid) => (
     isNodeExecutablePath(verifiedExecutables.get(pid)?.executable)
   ));
-  const finalIdentity = await strongProcessIdentityInventory(
-    verifiedNodePids,
+  const finalIdentity = await strongIdentityInventory(
+    verifiedPids,
     { platform },
   );
   if (!finalIdentity.trusted) {
     coordinatorFailure(
       'writer_coverage_unknown',
-      'final process start identities are unavailable; active Relay writers cannot be excluded',
+      'final strong process start identities are unavailable; active Relay writers cannot be excluded',
       { retryable: false },
     );
   }
-  for (const pid of verifiedNodePids) {
+  for (const pid of verifiedPids) {
     const record = verifiedExecutables.get(pid);
     const token = finalIdentity.tokens.get(pid);
     if (token !== record.startToken) {
@@ -1229,7 +1241,7 @@ export const discoverLegacyWriterInventory = async ({
       const command = classificationCommands.get(pid) || null;
       if (!command) {
         await fireBarrier('command-miss', { pid, command });
-        const rebindIdentity = await strongProcessIdentityInventory([pid], { platform });
+        const rebindIdentity = await strongIdentityInventory([pid], { platform });
         const rebindExecutable = await processExecutableInventory([pid], {
           executableProbe,
           platform,
@@ -1248,7 +1260,7 @@ export const discoverLegacyWriterInventory = async ({
         );
       }
       const cwd = directories.get(pid) || null;
-      const argv = await processArgv(pid);
+      const argv = await argvProbe(pid);
       const classification = await isDirectRelayEntryExecution(command, {
         argv,
         cwd,
@@ -1259,6 +1271,7 @@ export const discoverLegacyWriterInventory = async ({
         record,
         cwd,
         command,
+        argv,
         classification,
       });
     }
@@ -1294,8 +1307,8 @@ export const discoverLegacyWriterInventory = async ({
   );
   assertCommandFingerprintsClosed(finalCommands, 'before-final-decision-command');
   const decisionPids = [...verifiedExecutables.keys()];
-  const decisionIdentity = await strongProcessIdentityInventory(
-    verifiedNodePids,
+  const decisionIdentity = await strongIdentityInventory(
+    decisionPids,
     { platform },
   );
   const decisionExecutables = await processExecutableInventory(verifiedNodePids, {
@@ -1318,11 +1331,13 @@ export const discoverLegacyWriterInventory = async ({
     const observation = decisionExecutables.observations.get(pid);
     const nodeRecord = isNodeExecutablePath(record.executable);
     let reason = null;
-    if (nodeRecord && !token) {
+    if (!isStrongProcessStartToken(token, { platform })) {
       reason = processAlive(pid)
-        ? 'process_identity_unavailable'
+        ? (nodeRecord
+            ? 'process_identity_unavailable'
+            : 'non_node_process_identity_unavailable')
         : 'process_exited';
-    } else if (nodeRecord && token !== record.startToken) {
+    } else if (token !== record.startToken) {
       reason = 'process_identity_changed';
     } else if (nodeRecord && !executable) {
       reason = decisionExecutables.misses.get(pid) || 'executable_identity_unknown';
@@ -1353,13 +1368,18 @@ export const discoverLegacyWriterInventory = async ({
   const finalDirectories = await processCwdInventory(finalNodePids);
   const finalClassifications = [];
   for (const decision of nodeClassifications) {
-    const { pid, record, classification: initialClassification } = decision;
+    const {
+      pid,
+      record,
+      argv: initialArgv,
+      classification: initialClassification,
+    } = decision;
     const command = finalCommands.get(pid) || null;
     const cwd = finalDirectories.get(pid) || null;
-    const argv = await processArgv(pid);
+    const argv = await argvProbe(pid);
     if (!command) {
       await fireBarrier('command-miss', { pid, command: null });
-      const rebindIdentity = await strongProcessIdentityInventory([pid], { platform });
+      const rebindIdentity = await strongIdentityInventory([pid], { platform });
       const rebindExecutable = await processExecutableInventory([pid], {
         executableProbe,
         platform,
@@ -1374,6 +1394,13 @@ export const discoverLegacyWriterInventory = async ({
             || rebindExecutable.executables.get(pid) !== record.executable
             ? `final command decision identity changed for pid ${pid}`
             : `final command identity is unavailable for pid ${pid}`,
+        { retryable: false, pid },
+      );
+    }
+    if (!sameRawArgv(initialArgv, argv)) {
+      coordinatorFailure(
+        'writer_coverage_unknown',
+        `raw argv changed at the inventory decision boundary for pid ${pid}`,
         { retryable: false, pid },
       );
     }
@@ -1400,12 +1427,13 @@ export const discoverLegacyWriterInventory = async ({
       record,
       cwd,
       command,
+      argv,
       classification,
     });
   }
 
-  const postDecisionIdentity = await strongProcessIdentityInventory(
-    verifiedNodePids,
+  const postDecisionIdentity = await strongIdentityInventory(
+    verifiedPids,
     { platform },
   );
   if (!postDecisionIdentity.trusted) {
@@ -1428,25 +1456,24 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false },
     );
   }
-  for (const pid of verifiedNodePids) {
+  for (const pid of verifiedPids) {
     const token = postDecisionIdentity.tokens.get(pid);
     const record = verifiedExecutables.get(pid);
     const executable = postDecisionExecutables.executables.get(pid);
     const observation = postDecisionExecutables.observations.get(pid);
+    const nodeRecord = isNodeExecutablePath(record.executable);
     let reason = null;
-    if (
-      isNodeExecutablePath(record.executable)
-      && !token
-    ) {
+    if (!isStrongProcessStartToken(token, { platform })) {
       reason = 'process_identity_unavailable';
     } else if (token && token !== record.startToken) {
       reason = 'process_identity_changed';
-    } else if (!executable) {
+    } else if (nodeRecord && !executable) {
       reason = postDecisionExecutables.misses.get(pid) || 'executable_identity_unknown';
-    } else if (executable !== record.executable) {
+    } else if (nodeRecord && executable !== record.executable) {
       reason = 'executable_changed';
     } else if (
-      observation?.startToken
+      nodeRecord
+      && observation?.startToken
       && observation.startToken !== token
     ) {
       reason = 'stale_executable_snapshot';
@@ -1486,7 +1513,7 @@ export const discoverLegacyWriterInventory = async ({
     const { pid, record, cwd, command, classification } = decision;
     const postCommand = postDecisionCommands.get(pid) || null;
     const postCwd = postDirectories.get(pid) || null;
-    const postArgv = await processArgv(pid);
+    const postArgv = await argvProbe(pid);
     const postClassification = postCommand
       ? await isDirectRelayEntryExecution(postCommand, {
           argv: postArgv,
@@ -1498,12 +1525,99 @@ export const discoverLegacyWriterInventory = async ({
       !postCommand
       || postCommand !== command
       || postCwd !== cwd
+      || !sameRawArgv(postArgv, decision.argv)
       || postClassification.writer !== classification.writer
       || postClassification.ambiguous !== classification.ambiguous
     ) {
       coordinatorFailure(
         'writer_coverage_unknown',
-        `post-decision classification fingerprint changed for pid ${pid}`,
+        sameRawArgv(postArgv, decision.argv)
+          ? `post-decision classification fingerprint changed for pid ${pid}`
+          : `post-decision raw argv changed for pid ${pid}`,
+        { retryable: false, pid },
+      );
+    }
+  }
+
+  await fireBarrier('final-sampling', {
+    pids: [...verifiedExecutables.keys()],
+  });
+  const closingList = await processListSnapshot();
+  await assertPidSetClosed(closingList, 'final-sampling');
+  const closingKernelNames = await processKernelNameSnapshot();
+  await assertKernelNamesClosed(
+    closingKernelNames,
+    'final-sampling-kernel-identity',
+    initialKernelNames,
+  );
+  const closingCommands = new Map(
+    closingList.processes.map(({ pid, command }) => [pid, command]),
+  );
+  assertCommandFingerprintsClosed(closingCommands, 'final-sampling-command');
+  const closingIdentity = await strongIdentityInventory(decisionPids, { platform });
+  if (!closingIdentity.trusted) {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      'final-sampling strong process identities are unavailable',
+      { retryable: false },
+    );
+  }
+  const closingExecutables = await processExecutableInventory(finalNodePids, {
+    executableProbe,
+    platform,
+    darwinLsofCommand,
+    darwinLibprocCommand,
+  });
+  if (!closingExecutables.trusted) {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      'final-sampling executable identities are unavailable',
+      { retryable: false },
+    );
+  }
+  const closingDirectories = await processCwdInventory(finalNodePids);
+  const closingArgv = new Map();
+  for (const pid of finalNodePids) {
+    closingArgv.set(pid, await argvProbe(pid));
+  }
+  for (const pid of decisionPids) {
+    const record = verifiedExecutables.get(pid);
+    const token = closingIdentity.tokens.get(pid);
+    if (!isStrongProcessStartToken(token, { platform })) {
+      coordinatorFailure(
+        'writer_coverage_unknown',
+        `final-sampling strong process identity is unavailable for pid ${pid}`,
+        { retryable: false, pid },
+      );
+    }
+    if (token !== record.startToken) {
+      coordinatorFailure(
+        'writer_coverage_unknown',
+        `final-sampling process identity changed for pid ${pid}`,
+        { retryable: false, pid },
+      );
+    }
+  }
+  for (const decision of finalClassifications) {
+    const { pid, record, cwd, command, argv } = decision;
+    const closingCommand = closingCommands.get(pid) ?? null;
+    const closingCwd = closingDirectories.get(pid) ?? null;
+    const closingProcessArgv = closingArgv.get(pid) ?? null;
+    const closingExecutable = closingExecutables.executables.get(pid);
+    const closingObservation = closingExecutables.observations.get(pid);
+    if (
+      closingCommand !== command
+      || closingCwd !== cwd
+      || !sameRawArgv(closingProcessArgv, argv)
+      || closingExecutable !== record.executable
+      || (
+        closingObservation?.startToken
+        && closingObservation.startToken !== record.startToken
+      )
+    ) {
+      coordinatorFailure(
+        'writer_coverage_unknown',
+        `final-sampling process state changed for pid ${pid}`,
         { retryable: false, pid },
       );
     }
@@ -2893,14 +3007,30 @@ export const startCoordinator = async ({
   }
   await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
   await ensureBindingLedger(paths.controlRoot);
-  const ownerStartToken = await acquireOwnership(paths, generation, {
-    expiresAt,
-    ownerPrincipal: principalIdentity.id,
-    rootId,
-  });
-  let processTreeRecovery;
+  const admissionLock = await acquireRepoLock(
+    paths.controlRoot,
+    `collab-coordinator-admission:${process.pid}`,
+  );
+  if (!admissionLock.ok) {
+    coordinatorFailure(
+      'coordinator_admission_busy',
+      `coordinator admission is held by ${admissionLock.holder || 'another writer'}`,
+      { retryable: true },
+    );
+  }
+  let ownerStartToken;
   try {
     await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
+    ownerStartToken = await acquireOwnership(paths, generation, {
+      expiresAt,
+      ownerPrincipal: principalIdentity.id,
+      rootId,
+    });
+  } finally {
+    await admissionLock.release();
+  }
+  let processTreeRecovery;
+  try {
     processTreeRecovery = await recoverOwnedProcessTreesFromLedger({
       ledgerDir: paths.processLedgerDir,
       rootIdentity: paths.controlRoot,

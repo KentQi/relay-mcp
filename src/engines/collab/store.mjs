@@ -26,6 +26,7 @@ import {
 import { createCollabTurnCaptureAuthority } from './worktrees.mjs';
 import {
   PROCESS_START_TOKEN_VERSION,
+  compareProcessStartToken,
   processStartTokenFor,
   readProcessStartToken,
 } from './platform.mjs';
@@ -517,8 +518,15 @@ const runLockOwnerState = async (record) => {
   const currentStartToken = await processStartTokenFor(pid);
   if (currentStartToken === undefined) return 'unknown';
   if (currentStartToken === null) return signalState === 'dead' ? 'dead' : 'unknown';
-  if (record.startTokenVersion !== PROCESS_START_TOKEN_VERSION) return 'unverifiable';
-  return currentStartToken === startToken ? 'alive' : 'reused';
+  const comparison = compareProcessStartToken({
+    recordedToken: startToken,
+    currentToken: currentStartToken,
+    recordedVersion: record.startTokenVersion,
+    createdAt: record.acquiredAt,
+    platform: process.platform,
+  });
+  if (comparison.strength !== 'strong') return 'unverifiable';
+  return comparison.compatible ? 'alive' : 'reused';
 };
 
 const isAgedUnverifiableLock = (identity, ownerState) => (

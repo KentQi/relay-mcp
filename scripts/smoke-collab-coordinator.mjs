@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFile as execFileCallback, spawn } from 'node:child_process';
 import {
   chmod,
@@ -33,6 +34,8 @@ import {
   defaultCommandRunner,
 } from '../src/engines/collab/adapters/registry.mjs';
 import {
+  PROCESS_START_TOKEN_VERSION,
+  inspectProcessTree,
   readDarwinProcessStartTokens,
   readLinuxProcessStartToken,
   readProcessStartToken,
@@ -142,6 +145,22 @@ const strongProcessStartToken = async (pid) => {
     return inventory.tokens.get(pid) || null;
   }
   return readLinuxProcessStartToken(pid);
+};
+
+const differentStrongProcessStartToken = async (pid) => {
+  const current = await strongProcessStartToken(pid);
+  assert.equal(typeof current, 'string', `strong process identity unavailable for ${pid}`);
+  if (process.platform === 'darwin') {
+    const match = current.match(/^relay-process-start-v1:darwin:(\d+):(\d+)$/);
+    assert.ok(match, current);
+    return `relay-process-start-v1:darwin:${match[1]}:${(Number(match[2]) + 1) % 1_000_000}`;
+  }
+  if (process.platform === 'linux') {
+    const match = current.match(/^relay-process-start-v1:linux:(.+):(\d+)$/);
+    assert.ok(match, current);
+    return `relay-process-start-v1:linux:${match[1]}:${BigInt(match[2]) + 1n}`;
+  }
+  assert.fail(`no synthetic process generation fixture for ${process.platform}`);
 };
 
 const load = async (specifier) => import(`${specifier}?test=${Date.now()}-${Math.random()}`);
@@ -1647,6 +1666,17 @@ test('linux_process_start_token_parses_boot_and_start_ticks_from_procfs', async 
   assert.equal(
     await readLinuxProcessStartToken(4242, {
       read: procfsReader({
+        '/proc/sys/kernel/random/boot_id': bootId,
+        '/proc/4242/stat': statSource('node', '987654').replace(') S ', ') Z '),
+      }),
+    }),
+    undefined,
+    'a zombie is still in the PID set and has no usable live identity',
+  );
+
+  assert.equal(
+    await readLinuxProcessStartToken(4242, {
+      read: procfsReader({
         '/proc/sys/kernel/random/boot_id': `${bootId}\n`,
         '/proc/4242/stat': statSource('node', 'not-a-number'),
       }),
@@ -1896,7 +1926,7 @@ test('process_tree_ownership_survives_controller_restart', {
       controllerGeneration: 'controller-generation-old',
       launchGeneration: 'tree-generation-reused',
       leaderPid: unrelated.pid,
-      leaderStartToken: 'relay-process-start-v1:darwin:reused-pid',
+      leaderStartToken: 'relay-process-start-v1:darwin:1:0',
       processGroupId: unrelated.pid,
       platform: process.platform,
       transport: 'synthetic',
@@ -2778,7 +2808,7 @@ test('lock_owner_publication_is_complete_and_rejects_nonregular_inputs', async (
       assert.equal(owner.version, 2);
       assert.equal(owner.pid, process.pid);
       assert.equal(owner.startToken, await processStartToken());
-      assert.equal(owner.startTokenVersion, 1);
+      assert.equal(owner.startTokenVersion, PROCESS_START_TOKEN_VERSION);
       assert.equal(owner.runId, runId);
       assert.match(owner.token, /^[a-f0-9-]{36}$/);
       assert.equal(owner.generation, owner.token);
@@ -2990,8 +3020,8 @@ test('dead_reclaimer_with_reused_pid_is_recovered_by_start_identity', async () =
     await writeFile(reclaimPath, `${JSON.stringify({
       version: 1,
       pid: process.pid,
-      startToken: 'crashed-reclaimer-generation',
-      startTokenVersion: 1,
+      startToken: await differentStrongProcessStartToken(process.pid),
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: '2026-12-10T00:00:01.000Z',
       runId,
       token: 'crashed-reclaimer-token',
@@ -3028,7 +3058,7 @@ test('aged_lock_does_not_evict_live_owner_with_matching_start_identity', async (
     await writeFile(lockPath, `${JSON.stringify({
       pid: process.pid,
       startToken: await processStartToken(),
-      startTokenVersion: 1,
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: '2020-01-01T00:00:00.000Z',
       runId,
       token: 'reused-pid-owner',
@@ -3145,6 +3175,87 @@ test('live_owner_keeps_lock_across_competing_process_timezone_and_locale', {
     }
     if (releasePath) await writeFile(releasePath, 'release\n', { mode: 0o600 }).catch(() => {});
     if (owner?.child.exitCode == null) owner.child.kill('SIGKILL');
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+const legacyDarwinToken = async (pid) => {
+  const { stdout } = await execFile('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+  });
+  return `relay-process-start-v1:darwin:${stdout.trim()}`;
+};
+
+test('darwin_v1_run_lock_protects_a_live_owner_across_token_upgrade', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-darwin-v1';
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+    });
+    const lockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+    const pid = testProcessSentinel.pid;
+    const legacy = JSON.stringify({
+      pid, runId, startTokenVersion: 1, startToken: await legacyDarwinToken(pid),
+      token: 'live-legacy-lock', acquiredAt: '2020-01-01T00:00:00.000Z',
+    });
+    await writeFile(lockPath, legacy, { mode: 0o600 });
+    let entered = false;
+    await assert.rejects(store.transact(runId, {}, (state) => {
+      entered = true;
+      return { state };
+    }), { code: 'run_recovery_incomplete' });
+    assert.equal(entered, false);
+    assert.equal(await readFile(lockPath, 'utf8'), legacy);
+    assert.doesNotThrow(() => process.kill(pid, 0));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('darwin_v1_process_tree_rebinds_the_legacy_utc_second_and_requires_ownership', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  const root = await makeRoot();
+  const child = spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' });
+  try {
+    const { recoverOwnedProcessTrees, registerProcessTree } = await load(COORDINATOR_MODULE);
+    const { record, recordPath } = await registerProcessTree(child, {
+      ledgerDir: root, controllerGeneration: 'v1', rootIdentity: root,
+    });
+    const legacy = {
+      ...record,
+      leaderStartToken: await legacyDarwinToken(child.pid),
+      leaderStartTokenVersion: 1,
+    };
+    const digest = createHash('sha256').update(JSON.stringify([
+      legacy.platform, legacy.rootIdentity, legacy.controllerGeneration, legacy.launchGeneration,
+      legacy.leaderPid, legacy.leaderStartToken, legacy.processGroupId,
+    ])).digest('hex');
+    legacy.processGroupOwnership = { ...record.processGroupOwnership, digest };
+    assert.equal((await inspectProcessTree(legacy)).state, 'alive');
+    assert.equal((await inspectProcessTree({
+      ...legacy, processGroupOwnership: record.processGroupOwnership,
+    })).reason, 'group_ownership_unproven');
+    assert.equal((await inspectProcessTree({
+      ...legacy, createdAt: '2000-01-01T00:00:00Z',
+    })).state, 'unconfirmable');
+    await writeFile(recordPath, `${JSON.stringify(legacy, null, 2)}\n`);
+    const recovered = await recoverOwnedProcessTrees({
+      ledgerDir: root,
+      rootIdentity: root,
+      controllerGeneration: 'v2',
+      terminationGraceMs: 50,
+    });
+    assert.equal(recovered.preserved.length, 1);
+    assert.equal(recovered.results[0]?.reason, 'legacy_identity_unverifiable');
+    assert.doesNotThrow(() => process.kill(child.pid, 0));
+  } finally {
+    child.kill();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -3395,8 +3506,8 @@ test('reused_stale_owner_pid_is_reclaimed_by_process_start_identity', async () =
     await writeFile(lockPath, `${JSON.stringify({
       version: 2,
       pid: process.pid,
-      startToken: 'different-process-generation',
-      startTokenVersion: 1,
+      startToken: await differentStrongProcessStartToken(process.pid),
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: '2020-01-01T00:00:00.000Z',
       runId,
       token: 'stale-reused-pid-owner',
@@ -3490,7 +3601,7 @@ test('late_owner_cannot_append_after_lock_generation_changes', async () => {
       version: 2,
       pid: process.pid,
       startToken: await processStartToken(),
-      startTokenVersion: 1,
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: new Date().toISOString(),
       runId,
       token: 'replacement-lock-token',
@@ -3616,7 +3727,7 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
       version: 2,
       pid: reclaimer.pid,
       startToken: 'reused-reclaimer-generation',
-      startTokenVersion: 1,
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: '2026-12-10T00:00:01.000Z',
       runId,
       token: 'interrupted-reclaimer-token',
@@ -3710,8 +3821,8 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
     await writeFile(lockPath, `${JSON.stringify({
       version: 2,
       pid: process.pid,
-      startToken: 'replacement-owner-generation',
-      startTokenVersion: 1,
+      startToken: await differentStrongProcessStartToken(process.pid),
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: new Date().toISOString(),
       runId,
       token: 'replacement-owner-token',
@@ -3725,7 +3836,11 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
     const outcomes = { A: outcomeA, B: outcomeB };
     const secondRole = firstRole === 'A' ? 'B' : 'A';
     assert.equal(outcomes[firstRole].code, 'run_lock_lost');
-    assert.equal(outcomes[secondRole].ok, true);
+    assert.equal(
+      outcomes[secondRole].ok,
+      true,
+      `${secondRole}: ${JSON.stringify(outcomes[secondRole])}`,
+    );
     const secondWitness = JSON.parse(await readFile(
       path.join(raceDir, `${secondRole.toLowerCase()}-witness.json`),
       'utf8',
@@ -6484,6 +6599,48 @@ test('writer_inventory_uses_the_real_darwin_ucomm_fallback_command', {
   }
 });
 
+test('darwin_process_identity_rejects_malformed_or_out_of_range_native_results', async () => {
+  const parse = (output, pid = 42) => readDarwinProcessStartTokens([pid], {
+    capture: async () => ({ state: 'ok', output }),
+  });
+  for (const source of [
+    'null', '[]', '{}', '', 'invalid', '{"42":null}', '{"42":1}', '{"42":"ok:1"}',
+    '{"42":"ok:0:0"}', '{"42":"ok:1:1000000"}', '{"42":"ok:9007199254740992:1"}',
+    '{"42":"ok:8640000000001:0"}',
+    '{"42":"ok:1:-1"}', '{"42":"ok:1:1.2"}', '{"42":"ok:1:1","43":"ok:1:1"}',
+  ]) {
+    const result = await parse(source);
+    assert.equal(result.trusted, false, source);
+    assert.equal(result.tokens.size, 0, source);
+  }
+  for (const pid of [0, -1, 1.5, 2 ** 31]) {
+    assert.equal((await parse(JSON.stringify({ [pid]: 'ok:1:1' }), pid)).trusted, false);
+  }
+  assert.equal((await parse('{"42":"missing"}')).tokens.get(42), null);
+  for (const usec of [0, 999999]) {
+    assert.equal((await parse(`{"42":"ok:1:${usec}"}`)).tokens.get(42),
+      `relay-process-start-v1:darwin:1:${usec}`);
+  }
+  for (const capture of [
+    async () => {
+      throw new Error('synthetic capture failure');
+    },
+    async () => ({ state: 'missing', output: '{"42":"ok:1:1"}' }),
+    async () => ({ state: 'ok', output: Buffer.from('{"42":"ok:1:1"}') }),
+  ]) {
+    const result = await readDarwinProcessStartTokens([42], { capture });
+    assert.equal(result.trusted, false);
+    assert.equal(result.tokens.size, 0);
+  }
+  assert.equal(
+    (await readDarwinProcessStartTokens([42, 42], {
+      capture: async () => ({ state: 'ok', output: '{"42":"ok:1:1"}' }),
+    })).trusted,
+    false,
+    'duplicate PID requests cannot produce an unambiguous token map',
+  );
+});
+
 test('darwin_process_identity_uses_libproc_subsecond_start_time', {
   skip: process.platform !== 'darwin'
     ? 'Darwin libproc identity fixture'
@@ -6579,6 +6736,7 @@ test('writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision'
       const trigger = path.join(root, 'transition-trigger');
       let child = null;
       let handle = null;
+      let transitionObserved = false;
       let restoreProcessInventory = null;
       try {
         const entry = path.join(root, 'src', 'index.mjs');
@@ -6650,7 +6808,7 @@ test('writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision'
               ));
             } else if (mode === 'non-node-skip') {
               await waitForTransition(child.pid, (output) => (
-                /^\s*node\b/m.test(output)
+                /(?:^|[\\/])node(?:js)?\b/im.test(output)
                 && output.includes(entry)
               ));
             } else {
@@ -6659,6 +6817,7 @@ test('writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision'
                 && !output.includes('viewer.mjs')
               ));
             }
+            transitionObserved = true;
           },
         });
         const started = await startCoordinator({
@@ -6671,6 +6830,16 @@ test('writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision'
           started?.code,
           'writer_coverage_unknown',
           `${mode}: coordinator must recheck the real process transition before skip`,
+        );
+        assert.equal(
+          transitionObserved,
+          true,
+          `${mode}: the transition witness timed out instead of reaching the decision`,
+        );
+        assert.doesNotMatch(
+          started?.cause?.message || '',
+          /timed out waiting for process/i,
+          `${mode}: a fixture timeout cannot count as a production rejection`,
         );
         assert.match(
           started?.cause?.message || started?.message || '',
@@ -6689,6 +6858,290 @@ test('writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision'
         await rm(root, { recursive: true, force: true });
       }
     });
+  }
+});
+
+test('writer_inventory_fails_closed_without_a_strong_non_node_identity', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer weak non-node identity ');
+  let sentinel = null;
+  let restoreProcessInventory = null;
+  try {
+    sentinel = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await new Promise((resolve, reject) => {
+      sentinel.once('spawn', resolve);
+      sentinel.once('error', reject);
+    });
+    restoreProcessInventory = await installLiveProcessInventory(root, [sentinel.pid]);
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const failure = await discoverLegacyWriterInventory({
+      platform: 'freebsd',
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.match(
+      failure?.message || '',
+      /non-node|strong process|start identity/i,
+    );
+  } finally {
+    restoreProcessInventory?.();
+    if (sentinel && sentinel.exitCode == null) {
+      sentinel.kill('SIGTERM');
+      await new Promise((resolve) => sentinel.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_retains_command_miss_rows_and_fails_closed', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer command miss ');
+  const previousPath = process.env.PATH;
+  let sentinel = null;
+  try {
+    sentinel = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await new Promise((resolve, reject) => {
+      sentinel.once('spawn', resolve);
+      sentinel.once('error', reject);
+    });
+    const fakeBin = path.join(root, 'command-miss-bin');
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(path.join(fakeBin, 'ps'), [
+      '#!/bin/sh',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+      `  echo '${sentinel.pid}'`,
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
+      `  echo '${sentinel.pid} node'`,
+      '  exit 0',
+      'fi',
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const failure = await discoverLegacyWriterInventory({
+      executableProbe: async () => ({
+        ok: true,
+        executable: process.execPath,
+        source: 'controlled',
+      }),
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.match(failure?.message || '', new RegExp(`command identity.*${sentinel.pid}`));
+    assert.doesNotMatch(failure?.message || '', /process inventory is unavailable/i);
+  } finally {
+    process.env.PATH = previousPath;
+    if (sentinel && sentinel.exitCode == null) {
+      sentinel.kill('SIGTERM');
+      await new Promise((resolve) => sentinel.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_compares_raw_argv_at_the_final_decision', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer raw argv ');
+  const viewer = path.join(root, 'viewer.mjs');
+  let child = null;
+  let handle = null;
+  let argvChanged = false;
+  let restoreProcessInventory = null;
+  try {
+    await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [viewer, 'stable-argument'], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    await sleep(50);
+    restoreProcessInventory = await installLiveProcessInventory(root, [child.pid]);
+    const {
+      discoverLegacyWriterInventory,
+      startCoordinator,
+    } = await load(COORDINATOR_MODULE);
+    const writerInventory = async (options) => discoverLegacyWriterInventory({
+      ...options,
+      argvProbe: async (pid) => (
+        pid === child.pid
+          ? [process.execPath, viewer, argvChanged ? 'changed-argument' : 'stable-argument']
+          : null
+      ),
+      onInventoryBarrier: async (stage) => {
+        if (stage === 'classification-false') argvChanged = true;
+      },
+    });
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.equal(started?.code, 'writer_coverage_unknown');
+    assert.match(started?.cause?.message || started?.message || '', /raw argv/i);
+  } finally {
+    restoreProcessInventory?.();
+    if (handle) await handle.close().catch(() => {});
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_rejects_pid_churn_after_final_sampling', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer final sampling ');
+  let churn = null;
+  let barrierReached = false;
+  let handle = null;
+  try {
+    const { discoverLegacyWriterInventory, startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async (options) => discoverLegacyWriterInventory({
+      ...options,
+      onInventoryBarrier: async (stage) => {
+        if (stage !== 'final-sampling' || churn) return;
+        barrierReached = true;
+        churn = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+        await new Promise((resolve, reject) => {
+          churn.once('spawn', resolve);
+          churn.once('error', reject);
+        });
+      },
+    });
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.equal(
+      barrierReached,
+      true,
+      `the final-sampling witness did not run: ${started?.code || 'started'}: ${
+        started?.cause?.message || started?.message || ''
+      }`,
+    );
+    assert.equal(started?.code, 'writer_coverage_unknown');
+    assert.match(
+      started?.cause?.message || started?.message || '',
+      /PID set is not safely closed/i,
+    );
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    if (churn && churn.exitCode == null) {
+      churn.kill('SIGTERM');
+      await new Promise((resolve) => churn.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_admission_lock_orders_writer_registration_after_final_sampling', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 45_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator admission ');
+  const trigger = path.join(root, 'registration-trigger');
+  const marker = path.join(root, 'registration-complete');
+  const registrationChildPath = path.join(root, 'register-writer.mjs');
+  let registrationChild = null;
+  let handle = null;
+  let registrationFinishedDuringBarrier = false;
+  let barrierReached = false;
+  let finalSamplingCount = 0;
+  try {
+    await writeFile(registrationChildPath, [
+      "import { existsSync } from 'node:fs';",
+      "import { writeFile } from 'node:fs/promises';",
+      `import { registerLegacyWriter } from ${JSON.stringify(pathToFileURL(STORE_MODULE).href)};`,
+      `import { readProcessStartToken } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src', 'engines', 'collab', 'platform.mjs')).href)};`,
+      'const [root, triggerPath, markerPath] = process.argv.slice(2);',
+      'while (!existsSync(triggerPath)) await new Promise((resolve) => setTimeout(resolve, 10));',
+      'const startToken = await readProcessStartToken(process.pid);',
+      'await registerLegacyWriter(root, { pid: process.pid, startToken });',
+      'await writeFile(markerPath, "complete\\n", { mode: 0o600 });',
+      '',
+    ].join('\n'), 'utf8');
+    registrationChild = spawn(process.execPath, [
+      registrationChildPath,
+      root,
+      trigger,
+      marker,
+    ], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      registrationChild.once('spawn', resolve);
+      registrationChild.once('error', reject);
+    });
+    await sleep(50);
+    const { discoverLegacyWriterInventory, startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async (options) => discoverLegacyWriterInventory({
+      ...options,
+      onInventoryBarrier: async (stage) => {
+        if (stage !== 'final-sampling') return;
+        finalSamplingCount += 1;
+        if (finalSamplingCount < 2 || barrierReached) return;
+        barrierReached = true;
+        await writeFile(trigger, 'register\n', { mode: 0o600 });
+        registrationFinishedDuringBarrier = await Promise.race([
+          waitForPath(marker, { timeoutMs: 500 }).then(() => true, () => false),
+          sleep(350).then(() => false),
+        ]);
+      },
+    });
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.equal(
+      barrierReached,
+      true,
+      `the admission barrier did not run twice: ${started?.code || 'started'}: ${
+        started?.cause?.message || started?.message || ''
+      }`,
+    );
+    assert.equal(finalSamplingCount, 2);
+    assert.equal(registrationFinishedDuringBarrier, false);
+    assert.ok(started && typeof started.close === 'function', JSON.stringify({
+      code: started?.code,
+      message: started?.message,
+    }));
+    await waitForPath(marker);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    if (registrationChild && registrationChild.exitCode == null) {
+      registrationChild.kill('SIGTERM');
+      await new Promise((resolve) => registrationChild.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
   }
 });
 

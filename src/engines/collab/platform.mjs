@@ -21,13 +21,106 @@ export const PRIVATE_DIR_MODE = 0o700;
 export const PRIVATE_FILE_MODE = 0o600;
 export const PRIVATE_ENDPOINT_MAX_PATH_BYTES = process.platform === 'darwin' ? 100 : 104;
 export const PROCESS_START_TOKEN_PREFIX = 'relay-process-start-v1:';
-export const PROCESS_START_TOKEN_VERSION = 1;
+// The token namespace is also used by the process-tree ledger. Version the
+// run-lock comparator separately so a live Darwin lstart lock stays protected.
+export const PROCESS_START_TOKEN_VERSION = process.platform === 'darwin' ? 2 : 1;
 export const PROCESS_TREE_LEDGER_VERSION = 1;
 export const PROCESS_TREE_PROTOCOL = 'relay-process-tree-v1';
 export const PROCESS_GROUP_OWNERSHIP_VERSION = 1;
 export const PROCESS_GROUP_OWNERSHIP_PROTOCOL = 'relay-process-group-v1';
 
 const sha256 = (value) => createHash('sha256').update(String(value), 'utf8').digest('hex');
+const DARWIN_STRONG_START_TOKEN_RE =
+  /^relay-process-start-v1:darwin:[1-9]\d*:(?:0|[1-9]\d{0,5})$/;
+const DARWIN_LEGACY_START_TOKEN_RE =
+  /^relay-process-start-v1:darwin:[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/;
+const LINUX_STRONG_START_TOKEN_RE =
+  /^relay-process-start-v1:linux:[0-9a-f-]+:\d+$/i;
+const WINDOWS_STRONG_START_TOKEN_RE =
+  /^relay-process-start-v1:win32:\d{17,19}$/;
+const MAX_DARWIN_START_SECONDS = 8_640_000_000_000;
+
+export const isStrongProcessStartToken = (
+  token,
+  { platform = process.platform } = {},
+) => {
+  const value = String(token || '');
+  if (platform === 'darwin') return DARWIN_STRONG_START_TOKEN_RE.test(value);
+  if (platform === 'linux') return LINUX_STRONG_START_TOKEN_RE.test(value);
+  if (platform === 'win32') return WINDOWS_STRONG_START_TOKEN_RE.test(value);
+  return false;
+};
+
+export const processStartTokenVersionOf = (token) => {
+  const value = String(token || '');
+  if (DARWIN_STRONG_START_TOKEN_RE.test(value)) return 2;
+  return 1;
+};
+
+const legacyDarwinStartTokenMatches = (recordedToken, currentToken, createdAt) => {
+  const normalizedRecorded = String(recordedToken || '').replace(/ +/g, ' ');
+  if (!DARWIN_LEGACY_START_TOKEN_RE.test(normalizedRecorded)) return false;
+  const match = String(currentToken || '').match(
+    /^relay-process-start-v1:darwin:(\d+):(\d+)$/,
+  );
+  if (!match) return false;
+  const seconds = Number(match[1]);
+  const microseconds = Number(match[2]);
+  if (!Number.isSafeInteger(seconds) || !Number.isSafeInteger(microseconds)) return false;
+  const created = Date.parse(createdAt);
+  if (!Number.isFinite(created)) return false;
+  const started = seconds * 1000 + Math.floor(microseconds / 1000);
+  if (!Number.isSafeInteger(started) || !(started <= created)) return false;
+  const [weekday, day, month, year, time] = new Date(started).toUTCString().split(' ');
+  const projected = `relay-process-start-v1:darwin:${
+    weekday.slice(0, 3)
+  } ${month} ${Number(day)} ${time} ${year}`;
+  return normalizedRecorded === projected;
+};
+
+export const compareProcessStartToken = ({
+  recordedToken,
+  currentToken,
+  recordedVersion = null,
+  createdAt = null,
+  platform = process.platform,
+} = {}) => {
+  if (
+    typeof recordedToken !== 'string'
+    || !recordedToken
+    || typeof currentToken !== 'string'
+    || !currentToken
+  ) {
+    return { compatible: false, strength: 'unverifiable' };
+  }
+  const inferredRecordedVersion = processStartTokenVersionOf(recordedToken);
+  const recorded = Number.isInteger(recordedVersion)
+    ? recordedVersion
+    : inferredRecordedVersion;
+  const currentVersion = processStartTokenVersionOf(currentToken);
+  if (recorded === currentVersion) {
+    const strength = (
+      isStrongProcessStartToken(recordedToken, { platform })
+      && isStrongProcessStartToken(currentToken, { platform })
+    ) ? 'strong' : 'unverifiable';
+    if (strength === 'unverifiable') {
+      return { compatible: false, strength };
+    }
+    return {
+      compatible: recordedToken === currentToken,
+      strength,
+    };
+  }
+  if (
+    platform === 'darwin'
+    && recorded === 1
+    && currentVersion === 2
+    && legacyDarwinStartTokenMatches(recordedToken, currentToken, createdAt)
+  ) {
+    return { compatible: true, strength: 'legacy' };
+  }
+  return { compatible: false, strength: 'unverifiable' };
+};
 
 const platformFailure = (code, message, details = {}) => {
   throw Object.assign(new Error(message), { code, ...details });
@@ -483,6 +576,7 @@ export const readLinuxProcessStartToken = async (pid, { read = readFile } = {}) 
     const closeParen = statSource.lastIndexOf(')');
     if (!bootId || closeParen < 0) return undefined;
     const fields = statSource.slice(closeParen + 1).trim().split(/\s+/);
+    if (fields[0] === 'Z' || fields[0] === 'X') return undefined;
     const startTicks = fields[19];
     if (!/^\d+$/.test(startTicks || '')) return undefined;
     return `${PROCESS_START_TOKEN_PREFIX}linux:${bootId}:${startTicks}`;
@@ -519,7 +613,7 @@ const DARWIN_PROC_PIDINFO_SOURCE = [
   '  ctypes.set_errno(0)',
   '  size=lib.proc_pidinfo(pid,3,0,ctypes.byref(info),ctypes.sizeof(info))',
   '  error=ctypes.get_errno()',
-  '  if size==ctypes.sizeof(info) and info.pbi_pid==pid:',
+  '  if size==ctypes.sizeof(info) and info.pbi_pid==pid and info.pbi_status!=5:',
   "    out[value]=f'ok:{info.pbi_start_tvsec}:{info.pbi_start_tvusec}'",
   '  elif error in (2,3):',
   "    out[value]='missing'",
@@ -533,37 +627,48 @@ export const readDarwinProcessStartTokens = async (
   { capture = runCapture } = {},
 ) => {
   const tokens = new Map();
+  const unavailable = { tokens: new Map(), trusted: false };
+  if (!Array.isArray(pids) || pids.some((pid) => (
+    !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff
+  )) || new Set(pids).size !== pids.length) return unavailable;
   if (pids.length === 0) return { tokens, trusted: true };
-  const result = await capture('/usr/bin/python3', [
-    '-c',
-    DARWIN_PROC_PIDINFO_SOURCE,
-    ...pids.map(String),
-  ], {
-    timeoutMs: 10_000,
-    killGraceMs: 2_000,
-  });
-  if (result.state !== 'ok') return { tokens, trusted: false };
+  let result;
+  try {
+    result = await capture('/usr/bin/python3', [
+      '-c',
+      DARWIN_PROC_PIDINFO_SOURCE,
+      ...pids.map(String),
+    ], {
+      timeoutMs: 10_000,
+      killGraceMs: 2_000,
+    });
+  } catch {
+    return unavailable;
+  }
+  if (result?.state !== 'ok' || typeof result.output !== 'string') return unavailable;
   let parsed;
   try {
-    parsed = JSON.parse(result.output.trim() || '{}');
+    parsed = JSON.parse(result.output);
   } catch {
-    return { tokens, trusted: false };
+    return unavailable;
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+    || Object.keys(parsed).length !== pids.length) return unavailable;
   for (const pid of pids) {
     const observation = parsed[String(pid)];
     if (observation === 'missing') {
       tokens.set(pid, null);
       continue;
     }
-    if (typeof observation === 'string') {
-      const match = observation.match(/^ok:(\d+):(\d+)$/);
-      if (match) {
-        tokens.set(
-          pid,
-          `${PROCESS_START_TOKEN_PREFIX}darwin:${match[1]}:${match[2]}`,
-        );
-      }
-    }
+    const match = typeof observation === 'string'
+      && observation.match(/^ok:([1-9]\d{0,15}):(0|[1-9]\d{0,5})$/);
+    const seconds = Number(match?.[1]);
+    if (
+      !match
+      || !Number.isSafeInteger(seconds)
+      || seconds > MAX_DARWIN_START_SECONDS
+    ) return unavailable;
+    tokens.set(pid, `${PROCESS_START_TOKEN_PREFIX}darwin:${match[1]}:${match[2]}`);
   }
   return { tokens, trusted: true };
 };
@@ -643,7 +748,10 @@ export const readProcessStartToken = async (pid) => {
   const inventory = await readDarwinProcessStartTokens([pid]);
   if (!inventory.trusted) return undefined;
   if (!inventory.tokens.has(pid)) return undefined;
-  return inventory.tokens.get(pid);
+  const token = inventory.tokens.get(pid);
+  // libproc also reports missing for an unreaped zombie.
+  if (token === null && processProbe(pid) !== 'dead') return undefined;
+  return token;
 };
 
 let ownProcessStartTokenPromise = null;
@@ -769,6 +877,7 @@ export const registerProcessTree = async (child, {
     launchGeneration: String(launchGeneration),
     leaderPid: child.pid,
     leaderStartToken: leaderStartToken || null,
+    leaderStartTokenVersion: leaderStartToken ? PROCESS_START_TOKEN_VERSION : null,
     processGroupId: child.pid,
     processGroupOwnership: Object.freeze({
       version: PROCESS_GROUP_OWNERSHIP_VERSION,
@@ -885,7 +994,17 @@ export const inspectProcessTree = async (record, {
     if (!record.leaderStartToken || !currentStartToken) {
       return { state: 'unconfirmable', reason: 'identity_unavailable' };
     }
-    if (record.leaderStartToken !== currentStartToken) {
+    const comparison = compareProcessStartToken({
+      recordedToken: record.leaderStartToken,
+      currentToken: currentStartToken,
+      recordedVersion: record.leaderStartTokenVersion,
+      createdAt: record.createdAt,
+      platform,
+    });
+    if (comparison.strength === 'unverifiable') {
+      return { state: 'unconfirmable', reason: 'legacy_identity_unverifiable' };
+    }
+    if (!comparison.compatible) {
       const groupState = processProbe(record.processGroupId, { processGroup: true });
       if (groupState === 'dead') {
         return { state: 'reused', reason: 'start_identity_changed' };
@@ -905,7 +1024,13 @@ export const inspectProcessTree = async (record, {
     if (!processGroupOwnershipMatches(record, platform)) {
       return { state: 'unconfirmable', reason: 'group_ownership_unproven' };
     }
-    return { state: 'alive', reason: 'start_identity_matches' };
+    return {
+      state: 'alive',
+      reason: comparison.strength === 'legacy'
+        ? 'legacy_identity_compatible'
+        : 'start_identity_matches',
+      identityStrength: comparison.strength,
+    };
   }
   if (leaderState === 'unknown') {
     return { state: 'unconfirmable', reason: 'leader_probe_unavailable' };
@@ -935,6 +1060,9 @@ const waitForProcessTreeExit = async (record, timeoutMs) => {
 const reclaimProcessTree = async (record, terminationGraceMs) => {
   const observed = await inspectProcessTree(record);
   if (observed.state !== 'alive') return observed;
+  if (observed.identityStrength === 'legacy') {
+    return { state: 'unconfirmable', reason: 'legacy_identity_unverifiable' };
+  }
   if (process.platform === 'win32') {
     const taskkill = path.join(process.env.SystemRoot || '', 'System32', 'taskkill.exe');
     if (!path.isAbsolute(taskkill)) return { state: 'unconfirmable', reason: 'taskkill_unavailable' };
@@ -959,6 +1087,9 @@ const reclaimProcessTree = async (record, terminationGraceMs) => {
   }
   const reread = await inspectProcessTree(record);
   if (reread.state !== 'alive') return reread;
+  if (reread.identityStrength === 'legacy') {
+    return { state: 'unconfirmable', reason: 'legacy_identity_unverifiable' };
+  }
   const signalGroup = (signal) => {
     try {
       process.kill(-record.processGroupId, signal);
