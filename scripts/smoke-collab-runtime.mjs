@@ -2379,7 +2379,7 @@ test('runtime_requires_actual_probe_or_cancel_evidence_before_termination', () =
     const isolated = runtime[method]({
       ok: true,
       status: 'isolated',
-      evidence: {
+      isolationEvidence: {
         workspaceRemoved: true,
         processExited: true,
       },
@@ -2397,6 +2397,313 @@ test('runtime_requires_actual_probe_or_cancel_evidence_before_termination', () =
       `${method}: ${JSON.stringify(bareIsolation)}`,
     );
   }
+});
+
+test('probe_turn_rejects_wrong_call_or_turn_even_with_exit_evidence', async () => {
+  const runtime = new CollabRuntime();
+  const receipts = [
+    {
+      ok: true,
+      status: 'terminated',
+      callRef: 'call-wrong',
+      evidence: {
+        turnId: 'turn-current',
+        terminalStatus: 'completed',
+      },
+      termination: { exited: true },
+    },
+    {
+      ok: true,
+      status: 'terminated',
+      callRef: 'call-current',
+      evidence: {
+        turnId: 'turn-other',
+        terminalStatus: 'completed',
+      },
+      termination: { exited: true },
+    },
+    {
+      ok: true,
+      status: 'terminated',
+      callRef: 'call-current',
+      evidence: {
+        turnId: 'turn-current',
+        terminalStatus: 'completed',
+      },
+      termination: { exited: true },
+    },
+  ];
+  const adapter = {
+    adapterId: 'a',
+    async probeTurn() {
+      return receipts.shift();
+    },
+  };
+  const turn = {
+    turnId: 'turn-current',
+    callRef: 'call-current',
+  };
+  const context = {
+    runId: 'run-runtime-probe-binding',
+    participantId: 'worker-a',
+  };
+
+  const wrongCall = await runtime.probeTurn(adapter, turn, context);
+  assert.equal(wrongCall.status, 'unknown', JSON.stringify(wrongCall));
+  const wrongTurn = await runtime.probeTurn(adapter, turn, context);
+  assert.equal(wrongTurn.status, 'unknown', JSON.stringify(wrongTurn));
+  const exact = await runtime.probeTurn(adapter, turn, context);
+  assert.equal(exact.status, 'terminated', JSON.stringify(exact));
+  assert.equal(exact.callRef, 'call-current');
+  assert.equal(exact.evidence.turnId, 'turn-current');
+});
+
+test('cancel_turn_falls_back_to_probe_with_the_exact_live_call_ref', async () => {
+  const runtime = new CollabRuntime();
+  const context = {
+    runId: 'run-runtime-cancel-probe-fallback',
+    participantId: 'worker-a',
+  };
+  runtime.liveSessions.set(`${context.runId}\0${context.participantId}`, {
+    activeTurn: {
+      adapterId: 'a',
+      turnId: 'turn-current',
+      callRef: 'call-current',
+      status: 'running',
+    },
+  });
+  const observed = [];
+  const adapter = {
+    adapterId: 'a',
+    async cancelTurn(turn) {
+      observed.push(['cancel', turn.turnId, turn.callRef]);
+      return {
+        ok: false,
+        status: 'effect_unknown',
+        code: 'effect_unknown',
+        message: 'live cancellation transport is unavailable',
+        callRef: turn.callRef,
+      };
+    },
+    async probeTurn(callRef) {
+      observed.push(['probe', callRef]);
+      return {
+        ok: true,
+        status: 'terminated',
+        callRef,
+        evidence: {
+          turnId: 'turn-current',
+          terminalStatus: 'completed',
+        },
+        termination: { exited: true },
+      };
+    },
+  };
+
+  const cancelled = await runtime.cancelTurn(adapter, {
+    turnId: 'turn-current',
+    callRef: null,
+  }, context);
+  assert.equal(cancelled.status, 'terminated', JSON.stringify(cancelled));
+  assert.equal(cancelled.callRef, 'call-current');
+  assert.deepEqual(observed, [
+    ['cancel', 'turn-current', 'call-current'],
+    ['probe', 'call-current'],
+  ]);
+});
+
+test('probe_and_cancel_require_trusted_terminal_or_isolation_evidence', async () => {
+  const context = {
+    runId: 'run-runtime-trusted-terminal-evidence',
+    participantId: 'worker-a',
+  };
+  const turn = {
+    turnId: 'turn-current',
+    callRef: 'call-current',
+  };
+  const receipts = [
+    {
+      ok: true,
+      status: 'terminated',
+      callRef: 'call-current',
+      evidence: {
+        turnId: 'turn-current',
+        note: 'looks terminal',
+      },
+    },
+    {
+      ok: true,
+      status: 'terminated',
+      callRef: 'call-current',
+      evidence: {
+        turnId: 'turn-current',
+        terminalStatus: 'interrupted',
+      },
+    },
+    {
+      ok: true,
+      status: 'terminated',
+      callRef: 'call-current',
+      evidence: {
+        turnId: 'turn-current',
+        terminalStatus: 'not-a-real-terminal-status',
+      },
+    },
+    {
+      ok: true,
+      status: 'isolated',
+      callRef: 'call-current',
+      evidence: {
+        turnId: 'turn-current',
+        terminalStatus: 'completed',
+      },
+    },
+    {
+      ok: true,
+      status: 'isolated',
+      callRef: 'call-current',
+      evidence: {
+        turnId: 'turn-current',
+        terminalStatus: 'completed',
+      },
+      isolationEvidence: {
+        processTreeExited: true,
+        approvalPathsClosed: true,
+      },
+    },
+  ];
+  const adapter = {
+    adapterId: 'a',
+    async probeTurn() {
+      return receipts.shift();
+    },
+  };
+  const runtime = new CollabRuntime();
+  const unproven = await runtime.probeTurn(adapter, turn, context);
+  assert.equal(unproven.status, 'unknown', JSON.stringify(unproven));
+  const interrupted = await runtime.probeTurn(adapter, turn, context);
+  assert.equal(interrupted.status, 'terminated', JSON.stringify(interrupted));
+  const invalidTerminal = await runtime.probeTurn(adapter, turn, context);
+  assert.equal(invalidTerminal.status, 'unknown', JSON.stringify(invalidTerminal));
+  const unisolated = await runtime.probeTurn(adapter, turn, context);
+  assert.equal(unisolated.status, 'unknown', JSON.stringify(unisolated));
+  const isolated = await runtime.probeTurn(adapter, turn, context);
+  assert.equal(isolated.status, 'isolated', JSON.stringify(isolated));
+
+  const liveRuntime = new CollabRuntime();
+  const liveTurn = {
+    adapterId: 'a',
+    turnId: 'turn-live',
+    callRef: 'call-live',
+    status: 'cancelled',
+  };
+  liveRuntime.liveSessions.set(`${context.runId}\0${context.participantId}`, {
+    activeTurn: liveTurn,
+  });
+  const statusOnly = await liveRuntime.probeTurn({
+    adapterId: 'a',
+  }, {
+    turnId: 'turn-live',
+    callRef: 'call-live',
+  }, context);
+  assert.equal(statusOnly.status, 'unknown', JSON.stringify(statusOnly));
+  liveTurn.processEvidence = {
+    exited: true,
+    signal: 'SIGTERM',
+  };
+  const exited = await liveRuntime.probeTurn({
+    adapterId: 'a',
+  }, {
+    turnId: 'turn-live',
+    callRef: 'call-live',
+  }, context);
+  assert.equal(exited.status, 'terminated', JSON.stringify(exited));
+  assert.equal(exited.termination.exited, true);
+
+  const throwRuntime = new CollabRuntime();
+  throwRuntime.liveSessions.set(`${context.runId}\0${context.participantId}`, {
+    activeTurn: {
+      adapterId: 'a',
+      turnId: 'turn-throw',
+      callRef: 'call-throw',
+      status: 'running',
+    },
+  });
+  const thrown = await throwRuntime.cancelTurn({
+    adapterId: 'a',
+    async cancelTurn() {
+      throw Object.assign(new Error('forged thrown terminal'), {
+        status: 'terminated',
+        termination: { exited: true },
+      });
+    },
+    async probeTurn(callRef) {
+      return {
+        ok: false,
+        status: 'unknown',
+        callRef,
+        evidence: {
+          turnId: 'turn-throw',
+          terminalStatus: 'running',
+        },
+      };
+    },
+  }, {
+    turnId: 'turn-throw',
+    callRef: null,
+  }, context);
+  assert.equal(thrown.status, 'unknown', JSON.stringify(thrown));
+});
+
+test('persisted_call_ref_wins_over_a_live_turn_that_has_no_ref', async () => {
+  const context = {
+    runId: 'run-runtime-persisted-call-ref',
+    participantId: 'worker-a',
+  };
+  const turn = {
+    turnId: 'turn-persisted',
+    callRef: 'call-persisted',
+  };
+  const runtime = new CollabRuntime();
+  runtime.liveSessions.set(`${context.runId}\0${context.participantId}`, {
+    activeTurn: {
+      adapterId: 'a',
+      turnId: 'turn-persisted',
+      status: 'running',
+    },
+  });
+  const probed = [];
+  const adapter = {
+    adapterId: 'a',
+    async probeTurn(callRef) {
+      probed.push(callRef);
+      return {
+        ok: true,
+        status: 'terminated',
+        callRef,
+        evidence: {
+          turnId: 'turn-persisted',
+          terminalStatus: 'end_turn',
+        },
+      };
+    },
+  };
+  const result = await runtime.probeTurn(adapter, turn, context);
+  assert.equal(result.status, 'terminated', JSON.stringify(result));
+  assert.deepEqual(probed, ['call-persisted']);
+
+  const conflicting = new CollabRuntime();
+  conflicting.liveSessions.set(`${context.runId}\0${context.participantId}`, {
+    activeTurn: {
+      adapterId: 'a',
+      turnId: 'turn-persisted',
+      callRef: 'call-other',
+      status: 'running',
+    },
+  });
+  const rejected = await conflicting.probeTurn(adapter, turn, context);
+  assert.equal(rejected.status, 'unknown', JSON.stringify(rejected));
+  assert.deepEqual(probed, ['call-persisted']);
 });
 
 test('permission_continuation_rejects_missing_termination_stale_results_and_wrong_order', async () => {
@@ -3018,9 +3325,12 @@ test('authorize_persists_an_exact_intent_before_provider_effect_and_fences_unkno
     assert.equal(fenced.code, 'effect_unknown', JSON.stringify(fenced));
     assert.equal(providerCalls, 1);
 
-    harness.scheduler.runtime.probeTurn = async () => ({
+    harness.scheduler.runtime.probeTurn = async (_adapter, probedTurn) => ({
       status: 'terminated',
+      callRef: probedTurn.callRef,
       evidence: {
+        turnId: probedTurn.turnId,
+        terminalStatus: 'interrupted',
         processExited: true,
       },
       termination: {
@@ -4542,7 +4852,10 @@ test('unknown_p4_cancel_waits_for_real_exit_evidence_before_redispatch', async (
     assert.equal(liveTurn?.status, 'cancelled', JSON.stringify(liveTurn));
     const probe = await harness.scheduler.runtime.probeTurn(
       harness.adapter,
-      { callRef: liveTurn?.callRef || null },
+      {
+        turnId: liveTurn?.turnId || null,
+        callRef: liveTurn?.callRef || null,
+      },
       { runId, participantId: workerParticipant.participantId },
     );
     assert.equal(probe.status, 'terminated', JSON.stringify(probe));

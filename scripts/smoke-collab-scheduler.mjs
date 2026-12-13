@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { execFileSync, spawn } from 'node:child_process';
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -711,6 +719,11 @@ test('unknown_side_effect_pauses_then_requires_termination_evidence_before_nativ
 
     adapter.setStateProbe(() => ({
       status: 'terminated',
+      callRef: 'call-a-1',
+      evidence: {
+        turnId: 'turn-n1-r1-a1',
+        terminalStatus: 'interrupted',
+      },
       termination: {
         exited: true,
         reason: 'fixture terminated',
@@ -1075,11 +1088,24 @@ test('rejected_capture_cancel_does_not_persist_cancelling_state', async () => {
 
 test('resume_reconciles_orphaned_capturing_and_cancelling_turns', async () => {
   for (const orphanedStatus of ['capturing', 'cancelling']) {
+    const turnId = `turn-${orphanedStatus}-orphan`;
+    const callRef = `call-${orphanedStatus}-orphan`;
     const adapter = createSyntheticAdapter({
       adapterId: 'a',
       script: async () => ({ outcome: 'propose', body: { recovered: orphanedStatus } }),
     });
-    adapter.setStateProbe(() => ({ status: 'terminated', evidence: 'old runner exited' }));
+    adapter.setStateProbe(() => ({
+      status: 'terminated',
+      callRef,
+      evidence: {
+        turnId,
+        terminalStatus: 'interrupted',
+      },
+      termination: {
+        exited: true,
+        reason: 'old runner exited',
+      },
+    }));
     const fixture = await setupRun({
       runId: `run-orphan-${orphanedStatus}`,
       participants: [participant('a')],
@@ -1090,7 +1116,7 @@ test('resume_reconciles_orphaned_capturing_and_cancelling_turns', async () => {
       await fixture.store.transact(fixture.runId, {}, (state) => {
         state.run.nodes[0].status = orphanedStatus;
         state.run.turns = [{
-          turnId: `turn-${orphanedStatus}-orphan`,
+          turnId,
           nodeId: 'n1',
           nodeRevision: 1,
           participantId: 'a',
@@ -1098,7 +1124,16 @@ test('resume_reconciles_orphaned_capturing_and_cancelling_turns', async () => {
           status: orphanedStatus,
           runnerId: 'crashed-runner',
           sessionKey: 'a',
+          callRef,
         }];
+        state.run.scheduler.dispatchIntents.push({
+          dispatchId: `dispatch-${turnId}`,
+          turnId,
+          nodeId: 'n1',
+          participantId: 'a',
+          runnerId: 'crashed-runner',
+          callRef,
+        });
         return { state };
       });
       const resumed = await fixture.scheduler.resume(fixture.runId, {
@@ -1303,7 +1338,18 @@ test('resume_probe_cannot_revive_a_run_cancelled_during_the_probe', async () => 
   adapter.setStateProbe(async () => {
     probeStarted.resolve();
     await probeReleased.promise;
-    return { status: 'terminated', evidence: 'fixture exit' };
+    return {
+      status: 'terminated',
+      callRef: 'old-call',
+      evidence: {
+        turnId: 'old-turn',
+        terminalStatus: 'completed',
+      },
+      termination: {
+        exited: true,
+        reason: 'fixture exit',
+      },
+    };
   });
   const fixture = await setupRun({
     runId: 'run-resume-racing-cancel',
@@ -1708,7 +1754,18 @@ test('concurrent_report_and_unknown_cancel_converge_on_effect_unknown', async ()
     assert.equal(unknownTurn.terminationEvidence.status, 'unknown');
     assert.equal(paused.run.results.length, 0);
 
-    adapter.setStateProbe(() => ({ status: 'terminated', evidence: 'fixture terminated' }));
+    adapter.setStateProbe(() => ({
+      status: 'terminated',
+      callRef: turn.callRef,
+      evidence: {
+        turnId: turn.turnId,
+        terminalStatus: 'completed',
+      },
+      termination: {
+        exited: true,
+        reason: 'fixture terminated',
+      },
+    }));
     const resumed = await fixture.scheduler.resume(fixture.runId, {
       nodeId: 'n1',
       requestId: 'resume-after-unknown-cancel',
@@ -1724,9 +1781,18 @@ test('concurrent_report_and_unknown_cancel_converge_on_effect_unknown', async ()
     assert.equal(pending.state.cancelling, true);
     assert.equal(pending.state.run.turns[0].status, 'effect_unknown');
 
-    adapter.cancelTurn = async () => ({
+    adapter.cancelTurn = async (cancelledTurn) => ({
+      ok: true,
       status: 'terminated',
-      evidence: 'fixture proved termination',
+      callRef: cancelledTurn.callRef,
+      evidence: {
+        turnId: cancelledTurn.turnId,
+        terminalStatus: 'completed',
+      },
+      termination: {
+        exited: true,
+        reason: 'fixture proved termination',
+      },
     });
     const retried = await fixture.scheduler.cancel(fixture.runId, {
       requestId: 'cancel-unknown-race',
@@ -1782,6 +1848,10 @@ test('post_adapter_persistence_failure_is_recorded_as_effect_unknown_with_call_r
     adapter.setStateProbe(() => ({
       status: 'terminated',
       callRef: 'call-a-1',
+      evidence: {
+        turnId: 'turn-n1-r1-a1',
+        terminalStatus: 'completed',
+      },
       termination: {
         exited: true,
         reason: 'fixture terminated',
@@ -1791,12 +1861,13 @@ test('post_adapter_persistence_failure_is_recorded_as_effect_unknown_with_call_r
       nodeId: 'n1',
       requestId: 'resume-after-persistence-failure',
     });
-    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
-    assert.equal(adapter.calls, 2);
-    assert.equal(
-      (await fixture.scheduler.status(fixture.runId)).run.results.length,
-      1,
-    );
+    assert.equal(resumed.status, 'blocked', JSON.stringify(resumed));
+    assert.equal(resumed.blocked.code, 'effect_unknown');
+    assert.equal(adapter.calls, 1);
+    const afterResume = await fixture.scheduler.status(fixture.runId);
+    assert.equal(afterResume.run.results.length, 0);
+    assert.equal(afterResume.run.turns[0].status, 'effect_unknown');
+    assert.equal(afterResume.run.turns[0].callRef, 'call-a-1');
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
@@ -2191,6 +2262,10 @@ test('rebuild_mode_history_owner_and_actual_dispatch_mode_are_persisted', async 
     adapter.setStateProbe(() => ({
       status: 'terminated',
       callRef: 'call-a-1',
+      evidence: {
+        turnId: 'turn-n1-r1-a1',
+        terminalStatus: 'interrupted',
+      },
       termination: {
         exited: true,
         reason: 'fixture terminated',
@@ -2287,6 +2362,10 @@ test('new_scheduler_process_pauses_orphaned_active_dispatch_before_redispatch', 
     adapter.setStateProbe(() => ({
       status: 'terminated',
       callRef: 'call-orphaned',
+      evidence: {
+        turnId: 'turn-orphaned-active',
+        terminalStatus: 'interrupted',
+      },
       termination: {
         exited: true,
         reason: 'fixture terminated',
@@ -2310,10 +2389,12 @@ const seedActiveCancelTurns = async (fixture, targets) => {
     const scheduler = run.scheduler;
     for (const { turnId, nodeId, participantId, runnerId = fixture.scheduler.runnerId } of targets) {
       const current = run.nodes.find((item) => item.nodeId === nodeId);
+      const dispatchId = `dispatch-${turnId}`;
       current.status = 'running';
       current.attempt = 1;
       run.turns.push({
         turnId,
+        dispatchId,
         nodeId,
         nodeRevision: current.nodeRevision,
         participantId,
@@ -2324,13 +2405,22 @@ const seedActiveCancelTurns = async (fixture, targets) => {
         startedAt: new Date().toISOString(),
         callRef: `call-${turnId}`,
       });
+      scheduler.dispatchIntents.push({
+        dispatchId,
+        turnId,
+        nodeId,
+        participantId,
+        attempt: 1,
+        runnerId,
+        callRef: `call-${turnId}`,
+      });
       scheduler.executionSlots[participantId] = turnId;
     }
     return { state };
   });
 };
 
-test('run_cancel_treats_explicit_no_live_adapter_session_as_isolation', async () => {
+test('missing_live_session_does_not_prove_isolation', async () => {
   let cancelCalls = 0;
   const adapter = createSyntheticAdapter({ adapterId: 'a' });
   adapter.cancelTurn = async () => {
@@ -2348,22 +2438,288 @@ test('run_cancel_treats_explicit_no_live_adapter_session_as_isolation', async ()
     nodes: [node('n1', 'a')],
     adapters: { a: adapter },
   });
+  let child = null;
+  let childExited = null;
   try {
     await seedActiveCancelTurns(fixture, [
       { turnId: 'turn-n1', nodeId: 'n1', participantId: 'a' },
     ]);
-    const cancelled = await fixture.scheduler.cancel(fixture.runId, {
+    const witness = path.join(fixture.root, 'surviving-child.witness');
+    child = spawn(process.execPath, [
+      '-e',
+      [
+        "const { writeFileSync } = require('node:fs');",
+        `const witness = ${JSON.stringify(witness)};`,
+        'writeFileSync(witness, String(Date.now()));',
+        "setInterval(() => writeFileSync(witness, String(Date.now())), 20);",
+      ].join(' '),
+    ], {
+      stdio: 'ignore',
+    });
+    childExited = new Promise((resolve) => child.once('exit', resolve));
+
+    const waitFor = async (check) => {
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        try {
+          return await check();
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
+      throw new Error('timed out waiting for a fixture child');
+    };
+    await waitFor(async () => {
+      await access(witness);
+      return true;
+    });
+    const firstStamp = await readFile(witness, 'utf8');
+
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const restarted = new CollabScheduler({
+      store: new fixture.store.constructor({ controlRoot: fixture.root }),
+      adapters: { a: adapter },
+    });
+    adapter.setStateProbe((callRef) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return {
+          ok: true,
+          status: 'terminated',
+          callRef,
+          evidence: {
+            turnId: 'turn-n1',
+            terminalStatus: 'completed',
+          },
+          termination: {
+            exited: true,
+            reason: 'fixture child exited',
+          },
+        };
+      }
+      return {
+        ok: false,
+        status: 'unknown',
+        callRef,
+        evidence: {
+          turnId: 'turn-n1',
+          terminalStatus: 'running',
+        },
+      };
+    });
+
+    const blocked = await restarted.cancel(fixture.runId, {
+      requestId: 'cancel-no-live-adapter-session',
+    });
+    assert.equal(blocked.status, 'blocked', JSON.stringify(blocked));
+    assert.equal(blocked.blocked.code, 'effect_unknown', JSON.stringify(blocked));
+    await waitFor(async () => {
+      const stamp = await readFile(witness, 'utf8');
+      if (stamp === firstStamp) throw new Error('witness has not advanced');
+      return stamp;
+    });
+
+    const pending = await restarted.status(fixture.runId);
+    assert.equal(pending.run.turns[0].status, 'effect_unknown');
+    assert.equal(pending.run.turns[0].callRef, 'call-turn-n1');
+    assert.equal(pending.run.scheduler.executionSlots.a, 'turn-n1');
+    assert.equal(adapter.calls, 0);
+    assert.equal(cancelCalls, 1);
+
+    child.kill('SIGTERM');
+    await childExited;
+    const cancelled = await restarted.cancel(fixture.runId, {
       requestId: 'cancel-no-live-adapter-session',
     });
     assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+    assert.equal(cancelCalls, 2);
+    const completed = await restarted.status(fixture.runId);
+    assert.equal(completed.run.status, 'cancelled');
+    assert.equal(completed.run.turns[0].status, 'cancelled');
+    assert.equal(completed.run.turns[0].callRef, 'call-turn-n1');
+    assert.equal(completed.run.turns[0].terminationEvidence.status, 'terminated');
+    assert.equal(completed.run.turns[0].terminationEvidence.evidence.turnId, 'turn-n1');
+    assert.equal(adapter.calls, 0);
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGTERM');
+      await childExited;
+    }
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
 
-    const snapshot = await fixture.scheduler.status(fixture.runId);
-    assert.equal(snapshot.run.status, 'cancelled');
-    assert.equal(snapshot.run.turns[0].status, 'cancelled');
-    assert.equal(snapshot.run.turns[0].terminationEvidence.status, 'isolated');
-    assert.equal(cancelCalls, 1);
+test('probe_rejects_wrong_call_or_turn_until_exact_cancel_retry_recovers', async () => {
+  let probeCalls = 0;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.cancelTurn = async (turn) => ({
+    ok: false,
+    status: 'effect_unknown',
+    code: 'effect_unknown',
+    message: 'process state unavailable during cancellation',
+    callRef: turn.callRef,
+  });
+  adapter.setStateProbe((callRef) => {
+    probeCalls += 1;
+    if (probeCalls === 1) {
+      return {
+        ok: true,
+        status: 'terminated',
+        callRef: 'call-wrong',
+        evidence: {
+          turnId: 'turn-n1',
+          terminalStatus: 'completed',
+        },
+        termination: { exited: true },
+      };
+    }
+    if (probeCalls === 2) {
+      return {
+        ok: true,
+        status: 'terminated',
+        callRef,
+        evidence: {
+          turnId: 'turn-other',
+          terminalStatus: 'completed',
+        },
+        termination: { exited: true },
+      };
+    }
+    return {
+      ok: true,
+      status: 'terminated',
+      callRef,
+      evidence: {
+        turnId: 'turn-n1',
+        terminalStatus: 'completed',
+      },
+      termination: { exited: true },
+    };
+  });
+  const fixture = await setupRun({
+    runId: 'run-cancel-wrong-probe-binding',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await seedActiveCancelTurns(fixture, [
+      { turnId: 'turn-n1', nodeId: 'n1', participantId: 'a' },
+    ]);
+    const options = { requestId: 'cancel-exact-probe-binding' };
+    const wrongCall = await fixture.scheduler.cancel(fixture.runId, options);
+    assert.equal(wrongCall.status, 'blocked', JSON.stringify(wrongCall));
+    assert.equal(wrongCall.blocked.code, 'effect_unknown');
+    const afterWrongCall = await fixture.scheduler.status(fixture.runId);
+    assert.equal(afterWrongCall.run.turns[0].status, 'effect_unknown');
+    assert.equal(afterWrongCall.run.turns[0].callRef, 'call-turn-n1');
+    assert.equal(afterWrongCall.run.scheduler.executionSlots.a, 'turn-n1');
+    assert.equal(adapter.calls, 0);
+
+    const wrongTurn = await fixture.scheduler.cancel(fixture.runId, options);
+    assert.equal(wrongTurn.status, 'blocked', JSON.stringify(wrongTurn));
+    assert.equal(wrongTurn.blocked.code, 'effect_unknown');
+    const afterWrongTurn = await fixture.scheduler.status(fixture.runId);
+    assert.equal(afterWrongTurn.run.turns[0].callRef, 'call-turn-n1');
+    assert.equal(afterWrongTurn.run.scheduler.executionSlots.a, 'turn-n1');
+    assert.equal(adapter.calls, 0);
+
+    const recovered = await fixture.scheduler.cancel(fixture.runId, options);
+    assert.equal(recovered.status, 'completed', JSON.stringify(recovered));
+    const completed = await fixture.scheduler.status(fixture.runId);
+    assert.equal(completed.run.status, 'cancelled');
+    assert.equal(completed.run.turns[0].status, 'cancelled');
+    assert.equal(completed.run.turns[0].callRef, 'call-turn-n1');
+    assert.equal(completed.run.turns[0].terminationEvidence.evidence.turnId, 'turn-n1');
+    assert.equal(probeCalls, 3);
+    assert.equal(adapter.calls, 0);
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('completed_probe_without_captured_result_never_redispatches', async () => {
+  for (const terminalStatus of ['completed', 'end_turn']) {
+    let calls = 0;
+    const turnId = `turn-uncaptured-${terminalStatus}`;
+    const callRef = `call-uncaptured-${terminalStatus}`;
+    const adapter = createSyntheticAdapter({
+      adapterId: 'a',
+      script: async () => {
+        calls += 1;
+        return { outcome: 'propose', body: { shouldNotRun: true } };
+      },
+    });
+    adapter.setStateProbe((observedCallRef) => ({
+      ok: true,
+      status: 'terminated',
+      callRef: observedCallRef,
+      evidence: {
+        turnId,
+        terminalStatus,
+      },
+    }));
+    const fixture = await setupRun({
+      runId: `run-uncaptured-${terminalStatus}`,
+      participants: [participant('a')],
+      nodes: [node('n1', 'a')],
+      adapters: { a: adapter },
+    });
+    try {
+      await fixture.store.transact(fixture.runId, {}, (state) => {
+        const run = state.run;
+        const scheduler = run.scheduler;
+        run.nodes[0].status = 'effect_unknown';
+        run.nodes[0].attempt = 1;
+        run.turns.push({
+          turnId,
+          dispatchId: `dispatch-${turnId}`,
+          nodeId: 'n1',
+          nodeRevision: 1,
+          participantId: 'a',
+          attempt: 1,
+          sessionKey: 'a',
+          runnerId: 'dead-scheduler-process',
+          status: 'effect_unknown',
+          callRef,
+        });
+        scheduler.executionSlots.a = turnId;
+        scheduler.dispatchIntents.push({
+          dispatchId: `dispatch-${turnId}`,
+          turnId,
+          nodeId: 'n1',
+          participantId: 'a',
+          attempt: 1,
+          runnerId: 'dead-scheduler-process',
+          callRef,
+        });
+        run.status = 'blocked';
+        run.blocked = {
+          code: 'effect_unknown',
+          message: 'official outcome needs reconciliation',
+          waitingOn: [],
+          continueCondition: 'reconcile the official outcome',
+          since: new Date().toISOString(),
+        };
+        scheduler.blocked = structuredClone(run.blocked);
+        return { state };
+      });
+
+      const resumed = await fixture.scheduler.resume(fixture.runId, {
+        nodeId: 'n1',
+        requestId: `resume-uncaptured-${terminalStatus}`,
+      });
+      assert.equal(resumed.status, 'blocked', JSON.stringify(resumed));
+      assert.equal(resumed.blocked.code, 'effect_unknown', JSON.stringify(resumed));
+      assert.equal(calls, 0);
+      const afterResume = await fixture.scheduler.status(fixture.runId);
+      assert.equal(afterResume.run.turns[0].status, 'effect_unknown');
+      assert.equal(afterResume.run.turns[0].callRef, callRef);
+      assert.equal(afterResume.run.scheduler.executionSlots.a, turnId);
+      await fixture.scheduler.run(fixture.runId);
+      assert.equal(calls, 0);
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -2380,7 +2736,10 @@ test('run_cancel_accepts_probe_terminal_evidence_for_a_persisted_turn', async ()
     ok: true,
     status: 'terminated',
     callRef,
-    evidence: 'persisted process exit observed',
+    evidence: {
+      turnId: 'turn-n1',
+      terminalStatus: 'completed',
+    },
     termination: { exited: true, reason: 'process exited' },
   }));
   const fixture = await setupRun({
@@ -2895,7 +3254,11 @@ test('resume_returns_run_cancelled_when_cancel_commits_after_its_initial_read', 
   });
   adapter.setStateProbe(() => ({
     status: 'terminated',
-    callRef: 'call-before-cancel',
+    callRef: 'call-turn-before-resume-cancel',
+    evidence: {
+      turnId: 'turn-before-resume-cancel',
+      terminalStatus: 'completed',
+    },
     termination: { exited: true, reason: 'fixture terminated' },
   }));
   adapter.cancelTurn = async (turn) => {
@@ -2980,6 +3343,10 @@ test('orphan_reconcile_cannot_downgrade_a_staged_cancellation_before_resume', as
   adapter.setStateProbe(() => ({
     status: 'terminated',
     callRef: 'call-orphaned-cancel',
+    evidence: {
+      turnId: 'turn-orphaned-cancel',
+      terminalStatus: 'completed',
+    },
     termination: { exited: true, reason: 'fixture terminated' },
   }));
   adapter.cancelTurn = async (turn) => {
@@ -3120,7 +3487,19 @@ test('late_unknown_cancel_replays_the_retry_that_already_committed', async () =>
       await releaseFirstCancel.promise;
       return { status: 'unknown', callRef: turn.callRef };
     }
-    return { status: 'terminated', evidence: 'fixture proved termination' };
+    return {
+      ok: true,
+      status: 'terminated',
+      callRef: turn.callRef,
+      evidence: {
+        turnId: turn.turnId,
+        terminalStatus: 'completed',
+      },
+      termination: {
+        exited: true,
+        reason: 'fixture proved termination',
+      },
+    };
   };
   const fixture = await setupRun({
     runId: 'run-late-unknown-cancel',
