@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -1314,6 +1314,7 @@ export const createCliAdapter = (spec) => {
       const turn = {
         adapterId,
         turnId: input.turnId,
+        callRef: randomUUID(),
         sessionId: session.relaySessionId,
         officialRef: expectedOfficialRef,
         status: 'running',

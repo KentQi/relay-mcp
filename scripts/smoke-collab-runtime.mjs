@@ -3278,6 +3278,10 @@ test('authorize_persists_an_exact_intent_before_provider_effect_and_fences_unkno
       `${runId}\0${approval.officialRequestId}`,
     );
     assert.ok(live);
+    assert.ok(turn.callRef);
+    assert.notEqual(turn.callRef, turn.turnId);
+    assert.equal(turn.callRef, live.officialTurn.callRef);
+    assert.equal(turn.callRef, pending.run.scheduler.dispatchIntents[0].callRef);
     let providerCalls = 0;
     let intentAtProvider = null;
     live.adapter = {

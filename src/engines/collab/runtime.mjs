@@ -1459,7 +1459,7 @@ export class CollabRuntime {
         message: 'trusted live turn does not match the persisted callRef',
       };
     }
-    const callRef = persistedCallRef || observedLiveCallRef || liveTurn?.turnId || null;
+    const callRef = persistedCallRef || observedLiveCallRef || null;
     if (!callRef) {
       return {
         ok: false,

@@ -3533,7 +3533,7 @@ test('late_unknown_cancel_replays_the_retry_that_already_committed', async () =>
   }
 });
 
-test('orphaned_dispatch_without_any_observed_call_ref_never_invents_one', async () => {
+const assertUnobservedCallBlocked = async (withLiveTurn) => {
   const adapter = createSyntheticAdapter({ adapterId: 'a' });
   const fixture = await setupRun({
     runId: 'unobserved-call', participants: [participant('a')],
@@ -3546,7 +3546,10 @@ test('orphaned_dispatch_without_any_observed_call_ref_never_invents_one', async 
       state.run.scheduler.dispatchIntents[0].callRef = null;
       return { state };
     });
+    const live = { adapterId: 'a', turnId: 'orphan', status: 'active' };
+    if (withLiveTurn) fixture.scheduler.runtime.rememberLiveTurn(fixture.runId, 'a', live);
     const result = await fixture.scheduler.cancel(fixture.runId, { requestId: 'unknown-call' });
+    assert.equal(live.callRef, undefined);
     assert.equal(result.status, 'blocked');
     assert.equal(result.blocked.code, 'effect_unknown');
     assert.equal(adapter.events.some(({ type }) => ['cancelTurn', 'probeTurn'].includes(type)), false);
@@ -3556,7 +3559,15 @@ test('orphaned_dispatch_without_any_observed_call_ref_never_invents_one', async 
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
-});
+};
+
+test('orphaned_dispatch_without_any_observed_call_ref_never_invents_one', () => (
+  assertUnobservedCallBlocked(false)
+));
+
+test('live_turn_id_cannot_substitute_for_an_unobserved_call_ref', () => (
+  assertUnobservedCallBlocked(true)
+));
 
 test('unrelated_replan_preserves_active_turn_report_compatibility', async () => {
   const started = deferred();
