@@ -962,6 +962,9 @@ test('gate_production_runner_negative_evidence_is_mandatory', () => {
     summary.runnerIntegrity.negativeEvidence.missingOutput.code,
     'structured_evidence_missing',
   );
+  assert.deepEqual(summary.runnerIntegrity.negativeEvidence.caseTimeout.cases, [
+    { name: 'gate_fixture_required_timeout', status: 'failed' },
+  ]);
 });
 
 test('timed_out_suite_reaps_descendants', {

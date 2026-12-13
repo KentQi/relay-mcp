@@ -2,7 +2,8 @@ import test from 'node:test';
 
 const mode = process.env.RELAY_GATE_FIXTURE_MODE || 'passed';
 
-if (mode !== 'empty') {
+// A loaded runner must never spend the timeout budget on a preceding decoy.
+if (mode !== 'empty' && mode !== 'timeout') {
   test('gate_fixture_required_pass', () => {});
 }
 

@@ -3767,6 +3767,7 @@ test('second_permission_continuation_creates_a_new_pending_approval', async () =
 
 test('claude_runtime_denies_consecutive_permissions_with_fresh_same_turn_events', async (t) => {
   const runId = 'run-runtime-claude-consecutive-permissions';
+  let clock = Date.now();
   assert.equal(executionPolicyForProfile('claude-code-permission-host').available, false);
   const fake = await createFakeClaudeOfficialHost(t, 'two-reads');
   const participant = {
@@ -3787,13 +3788,14 @@ test('claude_runtime_denies_consecutive_permissions_with_fresh_same_turn_events'
       allowedTools: ['Read'],
     },
     env: { RELAY_FAKE_CLAUDE_SCENARIO: fake.scenario },
-    permissionTtlMs: 5000,
+    permissionTtlMs: 30_000,
     terminationGraceMs: 250,
   });
   const probed = await adapter.probe({ workspaceRoot: process.cwd() });
   assert.equal(probed.ok, true, JSON.stringify(probed));
   const harness = await setupRuntimeHarness({
     runId,
+    now: () => clock,
     withStartGrant: true,
     participant,
     adapters: { [participant.participantId]: adapter },
@@ -3814,6 +3816,8 @@ test('claude_runtime_denies_consecutive_permissions_with_fresh_same_turn_events'
     assert.ok(firstRequest, JSON.stringify(firstTurn.permissionRequests));
     assert.equal(firstRequest.turnId, turnId);
 
+    // Simulate a busy runner without sleeping or depending on wall-clock scheduling.
+    clock = Date.now() + 6_000;
     const firstDecision = {
       root: harness.root,
       action: 'authorize',

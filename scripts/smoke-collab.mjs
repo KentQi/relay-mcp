@@ -737,6 +737,9 @@ const runGateSelfTest = async () => {
         runnerPath: controlEvidence[name].runnerPath,
         status: controlEvidence[name].ok ? 'accepted' : 'rejected',
         code: controlEvidence[name].code,
+        ...(name === 'caseTimeout' ? {
+          cases: controlEvidence[name].evidence?.cases?.map(({ name, status }) => ({ name, status })),
+        } : {}),
       },
     ])),
   };
