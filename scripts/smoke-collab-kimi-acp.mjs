@@ -150,6 +150,7 @@ const createTransportHarness = (scenarios = {}) => {
     async factory(receivedHandlers) {
       factoryCalls += 1;
       handlers = receivedHandlers;
+      closed = false;
       return transport;
     },
     requests(method) {
