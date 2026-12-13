@@ -32,6 +32,7 @@ import {
   registerCollabSessionBridge,
   verifyCollabPublishAuthorization,
 } from './collab/store.mjs';
+import { validateCollabExecutionFenceHandle } from './collab/execution-fence.mjs';
 
 const SECTION_ORDER = ['进行中', '待办', '已完成'];
 const COLLAB_INTERNAL = Object.freeze({
@@ -437,16 +438,40 @@ const classifyAcceptance = (raw, cfg) => {
 
 // —— 验收执行门(H1):完成声明必须有可执行的绿灯背书 ——
 // 返回 { lines: string[](已执行并通过), fails: string[](任何一条即拒绝出场), executed: number, notes: string[] }
-const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, { runProjectTest = true } = {}) => {
+const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
+  runProjectTest = true,
+  commandRunner = null,
+} = {}) => {
   const lines = [];
   const fails = [];
   const notes = [];
   let executed = 0;
   let testPath = null;
   const timeoutMs = cfg.acceptanceTimeoutMs;
-  const failure = (cmd, context, result) => result.timedOut
-    ? `\`${cmd}\` ${result.out}。核对实际耗时;确需延长时,由仓库属主调整 manifest.acceptance.timeoutMs。`
-    : `\`${cmd}\` 失败(${context}):\n${tailOf(result.out)}`;
+  const runCommand = (kind, command, args, cwd, timeout, shell = false) => (
+    typeof commandRunner === 'function'
+      ? commandRunner({ kind, command, args, cwd, timeoutMs: timeout, shell })
+      : shell
+        ? runWhitelistedCmd(command, cwd, timeout)
+        : runCmd(command, args, cwd, timeout)
+  );
+  const failure = (cmd, context, result) => {
+    const code = result?.code ? ` ${result.code}:` : '';
+    const codeTag = result?.code ? ` [relay-code:${result.code}]` : '';
+    if (result.timedOut) {
+      return `\`${cmd}\` ${result.out}。核对实际耗时;确需延长时,由仓库属主调整 manifest.acceptance.timeoutMs。${codeTag}`;
+    }
+    return `\`${cmd}\` 失败(${context}${code}): ${flattenText(tailOf(result.out))}${codeTag}`;
+  };
+  const recordCommandEvidence = (result) => {
+    if (!result?.acceptance) return;
+    notes.push(
+      `执行隔离:${result.acceptance.kind} backend=${result.acceptance.backend}`
+        + ` network=${result.acceptance.networkPolicy}`
+        + ` deps=${result.acceptance.dependencyPolicy}`
+        + ` scope=${result.acceptance.scopeDigest}`,
+    );
+  };
   if (doneTask) {
     const tLines = await readLines(join(root, 'TASKS.md'));
     if (tLines) {
@@ -469,9 +494,18 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, { runPr
         : classifyAcceptance(chk.raw, cfg); // P1 分支
     if (verdict.cmd) {
       executed += 1;
-      const r = await runWhitelistedCmd(verdict.cmd, executionRoot, timeoutMs);
-      if (r.ok === null) notes.push(`验收 test:${testPath} 命中白名单,但无法执行(${r.out})——人工确认`);
-      else if (!r.ok) fails.push(failure(verdict.cmd, '验收 test: 不绿', r));
+      const r = await runCommand(
+        'acceptance-test',
+        verdict.cmd,
+        [],
+        executionRoot,
+        timeoutMs,
+        true,
+      );
+      recordCommandEvidence(r);
+      if (r.ok === null && !commandRunner) {
+        notes.push(`验收 test:${testPath} 命中白名单,但无法执行(${r.out})——人工确认`);
+      } else if (!r.ok || r.ok === null) fails.push(failure(verdict.cmd, '验收 test: 不绿', r));
       else lines.push(`- 验收 \`test:\`:\`${verdict.cmd}\`(manifest.acceptance.commands 白名单)通过`);
     } else if (verdict.bad) {
       fails.push(`验收 test: 安检未通过——${verdict.bad}(裁判只执行真正的测试文件)`);
@@ -479,9 +513,19 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, { runPr
       fails.push(`验收 \`${testPath}\` 的测试文件不存在——完成声明无法证实(红灯协议:完成时该测试必须存在且通过)`);
     } else if (/\.(m|c)?js$/i.test(chk.raw)) {
       executed += 1;
-      const r = await runCmd('node', ['--test', chk.raw], executionRoot, timeoutMs);
-      if (r.ok === null) notes.push(`验收 test:${testPath} 存在,但无法执行(${r.out})——人工确认`);
-      else if (!r.ok) fails.push(failure(`node --test ${testPath}`, '验收 test: 不绿', r));
+      const r = await runCommand(
+        'acceptance-test',
+        'node',
+        ['--test', chk.raw],
+        executionRoot,
+        timeoutMs,
+      );
+      recordCommandEvidence(r);
+      if (r.ok === null && !commandRunner) {
+        notes.push(`验收 test:${testPath} 存在,但无法执行(${r.out})——人工确认`);
+      } else if (!r.ok || r.ok === null) {
+        fails.push(failure(`node --test ${testPath}`, '验收 test: 不绿', r));
+      }
       else lines.push(`- 验收 \`test:\`:node --test ${testPath} 通过`);
     } else {
       lines.push(`- 验收 \`test:\`:${testPath} 存在(ts 系测试,未自动执行,人工确认其通过)`);
@@ -496,10 +540,25 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, { runPr
     // 命令串由引擎自造(常量),不是验收行里的自由文本。Windows 下 execFile 拉不起 npm.cmd(ENOENT)必须走 shell;
     // POSIX 保留 execFile(不经 shell),防 ~/.bashrc 的 alias npm=... 劫持语义
     const r = process.platform === 'win32'
-      ? await runWhitelistedCmd('npm test --silent', executionRoot, timeoutMs)
-      : await runCmd('npm', ['test', '--silent'], executionRoot, timeoutMs);
-    if (r.ok === null) notes.push(`发现 scripts.test 但无法执行(${r.out})——人工跑测试后手动提交`);
-    else if (!r.ok) fails.push(failure('npm test', '项目测试入口不绿', r));
+      ? await runCommand(
+        'project-test',
+        'npm test --silent',
+        [],
+        executionRoot,
+        timeoutMs,
+        true,
+      )
+      : await runCommand(
+        'project-test',
+        'npm',
+        ['test', '--silent'],
+        executionRoot,
+        timeoutMs,
+      );
+    recordCommandEvidence(r);
+    if (r.ok === null && !commandRunner) {
+      notes.push(`发现 scripts.test 但无法执行(${r.out})——人工跑测试后手动提交`);
+    } else if (!r.ok || r.ok === null) fails.push(failure('npm test', '项目测试入口不绿', r));
     else lines.push('- 项目测试入口:`npm test` 通过');
   }
   if (runProjectTest && !executed) notes.push('未发现可执行验收(无 test: 路径、无 package.json scripts.test)——本次绿闸仅做结构检查,代码事实由人工验收兜底');
@@ -507,8 +566,17 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, { runPr
 };
 
 // —— 红灯核验(出场时对 next.acceptance=test: 的提示,不阻断)——
-const redLightCheck = async (root, next, cfg, executionRoot = root) => {
+const redLightCheck = async (root, next, cfg, executionRoot = root, {
+  commandRunner = null,
+} = {}) => {
   if (!next || !String(next.acceptance ?? '').trim().startsWith('test:')) return [];
+  const runCommand = (kind, command, args, cwd, timeout = DEFAULT_ACCEPTANCE_TIMEOUT_MS, shell = false) => (
+    typeof commandRunner === 'function'
+      ? commandRunner({ kind, command, args, cwd, timeoutMs: timeout, shell })
+      : shell
+        ? runWhitelistedCmd(command, cwd, timeout)
+        : runCmd(command, args, cwd, timeout)
+  );
   const p = String(next.acceptance).trim().slice(5).trim();
   const chk = inspectTestPath(executionRoot, p);
   if (chk.bad) {
@@ -517,7 +585,7 @@ const redLightCheck = async (root, next, cfg, executionRoot = root) => {
   if (!chk.isPath) {
     const v = classifyAcceptance(chk.raw, cfg);
     if (v.bad) return [`- 红灯 \`${p}\`:安检未通过(${v.bad})——请先修正 TASKS 中的验收行`];
-    const r = await runWhitelistedCmd(v.cmd, executionRoot);
+    const r = await runCommand('red-light', v.cmd, [], executionRoot, undefined, true);
     if (r.ok === true) return [`- 红灯 \`${p}\`(\`${v.cmd}\`):当前是绿的——下一任务可能已被完成,请人工确认意图`];
     if (r.ok === null) return [`- 红灯 \`${p}\`(\`${v.cmd}\`):无法执行(${r.out})——人工确认意图`];
     return [`- 红灯 \`${p}\`(\`${v.cmd}\`):确认当前为失败状态(接班者以让它变绿为目标)`];
@@ -526,7 +594,7 @@ const redLightCheck = async (root, next, cfg, executionRoot = root) => {
     return [`- 红灯 \`${p}\`:测试文件尚不存在——接班者第一件事是编写该失败测试(先红后绿)`];
   }
   if (/\.(m|c)?js$/i.test(chk.raw)) {
-    const r = await runCmd('node', ['--test', chk.raw], executionRoot);
+    const r = await runCommand('red-light', 'node', ['--test', chk.raw], executionRoot);
     if (r.ok === true) return [`- 红灯 \`${p}\`:当前是绿的——下一任务可能已被完成,请人工确认意图`];
     return [`- 红灯 \`${p}\`:确认当前为失败状态(接班者以让它变绿为目标)`];
   }
@@ -1345,6 +1413,146 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
     && pathIsAbsolute(collabFinalize.acceptanceRoot)
     ? resolve(collabFinalize.acceptanceRoot)
     : executionRoot;
+  const candidateAcceptanceRunner = collabFinalizeActive
+    ? async ({
+      kind,
+      command,
+      args = [],
+      cwd,
+      timeoutMs = DEFAULT_ACCEPTANCE_TIMEOUT_MS,
+      shell = false,
+    }) => {
+      if (
+        typeof collabFinalize.createAcceptance !== 'function'
+        || resolve(cwd) !== gateExecutionRoot
+      ) {
+        return {
+          ok: false,
+          code: 'candidate_acceptance_unavailable',
+          fenceFailure: true,
+          out: 'candidate acceptance requires a live frozen-input factory for the current candidate root',
+        };
+      }
+      let isolation = null;
+      let result = {
+        ok: false,
+        code: 'candidate_acceptance_failed',
+        fenceFailure: true,
+        out: 'candidate acceptance did not start',
+      };
+      try {
+        isolation = await collabFinalize.createAcceptance({ kind });
+        if (
+          !isolation
+          || typeof isolation.workspaceRoot !== 'string'
+          || !pathIsAbsolute(isolation.workspaceRoot)
+          || !Array.isArray(isolation.writeScope)
+          || !isolation.env
+          || typeof isolation.env !== 'object'
+          || typeof isolation.cleanup !== 'function'
+        ) {
+          throw Object.assign(
+            new Error('candidate acceptance factory returned an incomplete private environment'),
+            { code: 'candidate_environment_invalid' },
+          );
+        }
+        const checked = await validateCollabExecutionFenceHandle(isolation.fence, {
+          workspaceRoot: isolation.workspaceRoot,
+          writeScope: isolation.writeScope,
+          factoryVerified: isolation.fenceFactoryVerified === true,
+          trustedIdentity: isolation.fenceIdentity || null,
+        });
+        if (!checked.ok) {
+          throw Object.assign(
+            new Error(checked.message || 'candidate acceptance fence did not validate'),
+            {
+              code: 'execution_fence_required',
+              details: checked.details || null,
+            },
+          );
+        }
+        const invocation = shell
+          ? {
+              binary: process.platform === 'win32'
+                ? process.env.ComSpec || 'cmd.exe'
+                : '/bin/sh',
+              args: process.platform === 'win32'
+                ? ['/d', '/s', '/c', command]
+                : ['-c', command],
+            }
+          : {
+              binary: command === 'node' ? process.execPath : command,
+              args: [...args],
+            };
+        const wrapped = isolation.fence.wrapInvocation({
+          ...invocation,
+          cwd: isolation.workspaceRoot,
+        });
+        if (
+          !wrapped
+          || typeof wrapped.binary !== 'string'
+          || !Array.isArray(wrapped.args)
+        ) {
+          throw Object.assign(
+            new Error('candidate acceptance fence did not return a valid invocation'),
+            { code: 'execution_fence_required' },
+          );
+        }
+        result = await executeAcceptance(wrapped.binary, wrapped.args, {
+          cwd: isolation.workspaceRoot,
+          timeoutMs,
+          env: { ...isolation.env },
+        });
+        result.code = result.ok
+          ? null
+          : result.ok === null
+            ? 'candidate_command_unavailable'
+            : 'candidate_command_failed';
+        result.fenceFailure = !result.ok;
+        result.acceptance = {
+          kind,
+          backend: checked.backend || isolation.fence.backend,
+          workspaceRoot: checked.workspaceRoot,
+          scopeDigest: checked.scopeDigest,
+          dependencyPolicy: isolation.dependencyPolicy || 'unavailable',
+          network: isolation.fence.network,
+          networkPolicy: isolation.fence.networkPolicy,
+        };
+      } catch (error) {
+        const normalizedCode = (
+          typeof error?.code === 'string'
+          && /^[a-z0-9_]+$/.test(error.code)
+        )
+          ? error.code
+          : 'candidate_environment_failed';
+        result = {
+          ok: false,
+          code: normalizedCode,
+          fenceFailure: true,
+          out: error?.message || String(error),
+          details: error?.details || null,
+        };
+      } finally {
+        if (isolation) {
+          try {
+            await isolation.cleanup();
+          } catch (error) {
+            result = {
+              ...result,
+              ok: false,
+              code: 'candidate_acceptance_cleanup_failed',
+              fenceFailure: true,
+              out: [
+                result.out,
+                `candidate acceptance cleanup failed: ${error?.message || String(error)}`,
+              ].filter(Boolean).join('\n'),
+            };
+          }
+        }
+      }
+      return result;
+    }
+    : null;
   // summary/blocked 是自由文本:扁平化为单行(不拒绝),避免把多行内容注入 LOG/TASKS;
   // model/next.*/negative_results 是结构字段:换行/控制字符可伪造协议行,一律拒收。
   const summary = typeof args.summary === 'string' ? flattenText(args.summary) : '';
@@ -1725,10 +1933,22 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
   }
 
   // 2.5 验收执行门(H1):完成声明必须有可执行的绿灯背书;不绿 → 不改任何文件、不提交
-  const acc = await acceptanceGate(root, doneTask || null, cfg, gateExecutionRoot);
+  const acceptanceOptions = candidateAcceptanceRunner
+    ? { commandRunner: candidateAcceptanceRunner }
+    : {};
+  const acc = await acceptanceGate(
+    root,
+    doneTask || null,
+    cfg,
+    gateExecutionRoot,
+    acceptanceOptions,
+  );
   // done_tasks[]:每个额外任务也要各自通过它自己的「验收:」行——不能借主任务的测试蒙混。
   for (const t of extraTasks) {
-    const extraAcc = await acceptanceGate(root, t, cfg, gateExecutionRoot, { runProjectTest: false });
+    const extraAcc = await acceptanceGate(root, t, cfg, gateExecutionRoot, {
+      ...acceptanceOptions,
+      runProjectTest: false,
+    });
     if (extraAcc.fails.length) {
       out.push('## 验收执行门:未通过 — 未提交', '',
         `完成声明 \`${t}\` 缺少可执行验收的绿灯背书。按出场协议:**未更新任何文件,未提交**。`, '',
@@ -1736,7 +1956,15 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
       for (const f of extraAcc.fails) out.push(`- ${f.split('\n').join('\n  ')}`);
       out.push('', '修复:处理上述失败明细后,重跑 relay_session_end。');
       await writeFailureMark(root, 'ACCEPTANCE', { task: t, scope: 'acceptance' });
-      return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+      return {
+        content: [{ type: 'text', text: out.join('\n') }],
+        isError: true,
+        details: {
+          collabFinalizeErrorCode: (
+            extraAcc.fails.join('\n').match(/\[relay-code:([a-z0-9_]+)\]/) || []
+          )[1] || null,
+        },
+      };
     }
     acc.fails.push(...extraAcc.fails);
     acc.lines.push(...extraAcc.lines.map((l) => `[${t}] ${l}`));
@@ -1756,9 +1984,23 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
       out.push('', '⚠ 与上次失败签名相同(ACCEPTANCE):第一次是修复无效,不要再用同一前提——先重述失败根因或升级人类。');
     }
     await writeFailureMark(root, 'ACCEPTANCE', { task: doneTask || null, scope: 'acceptance' });
-    return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+    return {
+      content: [{ type: 'text', text: out.join('\n') }],
+      isError: true,
+      details: {
+        collabFinalizeErrorCode: (
+          acc.fails.join('\n').match(/\[relay-code:([a-z0-9_]+)\]/) || []
+        )[1] || null,
+      },
+    };
   }
-  const redLights = await redLightCheck(root, next, cfg, gateExecutionRoot);
+  const redLights = await redLightCheck(
+    root,
+    next,
+    cfg,
+    gateExecutionRoot,
+    acceptanceOptions,
+  );
   if (collabFinalizeActive && typeof collabFinalize.onAcceptance === 'function') {
     try {
       await collabFinalize.onAcceptance({
