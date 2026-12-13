@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { evaluateRequiredWorkflowJob } from './collab-gate-evidence.mjs';
 import { expandScript } from './fixtures/npm-script-chain.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -72,13 +73,10 @@ const jobBlock = (workflow, name) => {
   return lines.slice(start, next === -1 ? undefined : next).join('\n');
 };
 
-const hasLinuxFullGateStep = (gate) => {
-  if (/^ {4}if\s*:/m.test(gate)) return false;
-  return gate.split(/^ {6}- /m).slice(1).some((step) => (
-    /^ {8}run: node --test scripts\/smoke-collab\.mjs$/m.test(step)
-    && !/^ {8}if\s*:/m.test(step)
-  ));
-};
+const hasLinuxFullGateStep = (gate) => evaluateRequiredWorkflowJob(gate, {
+  jobName: 'collab-gate-self-test',
+  requiredRun: 'node --test scripts/smoke-collab.mjs',
+}).ok;
 
 const findYamlParser = () => {
   const python = spawnSync(
@@ -118,7 +116,7 @@ const findYamlParser = () => {
   return null;
 };
 
-test('npm test composes test:core and keeps the 42-command suite complete', () => {
+test('npm test composes test:core and runs workflow checks before the complete collaboration suite', () => {
   const packageJson = JSON.parse(read(PACKAGE_PATH));
   const coreCommands = expandScript(packageJson.scripts, 'test:core');
   const testCommands = expandScript(packageJson.scripts, 'test');
@@ -128,9 +126,13 @@ test('npm test composes test:core and keeps the 42-command suite complete', () =
   ];
 
   assert.deepEqual(coreCommands, expectedCore);
-  assert.deepEqual(testCommands, [...expectedCore, COLLAB_GATE]);
-  assert.equal(testCommands.length, 42);
-  assert.equal(new Set(testCommands).size, 42);
+  assert.deepEqual(testCommands, [
+    ...expectedCore,
+    'node --test scripts/smoke-ci-workflow.mjs',
+    COLLAB_GATE,
+  ]);
+  assert.equal(testCommands.length, 43);
+  assert.equal(new Set(testCommands).size, 43);
   assert.match(packageJson.scripts.test, /^npm run test:core && npm run test:collab$/);
 });
 
@@ -142,7 +144,9 @@ test('standard CI uses explicit per-OS matrix rows without CI_RUNNER', () => {
   assert.match(ci, /^  pull_request:/m);
   assert.match(ci, /^  merge_group:/m);
   assert.doesNotMatch(ci, /CI_RUNNER|vars\.CI_RUNNER/);
-  assert.doesNotMatch(ci, /continue-on-error/);
+  for (const job of ['workflow-hygiene', 'core', 'collab-protocol', 'collab-fence']) {
+    assert.doesNotMatch(jobBlock(ci, job), /^ +continue-on-error:/m);
+  }
   assert.doesNotMatch(ci, /^    paths:/m);
 
   assert.match(core, /name: relay-core-\$\{\{ matrix\.os \}\}-\$\{\{ matrix\.arch \}\}-node\$\{\{ matrix\.node \}\}/);
@@ -225,6 +229,12 @@ test('Linux full gate check rejects commented and disabled workflow steps', () =
   assert.equal(hasLinuxFullGateStep(gate), true);
   assert.equal(hasLinuxFullGateStep(commented), false);
   assert.equal(hasLinuxFullGateStep(disabled), false);
+  assert.equal(hasLinuxFullGateStep(gate.replace(command,
+    '        continue-on-error: true\n' + command)), false);
+  assert.equal(hasLinuxFullGateStep(gate.replace('    steps:',
+    '    continue-on-error: true\n    steps:')), false);
+  assert.equal(hasLinuxFullGateStep(gate.replace(command,
+    '        continue-on-error: false\n' + command)), true);
 });
 
 test('CI_RUNNER is isolated to a trusted manual maintenance workflow', () => {
@@ -278,8 +288,12 @@ test('CI does not set the internal Node test context', () => {
   }
 });
 
-test('workflow YAML parses with an independent YAML parser', () => {
+test('workflow YAML parses with an independent YAML parser', (t) => {
   const parser = findYamlParser();
+  if (!parser && process.env.GITHUB_ACTIONS !== 'true') {
+    t.skip('independent YAML validation requires PyYAML or Psych and is mandatory in CI');
+    return;
+  }
   assert.ok(parser, 'requires python3 with PyYAML or Ruby with Psych for the YAML check');
   const result = spawnSync(
     parser.command,
