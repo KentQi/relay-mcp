@@ -40,6 +40,7 @@ const REQUIRE_NATIVE = process.env.RELAY_WINDOWS_FEASIBILITY_REQUIRE_NATIVE === 
 const NATIVE_REQUIREMENT = `native Windows x64 required; current platform=${process.platform}/${process.arch}`;
 const PREFIX_CASE = 'windows_core_feasibility_platform_independent_prefix';
 const CLEAN_CHECKOUT_CASE = 'native_core_from_clean_checkout';
+const IPC_CASE = 'local_ipc_round_trip_is_bounded_on_every_platform';
 const WINDOWS_CASE = 'windows_native_core_claim_exit_cleanup_rescue';
 const REPORT_TAG = 'WINDOWS_CORE_FEASIBILITY';
 
@@ -210,6 +211,8 @@ const openMcp = (root, env, actions, signal) => {
       }
     }
     actions.push(action);
+    // Printed when submitted so a cancelled case still shows its last request.
+    console.log(`${REPORT_TAG}_CALL ${JSON.stringify(action)}`);
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
   };
   const request = async (method, params = {}, timeoutMs = 60_000) => {
@@ -336,6 +339,12 @@ const recordFailure = (report, error, cleanup = false) => {
 const setStage = (report, name, layer) => {
   report.stage = name;
   report.layer = layer;
+  // Printed immediately: a cancelled (timed-out) case never prints its report.
+  console.log(`${REPORT_TAG}_STAGE ${JSON.stringify({
+    case: report.case,
+    stage: name,
+    elapsedMs: Date.now() - Date.parse(report.startedAt),
+  })}`);
 };
 
 const writeLegacyRescueState = ({ controlRoot, rescueDirectory, id, agentId }) => {
@@ -676,6 +685,87 @@ test(CLEAN_CHECKOUT_CASE, { timeout: 240_000 }, async (t) => {
   }
 });
 
+// One bounded local IPC round trip. The deadline and forced teardown keep a
+// stalled peer from holding the listener, the fixture root, or the report open.
+const localIpcRoundTrip = (address, timeoutMs = 15_000) => {
+  const accepted = new Set();
+  const server = net.createServer((socket) => {
+    accepted.add(socket);
+    socket.on('close', () => accepted.delete(socket));
+    socket.on('error', () => {});
+    // Answer, then close this end: the caller never half-closes its request,
+    // and Windows named pipes do not promise Unix half-close behaviour.
+    socket.once('data', () => socket.end('local-pipe\r\n', () => socket.destroy()));
+  });
+  server.on('error', () => {});
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`local IPC round trip timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    );
+  });
+  const exchange = async () => {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(address, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    const response = await new Promise((resolve, reject) => {
+      const socket = net.createConnection(address);
+      let response = '';
+      socket.setEncoding('utf8');
+      socket.on('connect', () => socket.write('ping\r\n'));
+      socket.on('data', (chunk) => { response += chunk; });
+      socket.on('error', reject);
+      socket.on('close', () => resolve(response));
+    });
+    // The listener is released only after every accepted peer closed its own
+    // end, so a half-open peer is reported instead of being hidden by cleanup.
+    await new Promise((resolve) => server.close(resolve));
+    return response;
+  };
+  return (async () => {
+    const pending = exchange();
+    // The loser of the race can still settle after the deadline rejected.
+    pending.catch(() => {});
+    try {
+      return await Promise.race([pending, deadline]);
+    } finally {
+      clearTimeout(timer);
+      for (const socket of accepted) socket.destroy();
+      if (server.listening) await new Promise((resolve) => server.close(() => resolve()));
+    }
+  })();
+};
+
+test(IPC_CASE, { timeout: 60_000 }, async (t) => {
+  const report = baseReport(IPC_CASE);
+  let root;
+  let failure;
+  try {
+    setStage(report, 'local-ipc-round-trip', 'os');
+    root = tempRoot('local ipc');
+    const address = WINDOWS
+      ? `\\\\.\\pipe\\relay-feasibility-${process.pid}-${Date.now()}`
+      : path.join(root, 'ipc.sock');
+    const startedAt = Date.now();
+    const response = await localIpcRoundTrip(address);
+    assert.equal(response, 'local-pipe\r\n');
+    report.windowsProbes.localIpc = {
+      addressKind: WINDOWS ? 'named-pipe' : 'unix-socket',
+      roundTripMs: Date.now() - startedAt,
+    };
+  } catch (error) {
+    failure = error;
+    recordFailure(report, error);
+  } finally {
+    await finishFixture(t, report, { root }, failure, 'local-ipc-round-trip-passed');
+  }
+});
+
 test(WINDOWS_CASE, {
   skip: NATIVE_TARGET || REQUIRE_NATIVE ? false : NATIVE_REQUIREMENT,
   timeout: 360_000,
@@ -696,25 +786,10 @@ test(WINDOWS_CASE, {
     setStage(report, 'runtime-prerequisites', 'core');
     assertRuntime(report, env);
     setStage(report, 'windows-private-ipc', 'os');
+    const systemRoot = env.SystemRoot;
+    assert.match(systemRoot || '', /^[A-Za-z]:\\/, 'SystemRoot must be a drive-absolute path');
     const pipeAddress = `\\\\.\\pipe\\relay-feasibility-${process.pid}-${Date.now()}`;
-    const pipeServer = net.createServer((socket) => socket.end('local-pipe\r\n'));
-    await new Promise((resolve, reject) => {
-      pipeServer.once('error', reject);
-      pipeServer.listen(pipeAddress, () => {
-        pipeServer.off('error', reject);
-        resolve();
-      });
-    });
-    const pipeResponse = await new Promise((resolve, reject) => {
-      const socket = net.createConnection(pipeAddress);
-      let response = '';
-      socket.setEncoding('utf8');
-      socket.on('connect', () => socket.write('ping\r\n'));
-      socket.on('data', (chunk) => { response += chunk; });
-      socket.on('error', reject);
-      socket.on('close', () => resolve(response));
-    });
-    await new Promise((resolve) => pipeServer.close(() => resolve()));
+    const pipeResponse = await localIpcRoundTrip(pipeAddress);
     assert.equal(pipeResponse.trim(), 'local-pipe');
 
     const sidOutput = execFileSync(
@@ -954,8 +1029,6 @@ test(WINDOWS_CASE, {
     report.windowsProbes.junction = { created: true, realpathResolved: true };
 
     setStage(report, 'windows-cmd-launcher', 'os');
-    const systemRoot = env.SystemRoot;
-    assert.match(systemRoot || '', /^[A-Za-z]:\\/, 'SystemRoot must be a drive-absolute path');
     const expectedCmd = path.join(realpathSync.native(systemRoot), 'System32', 'cmd.exe');
     const interpreter = realpathSync.native(expectedCmd);
     assert.equal(interpreter.toLowerCase(), expectedCmd.toLowerCase());
