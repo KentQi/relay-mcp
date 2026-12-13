@@ -112,6 +112,26 @@ const participantOf = (run, participantId) =>
   || run.constraints?.participants?.find((item) => item.participantId === participantId)
   || null;
 
+const cleanupParticipantSourcesOf = (run, participantId) => {
+  const sources = [];
+  const sourceLists = [
+    ['run.participants', run.participants],
+    ['run.constraints.participants', run.constraints?.participants],
+    [
+      'run.managedInitiator.participant',
+      run.managedInitiator?.participant ? [run.managedInitiator.participant] : [],
+    ],
+  ];
+  for (const [source, participants] of sourceLists) {
+    for (const participant of Array.isArray(participants) ? participants : []) {
+      if (participant?.participantId === participantId) {
+        sources.push({ source, participant });
+      }
+    }
+  }
+  return sources;
+};
+
 const nodeOf = (run, nodeId) =>
   (run.managedInitiator?.node?.nodeId === nodeId ? run.managedInitiator.node : null)
   || (run.nodes || []).find((item) => item.nodeId === nodeId)
@@ -5358,13 +5378,12 @@ export class CollabScheduler {
         try {
           const currentRun = run || (await this.store.recover(runId)).state.run;
           const scheduler = ensureSchedulerState(currentRun);
-          const participant = participantOf(currentRun, record.participantId);
+          const durableParticipants = cleanupParticipantSourcesOf(
+            currentRun,
+            record.participantId,
+          );
+          const participant = durableParticipants[0]?.participant || null;
           const node = nodeOf(currentRun, record.nodeId);
-          const identityParticipant = participant || {
-            participantId: record.participantId,
-            adapterId: record.adapterId,
-            role: node?.role || null,
-          };
           const liveSession = this.runtime.liveSession(runId, record.participantId);
           if (!liveSession) {
             const turn = (currentRun.turns || []).find(
@@ -5403,11 +5422,10 @@ export class CollabScheduler {
               attemptId: record.claim?.attemptId || null,
               fence: record.claim?.fence || null,
               participantId: record.participantId,
-              participant: clone(participant || {
-                participantId: record.participantId,
-                adapterId: record.adapterId,
-                role: node?.role || null,
-              }),
+              participant: participant ? clone(participant) : null,
+              durableParticipants: clone(durableParticipants),
+              journalAdapterId: record.adapterId,
+              journalParticipantId: record.participantId,
               node: clone(node || {
                 nodeId: record.nodeId,
                 participantId: record.participantId,
@@ -5483,8 +5501,10 @@ export class CollabScheduler {
               record.session,
               {
                 adapter,
-                participant: identityParticipant,
+                participants: durableParticipants,
                 participantId: record.participantId,
+                journalAdapterId: record.adapterId,
+                journalParticipantId: record.participantId,
               },
             );
             if (!resolvedIdentity.ok) {
@@ -5738,11 +5758,26 @@ export class CollabScheduler {
       );
     }
     const currentRun = (await this.store.recover(runId)).state.run;
-    const participant = participantOf(currentRun, claimed.record.participantId) || {
-      participantId: claimed.record.participantId,
-      adapterId: claimed.record.adapterId,
-    };
-    const adapter = this.#adapter(participant);
+    const participantSources = cleanupParticipantSourcesOf(
+      currentRun,
+      claimed.record.participantId,
+    );
+    const participantAdapterIds = [
+      ...new Set(
+        participantSources
+          .map(({ participant }) => participant.adapterId)
+          .filter((adapterId) => typeof adapterId === 'string' && adapterId),
+      ),
+    ];
+    const adapterIdHint = participantAdapterIds.length === 1
+      ? participantAdapterIds[0]
+      : claimed.record.adapterId;
+    const adapter = adapterIdHint
+      ? this.#adapter({
+          participantId: claimed.record.participantId,
+          adapterId: adapterIdHint,
+        })
+      : null;
     const record = claimed.record;
     const cleanup = await this.#performAbandonedCleanup(
       runId,

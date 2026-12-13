@@ -5772,6 +5772,7 @@ test('legacy_cleanup_adapter_identity_uses_durable_participant_and_adapter_objec
         (item) => item.cleanupId === record.cleanupId,
       );
       current.session.adapterId = null;
+      state.run.participants = [];
       return { state };
     });
     let resumeCalls = 0;
@@ -5806,6 +5807,102 @@ test('legacy_cleanup_adapter_identity_uses_durable_participant_and_adapter_objec
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+for (const scenario of [{
+  name: 'participants_missing',
+  mutate(state, record) {
+    state.run.participants = [];
+    state.run.constraints.participants = [];
+    return record;
+  },
+}, {
+  name: 'participant_lists_conflict',
+  mutate(state, record) {
+    const constrained = state.run.constraints.participants.find(
+      (item) => item.participantId === 'a',
+    );
+    constrained.adapterId = 'conflicting-adapter';
+    return record;
+  },
+}, {
+  name: 'top_level_adapter_conflict',
+  mutate(state, record) {
+    const current = state.run.scheduler.abandonedDispatches.find(
+      (item) => item.cleanupId === record.cleanupId,
+    );
+    current.adapterId = 'conflicting-adapter';
+    return current;
+  },
+}]) {
+  for (const mode of ['live', 'rehydrate']) {
+    test(`cleanup_${mode}_rejects_${scenario.name}_durable_identity`, async () => {
+      const created = await createRetryableCleanupFixture({
+        runId: `run-cleanup-${mode}-${scenario.name}`,
+        adapterId: 'cleanup-a',
+        session: {
+          handle: `${mode}-${scenario.name}-session-a`,
+          officialRef: `thread-${mode}-${scenario.name}-a`,
+          adapterId: 'cleanup-a',
+          participantId: 'a',
+          cwd: null,
+        },
+      });
+      const { fixture, record, seedAdapter } = created;
+      try {
+        let mutatedRecord = null;
+        await fixture.store.transact(fixture.runId, {}, (state) => {
+          mutatedRecord = scenario.mutate(state, record);
+          return { state };
+        });
+
+        let resumeCalls = 0;
+        let closeCalls = 0;
+        let scheduler = fixture.scheduler;
+        if (mode === 'live') {
+          seedAdapter.resumeSession = async (session) => {
+            resumeCalls += 1;
+            return session;
+          };
+          seedAdapter.closeSession = async () => {
+            closeCalls += 1;
+            return { ok: true, status: 'closed' };
+          };
+        } else {
+          const restartedAdapter = createSyntheticAdapter({ adapterId: 'cleanup-a' });
+          restartedAdapter.resumeSession = async (session) => {
+            resumeCalls += 1;
+            return session;
+          };
+          restartedAdapter.closeSession = async () => {
+            closeCalls += 1;
+            return { ok: true, status: 'closed' };
+          };
+          const { CollabScheduler } = await load(SCHEDULER_MODULE);
+          scheduler = new CollabScheduler({
+            store: fixture.store,
+            adapters: { a: restartedAdapter },
+            cleanupTimeoutMs: 500,
+          });
+        }
+
+        const retried = await scheduler.retryAbandonedDispatch(
+          fixture.runId,
+          mutatedRecord.cleanupId,
+        );
+        assert.equal(
+          retried.cleanup.status,
+          'recovery_required',
+          JSON.stringify(retried),
+        );
+        assert.equal(retried.cleanup.session.code, 'session_recovery_required');
+        assert.equal(resumeCalls, 0);
+        assert.equal(closeCalls, 0);
+      } finally {
+        await rm(fixture.root, { recursive: true, force: true });
+      }
+    });
+  }
+}
 
 test('timed_out_cleanup_resume_cannot_restore_live_map_and_closes_late_session', async () => {
   const openStarted = deferred();

@@ -817,8 +817,10 @@ export class CollabRuntime {
 
   resolveCleanupSessionIdentity(cleanupRef, {
     adapter = null,
-    participant = null,
+    participants = [],
     participantId = null,
+    journalAdapterId = null,
+    journalParticipantId = null,
   } = {}) {
     const actualAdapterIdCandidates = [
       ['adapter', adapter?.adapterId],
@@ -832,26 +834,61 @@ export class CollabRuntime {
         },
       );
     }
-    const participantAdapterId = nonEmptyString(participant?.adapterId)
-      ? participant.adapterId
-      : null;
-    if (!participantAdapterId) {
+    const durableParticipants = (Array.isArray(participants) ? participants : [])
+      .map((entry) => ({
+        source: entry?.source || 'participant',
+        participant: entry?.participant || entry,
+      }))
+      .filter((entry) => entry.participant && typeof entry.participant === 'object');
+    if (durableParticipants.length === 0) {
       return sessionRecoveryRequired(
-        'the durable cleanup participant has no adapter binding',
+        'the durable cleanup participant record is missing',
         {
-          causeCode: 'cleanup_participant_adapter_binding_missing',
+          causeCode: 'cleanup_durable_participant_missing',
         },
       );
     }
+    const durableAdapterIdCandidates = [];
+    const durableParticipantIdCandidates = [];
+    for (const entry of durableParticipants) {
+      const durableParticipantId = nonEmptyString(entry.participant.participantId)
+        ? entry.participant.participantId
+        : null;
+      const durableAdapterId = nonEmptyString(entry.participant.adapterId)
+        ? entry.participant.adapterId
+        : null;
+      if (!durableParticipantId) {
+        return sessionRecoveryRequired(
+          'a durable cleanup participant has no participant identity',
+          {
+            causeCode: 'cleanup_participant_identity_missing',
+            source: entry.source,
+          },
+        );
+      }
+      if (!durableAdapterId) {
+        return sessionRecoveryRequired(
+          'a durable cleanup participant has no adapter binding',
+          {
+            causeCode: 'cleanup_participant_adapter_binding_missing',
+            source: entry.source,
+          },
+        );
+      }
+      durableParticipantIdCandidates.push([entry.source, durableParticipantId]);
+      durableAdapterIdCandidates.push([entry.source, durableAdapterId]);
+    }
     const adapterCandidates = [
-      ['journal', cleanupRef?.adapterId],
-      ['participant', participantAdapterId],
+      ['journalRecord', journalAdapterId],
+      ['journalSession', cleanupRef?.adapterId],
+      ...durableAdapterIdCandidates,
       ...actualAdapterIdCandidates,
     ].filter(([, value]) => nonEmptyString(value));
     const participantCandidates = [
-      ['journal', cleanupRef?.participantId],
+      ['journalRecord', journalParticipantId],
+      ['journalSession', cleanupRef?.participantId],
       ['context', participantId],
-      ['participant', participant?.participantId],
+      ...durableParticipantIdCandidates,
     ].filter(([, value]) => nonEmptyString(value));
     const uniqueAdapterIds = [...new Set(adapterCandidates.map(([, value]) => value))];
     const uniqueParticipantIds = [
@@ -955,8 +992,10 @@ export class CollabRuntime {
     }
     const resolvedIdentity = this.resolveCleanupSessionIdentity(cleanupRef, {
       adapter,
-      participant: context.participant || null,
+      participants: context.durableParticipants || [],
       participantId: context.participantId || null,
+      journalAdapterId: context.journalAdapterId || null,
+      journalParticipantId: context.journalParticipantId || null,
     });
     if (!resolvedIdentity.ok) return resolvedIdentity;
     if (typeof adapter?.resumeSession !== 'function') {
