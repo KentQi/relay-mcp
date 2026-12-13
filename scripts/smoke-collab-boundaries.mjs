@@ -279,7 +279,119 @@ test('git_fixture_pins_path_quoting_and_line_ending_behavior', async () => {
   await assertExplicitGitConfigScopesPreserved();
   await assertSyntheticSigningRuntimePreserved();
   await assertOptionsEnvironmentCannotExecuteRequiredFilters();
+  await assertCallerHooksPathCannotOverrideSafety();
+  await assertCallerGlobalOptionsPreserveFilterDiscovery();
 });
+
+const assertCallerHooksPathCannotOverrideSafety = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const repo = createRepository();
+    try {
+      const hooksPath = path.join(home, 'synthetic-caller-hooks');
+      const marker = path.join(home, 'synthetic-post-checkout-ran.txt');
+      const hook = path.join(hooksPath, 'post-checkout');
+      mkdirSync(hooksPath, { recursive: true });
+      writeFileSync(hook, [
+        '#!/usr/bin/env node',
+        "import { writeFileSync } from 'node:fs';",
+        `writeFileSync(${JSON.stringify(marker)}, 'post-checkout executed\\n');`,
+        '',
+      ].join('\n'));
+      chmodSync(hook, 0o755);
+
+      const checkedOut = await trustedGitRun(
+        repo.root,
+        '-c',
+        `core.hooksPath=${hooksPath}`,
+        'checkout',
+        '-b',
+        'caller-hooks-attempt',
+      );
+
+      assert.equal(checkedOut.ok, true, checkedOut.stderr);
+      assert.equal(existsSync(marker), false, 'caller -c core.hooksPath executed a hook');
+    } finally {
+      rmSync(repo.root, { recursive: true, force: true });
+    }
+  });
+};
+
+const assertCallerGlobalOptionsPreserveFilterDiscovery = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const repo = createRepository();
+    try {
+      const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+      const filterProgram = path.join(home, 'synthetic-global-options-filter.mjs');
+      writeFileSync(filterProgram, [
+        "import { writeFileSync } from 'node:fs';",
+        "writeFileSync(process.argv[2], 'filter executed\\n');",
+        'process.stdin.pipe(process.stdout);',
+        '',
+      ].join('\n'));
+      const scenarios = [
+        {
+          name: 'no-pager',
+          globalArgs: (clean) => ['--no-pager', '-c', clean],
+        },
+        {
+          name: 'repeated-c',
+          globalArgs: (clean) => [
+            '-c', clean,
+            '-C', path.dirname(repo.root),
+            '--no-pager',
+            '-C', path.basename(repo.root),
+          ],
+        },
+        {
+          name: 'git-dir-work-tree',
+          globalArgs: (clean) => [
+            '--git-dir', path.join(repo.root, '.git'),
+            '--work-tree', repo.root,
+            '-c', clean,
+          ],
+        },
+        {
+          name: 'exec-path',
+          globalArgs: (clean) => [
+            `--exec-path=${home}`,
+            '--no-pager',
+            '-c', clean,
+          ],
+        },
+      ];
+      const failures = [];
+      for (const [index, scenario] of scenarios.entries()) {
+        const marker = path.join(home, `${scenario.name}-filter-ran.txt`);
+        const driver = `global-options-${index}`;
+        const target = `global-options-${index}.txt`;
+        const clean = `${shellQuote(process.execPath)} ${shellQuote(filterProgram)} ${shellQuote(marker)}`;
+        const cleanConfig = `filter.${driver}.clean=${clean}`;
+        const attributesPath = path.join(repo.root, '.gitattributes');
+        writeFileSync(attributesPath, [
+          existsSync(attributesPath) ? readFileSync(attributesPath, 'utf8') : '',
+          `${target} filter=${driver}`,
+          '',
+        ].join('\n'));
+        writeFileSync(path.join(repo.root, target), 'must bypass the filter\n');
+
+        const added = await trustedGitRun(
+          repo.root,
+          ...scenario.globalArgs(cleanConfig),
+          '-c',
+          `filter.${driver}.required=true`,
+          'add',
+          '--',
+          target,
+        );
+        if (!added.ok) failures.push(`${scenario.name}: ${added.stderr}`);
+        if (existsSync(marker)) failures.push(`${scenario.name}: required filter executed`);
+      }
+      assert.deepEqual(failures, []);
+    } finally {
+      rmSync(repo.root, { recursive: true, force: true });
+    }
+  });
+};
 
 const assertGlobalGitConfigInheritance = async () => {
   await withIsolatedGitHome(async (home) => {
@@ -4455,9 +4567,13 @@ const assertTrustedGitEnvironment = async () => {
     const internal = trustedGitEnvironment({
       GIT_INDEX_FILE: indexPath,
       GIT_OBJECT_DIRECTORY: objectDirectory,
+      GIT_OPTIONAL_LOCKS: '1',
+      GIT_NO_REPLACE_OBJECTS: '0',
     });
     assert.equal(internal.GIT_INDEX_FILE, indexPath);
     assert.equal(internal.GIT_OBJECT_DIRECTORY, objectDirectory);
+    assert.equal(internal.GIT_OPTIONAL_LOCKS, '0');
+    assert.equal(internal.GIT_NO_REPLACE_OBJECTS, '1');
 
     const rightAfter = await trustedGitRun(right.root, 'status', '--porcelain');
     assert.equal(rightAfter.ok, true, rightAfter.stderr);

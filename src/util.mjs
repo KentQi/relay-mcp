@@ -190,8 +190,6 @@ const TRUSTED_GIT_OVERRIDE_ENV_KEYS = new Set([
   'GIT_INDEX_FILE',
   'GIT_OBJECT_DIRECTORY',
   'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_OPTIONAL_LOCKS',
-  'GIT_NO_REPLACE_OBJECTS',
 ].map((key) => key.toUpperCase()));
 
 const trustedProcessEnvironment = () => Object.fromEntries(
@@ -204,13 +202,13 @@ const trustedGitOverrideEnvironment = (extra) => Object.fromEntries(
 
 export const trustedGitEnvironment = (
   extra = {},
-  { literalLast = false } = {},
+  _options = {},
 ) => {
   const overrides = trustedGitOverrideEnvironment(extra);
   return {
     ...trustedProcessEnvironment(),
-    ...(literalLast ? overrides : LITERAL_GIT_ENV),
-    ...(literalLast ? LITERAL_GIT_ENV : overrides),
+    ...overrides,
+    ...LITERAL_GIT_ENV,
   };
 };
 
@@ -250,20 +248,12 @@ export const disabledFilterArgs = async (
   root,
   {
     env = trustedGitEnvironment(),
-    configArgs = [],
+    globalArgs = [],
   } = {},
 ) => {
-  const queryConfigArgs = [];
-  for (let index = 0; index + 1 < configArgs.length; index += 2) {
-    if (configArgs[index] !== '-c') continue;
-    const key = String(configArgs[index + 1]).split('=', 1)[0];
-    if (/^(?:filter|include|includeif)\./i.test(key)) {
-      queryConfigArgs.push('-c', configArgs[index + 1]);
-    }
-  }
   const configured = await rawGitRun(
     root,
-    ...queryConfigArgs,
+    ...globalArgs,
     'config',
     '--includes',
     '--name-only',
@@ -297,15 +287,16 @@ export const trustedGitArgs = async (
   {
     discoverFilters = true,
     env = trustedGitEnvironment(),
-    configArgs = [],
+    globalArgs = [],
+    gitHooksPath = NO_HOOKS_PATH,
   } = {},
 ) => [
-  '-c', `core.hooksPath=${NO_HOOKS_PATH}`,
+  '-c', `core.hooksPath=${gitHooksPath}`,
   '-c', 'core.fsmonitor=false',
   '-c', 'core.untrackedCache=false',
   '-c', `core.attributesFile=${NULL_CONFIG_PATH}`,
   '-c', 'submodule.recurse=false',
-  ...(discoverFilters ? await disabledFilterArgs(root, { env, configArgs }) : []),
+  ...(discoverFilters ? await disabledFilterArgs(root, { env, globalArgs }) : []),
 ];
 
 const FILTER_FREE_GIT_COMMANDS = new Set([
@@ -328,41 +319,128 @@ const FILTER_FREE_GIT_COMMANDS = new Set([
 ]);
 
 const GLOBAL_GIT_FLAGS_WITHOUT_VALUE = new Set([
+  '-p',
+  '-P',
   '--bare',
+  '--glob-pathspecs',
+  '--icase-pathspecs',
   '--literal-pathspecs',
+  '--no-advice',
+  '--no-lazy-fetch',
+  '--no-optional-locks',
   '--no-pager',
   '--no-replace-objects',
+  '--noglob-pathspecs',
+  '--paginate',
 ]);
 
+const GLOBAL_GIT_OPTIONS_WITH_VALUE = new Set([
+  '-C',
+  '--attr-source',
+  '--config-env',
+  '--git-dir',
+  '--namespace',
+  '--shallow-file',
+  '--super-prefix',
+  '--work-tree',
+]);
+
+const GLOBAL_GIT_TERMINAL_FLAGS = new Set([
+  '-h',
+  '-v',
+  '--exec-path',
+  '--help',
+  '--html-path',
+  '--info-path',
+  '--man-path',
+  '--version',
+]);
+
+const requireGitOptionValue = (args, index, option) => {
+  if (index + 1 >= args.length) {
+    throw new Error(`Git global option ${option} requires a value`);
+  }
+  return String(args[index + 1]);
+};
+
 const parseGitInvocation = (args) => {
-  const configArgs = [];
+  const globalArgs = [];
   let index = 0;
-  while (index < args.length) {
-    if (args[index] === '-c' && index + 1 < args.length) {
-      configArgs.push('-c', args[index + 1]);
-      index += 2;
-      continue;
+  try {
+    while (index < args.length) {
+      const token = String(args[index]);
+      if (GLOBAL_GIT_TERMINAL_FLAGS.has(token) || token.startsWith('--list-cmds=')) {
+        const commandArgs = args.slice(index);
+        return {
+          ok: true,
+          globalArgs,
+          commandArgs,
+          command: token,
+          commandTail: commandArgs,
+        };
+      }
+      if (token === '-c' || token === '-C') {
+        const value = requireGitOptionValue(args, index, token);
+        globalArgs.push(token, value);
+        index += 2;
+        continue;
+      }
+      if (token.startsWith('-c') && token.length > 2) {
+        const value = token.slice(2);
+        globalArgs.push('-c', value);
+        index += 1;
+        continue;
+      }
+      if (token.startsWith('-C') && token.length > 2) {
+        globalArgs.push('-C', token.slice(2));
+        index += 1;
+        continue;
+      }
+      if (token.startsWith('--')) {
+        const equals = token.indexOf('=');
+        const option = equals < 0 ? token : token.slice(0, equals);
+        if (option === '--exec-path' && equals >= 0) {
+          globalArgs.push(token);
+          index += 1;
+          continue;
+        }
+        if (GLOBAL_GIT_OPTIONS_WITH_VALUE.has(option)) {
+          const value = equals < 0
+            ? requireGitOptionValue(args, index, option)
+            : token.slice(equals + 1);
+          if (equals < 0) {
+            globalArgs.push(option, value);
+            index += 2;
+          } else {
+            globalArgs.push(token);
+            index += 1;
+          }
+          continue;
+        }
+      }
+      if (GLOBAL_GIT_FLAGS_WITHOUT_VALUE.has(token)) {
+        globalArgs.push(token);
+        index += 1;
+        continue;
+      }
+      if (token.startsWith('-')) {
+        throw new Error(`Unsupported Git global option: ${token}`);
+      }
+      break;
     }
-    if (args[index].startsWith('-c') && args[index].length > 2) {
-      configArgs.push('-c', args[index].slice(2));
-      index += 1;
-      continue;
-    }
-    break;
+  } catch (error) {
+    return {
+      ok: false,
+      error,
+    };
   }
   const commandArgs = args.slice(index);
-  let commandIndex = 0;
-  while (
-    commandIndex < commandArgs.length
-    && GLOBAL_GIT_FLAGS_WITHOUT_VALUE.has(commandArgs[commandIndex])
-  ) {
-    commandIndex += 1;
-  }
   return {
-    configArgs,
+    ok: true,
+    globalArgs,
     commandArgs,
-    command: commandArgs[commandIndex],
-    commandTail: commandArgs.slice(commandIndex),
+    command: commandArgs[0],
+    commandTail: commandArgs,
   };
 };
 
@@ -378,6 +456,13 @@ export const gitRun = async (root, ...input) => {
   const args = [...input];
   const options = args.at(-1)?.__gitOpts === true ? args.pop() : {};
   const invocation = parseGitInvocation(args);
+  if (!invocation.ok) {
+    return {
+      ok: false,
+      stdout: '',
+      stderr: invocation.error?.message || 'Git global options are invalid',
+    };
+  }
   const environment = trustedGitEnvironment(options.env || {}, { literalLast: true });
   let safetyArgs;
   let filterArgs;
@@ -385,13 +470,13 @@ export const gitRun = async (root, ...input) => {
     safetyArgs = await trustedGitArgs(root, {
       discoverFilters: false,
       env: environment,
-      configArgs: invocation.configArgs,
+      gitHooksPath: options.gitHooksPath ?? NO_HOOKS_PATH,
     });
     filterArgs = (
       !['init', 'clone', '--version', '--help'].includes(invocation.command)
       && commandMayRunFilters(invocation.command, invocation.commandTail)
     )
-      ? await disabledFilterArgs(root, { env: environment, configArgs: invocation.configArgs })
+      ? await disabledFilterArgs(root, { env: environment, globalArgs: invocation.globalArgs })
       : [];
   } catch (error) {
     return {
@@ -411,8 +496,8 @@ export const gitRun = async (root, ...input) => {
   }
   const result = await rawGitRun(
     root,
+    ...invocation.globalArgs,
     ...safetyArgs,
-    ...invocation.configArgs,
     ...filterArgs,
     ...commandArgs,
     {
