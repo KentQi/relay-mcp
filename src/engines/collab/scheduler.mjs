@@ -305,12 +305,6 @@ const nonEmptyString = (value) => (
   typeof value === 'string' && value.trim() !== ''
 );
 
-const provisionalCallRefFor = (turn) => [
-  'relay-call',
-  turn?.dispatchId || 'legacy-turn',
-  turn?.turnId || 'unknown-turn',
-].join(':');
-
 const bindTurnCallRef = (run, turn, candidateCallRef = null) => {
   if (!turn) {
     return {
@@ -2914,9 +2908,7 @@ export class CollabScheduler {
         runId,
         participantId: participant.participantId,
       });
-      const candidateCallRef = observedCallRef.ok
-        ? observedCallRef.callRef
-        : provisionalCallRefFor(turn);
+      const candidateCallRef = observedCallRef.ok ? observedCallRef.callRef : null;
       const bound = await this.store.transact(runId, {}, (state) => {
         const blocked = blockedByCancellation(state);
         if (blocked) return { state, result: blocked };
@@ -3261,15 +3253,6 @@ export class CollabScheduler {
         runId,
         participantId: participant.participantId,
       });
-      if (!observed.ok && !turn.callRef) {
-        observed = {
-          ok: true,
-          status: 'provisional',
-          callRef: provisionalCallRefFor(turn),
-          turnId: turn.turnId,
-          message: observed.message,
-        };
-      }
       let boundTurn = turn;
       let cancellation;
       if (!observed.ok) {

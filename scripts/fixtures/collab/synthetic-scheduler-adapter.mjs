@@ -109,6 +109,13 @@ export const createSyntheticAdapter = ({
       active += 1;
       maxActive = Math.max(maxActive, active);
       const callRef = `call-${adapterId}-${calls}`;
+      const live = {
+        ...input.turn,
+        adapterId,
+        nodeId: input.node.nodeId,
+        callRef,
+      };
+      session.activeTurn = live;
       events.push({
         type: 'startTurn',
         callRef,
@@ -131,6 +138,7 @@ export const createSyntheticAdapter = ({
           ...result,
         };
       } finally {
+        if (session.activeTurn === live) session.activeTurn = null;
         active -= 1;
       }
     },
