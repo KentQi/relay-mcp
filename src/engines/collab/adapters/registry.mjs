@@ -685,25 +685,29 @@ const unsupported = (adapterId, operation, message = 'operation is not supported
 const permissionDigest = (request) =>
   collabConstraintsDigest(request?.data?.action ?? request?.data ?? request);
 
-const AUTH_CAPABILITY_CODES = new Set([
-  'authentication_error',
-  'auth.login_required',
-  'auth.token_missing',
-  'auth.token_unauthorized',
-  'invalid_api_key',
-  'login_required',
-  'not_logged_in',
-]);
-
-const MODEL_CONFIGURATION_CAPABILITY_CODES = new Set([
-  'auth.model_not_resolved',
-  'auth.provisioning_required',
-  'model_configuration_unavailable',
-  'model_not_configured',
-  'model_not_found',
-  'no_default_model',
-  'no_provider_configured',
-  'provider_not_configured',
+const CAPABILITY_FAILURE_CODES = new Map([
+  ['authentication_error', 'authentication'],
+  ['authentication_failed', 'authentication'],
+  ['oauth_org_not_allowed', 'authentication'],
+  ['cloud_credential_error', 'authentication'],
+  ['account_on_hold', 'authentication'],
+  ['verification_required', 'authentication'],
+  ['auth_failed', 'authentication'],
+  ['auth.login_required', 'authentication'],
+  ['auth.token_missing', 'authentication'],
+  ['auth.token_unauthorized', 'authentication'],
+  ['invalid_api_key', 'authentication'],
+  ['login_required', 'authentication'],
+  ['not_logged_in', 'authentication'],
+  ['auth.model_not_resolved', 'model_configuration'],
+  ['auth.provisioning_required', 'model_configuration'],
+  ['model_configuration_unavailable', 'model_configuration'],
+  ['model_not_configured', 'model_configuration'],
+  ['model_not_current', 'model_configuration'],
+  ['model_not_found', 'model_configuration'],
+  ['no_default_model', 'model_configuration'],
+  ['no_provider_configured', 'model_configuration'],
+  ['provider_not_configured', 'model_configuration'],
 ]);
 
 const machineValue = (value) =>
@@ -711,129 +715,147 @@ const machineValue = (value) =>
     ? value.trim().toLowerCase()
     : null;
 
-const firstMachineValue = (...values) => {
+const firstAllowlistedCapabilityCode = (...values) => {
   for (const value of values) {
     const normalized = machineValue(value);
-    if (normalized) return normalized;
+    const category = normalized && CAPABILITY_FAILURE_CODES.get(normalized);
+    if (category) return { category, code: normalized };
   }
   return null;
 };
 
-const terminalEventEvidence = (adapterId, raw) => {
-  const type = String(raw?.type || '').toLowerCase();
-  const subtype = String(raw?.subtype || '').toLowerCase();
-  const reason = String(raw?.reason || '').toLowerCase();
-  const resultFailure =
-    type === 'result'
-    && (raw?.is_error === true || subtype === 'error');
-  const resultSuccess =
-    type === 'result'
-    && raw?.is_error !== true
-    && subtype !== 'error';
-  const turnEndedFailure =
-    type === 'turn.ended'
-    && ['failed', 'error'].includes(reason);
-  const turnEndedSuccess =
-    type === 'turn.ended'
-    && ['completed', 'success'].includes(reason);
+const isRecord = (value) =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
 
-  if (type === 'turn.completed' || resultSuccess || turnEndedSuccess) {
-    return { terminal: true, success: true, code: null, source: type };
+const canonicalClaudeResult = (raw, expectedSessionId) => {
+  if (!isRecord(raw) || raw.type !== 'result') return null;
+  const subtype = machineValue(raw.subtype);
+  const success = subtype === 'success';
+  const failure = [
+    'error_during_execution',
+    'error_max_turns',
+    'error_max_budget_usd',
+    'error_max_structured_output_retries',
+  ].includes(subtype);
+  if (!success && !failure) return null;
+  if (
+    typeof raw.session_id !== 'string'
+    || raw.session_id.trim() === ''
+    || raw.session_id !== expectedSessionId
+  ) {
+    return null;
   }
-
-  if (adapterId === 'codex') {
-    if (type === 'turn.failed') {
-      return {
-        terminal: true,
-        success: false,
-        code: firstMachineValue(raw?.error?.code, raw?.error?.type),
-        source: 'turn.failed.error',
-      };
-    }
-    if (type === 'error') {
-      return {
-        terminal: true,
-        success: false,
-        code: firstMachineValue(raw?.error?.code, raw?.error?.type, raw?.code),
-        source: 'error',
-      };
-    }
+  if (
+    typeof raw.uuid !== 'string'
+    || raw.uuid.trim() === ''
+    || typeof raw.is_error !== 'boolean'
+    || !Number.isFinite(raw.duration_ms)
+    || !Number.isFinite(raw.duration_api_ms)
+    || !Number.isInteger(raw.num_turns)
+    || raw.num_turns < 0
+    || !(raw.stop_reason === null || typeof raw.stop_reason === 'string')
+    || !Number.isFinite(raw.total_cost_usd)
+    || !isRecord(raw.usage)
+    || !isRecord(raw.modelUsage)
+    || !Array.isArray(raw.permission_denials)
+  ) {
+    return null;
   }
-
-  if (adapterId === 'claude-code') {
-    if (type === 'error') {
-      return {
-        terminal: true,
-        success: false,
-        code: firstMachineValue(raw?.error?.type, raw?.error?.code, raw?.code),
-        source: 'error.error',
-      };
-    }
-    if (resultFailure) {
-      return {
-        terminal: true,
-        success: false,
-        code: firstMachineValue(
-          raw?.api_error_type,
-          raw?.api_error_code,
-          raw?.error?.type,
-          raw?.error?.code,
-          raw?.code,
-        ),
-        source: 'result',
-      };
-    }
+  if (success && typeof raw.result !== 'string') {
+    return null;
   }
-
-  if (adapterId === 'kimi-code') {
-    if (type === 'error') {
-      return {
-        terminal: true,
-        success: false,
-        code: firstMachineValue(raw?.code, raw?.error?.code, raw?.error?.type),
-        source: 'error',
-      };
-    }
-    if (turnEndedFailure) {
-      return {
-        terminal: true,
-        success: false,
-        code: firstMachineValue(raw?.error?.code, raw?.error?.type, raw?.code),
-        source: 'turn.ended.error',
-      };
-    }
+  if (failure && (raw.is_error !== true || !Array.isArray(raw.errors))) {
+    return null;
   }
-
-  return null;
+  if (
+    raw.result_index !== undefined
+    && (!Number.isInteger(raw.result_index) || raw.result_index < 0)
+  ) {
+    return null;
+  }
+  if (raw.parent_tool_use_id !== undefined && raw.parent_tool_use_id !== null) {
+    return null;
+  }
+  if (
+    raw.origin !== undefined
+    && (!isRecord(raw.origin) || raw.origin.kind !== 'human')
+  ) {
+    return null;
+  }
+  if (
+    raw.user_message_uuid !== undefined
+    && (
+      typeof raw.user_message_uuid !== 'string'
+      || raw.user_message_uuid.trim() === ''
+    )
+  ) {
+    return null;
+  }
+  if (
+    raw.user_message_uuids !== undefined
+    && (
+      !Array.isArray(raw.user_message_uuids)
+      || raw.user_message_uuids.some(
+        (value) => typeof value !== 'string' || value.trim() === '',
+      )
+    )
+  ) {
+    return null;
+  }
+  return {
+    isError: raw.is_error === true,
+    resultIndex: Number.isInteger(raw.result_index) ? raw.result_index : null,
+    subtype,
+    raw,
+  };
 };
 
-const currentStructuredCapabilityFailure = (adapterId, parsed) => {
+const claudeCurrentTurnCapabilityFailure = (parsed, context) => {
   let current = null;
   for (const entry of parsed?.events || []) {
-    const evidence = terminalEventEvidence(adapterId, entry.raw);
-    if (!evidence?.terminal) continue;
-    if (evidence.success) {
-      current = null;
-      continue;
-    }
-    if (!evidence.code) {
-      current = null;
-      continue;
-    }
-    const category = AUTH_CAPABILITY_CODES.has(evidence.code)
-      ? 'authentication'
-      : MODEL_CONFIGURATION_CAPABILITY_CODES.has(evidence.code)
-        ? 'model_configuration'
-        : null;
-    current = category
-      ? {
-          category,
-          code: evidence.code,
-          source: evidence.source,
-        }
-      : null;
+    const result = canonicalClaudeResult(entry.raw, context?.sessionId);
+    if (!result) continue;
+    if (result.resultIndex !== null && result.resultIndex !== 0) continue;
+    current = result;
+    break;
   }
-  return current;
+  if (!current?.isError) return null;
+  const evidence = firstAllowlistedCapabilityCode(
+    current.raw.api_error,
+    current.raw.api_error_code,
+    current.raw.api_error_type,
+  );
+  return evidence
+    ? {
+        ...evidence,
+        source: 'result',
+        resultIndex: current.resultIndex,
+        subtype: current.subtype,
+      }
+    : null;
+};
+
+const codexCurrentTurnCapabilityFailure = () => {
+  // codex exec 0.176 ThreadErrorEvent exposes only a human-readable message.
+  return null;
+};
+
+const kimiCurrentTurnCapabilityFailure = () => {
+  // Kimi Code 2.9.1 stream-json has role records but no auth machine code.
+  return null;
+};
+
+const currentStructuredCapabilityFailure = (adapterId, parsed, context = {}) => {
+  if (adapterId === 'claude-code') {
+    return claudeCurrentTurnCapabilityFailure(parsed, context);
+  }
+  if (adapterId === 'codex') {
+    return codexCurrentTurnCapabilityFailure(parsed, context);
+  }
+  if (adapterId === 'kimi-code') {
+    return kimiCurrentTurnCapabilityFailure(parsed, context);
+  }
+  return null;
 };
 
 const adapterFailureFromProcess = (adapterId, invocation, response) => {
@@ -1837,7 +1859,9 @@ export const createCliAdapter = (spec) => {
         });
       }
       const structuredCapabilityFailure =
-        currentStructuredCapabilityFailure(adapterId, parsed);
+        currentStructuredCapabilityFailure(adapterId, parsed, {
+          sessionId: session.officialRef || session.officialSessionSeed,
+        });
       if (structuredCapabilityFailure) {
         const failed = capabilityFailure(
           adapterId,
@@ -1860,6 +1884,9 @@ export const createCliAdapter = (spec) => {
       }
       if (response.exitCode !== 0) {
         const processFailure = adapterFailureFromProcess(adapterId, { audit }, response);
+        if (processFailure.status === 'capability_unavailable') {
+          revokeCapability(processFailure.message);
+        }
         turn.status = processFailure.status;
         session.activeTurn = null;
         session.turns.push(turn);

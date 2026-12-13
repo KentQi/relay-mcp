@@ -1121,17 +1121,10 @@ export const createCodexAppServerAdapter = (options = {}) => {
     } else if (terminal.status === 'failed') {
       turn.status = 'failed';
       const errorText = terminal.error?.message || JSON.stringify(terminal.error || {});
-      const capabilityProblem = /auth|unauthorized|login|quota|rate.?limit|token plan/i.test(errorText);
-      if (capabilityProblem) revoke(`Codex app-server turn failed: ${errorText}`);
-      receipt = capabilityProblem
-        ? capabilityFailure(`Codex app-server turn failed: ${errorText}`, {
-            session,
-            turn,
-          })
-        : failure('error', 'turn_failed', errorText || 'Codex app-server turn failed', {
-            session,
-            turn,
-          });
+      receipt = failure('error', 'turn_failed', errorText || 'Codex app-server turn failed', {
+        session,
+        turn,
+      });
     } else if (terminal.status !== 'completed') {
       turn.status = 'cancelled';
       receipt = failure(

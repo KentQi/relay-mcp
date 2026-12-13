@@ -139,6 +139,14 @@ const promptData = (prompt) =>
     'base64',
   ).toString('utf8');
 
+const CODEX_USAGE = (turn = 1) => ({
+  input_tokens: turn,
+  cached_input_tokens: 0,
+  cache_write_input_tokens: 0,
+  output_tokens: turn,
+  reasoning_output_tokens: 0,
+});
+
 const CODEX_EVENTS = (threadId, turn = 1) => [
   { type: 'thread.started', thread_id: threadId },
   {
@@ -149,8 +157,47 @@ const CODEX_EVENTS = (threadId, turn = 1) => [
       text: JSON.stringify({ turn, outcome: 'propose', ref: `artifact-${turn}` }),
     },
   },
-  { type: 'turn.completed', usage: { input_tokens: turn, output_tokens: turn } },
+  { type: 'turn.completed', usage: CODEX_USAGE(turn) },
 ];
+
+const CLAUDE_RESULT_UUID = 'e4bf332c-91be-4f1f-87a6-29ac9ba4f1f8';
+
+const claudeResult = ({
+  subtype = 'error_during_execution',
+  isError = true,
+  sessionId = CLAUDE_SESSION_ID,
+  resultIndex = 0,
+  origin = { kind: 'human' },
+  ...overrides
+} = {}) => ({
+  type: 'result',
+  subtype,
+  duration_ms: 12,
+  duration_api_ms: 10,
+  is_error: isError,
+  num_turns: 1,
+  ...(subtype === 'success'
+    ? {
+        result: 'fixture current-turn result',
+        stop_reason: null,
+      }
+    : {
+        errors: ['fixture current-turn error'],
+        stop_reason: 'error',
+      }),
+  total_cost_usd: 0,
+  usage: {
+    input_tokens: 1,
+    output_tokens: 1,
+  },
+  modelUsage: {},
+  permission_denials: [],
+  ...(origin === null ? {} : { origin }),
+  ...(resultIndex === null ? {} : { result_index: resultIndex }),
+  uuid: CLAUDE_RESULT_UUID,
+  session_id: sessionId,
+  ...overrides,
+});
 
 test('registry_accepts_three_official_adapters_and_synthetic_fourth', async () => {
   const versions = new Map([
@@ -487,7 +534,7 @@ test('ordinary_business_failure_text_does_not_revoke_provider_capability', async
   assert.equal(reopened.ok, true, reopened.message);
 });
 
-test('current_turn_health_and_success_are_not_polluted_by_stale_auth_stderr', async () => {
+test('codex_current_turn_health_and_success_are_not_polluted_by_stale_auth_stderr', async () => {
   const staleAuthStderr = '{"type":"error","error":{"type":"authentication_error"}}\nlogin required';
   const unhealthy = createCodexAdapter({
     binary: '/fixture/codex',
@@ -497,7 +544,7 @@ test('current_turn_health_and_success_are_not_polluted_by_stale_auth_stderr', as
       signal: null,
       stdout: jsonl([
         { type: 'thread.started', thread_id: 'healthy-current-turn' },
-        { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } },
+        { type: 'turn.completed', usage: CODEX_USAGE() },
       ]),
       stderr: staleAuthStderr,
     }),
@@ -534,48 +581,295 @@ test('current_turn_health_and_success_are_not_polluted_by_stale_auth_stderr', as
   assert.equal(successful.getCapability().verified, true);
 });
 
-test('official_structured_auth_and_model_configuration_failures_revoke_capability', async () => {
+test('claude_current_turn_api_error_auth_codes_revoke_and_block_followup_operations', async () => {
+  for (const apiError of [
+    'authentication_failed',
+    'oauth_org_not_allowed',
+    'cloud_credential_error',
+  ]) {
+    const adapter = createClaudeAdapter({
+      binary: '/fixture/claude',
+      profile: profile({ models: ['fixture-model'] }),
+      runCommand: async () => ({
+        exitCode: 1,
+        signal: null,
+        stdout: jsonl([
+          { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
+          claudeResult({ api_error: apiError }),
+        ]),
+        stderr: '',
+      }),
+    });
+    const { cwd, session } = await openFixtureSession(adapter, CLAUDE_SESSION_ID);
+    const failed = await adapter.startTurn(session, inputFor(`turn-claude-${apiError}`));
+
+    assert.equal(failed.ok, false, apiError);
+    assert.equal(failed.status, 'capability_unavailable', apiError);
+    assert.equal(adapter.getCapability().verified, false, apiError);
+    assert.deepEqual(adapter.getCapability().operations, ['probe'], apiError);
+
+    const blockedOpen = await adapter.openSession({
+      cwd,
+      participantId: 'participant-1',
+      role: 'backend',
+      model: 'fixture-model',
+      effort: 'low',
+      writeScope: ['src/**'],
+      executionFence: executionFence(cwd, ['src/**']),
+    });
+    assert.equal(blockedOpen.ok, false, apiError);
+    assert.equal(blockedOpen.status, 'capability_unavailable', apiError);
+
+    const blockedResume = await adapter.resumeSession(session, {
+      cwd,
+      participantId: 'participant-1',
+      role: 'backend',
+      model: 'fixture-model',
+      effort: 'low',
+    });
+    assert.equal(blockedResume.ok, false, apiError);
+    assert.equal(blockedResume.status, 'capability_unavailable', apiError);
+  }
+});
+
+test('claude_current_turn_result_chooses_first_allowlisted_machine_code', async () => {
+  const adapter = createClaudeAdapter({
+    binary: '/fixture/claude',
+    profile: profile({ models: ['fixture-model'] }),
+    runCommand: async () => ({
+      exitCode: 1,
+      signal: null,
+      stdout: jsonl([
+        { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
+        claudeResult({
+          api_error_type: 'invalid_request_error',
+          api_error_code: 'model_not_found',
+        }),
+      ]),
+      stderr: '',
+    }),
+  });
+  const { session } = await openFixtureSession(adapter, CLAUDE_SESSION_ID);
+  const failed = await adapter.startTurn(session, inputFor('turn-claude-first-allowlisted-code'));
+
+  assert.equal(failed.ok, false);
+  assert.equal(failed.status, 'capability_unavailable');
+  assert.equal(failed.structuredFailure?.code, 'model_not_found');
+  assert.equal(adapter.getCapability().verified, false);
+  assert.deepEqual(adapter.getCapability().operations, ['probe']);
+});
+
+test('claude_current_turn_auth_failure_survives_foreign_malformed_and_background_results', async () => {
   const cases = [
     {
-      name: 'claude-auth',
-      effort: 'low',
-      sessionId: CLAUDE_SESSION_ID,
-      create: (event) => createClaudeAdapter({
-        binary: '/fixture/claude',
-        profile: profile({ models: ['fixture-model'] }),
-        runCommand: async () => ({
-          exitCode: 1,
-          signal: null,
-          stdout: jsonl([event]),
-          stderr: '',
-        }),
+      name: 'background',
+      event: claudeResult({
+        subtype: 'success',
+        isError: false,
+        resultIndex: 1,
+        origin: { kind: 'task-notification' },
       }),
+    },
+    {
+      name: 'malformed',
+      event: {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result_index: 1,
+        origin: { kind: 'human' },
+      },
+    },
+    {
+      name: 'foreign-session',
+      event: claudeResult({
+        subtype: 'success',
+        isError: false,
+        sessionId: '8f16c524-54ae-4a8e-bc72-cf93ea48fda5',
+        resultIndex: 1,
+      }),
+    },
+    {
+      name: 'parented',
+      event: claudeResult({
+        subtype: 'success',
+        isError: false,
+        resultIndex: 1,
+        parent_tool_use_id: 'toolu_background',
+      }),
+    },
+  ];
+
+  for (const entry of cases) {
+    const adapter = createClaudeAdapter({
+      binary: '/fixture/claude',
+      profile: profile({ models: ['fixture-model'] }),
+      runCommand: async () => ({
+        exitCode: 1,
+        signal: null,
+        stdout: jsonl([
+          { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
+          claudeResult({ api_error_type: 'authentication_error' }),
+          entry.event,
+        ]),
+        stderr: '',
+      }),
+    });
+    const { session } = await openFixtureSession(adapter, CLAUDE_SESSION_ID);
+    const failed = await adapter.startTurn(session, inputFor(`turn-claude-${entry.name}`));
+
+    assert.equal(failed.ok, false, entry.name);
+    assert.equal(failed.status, 'capability_unavailable', entry.name);
+    assert.equal(adapter.getCapability().verified, false, entry.name);
+    assert.deepEqual(adapter.getCapability().operations, ['probe'], entry.name);
+  }
+});
+
+test('claude_background_and_malformed_auth_results_do_not_revoke_capability', async () => {
+  const cases = [
+    {
+      name: 'background',
+      event: claudeResult({
+        resultIndex: 1,
+        origin: { kind: 'task-notification' },
+        api_error: 'authentication_failed',
+      }),
+    },
+    {
+      name: 'malformed',
+      event: {
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        session_id: CLAUDE_SESSION_ID,
+        api_error_type: 'authentication_error',
+      },
+    },
+    {
+      name: 'generic-error',
       event: {
         type: 'error',
         error: {
           type: 'authentication_error',
-          message: 'invalid x-api-key',
+          message: 'fixture foreign Claude error shape',
+        },
+      },
+    },
+  ];
+
+  for (const entry of cases) {
+    const adapter = createClaudeAdapter({
+      binary: '/fixture/claude',
+      profile: profile({ models: ['fixture-model'] }),
+      runCommand: async () => ({
+        exitCode: 1,
+        signal: null,
+        stdout: jsonl([
+          { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
+          entry.event,
+        ]),
+        stderr: 'business failure mentions authentication and login',
+      }),
+    });
+    const { session } = await openFixtureSession(adapter, CLAUDE_SESSION_ID);
+    const failed = await adapter.startTurn(session, inputFor(`turn-claude-${entry.name}`));
+
+    assert.equal(failed.ok, false, entry.name);
+    assert.equal(failed.status, 'error', entry.name);
+    assert.equal(failed.code, 'turn_failed', entry.name);
+    assert.equal(adapter.getCapability().verified, true, entry.name);
+    assert.equal(
+      adapter.getCapability().operations.includes('openSession'),
+      true,
+      entry.name,
+    );
+  }
+});
+
+test('codex_noncanonical_failure_codes_do_not_revoke_capability', async () => {
+  const cases = [
+    {
+      name: 'missing-message',
+      event: {
+        type: 'turn.failed',
+        error: {
+          code: 'authentication_error',
         },
       },
     },
     {
-      name: 'kimi-auth',
-      effort: null,
-      sessionId: 'fixture-session-kimi-auth',
-      create: (event) => createKimiAdapter({
-        binary: '/fixture/kimi',
-        profile: profile({
-          models: ['fixture-model'],
-          supportsEffort: false,
-          efforts: undefined,
-        }),
-        runCommand: async () => ({
-          exitCode: 1,
-          signal: null,
-          stdout: jsonl([event]),
-          stderr: '',
-        }),
+      name: 'nested-type',
+      event: {
+        type: 'error',
+        error: {
+          type: 'authentication_error',
+        },
+        message: 'business failure',
+      },
+    },
+  ];
+
+  for (const entry of cases) {
+    const adapter = createCodexAdapter({
+      binary: '/fixture/codex',
+      profile: profile({ version: '0.176.0-alpha.10' }),
+      runCommand: async () => ({
+        exitCode: 1,
+        signal: null,
+        stdout: jsonl([
+          { type: 'thread.started', thread_id: `thread-${entry.name}` },
+          entry.event,
+        ]),
+        stderr: '',
       }),
+    });
+    const { session } = await openFixtureSession(adapter);
+    const failed = await adapter.startTurn(session, inputFor(`turn-codex-${entry.name}`));
+
+    assert.equal(failed.ok, false, entry.name);
+    assert.equal(failed.status, 'error', entry.name);
+    assert.equal(failed.code, 'turn_failed', entry.name);
+    assert.equal(adapter.getCapability().verified, true, entry.name);
+  }
+});
+
+test('kimi_2_9_1_auth_rejection_remains_code_less_turn_failed', async () => {
+  const adapter = createKimiAdapter({
+    binary: '/fixture/kimi',
+    profile: profile({
+      models: ['fixture-model'],
+      supportsEffort: false,
+      efforts: undefined,
+    }),
+    runCommand: async () => ({
+      exitCode: 1,
+      signal: null,
+      stdout: jsonl([
+        {
+          role: 'meta',
+          type: 'system.version',
+          version: '2.9.1',
+        },
+      ]),
+      stderr: 'Authentication required. Run `kimi login` before retrying.',
+    }),
+  });
+  const { session } = await openFixtureSession(adapter, 'fixture-session-kimi-auth', {
+    effort: null,
+  });
+  const failed = await adapter.startTurn(session, inputFor('turn-kimi-auth-rejection'));
+
+  assert.equal(failed.ok, false);
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.code, 'turn_failed');
+  assert.equal(adapter.getCapability().verified, true);
+  assert.equal(adapter.getCapability().operations.includes('openSession'), true);
+});
+
+test('kimi_noncanonical_error_and_turn_ended_records_do_not_revoke_capability', async () => {
+  const cases = [
+    {
+      name: 'type-error',
       event: {
         type: 'error',
         code: 'auth.login_required',
@@ -583,23 +877,7 @@ test('official_structured_auth_and_model_configuration_failures_revoke_capabilit
       },
     },
     {
-      name: 'kimi-model-config',
-      effort: null,
-      sessionId: 'fixture-session-kimi-model-config',
-      create: (event) => createKimiAdapter({
-        binary: '/fixture/kimi',
-        profile: profile({
-          models: ['fixture-model'],
-          supportsEffort: false,
-          efforts: undefined,
-        }),
-        runCommand: async () => ({
-          exitCode: 1,
-          signal: null,
-          stdout: jsonl([event]),
-          stderr: '',
-        }),
-      }),
+      name: 'turn-ended',
       event: {
         type: 'turn.ended',
         turnId: 1,
@@ -613,42 +891,42 @@ test('official_structured_auth_and_model_configuration_failures_revoke_capabilit
   ];
 
   for (const entry of cases) {
-    const adapter = entry.create(entry.event);
-    const { cwd, session } = await openFixtureSession(adapter, entry.sessionId, {
-      effort: entry.effort,
+    const adapter = createKimiAdapter({
+      binary: '/fixture/kimi',
+      profile: profile({
+        models: ['fixture-model'],
+        supportsEffort: false,
+        efforts: undefined,
+      }),
+      runCommand: async () => ({
+        exitCode: 1,
+        signal: null,
+        stdout: jsonl([
+          {
+            role: 'meta',
+            type: 'system.version',
+            version: '2.9.1',
+          },
+          entry.event,
+        ]),
+        stderr: '',
+      }),
     });
-    const failed = await adapter.startTurn(session, inputFor(`turn-${entry.name}`));
+    const { session } = await openFixtureSession(
+      adapter,
+      `fixture-session-kimi-${entry.name}`,
+      { effort: null },
+    );
+    const failed = await adapter.startTurn(session, inputFor(`turn-kimi-${entry.name}`));
 
     assert.equal(failed.ok, false, entry.name);
-    assert.equal(failed.status, 'capability_unavailable', entry.name);
-    assert.equal(adapter.getCapability().verified, false, entry.name);
-    assert.deepEqual(adapter.getCapability().operations, ['probe'], entry.name);
-
-    const blockedOpen = await adapter.openSession({
-      cwd,
-      participantId: 'participant-1',
-      role: 'backend',
-      model: 'fixture-model',
-      effort: entry.effort,
-      writeScope: ['src/**'],
-      executionFence: executionFence(cwd, ['src/**']),
-    });
-    assert.equal(blockedOpen.ok, false, entry.name);
-    assert.equal(blockedOpen.status, 'capability_unavailable', entry.name);
-
-    const blockedResume = await adapter.resumeSession(session, {
-      cwd,
-      participantId: 'participant-1',
-      role: 'backend',
-      model: 'fixture-model',
-      effort: entry.effort,
-    });
-    assert.equal(blockedResume.ok, false, entry.name);
-    assert.equal(blockedResume.status, 'capability_unavailable', entry.name);
+    assert.equal(failed.status, 'error', entry.name);
+    assert.equal(failed.code, 'turn_failed', entry.name);
+    assert.equal(adapter.getCapability().verified, true, entry.name);
   }
 });
 
-test('code_less_and_nested_auth_shapes_do_not_revoke_capability', async () => {
+test('mixed_current_turn_nested_auth_text_does_not_revoke_capability', async () => {
   const nestedAuth = {
     type: 'turn.failed',
     error: {
@@ -1071,14 +1349,24 @@ test('probe_override_cannot_flip_unavailable_with_version_only_but_accepts_measu
   assert.deepEqual(invocations[0].args, ['--version']);
 });
 
-test('claude_uses_stream_json_session_model_effort_and_surfaces_429', async () => {
+test('process_level_429_revokes_capability_and_blocks_followup_operations', async () => {
   const invocations = [];
   const adapter = createClaudeAdapter({
     binary: '/fixture/claude',
-    runCommand: queuedRunner([[
-      { type: 'system', subtype: 'init', session_id: 'claude-session-1', cwd: ROOT },
-      { type: 'result', subtype: 'error', is_error: true, error: '429 Token Plan exhaustion' },
-    ]], invocations),
+    runCommand: async (invocation) => {
+      invocations.push(invocation);
+      return {
+        exitCode: 1,
+        signal: null,
+        stdout: jsonl([
+          { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID, cwd: ROOT },
+          claudeResult({
+            errors: ['429 Token Plan exhaustion'],
+          }),
+        ]),
+        stderr: 'HTTP 429 rate limit',
+      };
+    },
     profile: profile({
       models: ['sonnet'],
       efforts: ['low', 'medium', 'high'],
@@ -1103,6 +1391,31 @@ test('claude_uses_stream_json_session_model_effort_and_surfaces_429', async () =
   assert.equal(result.status, 'capability_unavailable');
   assert.match(result.message, /429|quota|rate/i);
   assert.equal(result.events.some((event) => event.type === 'termination'), true);
+  assert.equal(adapter.getCapability().verified, false);
+  assert.deepEqual(adapter.getCapability().operations, ['probe']);
+
+  const blockedOpen = await adapter.openSession({
+    cwd: session.cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'sonnet',
+    effort: 'low',
+    writeScope: ['src/**'],
+    executionFence: executionFence(session.cwd, ['src/**']),
+  });
+  assert.equal(blockedOpen.ok, false);
+  assert.equal(blockedOpen.status, 'capability_unavailable');
+
+  const blockedResume = await adapter.resumeSession(session, {
+    cwd: session.cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'sonnet',
+    effort: 'low',
+  });
+  assert.equal(blockedResume.ok, false);
+  assert.equal(blockedResume.status, 'capability_unavailable');
+
   assert.equal(invocations[0].argv.includes('--output-format'), true);
   assert.equal(invocations[0].argv.includes('stream-json'), true);
   assert.equal(invocations[0].argv.includes('--session-id'), true);

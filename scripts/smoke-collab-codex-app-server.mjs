@@ -113,7 +113,14 @@ const inputFor = (turnId, body = 'registered collaboration message') => ({
   inputRefs: [`ref-${turnId}`],
 });
 
-const makeAppServerFixture = (t, scenario = 'success', { fenceTempRootName = null } = {}) => {
+const makeAppServerFixture = (
+  t,
+  scenario = 'success',
+  {
+    fenceTempRootName = null,
+    failureMessage = 'fixture provider rejected the turn',
+  } = {},
+) => {
   const directory = mkdtempSync(path.join(tmpdir(), 'relay-codex-app-server-'));
   const workspace = path.join(directory, 'workspace');
   const fenceTempRoot = fenceTempRootName
@@ -228,7 +235,7 @@ const emitFailure = () => {
       id: activeTurn.id,
       status: 'failed',
       items: [],
-      error: { message: 'fixture provider rejected the turn' },
+      error: { message: ${JSON.stringify(failureMessage)} },
     },
   });
 };
@@ -1137,6 +1144,39 @@ test('turn_failures_and_success_without_current_agent_message_are_not_completed'
     assert.equal(failed.turn.status === 'failed' || failed.turn.status === 'error', true);
     await adapter.closeSession(opened.session);
   }
+});
+
+test('codex_app_server_human_auth_rate_limit_text_is_not_capability_evidence', async (t) => {
+  const fixture = makeAppServerFixture(t, 'failed', {
+    failureMessage:
+      'Business validation failed while documenting auth, login, unauthorized, quota, and HTTP 429 rate limit handling.',
+  });
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+  const opened = await adapter.openSession({
+    sessionId: 'session-codex-human-failure-text',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+  });
+  assert.equal(opened.ok, true, opened.message);
+  t.after(() => adapter.closeSession(opened.session).catch(() => null));
+
+  const failed = await adapter.startTurn(
+    opened.session,
+    inputFor('relay-codex-human-failure-text'),
+  );
+  assert.equal(failed.ok, false);
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.code, 'turn_failed');
+  assert.equal(adapter.getCapability().verified, true);
+  assert.equal(adapter.getCapability().operations.includes('openSession'), true);
+  assert.equal(adapter.getCapability().operations.includes('startTurn'), true);
+  assert.equal(adapter.getCapability().operations.includes('resumeSession'), true);
 });
 
 test('permission_responses_are_bound_to_the_current_turn_and_official_request', async (t) => {
