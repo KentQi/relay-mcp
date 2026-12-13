@@ -12,10 +12,20 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
-import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  open as openPromise,
+  readFile,
+  realpath,
+  rm,
+  rmdir as rmdirPromise,
+  unlink as unlinkPromise,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -175,6 +185,177 @@ const assertFileArtifactCapabilityFailure = (result) => {
   assert.equal(result.status, 'capability_unavailable', JSON.stringify(result));
   assert.equal(result.code, 'artifact_read_capability_unavailable', JSON.stringify(result));
   assert.equal(result.details?.capability, 'linux_proc_fd_dirfd_open', JSON.stringify(result));
+};
+
+const createAnchoredResultReleaseCapability = ({
+  onBeforeUnlinkFile = null,
+  onBeforeRemoveDirectory = null,
+} = {}) => {
+  const logicalPaths = new WeakMap();
+  const physicalPaths = new WeakMap();
+  const stats = {
+    unlinkedFiles: 0,
+    removedDirectories: 0,
+  };
+  const operationAuthority = (parentHandle, child) => {
+    const logicalParent = logicalPaths.get(parentHandle);
+    if (!logicalParent) {
+      throw new Error('test release capability received an unknown parent handle');
+    }
+    return {
+      parentHandle,
+      logicalParent,
+      child,
+      get logicalPath() {
+        return path.join(logicalParent, child);
+      },
+      get physicalParent() {
+        return physicalPaths.get(parentHandle) || logicalParent;
+      },
+      redirectPhysicalParent(next) {
+        physicalPaths.set(parentHandle, path.resolve(next));
+      },
+    };
+  };
+  const openRemembered = async (parentHandle, child, flags) => {
+    const authority = operationAuthority(parentHandle, child);
+    const handle = await openPromise(
+      path.join(authority.physicalParent, child),
+      flags,
+    );
+    logicalPaths.set(handle, authority.logicalPath);
+    physicalPaths.set(handle, path.join(authority.physicalParent, child));
+    return handle;
+  };
+  return {
+    capability: 'linux_proc_fd_dirfd_release',
+    platform: 'linux',
+    supported: true,
+    unavailableReason: null,
+    fixtureOnly: true,
+    stats,
+    async ensureAvailable() {
+      return { ok: true, status: 'available' };
+    },
+    async openRoot(target, flags) {
+      const actual = path.resolve(target);
+      const handle = await openPromise(actual, flags);
+      logicalPaths.set(handle, actual);
+      physicalPaths.set(handle, actual);
+      return handle;
+    },
+    openDirectoryAt(parentHandle, child, flags) {
+      return openRemembered(parentHandle, child, flags);
+    },
+    openFileAt(parentHandle, child, flags) {
+      return openRemembered(parentHandle, child, flags);
+    },
+    async descriptorPath(handle) {
+      const logicalPath = logicalPaths.get(handle);
+      if (!logicalPath) {
+        throw new Error('test release capability received an unknown descriptor');
+      }
+      return logicalPath;
+    },
+    async unlinkFileAt(parentHandle, child) {
+      const authority = operationAuthority(parentHandle, child);
+      if (onBeforeUnlinkFile) await onBeforeUnlinkFile(authority);
+      await unlinkPromise(path.join(authority.physicalParent, child));
+      stats.unlinkedFiles += 1;
+    },
+    async removeDirectoryAt(parentHandle, child) {
+      const authority = operationAuthority(parentHandle, child);
+      if (onBeforeRemoveDirectory) await onBeforeRemoveDirectory(authority);
+      await rmdirPromise(path.join(authority.physicalParent, child));
+      stats.removedDirectories += 1;
+    },
+  };
+};
+
+const createManualResultArtifactFixture = async ({
+  tag,
+  nodeId,
+  original = Buffer.from('manual result bytes\n'),
+  durableBytesPresent = true,
+  topLevelBytesPresent = true,
+  declaredSize = original.length,
+  resultReleaseCapability,
+} = {}) => {
+  const root = await initRepository(tag);
+  const runId = `run-${tag}`;
+  const baseSha = git(root, 'rev-parse', 'HEAD');
+  const managerOptions = { controlRoot: root };
+  if (resultReleaseCapability !== undefined) {
+    managerOptions.resultReleaseCapability = resultReleaseCapability;
+  }
+  const live = await createSyntheticFencedCollabWorktreeManager(managerOptions);
+  assert.equal(live.ok, true, live.message);
+  const created = await live.manager.createResultWorkspace({
+    runId,
+    nodeId,
+    baseSha,
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+    adapterId: 'synthetic',
+  });
+  assert.equal(created.ok, true, JSON.stringify(created));
+
+  const relative = 'artifacts/result.txt';
+  const resultPath = path.join(created.workspace.path, ...relative.split('/'));
+  mkdirSync(path.dirname(resultPath), { recursive: true });
+  writeFileSync(resultPath, original);
+  if (declaredSize > original.length) truncateSync(resultPath, declaredSize);
+
+  const runRoot = path.join(root, '.relay', 'collab', runId);
+  const durablePath = `.relay/collab/${runId}/artifact-bytes/artifact-release-result.blob`;
+  const durableAbsolute = path.join(root, ...durablePath.split('/'));
+  if (durableBytesPresent) {
+    mkdirSync(path.dirname(durableAbsolute), { recursive: true });
+    writeFileSync(durableAbsolute, original);
+    if (declaredSize > original.length) truncateSync(durableAbsolute, declaredSize);
+  }
+
+  const digest = sha256(original);
+  const artifact = {
+    runId,
+    nodeId,
+    turnId: 'turn-release-result',
+    artifactId: 'artifact-release-result',
+    ref: { kind: 'file', path: relative },
+    sha256: digest,
+    ...(topLevelBytesPresent ? { bytes: declaredSize } : {}),
+    ...(durableBytesPresent
+      ? {
+          durableBytes: {
+            version: 1,
+            path: durablePath,
+            bytes: declaredSize,
+            sha256: digest,
+          },
+        }
+      : {}),
+  };
+  writeFileSync(
+    path.join(runRoot, 'artifacts.json'),
+    `${JSON.stringify({ version: 1, runId, artifacts: [artifact] }, null, 2)}\n`,
+    'utf8',
+  );
+  return {
+    root,
+    runId,
+    nodeId,
+    live,
+    created,
+    runRoot,
+    relative,
+    resultPath,
+    durablePath,
+    durableAbsolute,
+    artifact,
+    digest,
+  };
 };
 
 const addTask = (root, task, title, acceptance) => {
@@ -3558,7 +3739,10 @@ test('result_workspace_release_uses_directory_cleanup', async () => {
   const orphanFile = path.join(orphanPath, 'user-note.txt');
   writeFileSync(orphanFile, 'preserve this unregistered directory\n', 'utf8');
 
-  const created = await createCollabWorktreeManager({ controlRoot: root });
+  const created = await createCollabWorktreeManager({
+    controlRoot: root,
+    resultReleaseCapability: createAnchoredResultReleaseCapability(),
+  });
   assert.equal(created.ok, true, created.message);
   assert.equal(
     git(root, 'worktree', 'list', '--porcelain').includes(`worktree ${releasable.absolute}`),
@@ -3603,7 +3787,10 @@ test('result_workspace_release_uses_directory_cleanup', async () => {
     'active',
   );
 
-  const live = await createSyntheticFencedCollabWorktreeManager({ controlRoot: root });
+  const live = await createSyntheticFencedCollabWorktreeManager({
+    controlRoot: root,
+    resultReleaseCapability: createAnchoredResultReleaseCapability(),
+  });
   assert.equal(live.ok, true, live.message);
   const emptyWorkspace = await live.manager.createResultWorkspace({
     runId,
@@ -3765,7 +3952,10 @@ const resultWorkspaceCreationPreservesReplacement = async () => {
   const root = await initRepository('result-create-race');
   const runId = 'run-result-create-race';
   const baseSha = git(root, 'rev-parse', 'HEAD');
-  const live = await createSyntheticFencedCollabWorktreeManager({ controlRoot: root });
+  const live = await createSyntheticFencedCollabWorktreeManager({
+    controlRoot: root,
+    resultReleaseCapability: createAnchoredResultReleaseCapability(),
+  });
   const target = path.join(root, '.relay', 'collab', runId, 'results', 'node-create-race');
   const sentinel = path.join(target, 'replacement-sentinel.txt');
   let injected = false;
@@ -3801,7 +3991,10 @@ const resultWorkspaceCleanupPreservesReplacement = async () => {
   const root = await initRepository('result-release-race');
   const runId = 'run-result-release-race';
   const baseSha = git(root, 'rev-parse', 'HEAD');
-  const live = await createSyntheticFencedCollabWorktreeManager({ controlRoot: root });
+  const live = await createSyntheticFencedCollabWorktreeManager({
+    controlRoot: root,
+    resultReleaseCapability: createAnchoredResultReleaseCapability(),
+  });
   const created = await live.manager.createResultWorkspace({
     runId,
     nodeId: 'node-release-race',
@@ -3851,7 +4044,10 @@ test('result_workspace_release_rejects_ancestor_swap_after_quarantine_rescan', a
   const runId = 'run-result-release-post-rescan';
   const nodeId = 'node-release-post-rescan';
   const baseSha = git(root, 'rev-parse', 'HEAD');
-  const live = await createSyntheticFencedCollabWorktreeManager({ controlRoot: root });
+  const live = await createSyntheticFencedCollabWorktreeManager({
+    controlRoot: root,
+    resultReleaseCapability: createAnchoredResultReleaseCapability(),
+  });
   const created = await live.manager.createResultWorkspace({
     runId,
     nodeId,
@@ -3929,7 +4125,7 @@ test('result_workspace_release_rejects_ancestor_swap_after_quarantine_rescan', a
   assert.equal(released.ok, false, JSON.stringify(released));
   assert.equal(released.status, 'preserved', JSON.stringify(released));
   assert.equal(readFileSync(outsideVictim, 'utf8'), outsideBytes);
-  assert.equal(released.code, 'workspace_identity_mismatch', JSON.stringify(released));
+  assert.equal(released.code, 'artifact_hash_mismatch', JSON.stringify(released));
   assert.equal(
     readFileSync(
       path.join(created.workspace.path, 'artifacts', `${targetId}-original`, 'result.txt'),
@@ -3956,7 +4152,10 @@ test('result_workspace_release_rejects_same_size_artifact_tampering_across_quara
     const root = await initRepository(tag);
     const runId = `run-${tag}`;
     const baseSha = git(root, 'rev-parse', 'HEAD');
-    const live = await createSyntheticFencedCollabWorktreeManager({ controlRoot: root });
+    const live = await createSyntheticFencedCollabWorktreeManager({
+      controlRoot: root,
+      resultReleaseCapability: createAnchoredResultReleaseCapability(),
+    });
     const created = await live.manager.createResultWorkspace({
       runId,
       nodeId,
@@ -4088,6 +4287,214 @@ test('result_workspace_release_rejects_same_size_artifact_tampering_across_quara
       },
     });
     assertPreservedTamper(fixture, target, released);
+  });
+});
+
+test('result_workspace_release_rejects_same_size_durable_tamper', async () => {
+  const capability = createAnchoredResultReleaseCapability();
+  const original = Buffer.from('safe durable result\n');
+  const tampered = Buffer.from('evil durable result\n');
+  assert.equal(tampered.length, original.length);
+  const fixture = await createManualResultArtifactFixture({
+    tag: 'result-durable-same-size-tamper',
+    nodeId: 'node-durable-same-size-tamper',
+    original,
+    resultReleaseCapability: capability,
+  });
+  writeFileSync(fixture.durableAbsolute, tampered);
+
+  const released = await fixture.live.manager.releaseWriterWorktree({
+    runId: fixture.runId,
+    nodeId: fixture.nodeId,
+  });
+
+  assert.equal(released.ok, false, JSON.stringify(released));
+  assert.equal(released.status, 'preserved', JSON.stringify(released));
+  assert.equal(released.code, 'artifact_hash_mismatch', JSON.stringify(released));
+  assert.deepEqual(readFileSync(fixture.resultPath), original);
+  assert.deepEqual(readFileSync(fixture.durableAbsolute), tampered);
+  const runtimeState = JSON.parse(
+    readFileSync(path.join(fixture.runRoot, 'worktrees.json'), 'utf8'),
+  );
+  assert.equal(
+    runtimeState.worktrees.find((entry) => entry.nodeId === fixture.nodeId).status,
+    'active',
+  );
+});
+
+test('result_workspace_release_preserves_without_identity_bound_unlink_capability', async () => {
+  const original = Buffer.from('production release capability is required\n');
+  const fixture = await createManualResultArtifactFixture({
+    tag: 'result-release-capability-required',
+    nodeId: 'node-release-capability-required',
+    original,
+  });
+
+  const released = await fixture.live.manager.releaseWriterWorktree({
+    runId: fixture.runId,
+    nodeId: fixture.nodeId,
+  });
+
+  assert.equal(released.ok, false, JSON.stringify(released));
+  assert.equal(released.status, 'preserved', JSON.stringify(released));
+  assert.equal(released.code, 'result_release_capability_unavailable', JSON.stringify(released));
+  assert.equal(
+    released.details?.capability,
+    'linux_proc_fd_dirfd_release',
+    JSON.stringify(released),
+  );
+  assert.deepEqual(readFileSync(fixture.resultPath), original);
+  const runtimeState = JSON.parse(
+    readFileSync(path.join(fixture.runRoot, 'worktrees.json'), 'utf8'),
+  );
+  assert.equal(
+    runtimeState.worktrees.find((entry) => entry.nodeId === fixture.nodeId).status,
+    'active',
+  );
+});
+
+test('result_workspace_release_anchors_unlink_to_held_directory_identity', async () => {
+  const outside = tempRoot('result-release-unlink-outside');
+  const outsideVictim = path.join(outside, 'result.txt');
+  writeFileSync(outsideVictim, 'outside victim must survive anchored unlink\n');
+  let injected = false;
+  const capability = createAnchoredResultReleaseCapability({
+    async onBeforeUnlinkFile(authority) {
+      const original = `${authority.logicalParent}-original`;
+      renameSync(authority.logicalParent, original);
+      symlinkSync(outside, authority.logicalParent, process.platform === 'win32' ? 'junction' : 'dir');
+      authority.redirectPhysicalParent(original);
+      injected = true;
+    },
+  });
+  const fixture = await createManualResultArtifactFixture({
+    tag: 'result-release-anchored-unlink',
+    nodeId: 'node-release-anchored-unlink',
+    resultReleaseCapability: capability,
+  });
+
+  const released = await fixture.live.manager.releaseWriterWorktree({
+    runId: fixture.runId,
+    nodeId: fixture.nodeId,
+  });
+
+  assert.equal(injected, true, 'identity-bound unlink authority was not used');
+  assert.equal(released.ok, false, JSON.stringify(released));
+  assert.equal(released.status, 'preserved', JSON.stringify(released));
+  assert.equal(readFileSync(outsideVictim, 'utf8'), 'outside victim must survive anchored unlink\n');
+  assert.equal(capability.stats.unlinkedFiles, 1);
+});
+
+test('result_workspace_release_rejects_oversized_artifact_before_read', async () => {
+  const declaredSize = 64 * 1024 * 1024 + 1;
+  const capability = createAnchoredResultReleaseCapability();
+  const fixture = await createManualResultArtifactFixture({
+    tag: 'result-release-oversized',
+    nodeId: 'node-release-oversized',
+    declaredSize,
+    resultReleaseCapability: capability,
+  });
+
+  const released = await fixture.live.manager.releaseWriterWorktree({
+    runId: fixture.runId,
+    nodeId: fixture.nodeId,
+  });
+
+  assert.equal(released.ok, false, JSON.stringify(released));
+  assert.equal(released.status, 'preserved', JSON.stringify(released));
+  assert.equal(released.code, 'artifact_too_large', JSON.stringify(released));
+  assert.equal(existsSync(fixture.resultPath), true);
+  const runtimeState = JSON.parse(
+    readFileSync(path.join(fixture.runRoot, 'worktrees.json'), 'utf8'),
+  );
+  assert.equal(
+    runtimeState.worktrees.find((entry) => entry.nodeId === fixture.nodeId).status,
+    'active',
+  );
+});
+
+test('result_workspace_release_records_post_removal_cleanup_failure', async () => {
+  let workspaceRemoved = false;
+  const capability = createAnchoredResultReleaseCapability({
+    async onBeforeRemoveDirectory(authority) {
+      if (authority.child === 'workspace') {
+        workspaceRemoved = true;
+        return;
+      }
+      if (workspaceRemoved && authority.child.startsWith('.release-')) {
+        throw Object.assign(new Error('hidden parent cleanup denied'), { code: 'EACCES' });
+      }
+    },
+  });
+  const fixture = await createManualResultArtifactFixture({
+    tag: 'result-release-post-removal-eacces',
+    nodeId: 'node-release-post-removal-eacces',
+    resultReleaseCapability: capability,
+  });
+
+  const released = await fixture.live.manager.releaseWriterWorktree({
+    runId: fixture.runId,
+    nodeId: fixture.nodeId,
+  });
+
+  assert.equal(released.ok, true, JSON.stringify(released));
+  assert.equal(released.status, 'released', JSON.stringify(released));
+  assert.equal(released.cleanup?.warning?.code, 'EACCES', JSON.stringify(released));
+  assert.equal(existsSync(fixture.created.workspace.path), false);
+  const runtimeState = JSON.parse(
+    readFileSync(path.join(fixture.runRoot, 'worktrees.json'), 'utf8'),
+  );
+  assert.equal(
+    runtimeState.worktrees.find((entry) => entry.nodeId === fixture.nodeId).status,
+    'released',
+  );
+  assert.equal(
+    readdirSync(path.dirname(fixture.created.workspace.path))
+      .some((entry) => entry.startsWith('.release-')),
+    true,
+  );
+});
+
+test('result_workspace_release_handles_manually_seeded_legacy_file_artifacts', async (t) => {
+  await t.test('durable bytes present without top-level bytes', async () => {
+    const capability = createAnchoredResultReleaseCapability();
+    const fixture = await createManualResultArtifactFixture({
+      tag: 'result-release-legacy-durable',
+      nodeId: 'node-release-legacy-durable',
+      topLevelBytesPresent: false,
+      resultReleaseCapability: capability,
+    });
+
+    const released = await fixture.live.manager.releaseWriterWorktree({
+      runId: fixture.runId,
+      nodeId: fixture.nodeId,
+    });
+
+    assert.equal(released.ok, true, JSON.stringify(released));
+    assert.equal(released.status, 'released', JSON.stringify(released));
+    assert.equal(existsSync(fixture.created.workspace.path), false);
+    assert.equal(capability.stats.unlinkedFiles, 1);
+  });
+
+  await t.test('durable bytes absent preserves the source', async () => {
+    const capability = createAnchoredResultReleaseCapability();
+    const fixture = await createManualResultArtifactFixture({
+      tag: 'result-release-legacy-missing-durable',
+      nodeId: 'node-release-legacy-missing-durable',
+      durableBytesPresent: false,
+      resultReleaseCapability: capability,
+    });
+
+    const released = await fixture.live.manager.releaseWriterWorktree({
+      runId: fixture.runId,
+      nodeId: fixture.nodeId,
+    });
+
+    assert.equal(released.ok, false, JSON.stringify(released));
+    assert.equal(released.status, 'preserved', JSON.stringify(released));
+    assert.equal(released.code, 'artifact_referenced', JSON.stringify(released));
+    assert.equal(existsSync(fixture.resultPath), true);
+    assert.equal(capability.stats.unlinkedFiles, 0);
   });
 });
 
