@@ -5539,6 +5539,57 @@ test('session_fence_is_nonreentrant_and_released', async () => {
   }
 });
 
+test('session_turn_lock_uses_only_runtime_session_identity', async () => {
+  const runtime = new CollabRuntime();
+  const session = {
+    adapterId: 'identity-lock-fixture',
+    participantId: 'participant-a',
+    relaySessionId: 'relay-session-identity-lock',
+  };
+  let calls = 0;
+  let markStarted;
+  let releaseFirst;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const adapter = {
+    adapterId: 'identity-lock-fixture',
+    async startTurn(_session, input) {
+      calls += 1;
+      if (input.turnId === 'turn-identity-lock-first') {
+        markStarted();
+        await firstGate;
+      }
+      return {
+        outcome: 'propose',
+        body: { turnId: input.turnId },
+      };
+    },
+  };
+  const first = runtime.startTurn(adapter, session, {
+    runId: 'run-identity-lock-a',
+    participantId: 'participant-a',
+    turnId: 'turn-identity-lock-first',
+    turn: { attempt: 1 },
+  });
+  await started;
+  const competing = await runtime.startTurn(adapter, session, {
+    runId: 'run-identity-lock-b',
+    participantId: 'participant-b',
+    turnId: 'turn-identity-lock-competing',
+    turn: { attempt: 1 },
+  });
+  assert.equal(competing.ok, false, JSON.stringify(competing));
+  assert.equal(competing.code, 'turn_in_progress');
+  assert.equal(calls, 1, 'caller-controlled turn fields must not split the session lock');
+  releaseFirst();
+  const completed = await first;
+  assert.equal(completed.ok, true, JSON.stringify(completed));
+});
+
 test('recovery_ack_requires_both_request_ids', async () => {
   const approval = {
     approvalId: 'approval-exact-ack',
