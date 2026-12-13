@@ -5877,9 +5877,15 @@ test('native_claude_serialized_session_recovers_exact_authorization', async (t) 
 test('native_kimi_serialized_session_recovers_exact_authorization', async (t) => {
   const runId = 'run-native-kimi-serialized-recovery';
   const handlers = { current: null };
+  const deferredRequests = new Map();
+  const requestKey = (id) => `${typeof id}:${String(id)}`;
   const context = {
     async dispatchRequest(message) {
-      return handlers.current.onRequest(message);
+      const result = await handlers.current.onRequest(message);
+      if (result?.defer !== true) return result;
+      return new Promise((resolve, reject) => {
+        deferredRequests.set(requestKey(message.id), { resolve, reject });
+      });
     },
     async dispatchNotification(message) {
       return handlers.current.onNotification(message);
@@ -5957,6 +5963,13 @@ test('native_kimi_serialized_session_recovers_exact_authorization', async (t) =>
       return { exited: true, stdinClosed: true, signals: [] };
     },
     async notify() {},
+    async respond(id, result) {
+      const key = requestKey(id);
+      const pending = deferredRequests.get(key);
+      if (!pending) throw new Error(`unexpected native response target ${String(id)}`);
+      deferredRequests.delete(key);
+      pending.resolve(result);
+    },
   };
   const adapter = createKimiAcpAdapter({
     transportFactory: async (receivedHandlers) => {
