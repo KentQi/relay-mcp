@@ -24,6 +24,7 @@ import {
   writeManifestAtomic,
 } from '../config.mjs';
 import { generateEntryFiles } from './sync.mjs';
+import { GIT_OBJECT_ID_RE } from './facts.mjs';
 
 const CORE_FILES = ['START.md', 'SPEC.md', 'DECISIONS.md', 'TASKS.md', 'LOG.md'];
 const ENTRY_TPLS = new Set(['AGENTS.md.tpl', 'CLAUDE.md.tpl', 'GEMINI.md.tpl']);
@@ -326,7 +327,7 @@ export const relayInit = async (args = {}) => {
     if (giNote) created.push(giNote);
     const top = (await listTop(root)) || [];
     const baselineHead = await gitRun(root, 'rev-parse', '--verify', 'HEAD').catch(() => ({ ok: false, stdout: '' }));
-    const baselineSha = baselineHead.ok && /^[0-9a-f]{40}$/.test(baselineHead.stdout.trim())
+    const baselineSha = baselineHead.ok && GIT_OBJECT_ID_RE.test(baselineHead.stdout.trim())
       ? baselineHead.stdout.trim() : null;
     const manifest = {
       version: 1,
@@ -482,7 +483,7 @@ export const relayOnboard = async (args = {}) => {
     const baselineHead = git
       ? await gitRun(root, 'rev-parse', '--verify', 'HEAD').catch(() => ({ ok: false, stdout: '' }))
       : { ok: false, stdout: '' };
-    const baselineSha = baselineHead.ok && /^[0-9a-f]{40}$/.test(baselineHead.stdout.trim())
+    const baselineSha = baselineHead.ok && GIT_OBJECT_ID_RE.test(baselineHead.stdout.trim())
       ? baselineHead.stdout.trim() : null;
     const manifest = {
       ...collabConfig.manifest,
@@ -494,7 +495,7 @@ export const relayOnboard = async (args = {}) => {
       facts: old && old.facts
         ? {
           ...old.facts,
-          baselineSha: typeof old.facts.baselineSha === 'string' && /^[0-9a-f]{40}$/.test(old.facts.baselineSha)
+          baselineSha: typeof old.facts.baselineSha === 'string' && GIT_OBJECT_ID_RE.test(old.facts.baselineSha)
             ? old.facts.baselineSha : baselineSha,
         }
         : { enabled: true, since: stamp(), baselineSha },

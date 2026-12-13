@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { copyFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readFileSafe, assertNoSymlinkComponents, assertNotSymlinkFile, pruneBackupFiles, sha256Hex, writeFileAtomic } from './util.mjs';
+import { GIT_OBJECT_ID_RE } from './engines/facts.mjs';
 
 // —— 默认值(= v1.0.0 原值,勿随手改)——
 export const DEFAULT_CODE_ROOTS = ['src', 'lib', 'app'];      // verify.mjs R5 的 /^(src|lib|app)\//
@@ -280,7 +281,7 @@ export const readManifestConfig = async (root, { manifest: preloaded } = {}) => 
     facts: {
       enabled: !!(m && m.facts && m.facts.enabled === true),
       since: m && m.facts && typeof m.facts.since === 'string' && m.facts.since.trim() ? m.facts.since.trim() : null,
-      baselineSha: m && m.facts && typeof m.facts.baselineSha === 'string' && /^[0-9a-f]{40}$/.test(m.facts.baselineSha)
+      baselineSha: m && m.facts && typeof m.facts.baselineSha === 'string' && GIT_OBJECT_ID_RE.test(m.facts.baselineSha)
         ? m.facts.baselineSha : null,
     },
     // LOG 边界(T024/R12):活跃区行数/完成条目数超限 → WARN;strict 同 facts.strict 风格可升 ERROR。

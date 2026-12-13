@@ -1197,6 +1197,57 @@ try {
         git(root, 'rev-parse', '--show-object-format') === objectFormat,
         `L10: ${objectFormat} 夹具没有被默认 SHA-1 伪装`,
       );
+      if (objectFormat === 'sha256') {
+        const onboarded = await dispatch('relay_onboard', { root });
+        ok(!onboarded.isError, 'git_object_format_round_trip: SHA-256 项目 onboard 成功', resultText(onboarded));
+        const manifestPath = path.join(root, '.relay', 'manifest.json');
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        manifest.worktree = { ...(manifest.worktree || {}), enabled: true };
+        writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+        const tasksPath = path.join(root, 'TASKS.md');
+        writeFileSync(
+          tasksPath,
+          readFileSync(tasksPath, 'utf8').replace(
+            /(- \[ \] T003[^\n]*\n\s*)验收:[^\n]*/,
+            '$1验收: node -e "process.exit(0)"',
+          ),
+        );
+        mkdirSync(path.join(root, 'docs', 'archive'), { recursive: true });
+        writeFileSync(path.join(root, 'docs', 'archive', 'README.md'), '# fixture archive\n');
+        git(root, 'add', 'TASKS.md', '.relay/manifest.json', 'docs/archive/README.md');
+        git(root, 'commit', '-qm', 'fixture acceptance and archive');
+        const claimed = await dispatch('relay_claim', {
+          root,
+          task: 'T003',
+          model: 'sha256-fixture',
+          worktree: true,
+        });
+        ok(!claimed.isError, 'git_object_format_round_trip: SHA-256 claim 接受完整 64 位 baseSha', resultText(claimed));
+        if (!claimed.isError) {
+          const executionRoot = realpathSync(path.join(root, '.relay', 'worktrees', 'T003'));
+          mkdirSync(path.join(executionRoot, 'src'), { recursive: true });
+          writeFileSync(path.join(executionRoot, 'src', 'sha256.txt'), 'actual sha256 repository\n');
+          const ended = await dispatch('relay_session_end', {
+            root: executionRoot,
+            done_task: 'T003',
+            model: 'sha256-fixture',
+            summary: 'SHA-256 双提交与 R10 实测',
+            next: { title: '继续 SHA-256 兼容', acceptance: 'node -e "process.exit(0)"' },
+          });
+          ok(!ended.isError, 'git_object_format_round_trip: SHA-256 双提交完成', resultText(ended));
+          const verified = await dispatch('relay_verify', { root, full: true });
+          ok(!verified.isError && /\| R10 \| PASS \|/.test(resultText(verified)),
+            'git_object_format_round_trip: SHA-256 R10 独立复核通过', resultText(verified));
+          const registry = JSON.parse(readFileSync(path.join(root, '.relay', 'worktrees.json'), 'utf8'));
+          const record = registry.worktrees.find((item) => item.task === 'T003');
+          ok(record?.baseSha?.length === 64 && record?.controlSha?.length === 64,
+            'git_object_format_round_trip: registry 保留完整 64 位 base/control SHA');
+          const codeSha = git(executionRoot, 'rev-parse', 'HEAD');
+          const controlSha = git(root, 'rev-parse', 'HEAD');
+          ok(codeSha.length === 64 && controlSha.length === 64 && codeSha !== controlSha,
+            'git_object_format_round_trip: 代码与控制面 SHA 均为真实 64 位对象');
+        }
+      }
     }
   }
 

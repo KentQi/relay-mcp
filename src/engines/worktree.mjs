@@ -11,6 +11,7 @@ import {
 import { DEFAULT_WORKTREE_CONFIG, ensureGitignoreBaseline, readManifestConfig } from '../config.mjs';
 import { TASK_LINE_RE } from './verify.mjs';
 import { checkLegacyWriter, readClaimGeneration } from './collab/store.mjs';
+import { GIT_OBJECT_ID_RE } from './facts.mjs';
 
 export const WORKTREE_REGISTRY_REL = '.relay/worktrees.json';
 
@@ -82,7 +83,7 @@ const normalizedRegistryPath = (value) =>
   String(value ?? '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
 
 // 受管身份是可执行授权,不是普通提示:任何一条记录要参与 claim/session/cleanup 决策,
-// 都必须同时满足任务号、cacheDir/task 路径、relay/task 分支与 40-hex baseSha 契约。
+// 都必须同时满足任务号、cacheDir/task 路径、relay/task 分支与完整 Git oid 契约。
 export const managedRecordShapeError = (record, cacheDir) => {
   const task = String(record?.task ?? '');
   if (!/^T\d+$/.test(task)) return '注册表记录 task 非 T### 形态';
@@ -93,8 +94,8 @@ export const managedRecordShapeError = (record, cacheDir) => {
   if (String(record?.branch ?? '') !== `relay/${task}`) {
     return `注册表记录 branch=${JSON.stringify(record?.branch)} 与任务 ${task} 不匹配`;
   }
-  if (!/^[0-9a-f]{40}$/.test(String(record?.baseSha ?? ''))) {
-    return `注册表记录 baseSha 不是完整 40 位提交 SHA`;
+  if (!GIT_OBJECT_ID_RE.test(String(record?.baseSha ?? ''))) {
+    return `注册表记录 baseSha 不是完整提交 SHA`;
   }
   if (!['active', 'completed'].includes(String(record?.status ?? ''))) {
     return `注册表记录 status=${JSON.stringify(record?.status)} 非法`;
@@ -106,11 +107,11 @@ export const managedRecordShapeError = (record, cacheDir) => {
 // 只验证“是祖先”会允许把基点伪造到任务途中的提交,从而吞掉此前的协议漂移与事实范围。
 export const managedRecordBaseError = async (controlRoot, executionRoot, record) => {
   const taskHead = await gitRun(executionRoot, 'rev-parse', 'HEAD');
-  if (!taskHead.ok || !/^[0-9a-f]{40}$/.test(taskHead.stdout.trim())) {
+  if (!taskHead.ok || !GIT_OBJECT_ID_RE.test(taskHead.stdout.trim())) {
     return `无法读取任务分支 HEAD:${taskHead.stderr || taskHead.stdout || '未知错误'}`;
   }
   const mergeBase = await gitRun(controlRoot, 'merge-base', 'HEAD', taskHead.stdout.trim());
-  if (!mergeBase.ok || !/^[0-9a-f]{40}$/.test(mergeBase.stdout.trim())) {
+  if (!mergeBase.ok || !GIT_OBJECT_ID_RE.test(mergeBase.stdout.trim())) {
     return `无法计算 controlRoot/任务分支真实 merge-base:${mergeBase.stderr || mergeBase.stdout || '无共同祖先'}`;
   }
   const expected = mergeBase.stdout.trim();
