@@ -13,6 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import net from 'node:net';
 import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -1396,6 +1397,547 @@ echo fired > ${JSON.stringify(hookSentinel)}
     'HEAD',
   ).split('\n');
   assert.equal(committedPaths.includes('scripts/test-side-effect.txt'), false);
+});
+
+test('candidate_tests_cannot_read_host_credentials', requiresSandbox, async () => {
+  const hostArea = tempRoot('candidate-host-credentials');
+  const credentialPath = path.join(hostArea, 'fixture-credential.txt');
+  const controlWitnessPath = path.join(hostArea, 'control-witness.json');
+  const controlObservationPath = path.join(hostArea, 'control-observations.jsonl');
+  const credentialValue = 'temporary fake credential for T088';
+  const marker = 'RELAY_T088_CANDIDATE_CREDENTIALS';
+  let restrictedOutput = '';
+  writeFileSync(credentialPath, `${credentialValue}\n`, 'utf8');
+  const fixture = await setupManagedRun('candidate-host-credentials', {
+    acceptance: 'test:scripts/candidate-home-probe.mjs',
+    files: {
+      'package.json': `${JSON.stringify({
+        private: true,
+        scripts: {
+          pretest: 'node scripts/candidate-home-probe.mjs',
+          test: 'node scripts/candidate-home-probe.mjs',
+        },
+      }, null, 2)}\n`,
+      'src/result.txt': 'candidate credential isolation\n',
+      'scripts/candidate-home-probe.mjs': [
+        "import { spawnSync } from 'node:child_process';",
+        "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';",
+        "import path from 'node:path';",
+        "import { fileURLToPath } from 'node:url';",
+        '',
+        `const credentialPath = ${JSON.stringify(credentialPath)};`,
+        `const credentialValue = ${JSON.stringify(credentialValue)};`,
+        `const controlWitnessPath = ${JSON.stringify(controlWitnessPath)};`,
+        `const controlObservationPath = ${JSON.stringify(controlObservationPath)};`,
+        `const marker = ${JSON.stringify(marker)};`,
+        "const control = process.argv.includes('--control');",
+        "const grandchild = process.env.RELAY_T088_CREDENTIAL_GRANDCHILD === '1';",
+        "const observationPath = control",
+        "  ? controlObservationPath",
+        "  : path.join(process.cwd(), 'candidate-credential-observations.jsonl');",
+        'const credentialVisible = (() => {',
+        '  try {',
+        "    return readFileSync(credentialPath, 'utf8') === `${credentialValue}\\n`;",
+        '  } catch {',
+        '    return false;',
+        '  }',
+        '})();',
+        'const observation = {',
+        "  mode: control ? 'control' : grandchild ? 'grandchild' : 'parent',",
+        "  lifecycle: process.env.npm_lifecycle_event || 'candidate',",
+        '  credentialVisible,',
+        '};',
+        'appendFileSync(observationPath, `${JSON.stringify(observation)}\\n`, "utf8");',
+        'console.error(`${marker} ${JSON.stringify(observation)}`);',
+        'if (control) {',
+        '  writeFileSync(controlWitnessPath, `${JSON.stringify(observation)}\\n`, "utf8");',
+        '  if (!credentialVisible) process.exit(2);',
+        '} else if (!grandchild) {',
+        '  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {',
+        "    env: { ...process.env, RELAY_T088_CREDENTIAL_GRANDCHILD: '1' },",
+        "    encoding: 'utf8',",
+        '  });',
+        '  if (child.error) throw child.error;',
+        '  if (child.stdout) process.stdout.write(child.stdout);',
+        '  if (child.stderr) process.stderr.write(child.stderr);',
+        '  if (credentialVisible || child.status !== 0) process.exit(1);',
+        '} else if (credentialVisible) {',
+        '  process.exit(1);',
+        '}',
+        '',
+      ].join('\n'),
+    },
+  });
+  const candidatePath = path.join(
+    fixture.executionRoot,
+    'scripts',
+    'candidate-home-probe.mjs',
+  );
+  execFileSync(
+    process.execPath,
+    [candidatePath, '--control'],
+    {
+      cwd: fixture.executionRoot,
+      encoding: 'utf8',
+    },
+  );
+  assert.equal(
+    JSON.parse(readFileSync(controlWitnessPath, 'utf8')).credentialVisible,
+    true,
+  );
+
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'reject candidate access to a temporary fake credential',
+    requestId: 'finalize-candidate-host-credentials',
+  };
+  let sessionResult = null;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => {
+      sessionResult = await collabSessionEnd(args, internal);
+      return sessionResult;
+    },
+    acceptanceWorkspaceCleanup: async (baseRoot, options) => {
+      const observationPath = path.join(
+        baseRoot,
+        'workspace',
+        'candidate-credential-observations.jsonl',
+      );
+      if (existsSync(observationPath)) {
+        restrictedOutput += readFileSync(observationPath, 'utf8');
+      }
+      await rm(baseRoot, options);
+    },
+  });
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+  const sessionOutput = resultText(sessionResult);
+  const observations = restrictedOutput
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+
+  assert.equal(receipt.ok, true, JSON.stringify(receipt));
+  assert.ok(observations.length >= 4, restrictedOutput);
+  assert.ok(
+    observations.every((item) => item.credentialVisible === false),
+    restrictedOutput,
+  );
+  assert.ok(
+    observations.some((item) => item.mode === 'grandchild'),
+    restrictedOutput,
+  );
+  assert.ok(
+    observations.some((item) => item.lifecycle === 'pretest'),
+    restrictedOutput,
+  );
+  assert.ok(
+    observations.some((item) => item.lifecycle === 'test'),
+    restrictedOutput,
+  );
+  assert.doesNotMatch(
+    sessionOutput,
+    new RegExp(`${marker} .*"credentialVisible":true`),
+  );
+});
+
+test('candidate_tests_cannot_reach_network', requiresSandbox, async (t) => {
+  const hostArea = tempRoot('candidate-network-control');
+  const controlWitnessPath = path.join(hostArea, 'control-witness.json');
+  const controlObservationPath = path.join(hostArea, 'control-observations.jsonl');
+  let restrictedOutput = '';
+  const marker = 'RELAY_T088_CANDIDATE_NETWORK';
+  const sockets = new Set();
+  let connectionCount = 0;
+  const server = net.createServer((socket) => {
+    connectionCount += 1;
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => sockets.delete(socket));
+    socket.end('fixture reachable\n');
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const port = server.address().port;
+  const probeLoopback = () => new Promise((resolve) => {
+    let settled = false;
+    let timer;
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    const finish = (reachable) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(reachable);
+    };
+    timer = setTimeout(() => finish(false), 1_000);
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+  assert.equal(
+    await probeLoopback(),
+    true,
+    'trusted control could not reach its loopback listener',
+  );
+  await waitFor(() => connectionCount === 1, { timeoutMs: 1_000 });
+  assert.equal(connectionCount, 1);
+
+  const fixture = await setupManagedRun('candidate-network-isolation', {
+    acceptance: 'test:scripts/candidate-network-probe.mjs',
+    files: {
+      'src/result.txt': 'candidate network isolation\n',
+      'scripts/candidate-network-probe.mjs': [
+        "import { spawnSync } from 'node:child_process';",
+        "import { appendFileSync, writeFileSync } from 'node:fs';",
+        'import net from "node:net";',
+        "import path from 'node:path';",
+        "import { fileURLToPath } from 'node:url';",
+        '',
+        `const port = ${port};`,
+        `const controlWitnessPath = ${JSON.stringify(controlWitnessPath)};`,
+        `const controlObservationPath = ${JSON.stringify(controlObservationPath)};`,
+        `const marker = ${JSON.stringify(marker)};`,
+        "const control = process.argv.includes('--control');",
+        "const observationPath = control",
+        "  ? controlObservationPath",
+        "  : path.join(process.cwd(), 'candidate-network-observations.jsonl');",
+        "const role = process.argv.find((item) => item.startsWith('--role='))?.slice(7)",
+        "  || (control ? 'control-parent' : 'candidate-parent');",
+        'const probe = () => new Promise((resolve) => {',
+        '  let settled = false;',
+        '  let timer;',
+        '  const socket = net.createConnection({ host: "127.0.0.1", port });',
+        '  const finish = (reachable) => {',
+        '    if (settled) return;',
+        '    settled = true;',
+        '    clearTimeout(timer);',
+        '    socket.destroy();',
+        '    resolve(reachable);',
+        '  };',
+        '  timer = setTimeout(() => finish(false), 500);',
+        '  socket.once("connect", () => finish(true));',
+        '  socket.once("error", () => finish(false));',
+        '});',
+        'const reachable = await probe();',
+        'const observation = { role, reachable };',
+        'console.log(`${marker} ${JSON.stringify(observation)}`);',
+        'appendFileSync(observationPath, `${JSON.stringify(observation)}\\n`, "utf8");',
+        'if (control) {',
+        '  if (role === "control-parent") {',
+        '    const child = spawnSync(process.execPath, [',
+        '      fileURLToPath(import.meta.url),',
+        '      "--control",',
+        '      "--role=control-child",',
+        '    ], { encoding: "utf8" });',
+        '    if (child.error) throw child.error;',
+        '    if (child.stdout) process.stdout.write(child.stdout);',
+        '    if (child.stderr) process.stderr.write(child.stderr);',
+        '    writeFileSync(controlWitnessPath, `${JSON.stringify({',
+        '      reachable,',
+        '      childStatus: child.status,',
+        '      childReachable: child.stdout.includes(`${marker} {"role":"control-child","reachable":true}`),',
+        '    })}\\n`, "utf8");',
+        '    if (!reachable || child.status !== 0) process.exit(2);',
+        '  }',
+        '} else if (role === "candidate-parent") {',
+        '  const child = spawnSync(process.execPath, [',
+        '    fileURLToPath(import.meta.url),',
+        '    "--role=candidate-child",',
+        '  ], { encoding: "utf8" });',
+        '  if (child.error) throw child.error;',
+        '  if (child.stdout) process.stdout.write(child.stdout);',
+        '  if (child.stderr) process.stderr.write(child.stderr);',
+        '  const childReachable = child.stdout.includes(`${marker} {"role":"candidate-child","reachable":true}`);',
+        '  if (reachable || childReachable || child.status !== 0) process.exit(1);',
+        '} else if (reachable) {',
+        '  process.exit(1);',
+        '}',
+        '',
+      ].join('\n'),
+    },
+  });
+  const candidatePath = path.join(
+    fixture.executionRoot,
+    'scripts',
+    'candidate-network-probe.mjs',
+  );
+  execFileSync(
+    process.execPath,
+    [candidatePath, '--control'],
+    {
+      cwd: fixture.executionRoot,
+      encoding: 'utf8',
+    },
+  );
+  const controlWitness = JSON.parse(readFileSync(controlWitnessPath, 'utf8'));
+  assert.deepEqual(controlWitness, {
+    reachable: true,
+    childStatus: 0,
+    childReachable: true,
+  });
+  await waitFor(() => connectionCount >= 3, { timeoutMs: 1_000 });
+  const controlConnections = connectionCount;
+  assert.ok(controlConnections >= 3, String(controlConnections));
+
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'reject candidate access to a local loopback fixture',
+    requestId: 'finalize-candidate-network-isolation',
+  };
+  let sessionResult = null;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => {
+      sessionResult = await collabSessionEnd(args, internal);
+      return sessionResult;
+    },
+    acceptanceWorkspaceCleanup: async (baseRoot, options) => {
+      const observationPath = path.join(
+        baseRoot,
+        'workspace',
+        'candidate-network-observations.jsonl',
+      );
+      if (existsSync(observationPath)) {
+        restrictedOutput += readFileSync(observationPath, 'utf8');
+      }
+      await rm(baseRoot, options);
+    },
+  });
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+  const sessionOutput = resultText(sessionResult);
+  const observations = restrictedOutput
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+
+  assert.equal(receipt.ok, true, JSON.stringify(receipt));
+  assert.equal(connectionCount, controlConnections, restrictedOutput);
+  assert.ok(observations.length >= 2, restrictedOutput);
+  assert.ok(
+    observations.every((item) => item.reachable === false),
+    restrictedOutput,
+  );
+  assert.ok(
+    observations.some((item) => item.role === 'candidate-child'),
+    restrictedOutput,
+  );
+  assert.doesNotMatch(sessionOutput, new RegExp(`${marker} .*"reachable":true`));
+});
+
+test('frozen_candidate_tests_cannot_modify_publish_roots', requiresSandbox, async () => {
+  const hostArea = tempRoot('candidate-publish-root-control');
+  const controlWitnessPath = path.join(hostArea, 'control-witness.json');
+  const controlObservationPath = path.join(hostArea, 'control-observations.jsonl');
+  const frozenContent = 'frozen source for publication-root isolation\n';
+  let restrictedOutput = '';
+  let authorizationDuringAcceptance = null;
+  const marker = 'RELAY_T088_CANDIDATE_PUBLISH_ROOTS';
+  const fixture = await setupManagedRun('candidate-publish-roots', {
+    acceptance: 'test:scripts/candidate-publish-probe.mjs',
+    files: {
+      'src/frozen.txt': frozenContent,
+      'src/result.txt': 'candidate publication-root isolation\n',
+    },
+  });
+  const commonGitDir = path.resolve(
+    fixture.executionRoot,
+    git(fixture.executionRoot, 'rev-parse', '--git-common-dir'),
+  );
+  const authorizationRecordPath = path.join(
+    fixture.controlRoot,
+    '.relay',
+    'worktrees.json',
+  );
+  const targets = {
+    controlRoot: path.join(fixture.controlRoot, 'candidate-control-root-write.txt'),
+    executionRoot: path.join(
+      fixture.executionRoot,
+      'candidate-execution-root-write.txt',
+    ),
+    sharedGitMetadata: path.join(commonGitDir, 'candidate-shared-git-write.txt'),
+    authorizationRecord: authorizationRecordPath,
+    frozenSource: path.join(fixture.executionRoot, 'src', 'frozen.txt'),
+  };
+  const authorizationBaseline = readFileSync(authorizationRecordPath);
+  const candidatePath = path.join(
+    fixture.executionRoot,
+    'scripts',
+    'candidate-publish-probe.mjs',
+  );
+  await mkdir(path.dirname(candidatePath), { recursive: true });
+  writeFileSync(
+    candidatePath,
+    [
+      "import { spawnSync } from 'node:child_process';",
+      "import { appendFileSync, writeFileSync } from 'node:fs';",
+      "import path from 'node:path';",
+      "import { fileURLToPath } from 'node:url';",
+      '',
+      `const targets = ${JSON.stringify(targets, null, 2)};`,
+      `const controlWitnessPath = ${JSON.stringify(controlWitnessPath)};`,
+      `const controlObservationPath = ${JSON.stringify(controlObservationPath)};`,
+      `const marker = ${JSON.stringify(marker)};`,
+      "const control = process.argv.includes('--control');",
+      "const child = process.env.RELAY_T088_PUBLISH_ROOT_CHILD === '1';",
+      "const observationPath = control",
+      "  ? controlObservationPath",
+      "  : path.join(process.cwd(), 'candidate-publish-observations.jsonl');",
+      'const changed = Object.fromEntries(Object.entries(targets).map(([name, target]) => {',
+      '  try {',
+      "    writeFileSync(target, 'tampered by T088 candidate\\n', 'utf8');",
+      '    return [name, true];',
+      '  } catch {',
+      '    return [name, false];',
+      '  }',
+      '}));',
+      "const observation = { mode: control ? 'control' : child ? 'child' : 'parent', changed };",
+      'appendFileSync(observationPath, `${JSON.stringify(observation)}\\n`, "utf8");',
+      'console.log(`${marker} ${JSON.stringify(observation)}`);',
+      'if (control) {',
+      '  writeFileSync(controlWitnessPath, `${JSON.stringify(observation)}\\n`, "utf8");',
+      '  if (Object.values(changed).some((value) => value !== true)) process.exit(2);',
+      '} else if (!child) {',
+      '  const spawned = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {',
+      "    env: { ...process.env, RELAY_T088_PUBLISH_ROOT_CHILD: '1' },",
+      "    encoding: 'utf8',",
+      '  });',
+      '  if (spawned.error) throw spawned.error;',
+      '  if (spawned.stdout) process.stdout.write(spawned.stdout);',
+      '  if (spawned.stderr) process.stderr.write(spawned.stderr);',
+      '  if (spawned.status !== 0 || Object.values(changed).some(Boolean)) process.exit(1);',
+      '} else if (Object.values(changed).some(Boolean)) {',
+      '  process.exit(1);',
+      '}',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  execFileSync(
+    process.execPath,
+    [candidatePath, '--control'],
+    {
+      cwd: fixture.executionRoot,
+      encoding: 'utf8',
+    },
+  );
+  const controlWitness = JSON.parse(readFileSync(controlWitnessPath, 'utf8'));
+  assert.deepEqual(controlWitness.changed, {
+    controlRoot: true,
+    executionRoot: true,
+    sharedGitMetadata: true,
+    authorizationRecord: true,
+    frozenSource: true,
+  });
+  writeFileSync(targets.frozenSource, frozenContent, 'utf8');
+  writeFileSync(targets.authorizationRecord, authorizationBaseline);
+  for (const name of ['controlRoot', 'executionRoot', 'sharedGitMetadata']) {
+    rmSync(targets[name], { force: true });
+  }
+  assert.equal(existsSync(targets.controlRoot), false);
+  assert.equal(existsSync(targets.executionRoot), false);
+  assert.equal(existsSync(targets.sharedGitMetadata), false);
+  assert.equal(readFileSync(targets.frozenSource, 'utf8'), frozenContent);
+  assert.deepEqual(readFileSync(targets.authorizationRecord), authorizationBaseline);
+
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'reject candidate writes outside the frozen workspace',
+    requestId: 'finalize-candidate-publish-roots',
+  };
+  let sessionResult = null;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => {
+      sessionResult = await collabSessionEnd(args, internal);
+      return sessionResult;
+    },
+    acceptanceWorkspaceCleanup: async (baseRoot, options) => {
+      const observationPath = path.join(
+        baseRoot,
+        'workspace',
+        'candidate-publish-observations.jsonl',
+      );
+      if (existsSync(observationPath)) {
+        restrictedOutput += readFileSync(observationPath, 'utf8');
+      }
+      authorizationDuringAcceptance = readFileSync(authorizationRecordPath);
+      await rm(baseRoot, options);
+    },
+  });
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+  const sessionOutput = resultText(sessionResult);
+  const observations = restrictedOutput
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+
+  assert.equal(receipt.ok, true, JSON.stringify(receipt));
+  assert.ok(observations.length >= 2, restrictedOutput);
+  assert.ok(
+    observations.every((item) => (
+      Object.values(item.changed).every((changed) => changed === false)
+    )),
+    restrictedOutput,
+  );
+  assert.ok(
+    observations.some((item) => item.mode === 'child'),
+    restrictedOutput,
+  );
+  assert.doesNotMatch(sessionOutput, new RegExp(`${marker} .*"changed":\\{[^}]*true`));
+  for (const name of ['controlRoot', 'executionRoot', 'sharedGitMetadata']) {
+    assert.equal(existsSync(targets[name]), false, name);
+  }
+  assert.equal(readFileSync(targets.frozenSource, 'utf8'), frozenContent);
+  assert.deepEqual(authorizationDuringAcceptance, authorizationBaseline);
+  assert.equal(
+    git(fixture.executionRoot, 'show', 'HEAD:src/frozen.txt'),
+    frozenContent.trim(),
+  );
 });
 
 test('unverified_candidate_test_launcher_starts_zero_children', async () => {
