@@ -678,9 +678,20 @@ test('runtime_kimi_open_and_resume_route_updates_to_the_bound_session', async (t
       controlRoot: cwd,
       mode: 'result',
       userId: 'user-1',
+      grantVersion: 1,
+      nodes: [{
+        nodeId: 'node-kimi',
+        participantId: 'participant-1',
+        nodeRevision: 1,
+        grantVersion: 1,
+        writeScope: ['src/**'],
+      }],
     },
     node: {
       nodeId: 'node-kimi',
+      participantId: 'participant-1',
+      nodeRevision: 1,
+      grantVersion: 1,
       writeScope: ['src/**'],
     },
     participant: {

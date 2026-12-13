@@ -1875,8 +1875,34 @@ export const createCodexAppServerAdapter = (options = {}) => {
         return failure('invalid_request', 'invalid_request', 'turn is missing its event log');
       }
       const last = Number.isInteger(cursor) && cursor >= 0 ? cursor : 0;
-      const events = turn.events.filter((event) => event.seq > last);
-      const nextCursor = events.length ? events.at(-1).seq : last;
+      const acknowledgedRequestIds = new Set(
+        turn.events
+          .filter((event) => (
+            event?.type === 'authorization_ack'
+            || event?.type === 'authorization.ack'
+          ))
+          .map((event) => event.data?.officialRequestId)
+          .filter((officialRequestId) => (
+            typeof officialRequestId === 'string' && officialRequestId
+          )),
+      );
+      const events = turn.events.filter((event) => (
+        event?.seq > last
+        || (
+          event?.type === 'permission_request'
+          && !event.respondedAt
+          && !event.data?.respondedAt
+          && !acknowledgedRequestIds.has(event.data?.officialRequestId)
+        )
+      ));
+      const nextCursor = events.reduce(
+        (current, event) => (
+          Number.isSafeInteger(event?.seq)
+            ? Math.max(current, event.seq)
+            : current
+        ),
+        last,
+      );
       return success('events', {
         result: { events, nextCursor },
         events,

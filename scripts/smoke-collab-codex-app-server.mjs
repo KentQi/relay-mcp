@@ -921,6 +921,51 @@ test('probe_open_turns_and_native_resume_use_exact_profile_without_sandbox_polic
   assert.equal(log.some((entry) => entry.kind === 'unsafe_config'), false);
 });
 
+test('read_events_keeps_unconsumed_permission_before_cursor_without_replaying_consumed_request', async (t) => {
+  const fixture = makeAppServerFixture(t);
+  const adapter = await fixture.createAdapter();
+  const turn = {
+    adapterId: 'codex',
+    turnId: 'turn-codex-prior-permission-cursor',
+    events: [
+      {
+        seq: 5,
+        turnId: 'turn-codex-prior-permission-cursor',
+        type: 'permission_request',
+        data: {
+          officialRequestId: 'permission-request-unconsumed',
+        },
+      },
+      {
+        seq: 7,
+        turnId: 'turn-codex-prior-permission-cursor',
+        type: 'permission_request',
+        data: {
+          officialRequestId: 'permission-request-consumed',
+        },
+      },
+      {
+        seq: 10,
+        turnId: 'turn-codex-prior-permission-cursor',
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: 'permission-request-consumed',
+        },
+      },
+    ],
+  };
+
+  const read = await adapter.readEvents(turn, 10);
+  assert.equal(read.ok, true, JSON.stringify(read));
+  assert.deepEqual(
+    read.events
+      .filter((event) => event.type === 'permission_request')
+      .map((event) => event.data.officialRequestId),
+    ['permission-request-unconsumed'],
+  );
+  assert.equal(read.nextCursor, 10);
+});
+
 test('runtime_open_preserves_codex_session_identity_for_turn_and_events', async (t) => {
   const fixture = makeAppServerFixture(t);
   const adapter = await fixture.createAdapter();
@@ -988,9 +1033,20 @@ test('runtime_open_preserves_codex_session_identity_for_turn_and_events', async 
       controlRoot: fixture.directory,
       mode: 'result',
       userId: 'user-1',
+      grantVersion: 1,
+      nodes: [{
+        nodeId: 'node-codex',
+        participantId: 'participant-1',
+        nodeRevision: 1,
+        grantVersion: 1,
+        writeScope: [],
+      }],
     },
     node: {
       nodeId: 'node-codex',
+      participantId: 'participant-1',
+      nodeRevision: 1,
+      grantVersion: 1,
       writeScope: [],
     },
     participant: {

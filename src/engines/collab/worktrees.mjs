@@ -2683,6 +2683,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
     adapterId = null,
     userId = null,
     grantVersion = 1,
+    writeScope,
   } = {}) => {
     if (!safeId(runId) || !safeId(nodeId)) {
       return failure('invalid_request', 'invalid_request', 'runId and nodeId must be safe ids');
@@ -2699,6 +2700,9 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
     }
     if (!Number.isInteger(grantVersion) || grantVersion < 1) {
       return failure('invalid_request', 'invalid_request', 'grantVersion must be a positive integer');
+    }
+    if (!Array.isArray(writeScope) || writeScope.some((item) => typeof item !== 'string')) {
+      return failure('invalid_request', 'invalid_request', 'writeScope must be an array of paths');
     }
     const root = await resolveRoot();
     const objectFormat = await readGitObjectFormat(root);
@@ -2741,7 +2745,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
     }
     const fencePreflight = await preflightCollabExecutionFence({
       workspaceRoot: target,
-      writeScope: ['**'],
+      writeScope,
       denyReadRoots: [root],
       readPaths: [],
       readMode: 'approved-inputs',
@@ -2803,6 +2807,13 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
         }
         if (previous.mode !== 'result') {
           return failure('paused', 'workspace_conflict', 'node already owns an active worktree');
+        }
+        if (JSON.stringify(previous.writeScope) !== JSON.stringify(writeScope)) {
+          return failure(
+            'paused',
+            'write_scope_changed',
+            'active result workspace has another writeScope',
+          );
         }
         if (
           JSON.stringify(previous.inputRefs || []) !== JSON.stringify(inputRefsRead.value)
@@ -2879,7 +2890,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
         if (!contained(runBase, actual)) throw new Error('result workspace realpath escaped its run directory');
         const fenced = await createCollabExecutionFence({
           workspaceRoot: actual,
-          writeScope: ['**'],
+          writeScope,
           denyReadRoots: [root],
           readPaths: materializedReadPaths(materializedInputs),
           readMode: 'approved-inputs',

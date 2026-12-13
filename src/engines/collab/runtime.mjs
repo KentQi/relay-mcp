@@ -512,6 +512,9 @@ export class CollabRuntime {
     this.trustedStates.set(runId, {
       userId: state.userId || state.startGrant?.userId || null,
       startGrant: state.startGrant ? sanitize(state.startGrant) : null,
+      nodes: Array.isArray(state.run.nodes)
+        ? sanitize(state.run.nodes)
+        : null,
     });
     return success('captured', { runId });
   }
@@ -631,6 +634,54 @@ export class CollabRuntime {
         return failure('paused', 'artifact_input_mismatch', 'accepted artifacts do not match the current turn dependencies');
       }
     }
+    const trustedState = this.trustedStates.get(run.runId);
+    const authorizedNodes = Array.isArray(trustedState?.nodes)
+      ? trustedState.nodes
+      : (Array.isArray(run.nodes) ? run.nodes : null);
+    if (run.mode === 'result' && !authorizedNodes) {
+      return failure(
+        'paused',
+        'workspace_authorization_unavailable',
+        'result workspace requires a trusted run node authorization',
+      );
+    }
+    const authorizedNode = authorizedNodes
+      ? authorizedNodes.find((candidate) => candidate?.nodeId === node?.nodeId)
+      : null;
+    if (run.mode === 'result' && authorizedNodes) {
+      if (!authorizedNode) {
+        return failure(
+          'stale_turn',
+          'stale_turn',
+          'result workspace node is absent from the trusted run plan',
+        );
+      }
+      if (
+        node?.participantId !== authorizedNode.participantId
+        || node?.nodeRevision !== authorizedNode.nodeRevision
+        || (node?.grantVersion ?? run.grantVersion ?? 1)
+          !== (authorizedNode.grantVersion ?? run.grantVersion ?? 1)
+      ) {
+        return failure(
+          'stale_turn',
+          'stale_turn',
+          'result workspace node no longer matches the trusted run plan',
+        );
+      }
+      if (
+        collabConstraintsDigest(node?.writeScope || [])
+        !== collabConstraintsDigest(authorizedNode.writeScope || [])
+      ) {
+        return failure(
+          'paused',
+          'write_scope_mismatch',
+          'result workspace node scope differs from the trusted run plan',
+        );
+      }
+    }
+    const resultWriteScope = run.mode === 'result'
+      ? [...(authorizedNode?.writeScope || [])]
+      : [...(node?.writeScope || [])];
     const startGrant = this.startGrantFor(run.runId);
     const common = {
       runId: run.runId,
@@ -643,7 +694,11 @@ export class CollabRuntime {
       environment: run.environment || {},
       adapterId: participant.adapterId,
       userId: startGrant?.userId || run.userId || null,
-      grantVersion: node.grantVersion || run.grantVersion || 1,
+      grantVersion:
+        authorizedNode?.grantVersion
+        || node.grantVersion
+        || run.grantVersion
+        || 1,
     };
     const prepared = run.mode === 'worktree'
       ? await this.worktreeManager.createWriterWorktree({
@@ -656,6 +711,7 @@ export class CollabRuntime {
         })
       : await this.worktreeManager.createResultWorkspace({
           ...common,
+          writeScope: resultWriteScope,
           gitInputs: run.gitInputs || [],
         });
     if (!prepared?.ok) return normalizedFailure(prepared, 'prepareWorkspace', 'workspace_unavailable');
@@ -679,7 +735,18 @@ export class CollabRuntime {
     // sessions and adapter output are checked later as observations.
     const expectedWriteScope = run.mode === 'worktree'
       ? node.writeScope
-      : workspace.writeScope;
+      : resultWriteScope;
+    if (
+      run.mode === 'result'
+      && collabConstraintsDigest(workspace.writeScope || [])
+        !== collabConstraintsDigest(expectedWriteScope || [])
+    ) {
+      return failure(
+        'invalid_request',
+        'session_fence_mismatch',
+        'result workspace scope does not match the trusted run node',
+      );
+    }
     const brandedFence = isTrustedCollabExecutionFence(executionFence);
     const fenceCheck = await validateCollabExecutionFenceHandle(
       executionFence,
@@ -2645,7 +2712,6 @@ export class CollabRuntime {
     const permissionEvents = events.filter((event) => (
       event?.type === 'permission_request'
       && Number.isSafeInteger(event.seq)
-      && event.seq > cursor
       && !acknowledgedRequestIds.has(event.data?.officialRequestId)
     ));
     if (permissionEvents.length > 0) {

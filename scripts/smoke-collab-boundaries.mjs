@@ -3645,6 +3645,7 @@ test('result_mode_uses_isolated_workspace_and_can_register_git_input_hash', asyn
     const resultSpace = await manager.manager.createResultWorkspace({
       runId: 'run-result',
       nodeId: 'node-result',
+      writeScope: ['**'],
       inputRefs: ['plan'],
       dependencies: ['audit'],
       environment: { node: process.version },
@@ -3696,6 +3697,7 @@ test('result_git_inputs_materialize_once_and_later_rounds_keep_the_registered_by
     const request = {
       runId: 'run-result-snapshot',
       nodeId: 'node-result-snapshot',
+      writeScope: ['**'],
       inputRefs: ['plan'],
       dependencies: [],
       environment: { node: process.version },
@@ -3748,6 +3750,7 @@ test('result_git_input_crash_after_materialize_is_adopted_only_when_complete', a
   const request = {
     runId: 'run-result-crash-window',
     nodeId: 'node-result-crash-window',
+    writeScope: ['**'],
     inputRefs: ['plan'],
     dependencies: [],
     environment: { node: process.version },
@@ -3792,6 +3795,7 @@ test('result_git_input_unknown_or_incomplete_prestate_is_preserved_and_rejected'
   const request = {
     runId: 'run-result-unknown-input',
     nodeId: 'node-result-unknown-input',
+    writeScope: ['**'],
     inputRefs: ['plan'],
     dependencies: [],
     environment: { node: process.version },
@@ -3854,6 +3858,7 @@ test('result_git_directory_inputs_materialize_all_regular_files', async (t) => {
     const workspace = await manager.manager.createResultWorkspace({
       runId: 'run-result-directory',
       nodeId: 'node-result-directory',
+      writeScope: ['**'],
       inputRefs: ['bundle'],
       dependencies: [],
       environment: { node: process.version },
@@ -3896,6 +3901,7 @@ test('result_git_recovery_reuses_fixed_entries_without_per_file_git_spawns', asy
   const request = {
     runId: 'run-result-git-spawns',
     nodeId: 'node-result-git-spawns',
+    writeScope: ['**'],
     inputRefs: ['bundle'],
     dependencies: [],
     environment: { node: process.version },
@@ -3959,6 +3965,7 @@ test('_actual_result_fence_denies_unapproved_reads_or_reports_absent_backend', a
     const resultSpace = await manager.manager.createResultWorkspace({
       runId: 'run-result-read-fence',
       nodeId: 'node-result-read-fence',
+      writeScope: ['**'],
       inputRefs: ['approved-readme'],
       dependencies: [],
       environment: { node: process.version },
