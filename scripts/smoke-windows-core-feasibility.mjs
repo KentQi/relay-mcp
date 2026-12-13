@@ -757,23 +757,43 @@ test(IPC_CASE, { timeout: 60_000 }, async (t) => {
     const sampleSid = 'S-1-5-21-305700462-3032579219-2959144209-500';
     const utf16Bom = Buffer.concat([
       Buffer.from([0xff, 0xfe]),
-      Buffer.from('private acl 中文\r\nD:PAI(A;OICI;FA;;;LA)\r\n', 'utf16le'),
+      Buffer.from(
+        'private acl 中文\r\nD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)\r\n',
+        'utf16le',
+      ),
     ]);
     assert.equal(
-      assertProtectedSinglePrincipalSddl(decodeIcaclsSave(utf16Bom), sampleSid).trustee,
+      assertProtectedPrincipalSddl(decodeIcaclsSave(utf16Bom), sampleSid).trustee,
       'LA',
     );
     const nonAdminSid = 'S-1-5-21-305700462-3032579219-2959144209-1001';
     assert.equal(
-      assertProtectedSinglePrincipalSddl(
-        `private acl\r\nD:P(A;OICI;FA;;;${nonAdminSid})\r\n`,
+      assertProtectedPrincipalSddl(
+        `private acl\r\nD:P(A;OICI;FA;;;${nonAdminSid})(A;OICI;FA;;;SY)\r\n`,
         nonAdminSid,
       ).trustee,
       nonAdminSid,
     );
     assert.throws(
-      () => assertProtectedSinglePrincipalSddl('private acl\r\nD:(A;OICI;FA;;;WD)\r\n', nonAdminSid),
-      /protected DACL/,
+      () => assertProtectedPrincipalSddl(
+        `private acl\r\nD:(A;OICI;FA;;;${nonAdminSid})\r\n`,
+        nonAdminSid,
+      ),
+      /did not record a protected DACL/,
+    );
+    assert.throws(
+      () => assertProtectedPrincipalSddl(
+        `private acl\r\nD:P(A;OICI;FA;;;${nonAdminSid})(A;OICI;FA;;;BU)\r\n`,
+        nonAdminSid,
+      ),
+      /unexpected ACE trustee BU/,
+    );
+    assert.throws(
+      () => assertProtectedPrincipalSddl(
+        `private acl\r\nD:PAI(A;OICIID;FA;;;${nonAdminSid})(A;OICI;FA;;;${nonAdminSid})\r\n`,
+        nonAdminSid,
+      ),
+      /inherited ACE survived/,
     );
     report.windowsProbes.localIpc = {
       addressKind: WINDOWS ? 'named-pipe' : 'unix-socket',
@@ -794,7 +814,13 @@ const decodeIcaclsSave = (bytes) => {
   return bytes.includes(0) ? bytes.toString('utf16le') : bytes.toString('utf8');
 };
 
-const assertProtectedSinglePrincipalSddl = (sddlText, principalSid) => {
+// icacls /save abbreviates well-known SIDs. LA is the built-in Administrator
+// account (-500). SY (SYSTEM) and BA (Administrators) remain as explicit ACEs
+// from the default DACL of an elevated token; both can always take ownership
+// and are outside the per-user boundary this probe measures.
+const WINDOWS_SYSTEM_TRUSTEES = ['SY', 'BA'];
+
+const parseProtectedDacl = (sddlText) => {
   const lines = String(sddlText || '')
     .replace(/^\uFEFF/, '')
     .split(/\r?\n/)
@@ -802,19 +828,42 @@ const assertProtectedSinglePrincipalSddl = (sddlText, principalSid) => {
     .filter(Boolean);
   const daclLine = lines.find((line) => /^D:P/i.test(line));
   assert.ok(daclLine, `icacls /save did not record a protected DACL: ${clip(sddlText)}`);
-  const aces = [...daclLine.matchAll(/\(([^)]+)\)/g)].map((match) => match[1]);
-  assert.equal(aces.length, 1, `expected one explicit ACE after /inheritance:r /grant:r: ${clip(daclLine)}`);
-  const [aceType, flags, rights, , , trustee = ''] = aces[0].split(';');
-  assert.equal(aceType, 'A', `unexpected ACE type: ${aces[0]}`);
-  assert.match(flags || '', /OI/, `missing OI flag: ${aces[0]}`);
-  assert.match(flags || '', /CI/, `missing CI flag: ${aces[0]}`);
-  assert.equal(rights, 'FA', `expected full access (FA): ${aces[0]}`);
-  const allowedTrustees = principalSid.endsWith('-500') ? [principalSid, 'LA'] : [principalSid];
-  assert.ok(
-    allowedTrustees.includes(trustee),
-    `unexpected ACE trustee ${trustee} for principal ${principalSid}: ${clip(daclLine)}`,
+  assert.match(
+    daclLine,
+    /^D:P(AI)?(\(|$)/i,
+    `DACL is not protected from inheritance: ${clip(daclLine)}`,
   );
-  return { daclLine, trustee };
+  return {
+    daclLine,
+    aces: [...daclLine.matchAll(/\(([^)]+)\)/g)].map((match) => {
+      const [type, flags = '', rights, , , trustee = ''] = match[1].split(';');
+      return { raw: match[0], type, flags, rights, trustee };
+    }),
+  };
+};
+
+const assertProtectedPrincipalSddl = (sddlText, principalSid) => {
+  const { daclLine, aces } = parseProtectedDacl(sddlText);
+  const principalTrustees = principalSid.endsWith('-500') ? [principalSid, 'LA'] : [principalSid];
+  assert.ok(aces.length > 0, `protected DACL has no ACEs: ${clip(daclLine)}`);
+  for (const ace of aces) {
+    assert.equal(ace.type, 'A', `unexpected ACE type: ${ace.raw}`);
+    assert.match(ace.flags, /OI/, `missing OI flag: ${ace.raw}`);
+    assert.match(ace.flags, /CI/, `missing CI flag: ${ace.raw}`);
+    assert.doesNotMatch(ace.flags, /ID/, `inherited ACE survived /inheritance:r: ${ace.raw}`);
+    assert.equal(ace.rights, 'FA', `expected full access (FA): ${ace.raw}`);
+  assert.ok(
+      principalTrustees.includes(ace.trustee) || WINDOWS_SYSTEM_TRUSTEES.includes(ace.trustee),
+      `unexpected ACE trustee ${ace.trustee} for principal ${principalSid}: ${clip(daclLine)}`,
+  );
+  }
+  const granted = aces.filter((ace) => principalTrustees.includes(ace.trustee));
+  assert.equal(
+    granted.length,
+    1,
+    `expected exactly one ACE for the principal: ${clip(daclLine)}`,
+  );
+  return { daclLine, trustee: granted[0].trustee };
 };
 
 test(WINDOWS_CASE, {
@@ -898,7 +947,7 @@ test(WINDOWS_CASE, {
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const sddl = assertProtectedSinglePrincipalSddl(
+    const sddl = assertProtectedPrincipalSddl(
       decodeIcaclsSave(readFileSync(aclSavePath)),
       principalSid,
     );
