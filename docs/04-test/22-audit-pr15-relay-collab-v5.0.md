@@ -191,6 +191,7 @@ CI 事实已核：push run `49112118485` 与 PR run `49112124051` 均为 15/15 s
 - 实现边界：file content 只允许使用 dirfd-relative atomically-bound open。Linux 上将 `/proc/self/fd/<dirfd>/<child>` 作为 anchored 路径逐层打开目录和叶节点，并保持 parent/child fd；不再使用 pathname leaf open 后做事后 identity 证明。
 - 当前平台：macOS 与 Windows 没有这一 Node primitive，file artifact 注册、durable file verification 与 legacy metadata-only file verification 均以 `artifact_read_capability_unavailable` fail closed，绝不物化 bytes。Git artifact 继续可用。
 - 证据：Darwin 已确定性验证 pathname 对象替换直接 fail closed；注入式 capability seam 覆盖安全正例、metadata-only verification 和 durable parent swap 命中实际 `openFileAt` authority。原生 Linux `/proc/self/fd` 正例仍需在 Linux runner 取得后才可解除 R-02。
+- 测试矩阵：所有 file artifact 正例按能力分支。安全原语可用时走 anchored seam 成功路径；no-UID/Windows 条件下显式断言 `artifact_read_capability_unavailable` 且无 artifact registry/durable bytes。Node 26 Darwin 正常矩阵与 no-UID 模拟均为 `67/67`。
 - 兼容口径：metadata-only 文件记录仅在 capability 可用的平台保持兼容；在 macOS/Windows 当前同样 blocked。
 
 ### V5-26 Codex 序列化恢复在默认配置必然失败
