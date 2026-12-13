@@ -223,9 +223,10 @@ export const ensureCollabManifestConfig = (manifest) => {
 // 由状态变更入口 fail-closed。只读诊断可继续检查,但绝不能把损坏误当成合法默认配置。
 // manifest 可预解析传入(T022):runChecks 已经把 manifest.json 读/解析一次,
 // 这里不再重复读盘——单轮 verify 对 manifest 的读取次数恒为 1。
-export const readManifestConfig = async (root, { manifest: preloaded } = {}) => {
+export const readManifestConfig = async (root, { manifest: preloaded, includeSource = false } = {}) => {
   let m = null;
   let manifestHash = null;
+  let manifestSource = null;
   let manifestCorrupt = false;
   let manifestError = '';
   if (preloaded !== undefined) {
@@ -241,6 +242,7 @@ export const readManifestConfig = async (root, { manifest: preloaded } = {}) => 
         if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error('应是 JSON 对象');
         m = p;
         manifestHash = sha256Hex(raw);
+        if (includeSource) manifestSource = raw;
       }
     } catch (e) {
       manifestCorrupt = true;
@@ -255,6 +257,7 @@ export const readManifestConfig = async (root, { manifest: preloaded } = {}) => 
   const timeout = m?.acceptance?.timeoutMs;
   return {
     manifest: m,
+    ...(includeSource ? { manifestSource } : {}),
     manifestHash,
     manifestCorrupt,
     manifestError,

@@ -48,7 +48,7 @@ const relaySyncCollabConfigUpgrade = async (root, initialGuard) => {
     if (!guard.allowed && guard.code !== 'managed_binding_active') {
       return collabWriteBlocked(guard);
     }
-    const { manifest, manifestHash, manifestCorrupt, manifestError } = await readManifestConfig(root);
+    const { manifest, manifestHash, manifestSource, manifestCorrupt, manifestError } = await readManifestConfig(root, { includeSource: true });
     if (manifestCorrupt) return err(`${manifestError}。修复:恢复可读的 manifest JSON 后重跑 relay_sync。`);
     if (!manifest) return collabWriteBlocked(initialGuard);
     const collabConfig = ensureCollabManifestConfig(manifest);
@@ -58,11 +58,9 @@ const relaySyncCollabConfigUpgrade = async (root, initialGuard) => {
     if (!collabConfig.updated) return collabWriteBlocked(initialGuard);
     manifest.collab = collabConfig.manifest.collab;
     const manifestPath = join(root, '.relay', 'manifest.json');
-    const manifestRaw = await readFileSafe(manifestPath, null);
-    if (manifestRaw == null) throw new Error('manifest 在升级期间消失');
     const backup = await writeManifestAtomic(
       manifestPath,
-      manifestWithCollabText(manifestRaw, manifest.collab),
+      manifestWithCollabText(manifestSource, manifest.collab),
       {
         expectedHash: manifestHash,
         fencing: async () => {
@@ -112,92 +110,48 @@ const existingEol = (text) => {
   return crlf > lf ? '\r\n' : '\n';
 };
 
-const jsonStringEnd = (source, start) => {
-  for (let i = start + 1; i < source.length; i += 1) {
-    if (source[i] === '\\') i += 1;
-    else if (source[i] === '"') return i;
-  }
-  throw new Error('manifest JSON 字符串未闭合');
-};
-
-const skipJsonValue = (source, start) => {
-  const first = source[start];
-  if (first === '"') return jsonStringEnd(source, start) + 1;
-  if (first === '{' || first === '[') {
-    const stack = [first];
-    for (let i = start + 1; i < source.length; i += 1) {
-      if (source[i] === '"') {
-        i = jsonStringEnd(source, i);
-        continue;
-      }
-      if (source[i] === '{' || source[i] === '[') stack.push(source[i]);
-      else if (source[i] === '}' || source[i] === ']') {
-        stack.pop();
-        if (!stack.length) return i + 1;
-      }
-    }
-    throw new Error('manifest JSON 复合值未闭合');
-  }
-  let i = start;
-  while (i < source.length && !/[\s,}\]]/.test(source[i])) i += 1;
-  return i;
-};
-
-const findTopLevelJsonProperty = (source, key) => {
+// 只定位已通过 JSON.parse 的文本。跳过字符串中的分隔符，重复键取最后生效的值。
+const propertyRange = (source, key) => {
   let depth = 0;
-  for (let i = 0; i < source.length;) {
-    if (source[i] === '"') {
-      const end = jsonStringEnd(source, i);
-      if (depth === 1) {
-        let colon = end + 1;
-        while (/\s/.test(source[colon])) colon += 1;
-        if (source[colon] === ':') {
-          let valueStart = colon + 1;
-          while (/\s/.test(source[valueStart])) valueStart += 1;
-          if (JSON.parse(source.slice(i, end + 1)) === key) {
-            return { valueStart, valueEnd: skipJsonValue(source, valueStart) };
-          }
-        }
-      }
-      i = end + 1;
-      continue;
+  let start = null;
+  let range = null;
+  for (const token of source.matchAll(/"(?:\\.|[^"\\])*"|[{}\[\],]/g)) {
+    const value = token[0];
+    if (depth === 1 && start !== null && (value === ',' || value === '}')) {
+      range = [start, start + source.slice(start, token.index).trimEnd().length];
+      start = null;
     }
-    if (source[i] === '{' || source[i] === '[') depth += 1;
-    else if (source[i] === '}' || source[i] === ']') depth -= 1;
-    i += 1;
+    if (value === '{' || value === '[') depth++;
+    else if (value === '}' || value === ']') depth--;
+    else if (depth === 1 && value.startsWith('"') && JSON.parse(value) === key) {
+      const after = token.index + value.length;
+      const colon = source.slice(after).match(/^\s*:\s*/);
+      if (colon) start = after + colon[0].length;
+    }
   }
-  return null;
+  return range;
 };
 
-// manifest 升级只补 collab。既有 collab 仅替换其值文本，缺失时在原顶层对象末尾插入；
-// 两者都按原文件的 compact/缩进/EOL 渲染，保留外层字节与尾随空白。
-const manifestWithCollabText = (raw, collab) => {
-  const source = String(raw);
-  const eol = existingEol(source);
-  const rootClose = source.lastIndexOf('}');
-  if (rootClose < 0) throw new Error('manifest 顶层对象缺少结束花括号');
-  const rootOpen = source.indexOf('{');
-  const compact = !/[\r\n]/.test(source.slice(rootOpen + 1, rootClose));
-  const indentMatch = source.match(/(?:^|\r?\n)([ \t]+)"/);
-  const indent = compact ? '' : (indentMatch?.[1] || '  ');
-  const rendered = JSON.stringify(collab, null, indent).replace(/\n/g, eol);
-  const nested = indent ? rendered.replaceAll(eol, `${eol}${indent}`) : rendered;
-  const existing = findTopLevelJsonProperty(source, 'collab');
-  if (existing) {
-    return `${source.slice(0, existing.valueStart)}${nested}${source.slice(existing.valueEnd)}`;
+const manifestWithCollabText = (source, collab) => {
+  const existing = propertyRange(source, 'collab');
+  const [start, end] = existing || [0, source.length];
+  const object = source.slice(start, end);
+  const key = existing ? 'legacyWriterGuardVersion' : 'collab';
+  const value = existing ? collab.legacyWriterGuardVersion : collab;
+  const prior = existing && propertyRange(object, key);
+  if (prior) {
+    return source.slice(0, start + prior[0]) + JSON.stringify(value) + source.slice(start + prior[1]);
   }
-
-  let insertAt = rootClose;
-  while (insertAt > 0 && /[\t\n\r ]/.test(source[insertAt - 1])) insertAt -= 1;
-  const body = source.slice(rootOpen + 1, insertAt);
-  if (!/[\r\n]/.test(body)) {
-    const separator = body.trim() ? ',' : '';
-    return `${source.slice(0, insertAt)}${separator}${JSON.stringify('collab')}:${rendered}${source.slice(insertAt)}`;
-  }
-
-  const property = `${indent}${JSON.stringify('collab')}: ${nested}`;
-  const separator = body.trim() ? ',' : '';
-  return `${source.slice(0, insertAt)}${separator}${eol}${property}${source.slice(insertAt)}`;
+  const before = object.slice(0, object.lastIndexOf('}'));
+  const at = start + before.trimEnd().length;
+  const separator = before.trimEnd().endsWith('{') ? '' : ',';
+  const multiline = /[\r\n]/.test(before);
+  const eol = multiline ? existingEol(source) : '';
+  const unit = source.match(/(?:^|\n)([ \t]+)"/)?.[1] || '  ';
+  const indent = multiline ? unit.repeat(existing ? 2 : 1) : '';
+  const rendered = JSON.stringify(value, null, multiline ? unit : '').replaceAll('\n', eol + indent);
+  const property = JSON.stringify(key) + (multiline ? ': ' : ':') + rendered;
+  return source.slice(0, at) + separator + eol + indent + property + source.slice(at);
 };
 
 const relOf = (root, p) => (p ? relative(root, p) : '(无)');
@@ -377,7 +331,7 @@ export const relaySync = async (args = {}) => {
       operation: 'legacy_protocol_write',
     });
     if (!lockedGuard.allowed) return collabWriteBlocked(lockedGuard);
-    const { manifest, manifestHash, manifestCorrupt, manifestError } = await readManifestConfig(root);
+    const { manifest, manifestHash, manifestSource, manifestCorrupt, manifestError } = await readManifestConfig(root, { includeSource: true });
     if (manifestCorrupt) return err(`${manifestError}。修复:恢复可读的 manifest JSON 后重跑 relay_sync。`);
     if (!manifest) {
       return err([
@@ -402,11 +356,9 @@ export const relaySync = async (args = {}) => {
     if (collabConfig.updated) {
       const manifestPath = join(root, '.relay', 'manifest.json');
       manifest.collab = collabConfig.manifest.collab;
-      const manifestRaw = await readFileSafe(manifestPath, null);
-      if (manifestRaw == null) throw new Error('manifest 在升级期间消失');
       const backup = await writeManifestAtomic(
         manifestPath,
-        manifestWithCollabText(manifestRaw, manifest.collab),
+        manifestWithCollabText(manifestSource, manifest.collab),
         {
           expectedHash: manifestHash,
           fencing: async () => {

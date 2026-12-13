@@ -95,6 +95,19 @@ try {
 
   console.log('\n== 3b. manifest 补 collab 时保留原有 JSON 格式与幂等 ==');
   {
+    const dir = fresh('sync-effective-collab');
+    const manifestPath = path.join(dir, '.relay', 'manifest.json');
+    const initial = JSON.parse(read(manifestPath));
+    delete initial.collab;
+    const prefix = JSON.stringify(initial).slice(0, -1)
+      + ',"collab":{"old":true},"nested":{"collab":{}},"coll\\u0061b":';
+    const body = '{ "user" : ["}", {"x":1}]';
+    write(manifestPath, prefix + body + '}}\r\n');
+    const result = cli('relay_sync', { root: dir });
+    ok(result.status === 0 && read(manifestPath) === prefix + body + ',"legacyWriterGuardVersion":1}}\r\n',
+      'N-41: 更新最后生效的顶层 collab，保留重复键和对象内已有字节', out(result));
+  }
+  {
     const cases = [
       { name: 'compact + 无尾随换行', indent: null, eol: '', trailing: '' },
       { name: '2 空格 + LF + 尾随换行', indent: 2, eol: '\n', trailing: '\n' },
