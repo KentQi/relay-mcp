@@ -21,7 +21,6 @@ import {
   assertNoSymlinkComponents,
   assertNotSymlinkFile,
   ensureDir,
-  gitRun as rawGitRun,
   readFileSafe,
   sha256Hex,
   writeFileAtomic,
@@ -36,6 +35,12 @@ import {
   createCollabExecutionFence,
   preflightCollabExecutionFence,
 } from './execution-fence.mjs';
+import {
+  LITERAL_GIT_ENV,
+  trustedGitArgs,
+  trustedGitEnvironment,
+  trustedGitRun as gitRun,
+} from './git.mjs';
 import { validateCollabWrite } from './permissions.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -46,76 +51,6 @@ const MAX_CAPTURE_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_CAPTURE_TOTAL_BYTES = 64 * 1024 * 1024;
 const MAX_CAPTURE_FILES = 2048;
 const ARTIFACT_INPUT_MANIFEST = '.artifacts.json';
-const literalGitObjects = {
-  GIT_NO_REPLACE_OBJECTS: '1',
-  GIT_OPTIONAL_LOCKS: '0',
-};
-const noHooksPath = process.platform === 'win32' ? 'NUL' : '/dev/null';
-const nullConfigPath = process.platform === 'win32' ? 'NUL' : '/dev/null';
-
-const rawLiteralGitOptions = {
-  __gitOpts: true,
-  env: {
-    ...literalGitObjects,
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: nullConfigPath,
-  },
-};
-
-const disabledFilterArgs = async (root) => {
-  const configured = await rawGitRun(
-    root,
-    'config',
-    '--local',
-    '--name-only',
-    '--get-regexp',
-    '^filter\\..*\\.(clean|smudge|process)$',
-    rawLiteralGitOptions,
-  );
-  if (!configured.ok) return [];
-  const drivers = new Set();
-  for (const key of configured.stdout.split('\n').map((line) => line.trim()).filter(Boolean)) {
-    const match = key.match(/^filter\.(.+)\.(?:clean|smudge|process)$/);
-    if (match) drivers.add(match[1]);
-  }
-  return [...drivers].flatMap((driver) => [
-    '-c', `filter.${driver}.clean=`,
-    '-c', `filter.${driver}.smudge=`,
-    '-c', `filter.${driver}.process=`,
-    '-c', `filter.${driver}.required=false`,
-  ]);
-};
-
-const trustedGitArgs = async (root) => [
-  '-c', `core.hooksPath=${noHooksPath}`,
-  '-c', 'core.fsmonitor=false',
-  '-c', 'core.untrackedCache=false',
-  '-c', `core.attributesFile=${nullConfigPath}`,
-  '-c', 'submodule.recurse=false',
-  '-c', 'diff.external=',
-  ...await disabledFilterArgs(root),
-];
-
-const gitRun = async (root, ...input) => {
-  const args = [...input];
-  const options = args.at(-1)?.__gitOpts === true ? args.pop() : {};
-  return rawGitRun(
-    root,
-    ...await trustedGitArgs(root),
-    ...args,
-    {
-      ...options,
-      __gitOpts: true,
-      env: {
-        ...process.env,
-        ...(options.env || {}),
-        ...literalGitObjects,
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: nullConfigPath,
-      },
-    },
-  );
-};
 
 const failure = (status, code, message, details = null) => ({
   ok: false,
@@ -436,12 +371,7 @@ const gitOutput = async (cwd, object, filePath) => {
       {
         encoding: 'buffer',
         maxBuffer: MAX_ARTIFACT_BYTES,
-        env: {
-          ...process.env,
-          ...literalGitObjects,
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_GLOBAL: nullConfigPath,
-        },
+        env: trustedGitEnvironment(),
       },
     );
     return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
@@ -492,13 +422,7 @@ const treeManifest = async (root, tree, env = {}) => {
         encoding: 'buffer',
         timeout: 8000,
         maxBuffer: MAX_INPUT_BYTES,
-        env: {
-          ...process.env,
-          ...env,
-          ...literalGitObjects,
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_GLOBAL: nullConfigPath,
-        },
+        env: trustedGitEnvironment(env, { literalLast: true }),
       },
     );
     const bytes = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
@@ -530,13 +454,7 @@ const gitBuffer = async (root, args, env = {}) => {
       encoding: 'buffer',
       timeout: 8000,
       maxBuffer: MAX_CAPTURE_TOTAL_BYTES + (4 * 1024 * 1024),
-      env: {
-        ...process.env,
-        ...literalGitObjects,
-        ...env,
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: nullConfigPath,
-      },
+      env: trustedGitEnvironment(env),
     });
     return { ok: true, stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout) };
   } catch (error) {
@@ -1212,7 +1130,7 @@ const artifactTreeChanges = async (root, baseSha, tree) => {
   const diff = await gitBuffer(root, [
     'diff-tree', '-r', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-commit-id',
     '--no-ext-diff', '--no-textconv', '--no-relative', baseSha, tree, '--',
-  ], literalGitObjects);
+  ], LITERAL_GIT_ENV);
   const records = diff.ok ? splitNullBuffer(diff.stdout) : null;
   if (!records || records.length % 2 !== 0 || records.length > 2 * MAX_CAPTURE_FILES) {
     return failure('paused', 'artifact_input_invalid', 'accepted tree delta is unreadable or exceeds the file budget');
@@ -1266,12 +1184,7 @@ const gitInputBlobEntries = async (root, input) => {
       {
         encoding: 'buffer',
         maxBuffer: MAX_ARTIFACT_BYTES,
-        env: {
-          ...process.env,
-          ...literalGitObjects,
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_GLOBAL: nullConfigPath,
-        },
+        env: trustedGitEnvironment(),
       },
     ));
   } catch (error) {
@@ -1345,12 +1258,7 @@ const gitBlobBatch = async (root, objectIds, { includeBytes = false } = {}) => {
     const child = spawn('git', ['-C', root, ...safetyArgs, 'cat-file', '--batch'], {
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        ...literalGitObjects,
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: nullConfigPath,
-      },
+      env: trustedGitEnvironment(),
     });
     const chunks = [];
     let outputBytes = 0;

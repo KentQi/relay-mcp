@@ -23,6 +23,10 @@ import {
   isTrustedCollabExecutionFence,
   validateCollabExecutionFenceHandle,
 } from './execution-fence.mjs';
+import {
+  LITERAL_GIT_ENV,
+  trustedGitRun as gitRun,
+} from './git.mjs';
 import { validateCollabWrite } from './permissions.mjs';
 import {
   isGitObjectId,
@@ -42,7 +46,6 @@ import { createCollabWorktreeManager } from './worktrees.mjs';
 import {
   assertNoSymlinkComponents,
   claimLockExpiry,
-  gitRun as rawGitRun,
   parseLockContent,
 } from '../../util.mjs';
 import '../session.mjs';
@@ -70,76 +73,6 @@ const ACCEPTANCE_SENSITIVE = new Set([
 ]);
 const MAX_ACCEPTANCE_FILES = 10_000;
 const MAX_ACCEPTANCE_BYTES = 128 * 1024 * 1024;
-const literalGitEnv = {
-  GIT_NO_REPLACE_OBJECTS: '1',
-  GIT_OPTIONAL_LOCKS: '0',
-};
-const noHooksPath = process.platform === 'win32' ? 'NUL' : '/dev/null';
-const nullConfigPath = process.platform === 'win32' ? 'NUL' : '/dev/null';
-
-const rawGitOptions = {
-  __gitOpts: true,
-  env: {
-    ...literalGitEnv,
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: nullConfigPath,
-  },
-};
-
-const disabledFilterArgs = async (root) => {
-  const configured = await rawGitRun(
-    root,
-    'config',
-    '--local',
-    '--name-only',
-    '--get-regexp',
-    '^filter\\..*\\.(clean|smudge|process)$',
-    rawGitOptions,
-  );
-  if (!configured.ok) return [];
-  const drivers = new Set();
-  for (const key of configured.stdout.split('\n').map((line) => line.trim()).filter(Boolean)) {
-    const match = key.match(/^filter\.(.+)\.(?:clean|smudge|process)$/);
-    if (match) drivers.add(match[1]);
-  }
-  return [...drivers].flatMap((driver) => [
-    '-c', `filter.${driver}.clean=`,
-    '-c', `filter.${driver}.smudge=`,
-    '-c', `filter.${driver}.process=`,
-    '-c', `filter.${driver}.required=false`,
-  ]);
-};
-
-const trustedGitArgs = async (root) => [
-  '-c', `core.hooksPath=${noHooksPath}`,
-  '-c', 'core.fsmonitor=false',
-  '-c', 'core.untrackedCache=false',
-  '-c', `core.attributesFile=${nullConfigPath}`,
-  '-c', 'submodule.recurse=false',
-  '-c', 'diff.external=',
-  ...await disabledFilterArgs(root),
-];
-
-const gitRun = async (root, ...input) => {
-  const args = [...input];
-  const options = args.at(-1)?.__gitOpts === true ? args.pop() : {};
-  return rawGitRun(
-    root,
-    ...await trustedGitArgs(root),
-    ...args,
-    {
-      ...options,
-      __gitOpts: true,
-      env: {
-        ...process.env,
-        ...(options.env || {}),
-        ...literalGitEnv,
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: nullConfigPath,
-      },
-    },
-  );
-};
 const isAcceptanceSensitive = (name) => {
   const lower = name.toLowerCase();
   return (
@@ -539,7 +472,7 @@ const captureWorkingTree = async (executionRoot, head) => {
     fail('tree_capture_failed', 'repository object format is unavailable');
   }
   const env = {
-    ...literalGitEnv,
+    ...LITERAL_GIT_ENV,
     GIT_INDEX_FILE: indexPath,
   };
   try {
@@ -578,7 +511,7 @@ const captureWorkingTree = async (executionRoot, head) => {
 const gitOrFail = async (root, ...args) => {
   const result = await gitRun(root, ...args, {
     __gitOpts: true,
-    env: { ...literalGitEnv },
+    env: { ...LITERAL_GIT_ENV },
   });
   if (!result.ok) {
     fail('git_error', result.stderr || result.stdout || `git ${args.join(' ')} failed`);
