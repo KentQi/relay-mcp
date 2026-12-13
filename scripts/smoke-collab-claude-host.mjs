@@ -756,7 +756,9 @@ test('claude_host_disconnect_before_authorization_records_no_ack', async (t) => 
     stderr: 'provider socket closed before authorization',
   });
   const failed = await authorization;
-  assert.equal(failed.status, 'error', JSON.stringify(failed));
+  assert.equal(failed.status, 'effect_unknown', JSON.stringify(failed));
+  assert.equal(failed.result.code, 'permission_response_not_written');
+  assert.equal(failed.result.details.written, false);
   const ack = failed.turn.events.find((event) => event.type === 'authorization_ack');
   assert.equal(
     ack,
@@ -854,6 +856,7 @@ test('claude_permission_delivery_is_bounded_when_broker_never_reports', async (t
   );
   const elapsedMs = Date.now() - startedAt;
   assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.status, 'effect_unknown', JSON.stringify(failed));
   assert.equal(failed.result.code, 'permission_response_not_written');
   assert.equal(failed.result.details.error, 'response_delivery_timeout');
   assert.ok(elapsedMs >= 50, `delivery settled too early: ${elapsedMs}ms`);
@@ -992,6 +995,7 @@ test('claude_permission_delivery_fails_closed_when_broker_terminates', async (t)
   );
   const elapsedMs = authorizationSettledAt - startedAt;
   assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.status, 'effect_unknown', JSON.stringify(failed));
   assert.equal(failed.result.code, 'permission_response_not_written');
   assert.equal(failed.result.details.error, 'turn_cancelled');
   assert.ok(
@@ -1081,6 +1085,79 @@ test('claude_host_records_ack_after_provider_accepts_allow_continuation', async 
   assert.equal(ack.data.decision, 'allow');
 });
 
+test('claude_host_post_decision_terminal_failure_is_effect_unknown', async (t) => {
+  const { createClaudePermissionHostAdapter } = await loadHostAdapter();
+  const fake = await createFakeClaude(t, 'unused');
+  const invocations = [];
+  let rejectRun;
+  let runSettled = false;
+  const runResult = new Promise((resolve, reject) => {
+    rejectRun = reject;
+  });
+  t.after(() => {
+    if (runSettled) return;
+    runSettled = true;
+    rejectRun(new Error('test cleanup'));
+  });
+  const adapter = createClaudePermissionHostAdapter({
+    binary: fake.binary,
+    profile: trustedProfile(),
+    runCommand: async () => runResult,
+    permissionTtlMs: 5000,
+    terminationGraceMs: 250,
+  });
+  await measureAdapter(adapter);
+  const opened = await adapter.openSession({
+    runId: 'run-1',
+    participantId: 'claude-audit',
+    role: 'audit',
+    cwd: ROOT,
+    model: 'fixture-model',
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 7,
+    executionFence: executionFence((invocation) => invocations.push(invocation)),
+    sessionId: HOST_SESSION_ID,
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+
+  const { pending, provider } = await beginClaudeBrokerPermission({
+    adapter,
+    session: opened.session,
+    invocations,
+    turnId: 'turn-terminal-after-write',
+    nodeId: 'node-terminal-after-write',
+  });
+  const permission = pending.turn.permissionRequests[0];
+  const authorization = adapter.respondPermission(
+    permission,
+    trustedDecision(permission, { decision: 'allow' }),
+  );
+  const providerReceipt = await provider.response;
+  assert.equal(
+    JSON.parse(providerReceipt.result.content[0].text).behavior,
+    'allow',
+    'the decision must reach the provider before terminal failure is observed',
+  );
+
+  runSettled = true;
+  rejectRun(new Error('provider failed after permission write'));
+  const failed = await within(authorization, 1000, 'authorization did not settle');
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.status, 'effect_unknown', JSON.stringify(failed));
+  assert.equal(failed.result.code, 'turn_failed');
+  assert.deepEqual(failed.result.details, {
+    exitCode: null,
+    signal: null,
+    stderr: 'provider failed after permission write',
+  });
+  assert.equal(
+    failed.turn.events.some((event) => event.type === 'authorization_ack'),
+    false,
+    'a terminal provider failure must not produce an authorization ACK',
+  );
+});
+
 test('claude_host_terminal_before_authorization_records_no_ack', async (t) => {
   const { createClaudePermissionHostAdapter } = await loadHostAdapter();
   const fake = await createFakeClaude(t, 'unused');
@@ -1144,6 +1221,7 @@ test('claude_host_terminal_before_authorization_records_no_ack', async (t) => {
 
   const failed = await authorization;
   assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.status, 'error', JSON.stringify(failed));
   assert.equal(failed.result.code, 'provider_terminal_before_authorization');
   assert.equal(
     failed.turn.events.some((event) => event.type === 'authorization_ack'),

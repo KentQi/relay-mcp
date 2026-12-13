@@ -1773,7 +1773,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       const delivery = await pending.responseDelivered;
       if (!delivery.ok) {
         return failure(
-          'error',
+          'effect_unknown',
           'permission_response_not_written',
           delivery.written
             ? 'permission response was not bound to the official request'
@@ -1789,7 +1789,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         || eventsBeforeDelivery.some((event) => event?.type === 'result')
       ) {
         return failure(
-          'error',
+          'effect_unknown',
           'provider_terminal_before_delivery',
           'Claude reached an official terminal result before response delivery was confirmed',
           null,
@@ -1819,7 +1819,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         recordAuthorizationAck(pending, decision);
       } else if (continued.status === 'completed') {
         return failure(
-          'error',
+          'effect_unknown',
           'provider_terminal_without_post_authorization_evidence',
           'Claude completion was produced before the provider accepted the delivered decision',
           null,
@@ -1834,6 +1834,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         : pending.turn.events.slice(eventCursor);
       return {
         ...continued,
+        ...(continued.status === 'error' ? { status: 'effect_unknown' } : {}),
         events: clone(continuedEvents),
       };
     },
