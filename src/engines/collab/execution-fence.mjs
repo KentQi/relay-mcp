@@ -297,7 +297,7 @@ const sbplString = (value) =>
   `"${String(value).replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
 
 const sbplRegex = (value) =>
-  `#"${String(value).replaceAll('"', '\\"')}"`;
+  `#"${String(value).replaceAll('"', '""')}"`;
 
 const regexLiteral = (value) =>
   String(value).replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
