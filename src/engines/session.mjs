@@ -2094,6 +2094,19 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
       '修复:由仓库属主将 manifest.autoCommit 设为 true 后重跑;若必须走人工提交,请改用非受管单根流程并明确承担证据责任。');
     return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
   }
+  if (collabFinalizeActive && cfg.autoCommit === false) {
+    out.push('## 协作发布未开始 — 需要自动提交', '',
+      'manifest.autoCommit=false 无法生成协作 finalize 的持久发布证据。',
+      '',
+      '本次未执行验收、未更新 LOG、未提交。finalize intent 将保持可重试或可取消状态。',
+      '',
+      '修复:由仓库属主启用 autoCommit 后重试同一 finalize,或显式取消该 finalize。');
+    return {
+      content: [{ type: 'text', text: out.join('\n') }],
+      isError: true,
+      details: { collabFinalizeErrorCode: 'auto_commit_disabled' },
+    };
+  }
 
   // 2. 绿闸:controlRoot 全量 + executionRoot 任务树结构检查(R1/R2/R3/R4/R8);
   //    任一 ERROR → 不更新任何文件、不提交。
@@ -2156,7 +2169,10 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
     doneTask || null,
     cfg,
     gateExecutionRoot,
-    acceptanceOptions,
+    {
+      ...acceptanceOptions,
+      runProjectTest: !collabResultOnly,
+    },
   );
   // done_tasks[]:每个额外任务也要各自通过它自己的「验收:」行——不能借主任务的测试蒙混。
   for (const t of extraTasks) {
@@ -2226,6 +2242,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
       await collabFinalize.onAcceptance({
         candidateId: collabFinalize.candidateId,
         treeSha: collabFinalize.treeSha || null,
+        acceptanceRoot: gateExecutionRoot,
         acceptanceDigest: sha256Hex(JSON.stringify({
           acceptance: {
             executed: acc.executed,

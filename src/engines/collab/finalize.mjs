@@ -1114,22 +1114,34 @@ export class CollabFinalizer {
     };
   }
 
-  async #invalidateCandidate(runId, reason) {
+  async #invalidateCandidate(runId, {
+    candidateId,
+    finalizeId,
+    reason,
+  }) {
+    if (!candidateId || !finalizeId) return;
     const invalidatedAt = new Date(this.now()).toISOString();
     await this.store.transact(runId, {}, (state) => {
-      const candidate =
-        candidateOf(state.run, state.run.currentCandidateId)
-        || (state.run.candidates || []).find(
-          (item) => item.candidateId === state.confirmation?.candidateId,
-        );
+      const candidate = candidateOf(state.run, candidateId);
       if (candidate) {
         candidate.status = 'invalidated';
         candidate.invalidatedAt = invalidatedAt;
         candidate.invalidatedReason = reason;
       }
-      state.confirmation = null;
-      state.run.currentCandidateId = null;
-      if (state.finalize) {
+      const ownsCurrentSlot = state.run.currentCandidateId === candidateId;
+      const danglingCurrent = !candidateOf(state.run, state.run.currentCandidateId);
+      const confirmationTargetsInvalidated =
+        state.confirmation?.candidateId === candidateId;
+      if (ownsCurrentSlot || danglingCurrent) {
+        state.confirmation = null;
+        state.run.currentCandidateId = null;
+      } else if (confirmationTargetsInvalidated) {
+        state.confirmation = null;
+      }
+      if (
+        state.finalize?.finalizeId === finalizeId
+        && state.finalize.candidateId === candidateId
+      ) {
         state.finalize.status = 'invalidated';
         state.finalize.invalidatedAt = invalidatedAt;
         state.finalize.invalidatedReason = reason;
@@ -1625,27 +1637,44 @@ export class CollabFinalizer {
       evidenceDigest,
       publication: { model: effectiveRequest.model },
       allowClaimTakeover,
-      requireCleanHead: existing?.status === 'paused' || !(existing?.attempts > 0),
+      requireCleanHead: existing?.status === 'invalidated'
+        || existing?.status === 'paused'
+        || !(existing?.attempts > 0),
     });
     if (existing) {
       if (existing.finalizeId !== finalizeId) {
-        fail('finalize_conflict', 'run already owns a different finalize operation');
-      }
-      if (existing.status === 'completed') {
+        if (existing.status !== 'invalidated') {
+          fail('finalize_conflict', 'run already owns a different finalize operation');
+        }
+      } else if (existing.status === 'completed') {
         return { checked, state: checked.recovered.state, completed: true };
-      }
-      if (existing.status === 'cancelled') {
+      } else if (existing.status === 'cancelled') {
         fail('run_cancelled', 'finalize operation was cancelled');
+      } else if (existing.status === 'invalidated') {
+        fail('candidate_changed', 'finalize operation was invalidated');
+      } else {
+        return { checked, state: checked.recovered.state, completed: false };
       }
-      return { checked, state: checked.recovered.state, completed: false };
     }
     const prepared = await this.store.transact(runId, {}, (state) => {
       if (state.finalize) {
-        return {
-          state,
-          events: [],
-          result: state.finalize,
-        };
+        if (state.finalize.finalizeId === finalizeId) {
+          if (state.finalize.status === 'invalidated') {
+            fail('candidate_changed', 'finalize operation was invalidated before preparation');
+          }
+          return {
+            state,
+            events: [],
+            result: state.finalize,
+          };
+        }
+        if (state.finalize.status !== 'invalidated') {
+          return {
+            state,
+            events: [],
+            result: state.finalize,
+          };
+        }
       }
       const intent = {
         version: FINALIZE_VERSION,
@@ -1693,6 +1722,24 @@ export class CollabFinalizer {
       }
       if (operation.status === 'cancelled') {
         fail('run_cancelled', 'finalize was cancelled before acceptance completed');
+      }
+      assertCompletionAuthorization(state, runId, finalizeId);
+      const expectedAcceptanceRoot = operation.publishIntent?.acceptanceRoot;
+      const expectedTree = operation.mode === 'worktree'
+        ? operation.publishIntent?.treeSha
+        : null;
+      if (
+        !acceptance
+        || acceptance.candidateId !== operation.candidateId
+        || typeof acceptance.acceptanceRoot !== 'string'
+        || typeof expectedAcceptanceRoot !== 'string'
+        || path.resolve(acceptance.acceptanceRoot) !== path.resolve(expectedAcceptanceRoot)
+        || acceptance.treeSha !== expectedTree
+      ) {
+        fail(
+          'candidate_changed',
+          'acceptance does not match the current candidate and execution source',
+        );
       }
       if (operation.status !== 'publishing') {
         operation.status = 'accepted';
@@ -1861,7 +1908,11 @@ export class CollabFinalizer {
     } catch (error) {
       if (!(error instanceof CollabFinalizeError)) throw error;
       if (error.code === 'candidate_changed') {
-        await this.#invalidateCandidate(runId, error.message).catch(() => {});
+        await this.#invalidateCandidate(runId, {
+          candidateId: evidence?.candidateId || null,
+          finalizeId,
+          reason: error.message,
+        }).catch(() => {});
       }
       return receipt({
         status: 'paused',
@@ -2612,7 +2663,11 @@ export class CollabFinalizer {
       } catch (error) {
         if (error instanceof CollabFinalizeError) {
           if (error.code === 'candidate_changed') {
-            await this.#invalidateCandidate(runId, error.message).catch(() => {});
+            await this.#invalidateCandidate(runId, {
+              candidateId,
+              finalizeId,
+              reason: error.message,
+            }).catch(() => {});
           }
           return receipt({
             status: 'paused',
@@ -2910,7 +2965,11 @@ export class CollabFinalizer {
       } catch (error) {
         if (error instanceof CollabFinalizeError) {
           if (error.code === 'candidate_changed') {
-            await this.#invalidateCandidate(runId, error.message).catch(() => {});
+            await this.#invalidateCandidate(runId, {
+              candidateId,
+              finalizeId,
+              reason: error.message,
+            }).catch(() => {});
           }
           return receipt({
             status: 'paused',
