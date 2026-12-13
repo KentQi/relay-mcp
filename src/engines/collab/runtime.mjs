@@ -1,7 +1,6 @@
 import { realpath } from 'node:fs/promises';
 import {
   collabConstraintsDigest,
-  collabProviderActionDigest,
   collabWriteScopeAllows,
 } from './contract.mjs';
 import {
@@ -10,6 +9,8 @@ import {
   validateCollabExecutionFenceObservation,
 } from './execution-fence.mjs';
 import {
+  collabEffectiveWriteScope,
+  collabProviderEvidenceDigest,
   createApprovalStore,
   executionPolicyForProfile,
   validateExecutionAction,
@@ -21,28 +22,6 @@ const own = (value, key) => Object.prototype.hasOwnProperty.call(value || {}, ke
 
 const livePermissionKey = (runId, officialRequestId) =>
   `${runId}\0${officialRequestId}`;
-
-const startTurnKey = (input, session) => [
-  input?.runId || null,
-  input?.participantId || session?.participantId || null,
-  session?.relaySessionId
-    || session?.officialSessionId
-    || session?.officialRef
-    || session?.handle
-    || 'session',
-].join('\0');
-
-const intersectWriteScopes = (...scopes) => {
-  const normalized = scopes
-    .filter(Array.isArray)
-    .map((scope) => [...new Set(scope)]);
-  if (normalized.length === 0) return [];
-  const candidates = [...new Set(normalized.flat())];
-  return candidates.filter((candidate) =>
-    normalized.every((allowed) =>
-      allowed.some((scope) =>
-        collabWriteScopeAllows([scope], candidate))));
-};
 
 const receiptLike = (value) => (
   value
@@ -431,6 +410,8 @@ export class CollabRuntime {
     this.liveSessions = new Map();
     this.liveSessionFenceBindings = new Map();
     this.liveTurns = new Map();
+    this.sessionIdentities = new WeakMap();
+    this.nextSessionIdentity = 0;
     this.factoryFenceIdentities = new WeakMap();
     this.trustedStates = new Map();
     this.now = now;
@@ -665,6 +646,7 @@ export class CollabRuntime {
 
   rememberLiveSession(runId, participantId, session, context = null) {
     if (runId && participantId && session) {
+      this.sessionIdentityFor(session);
       const key = `${runId}\0${participantId}`;
       this.liveSessions.set(key, session);
       if (context?.executionFence) {
@@ -687,6 +669,17 @@ export class CollabRuntime {
       this.liveTurns.set(`${runId}\0${participantId}`, turn);
     }
     return turn;
+  }
+
+  sessionIdentityFor(session) {
+    if (!session || typeof session !== 'object') return null;
+    let identity = this.sessionIdentities.get(session);
+    if (!identity) {
+      this.nextSessionIdentity += 1;
+      identity = `relay-session-${this.nextSessionIdentity}`;
+      this.sessionIdentities.set(session, identity);
+    }
+    return identity;
   }
 
   releaseApprovalBinding(approvalId) {
@@ -735,6 +728,9 @@ export class CollabRuntime {
         binding?.runId === runId
         && (!participantId || binding.participantId === participantId)
       ) {
+        this.pendingPermissions.delete(
+          livePermissionKey(binding.runId, binding.officialRequestId),
+        );
         this.approvalBindings.delete(approvalId);
         removed += 1;
       }
@@ -752,17 +748,16 @@ export class CollabRuntime {
         key.startsWith(`${runId}\0`)
         && (!participantId || key === `${runId}\0${participantId}`)
       ) {
+        const session = this.liveSessions.get(key);
+        const sessionKey = this.sessionIdentityFor(session);
+        for (const [pendingKey, pending] of this.pendingPermissions) {
+          if (pending?.runId === runId && pending?.sessionKey === sessionKey) {
+            this.pendingPermissions.delete(pendingKey);
+          }
+        }
         this.liveSessions.delete(key);
         this.liveSessionFenceBindings.delete(key);
         this.liveTurns.delete(key);
-      }
-    }
-    for (const key of this.startTurnLocks.keys()) {
-      if (
-        key.startsWith(`${runId}\0`)
-        && (!participantId || key.startsWith(`${runId}\0${participantId}\0`))
-      ) {
-        this.startTurnLocks.delete(key);
       }
     }
     return removed;
@@ -1097,7 +1092,11 @@ export class CollabRuntime {
       return failure('capability_unavailable', 'capability_unavailable', 'adapter does not implement startTurn');
     }
     this.pruneExpiredPermissionBindings(input.runId);
-    const lockKey = startTurnKey(input, session);
+    const lockKey = [
+      input.runId || null,
+      input.participantId || session?.participantId || null,
+      this.sessionIdentityFor(session),
+    ].join('\0');
     if (this.startTurnLocks.has(lockKey)) {
       return failure(
         'paused',
@@ -1260,7 +1259,27 @@ export class CollabRuntime {
               || item.data === rawRequest
               || item.data?.officialRequestId === request.officialRequestId),
         ) || null;
-        const providerAction = event?.data?.action ?? request.action;
+        const evidenceInput = {};
+        if (Object.hasOwn(event?.data || {}, 'providerAction')) {
+          evidenceInput.providerAction = event.data.providerAction;
+        } else if (Object.hasOwn(request, 'providerAction')) {
+          evidenceInput.providerAction = request.providerAction;
+        }
+        if (Object.hasOwn(event?.data || {}, 'providerActionDigest')) {
+          evidenceInput.providerActionDigest = event.data.providerActionDigest;
+        } else if (Object.hasOwn(request, 'providerActionDigest')) {
+          evidenceInput.providerActionDigest = request.providerActionDigest;
+        }
+        const providerEvidence = collabProviderEvidenceDigest(evidenceInput);
+        if (!providerEvidence?.digest) {
+          return failure(
+            'invalid_request',
+            providerEvidence?.error || 'provider_action_required',
+            providerEvidence?.error
+              ? 'provider action and adapter-supplied digest disagree'
+              : 'permission request requires an explicit raw provider action or adapter-supplied digest',
+          );
+        }
         const permissionKey = livePermissionKey(
           input.runId,
           request.officialRequestId,
@@ -1271,14 +1290,16 @@ export class CollabRuntime {
             runId: input.runId,
             nodeId: input.node?.nodeId || null,
             turnId: input.turnId,
-            sessionKey: input.sessionKey || session?.relaySessionId || null,
+            participantId: input.participantId || session?.participantId || null,
+            sessionKey: this.sessionIdentityFor(session),
             adapterId: adapter.adapterId || null,
             adapter,
             session,
             officialTurn: receipt.turn || null,
             event,
             requestedActionDigest: collabConstraintsDigest(request.action),
-            providerActionDigest: collabProviderActionDigest(providerAction),
+            providerAction: evidenceInput.providerAction,
+            providerActionDigest: providerEvidence.digest,
             expiresAt: request.expiresAt,
             request: sanitize(request),
           },
@@ -1380,12 +1401,18 @@ export class CollabRuntime {
       const live = this.pendingPermissions.get(
         livePermissionKey(run.runId, officialRequestId),
       );
-      const providerAction = live?.event?.data?.action
-        ?? live?.request?.action
-        ?? request?.action;
-      const providerActionDigest = providerAction
-        ? collabProviderActionDigest(providerAction)
-        : null;
+      const providerAction = live?.providerAction
+        ?? live?.event?.data?.providerAction
+        ?? live?.request?.providerAction;
+      const providerActionDigest = live?.providerActionDigest
+        ?? live?.event?.data?.providerActionDigest
+        ?? request?.providerActionDigest;
+      const providerEvidence = collabProviderEvidenceDigest({
+        ...(providerAction !== undefined ? { providerAction } : {}),
+        ...(providerActionDigest !== undefined ? { providerActionDigest } : {}),
+      });
+      const sourceProviderActionDigest = live?.event?.data?.providerActionDigest
+        ?? live?.request?.providerActionDigest;
       if (
         !officialRequestId
         || !live?.event
@@ -1395,8 +1422,12 @@ export class CollabRuntime {
         || live.turnId !== turn.turnId
         || live.adapterId !== participant.adapterId
         || live.requestedActionDigest !== collabConstraintsDigest(request.action)
-        || !providerActionDigest
-        || live.providerActionDigest !== providerActionDigest
+        || !providerEvidence?.digest
+        || live.providerActionDigest !== providerEvidence.digest
+        || (
+          sourceProviderActionDigest !== undefined
+          && sourceProviderActionDigest !== live.providerActionDigest
+        )
       ) {
         return failure(
           'permission_binding_unavailable',
@@ -1411,7 +1442,7 @@ export class CollabRuntime {
       const participantWriteScope = fixedParticipant?.writeScope || [];
       const nodeWriteScope = node.writeScope || [];
       const executionFenceWriteScope = executionFence?.writeScope || [];
-      const effectiveWriteScope = intersectWriteScopes(
+      const effectiveWriteScope = collabEffectiveWriteScope(
         participantWriteScope,
         nodeWriteScope,
         executionFenceWriteScope,
@@ -1421,10 +1452,7 @@ export class CollabRuntime {
         nodeId: node.nodeId,
         turnId: turn.turnId,
         participantId: participant.participantId,
-        sessionKey: session?.relaySessionId
-          || session?.officialRef
-          || session?.handle
-          || null,
+        sessionKey: this.sessionIdentityFor(session),
         workspaceRoot: executionFence?.workspaceRoot || session?.cwd || null,
       };
       const requestedExpiry = Number.isFinite(request.expiresAt)
@@ -1454,7 +1482,8 @@ export class CollabRuntime {
         executionFenceWriteScope,
         effectiveWriteScope,
         workspaceHandle,
-        providerAction,
+        ...(providerAction !== undefined ? { providerAction } : {}),
+        providerActionDigest: providerEvidence.digest,
         providerEventSeq: Number.isSafeInteger(live.event.seq)
           ? live.event.seq
           : null,
@@ -1642,13 +1671,20 @@ export class CollabRuntime {
         'approval is not bound to the current user, participant, node, turn, or grant',
       );
     }
-    const liveProviderAction = live.event?.data?.action
-      ?? live.request?.action
-      ?? null;
+    const liveProviderAction = live.providerAction
+      ?? live.event?.data?.providerAction
+      ?? live.request?.providerAction;
+    const liveProviderEvidence = collabProviderEvidenceDigest({
+      ...(liveProviderAction !== undefined
+        ? { providerAction: liveProviderAction }
+        : {}),
+      providerActionDigest: live.providerActionDigest
+        ?? live.event?.data?.providerActionDigest
+        ?? live.request?.providerActionDigest,
+    });
     if (
-      !liveProviderAction
-      || collabProviderActionDigest(liveProviderAction)
-        !== current.providerActionDigest
+      !liveProviderEvidence?.digest
+      || liveProviderEvidence.digest !== current.providerActionDigest
     ) {
       return failure(
         'paused',
@@ -1656,7 +1692,7 @@ export class CollabRuntime {
         'live provider action does not carry the exact approved digest and must be requested again',
       );
     }
-    const effectiveWriteScope = intersectWriteScopes(
+    const effectiveWriteScope = collabEffectiveWriteScope(
       participant.writeScope || [],
       node.writeScope || [],
       live.executionFence?.writeScope || [],
@@ -1773,6 +1809,20 @@ export class CollabRuntime {
       for (const { event, request } of validatedNext.requests) {
         const officialRequestId = request?.officialRequestId;
         const key = livePermissionKey(run.runId, officialRequestId);
+        const providerAction = event?.data?.providerAction ?? request.providerAction;
+        const providerActionDigest = event?.data?.providerActionDigest
+          ?? request.providerActionDigest;
+        const providerEvidence = collabProviderEvidenceDigest({
+          ...(providerAction !== undefined ? { providerAction } : {}),
+          ...(providerActionDigest !== undefined ? { providerActionDigest } : {}),
+        });
+        if (!providerEvidence?.digest) {
+          return failure(
+            'effect_unknown',
+            providerEvidence?.error || 'provider_action_required',
+            'next permission request requires explicit provider-action evidence',
+          );
+        }
         if (
           nextRequests.has(key)
           || this.pendingPermissions.has(key)
@@ -1788,9 +1838,8 @@ export class CollabRuntime {
           officialTurn: responded.turn || live.officialTurn,
           event,
           requestedActionDigest: collabConstraintsDigest(request.action),
-          providerActionDigest: collabProviderActionDigest(
-            event?.data?.action ?? request.action,
-          ),
+          providerAction,
+          providerActionDigest: providerEvidence.digest,
           approvalId: null,
           expiresAt: request.expiresAt,
           request: sanitize(request),
@@ -1876,18 +1925,27 @@ export class CollabRuntime {
         'recovery approval binding changed before official-event reconciliation',
       );
     }
-    const officialTurn = live?.officialTurn
-      || session?.turns?.find((turn) => turn.turnId === pendingApproval.turnId)
-      || {
-        turnId: pendingApproval.turnId,
-        adapterId: pendingApproval.adapterId,
-        events: [],
-      };
+    const turnCandidates = [
+      live?.officialTurn,
+      session?.activeTurn,
+      ...(Array.isArray(session?.turns) ? session.turns : []),
+    ].filter((turn) => (
+      turn?.turnId === pendingApproval.turnId
+      && (!turn.adapterId || turn.adapterId === pendingApproval.adapterId)
+      && Array.isArray(turn.events)
+    ));
+    const officialTurn = turnCandidates[0] || {
+      turnId: pendingApproval.turnId,
+      adapterId: pendingApproval.adapterId,
+      events: [],
+    };
     const read = await this.readEvents(adapter, officialTurn, cursor);
     if (!read?.ok) return normalizedFailure(read, 'readEvents');
     const events = Array.isArray(read.events)
       ? sanitize(read.events)
-      : (Array.isArray(read.data?.events) ? sanitize(read.data.events) : []);
+      : (Array.isArray(read.result?.events)
+          ? sanitize(read.result.events)
+          : (Array.isArray(read.data?.events) ? sanitize(read.data.events) : []));
     const foreignTurn = events.find((event) => (
       event?.turnId !== undefined
       && event.turnId !== pendingApproval.turnId
@@ -1903,39 +1961,37 @@ export class CollabRuntime {
       event?.type === 'authorization_ack'
       || event?.type === 'authorization.ack'
     ));
-    const persistedRequest = (officialTurn.permissionRequests || []).find(
-      (request) => request?.officialRequestId === pendingApproval.officialRequestId,
-    );
-    if (
-      officialTurn.continuationRequestId === pendingApproval.officialRequestId
-      && persistedRequest
-    ) {
-      acknowledgements.push({
-        seq: pendingApproval.providerEventSeq ?? 0,
-        turnId: pendingApproval.turnId,
-        type: 'authorization_ack',
-        data: {
-          officialRequestId: persistedRequest.officialRequestId,
-          decision: persistedRequest.decision,
-          action: persistedRequest.action,
-        },
-      });
-    }
+    const expectedSessionId = officialTurn.sessionId
+      || session?.officialSessionId
+      || session?.officialRef
+      || session?.relaySessionId
+      || null;
     const acknowledgementMatches = (event) => {
       const data = event.data || {};
       const rawAction = data.action || null;
-      const providerDigest = data.providerActionDigest
-        || (rawAction ? collabProviderActionDigest(rawAction) : null);
+      const providerEvidence = collabProviderEvidenceDigest({
+        ...(rawAction ? { providerAction: rawAction } : {}),
+        ...(data.providerActionDigest !== undefined
+          ? { providerActionDigest: data.providerActionDigest }
+          : {}),
+      });
       return (
-        (data.officialRequestId === undefined
-          || data.officialRequestId === pendingApproval.officialRequestId)
-        && (data.approvalId === undefined
-          || data.approvalId === pendingApproval.approvalId)
-        && (data.decision === undefined
-          || data.decision === pendingApproval.decision)
-        && (data.actionDigest === undefined
-          || data.actionDigest === pendingApproval.actionDigest)
-        && providerDigest === pendingApproval.providerActionDigest
+        Number.isSafeInteger(event.seq)
+        && event.seq > cursor
+        && event.turnId === pendingApproval.turnId
+        && data.officialRequestId === pendingApproval.officialRequestId
+        && data.approvalId === pendingApproval.approvalId
+        && data.runId === pendingApproval.runId
+        && data.nodeId === pendingApproval.nodeId
+        && data.turnId === pendingApproval.turnId
+        && data.sessionId
+        && data.sessionId === expectedSessionId
+        && data.participantId === pendingApproval.participantId
+        && data.decision === pendingApproval.decision
+        && data.actionDigest === pendingApproval.actionDigest
+        && data.grantVersion === pendingApproval.grantVersion
+        && data.expiresAt === pendingApproval.expiresAt
+        && providerEvidence?.digest === pendingApproval.providerActionDigest
       );
     };
     const conflictingAcknowledgement = acknowledgements.find((event) => {
@@ -1970,9 +2026,13 @@ export class CollabRuntime {
     const terminationEntry = events.findLast(
       (event) => event?.type === 'termination',
     ) || null;
-    const permissionEvents = events.filter(
-      (event) => event?.type === 'permission_request',
-    );
+    const termination = terminationEntry?.data
+      ?? terminationEvidenceOf({ turn: officialTurn });
+    const permissionEvents = events.filter((event) => (
+      event?.type === 'permission_request'
+      && Number.isSafeInteger(event.seq)
+      && event.seq > exactAcknowledgement.seq
+    ));
     if (permissionEvents.length > 0) {
       const permissionRequests = permissionEvents.map((event) => event.data);
       const validated = nextPermissionRequestsFromEvidence({
@@ -1991,15 +2051,26 @@ export class CollabRuntime {
       if (!validated.ok) return validated;
       for (const { event, request } of validated.requests) {
         const key = livePermissionKey(run.runId, request.officialRequestId);
-        const providerActionDigest = collabProviderActionDigest(
-          event?.data?.action ?? request.action,
-        );
+        const providerAction = event?.data?.providerAction ?? request.providerAction;
+        const providerActionDigest = event?.data?.providerActionDigest
+          ?? request.providerActionDigest;
+        const providerEvidence = collabProviderEvidenceDigest({
+          ...(providerAction !== undefined ? { providerAction } : {}),
+          ...(providerActionDigest !== undefined ? { providerActionDigest } : {}),
+        });
+        if (!providerEvidence?.digest) {
+          return failure(
+            'paused',
+            providerEvidence?.error || 'provider_action_required',
+            'recovered permission request requires explicit provider-action evidence',
+          );
+        }
         const existing = this.pendingPermissions.get(key);
         if (
           existing
           && (
             existing.turnId !== pendingApproval.turnId
-            || existing.providerActionDigest !== providerActionDigest
+            || existing.providerActionDigest !== providerEvidence.digest
           )
         ) {
           return failure(
@@ -2012,10 +2083,8 @@ export class CollabRuntime {
           runId: run.runId,
           nodeId: pendingApproval.nodeId,
           turnId: pendingApproval.turnId,
-          sessionKey: session?.relaySessionId
-            || session?.officialRef
-            || session?.handle
-            || null,
+          participantId: pendingApproval.participantId,
+          sessionKey: this.sessionIdentityFor(session),
           adapterId: pendingApproval.adapterId,
           adapter,
           session,
@@ -2025,7 +2094,8 @@ export class CollabRuntime {
           },
           event,
           requestedActionDigest: collabConstraintsDigest(request.action),
-          providerActionDigest,
+          providerAction,
+          providerActionDigest: providerEvidence.digest,
           approvalId: null,
           expiresAt: request.expiresAt,
           request: sanitize(request),
@@ -2045,7 +2115,7 @@ export class CollabRuntime {
         cursor: events.at(-1)?.seq ?? cursor,
       });
     }
-    if (!terminationEntry) {
+    if (!termination) {
       return success('decision_delivered', {
         decision: pendingApproval.decision,
         evidence: {
@@ -2064,7 +2134,7 @@ export class CollabRuntime {
           events: clone(events),
           acknowledgement: clone(exactAcknowledgement),
         },
-        termination: clone(terminationEntry.data || null),
+        termination: clone(termination),
         cursor: events.at(-1)?.seq ?? cursor,
       });
     }
@@ -2100,7 +2170,7 @@ export class CollabRuntime {
         events: clone(events),
         acknowledgement: clone(exactAcknowledgement),
       },
-      termination: clone(terminationEntry.data || null),
+      termination: clone(termination),
       cursor: events.at(-1)?.seq ?? cursor,
     });
   }

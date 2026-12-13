@@ -143,6 +143,11 @@ test('forged_role_and_cross_run_or_expired_approval_are_rejected_before_effect',
         path: 'src/generated.txt',
         contentSha256: sha256('approved content'),
       },
+      providerAction: {
+        kind: 'file_write',
+        path: 'src/generated.txt',
+        contentSha256: sha256('approved content'),
+      },
     });
     assert.equal(requested.ok, true, requested.message);
     const allowed = await created.store.authorizeApproval({
@@ -242,6 +247,11 @@ test('allowed_participant_can_request_a_bound_approval', async () => {
       grantVersion: 1,
       writeScope: ['src/**'],
       action: {
+        kind: 'file_write',
+        path: 'src/a.txt',
+        contentSha256: sha256('approved content'),
+      },
+      providerAction: {
         kind: 'file_write',
         path: 'src/a.txt',
         contentSha256: sha256('approved content'),
@@ -569,6 +579,150 @@ test('provider_action_and_normalized_action_are_both_bound', async () => {
     });
     assert.equal(legacyAuthorization.ok, false, JSON.stringify(legacyAuthorization));
     assert.equal(legacyAuthorization.code, 'permission_rebind_required');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('provider_action_evidence_must_be_explicit', async () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'relay-provider-evidence-required-')));
+  const now = 1_900_000_000_000;
+  try {
+    const constraints = constraintsFor(root);
+    const created = await createApprovalStore({
+      adapterId: 'synthetic',
+      mode: 'result',
+      startGrant: startGrantFor(root, constraints),
+      now: () => now,
+    });
+    assert.equal(created.ok, true, created.message);
+    const base = {
+      trustedChannel: true,
+      actor: {
+        kind: 'participant',
+        id: 'participant-a',
+        participantId: 'participant-a',
+        authenticated: true,
+      },
+      officialRequestId: 'official-explicit-evidence',
+      runId: 'run-explicit-evidence',
+      nodeId: 'node-a',
+      turnId: 'turn-a',
+      grantVersion: 1,
+      writeScope: ['src/**'],
+      expiresAt: now + 30_000,
+      action: { kind: 'file_read', path: 'src/a.txt' },
+    };
+    const missing = await created.store.requestApproval(base);
+    assert.equal(missing.ok, false, JSON.stringify(missing));
+    assert.equal(missing.code, 'provider_action_required');
+
+    const suppliedDigest = `sha256:${'1'.repeat(64)}`;
+    const contradictory = await created.store.requestApproval({
+      ...base,
+      providerAction: {
+        kind: 'file_read',
+        path: 'src/a.txt',
+        providerOnly: 'ignored by normalization',
+      },
+      providerActionDigest: suppliedDigest,
+    });
+    assert.equal(contradictory.ok, false, JSON.stringify(contradictory));
+    assert.equal(contradictory.code, 'provider_action_mismatch');
+
+    const digestOnly = await created.store.requestApproval({
+      ...base,
+      providerActionDigest: suppliedDigest,
+    });
+    assert.equal(digestOnly.ok, true, JSON.stringify(digestOnly));
+    assert.equal(digestOnly.approval.providerActionDigest, suppliedDigest);
+    assert.notEqual(digestOnly.approval.providerActionDigest, digestOnly.approval.actionDigest);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('approval_store_recomputes_scope_intersection', async () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'relay-approval-scope-intersection-')));
+  const now = 1_900_000_000_000;
+  let effects = 0;
+  try {
+    const constraints = constraintsFor(root);
+    const created = await createApprovalStore({
+      adapterId: 'synthetic',
+      mode: 'result',
+      startGrant: startGrantFor(root, constraints),
+      now: () => now,
+    });
+    assert.equal(created.ok, true, created.message);
+    const request = (effectiveWriteScope, officialRequestId) => ({
+      trustedChannel: true,
+      actor: {
+        kind: 'participant',
+        id: 'participant-a',
+        participantId: 'participant-a',
+        authenticated: true,
+      },
+      officialRequestId,
+      runId: 'run-scope-intersection',
+      nodeId: 'node-a',
+      turnId: 'turn-a',
+      grantVersion: 1,
+      writeScope: effectiveWriteScope,
+      participantWriteScope: ['src/**'],
+      nodeWriteScope: ['docs/**'],
+      executionFenceWriteScope: ['src/**'],
+      effectiveWriteScope,
+      expiresAt: now + 30_000,
+      action: { kind: 'file_read', path: 'docs/a.txt' },
+      providerAction: { kind: 'file_read', path: 'docs/a.txt' },
+    });
+    const mismatched = await created.store.requestApproval(
+      request(['src/**'], 'official-scope-mismatch'),
+    );
+    assert.equal(mismatched.ok, false, JSON.stringify(mismatched));
+    assert.equal(mismatched.code, 'write_scope_changed');
+
+    const intersected = await created.store.requestApproval(
+      request([], 'official-scope-intersection'),
+    );
+    assert.equal(intersected.ok, true, JSON.stringify(intersected));
+    assert.deepEqual(intersected.approval.effectiveWriteScope, []);
+    const allowed = await created.store.authorizeApproval({
+      trustedChannel: true,
+      actor: userIdentity,
+      decision: 'allow',
+      approvalId: intersected.approval.approvalId,
+      actionDigest: intersected.approval.actionDigest,
+      providerActionDigest: intersected.approval.providerActionDigest,
+      requestId: 'decision-scope-intersection',
+    });
+    assert.equal(allowed.ok, true, JSON.stringify(allowed));
+
+    const executed = await created.store.executeApproval({
+      approvalId: intersected.approval.approvalId,
+      binding: {
+        participantId: 'participant-a',
+        runId: 'run-scope-intersection',
+        nodeId: 'node-a',
+        turnId: 'turn-a',
+        grantVersion: 1,
+        writeScope: [],
+        participantWriteScope: ['src/**'],
+        nodeWriteScope: ['docs/**'],
+        executionFenceWriteScope: ['src/**'],
+        effectiveWriteScope: ['src/**'],
+        action: { kind: 'file_read', path: 'docs/a.txt' },
+        providerAction: { kind: 'file_read', path: 'docs/a.txt' },
+      },
+      execute: async () => {
+        effects += 1;
+        return { read: true };
+      },
+    });
+    assert.equal(executed.ok, false, JSON.stringify(executed));
+    assert.equal(executed.code, 'write_scope_changed');
+    assert.equal(effects, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

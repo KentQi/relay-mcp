@@ -31,6 +31,7 @@ import {
 import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
 import { CollabScheduler } from '../src/engines/collab/scheduler.mjs';
 import { createClaudePermissionHostAdapter, defaultRunCommand } from '../src/engines/collab/adapters/claude-permission-host.mjs';
+import { createKimiAcpAdapter } from '../src/engines/collab/adapters/kimi-acp.mjs';
 import { executionPolicyForProfile } from '../src/engines/collab/permissions.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createFakeClaudeOfficialHost } from './fixtures/collab/fake-claude-official-host.mjs';
@@ -41,7 +42,13 @@ const {
   createCollabWorktreeManager: createSyntheticFencedCollabWorktreeManager,
 } = await loadSyntheticFencedWorktrees();
 
-const jsonl = (events) => `${events.map((event) => JSON.stringify(event)).join('\n')}\n`;
+const jsonl = (events) => `${events.map((event) => {
+  const isPermission = String(event?.type || '').includes('permission');
+  const evidence = isPermission && event?.action && !event.providerAction
+    ? { providerAction: event.action }
+    : {};
+  return JSON.stringify({ ...event, ...evidence });
+}).join('\n')}\n`;
 
 const makeRuntimeRoot = async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-runtime-'));
@@ -435,6 +442,11 @@ test('permission_requests_unwrap_events_and_reject_missing_actions', async () =>
   const request = {
     officialRequestId: 'official-wrapped-request',
     action: {
+      kind: 'file_write',
+      path: 'src/wrapped.txt',
+      contentSha256: `sha256:${'a'.repeat(64)}`,
+    },
+    providerAction: {
       kind: 'file_write',
       path: 'src/wrapped.txt',
       contentSha256: `sha256:${'a'.repeat(64)}`,
@@ -3695,6 +3707,7 @@ test('second_permission_continuation_creates_a_new_pending_approval', async () =
             type: 'permission.request',
             request_id: 'official-request-second-permission',
             action: { kind: 'file_read', path: 'src/second.txt' },
+            providerAction: { kind: 'file_read', path: 'src/second.txt' },
             expiresAt,
           }],
         };
@@ -4013,6 +4026,7 @@ const assertSiblingTerminalConflict = async () => {
             type: 'permission.request',
             request_id: 'official-request-sibling-third',
             action: { kind: 'file_read', path: 'src/third.txt' },
+              providerAction: { kind: 'file_read', path: 'src/third.txt' },
             expiresAt,
           }],
         };
@@ -4139,6 +4153,7 @@ test('worktree_terminal_with_pending_sibling_fails_closed_before_capture', async
             type: 'permission.request',
             request_id: 'official-request-worktree-sibling-third',
             action: { kind: 'file_read', path: 'src/third.txt' },
+              providerAction: { kind: 'file_read', path: 'src/third.txt' },
             expiresAt,
           }],
         };
@@ -5116,6 +5131,7 @@ test('deferred_authorize_retry_is_exactly_bound', async () => {
   let providerCalls = 0;
   let readCalls = 0;
   let officialEvents = [];
+  let firstApprovalForAck = null;
   const adapterBase = createSyntheticAdapter({
     runCommand: async () => ({
       exitCode: 0,
@@ -5172,6 +5188,12 @@ test('deferred_authorize_retry_is_exactly_bound', async () => {
         data: event.type === 'authorization.ack'
           ? {
               officialRequestId: request.data.officialRequestId,
+              approvalId: firstApprovalForAck?.approvalId,
+              runId,
+              nodeId: 'node-a',
+              turnId,
+              sessionId: 'official-deferred-retry-session',
+              participantId: workerParticipant.participantId,
               decision: 'allow',
               action: request.data.action,
               actionDigest: collabConstraintsDigest({
@@ -5180,6 +5202,8 @@ test('deferred_authorize_retry_is_exactly_bound', async () => {
                 contentSha256: rawActions.first.contentSha256,
               }),
               providerActionDigest: collabConstraintsDigest(rawActions.first),
+              grantVersion: 1,
+              expiresAt,
             }
           : event,
       }));
@@ -5215,6 +5239,7 @@ test('deferred_authorize_retry_is_exactly_bound', async () => {
     const first = approvals.find(
       (approval) => approval.officialRequestId === 'official-deferred-first',
     );
+    firstApprovalForAck = first;
     const second = approvals.find(
       (approval) => approval.officialRequestId === 'official-deferred-second',
     );
@@ -5356,6 +5381,7 @@ test('session_fence_is_nonreentrant_and_released', async () => {
       async startTurn(session, input) {
         calls += 1;
         if (input.turnId === 'turn-session-first') {
+          session.officialSessionId = 'official-session-created-during-first-turn';
           markStarted();
           await new Promise((resolve) => {
             releaseFirst = resolve;
@@ -5510,5 +5536,424 @@ test('session_fence_is_nonreentrant_and_released', async () => {
   } finally {
     releaseFirst?.();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('recovery_ack_requires_both_request_ids', async () => {
+  const approval = {
+    approvalId: 'approval-exact-ack',
+    officialRequestId: 'official-exact-ack',
+    runId: 'run-exact-ack',
+    nodeId: 'node-a',
+    turnId: 'turn-exact-ack',
+    participantId: 'worker-a',
+    adapterId: 'synthetic',
+    decision: 'allow',
+    actionDigest: collabConstraintsDigest({ kind: 'file_read', path: 'src/a.txt' }),
+    providerActionDigest: collabConstraintsDigest({ raw: 'provider-action' }),
+    providerEventSeq: 0,
+    expiresAt: Date.now() + 30_000,
+    grantVersion: 1,
+  };
+  const resultEvent = {
+    seq: 2,
+    turnId: approval.turnId,
+    type: 'result',
+    data: { text: JSON.stringify({ outcome: 'propose', body: { ok: true } }) },
+  };
+  const terminationEvent = {
+    seq: 3,
+    turnId: approval.turnId,
+    type: 'termination',
+    data: { completed: true },
+  };
+  const makeTurn = (ackData) => ({
+    adapterId: approval.adapterId,
+    turnId: approval.turnId,
+    sessionId: 'session-exact-ack',
+    permissionRequests: [],
+    events: [
+      { seq: 1, turnId: approval.turnId, type: 'authorization_ack', data: ackData },
+      resultEvent,
+      terminationEvent,
+    ],
+  });
+  const turn = makeTurn({
+    decision: 'allow',
+    actionDigest: approval.actionDigest,
+    providerActionDigest: approval.providerActionDigest,
+  });
+  const runtime = new CollabRuntime();
+  const adapter = {
+    adapterId: approval.adapterId,
+    async readEvents(candidate) {
+      return { ok: true, status: 'events', events: candidate.events };
+    },
+  };
+  const session = { activeTurn: turn, turns: [turn] };
+  const anonymous = await runtime.reconcilePermissionDecision({
+    run: { runId: approval.runId },
+    pendingApproval: approval,
+    adapter,
+    session,
+    cursor: 0,
+  });
+  assert.equal(anonymous.ok, false, JSON.stringify(anonymous));
+  assert.equal(anonymous.code, 'permission_recovery_mismatch');
+
+  const exactTurn = makeTurn({
+    officialRequestId: approval.officialRequestId,
+    approvalId: approval.approvalId,
+    runId: approval.runId,
+    nodeId: approval.nodeId,
+    turnId: approval.turnId,
+    sessionId: 'session-exact-ack',
+    participantId: approval.participantId,
+    decision: 'allow',
+    actionDigest: approval.actionDigest,
+    providerActionDigest: approval.providerActionDigest,
+    grantVersion: 1,
+    expiresAt: approval.expiresAt,
+  });
+  session.activeTurn = exactTurn;
+  session.turns = [exactTurn];
+  const recovered = await runtime.reconcilePermissionDecision({
+    run: { runId: approval.runId },
+    pendingApproval: approval,
+    adapter,
+    session,
+    cursor: 0,
+  });
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'resumed');
+});
+
+test('close_session_removes_live_participant_permission', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-live-permission-')));
+  try {
+    const prepared = await preparePortableExecutionFence({
+      root,
+      runId: 'run-close-live-permission',
+    });
+    const runtime = prepared.runtime;
+    const request = {
+      officialRequestId: 'official-close-live-permission',
+      action: { kind: 'file_read', path: 'src/a.txt' },
+      providerActionDigest: collabConstraintsDigest({ raw: 'close-live-permission' }),
+      expiresAt: Date.now() + 30_000,
+    };
+    const adapter = {
+      adapterId: 'portable-fixture',
+      fenceCustody: 'context',
+      async openSession(context) {
+        return {
+          adapterId: 'portable-fixture',
+          participantId: context.participantId,
+          role: context.role,
+          cwd: context.cwd,
+        };
+      },
+      async startTurn(_session, input) {
+        const event = {
+          turnId: input.turnId,
+          type: 'permission_request',
+          data: request,
+        };
+        return {
+          ok: true,
+          status: 'permission_required',
+          turn: {
+            adapterId: 'portable-fixture',
+            participantId: input.participantId,
+            turnId: input.turnId,
+            attempt: 1,
+            events: [event],
+          },
+          permissionRequests: [request],
+        };
+      },
+      async closeSession() {
+        return { ok: true, status: 'closed' };
+      },
+    };
+    const opened = await runtime.openSession(adapter, prepared.context);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const started = await runtime.startTurn(adapter, opened.session, {
+      runId: prepared.context.runId,
+      participantId: prepared.context.participantId,
+      node: { nodeId: 'node-a' },
+      turnId: 'turn-close-live-permission',
+      turn: { attempt: 1 },
+    });
+    assert.equal(started.kind, 'permission_required', JSON.stringify(started));
+    assert.equal(runtime.pendingPermissions.size, 1);
+    for (const pending of runtime.pendingPermissions.values()) {
+      assert.equal(pending.participantId, prepared.context.participantId);
+      assert.equal(typeof pending.sessionKey, 'string');
+    }
+    const closed = await runtime.closeSession(adapter, opened.session, {
+      runId: prepared.context.runId,
+      participantId: prepared.context.participantId,
+    });
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    assert.equal(runtime.pendingPermissions.size, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('native_claude_serialized_session_recovers_exact_authorization', async (t) => {
+  const runId = 'run-native-claude-serialized-recovery';
+  const fake = await createFakeClaudeOfficialHost(t, 'one-read');
+  const participant = {
+    ...workerParticipant,
+    adapterId: 'claude-code-permission-host',
+    writeScope: ['**'],
+  };
+  const adapter = createClaudePermissionHostAdapter({
+    probeCommand: defaultRunCommand,
+    runCommand: defaultRunCommand,
+    binary: fake.binary,
+    profile: {
+      status: 'ready',
+      verified: true,
+      version: '2.1.325',
+      evidenceRef: 'fixture:claude-code:2.1.325:permission-host',
+      models: ['fixture-model'],
+      allowedTools: ['Read'],
+    },
+    env: { RELAY_FAKE_CLAUDE_SCENARIO: fake.scenario },
+    permissionTtlMs: 30_000,
+    terminationGraceMs: 250,
+  });
+  const probed = await adapter.probe({ workspaceRoot: process.cwd() });
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    participant,
+    adapters: { [participant.participantId]: adapter },
+    runCommand: async () => assert.fail('the synthetic adapter must not run'),
+  });
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.store.recover(runId);
+    const approval = Object.values(pending.state.run.pendingApprovals || {})[0];
+    assert.ok(approval, JSON.stringify(pending.state.run.pendingApprovals));
+    const live = harness.scheduler.runtime.pendingPermissions.get(
+      `${runId}\0${approval.officialRequestId}`,
+    );
+    assert.equal(
+      approval.providerActionDigest,
+      live.event.data.providerActionDigest,
+    );
+    assert.notEqual(approval.providerActionDigest, approval.actionDigest);
+
+    const authorized = await harness.scheduler.runtime.authorizePendingApproval({
+      run: pending.state.run,
+      pendingApproval: approval,
+      identity: { kind: 'user', id: 'user-1', authenticated: true },
+      decision: 'deny',
+      requestId: 'authorize-native-claude-serialized',
+    });
+    assert.equal(authorized.ok, true, JSON.stringify(authorized));
+    assert.equal(authorized.status, 'denied');
+    const serialized = JSON.parse(JSON.stringify(live.session));
+    const nativeTurn = serialized.activeTurn || serialized.turns[0];
+    const nativeAck = nativeTurn.events.find(
+      (event) => event.type === 'authorization_ack',
+    );
+    assert.ok(nativeAck, JSON.stringify(nativeTurn.events));
+    assert.ok(nativeTurn.continuationTermination, JSON.stringify(nativeTurn));
+    const restarted = new CollabRuntime();
+    const recovered = await restarted.reconcilePermissionDecision({
+      run: pending.state.run,
+      pendingApproval: { ...approval, decision: 'deny' },
+      adapter,
+      session: serialized,
+      cursor: approval.providerEventSeq || 0,
+    });
+    assert.equal(recovered.ok, true, JSON.stringify(recovered));
+    assert.equal(recovered.status, 'denied');
+    const ack = recovered.evidence.acknowledgement;
+    assert.equal(ack.data.officialRequestId, approval.officialRequestId);
+    assert.equal(ack.data.approvalId, approval.approvalId);
+    assert.equal(ack.data.providerActionDigest, approval.providerActionDigest);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('native_kimi_serialized_session_recovers_exact_authorization', async (t) => {
+  const runId = 'run-native-kimi-serialized-recovery';
+  const handlers = { current: null };
+  const context = {
+    async dispatchRequest(message) {
+      return handlers.current.onRequest(message);
+    },
+    async dispatchNotification(message) {
+      return handlers.current.onNotification(message);
+    },
+  };
+  let resolvePrompt;
+  const promptResult = new Promise((resolve) => {
+    resolvePrompt = resolve;
+  });
+  const transport = {
+    async request(method, params) {
+      if (method === 'initialize') {
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: 'Kimi Code CLI', version: '2.9.1' },
+          agentCapabilities: {
+            loadSession: true,
+            promptCapabilities: {},
+            sessionCapabilities: { resume: {}, close: {} },
+            auth: {},
+          },
+          authMethods: [],
+        };
+      }
+      if (method === 'session/new') {
+        return {
+          sessionId: 'official-kimi-serialized',
+          configOptions: [{
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'kimi-k2',
+            options: [{ value: 'kimi-k2', name: 'Kimi K2' }],
+          }],
+        };
+      }
+      if (method === 'session/prompt') {
+        context.dispatchRequest({
+          id: 'permission-kimi-serialized',
+          method: 'session/request_permission',
+          params: {
+            sessionId: params.sessionId,
+            toolCall: {
+              toolCallId: 'tool-call-kimi-serialized',
+              title: 'Run serialized native command',
+              kind: 'execute',
+              status: 'pending',
+              rawInput: { command: 'node --version', cwd: '.' },
+            },
+            options: [
+              { optionId: 'allow-native', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'deny-native', name: 'Deny', kind: 'reject_once' },
+            ],
+          },
+        }).then(async () => {
+          await context.dispatchNotification({
+            method: 'session/update',
+            params: {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: 'native-kimi-complete',
+                content: { type: 'text', text: 'denied continuation' },
+              },
+            },
+          });
+          resolvePrompt({ stopReason: 'end_turn' });
+        });
+        return promptResult;
+      }
+      throw new Error(`unexpected native request ${method}`);
+    },
+    async close() {
+      return { exited: true, stdinClosed: true, signals: [] };
+    },
+    async notify() {},
+  };
+  const adapter = createKimiAcpAdapter({
+    transportFactory: async (receivedHandlers) => {
+      handlers.current = receivedHandlers;
+      return transport;
+    },
+    toolIsolation: {
+      verify: async () => ({ ok: true, evidenceRef: 'fixture://kimi-native-isolation' }),
+    },
+    profile: {
+      version: '2.9.1',
+      verified: true,
+      evidenceRef: 'fixture://kimi-acp/2.9.1/initialize',
+      transport: 'kimi-acp-jsonl',
+      authentication: {
+        status: 'authenticated',
+        evidenceRef: 'fixture://kimi-acp/session-new',
+      },
+      operations: [
+        'probe',
+        'openSession',
+        'resumeSession',
+        'startTurn',
+        'readEvents',
+        'respondPermission',
+        'cancelTurn',
+        'closeSession',
+      ],
+      supportsEffort: false,
+    },
+  });
+  const participant = {
+    ...workerParticipant,
+    adapterId: 'kimi-code',
+    writeScope: ['src/**'],
+  };
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    participant,
+    adapters: { [participant.participantId]: adapter },
+    runCommand: async () => assert.fail('the synthetic adapter must not run'),
+  });
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.store.recover(runId);
+    const approval = Object.values(pending.state.run.pendingApprovals || {})[0];
+    assert.ok(approval, JSON.stringify(pending.state.run));
+    const live = harness.scheduler.runtime.pendingPermissions.get(
+      `${runId}\0${approval.officialRequestId}`,
+    );
+    assert.equal(
+      approval.providerActionDigest,
+      live.event.data.providerActionDigest,
+    );
+    assert.notEqual(approval.providerActionDigest, approval.actionDigest);
+
+    const authorized = await harness.scheduler.runtime.authorizePendingApproval({
+      run: pending.state.run,
+      pendingApproval: approval,
+      identity: { kind: 'user', id: 'user-1', authenticated: true },
+      decision: 'deny',
+      requestId: 'authorize-native-kimi-serialized',
+    });
+    assert.equal(authorized.ok, true, JSON.stringify(authorized));
+    assert.equal(authorized.status, 'denied');
+    const serialized = JSON.parse(JSON.stringify(live.session));
+    const nativeTurn = serialized.activeTurn || serialized.turns[0];
+    const nativeAck = nativeTurn.events.find(
+      (event) => event.type === 'authorization_ack',
+    );
+    assert.ok(nativeAck, JSON.stringify(nativeTurn.events));
+    const restarted = new CollabRuntime();
+    const recovered = await restarted.reconcilePermissionDecision({
+      run: pending.state.run,
+      pendingApproval: { ...approval, decision: 'deny' },
+      adapter,
+      session: serialized,
+      cursor: approval.providerEventSeq || 0,
+    });
+    assert.equal(recovered.ok, true, JSON.stringify(recovered));
+    assert.equal(recovered.status, 'denied');
+    const ack = recovered.evidence.acknowledgement;
+    assert.equal(ack.data.officialRequestId, approval.officialRequestId);
+    assert.equal(ack.data.approvalId, approval.approvalId);
+    assert.equal(ack.data.providerActionDigest, approval.providerActionDigest);
+  } finally {
+    await harness.cleanup();
   }
 });

@@ -1998,6 +1998,16 @@ export const createCodexAppServerAdapter = (options = {}) => {
           'permission action changed after approval',
         );
       }
+      if (
+        decision.providerActionDigest !== undefined
+        && decision.providerActionDigest !== located.event.data.providerActionDigest
+      ) {
+        return failure(
+          'invalid_request',
+          'action_changed',
+          'provider permission action changed after approval',
+        );
+      }
       if (request.respondedAt || located.respondedAt) {
         return failure(
           'invalid_request',
@@ -2019,6 +2029,20 @@ export const createCodexAppServerAdapter = (options = {}) => {
           located.officialRequestRawId,
           permissionPayload(located, decision),
         );
+        addEvent(turn, 'authorization_ack', {
+          officialRequestId,
+          approvalId: decision.approvalId,
+          runId: approval.runId,
+          nodeId: approval.nodeId,
+          turnId: turn.turnId,
+          sessionId: turn.sessionId,
+          participantId: approval.participantId,
+          decision: decision.decision,
+          actionDigest: decision.actionDigest,
+          providerActionDigest: located.event.data.providerActionDigest,
+          grantVersion: decision.grantVersion,
+          expiresAt: decision.expiresAt,
+        }, { accepted: true }, 'relay/authorization_ack');
       } catch (error) {
         turn.status = 'effect_unknown';
         return failure(

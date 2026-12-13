@@ -1748,3 +1748,143 @@ test('codex_resume_rejects_a_live_fence_that_does_not_match_the_persisted_bindin
     launchesBefore,
   );
 });
+
+test('native_codex_serialized_session_recovers_exact_authorization', async (t) => {
+  const fixture = makeAppServerFixture(t, 'permission');
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+
+  const runId = 'run-native-codex-serialized-recovery';
+  const controlRoot = realpathSync(fixture.directory);
+  const participant = {
+    participantId: 'participant-1',
+    adapterId: 'codex',
+    role: 'backend',
+    name: 'Codex fixture',
+    writeScope: [],
+  };
+  const constraints = {
+    version: 1,
+    participants: [participant],
+    dependencies: [],
+    allowedModes: ['result'],
+    returnTo: 'managed',
+    acceptance: 'Codex serialized recovery fixture',
+  };
+  const run = {
+    runId,
+    controlRoot,
+    mode: 'result',
+    executionRoot: fixture.workspace,
+    userId: 'user-1',
+    grantVersion: 1,
+    constraints,
+  };
+  const node = {
+    nodeId: 'node-codex',
+    participantId: participant.participantId,
+    role: participant.role,
+    grantVersion: 1,
+    nodeRevision: 1,
+    writeScope: [],
+  };
+  const runtime = new CollabRuntime({ controlRoot });
+  runtime.captureTrustedState({
+    run,
+    userId: 'user-1',
+    startGrant: {
+      userId: 'user-1',
+      initiatorId: 'initiator-1',
+      controlRoot,
+      constraintsDigest: collabConstraintsDigest(constraints),
+      constraints,
+      expiresAt: Date.now() + 60_000,
+      generation: 1,
+    },
+  });
+  const opened = await runtime.openSession(adapter, {
+    runId,
+    participantId: participant.participantId,
+    role: participant.role,
+    cwd: fixture.workspace,
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+    userId: 'user-1',
+    grantVersion: 1,
+    sessionId: 'session-codex-serialized-recovery',
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+
+  try {
+    const turnId = 'turn-codex-serialized-recovery';
+    const started = await runtime.startTurn(adapter, opened.session, {
+      ...inputFor(turnId, 'authorize a native serialized decision'),
+      runId,
+      participantId: participant.participantId,
+      attempt: 1,
+      turn: { attempt: 1 },
+      node,
+    });
+    assert.equal(started.kind, 'permission_required', JSON.stringify(started));
+    const nativeRequest = started.permissionRequests[0];
+    assert.equal(typeof nativeRequest.providerActionDigest, 'string');
+    const live = runtime.pendingPermissions.get(
+      `${runId}\0${nativeRequest.officialRequestId}`,
+    );
+    const originalDigest = live.providerActionDigest;
+    live.providerActionDigest = `sha256:${'0'.repeat(64)}`;
+    const forged = await runtime.createPermissionApprovals({
+      run,
+      node,
+      turn: { turnId, nodeRevision: node.nodeRevision },
+      participant,
+      session: opened.session,
+      permissionRequests: started.permissionRequests,
+    });
+    assert.equal(forged.ok, false, JSON.stringify(forged));
+    live.providerActionDigest = originalDigest;
+
+    const created = await runtime.createPermissionApprovals({
+      run,
+      node,
+      turn: { turnId, nodeRevision: node.nodeRevision },
+      participant,
+      session: opened.session,
+      permissionRequests: started.permissionRequests,
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const approval = created.approvals[0];
+    assert.equal(approval.providerActionDigest, nativeRequest.providerActionDigest);
+    assert.notEqual(approval.providerActionDigest, approval.actionDigest);
+
+    const authorized = await runtime.authorizePendingApproval({
+      run,
+      pendingApproval: approval,
+      identity: { kind: 'user', id: 'user-1', authenticated: true },
+      decision: 'deny',
+      requestId: 'authorize-native-codex-serialized',
+    });
+    assert.equal(authorized.ok, true, JSON.stringify(authorized));
+    assert.equal(authorized.status, 'denied');
+
+    const serialized = JSON.parse(JSON.stringify(opened.session));
+    const restarted = new CollabRuntime({ controlRoot });
+    const recovered = await restarted.reconcilePermissionDecision({
+      run,
+      pendingApproval: { ...approval, decision: 'deny' },
+      adapter,
+      session: serialized,
+      cursor: approval.providerEventSeq || 0,
+    });
+    assert.equal(recovered.ok, true, JSON.stringify(recovered));
+    assert.equal(recovered.status, 'denied');
+    const ack = recovered.evidence.acknowledgement;
+    assert.equal(ack.data.officialRequestId, approval.officialRequestId);
+    assert.equal(ack.data.approvalId, approval.approvalId);
+    assert.equal(ack.data.providerActionDigest, approval.providerActionDigest);
+  } finally {
+    await adapter.closeSession(opened.session).catch(() => null);
+  }
+});
