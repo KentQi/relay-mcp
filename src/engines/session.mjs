@@ -1665,10 +1665,19 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
               binary: command === 'node' ? process.execPath : command,
               args: [...args],
             };
-        if (!shell && command === 'npm' && process.platform !== 'win32') {
+        if (
+          process.platform !== 'win32'
+          && (
+            (!shell && command === 'npm')
+            || (shell && command === 'npm test')
+          )
+        ) {
           invocation = {
             binary: process.execPath,
-            args: [await stageCandidateNpmRuntime(isolation.env), ...args],
+            args: [
+              await stageCandidateNpmRuntime(isolation.env),
+              ...(!shell && command === 'npm' ? args : ['test']),
+            ],
           };
         }
         const wrapped = isolation.fence.wrapInvocation({
