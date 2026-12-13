@@ -260,6 +260,7 @@ export const defaultCommandRunner = async ({
               exitCode: value.exitCode ?? null,
               signal: value.signal ?? null,
               spawnError: spawnFailed ? value.spawnError || stderr : null,
+              inputError: value.inputError || null,
               terminationReason: value.terminationReason || null,
               processTree: completedTree?.record || registeredTree?.record || null,
               processTreeState: completion.state,
@@ -705,6 +706,21 @@ const adapterFailureFromProcess = (adapterId, invocation, response) => {
   );
 };
 
+const commandInputFailure = (response = {}) => {
+  const inputError = response.inputError
+    ? safeMessage(response.inputError)
+    : null;
+  const terminationReason =
+    response.termination?.terminationReason
+    || response.terminationReason
+    || null;
+  if (!inputError && terminationReason !== 'stdin_write_failed') return null;
+  return {
+    inputError,
+    terminationReason: terminationReason || 'stdin_write_failed',
+  };
+};
+
 export const createCliAdapter = (spec) => {
   if (!spec || typeof spec !== 'object') throw new TypeError('adapter spec is required');
   const adapterId = String(spec.adapterId || '');
@@ -938,6 +954,7 @@ export const createCliAdapter = (spec) => {
           };
         }
       }
+      const inputFailure = commandInputFailure(response);
       const audit = {
         argv,
         cwd,
@@ -947,6 +964,8 @@ export const createCliAdapter = (spec) => {
         signal: response.signal,
         stdout: String(response.stdout || '').trim().slice(0, 500),
         stderr: String(response.stderr || '').trim().slice(0, 500),
+        inputError: inputFailure?.inputError || null,
+        terminationReason: inputFailure?.terminationReason || null,
       };
       if (runVerification) {
         if (typeof spec.probeVerifier !== 'function') {
@@ -958,7 +977,11 @@ export const createCliAdapter = (spec) => {
             audit,
           };
         }
-        if (response.exitCode !== 0 || !String(response.stdout || '').trim()) {
+        if (
+          response.exitCode !== 0
+          || inputFailure
+          || !String(response.stdout || '').trim()
+        ) {
           const reason = 'version verification did not produce successful evidence';
           revokeCapability(reason);
           return {
@@ -1069,7 +1092,7 @@ export const createCliAdapter = (spec) => {
           audit,
         };
       }
-      if (response.exitCode !== 0 || response.inputError) {
+      if (response.exitCode !== 0 || inputFailure) {
         const reason = `version probe failed: ${response.stderr || response.stdout}`;
         revokeCapability(reason);
         return {
@@ -1497,7 +1520,8 @@ export const createCliAdapter = (spec) => {
           stderr: safeMessage(error),
         };
       }
-      turn.processEvidence = response.termination || {
+      const inputFailure = commandInputFailure(response);
+      const processEvidence = response.termination || {
         signals: controller.signal.aborted ? ['SIGTERM'] : [],
         exited:
           response.exitCode !== undefined
@@ -1506,6 +1530,19 @@ export const createCliAdapter = (spec) => {
         exitCode: response.exitCode ?? null,
         signal: response.signal ?? null,
       };
+      turn.processEvidence = {
+        ...processEvidence,
+        inputError:
+          inputFailure?.inputError
+          || processEvidence.inputError
+          || null,
+        terminationReason:
+          inputFailure?.terminationReason
+          || processEvidence.terminationReason
+          || null,
+      };
+      audit.inputError = turn.processEvidence.inputError;
+      audit.terminationReason = turn.processEvidence.terminationReason;
       resolveProcessDone(turn.processEvidence);
       if (turn.processEvidence.effect === 'effect_unknown') {
         turn.status = 'effect_unknown';
@@ -1538,6 +1575,36 @@ export const createCliAdapter = (spec) => {
       turn.events = normalized.events;
       turn.result = normalized.result;
       turn.permissionRequests = normalized.permissionRequests;
+      if (inputFailure && !controller.signal.aborted && response.aborted !== true) {
+        const message = `${adapterId} stdin transport failed; refusing turn result`;
+        turn.status = 'error';
+        turn.error = {
+          code: 'turn_failed',
+          message,
+        };
+        session.activeTurn = null;
+        session.turns.push(turn);
+        return {
+          ...failure(
+            'error',
+            'turn_failed',
+            message,
+            {
+              exitCode: response.exitCode ?? null,
+              signal: response.signal ?? null,
+              inputError: inputFailure.inputError,
+              terminationReason: inputFailure.terminationReason,
+              stderr: String(response.stderr || '').slice(0, 2000),
+              processEvidence: turn.processEvidence,
+              audit,
+            },
+          ),
+          turn,
+          events: turn.events,
+          result: turn.result,
+          audit,
+        };
+      }
       const matchingContinuation = resumed
         ? normalized.events.find(
             (event) =>

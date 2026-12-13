@@ -2077,6 +2077,153 @@ test('cli_adapter_stdin_failure_preserves_exit_code_instead_of_cancelling', asyn
   assert.equal(result.turn.processEvidence.exited, true, JSON.stringify(result.turn.processEvidence));
 });
 
+test('cli_adapter_stdin_failure_exit_zero_cannot_complete_valid_result_on_start_or_resume', async (t) => {
+  const childScript = [
+    "const fs = require('node:fs');",
+    'fs.closeSync(0);',
+    "process.on('SIGTERM', () => {",
+    "  fs.writeSync(1, JSON.stringify({",
+    "    type: 'thread.started',",
+    "    thread_id: 'stdin-failure-valid-result-session',",
+    '  }) + "\\n");',
+    "  fs.writeSync(1, JSON.stringify({",
+    "    type: 'result',",
+    "    subtype: 'success',",
+    "    result: 'VALID_RESULT_AFTER_STDIN_FAILURE',",
+    '  }) + "\\n");',
+    '  process.exit(0);',
+    '});',
+    'setInterval(() => {}, 1000);',
+  ].join('\n');
+  const invocations = [];
+  const adapter = createCliAdapter({
+    adapterId: 'synthetic',
+    binary: process.execPath,
+    version: 'fixture-1',
+    evidenceRef: 'fixture://stdin-failure-valid-result',
+    profile: profile(),
+    runCommand: defaultCommandRunner,
+    promptViaStdin: true,
+    terminationGraceMs: 100,
+    buildStartArgs: () => {
+      invocations.push('start');
+      return ['-e', childScript];
+    },
+    buildResumeArgs: ({ officialRef }) => {
+      invocations.push('resume');
+      return ['-e', childScript, officialRef];
+    },
+  });
+  const assertStdinFailure = (result, expectedMode) => {
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.status, 'error', JSON.stringify(result));
+    assert.equal(result.code, 'turn_failed', JSON.stringify(result));
+    assert.equal(result.turn.status, 'error', JSON.stringify(result.turn));
+    assert.equal(
+      result.turn.result?.text,
+      'VALID_RESULT_AFTER_STDIN_FAILURE',
+      JSON.stringify(result.turn),
+    );
+    assert.equal(
+      result.events.some(
+        (event) =>
+          event.type === 'result'
+          && event.data?.text === 'VALID_RESULT_AFTER_STDIN_FAILURE',
+      ),
+      true,
+      JSON.stringify(result.events),
+    );
+    assert.equal(
+      result.turn.processEvidence.exitCode,
+      0,
+      JSON.stringify(result.turn.processEvidence),
+    );
+    assert.equal(
+      result.turn.processEvidence.effect,
+      'exited',
+      JSON.stringify(result.turn.processEvidence),
+    );
+    assert.equal(
+      result.turn.processEvidence.terminationReason,
+      'stdin_write_failed',
+      JSON.stringify(result.turn.processEvidence),
+    );
+    assert.match(
+      result.turn.processEvidence.inputError || '',
+      /EPIPE|ECONNRESET/i,
+      JSON.stringify(result.turn.processEvidence),
+    );
+    assert.equal(invocations.at(-1), expectedMode);
+  };
+
+  const started = await openFixtureSession(adapter, 'stdin-failure-start');
+  const startResult = await adapter.startTurn(
+    started.session,
+    inputFor('turn-stdin-failure-start', 'x'.repeat(4 * 1024 * 1024)),
+  );
+  assertStdinFailure(startResult, 'start');
+  assert.equal(started.session.activeTurn, null, JSON.stringify(started.session));
+  assert.equal(started.session.turns.includes(startResult.turn), true);
+
+  const resumable = await openFixtureSession(adapter, 'stdin-failure-resume', {
+    officialRef: 'stdin-failure-valid-result-session',
+  });
+  const prepared = await adapter.resumeSession(resumable.session, { cwd: resumable.cwd });
+  assert.equal(prepared.ok, true, JSON.stringify(prepared));
+  const resumeResult = await adapter.startTurn(
+    resumable.session,
+    inputFor('turn-stdin-failure-resume', 'x'.repeat(4 * 1024 * 1024)),
+  );
+  assertStdinFailure(resumeResult, 'resume');
+  assert.equal(resumable.session.activeTurn, null, JSON.stringify(resumable.session));
+  assert.equal(resumable.session.turns.includes(resumeResult.turn), true);
+});
+
+test('cli_adapter_probe_rejects_stdin_failure_with_valid_version_output', async () => {
+  const makeAdapter = (failure) => createCliAdapter({
+    adapterId: 'synthetic',
+    binary: '/fixture/synthetic',
+    version: 'fixture-1',
+    evidenceRef: 'fixture://probe-stdin-failure',
+    profile: profile(),
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: 'fixture-1\n',
+      stderr: 'stdin transport failed',
+      ...failure,
+    }),
+  });
+
+  const inputFailure = await makeAdapter({
+    inputError: 'write EPIPE',
+  }).probe({});
+  assert.equal(inputFailure.ok, false, JSON.stringify(inputFailure));
+  assert.equal(inputFailure.status, 'capability_unavailable', JSON.stringify(inputFailure));
+  assert.equal(inputFailure.audit.inputError, 'write EPIPE', JSON.stringify(inputFailure.audit));
+
+  const terminationFailure = await makeAdapter({
+    termination: {
+      exited: true,
+      effect: 'exited',
+      exitCode: 0,
+      signal: null,
+      terminationReason: 'stdin_write_failed',
+    },
+  }).probe({});
+  assert.equal(terminationFailure.ok, false, JSON.stringify(terminationFailure));
+  assert.equal(
+    terminationFailure.status,
+    'capability_unavailable',
+    JSON.stringify(terminationFailure),
+  );
+  assert.equal(
+    terminationFailure.audit.terminationReason,
+    'stdin_write_failed',
+    JSON.stringify(terminationFailure.audit),
+  );
+});
+
 test('cli_adapter_spawn_failure_is_deterministic_not_effect_unknown', async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'relay-spawn-failure-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
