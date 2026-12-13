@@ -3774,6 +3774,47 @@ test('result_workspace_reuse_accepts_reordered_equivalent_write_scope', async ()
   }
 });
 
+test('writer_workspace_reuse_adopts_precanonical_write_scope_order', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const request = {
+    runId: 'run-writer-legacy-scope-order',
+    nodeId: 'node-writer-legacy-scope-order',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/**', 'docs/**'],
+  };
+  try {
+    const created = await manager.manager.createWriterWorktree(request);
+    assert.equal(created.ok, true, created.message);
+    const statePath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      request.runId,
+      'worktrees.json',
+    );
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    state.worktrees[0].writeScope = ['src/**', 'docs/**'];
+    state.worktrees[0].executionFence.writeScope = ['src/**', 'docs/**'];
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+
+    const reused = await manager.manager.createWriterWorktree(request);
+    assert.equal(reused.ok, true, reused.message);
+    assert.equal(reused.reused, true);
+    assert.deepEqual(reused.worktree.writeScope, ['docs/**', 'src/**']);
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8')).worktrees[0];
+    assert.deepEqual(persisted.writeScope, ['docs/**', 'src/**']);
+    assert.deepEqual(
+      persisted.executionFence.writeScope,
+      ['docs/**', 'src/**'],
+    );
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
 test('result_git_input_crash_after_materialize_is_adopted_only_when_complete', async (t) => {
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });

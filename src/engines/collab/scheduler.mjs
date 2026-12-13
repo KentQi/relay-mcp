@@ -93,6 +93,15 @@ const ensureSchedulerState = (run) => {
   scheduler.executionSlots = scheduler.executionSlots || {};
   scheduler.dispatchIntents = scheduler.dispatchIntents || [];
   scheduler.authorizationIntents = scheduler.authorizationIntents || {};
+  for (const intent of Object.values(scheduler.authorizationIntents)) {
+    if (
+      intent
+      && typeof intent === 'object'
+      && !Object.hasOwn(intent, 'acknowledgement')
+    ) {
+      intent.acknowledgement = null;
+    }
+  }
   scheduler.removedNodes = Array.isArray(scheduler.removedNodes)
     ? scheduler.removedNodes
     : [];
@@ -102,6 +111,13 @@ const ensureSchedulerState = (run) => {
   scheduler.blocked = scheduler.blocked || null;
   run.scheduler = scheduler;
   return scheduler;
+};
+
+const persistAuthorizationAcknowledgement = (intent, observed) => {
+  const acknowledgement = observed?.evidence?.acknowledgement;
+  if (intent && acknowledgement) {
+    intent.acknowledgement = clone(acknowledgement);
+  }
 };
 
 const participantOf = (run, participantId) =>
@@ -1518,6 +1534,9 @@ export class CollabScheduler {
       adapter: selection.adapter,
       session,
       cursor: intent.eventCursor ?? pendingApproval.providerEventSeq ?? 0,
+      durableAcknowledgements: intent.acknowledgement
+        ? [clone(intent.acknowledgement)]
+        : [],
     });
     return {
       ...observed,
@@ -1580,6 +1599,7 @@ export class CollabScheduler {
             intent.status = 'decision_delivered';
             intent.eventCursor = observed.cursor;
             intent.lastObservedAt = new Date(this.now()).toISOString();
+            persistAuthorizationAcknowledgement(intent, observed);
           }
           return {
             state,
@@ -1655,6 +1675,7 @@ export class CollabScheduler {
                 intent.status = 'decision_delivered';
                 intent.receipt = clone(receipt);
                 intent.eventCursor = observed.cursor ?? intent.eventCursor ?? 0;
+                persistAuthorizationAcknowledgement(intent, observed);
               }
               return {
                 state,
@@ -1926,6 +1947,7 @@ export class CollabScheduler {
           grantVersion: currentPending.grantVersion,
           expiresAt: currentPending.expiresAt,
           eventCursor: currentPending.providerEventSeq ?? 0,
+          acknowledgement: null,
           preparedAt: new Date(this.now()).toISOString(),
           attempt: (previousIntent?.attempt || 0) + 1,
         };
@@ -2077,6 +2099,7 @@ export class CollabScheduler {
           intent.status = 'decision_delivered';
           intent.receipt = clone(receipt);
           intent.eventCursor = authorized.cursor ?? intent.eventCursor ?? 0;
+          persistAuthorizationAcknowledgement(intent, authorized);
           intent.lastObservedAt = new Date(this.now()).toISOString();
         }
         return {

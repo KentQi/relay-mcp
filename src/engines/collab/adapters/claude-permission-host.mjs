@@ -17,6 +17,10 @@ import {
   minimalAdapterEnvironment,
   resolveAdapterBinary,
 } from './registry.mjs';
+import {
+  recoveryEventWindow,
+  recoveryNextCursor,
+} from './recovery-window.mjs';
 import { validateCollabExecutionFenceHandle } from '../execution-fence.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 
@@ -1618,16 +1622,17 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       return waitForTurnState(session, turn);
     },
 
-    async readEvents(turn, cursor = 0) {
+    async readEvents(turn, cursor = 0, recovery = null) {
       if (!turn || !Array.isArray(turn.events)) {
         return failure('invalid_request', 'invalid_turn', 'turn event log is unavailable');
       }
-      const start = Number.isInteger(cursor) && cursor >= 0 ? cursor : 0;
-      const events = clone(turn.events.slice(start));
+      const events = clone(
+        recoveryEventWindow(turn.events, cursor, recovery),
+      );
       return success('events', {
         result: {
           events,
-          nextCursor: start + events.length,
+          nextCursor: recoveryNextCursor(events, cursor),
         },
         turn,
       });

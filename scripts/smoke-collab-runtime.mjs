@@ -4062,6 +4062,177 @@ test('authorize_persists_an_exact_intent_before_provider_effect_and_fences_unkno
   }
 });
 
+test('scheduler_durable_ack_survives_provider_log_compaction_before_delayed_result', async () => {
+  const runId = 'run-runtime-durable-ack-compaction';
+  const expiresAt = Date.now() + 30_000;
+  const officialEvents = [];
+  const recoveryAdapter = {
+    ...createSyntheticAdapter({
+      runCommand: async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl(permissionEvents(expiresAt)),
+        stderr: '',
+      }),
+    }),
+    async readEvents(turn, cursor = 0) {
+      const events = officialEvents
+        .filter((event) => event.seq > cursor)
+        .map((event) => structuredClone(event));
+      return {
+        ok: true,
+        status: 'events',
+        events,
+        nextCursor: events.reduce(
+          (current, event) => Math.max(current, event.seq),
+          cursor,
+        ),
+        turn,
+      };
+    },
+  };
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => assert.fail('the explicit recovery adapter must be used'),
+    adapters: { [workerParticipant.participantId]: recoveryAdapter },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = await harness.store.recover(runId);
+    const approval = Object.values(pending.state.run.pendingApprovals || {})[0];
+    assert.ok(approval, JSON.stringify(pending.state.run.pendingApprovals));
+    const live = harness.scheduler.runtime.pendingPermissions.get(
+      `${runId}\0${approval.officialRequestId}`,
+    );
+    assert.ok(live, 'the permission recovery witness requires a live binding');
+    live.officialTurn.processEvidence = null;
+    live.officialTurn.processDone = null;
+    live.officialTurn.continuationTermination = null;
+    live.session.activeTurn = null;
+    for (const sessionTurn of live.session.turns || []) {
+      sessionTurn.processEvidence = null;
+      sessionTurn.processDone = null;
+      sessionTurn.continuationTermination = null;
+    }
+    await harness.store.transact(runId, {}, (state) => {
+      const turn = state.run.turns.find(
+        (item) => item.turnId === approval.turnId,
+      );
+      const session =
+        state.run.scheduler.sessionHandles[
+          turn.sessionHandleKey || turn.sessionKey
+        ];
+      const sessionTurn = session?.turns?.find(
+        (item) => item.turnId === approval.turnId,
+      );
+      session.activeTurn = null;
+      if (sessionTurn) {
+        sessionTurn.status = 'permission_required';
+        sessionTurn.processEvidence = null;
+        sessionTurn.continuationTermination = null;
+      }
+      return { state, events: [] };
+    });
+    const acknowledgement = {
+      seq: 20,
+      turnId: approval.turnId,
+      type: 'authorization_ack',
+      data: {
+        officialRequestId: approval.officialRequestId,
+        approvalId: approval.approvalId,
+        runId,
+        nodeId: approval.nodeId,
+        turnId: approval.turnId,
+        sessionId: 'official-session-permission',
+        participantId: approval.participantId,
+        decision: 'deny',
+        actionDigest: approval.actionDigest,
+        providerActionDigest: approval.providerActionDigest,
+        grantVersion: approval.grantVersion,
+        expiresAt: approval.expiresAt,
+      },
+    };
+    let dispatchAttempts = 0;
+    const authorizePendingApproval =
+      harness.scheduler.runtime.authorizePendingApproval.bind(
+        harness.scheduler.runtime,
+      );
+    harness.scheduler.runtime.authorizePendingApproval = async (input) => {
+      dispatchAttempts += 1;
+      if (dispatchAttempts === 1) {
+        officialEvents.splice(0, officialEvents.length, acknowledgement);
+        throw Object.assign(
+          new Error('fixture interrupted after the official acknowledgement'),
+          {
+            code: 'effect_unknown',
+            sideEffect: 'unknown',
+          },
+        );
+      }
+      return authorizePendingApproval(input);
+    };
+
+    const first = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'deny',
+      requestId: 'durable-ack-first-call',
+    }, { identity: user });
+    assert.equal(first.status, 'effect_unknown', JSON.stringify(first));
+    assert.equal(dispatchAttempts, 1);
+    const afterAcknowledgement = await harness.store.recover(runId);
+    const intent =
+      afterAcknowledgement.state.run.scheduler.authorizationIntents[
+        approval.approvalId
+      ];
+    assert.equal(intent.status, 'decision_delivered', JSON.stringify(intent));
+    assert.deepEqual(intent.acknowledgement, acknowledgement);
+
+    officialEvents.splice(
+      0,
+      officialEvents.length,
+      {
+        seq: 21,
+        turnId: approval.turnId,
+        type: 'result',
+        data: {
+          text: JSON.stringify({
+            outcome: 'propose',
+            body: { delayed: 'after compacted ack' },
+          }),
+        },
+      },
+      {
+        seq: 22,
+        turnId: approval.turnId,
+        type: 'termination',
+        data: { completed: true },
+      },
+    );
+    const second = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'deny',
+      requestId: 'durable-ack-first-call',
+    }, { identity: user });
+    assert.equal(second.status, 'completed', JSON.stringify(second));
+    assert.equal(dispatchAttempts, 1);
+    const completed = await harness.store.recover(runId);
+    assert.equal(
+      completed.state.run.pendingApprovals[approval.approvalId].status,
+      'consumed',
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test('authorize_rejects_stale_and_expired_approval_before_provider_effect', async () => {
   const runId = 'run-runtime-authorize-preflight';
   let clock = Date.now();
@@ -6596,6 +6767,149 @@ test('recovery_bounds_ack_evidence_and_ignores_unrelated_malicious_ack', async (
   assert.equal(recovered.evidence.events.length <= 4, true);
 });
 
+test('recovery_preserves_same_id_sibling_for_uniqueness_failure', async () => {
+  const adapter = createCodexAppServerAdapter();
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-codex-same-id-sibling',
+    siblingId: 'official-codex-same-id-sibling',
+    consumedId: 'official-codex-same-id-consumed',
+  });
+  const siblingAction = {
+    kind: 'file_read',
+    path: 'src/same-id-sibling.txt',
+  };
+  fixture.siblingRequest.officialRequestId =
+    fixture.consumedRequest.officialRequestId;
+  fixture.siblingRequest.action = siblingAction;
+  fixture.siblingRequest.actionDigest = collabConstraintsDigest(siblingAction);
+  fixture.siblingRequest.providerActionDigest = collabConstraintsDigest({
+    raw: 'same-id-sibling-provider-action',
+  });
+
+  const recovered = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter,
+    session: fixture.session,
+    cursor: fixture.approval.providerEventSeq,
+  });
+  assert.equal(recovered.ok, false, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'effect_unknown');
+  assert.match(recovered.message, /unique same-turn event evidence/);
+});
+
+test('claude_recovery_retains_ack_until_delayed_result_and_termination', async () => {
+  const adapter = createClaudePermissionHostAdapter({
+    probeCommand: defaultRunCommand,
+    runCommand: defaultRunCommand,
+    binary: '/fixture/claude',
+    profile: {
+      status: 'ready',
+      verified: true,
+      version: '2.1.325',
+      evidenceRef: 'fixture:claude-code:2.1.325:recovery-window',
+      models: ['fixture-model'],
+      allowedTools: ['Read'],
+    },
+  });
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-claude-delayed-continuation',
+    siblingId: 'official-claude-delayed-unconsumed',
+    consumedId: 'official-claude-delayed-consumed',
+    includeSibling: false,
+    includeTermination: false,
+  });
+
+  const first = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter,
+    session: fixture.session,
+    cursor: fixture.approval.providerEventSeq,
+  });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(first.status, 'decision_delivered');
+  assert.equal(first.cursor, 10);
+
+  fixture.turn.events.push(
+    {
+      seq: 11,
+      turnId: fixture.turn.turnId,
+      type: 'result',
+      data: {
+        text: JSON.stringify({
+          outcome: 'propose',
+          body: { delayed: 'claude' },
+        }),
+      },
+    },
+    {
+      seq: 12,
+      turnId: fixture.turn.turnId,
+      type: 'termination',
+      data: { completed: true },
+    },
+  );
+  const second = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter,
+    session: fixture.session,
+    cursor: first.cursor,
+  });
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.equal(second.status, 'denied');
+  assert.equal(second.evidence.acknowledgement.seq, 10);
+});
+
+test('recovery_partial_ack_flood_cannot_displace_exact_ack', async () => {
+  const adapter = createCodexAppServerAdapter();
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-codex-partial-ack-flood',
+    siblingId: 'official-codex-partial-ack-sibling',
+    consumedId: 'official-codex-partial-ack-consumed',
+    includeSibling: false,
+  });
+  fixture.turn.events.push(
+    ...Array.from({ length: 100 }, (_, index) => ({
+      seq: 100 + index,
+      turnId: fixture.turn.turnId,
+      type: 'authorization_ack',
+      data: {
+        officialRequestId: fixture.approval.officialRequestId,
+        approvalId: fixture.approval.approvalId,
+        turnId: fixture.turn.turnId,
+      },
+    })),
+  );
+
+  const recovered = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter,
+    session: fixture.session,
+    cursor: fixture.approval.providerEventSeq,
+  });
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'denied');
+  const acknowledgements = recovered.evidence.events.filter(
+    (event) => event.type === 'authorization_ack',
+  );
+  assert.equal(acknowledgements.length, 1);
+  assert.equal(acknowledgements[0].seq, 10);
+  assert.equal(
+    acknowledgements[0].data.actionDigest,
+    fixture.approval.actionDigest,
+  );
+  assert.equal(
+    acknowledgements[0].data.providerActionDigest,
+    fixture.approval.providerActionDigest,
+  );
+});
+
 test('recovery_after_ack_cursor_survives_until_delayed_result_and_termination', async () => {
   const adapter = createCodexAppServerAdapter();
   const fixture = await createPermissionRecoveryFixture({
@@ -6645,7 +6959,7 @@ test('recovery_after_ack_cursor_survives_until_delayed_result_and_termination', 
   assert.equal(second.evidence.acknowledgement.seq, 10);
 });
 
-test('recovery_ack_requires_both_request_ids', async () => {
+test('recovery_ack_requires_full_contract_before_mismatch', async () => {
   const approval = {
     approvalId: 'approval-exact-ack',
     officialRequestId: 'official-exact-ack',
@@ -6705,7 +7019,7 @@ test('recovery_ack_requires_both_request_ids', async () => {
     cursor: 0,
   });
   assert.equal(anonymous.ok, false, JSON.stringify(anonymous));
-  assert.equal(anonymous.code, 'permission_recovery_mismatch');
+  assert.equal(anonymous.code, 'permission_decision_unconfirmed');
 
   const exactTurn = makeTurn({
     officialRequestId: approval.officialRequestId,

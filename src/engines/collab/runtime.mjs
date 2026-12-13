@@ -16,7 +16,11 @@ import {
   executionPolicyForProfile,
   validateExecutionAction,
 } from './permissions.mjs';
-import { recoveryCursor } from './adapters/recovery-window.mjs';
+import {
+  completeRecoveryAcknowledgement,
+  recoveryAcknowledgementMatches,
+  recoveryCursor,
+} from './adapters/recovery-window.mjs';
 
 const clone = (value) => structuredClone(value);
 
@@ -2658,6 +2662,7 @@ export class CollabRuntime {
     adapter,
     session = null,
     cursor = 0,
+    durableAcknowledgements = [],
   }) {
     const binding = this.approvalBindings.get(pendingApproval?.approvalId) || null;
     const live = this.pendingPermissions.get(
@@ -2691,9 +2696,16 @@ export class CollabRuntime {
       adapterId: pendingApproval.adapterId,
       events: [],
     };
-    const approvalDigest = collabConstraintsDigest({
-      approvalId: pendingApproval?.approvalId,
+    const durableSessionIds = new Set([
+      officialTurn.officialRef,
+      officialTurn.sessionId,
+      session?.officialRef,
+      session?.officialSessionId,
+      session?.relaySessionId,
+    ].filter(nonEmptyString));
+    const recoveryBinding = {
       officialRequestId: pendingApproval?.officialRequestId,
+      approvalId: pendingApproval?.approvalId,
       runId: pendingApproval?.runId,
       nodeId: pendingApproval?.nodeId,
       turnId: pendingApproval?.turnId,
@@ -2703,13 +2715,14 @@ export class CollabRuntime {
       providerActionDigest: pendingApproval?.providerActionDigest,
       grantVersion: pendingApproval?.grantVersion,
       expiresAt: pendingApproval?.expiresAt,
-    });
-    const read = await this.readEvents(adapter, officialTurn, cursor, {
-      officialRequestId: pendingApproval?.officialRequestId,
-      approvalId: pendingApproval?.approvalId,
-      approvalDigest,
-      turnId: pendingApproval?.turnId,
-    });
+      sessionIds: [...durableSessionIds],
+    };
+    const read = await this.readEvents(
+      adapter,
+      officialTurn,
+      cursor,
+      recoveryBinding,
+    );
     if (!read?.ok) return normalizedFailure(read, 'readEvents');
     const events = Array.isArray(read.events)
       ? sanitize(read.events)
@@ -2727,53 +2740,26 @@ export class CollabRuntime {
         'official event evidence belongs to another turn',
       );
     }
-    const acknowledgements = events.filter((event) => (
+    const providerAcknowledgements = events.filter((event) => (
       event?.type === 'authorization_ack'
       || event?.type === 'authorization.ack'
     ));
-    const durableSessionIds = new Set([
-      officialTurn.officialRef,
-      officialTurn.sessionId,
-      session?.officialRef,
-      session?.officialSessionId,
-      session?.relaySessionId,
-    ].filter(nonEmptyString));
-    const acknowledgementMatches = (event) => {
-      const data = event.data || {};
-      const rawAction = data.action || null;
-      const providerEvidence = collabProviderEvidenceDigest({
-        ...(rawAction ? { providerAction: rawAction } : {}),
-        ...(data.providerActionDigest !== undefined
-          ? { providerActionDigest: data.providerActionDigest }
-          : {}),
-      });
-      const acknowledgementSessionId = [
-        data.officialRef,
-        data.officialSessionId,
-        data.sessionId,
-      ].find(nonEmptyString) || null;
-      return (
-        Number.isSafeInteger(event.seq)
-        && event.turnId === pendingApproval.turnId
-        && data.officialRequestId === pendingApproval.officialRequestId
-        && data.approvalId === pendingApproval.approvalId
-        && data.runId === pendingApproval.runId
-        && data.nodeId === pendingApproval.nodeId
-        && data.turnId === pendingApproval.turnId
-        && durableSessionIds.size > 0
-        && (
-          acknowledgementSessionId === null
-          || durableSessionIds.has(acknowledgementSessionId)
-        )
-        && data.participantId === pendingApproval.participantId
-        && data.decision === pendingApproval.decision
-        && data.actionDigest === pendingApproval.actionDigest
-        && data.grantVersion === pendingApproval.grantVersion
-        && data.expiresAt === pendingApproval.expiresAt
-        && providerEvidence?.digest === pendingApproval.providerActionDigest
-      );
-    };
-    const conflictingAcknowledgement = acknowledgements.find((event) => {
+    const durableAckEvidence = Array.isArray(durableAcknowledgements)
+      ? durableAcknowledgements.filter((event) => (
+          event?.type === 'authorization_ack'
+          || event?.type === 'authorization.ack'
+        ))
+      : [];
+    const acknowledgements = [
+      ...providerAcknowledgements,
+      ...durableAckEvidence,
+    ];
+    const completeAcknowledgements = acknowledgements.filter(
+      completeRecoveryAcknowledgement,
+    );
+    const acknowledgementMatches = (event) =>
+      recoveryAcknowledgementMatches(event, recoveryBinding);
+    const conflictingAcknowledgement = completeAcknowledgements.find((event) => {
       const data = event.data || {};
       const sameRequest = (
         data.officialRequestId === pendingApproval.officialRequestId
@@ -2788,14 +2774,16 @@ export class CollabRuntime {
         'official acknowledgement reused the request with different approval evidence',
       );
     }
-    const exactAcknowledgement = acknowledgements.find(acknowledgementMatches);
+    const exactAcknowledgement = completeAcknowledgements.find(
+      acknowledgementMatches,
+    );
     if (!exactAcknowledgement) {
       return failure(
         'paused',
-        acknowledgements.length > 0
+        completeAcknowledgements.length > 0
           ? 'permission_recovery_mismatch'
           : 'permission_decision_unconfirmed',
-        acknowledgements.length > 0
+        completeAcknowledgements.length > 0
           ? 'official acknowledgement does not match the exact pending approval'
           : 'official events do not prove that the decision was delivered',
       );
@@ -2807,13 +2795,10 @@ export class CollabRuntime {
     ) || null;
     const termination = terminationEntry?.data
       ?? terminationEvidenceOf({ turn: officialTurn });
-    const acknowledgedRequestIds = new Set([
-      exactAcknowledgement.data.officialRequestId,
-    ]);
     const permissionEvents = events.filter((event) => (
       event?.type === 'permission_request'
       && Number.isSafeInteger(event.seq)
-      && !acknowledgedRequestIds.has(event.data?.officialRequestId)
+      && event.seq !== pendingApproval.providerEventSeq
     ));
     if (permissionEvents.length > 0) {
       const permissionRequests = permissionEvents.map((event) => event.data);

@@ -2548,7 +2548,18 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
             'active node worktree belongs to another execution root or branch',
           );
         }
-        if (JSON.stringify(previous.writeScope) !== JSON.stringify(writeScope)) {
+        const previousScope = normalizeCollabWriteScope(
+          previous.writeScope,
+          'previous.executionFence.writeScope',
+        );
+        if (!previousScope.ok) {
+          return failure(
+            'paused',
+            'runtime_state_corrupt',
+            previousScope.message || 'active node worktree has an invalid writeScope',
+          );
+        }
+        if (!sameStringSet(previousScope.value, writeScope)) {
           return failure('paused', 'write_scope_changed', 'active node worktree has another writeScope');
         }
         if (JSON.stringify(previous.acceptedArtifacts || []) !== JSON.stringify(acceptedRead.value)) {
@@ -2578,7 +2589,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
         }
         const restored = await createCollabExecutionFence({
           workspaceRoot: valid.absolute,
-          writeScope: previous.writeScope,
+          writeScope,
           tempRoot: materializedInputs ? tempRoot : previous.executionFence?.tempRoot,
           userId: previous.executionFence?.userId || null,
           grantVersion: previous.executionFence?.grantVersion || null,
@@ -2586,8 +2597,41 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
           readPaths: materializedReadPaths(materializedInputs),
         });
         if (!restored.ok) return restored;
+        const previousFenceScope = normalizeCollabWriteScope(
+          previous.executionFence?.writeScope,
+          'previous.executionFence.writeScope',
+        );
+        const canonicalScopePersisted = (
+          previousFenceScope.ok
+          && JSON.stringify(previous.writeScope) === JSON.stringify(writeScope)
+          && JSON.stringify(previousFenceScope.value)
+            === JSON.stringify(writeScope)
+          && JSON.stringify(previous.executionFence?.writeScope)
+            === JSON.stringify(writeScope)
+        );
+        if (!canonicalScopePersisted) {
+          previous.writeScope = [...writeScope];
+          previous.executionFence = restored.fence.toRecord();
+          try {
+            await writeJsonState(paths.worktrees, worktreeState, {
+              expectedHash: readWorktrees.hash,
+            });
+          } catch (error) {
+            return failure(
+              'error',
+              'worktree_state_write_failed',
+              error?.message || String(error),
+            );
+          }
+        }
         return success('ready', {
-          worktree: publicWorktree(previous, restored.fence),
+          worktree: publicWorktree(
+            {
+              ...previous,
+              writeScope: [...writeScope],
+            },
+            restored.fence,
+          ),
           reused: true,
         });
       }

@@ -225,6 +225,27 @@ test('generic_registry_read_events_preserves_all_pre_cursor_permissions_without_
     binary: '/fixture/generic-registry',
   });
   const turnId = 'turn-generic-registry-recovery';
+  const actionDigest = collabConstraintsDigest({
+    kind: 'file_read',
+    path: 'src/generic-registry-recovery.txt',
+  });
+  const providerActionDigest = collabConstraintsDigest({
+    raw: 'generic-registry-recovery-provider-action',
+  });
+  const recovery = {
+    officialRequestId: 'permission-generic-consumed',
+    approvalId: 'approval-generic-consumed',
+    runId: 'run-generic-registry-recovery',
+    nodeId: 'node-generic-registry-recovery',
+    turnId,
+    participantId: 'generic-worker',
+    decision: 'deny',
+    actionDigest,
+    providerActionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 30_000,
+    sessionIds: ['session-generic-registry-recovery'],
+  };
   const turn = {
     adapterId: 'generic-registry-recovery',
     turnId,
@@ -272,19 +293,24 @@ test('generic_registry_read_events_preserves_all_pre_cursor_permissions_without_
         turnId,
         type: 'authorization_ack',
         data: {
-          officialRequestId: 'permission-generic-consumed',
-          approvalId: 'approval-generic-consumed',
-          turnId,
+          officialRequestId: recovery.officialRequestId,
+          approvalId: recovery.approvalId,
+          runId: recovery.runId,
+          nodeId: recovery.nodeId,
+          turnId: recovery.turnId,
+          sessionId: recovery.sessionIds[0],
+          participantId: recovery.participantId,
+          decision: recovery.decision,
+          actionDigest: recovery.actionDigest,
+          providerActionDigest: recovery.providerActionDigest,
+          grantVersion: recovery.grantVersion,
+          expiresAt: recovery.expiresAt,
         },
       },
     ],
   };
 
-  const read = await adapter.readEvents(turn, 10, {
-    officialRequestId: 'permission-generic-consumed',
-    approvalId: 'approval-generic-consumed',
-    turnId,
-  });
+  const read = await adapter.readEvents(turn, 10, recovery);
   assert.equal(read.ok, true, JSON.stringify(read));
   assert.deepEqual(
     read.events

@@ -925,6 +925,46 @@ test('read_events_preserves_all_pre_cursor_permissions_without_adapter_ack_filte
   const fixture = makeAppServerFixture(t);
   const adapter = await fixture.createAdapter();
   const turnId = 'turn-codex-prior-permission-cursor';
+  const actionDigest = collabConstraintsDigest({
+    kind: 'file_read',
+    path: 'src/codex-recovery-window.txt',
+  });
+  const providerActionDigest = collabConstraintsDigest({
+    raw: 'codex-recovery-window-provider-action',
+  });
+  const recovery = {
+    officialRequestId: 'permission-request-consumed',
+    approvalId: 'approval-permission-request-consumed',
+    runId: 'run-codex-recovery-window',
+    nodeId: 'node-codex-recovery-window',
+    turnId,
+    participantId: 'codex-worker',
+    decision: 'deny',
+    actionDigest,
+    providerActionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 30_000,
+    sessionIds: ['session-codex-recovery-window'],
+  };
+  const exactAcknowledgement = (seq) => ({
+    seq,
+    turnId,
+    type: 'authorization_ack',
+    data: {
+      officialRequestId: recovery.officialRequestId,
+      approvalId: recovery.approvalId,
+      runId: recovery.runId,
+      nodeId: recovery.nodeId,
+      turnId: recovery.turnId,
+      sessionId: recovery.sessionIds[0],
+      participantId: recovery.participantId,
+      decision: recovery.decision,
+      actionDigest: recovery.actionDigest,
+      providerActionDigest: recovery.providerActionDigest,
+      grantVersion: recovery.grantVersion,
+      expiresAt: recovery.expiresAt,
+    },
+  });
   const turn = {
     adapterId: 'codex',
     turnId,
@@ -973,24 +1013,11 @@ test('read_events_preserves_all_pre_cursor_permissions_without_adapter_ack_filte
           turnId: 'turn-codex-foreign',
         },
       },
-      {
-        seq: 10,
-        turnId,
-        type: 'authorization_ack',
-        data: {
-          officialRequestId: 'permission-request-consumed',
-          approvalId: 'approval-permission-request-consumed',
-          turnId,
-        },
-      },
+      exactAcknowledgement(10),
     ],
   };
 
-  const read = await adapter.readEvents(turn, 10, {
-    officialRequestId: 'permission-request-consumed',
-    approvalId: 'approval-permission-request-consumed',
-    turnId,
-  });
+  const read = await adapter.readEvents(turn, 10, recovery);
   assert.equal(read.ok, true, JSON.stringify(read));
   assert.deepEqual(
     read.events
@@ -1011,6 +1038,46 @@ test('read_events_bounds_recovery_ack_evidence_to_the_current_binding', async (t
   const fixture = makeAppServerFixture(t);
   const adapter = await fixture.createAdapter();
   const turnId = 'turn-codex-bounded-ack-evidence';
+  const actionDigest = collabConstraintsDigest({
+    kind: 'file_read',
+    path: 'src/codex-bounded-recovery.txt',
+  });
+  const providerActionDigest = collabConstraintsDigest({
+    raw: 'codex-bounded-provider-action',
+  });
+  const recovery = {
+    officialRequestId: 'permission-current',
+    approvalId: 'approval-current',
+    runId: 'run-codex-bounded-ack-evidence',
+    nodeId: 'node-codex-bounded-ack-evidence',
+    turnId,
+    participantId: 'codex-worker',
+    decision: 'deny',
+    actionDigest,
+    providerActionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 30_000,
+    sessionIds: ['session-codex-bounded-ack-evidence'],
+  };
+  const exactAcknowledgement = (seq) => ({
+    seq,
+    turnId,
+    type: 'authorization_ack',
+    data: {
+      officialRequestId: recovery.officialRequestId,
+      approvalId: recovery.approvalId,
+      runId: recovery.runId,
+      nodeId: recovery.nodeId,
+      turnId: recovery.turnId,
+      sessionId: recovery.sessionIds[0],
+      participantId: recovery.participantId,
+      decision: recovery.decision,
+      actionDigest: recovery.actionDigest,
+      providerActionDigest: recovery.providerActionDigest,
+      grantVersion: recovery.grantVersion,
+      expiresAt: recovery.expiresAt,
+    },
+  });
   const unrelatedAcks = Array.from({ length: 1000 }, (_, index) => ({
     seq: index + 1,
     turnId,
@@ -1026,16 +1093,7 @@ test('read_events_bounds_recovery_ack_evidence_to_the_current_binding', async (t
     turnId,
     events: [
       ...unrelatedAcks,
-      ...[1001, 1002, 1003].map((seq) => ({
-        seq,
-        turnId,
-        type: 'authorization_ack',
-        data: {
-          officialRequestId: 'permission-current',
-          approvalId: 'approval-current',
-          turnId,
-        },
-      })),
+      ...[1001, 1002, 1003].map(exactAcknowledgement),
       {
         seq: 1004,
         turnId: 'turn-codex-foreign',
@@ -1049,11 +1107,7 @@ test('read_events_bounds_recovery_ack_evidence_to_the_current_binding', async (t
     ],
   };
 
-  const read = await adapter.readEvents(turn, 1004, {
-    officialRequestId: 'permission-current',
-    approvalId: 'approval-current',
-    turnId,
-  });
+  const read = await adapter.readEvents(turn, 1004, recovery);
   assert.equal(read.ok, true, JSON.stringify(read));
   const acknowledgements = read.events.filter(
     (event) => event.type === 'authorization_ack',

@@ -5,7 +5,10 @@ import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
+import {
+  ADAPTER_OPERATIONS,
+  collabConstraintsDigest,
+} from '../src/engines/collab/contract.mjs';
 import { createAdapterRegistry } from '../src/engines/collab/adapters/registry.mjs';
 import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
 
@@ -792,6 +795,27 @@ test('kimi_read_events_preserves_all_pre_cursor_permissions_without_adapter_ack_
     },
   });
   const turnId = 'turn-kimi-recovery-window';
+  const actionDigest = collabConstraintsDigest({
+    kind: 'file_read',
+    path: 'src/kimi-recovery-window.txt',
+  });
+  const providerActionDigest = collabConstraintsDigest({
+    raw: 'kimi-recovery-window-provider-action',
+  });
+  const recovery = {
+    officialRequestId: 'permission-kimi-consumed',
+    approvalId: 'approval-kimi-consumed',
+    runId: 'run-kimi-recovery-window',
+    nodeId: 'node-kimi-recovery-window',
+    turnId,
+    participantId: 'kimi-worker',
+    decision: 'deny',
+    actionDigest,
+    providerActionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 30_000,
+    sessionIds: ['session-kimi-recovery-window'],
+  };
   const turn = {
     adapterId: 'kimi-code',
     turnId,
@@ -839,19 +863,24 @@ test('kimi_read_events_preserves_all_pre_cursor_permissions_without_adapter_ack_
         turnId,
         type: 'authorization_ack',
         data: {
-          officialRequestId: 'permission-kimi-consumed',
-          approvalId: 'approval-kimi-consumed',
-          turnId,
+          officialRequestId: recovery.officialRequestId,
+          approvalId: recovery.approvalId,
+          runId: recovery.runId,
+          nodeId: recovery.nodeId,
+          turnId: recovery.turnId,
+          sessionId: recovery.sessionIds[0],
+          participantId: recovery.participantId,
+          decision: recovery.decision,
+          actionDigest: recovery.actionDigest,
+          providerActionDigest: recovery.providerActionDigest,
+          grantVersion: recovery.grantVersion,
+          expiresAt: recovery.expiresAt,
         },
       },
     ],
   };
 
-  const read = await adapter.readEvents(turn, 10, {
-    officialRequestId: 'permission-kimi-consumed',
-    approvalId: 'approval-kimi-consumed',
-    turnId,
-  });
+  const read = await adapter.readEvents(turn, 10, recovery);
   assert.equal(read.ok, true, JSON.stringify(read));
   assert.deepEqual(
     read.result.events
