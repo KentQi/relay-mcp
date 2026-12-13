@@ -492,6 +492,82 @@ export const readLinuxProcessStartToken = async (pid, { read = readFile } = {}) 
   }
 };
 
+const DARWIN_PROC_PIDINFO_SOURCE = [
+  'import ctypes,json,sys',
+  'class ProcBSDInfo(ctypes.Structure):',
+  '  _fields_=[',
+  "    ('pbi_flags',ctypes.c_uint32),('pbi_status',ctypes.c_uint32),",
+  "    ('pbi_xstatus',ctypes.c_uint32),('pbi_pid',ctypes.c_uint32),",
+  "    ('pbi_ppid',ctypes.c_uint32),('pbi_uid',ctypes.c_uint32),",
+  "    ('pbi_gid',ctypes.c_uint32),('pbi_ruid',ctypes.c_uint32),",
+  "    ('pbi_rgid',ctypes.c_uint32),('pbi_svuid',ctypes.c_uint32),",
+  "    ('pbi_svgid',ctypes.c_uint32),('rfu_1',ctypes.c_uint32),",
+  "    ('pbi_comm',ctypes.c_char*16),('pbi_name',ctypes.c_char*32),",
+  "    ('pbi_nfiles',ctypes.c_uint32),('pbi_pgid',ctypes.c_uint32),",
+  "    ('pbi_pjobc',ctypes.c_uint32),('e_tdev',ctypes.c_uint32),",
+  "    ('e_tpgid',ctypes.c_uint32),('pbi_nice',ctypes.c_int32),",
+  "    ('pbi_start_tvsec',ctypes.c_uint64),",
+  "    ('pbi_start_tvusec',ctypes.c_uint64),",
+  '  ]',
+  "lib=ctypes.CDLL('/usr/lib/libproc.dylib',use_errno=True)",
+  'lib.proc_pidinfo.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int]',
+  'lib.proc_pidinfo.restype=ctypes.c_int',
+  'out={}',
+  'for value in sys.argv[1:]:',
+  '  pid=int(value)',
+  '  info=ProcBSDInfo()',
+  '  ctypes.set_errno(0)',
+  '  size=lib.proc_pidinfo(pid,3,0,ctypes.byref(info),ctypes.sizeof(info))',
+  '  error=ctypes.get_errno()',
+  '  if size==ctypes.sizeof(info) and info.pbi_pid==pid:',
+  "    out[value]=f'ok:{info.pbi_start_tvsec}:{info.pbi_start_tvusec}'",
+  '  elif error in (2,3):',
+  "    out[value]='missing'",
+  '  else:',
+  "    out[value]=f'unknown:{error}'",
+  'print(json.dumps(out))',
+].join('\n');
+
+export const readDarwinProcessStartTokens = async (
+  pids,
+  { capture = runCapture } = {},
+) => {
+  const tokens = new Map();
+  if (pids.length === 0) return { tokens, trusted: true };
+  const result = await capture('/usr/bin/python3', [
+    '-c',
+    DARWIN_PROC_PIDINFO_SOURCE,
+    ...pids.map(String),
+  ], {
+    timeoutMs: 10_000,
+    killGraceMs: 2_000,
+  });
+  if (result.state !== 'ok') return { tokens, trusted: false };
+  let parsed;
+  try {
+    parsed = JSON.parse(result.output.trim() || '{}');
+  } catch {
+    return { tokens, trusted: false };
+  }
+  for (const pid of pids) {
+    const observation = parsed[String(pid)];
+    if (observation === 'missing') {
+      tokens.set(pid, null);
+      continue;
+    }
+    if (typeof observation === 'string') {
+      const match = observation.match(/^ok:(\d+):(\d+)$/);
+      if (match) {
+        tokens.set(
+          pid,
+          `${PROCESS_START_TOKEN_PREFIX}darwin:${match[1]}:${match[2]}`,
+        );
+      }
+    }
+  }
+  return { tokens, trusted: true };
+};
+
 const boundedProbeOutput = (value) =>
   String(value || '').replace(/\s+/g, ' ').trim().slice(0, 2_048);
 
@@ -564,16 +640,10 @@ export const readProcessStartToken = async (pid) => {
   if (process.platform === 'linux') return readLinuxProcessStartToken(pid);
   if (process.platform === 'win32') return readWindowsProcessStartToken(pid);
   if (process.platform !== 'darwin') return undefined;
-  const result = await runCapture('/bin/ps', [
-    '-o',
-    'lstart=',
-    '-p',
-    String(pid),
-  ]);
-  if (result.state === 'missing') return null;
-  if (result.state !== 'ok') return undefined;
-  const token = result.output.trim();
-  return token ? `${PROCESS_START_TOKEN_PREFIX}darwin:${token}` : null;
+  const inventory = await readDarwinProcessStartTokens([pid]);
+  if (!inventory.trusted) return undefined;
+  if (!inventory.tokens.has(pid)) return undefined;
+  return inventory.tokens.get(pid);
 };
 
 let ownProcessStartTokenPromise = null;
