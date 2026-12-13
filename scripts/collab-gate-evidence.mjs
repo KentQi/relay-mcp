@@ -989,11 +989,9 @@ const scanWorkflowYamlPreflight = (workflow) => {
     if (splitYamlMapping(sequenceAdjusted)?.key === '<<') {
       return `workflow line ${index + 1} uses an unsupported YAML merge key`;
     }
-    const hasUnquotedYamlTag = (
-      /!<[^>\r\n]+>/.test(unmasked)
-      || /(?:^|[\s[{,:])!(?=$|[\s,[\]{}:])/.test(unmasked)
-      || /(?:^|[\s[{,:])!(?:![A-Za-z0-9_-]+|[A-Za-z0-9_-]+)(?=$|[\s,[\]{}:])/.test(unmasked)
-    );
+    const hasUnquotedYamlTag = [...unmasked].some((character, characterIndex) => (
+      character === '!' && unmasked[characterIndex + 1] !== '='
+    ));
     if (
       /(?:^|[\s[{,:])(?:&[A-Za-z0-9_-]+|\*[A-Za-z0-9_-]+)/.test(unmasked)
       || hasUnquotedYamlTag

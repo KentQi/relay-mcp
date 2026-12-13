@@ -72,6 +72,54 @@ const tempRoot = (tag) => {
   return root;
 };
 
+const removeTemporaryRoot = async (
+  root,
+  {
+    remove = rm,
+    maxAttempts = 20,
+    retryDelayMs = 50,
+  } = {},
+) => {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await remove(root, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (error?.code !== 'ENOTEMPTY' || attempt === maxAttempts) throw error;
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+  }
+};
+
+const assertTemporaryRootCleanupContract = async () => {
+  let enotemptyAttempts = 0;
+  await removeTemporaryRoot('/fixture/root', {
+    remove: async () => {
+      enotemptyAttempts += 1;
+      if (enotemptyAttempts < 3) {
+        const error = new Error('directory not empty');
+        error.code = 'ENOTEMPTY';
+        throw error;
+      }
+    },
+  });
+  assert.equal(enotemptyAttempts, 3);
+
+  let accessAttempts = 0;
+  const accessError = new Error('permission denied');
+  accessError.code = 'EACCES';
+  await assert.rejects(
+    removeTemporaryRoot('/fixture/root', {
+      remove: async () => {
+        accessAttempts += 1;
+        throw accessError;
+      },
+    }),
+    (error) => error === accessError,
+  );
+  assert.equal(accessAttempts, 1);
+};
+
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], {
   encoding: 'utf8',
   env: {
@@ -512,11 +560,12 @@ const fakePublishResult = (args, internal = null, overrides = {}) => {
   };
 };
 
-test.afterEach(() => {
-  for (const root of temporaryRoots) {
-    rmSync(root, { recursive: true, force: true });
-  }
+test.afterEach(async () => {
+  const roots = [...temporaryRoots];
   temporaryRoots.clear();
+  for (const root of roots) {
+    await removeTemporaryRoot(root);
+  }
 });
 
 test('public_cancel_requires_run_scope_authority_before_whole_run_finalize', async () => {
@@ -3121,6 +3170,7 @@ const finalizeFixtureCreatesMainOffline = async () => {
 };
 
 test('capture_and_finalize_ignore_replacement_objects', async () => {
+  await assertTemporaryRootCleanupContract();
   const fixture = await setupManagedRun('replacement-isolation');
   writeFileSync(path.join(fixture.controlRoot, 'README.md'), '# fixture\n', 'utf8');
   literalGit(fixture.controlRoot, 'add', 'README.md');

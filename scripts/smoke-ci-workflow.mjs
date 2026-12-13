@@ -33,6 +33,13 @@ const WINDOWS_REQUIRED_ENV_ALLOWLIST = Object.freeze([
 ]);
 const VERBATIM_STRING_TAG = '!<tag:yaml.org,2002:str>';
 const VERBATIM_MERGE_TAG = '!<tag:yaml.org,2002:merge>';
+const LOCAL_TAGS = Object.freeze([
+  '!foo.bar',
+  '!foo/bar',
+  '!foo@bar',
+  '!foo%2Fbar',
+  '!foo:bar',
+]);
 const ORIGINAL_TEST_COMMANDS = [
   'node scripts/smoke.mjs',
   'node scripts/smoke-patches.mjs',
@@ -374,10 +381,15 @@ const setTaggedWorkflowProperty = (
   return lines.join('\n');
 };
 
-const insertTaggedWorkflowEnvironment = (workflow, key, value) => (
+const insertTaggedWorkflowEnvironment = (
+  workflow,
+  key,
+  value,
+  tag = VERBATIM_STRING_TAG,
+) => (
   workflow.replace(
     /^jobs:\r?$/m,
-    `${VERBATIM_STRING_TAG} env:\n  ${key}: ${value}\njobs:`,
+    `${tag} env:\n  ${key}: ${value}\njobs:`,
   )
 );
 
@@ -744,6 +756,47 @@ test('CI contract rejects bare and shorthand YAML tag tokens', () => {
   }
 });
 
+test('CI contract rejects local tags on every required job and step control', () => {
+  const workflow = read(CI_PATH);
+  for (const tag of LOCAL_TAGS) {
+    for (const [jobName, steps] of Object.entries(REQUIRED_WORKFLOW_JOBS)) {
+      for (const [key, value] of [
+        ['if', 'false'],
+        ['continue-on-error', 'true'],
+      ]) {
+        const taggedJob = setTaggedWorkflowProperty(workflow, {
+          jobName,
+          indent: 4,
+          key,
+          value: ` ${value}`,
+          tag,
+        });
+        assert.equal(
+          evaluateWorkflowJob(taggedJob, jobName).ok,
+          false,
+          `${jobName} accepted local tag ${tag} on job ${key}`,
+        );
+
+        for (const [stepIndex] of steps.entries()) {
+          const taggedStep = setTaggedWorkflowProperty(workflow, {
+            jobName,
+            stepIndex,
+            indent: 8,
+            key,
+            value: ` ${value}`,
+            tag,
+          });
+          assert.equal(
+            evaluateWorkflowJob(taggedStep, jobName).ok,
+            false,
+            `${jobName} step ${stepIndex} accepted local tag ${tag} on ${key}`,
+          );
+        }
+      }
+    }
+  }
+});
+
 test('CI contract rejects verbatim tags on workflow, job, and step env', () => {
   const workflow = read(CI_PATH);
   const jobName = 'collab-fence';
@@ -777,6 +830,61 @@ test('CI contract rejects verbatim tags on workflow, job, and step env', () => {
       `accepted verbatim-tagged ${label}`,
     );
   }
+});
+
+test('CI contract rejects local tags on workflow, job, and step env', () => {
+  const workflow = read(CI_PATH);
+  const jobName = 'collab-fence';
+  const adapterStep = REQUIRED_WORKFLOW_JOBS[jobName]
+    .findIndex((step) => step.name === 'Collaboration adapter suite on Windows');
+  assert.notEqual(adapterStep, -1);
+
+  for (const tag of LOCAL_TAGS) {
+    const cases = [
+      ['workflow env', insertTaggedWorkflowEnvironment(
+        workflow,
+        'RELAY_PLATFORM_URL',
+        'file:///tmp/injected-platform.mjs',
+        tag,
+      )],
+      ['job env', setTaggedWorkflowProperty(workflow, {
+        jobName,
+        indent: 4,
+        key: 'env',
+        tag,
+      })],
+      ['step env', setTaggedWorkflowProperty(workflow, {
+        jobName,
+        stepIndex: adapterStep,
+        indent: 8,
+        key: 'env',
+        value: '\n          RELAY_PLATFORM_URL: file:///tmp/injected-platform.mjs',
+        tag,
+      })],
+    ];
+    for (const [label, taggedWorkflow] of cases) {
+      assert.equal(
+        evaluateWorkflowJob(taggedWorkflow, jobName).ok,
+        false,
+        `accepted local tag ${tag} on ${label}`,
+      );
+    }
+  }
+});
+
+test('CI contract preserves quoted and commented tag-like text', () => {
+  const workflow = read(CI_PATH);
+  const quoted = workflow.replace(
+    /^jobs:\r?$/m,
+    [
+      'x-quoted-tag: "!foo/bar"',
+      "x-single-quoted-tag: '!foo@bar'",
+      '# !foo.bar must remain a comment',
+      'jobs:',
+    ].join('\n'),
+  );
+  const result = evaluateWorkflowJob(quoted, 'collab-fence');
+  assert.equal(result.ok, true, result.message);
 });
 
 test('CI contract rejects verbatim-tagged merge keys on jobs and steps', () => {
