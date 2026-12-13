@@ -2015,14 +2015,44 @@ export const createCodexAppServerAdapter = (options = {}) => {
           'permission request was already answered',
         );
       }
+      const runtime = sessionRuntime(session);
+      const authorizationChannelUnavailable = () => (
+        !runtime
+        || session.closed === true
+        || runtime.rpc?.getEvidence?.().exited === true
+        || turn.terminal !== null
+      );
+      if (authorizationChannelUnavailable()) {
+        return failure(
+          'error',
+          'provider_terminal_before_authorization',
+          'Codex app-server turn or transport was already terminal before authorization',
+          {
+            session,
+            turn,
+            transport: runtime?.rpc?.getEvidence?.() || null,
+          },
+        );
+      }
       if (session.permissionApprovalConsumer) {
         const consumed = await session.permissionApprovalConsumer(decision);
         if (!consumed?.ok) return consumed;
       }
+      if (authorizationChannelUnavailable()) {
+        return failure(
+          'error',
+          'provider_terminal_before_authorization',
+          'Codex app-server became terminal before the permission response was written',
+          {
+            session,
+            turn,
+            transport: runtime?.rpc?.getEvidence?.() || null,
+          },
+        );
+      }
       located.respondedAt = nowIso();
       request.respondedAt = located.respondedAt;
       request.decision = decision.decision;
-      const runtime = sessionRuntime(session);
       const offset = turn.events.length;
       try {
         await runtime.rpc.respond(

@@ -664,12 +664,13 @@ export const createKimiAcpAdapter = (options = {}) => {
       !candidate
       || typeof candidate.request !== 'function'
       || typeof candidate.notify !== 'function'
+      || typeof candidate.respond !== 'function'
       || typeof candidate.close !== 'function'
     ) {
       await candidate?.close?.().catch?.(() => {});
       throw capabilityError(
         'transport_contract_invalid',
-        'Kimi ACP transport must expose request, notify, and close',
+        'Kimi ACP transport must expose request, notify, respond, and close',
       );
     }
     return candidate;
@@ -1100,14 +1101,6 @@ export const createKimiAcpAdapter = (options = {}) => {
     };
   };
 
-  const maybeExpirePermission = (pending) => {
-    if (!pending || pending.resolved) return;
-    if (pending.turn.status === 'cancelled' || pending.session.closed) {
-      pending.resolved = 'cancelled';
-      pending.resolve({ outcome: 'cancelled' });
-    }
-  };
-
   async function handleRequest(message) {
     if (
       !message
@@ -1212,20 +1205,17 @@ export const createKimiAcpAdapter = (options = {}) => {
         grantVersion: session.grantVersion,
       },
     };
-    let resolveRequest;
-    let rejectRequest;
-    const response = new Promise((resolve, reject) => {
-      resolveRequest = resolve;
-      rejectRequest = reject;
-    });
+    const runtime = turnRuntime.get(turn.turnId);
+    if (!runtime?.rpc || typeof runtime.rpc.respond !== 'function') {
+      throw rpcError(-32000, 'permission response channel is unavailable');
+    }
     const pending = {
       requestKey,
       rpcId: message.id,
       request,
       session,
       turn,
-      resolve: resolveRequest,
-      reject: rejectRequest,
+      rpc: runtime.rpc,
       resolved: null,
       grantVersion: session.grantVersion,
     };
@@ -1235,9 +1225,8 @@ export const createKimiAcpAdapter = (options = {}) => {
       ...request,
       data: request.data,
     });
-    const runtime = turnRuntime.get(turn.turnId);
     runtime?.permissionSignal.signal();
-    return response;
+    return { defer: true };
   }
 
   const recordEvent = (session, turn, type, data) => {
@@ -2009,6 +1998,7 @@ export const createKimiAcpAdapter = (options = {}) => {
         const runtime = {
           session,
           turn,
+          rpc,
           permissionSignal,
           messageChunks: [],
           promptOutcome: null,
@@ -2180,6 +2170,42 @@ export const createKimiAcpAdapter = (options = {}) => {
           'permission approval expired before response',
         );
       }
+      const runtime = turnRuntime.get(pending.turn.turnId);
+      if (!runtime) {
+        return failure(
+          'effect_unknown',
+          'effect_unknown',
+          'permission response has no managed prompt continuation',
+          {
+            session: pending.session,
+            turn: pending.turn,
+            sideEffect: 'unknown',
+          },
+        );
+      }
+      if (runtime.finalized) {
+        return failure(
+          'error',
+          'provider_terminal_before_authorization',
+          'Kimi finalized the prompt before the user authorization',
+          {
+            session: pending.session,
+            turn: pending.turn,
+          },
+        );
+      }
+      if (!pending.rpc || typeof pending.rpc.respond !== 'function') {
+        return failure(
+          'effect_unknown',
+          'permission_response_not_written',
+          'Kimi permission response channel is unavailable',
+          {
+            session: pending.session,
+            turn: pending.turn,
+            sideEffect: 'unknown',
+          },
+        );
+      }
       const approvalKey = `${pending.session.officialSessionId}:${decision.approvalId}`;
       if (usedApprovals.has(approvalKey) || pending.resolved) {
         return failure(
@@ -2214,16 +2240,18 @@ export const createKimiAcpAdapter = (options = {}) => {
       const approval = pending.session.permissionApprovals?.find(
         (item) => item.approvalId === decision.approvalId,
       );
-      pending.resolve({
-        outcome: 'selected',
-        optionId: option.optionId,
-      });
-      const runtime = turnRuntime.get(pending.turn.turnId);
-      if (!runtime) {
+      const seenPermissions = pending.turn.permissionRequests.length;
+      try {
+        await pending.rpc.respond(pending.rpcId, {
+          outcome: 'selected',
+          optionId: option.optionId,
+        });
+      } catch (error) {
+        pending.turn.status = 'effect_unknown';
         return failure(
           'effect_unknown',
-          'effect_unknown',
-          'permission response has no managed prompt continuation',
+          'permission_response_not_written',
+          `Kimi permission response was not written to the live ACP transport: ${safeMessage(error)}`,
           {
             session: pending.session,
             turn: pending.turn,
@@ -2233,7 +2261,7 @@ export const createKimiAcpAdapter = (options = {}) => {
       }
       const progress = await waitForTurnProgress(
         runtime,
-        pending.turn.permissionRequests.length,
+        seenPermissions,
       );
       if (progress.type === 'final' && !progress.receipt.ok) {
         return progress.receipt;
@@ -2320,7 +2348,9 @@ export const createKimiAcpAdapter = (options = {}) => {
           && !pending.resolved
         ) {
           pending.resolved = 'cancelled';
-          pending.resolve({ outcome: 'cancelled' });
+          void pending.rpc?.respond(pending.rpcId, {
+            outcome: 'cancelled',
+          }).catch(() => {});
         }
       }
       runtime.permissionSignal.signal();

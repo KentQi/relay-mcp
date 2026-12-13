@@ -1531,6 +1531,33 @@ test('codex_uses_external_sandbox_bypass_only_when_a_verified_fence_is_attached'
   assert.equal(invocations[0].env.TMPDIR, path.join(cwd, 'fence-tmp'));
 });
 
+test('default_command_runner_reports_stdout_lines_before_process_completion', async () => {
+  const observed = [];
+  let processFinished = false;
+  const result = await defaultCommandRunner({
+    binary: process.execPath,
+    args: [
+      '-e',
+      "process.stdout.write('first\\ntw'); setTimeout(() => process.stdout.write('o\\nthird'), 25);",
+    ],
+    cwd: ROOT,
+    env: { PATH: process.env.PATH },
+    input: null,
+    signal: null,
+    onStdoutLine: (line) => observed.push({ line, processFinished }),
+  }).then((value) => {
+    processFinished = true;
+    return value;
+  });
+
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(observed, [
+    { line: 'first', processFinished: false },
+    { line: 'two', processFinished: false },
+    { line: 'third', processFinished: false },
+  ]);
+});
+
 test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group', async () => {
   const signalFixture = new URL('./fixtures/collab/signal-ignore.mjs', import.meta.url).pathname;
   const makeAdapter = () => createCliAdapter({

@@ -754,6 +754,85 @@ test('claude_host_records_ack_after_provider_accepts_allow_continuation', async 
   assert.equal(ack.data.decision, 'allow');
 });
 
+test('claude_host_terminal_before_authorization_records_no_ack', async (t) => {
+  const { createClaudePermissionHostAdapter } = await loadHostAdapter();
+  const fake = await createFakeClaude(t, 'unused');
+  const invocations = [];
+  let settleRun;
+  const runResult = new Promise((resolve) => {
+    settleRun = resolve;
+  });
+  const stdoutBeforePermission = jsonl(completionEvents(
+    HOST_SESSION_ID,
+    'provider completed before authorization',
+  ));
+  const adapter = createClaudePermissionHostAdapter({
+    binary: fake.binary,
+    profile: trustedProfile(),
+    runCommand: async (invocation) => {
+      invocations.push(invocation);
+      for (const line of stdoutBeforePermission.trim().split(/\r?\n/)) {
+        invocation.onStdoutLine?.(line);
+      }
+      return runResult;
+    },
+    permissionTtlMs: 5000,
+    terminationGraceMs: 250,
+  });
+  await measureAdapter(adapter);
+  const opened = await adapter.openSession({
+    runId: 'run-1',
+    participantId: 'claude-audit',
+    role: 'audit',
+    cwd: ROOT,
+    model: 'fixture-model',
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 7,
+    executionFence: executionFence((invocation) => invocations.push(invocation)),
+    sessionId: HOST_SESSION_ID,
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+
+  const { pending, provider } = await beginClaudeBrokerPermission({
+    adapter,
+    session: opened.session,
+    invocations,
+    turnId: 'turn-terminal-before-authorization',
+    nodeId: 'node-terminal-before-authorization',
+  });
+  provider.response.catch(() => {});
+  const permission = pending.turn.permissionRequests[0];
+  const authorization = adapter.respondPermission(
+    permission,
+    trustedDecision(permission, { decision: 'allow' }),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  settleRun({
+    exitCode: 0,
+    signal: null,
+    stdout: stdoutBeforePermission,
+    stderr: '',
+  });
+
+  const failed = await authorization;
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.result.code, 'provider_terminal_before_authorization');
+  assert.equal(
+    failed.turn.events.some((event) => event.type === 'authorization_ack'),
+    false,
+    'a provider result observed before authorization must not produce an ACK',
+  );
+  assert.deepEqual(
+    failed.turn.events
+      .filter((event) => ['system', 'result', 'permission_request'].includes(event.type))
+      .map((event) => event.type),
+    ['system', 'result', 'permission_request'],
+  );
+  provider.socket.destroy();
+  await waitFor(() => opened.session.activeTurn === null);
+});
+
 test('claude_host_returns_pending_event_that_predates_the_decision_cursor', async (t) => {
   const { createClaudePermissionHostAdapter } = await loadHostAdapter();
   const fake = await createFakeClaude(t, 'two-reads');
@@ -1177,6 +1256,80 @@ test('claude_permission_broker_denies_wrong_token_tool_turn_and_late_socket_call
     callBrokerSocket({ socketPath: broker.socketPath, payload: valid }),
     /ENOENT|ECONNREFUSED/,
   );
+});
+
+test('claude_permission_broker_reports_disconnected_socket_as_unwritten', async (t) => {
+  const identity = {
+    serverName: 'relay_permission',
+    toolName: 'decide',
+    runId: 'run-broker-write',
+    nodeId: 'node-broker-write',
+    sessionId: HOST_SESSION_ID,
+    turnId: 'turn-broker-write',
+    allowedTools: ['Read'],
+  };
+  let releasePermission;
+  let resolveWriteEvidence;
+  const writeEvidence = new Promise((resolve) => {
+    resolveWriteEvidence = resolve;
+  });
+  let writeObserverRegistered = false;
+  const broker = await createPermissionBroker({
+    identity,
+    token: 'broker-write-token',
+    onPermission: async (_request, observeResponseWrite) => {
+      observeResponseWrite?.((evidence) => {
+        resolveWriteEvidence(evidence);
+      });
+      writeObserverRegistered = typeof observeResponseWrite === 'function';
+      return new Promise((resolve) => {
+        releasePermission = resolve;
+      });
+    },
+  });
+  t.after(async () => {
+    releasePermission?.({
+      content: [{ type: 'text', text: JSON.stringify({ behavior: 'deny', message: 'cleanup' }) }],
+      isError: true,
+    });
+    await broker.close().catch(() => {});
+  });
+  const input = { file_path: path.join(ROOT, 'disconnected.txt') };
+  const { socket, response } = connectBrokerProvider({
+    socketPath: broker.socketPath,
+    payload: {
+      protocolVersion: 1,
+      token: 'broker-write-token',
+      serverName: identity.serverName,
+      mcpToolName: identity.toolName,
+      runId: identity.runId,
+      nodeId: identity.nodeId,
+      sessionId: identity.sessionId,
+      turnId: identity.turnId,
+      requestedToolName: 'Read',
+      input,
+      mcpToolUseId: 'toolu-broker-write',
+      actionDigest: collabConstraintsDigest({ tool_name: 'Read', input }),
+    },
+  });
+  response.catch(() => {});
+  await waitFor(() => typeof releasePermission === 'function');
+  assert.equal(writeObserverRegistered, true);
+  const socketClosed = new Promise((resolve) => socket.once('close', resolve));
+  socket.destroy();
+  await socketClosed;
+  releasePermission({
+    content: [{ type: 'text', text: JSON.stringify({ behavior: 'allow' }) }],
+    isError: false,
+  });
+  const evidence = await Promise.race([
+    writeEvidence,
+    new Promise((resolve) => setTimeout(() => resolve(null), 1000)),
+  ]);
+  assert.ok(evidence, 'broker must report response write completion');
+  assert.equal(evidence.written, false);
+  assert.equal(evidence.toolUseId, 'toolu-broker-write');
+  assert.equal(evidence.officialRequestId, 'toolu-broker-write');
 });
 
 test('claude_permission_broker_closes_idle_socket_clients', async (t) => {

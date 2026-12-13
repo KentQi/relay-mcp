@@ -74,11 +74,17 @@ const createTransportHarness = (scenarios = {}) => {
   let handlers = null;
   let factoryCalls = 0;
   let closed = false;
+  const deferredRequests = new Map();
+  const requestKey = (id) => `${typeof id}:${String(id)}`;
 
   const context = {
     async dispatchRequest(message) {
       assert.equal(typeof handlers?.onRequest, 'function');
-      return handlers.onRequest(message);
+      const result = await handlers.onRequest(message);
+      if (result?.defer !== true) return result;
+      return new Promise((resolve, reject) => {
+        deferredRequests.set(requestKey(message.id), { resolve, reject });
+      });
     },
     async dispatchNotification(message) {
       assert.equal(typeof handlers?.onNotification, 'function');
@@ -98,6 +104,24 @@ const createTransportHarness = (scenarios = {}) => {
       const scenario = scenarios.notify;
       if (scenario) return scenario(method, params, context);
       return undefined;
+    },
+    async respond(id, result) {
+      calls.push({ kind: 'respond', id, result });
+      const key = requestKey(id);
+      const pending = deferredRequests.get(key);
+      try {
+        if (closed) throw new Error('transport is closed');
+        const scenario = scenarios.respond;
+        if (scenario) await scenario({ id, result }, context);
+        if (!pending) throw new Error(`unexpected response target ${String(id)}`);
+        deferredRequests.delete(key);
+        pending.resolve(result);
+        return undefined;
+      } catch (error) {
+        deferredRequests.delete(key);
+        pending?.reject(error);
+        throw error;
+      }
     },
     async close() {
       calls.push({ kind: 'close' });
@@ -126,6 +150,7 @@ const createTransportHarness = (scenarios = {}) => {
     async factory(receivedHandlers) {
       factoryCalls += 1;
       handlers = receivedHandlers;
+      closed = false;
       return transport;
     },
     requests(method) {
@@ -133,6 +158,9 @@ const createTransportHarness = (scenarios = {}) => {
     },
     notifications(method) {
       return calls.filter((call) => call.kind === 'notify' && call.method === method);
+    },
+    responses(id) {
+      return calls.filter((call) => call.kind === 'respond' && call.id === id);
     },
   };
 };
@@ -1590,6 +1618,158 @@ test('kimi_acp_disconnect_before_authorization_records_no_ack', async (t) => {
     undefined,
     'a closed Kimi ACP transport must not produce an authorization ACK',
   );
+});
+
+test('kimi_acp_precompleted_provider_records_no_ack', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-kimi-precompleted',
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/prompt': async (params, context) => {
+      context.dispatchRequest({
+        id: 'permission-kimi-precompleted',
+        method: 'session/request_permission',
+        params: {
+          sessionId: params.sessionId,
+          toolCall: {
+            toolCallId: 'tool-call-kimi-precompleted',
+            title: 'Run after an already completed prompt',
+            kind: 'execute',
+            status: 'pending',
+            rawInput: { command: 'node --version', cwd },
+          },
+          options: [
+            { optionId: 'allow-kimi-precompleted', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny-kimi-precompleted', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      }).catch(() => {});
+      await context.dispatchNotification({
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'kimi-precompleted-result',
+            content: { type: 'text', text: 'completed before authorization' },
+          },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    },
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  await adapter.probe({});
+  const opened = await adapter.openSession(openContext(cwd));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+
+  const started = await adapter.startTurn(
+    opened.session,
+    inputFor('turn-kimi-precompleted'),
+  );
+  assert.equal(started.status, 'permission_required', JSON.stringify(started));
+  await waitFor(() => opened.session.activeTurn === null);
+  assert.equal(started.turn.status, 'completed');
+  const request = started.turn.permissionRequests[0];
+  const failed = await adapter.respondPermission(
+    request,
+    permissionDecisionFor(request),
+  );
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.code, 'provider_terminal_before_authorization');
+  assert.equal(
+    failed.turn.events.some((event) => event.type === 'authorization_ack'),
+    false,
+    'a finalized Kimi prompt must not produce an authorization ACK',
+  );
+});
+
+test('kimi_acp_permission_response_write_failure_records_no_ack', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  let resolvePrompt;
+  const promptResult = new Promise((resolve) => {
+    resolvePrompt = resolve;
+  });
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-kimi-write-failure',
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    respond: async () => {
+      throw new Error('fixture ACP response write failed');
+    },
+    'session/prompt': async (params, context) => {
+      context.dispatchRequest({
+        id: 'permission-kimi-write-failure',
+        method: 'session/request_permission',
+        params: {
+          sessionId: params.sessionId,
+          toolCall: {
+            toolCallId: 'tool-call-kimi-write-failure',
+            title: 'Run after an unwritten permission response',
+            kind: 'execute',
+            status: 'pending',
+            rawInput: { command: 'node --version', cwd },
+          },
+          options: [
+            { optionId: 'allow-kimi-write-failure', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny-kimi-write-failure', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      }).then(async () => {
+        await context.dispatchNotification({
+          method: 'session/update',
+          params: {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'kimi-write-failure-result',
+              content: { type: 'text', text: 'unexpected continuation' },
+            },
+          },
+        });
+        resolvePrompt({ stopReason: 'end_turn' });
+      }).catch(() => {});
+      return promptResult;
+    },
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  await adapter.probe({});
+  const opened = await adapter.openSession(openContext(cwd));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+
+  const started = await adapter.startTurn(
+    opened.session,
+    inputFor('turn-kimi-write-failure'),
+  );
+  assert.equal(started.status, 'permission_required', JSON.stringify(started));
+  const request = started.turn.permissionRequests[0];
+  const failed = await adapter.respondPermission(
+    request,
+    permissionDecisionFor(request),
+  );
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.code, 'permission_response_not_written');
+  assert.equal(
+    failed.turn.events.some((event) => event.type === 'authorization_ack'),
+    false,
+    'an unwritten Kimi permission response must not produce an authorization ACK',
+  );
+  resolvePrompt({ stopReason: 'end_turn' });
 });
 
 test('kimi_acp_records_ack_after_provider_accepts_allow_continuation', async (t) => {

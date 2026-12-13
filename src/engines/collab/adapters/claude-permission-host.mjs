@@ -315,6 +315,7 @@ export const defaultRunCommand = async ({
   env,
   signal,
   onSpawn = null,
+  onStdoutLine = null,
   terminationGraceMs = 1000,
   timeoutMs = 600_000,
   stdoutLimitBytes = CLAUDE_PERMISSION_HOST_STDOUT_LIMIT_BYTES,
@@ -348,6 +349,7 @@ export const defaultRunCommand = async ({
       return;
     }
     let stdout = '';
+    let stdoutLineBuffer = '';
     let stderr = '';
     let stdoutTruncated = false;
     let stderrTruncated = false;
@@ -366,6 +368,32 @@ export const defaultRunCommand = async ({
     const stderrCap = Number.isFinite(stderrLimitBytes)
       ? Math.max(0, Math.floor(stderrLimitBytes))
       : CLAUDE_PERMISSION_HOST_STDERR_LIMIT_BYTES;
+    const emitStdoutLine = (line) => {
+      if (typeof onStdoutLine !== 'function') return;
+      const value = line.endsWith('\r') ? line.slice(0, -1) : line;
+      if (value.trim() === '') return;
+      try {
+        onStdoutLine(value);
+      } catch {
+        // The full bounded stdout remains available in the turn receipt.
+      }
+    };
+    const consumeStdoutLines = (chunk) => {
+      stdoutLineBuffer += chunk;
+      let newline = stdoutLineBuffer.indexOf('\n');
+      while (newline >= 0) {
+        const line = stdoutLineBuffer.slice(0, newline);
+        stdoutLineBuffer = stdoutLineBuffer.slice(newline + 1);
+        emitStdoutLine(line);
+        newline = stdoutLineBuffer.indexOf('\n');
+      }
+    };
+    const flushStdoutLine = () => {
+      if (stdoutLineBuffer === '') return;
+      const line = stdoutLineBuffer;
+      stdoutLineBuffer = '';
+      emitStdoutLine(line);
+    };
 
     const cleanup = () => {
       if (killTimer) clearTimeout(killTimer);
@@ -376,6 +404,7 @@ export const defaultRunCommand = async ({
 
     const finish = (value) => {
       if (settled) return;
+      flushStdoutLine();
       settled = true;
       cleanup();
       resolve({
@@ -442,12 +471,14 @@ export const defaultRunCommand = async ({
 
     child.stdout.on('data', (chunk) => {
       if (stdoutTruncated) return;
-      const next = stdout + chunk.toString('utf8');
+      const text = chunk.toString('utf8');
+      const next = stdout + text;
       if (Buffer.byteLength(next, 'utf8') > stdoutCap) {
         stdout = append(stdout, chunk, stdoutCap);
         stdoutTruncated = true;
       } else {
         stdout = next;
+        consumeStdoutLines(text);
       }
     });
     child.stderr.on('data', (chunk) => {
@@ -689,6 +720,25 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     }
   };
 
+  const providerTerminalObserved = (turn) =>
+    turn?.finished === true
+    || turn?.processDone?.exited === true
+    || ['completed', 'error', 'cancelled'].includes(turn?.status)
+    || turn?.events?.some((event) => event?.type === 'result') === true;
+
+  const observeStdoutLine = (runtime, line) => {
+    const value = String(line || '').trim();
+    if (value === '' || !runtime) return;
+    runtime.stdoutLinesObserved += 1;
+    try {
+      runtime.turn.events.push(JSON.parse(value));
+    } catch (error) {
+      runtime.stdoutParseError = new Error(
+        `invalid Claude stream-json line: ${safeMessage(error)}`,
+      );
+    }
+  };
+
   const finishTurn = async (session, turn, response, error = null) => {
     const runtime = turnRuntime.get(turnRuntimeKey(turn.runId, turn.turnId));
     turn.processDone = response?.termination || {
@@ -702,14 +752,11 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     };
     try {
       try {
-        const permissionEvents = turn.events.filter((event) => (
-          event?.type === 'permission_request'
-          || event?.type === 'authorization_ack'
-        ));
-        turn.events = [
-          ...permissionEvents,
-          ...parseJsonLines(response?.stdout),
-        ];
+        if (runtime?.stdoutParseError) throw runtime.stdoutParseError;
+        const observedStdoutLines = runtime?.stdoutLinesObserved || 0;
+        turn.events.push(
+          ...parseJsonLines(response?.stdout).slice(observedStdoutLines),
+        );
       } catch (parseError) {
         turn.status = 'error';
         turn.result = {
@@ -854,7 +901,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     ));
   };
 
-  const registerPermission = (session, turn, raw) => {
+  const registerPermission = (session, turn, raw, observeResponseWrite) => {
     if (turn.finished || session.activeTurn !== turn) {
       return Promise.resolve(mcpToolResult({
         behavior: 'deny',
@@ -912,9 +959,46 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     const response = new Promise((resolve) => {
       deferred.resolve = resolve;
     });
+    let resolveResponseDelivery;
+    const responseDelivered = new Promise((resolve) => {
+      resolveResponseDelivery = resolve;
+    });
+    const expectedToolUseId = nonEmptyString(raw?.tool_use_id)
+      ? raw.tool_use_id
+      : null;
+    let responseDeliverySettled = false;
+    const reportResponseDelivery = (evidence) => {
+      if (responseDeliverySettled) return;
+      responseDeliverySettled = true;
+      const associationMatches =
+        expectedToolUseId === null
+        || (
+          evidence?.toolUseId === expectedToolUseId
+          && evidence?.officialRequestId === expectedToolUseId
+        );
+      resolveResponseDelivery({
+        ok: evidence?.written === true && associationMatches,
+        written: evidence?.written === true,
+        associationMatches,
+        toolUseId: evidence?.toolUseId || null,
+        officialRequestId: evidence?.officialRequestId || null,
+        error: evidence?.error || null,
+      });
+    };
+    if (typeof observeResponseWrite === 'function') {
+      observeResponseWrite(reportResponseDelivery);
+    } else {
+      reportResponseDelivery({
+        written: false,
+        toolUseId: expectedToolUseId,
+        officialRequestId: expectedToolUseId,
+        error: 'response write observer is unavailable',
+      });
+    }
     const pending = {
       request,
       responseResolve: deferred.resolve,
+      responseDelivered,
       session,
       turn,
       consumedAt: null,
@@ -1379,7 +1463,12 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         identity: permissionIdentity,
         token: brokerToken,
         connectionTimeoutMs: permissionTtlMs + 5000,
-        onPermission: (request) => registerPermission(session, turn, request),
+        onPermission: (request, onResponseWrite) => registerPermission(
+          session,
+          turn,
+          request,
+          onResponseWrite,
+        ),
       }).catch((error) => {
         throw new Error(`failed to start Claude permission broker: ${safeMessage(error)}`);
       });
@@ -1455,6 +1544,8 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         waiters: [],
         processControl: null,
         runPromise: null,
+        stdoutLinesObserved: 0,
+        stdoutParseError: null,
       };
       turnRuntime.set(turnRuntimeKey(turn.runId, turn.turnId), runtime);
       const runPromise = Promise.resolve()
@@ -1462,6 +1553,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           ...invocation,
           input: null,
           signal: controller.signal,
+          onStdoutLine: (line) => observeStdoutLine(runtime, line),
           audit: turn.audit,
           terminationGraceMs,
           timeoutMs,
@@ -1578,6 +1670,15 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           { session: pending.session, turn: pending.turn },
         );
       }
+      if (providerTerminalObserved(pending.turn)) {
+        return failure(
+          'error',
+          'provider_terminal_before_authorization',
+          'Claude produced an official terminal result before the user authorization',
+          null,
+          { session: pending.session, turn: pending.turn },
+        );
+      }
       if (Date.now() >= pending.request.expiresAt) {
         if (resolvePermission(pending, {
           status: 'expired',
@@ -1616,6 +1717,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       }
 
       const eventCursor = pending.turn.events.length;
+      const deliveryCursor = pending.turn.events.length;
       if (!resolvePermission(pending, {
         status: decision.decision === 'allow' ? 'allowed' : 'denied',
         decision: decision.decision,
@@ -1629,21 +1731,60 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           { session: pending.session, turn: pending.turn },
         );
       }
+      const delivery = await pending.responseDelivered;
+      if (!delivery.ok) {
+        return failure(
+          'error',
+          'permission_response_not_written',
+          delivery.written
+            ? 'permission response was not bound to the official request'
+            : 'permission response was not written to a live Claude broker socket',
+          delivery,
+          { session: pending.session, turn: pending.turn },
+        );
+      }
+      const eventsBeforeDelivery = pending.turn.events.slice(deliveryCursor);
+      if (
+        pending.turn.finished === true
+        || pending.turn.processDone?.exited === true
+        || eventsBeforeDelivery.some((event) => event?.type === 'result')
+      ) {
+        return failure(
+          'error',
+          'provider_terminal_before_delivery',
+          'Claude reached an official terminal result before response delivery was confirmed',
+          null,
+          { session: pending.session, turn: pending.turn },
+        );
+      }
       notifyTurn(pending.turn);
+      const acceptanceCursor = pending.turn.events.length;
       const continued = await waitForTurnState(pending.session, pending.turn);
-      const continuationEvents = pending.turn.events.slice(eventCursor);
+      const continuationEvents = pending.turn.events.slice(acceptanceCursor);
+      const newPermission = continuationEvents.some((event) => (
+        event?.type === 'permission_request'
+        && event.data?.permissionRequestId !== pending.request.permissionRequestId
+      ));
+      const newSuccessfulResult = continuationEvents.some(
+        (event) => event?.type === 'result',
+      );
       const providerAccepted = continued.ok === true && (
-        continued.status === 'completed'
+        (continued.status === 'completed' && newSuccessfulResult)
         || (
           continued.status === 'permission_required'
-          && continuationEvents.some((event) => (
-            event.type === 'permission_request'
-            && event.data?.permissionRequestId !== pending.request.permissionRequestId
-          ))
+          && newPermission
         )
       );
       if (providerAccepted) {
         recordAuthorizationAck(pending, decision);
+      } else if (continued.status === 'completed') {
+        return failure(
+          'error',
+          'provider_terminal_without_post_authorization_evidence',
+          'Claude completion was produced before the provider accepted the delivered decision',
+          null,
+          { session: pending.session, turn: pending.turn },
+        );
       }
       const continuedEvents = continued.status === 'permission_required'
         ? permissionEventsForRequests(

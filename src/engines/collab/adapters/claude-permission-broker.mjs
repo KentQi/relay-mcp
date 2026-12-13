@@ -16,6 +16,7 @@ const JSON_RPC_METHOD_NOT_FOUND = -32601;
 const JSON_RPC_INVALID_PARAMS = -32602;
 const JSON_RPC_PARSE_ERROR = -32700;
 const MAX_FRAME_BYTES = 512 * 1024;
+const safeMessage = (error) => error?.message || String(error);
 
 const writeMessage = (message) => {
   process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -504,16 +505,52 @@ export const createPermissionBroker = async ({
           respondError();
           return;
         }
+        let responseWrite = null;
+        let responseWriteStarted = false;
+        let responseWriteObserver = null;
+        const reportResponseWrite = (written, error = null) => {
+          if (responseWrite) return;
+          const toolUseId = typeof payload.mcpToolUseId === 'string'
+            && payload.mcpToolUseId !== ''
+            ? payload.mcpToolUseId
+            : null;
+          responseWrite = {
+            written: written === true,
+            toolUseId,
+            officialRequestId: toolUseId,
+            error: error ? safeMessage(error) : null,
+          };
+          try {
+            responseWriteObserver?.(responseWrite);
+          } catch {
+            // Delivery observers cannot change the managed permission response.
+          }
+        };
+        socket.once('close', () => {
+          if (!responseWriteStarted) {
+            reportResponseWrite(false, 'socket_closed_before_write');
+          }
+        });
+        const observeResponseWrite = (observer) => {
+          if (typeof observer === 'function') responseWriteObserver = observer;
+        };
         try {
           const result = await onPermission({
             tool_name: payload.requestedToolName,
             input: structuredClone(payload.input),
             tool_use_id: payload.mcpToolUseId || null,
-          });
+          }, observeResponseWrite);
           if (!socket.destroyed) {
-            socket.end(`${JSON.stringify({ result })}\n`);
+            responseWriteStarted = true;
+            socket.write(`${JSON.stringify({ result })}\n`, (error) => {
+              reportResponseWrite(!error && !socket.destroyed, error);
+              if (!socket.destroyed) socket.end();
+            });
+          } else {
+            reportResponseWrite(false, 'socket_closed_before_write');
           }
         } catch {
+          reportResponseWrite(false, 'permission_response_failed');
           respondError();
         }
       },

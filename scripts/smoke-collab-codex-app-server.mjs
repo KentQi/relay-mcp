@@ -374,7 +374,7 @@ rl.on('line', (line) => {
       turn: { id: activeTurn.id, status: 'inProgress', items: [], error: null },
     });
     setTimeout(() => {
-      if (['permission', 'double-permission'].includes(scenario)) {
+      if (['permission', 'double-permission', 'precompleted-permission'].includes(scenario)) {
         const requestId = 'permission-request-' + turnNumber;
         permissions.set(String(requestId), activeTurn.id);
         send({
@@ -391,6 +391,9 @@ rl.on('line', (line) => {
             availableDecisions: ['accept', 'decline', 'cancel'],
           },
         });
+        if (scenario === 'precompleted-permission') {
+          setTimeout(emitSuccess, 50);
+        }
       } else if (scenario === 'failed') {
         emitFailure();
       } else if (scenario === 'missing-result') {
@@ -438,7 +441,7 @@ rl.on('line', (line) => {
             },
           });
         }, 5);
-      } else {
+      } else if (scenario !== 'precompleted-permission') {
         setTimeout(emitSuccess, 5);
       }
       return;
@@ -1193,6 +1196,66 @@ test('permission_responses_are_bound_to_the_current_turn_and_official_request', 
   assert.deepEqual(
     approvalResponses.map((entry) => entry.message.result),
     [{ decision: 'accept' }, { decision: 'decline' }],
+  );
+});
+
+test('codex_app_server_terminal_before_authorization_records_no_ack', async (t) => {
+  const fixture = makeAppServerFixture(t, 'precompleted-permission');
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+  const opened = await adapter.openSession({
+    sessionId: 'session-codex-precompleted-permission',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+    userId: 'user-1',
+    grantVersion: 1,
+    permissionApprovals: [],
+  });
+  assert.equal(opened.ok, true, opened.message);
+  t.after(async () => {
+    await adapter.closeSession(opened.session).catch(() => null);
+  });
+
+  const pending = await adapter.startTurn(
+    opened.session,
+    inputFor('relay-precompleted-permission'),
+  );
+  assert.equal(pending.status, 'permission_required', JSON.stringify(pending));
+  const permission = pending.turn.permissionRequests[0];
+  await waitFor(() => pending.turn.terminal?.status === 'completed');
+  const approval = {
+    approvalId: 'approval-precompleted-permission',
+    officialRequestId: permission.data.officialRequestId,
+    turnId: pending.turn.turnId,
+    actionDigest: permission.data.actionDigest,
+    grantVersion: 1,
+    expiresAt: Date.now() + 30_000,
+    userId: 'user-1',
+    adapterId: 'codex',
+    participantId: 'participant-1',
+  };
+  opened.session.permissionApprovals.push(approval);
+  const failed = await adapter.respondPermission(permission, {
+    trustedChannel: true,
+    actor: { kind: 'user', id: 'user-1', authenticated: true },
+    turnId: pending.turn.turnId,
+    approvalId: approval.approvalId,
+    actionDigest: approval.actionDigest,
+    grantVersion: approval.grantVersion,
+    expiresAt: approval.expiresAt,
+    decision: 'allow',
+  });
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.code, 'provider_terminal_before_authorization');
+  assert.equal(
+    failed.turn.events.some((event) => event.type === 'authorization_ack'),
+    false,
+    'a terminal Codex turn observed before authorization must not produce an ACK',
   );
 });
 
