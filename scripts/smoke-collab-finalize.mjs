@@ -2533,6 +2533,106 @@ test('candidate_acceptance_uses_private_fenced_copy_and_scrubbed_environment', a
   );
 });
 
+test('candidate_exact_whitelisted_npm_test_uses_staged_runtime', requiresSandbox, async () => {
+  let runtimeOutput = '';
+  const fixture = await setupManagedRun('candidate-whitelisted-npm-runtime', {
+    acceptance: 'test:npm test',
+    files: {
+      'package.json': `${JSON.stringify({
+        private: true,
+        scripts: {
+          test: 'node scripts/candidate-npm-runtime.mjs',
+        },
+      }, null, 2)}\n`,
+      'src/result.txt': 'publish only after the exact whitelisted npm test entry\n',
+      'scripts/candidate-npm-runtime.mjs': [
+        "import { appendFileSync } from 'node:fs';",
+        '',
+        'const observation = {',
+        '  cwd: process.cwd(),',
+        "  lifecycle: process.env.npm_lifecycle_event || null,",
+        "  npmExecPath: process.env.npm_execpath || null,",
+        "  tmpdir: process.env.TMPDIR || null,",
+        '};',
+        "appendFileSync('candidate-npm-runtime.jsonl', `${JSON.stringify(observation)}\\n`, 'utf8');",
+        '',
+      ].join('\n'),
+    },
+  });
+  const manifestPath = path.join(
+    fixture.controlRoot,
+    '.relay',
+    'manifest.json',
+  );
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  manifest.acceptance = {
+    ...(manifest.acceptance || {}),
+    commands: ['npm test'],
+  };
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+    executionFenceFactory: createSyntheticExecutionFence,
+    acceptanceWorkspaceCleanup: async (baseRoot, options) => {
+      const observationPath = path.join(
+        baseRoot,
+        'workspace',
+        'candidate-npm-runtime.jsonl',
+      );
+      if (existsSync(observationPath)) {
+        runtimeOutput += readFileSync(observationPath, 'utf8');
+      }
+      await rm(baseRoot, options);
+    },
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'publish the exact whitelisted npm test entry',
+    requestId: 'finalize-candidate-whitelisted-npm-runtime',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+
+  assert.equal(receipt.ok, true, JSON.stringify(receipt));
+  assert.equal(receipt.status, 'completed');
+  const observations = runtimeOutput
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  assert.equal(observations.length, 2, runtimeOutput);
+  for (const observation of observations) {
+    assert.equal(observation.lifecycle, 'test', runtimeOutput);
+    assert.ok(
+      typeof observation.tmpdir === 'string'
+      && path.isAbsolute(observation.tmpdir),
+      runtimeOutput,
+    );
+    const expectedRuntimeRoot = path.join(
+      observation.tmpdir,
+      'relay-candidate-runtime',
+      'node_modules',
+      'npm',
+      'bin',
+      'npm-cli.js',
+    );
+    assert.equal(observation.npmExecPath, expectedRuntimeRoot, runtimeOutput);
+  }
+});
+
 test('candidate_root_symlink_component_is_rejected', async (t) => {
   const fixture = await setupManagedRun('candidate-root-component', {
     acceptance: 'test:scripts/acceptance.mjs',
