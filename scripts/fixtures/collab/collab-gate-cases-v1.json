@@ -350,6 +350,8 @@
         "cancel_racing_publishing_returns_effect_unknown_and_publishes_once",
         "stable_finalize_id_is_shared_by_confirmation_publish_and_completion",
         "candidate_root_symlink_component_is_rejected",
+        "git_object_format_round_trip",
+        "capture_and_finalize_ignore_replacement_objects",
         "candidate_leaf_sentinel_is_rejected_before_mutation",
         "candidate_git_uses_fresh_empty_hooks_and_preserves_legacy",
         "result_workspace_release_uses_directory_cleanup",
