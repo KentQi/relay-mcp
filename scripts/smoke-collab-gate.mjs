@@ -751,6 +751,31 @@ test('gate_production_runner_negative_evidence_is_mandatory', () => {
   );
 });
 
+test('timed_out_suite_reaps_descendants', {
+  skip: process.platform === 'win32'
+    ? 'native Windows process-tree reaping is deferred to the task 12 process host'
+    : false,
+}, () => {
+  const result = run([GATE, '--self-test']);
+  assert.equal(result.status, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(
+    summary.processCleanup?.contract,
+    'relay-collab-process-cleanup-v1',
+  );
+  assert.equal(
+    summary.processCleanup.timeout.caseName,
+    'timed_out_suite_reaps_descendants',
+  );
+  assert.equal(summary.processCleanup.timeout.status, 'passed');
+  assert.equal(summary.processCleanup.timeout.evidencePresent, true);
+  assert.equal(summary.processCleanup.timeout.endpointReusable, true);
+  assert.equal(summary.processCleanup.timeout.residualProcessGroup, false);
+  assert.equal(summary.processCleanup.spawnFailure.status, 'passed');
+  assert.equal(summary.processCleanup.spawnFailure.code, 'suite_spawn_failed');
+  assert.equal(summary.processCleanup.spawnFailure.temporaryRootRemoved, true);
+});
+
 test('gate_rejects_empty_or_skipped_required_case', () => {
   const result = run([GATE, '--self-test']);
   assert.equal(result.status, 0, result.stderr);

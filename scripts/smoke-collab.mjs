@@ -5,6 +5,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +29,10 @@ const EMPTY_SHA256 = createHash('sha256').update('').digest('hex');
 const argv = process.argv.slice(2);
 const DEFAULT_SUITE_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_REAL_TIMEOUT_MS = 6 * 60 * 60_000;
+const PROCESS_CLEANUP_CONTRACT = 'relay-collab-process-cleanup-v1';
+const PROCESS_CLEANUP_GRACE_MS = 250;
+const PROCESS_CLEANUP_DEADLINE_MS = 2_000;
+const PROCESS_CLEANUP_POLL_MS = 25;
 const requiredSuites = COLLAB_GATE_SUITES.map(({ label, path: relativePath }) => (
   [label, relativePath]
 ));
@@ -154,103 +159,379 @@ const inspectSuiteManifest = (
   };
 };
 
+const processGroupExists = (pid) => {
+  if (process.platform === 'win32' || !Number.isSafeInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+};
+
+const signalProcessGroup = (pid, signal) => {
+  if (process.platform === 'win32' || !Number.isSafeInteger(pid) || pid <= 0) {
+    return null;
+  }
+  try {
+    process.kill(-pid, signal);
+    return null;
+  } catch (error) {
+    return error?.code === 'ESRCH' ? null : error;
+  }
+};
+
+const wait = (milliseconds) => new Promise((resolve) => {
+  setTimeout(resolve, milliseconds);
+});
+
+const waitForProcessGroupExit = async (pid, timeoutMs) => {
+  const deadline = Date.now() + timeoutMs;
+  while (processGroupExists(pid) && Date.now() < deadline) {
+    await wait(PROCESS_CLEANUP_POLL_MS);
+  }
+  return processGroupExists(pid) === false;
+};
+
+const reapManagedProcessGroup = async (pid, reason) => {
+  const base = {
+    contract: PROCESS_CLEANUP_CONTRACT,
+    platform: process.platform,
+    reason,
+    pid: Number.isSafeInteger(pid) ? pid : null,
+  };
+  if (process.platform === 'win32') {
+    return {
+      ...base,
+      supported: false,
+      status: 'platform_limitation',
+      residualProcessGroup: null,
+      signals: [],
+      limitation: 'native Windows process-tree termination is not implemented in this runner',
+    };
+  }
+  if (!processGroupExists(pid)) {
+    return {
+      ...base,
+      supported: true,
+      status: 'already_clean',
+      residualProcessGroup: false,
+      signals: [],
+    };
+  }
+
+  const signals = ['SIGTERM'];
+  const signalErrors = [];
+  const termError = signalProcessGroup(pid, 'SIGTERM');
+  if (termError) signalErrors.push({ signal: 'SIGTERM', code: termError.code || null });
+  let clean = await waitForProcessGroupExit(pid, PROCESS_CLEANUP_GRACE_MS);
+  if (!clean) {
+    signals.push('SIGKILL');
+    const killError = signalProcessGroup(pid, 'SIGKILL');
+    if (killError) signalErrors.push({ signal: 'SIGKILL', code: killError.code || null });
+    clean = await waitForProcessGroupExit(pid, PROCESS_CLEANUP_DEADLINE_MS);
+  }
+  return {
+    ...base,
+    supported: true,
+    status: clean ? 'reaped' : 'residual',
+    residualProcessGroup: !clean,
+    signals,
+    signalErrors,
+  };
+};
+
+const reserveTcpPort = () => new Promise((resolve, reject) => {
+  const server = net.createServer();
+  server.once('error', reject);
+  server.listen({ host: '127.0.0.1', port: 0 }, () => {
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : null;
+    server.close((error) => {
+      if (error) reject(error);
+      else if (!Number.isSafeInteger(port)) reject(new Error('failed to reserve a TCP port'));
+      else resolve(port);
+    });
+  });
+});
+
+const tcpPortIsReusable = (port) => new Promise((resolve) => {
+  const server = net.createServer();
+  server.once('error', () => resolve(false));
+  server.listen({ host: '127.0.0.1', port }, () => {
+    server.close((error) => resolve(error === undefined));
+  });
+});
+
+const waitForTcpPortReuse = async (port, timeoutMs = 3_000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await tcpPortIsReusable(port)) return true;
+    await wait(PROCESS_CLEANUP_POLL_MS);
+  }
+  return false;
+};
+
 const runFixtureSuite = async (
   mode,
   requiredCases,
   {
+    command = process.execPath,
     runnerPath = path.join(ROOT, NODE_TEST_RUNNER_RELATIVE_PATH),
+    fixturePath = path.join(
+      ROOT,
+      'scripts',
+      'fixtures',
+      'collab',
+      'gate-runner-cases.mjs',
+    ),
     timeoutMs = 10_000,
     caseTimeoutMs = null,
+    environment = {},
   } = {},
 ) => {
   const root = await mkdtemp(path.join(os.tmpdir(), `relay-gate-${mode}-`));
   const evidencePath = path.join(root, 'evidence.json');
-  const fixturePath = path.join(
-    ROOT,
-    'scripts',
-    'fixtures',
-    'collab',
-    'gate-runner-cases.mjs',
-  );
-  const offlineEnvironment = await createOfflineExecutionEnvironment(root);
-  const env = {
-    ...offlineEnvironment.env,
-    RELAY_GATE_FIXTURE_MODE: mode,
-    ...(caseTimeoutMs
-      ? { RELAY_COLLAB_CASE_TIMEOUT_MS: String(caseTimeoutMs) }
-      : {}),
-  };
-  const execution = await new Promise((resolve, reject) => {
-    let timedOut = false;
-    let settled = false;
-    const child = spawn(
-      process.execPath,
-      [runnerPath, '--suite', fixturePath, '--output', evidencePath],
+  try {
+    const suitePath = path.resolve(fixturePath);
+    const relativeSuitePath = path.relative(ROOT, suitePath).replaceAll('\\', '/');
+    const offlineEnvironment = await createOfflineExecutionEnvironment(root);
+    const env = {
+      ...offlineEnvironment.env,
+      RELAY_GATE_FIXTURE_MODE: mode,
+      ...(caseTimeoutMs
+        ? { RELAY_COLLAB_CASE_TIMEOUT_MS: String(caseTimeoutMs) }
+        : {}),
+      ...environment,
+    };
+    const execution = await new Promise((resolve) => {
+      let timedOut = false;
+      let finishing = false;
+      let timeoutTimer = null;
+      const child = spawn(
+        command,
+        [runnerPath, '--suite', suitePath, '--output', evidencePath],
+        {
+          cwd: ROOT,
+          detached: process.platform !== 'win32',
+          env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout?.setEncoding('utf8');
+      child.stderr?.setEncoding('utf8');
+      child.stdout?.on('data', (chunk) => { stdout += chunk; });
+      child.stderr?.on('data', (chunk) => { stderr += chunk; });
+      const finish = async ({ exitCode = null, signal = null, spawnError = null }) => {
+        if (finishing) return;
+        finishing = true;
+        clearTimeout(timeoutTimer);
+        const cleanup = await reapManagedProcessGroup(
+          child.pid,
+          spawnError ? 'spawn_failure' : timedOut ? 'suite_timeout' : 'child_exit',
+        );
+        resolve({
+          exitCode,
+          signal,
+          timedOut,
+          spawnError,
+          cleanup,
+          stdout,
+          stderr,
+        });
+      };
+      child.on('error', (error) => {
+        void finish({ spawnError: error });
+      });
+      child.on('close', (exitCode, signal) => {
+        void finish({ exitCode, signal });
+      });
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        if (process.platform === 'win32') {
+          child.kill('SIGKILL');
+        } else {
+          signalProcessGroup(child.pid, 'SIGKILL');
+        }
+      }, timeoutMs);
+    });
+    let evidence = null;
+    try {
+      evidence = JSON.parse(await readFile(evidencePath, 'utf8'));
+    } catch {
+      // The evaluator reports missing structured evidence.
+    }
+    const evaluation = execution.spawnError
+      ? {
+        ok: false,
+        code: 'suite_spawn_failed',
+        message: `failed to spawn ${relativeSuitePath}: ${execution.spawnError.message}`,
+        evidence,
+      }
+      : evaluateSuiteRun({
+        suitePath: relativeSuitePath,
+        requiredCases,
+        processResult: execution,
+        evidence,
+      });
+    const providerLaunchAttempts = existsSync(offlineEnvironment.providerLaunchPath)
+      ? (await readFile(offlineEnvironment.providerLaunchPath, 'utf8'))
+        .split(/\r?\n/).filter(Boolean).length
+      : 0;
+    const result = {
+      ...evaluation,
+      runnerPath: path.relative(ROOT, runnerPath).replaceAll(path.sep, '/'),
+      providerLaunchAttempts,
+      environmentPolicy: offlineEnvironment.environmentPolicy,
+      temporaryHome: offlineEnvironment.temporaryHome,
+      sensitiveEnvironmentInherited: offlineEnvironment.sensitiveEnvironmentInherited,
+      cleanup: execution.cleanup,
+    };
+    await rm(root, { recursive: true, force: true });
+    return {
+      ...result,
+      temporaryRootRemoved: !existsSync(root),
+    };
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+};
+
+const runProcessCleanupSelfTest = async () => {
+  const probeRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-gate-cleanup-'));
+  try {
+    const spawnFailure = await runFixtureSuite(
+      'spawn-failure',
+      [],
+      { command: path.join(probeRoot, 'missing-command') },
+    );
+    const spawnFailureControl = {
+      status: (
+        spawnFailure.code === 'suite_spawn_failed'
+        && spawnFailure.temporaryRootRemoved === true
+        && spawnFailure.cleanup?.residualProcessGroup === false
+      ) ? 'passed' : 'failed',
+      code: spawnFailure.code,
+      temporaryRootRemoved: spawnFailure.temporaryRootRemoved,
+      cleanupStatus: spawnFailure.cleanup?.status || null,
+      residualProcessGroup: spawnFailure.cleanup?.residualProcessGroup ?? null,
+    };
+
+    if (process.platform === 'win32') {
+      return {
+        contract: PROCESS_CLEANUP_CONTRACT,
+        platform: process.platform,
+        descendantReaping: 'platform_limitation',
+        limitation: 'native Windows process-tree termination is deferred to the task 12 process host',
+        timeout: {
+          caseName: 'timed_out_suite_reaps_descendants',
+          status: 'platform_limitation',
+          evidencePresent: false,
+          endpointReusable: null,
+          residualProcessGroup: null,
+        },
+        spawnFailure: spawnFailureControl,
+      };
+    }
+
+    const port = await reserveTcpPort();
+    const fixturePath = path.join(probeRoot, 'timeout-descendant.mjs');
+    const readyPath = path.join(probeRoot, 'descendant-ready');
+    await writeFile(fixturePath, [
+      "import { spawn } from 'node:child_process';",
+      "import { access } from 'node:fs/promises';",
+      "import test from 'node:test';",
+      '',
+      "const readyPath = process.env.RELAY_DESCENDANT_READY;",
+      'const waitForReady = async () => {',
+      '  const deadline = Date.now() + 2_000;',
+      '  while (Date.now() < deadline) {',
+      '    try {',
+      '      await access(readyPath);',
+      '      return;',
+      '    } catch {',
+      '      await new Promise((resolve) => setTimeout(resolve, 10));',
+      '    }',
+      '  }',
+      "  throw new Error('descendant did not become ready');",
+      '};',
+      '',
+      "test('timed_out_suite_reaps_descendants', { timeout: 30_000 }, async () => {",
+      '  const descendantEnvironment = { ...process.env };',
+      '  delete descendantEnvironment.NODE_TEST_CONTEXT;',
+      '  const descendantSource = [',
+      "    \"const net = require('node:net');\",",
+      "    \"const fs = require('node:fs');\",",
+      "    \"process.on('SIGTERM', () => {});\",",
+      "    \"const server = net.createServer();\",",
+      "    \"server.listen({ host: '127.0.0.1', port: Number(process.env.RELAY_DESCENDANT_PORT) }, () => {\",",
+      "    \"  fs.writeFileSync(process.env.RELAY_DESCENDANT_READY, 'ready');\",",
+      "    '});',",
+      "    'setInterval(() => {}, 1000);',",
+      "  ].join('\\n');",
+      "  spawn(process.execPath, ['-e', descendantSource], {",
+      '    env: descendantEnvironment,',
+      "    stdio: 'ignore',",
+      '  });',
+      '  await waitForReady();',
+      '  await new Promise(() => {});',
+      '});',
+      '',
+    ].join('\n'), { mode: 0o600 });
+    const timeout = await runFixtureSuite(
+      'timeout-cleanup',
+      ['timed_out_suite_reaps_descendants'],
       {
-        cwd: ROOT,
-        detached: process.platform !== 'win32',
-        env,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        fixturePath,
+        timeoutMs: 5_000,
+        caseTimeoutMs: 1_000,
+        environment: {
+          RELAY_DESCENDANT_PORT: String(port),
+          RELAY_DESCENDANT_READY: readyPath,
+        },
       },
     );
-    let stdout = '';
-    let stderr = '';
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('error', reject);
-    const finish = (exitCode, signal) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        exitCode,
-        signal,
-        timedOut,
-        stdout,
-        stderr,
-      });
+    const endpointReusable = await waitForTcpPortReuse(port);
+    const failedCase = timeout.evidence?.cases?.find((item) => (
+      item.status === 'failed'
+    ));
+    const timeoutControl = {
+      caseName: failedCase?.name || null,
+      status: (
+        timeout.code === 'suite_exit_nonzero'
+        && failedCase?.name === 'timed_out_suite_reaps_descendants'
+        && timeout.evidence?.processCleanup?.status === 'parent_reap_required'
+        && timeout.cleanup?.status === 'reaped'
+        && timeout.cleanup?.residualProcessGroup === false
+        && endpointReusable
+        && timeout.temporaryRootRemoved === true
+      ) ? 'passed' : 'failed',
+      evidencePresent: timeout.evidence !== null,
+      failureCode: timeout.code,
+      cleanupStatus: timeout.cleanup?.status || null,
+      endpointReusable,
+      residualProcessGroup: timeout.cleanup?.residualProcessGroup ?? null,
+      temporaryRootRemoved: timeout.temporaryRootRemoved,
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      if (process.platform === 'win32') {
-        child.kill('SIGKILL');
-      } else {
-        process.kill(-child.pid, 'SIGKILL');
-      }
-    }, timeoutMs);
-    child.on('close', finish);
-  });
-  let evidence = null;
-  try {
-    evidence = JSON.parse(await readFile(evidencePath, 'utf8'));
-  } catch {
-    // The evaluator reports missing structured evidence.
+    return {
+      contract: PROCESS_CLEANUP_CONTRACT,
+      platform: process.platform,
+      descendantReaping: 'process_group',
+      timeout: timeoutControl,
+      spawnFailure: spawnFailureControl,
+    };
+  } finally {
+    await rm(probeRoot, { recursive: true, force: true });
   }
-  const evaluation = evaluateSuiteRun({
-    suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
-    requiredCases,
-    processResult: execution,
-    evidence,
-  });
-  const providerLaunchAttempts = existsSync(offlineEnvironment.providerLaunchPath)
-    ? (await readFile(offlineEnvironment.providerLaunchPath, 'utf8'))
-      .split(/\r?\n/).filter(Boolean).length
-    : 0;
-  await rm(root, { recursive: true, force: true });
-  return {
-    ...evaluation,
-    runnerPath: path.relative(ROOT, runnerPath).replaceAll(path.sep, '/'),
-    providerLaunchAttempts,
-    environmentPolicy: offlineEnvironment.environmentPolicy,
-    temporaryHome: offlineEnvironment.temporaryHome,
-    sensitiveEnvironmentInherited: offlineEnvironment.sensitiveEnvironmentInherited,
-  };
 };
 
 const runGateSelfTest = async () => {
   const fixtureRoot = realpathSync(ROOT);
+  const processCleanup = await runProcessCleanupSelfTest();
   const cleanSource = createSourceBinding({
     root: fixtureRoot,
     head: 'a'.repeat(40),
@@ -393,6 +674,11 @@ const runGateSelfTest = async () => {
     || Object.values(controlEvidence).some(({ providerLaunchAttempts }) => (
       providerLaunchAttempts > 0
     ))
+    || processCleanup.spawnFailure.status !== 'passed'
+    || (
+      process.platform !== 'win32'
+      && processCleanup.timeout.status !== 'passed'
+    )
     || productionNegativeEvidence.some((name) => (
       controlEvidence[name].runnerPath !== NODE_TEST_RUNNER_RELATIVE_PATH
       || controlEvidence[name].ok !== false
@@ -400,13 +686,16 @@ const runGateSelfTest = async () => {
   ) {
     throw new Error(
       `strict collaboration gate self-test failed: ${JSON.stringify(
-        Object.fromEntries(Object.entries(controlEvidence).map(([name, result]) => [
-          name,
-          {
-            code: result.code,
-            providerLaunchAttempts: result.providerLaunchAttempts,
-          },
-        ])),
+        {
+          controls: Object.fromEntries(Object.entries(controlEvidence).map(([name, result]) => [
+            name,
+            {
+              code: result.code,
+              providerLaunchAttempts: result.providerLaunchAttempts,
+            },
+          ])),
+          processCleanup,
+        },
       )}`,
     );
   }
@@ -418,10 +707,12 @@ const runGateSelfTest = async () => {
     missingSuiteFailureClosed: missingFixture.ok === false,
     duplicateSuiteFailureClosed: duplicateFixture.ok === false,
     offlineEvidenceContract: 'relay-collab-offline-gate-v2',
+    processCleanup,
     runnerIntegrity,
     gateNonceBinding: true,
     realDelegatesToE2e: true,
-    fixtureProcessesStarted: Object.keys(controlEvidence).length,
+    fixtureProcessesStarted: Object.keys(controlEvidence).length
+      + (processCleanup.timeout.status === 'passed' ? 1 : 0),
     controls: {
       empty: {
         status: 'rejected',
@@ -471,7 +762,8 @@ const runGateSelfTest = async () => {
       },
     },
     externalLaunchAccounting: {
-      fixtureRunnerLaunches: Object.keys(controlEvidence).length,
+      fixtureRunnerLaunches: Object.keys(controlEvidence).length
+        + (processCleanup.timeout.status === 'passed' ? 1 : 0),
       providerCommandsIntercepted: 3,
       providerLaunchAttempts: Object.values(controlEvidence)
         .reduce((total, result) => total + result.providerLaunchAttempts, 0),
@@ -545,18 +837,6 @@ for (const name of [
   delete realChildEnv[name];
 }
 
-const signalProcessGroup = (child, signal) => {
-  if (process.platform === 'win32') {
-    child.kill(signal);
-    return;
-  }
-  try {
-    process.kill(-child.pid, signal);
-  } catch (error) {
-    if (error?.code !== 'ESRCH') child.kill(signal);
-  }
-};
-
 const runChild = (label, command, args, {
   timeoutMs,
   env = realChildEnv,
@@ -568,6 +848,7 @@ const runChild = (label, command, args, {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let settled = false;
+  let finishing = false;
   let timedOut = false;
   let forceKillTimer = null;
   let outputBytes = 0;
@@ -580,15 +861,21 @@ const runChild = (label, command, args, {
     outputHash.update(buffer);
     (stream === 'stdout' ? process.stdout : process.stderr).write(buffer);
   };
-  child.stdout.on('data', (chunk) => forwardOutput('stdout', chunk));
-  child.stderr.on('data', (chunk) => forwardOutput('stderr', chunk));
-  const finish = (result) => {
-    if (settled) return;
-    settled = true;
+  child.stdout?.on('data', (chunk) => forwardOutput('stdout', chunk));
+  child.stderr?.on('data', (chunk) => forwardOutput('stderr', chunk));
+  const finish = async (result) => {
+    if (finishing || settled) return;
+    finishing = true;
     clearTimeout(timeoutTimer);
     clearTimeout(forceKillTimer);
+    const cleanup = await reapManagedProcessGroup(
+      child.pid,
+      result.error ? 'spawn_failure' : timedOut ? 'suite_timeout' : 'child_exit',
+    );
+    settled = true;
     resolve({
       ...result,
+      cleanup,
       output: {
         sha256: outputHash.digest('hex'),
         bytes: outputBytes,
@@ -598,24 +885,30 @@ const runChild = (label, command, args, {
   const timeoutTimer = setTimeout(() => {
     timedOut = true;
     console.error(`\n${label} timed out after ${timeoutMs}ms; terminating its process group.`);
-    signalProcessGroup(child, 'SIGTERM');
+    if (process.platform === 'win32') child.kill('SIGTERM');
+    else signalProcessGroup(child.pid, 'SIGTERM');
     forceKillTimer = setTimeout(() => {
-      signalProcessGroup(child, 'SIGKILL');
+      if (process.platform === 'win32') child.kill('SIGKILL');
+      else signalProcessGroup(child.pid, 'SIGKILL');
     }, 2_000);
   }, timeoutMs);
-  child.on('error', (error) => finish({
-    ok: false,
-    code: 1,
-    signal: null,
-    timedOut,
-    error,
-  }));
-  child.on('close', (code, signal) => finish({
-    ok: code === 0 && signal === null && !timedOut,
-    code,
-    signal,
-    timedOut,
-  }));
+  child.on('error', (error) => {
+    void finish({
+      ok: false,
+      code: 1,
+      signal: null,
+      timedOut,
+      error,
+    });
+  });
+  child.on('close', (code, signal) => {
+    void finish({
+      ok: code === 0 && signal === null && !timedOut,
+      code,
+      signal,
+      timedOut,
+    });
+  });
 });
 
 const suiteCases = new Map(caseInventory.suites.map((suite) => [suite.path, new Set(suite.cases)]));
