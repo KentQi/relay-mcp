@@ -468,7 +468,8 @@
         "host rejects a factory profile that omits a required operation",
         "host rejects adapter factory mismatches and removed expected fields",
         "production participants require an adapter install while explicit injection is exempt",
-        "host rejects conflicting installs for the same adapter id"
+        "host rejects conflicting installs for the same adapter id",
+        "host confines installed adapter capabilities and operation methods at runtime"
       ]
     },
     {

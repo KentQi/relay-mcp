@@ -13,7 +13,6 @@ import { fileURLToPath } from 'node:url';
 import {
   collabConstraintsDigest,
   normalizeAdapterCapability,
-  OBSERVABLE_ADAPTER_OPERATIONS,
 } from './contract.mjs';
 import {
   CODEX_APP_SERVER_TRANSPORT,
@@ -114,7 +113,6 @@ const SENSITIVE_FIELD_PARTS = Object.freeze([
   'secret',
   'token',
 ]);
-const ADAPTER_OPERATION_METHODS = new Set(OBSERVABLE_ADAPTER_OPERATIONS);
 const PRIVATE_FILE_MODE = 0o600;
 
 const currentUid = () => process.getuid?.() ?? 0;
@@ -362,17 +360,6 @@ const assertMeasuredCapabilityMatches = (measured, expected, label) => {
   }
 };
 
-const capabilityForController = (measured, expected) => {
-  const capability = structuredClone(measured);
-  if (expected?.operations) {
-    const authorized = new Set(expected.operations);
-    capability.operations = [...new Set(capability.operations)].filter(
-      (operation) => authorized.has(operation),
-    );
-  }
-  return capability;
-};
-
 const restrictCapabilityOperations = (capability, allowedOperations) => {
   if (!isPlainObject(capability) || !Array.isArray(capability.operations)) {
     return capability;
@@ -410,44 +397,30 @@ const restrictProbeReceipt = (receipt, allowedOperations) => {
 };
 
 const restrictInstalledAdapter = (adapter, capability) => {
-  const allowedOperations = [...capability.operations];
-  const operationMethods = new Map();
-  const forwardedMethods = new Map();
-  return new Proxy(Object.create(Object.getPrototypeOf(adapter)), {
-    get(_, property) {
-      if (property === 'getCapability') {
-        const getCapability = Reflect.get(adapter, property, adapter);
-        if (typeof getCapability !== 'function') return getCapability;
-        return () => {
-          const current = Reflect.apply(getCapability, adapter, []);
-          return current && typeof current.then === 'function'
-            ? current.then((value) => restrictCapabilityOperations(
-                value,
-                allowedOperations,
-              ))
-            : restrictCapabilityOperations(current, allowedOperations);
-        };
-      }
-      const value = Reflect.get(adapter, property, adapter);
-      if (typeof value !== 'function') return value;
-      if (typeof property === 'string' && ADAPTER_OPERATION_METHODS.has(property)) {
-        if (!allowedOperations.includes(property)) return undefined;
-        if (operationMethods.has(property)) return operationMethods.get(property);
-        const restrictedMethod = property === 'probe'
-          ? async (...args) => restrictProbeReceipt(
-              await Reflect.apply(value, adapter, args),
-              allowedOperations,
-            )
-          : (...args) => Reflect.apply(value, adapter, args);
-        operationMethods.set(property, restrictedMethod);
-        return restrictedMethod;
-      }
-      if (forwardedMethods.has(property)) return forwardedMethods.get(property);
-      const forwardedMethod = (...args) => Reflect.apply(value, adapter, args);
-      forwardedMethods.set(property, forwardedMethod);
-      return forwardedMethod;
-    },
-  });
+  // Expose the agreed ABI only. Forwarding arbitrary methods (even valueOf)
+  // can hand callers the unrestricted adapter.
+  const allowed = [...capability.operations];
+  const facade = {
+    adapterId: adapter.adapterId,
+    binary: adapter.binary,
+    transport: adapter.transport,
+    fenceCustody: adapter.fenceCustody,
+  };
+  if (typeof adapter.getCapability === 'function') {
+    facade.getCapability = () => {
+      const current = adapter.getCapability();
+      const restrict = (value) => restrictCapabilityOperations(value, allowed);
+      return typeof current?.then === 'function' ? current.then(restrict) : restrict(current);
+    };
+  }
+  for (const operation of allowed) {
+    if (typeof adapter[operation] !== 'function') continue;
+    const invoke = adapter[operation].bind(adapter);
+    facade[operation] = operation === 'probe'
+      ? async (...args) => restrictProbeReceipt(await invoke(...args), allowed)
+      : invoke;
+  }
+  return Object.freeze(facade);
 };
 
 const normalizeStartScope = (value, index, label) => {
@@ -1098,9 +1071,9 @@ export const loadConfiguredCoordinatorOptions = async ({
         binding.adapterId,
       );
     }
-    const controllerCapability = capabilityForController(
+    const controllerCapability = restrictCapabilityOperations(
       normalized.capability,
-      install?.expectedCapability,
+      install?.expectedCapability?.operations || normalized.capability.operations,
     );
     installedAdapters[binding.participantId] = install
       ? restrictInstalledAdapter(adapter, controllerCapability)

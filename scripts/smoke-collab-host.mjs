@@ -1608,6 +1608,7 @@ test('host confines installed adapter capabilities and operation methods at runt
       adapters: { 'worker-a': injectedAdapter },
     });
     const runtimeAdapter = options.adapters['worker-a'];
+    assert.notEqual(runtimeAdapter.valueOf(), injectedAdapter);
 
     assert.deepEqual(
       runtimeAdapter.getCapability().operations,
