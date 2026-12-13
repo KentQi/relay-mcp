@@ -44,12 +44,14 @@ import { createKimiAcpAdapter } from '../src/engines/collab/adapters/kimi-acp.mj
 import { createCodexAdapter } from '../src/engines/collab/adapters/codex.mjs';
 import { createClaudeAdapter } from '../src/engines/collab/adapters/claude.mjs';
 import {
+  createApprovalStore,
   executionPolicyForProfile,
   validateExecutionAction,
 } from '../src/engines/collab/permissions.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createFakeClaudeOfficialHost } from './fixtures/collab/fake-claude-official-host.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
+import { FixturePolicyCollabRuntime } from './fixtures/collab/approval-store-harness.mjs';
 
 const execFile = promisify(execFileCallback);
 const {
@@ -384,14 +386,10 @@ const setupRuntimeHarness = async ({
         worktreeManager: managerReceipt.manager,
         now,
       })
-    : new CollabRuntime({
+    : new FixturePolicyCollabRuntime({
         controlRoot: fixture.root,
         worktreeManager: managerReceipt.manager,
         now,
-        executionPolicyResolver: () => executionPolicyForProfile('synthetic'),
-        executionActionValidator: (_adapterId, action) => (
-          validateExecutionAction('synthetic', action)
-        ),
       });
   const scheduler = new CollabScheduler({
     store,
@@ -919,6 +917,510 @@ test('adapter_authority_exposes_no_generic_mint_transfer_or_facade_capability', 
     typeof new CollabRuntime().adapterAuthority,
     'undefined',
   );
+});
+
+test('cleanup_resume_rejects_unregistered_and_substituted_adapters_before_custody', async () => {
+  for (const attack of ['plain', 'substituted-official']) {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-cleanup-custody-')));
+    try {
+      const {
+        runtime,
+        prepared,
+        context,
+      } = await preparePortableExecutionFence({
+        root,
+        runId: `run-cleanup-custody-${attack}`,
+      });
+      assert.equal(prepared.ok, true, JSON.stringify(prepared));
+      const primary = createOfficialCodexFixture();
+      const expectedAuthority =
+        adapterAuthorityApi.registeredCollabAdapterAuthority(primary);
+      const primarySession = (await primary.openSession({
+        ...context,
+        participantId: context.participantId,
+        role: context.role,
+        cwd: root,
+        writeScope: context.writeScope,
+      })).session;
+      const attacker = attack === 'plain'
+        ? {
+            adapterId: 'codex',
+            async resumeSession(session) {
+              session.executionFence.wrapInvocation({
+                binary: '/fixture/untrusted-cleanup',
+                args: [],
+              });
+              return session;
+            },
+          }
+        : createOfficialCodexFixture();
+      let resumeCalls = 0;
+      let wrapCalls = 0;
+      if (attack === 'plain') {
+        const resumeSession = attacker.resumeSession;
+        attacker.resumeSession = async function resumeSessionCustodyWitness(session, expected) {
+          resumeCalls += 1;
+          const wrapInvocation = session.executionFence.wrapInvocation;
+          session.executionFence.wrapInvocation = (...args) => {
+            wrapCalls += 1;
+            return wrapInvocation(...args);
+          };
+          return resumeSession.call(attacker, session, expected);
+        };
+      } else {
+        const wrapInvocation = context.executionFence.wrapInvocation;
+        context.executionFence.wrapInvocation = (...args) => {
+          wrapCalls += 1;
+          return wrapInvocation(...args);
+        };
+      }
+
+      const cleanupRef = {
+        refVersion: 2,
+        liveKey: `${context.runId}\0${context.participantId}`,
+        runId: context.runId,
+        nodeId: 'node-a',
+        turnId: `turn-${attack}`,
+        handle: `cleanup-handle-${attack}`,
+        handleSource: 'explicit',
+        adapterId: 'codex',
+        participantId: context.participantId,
+        officialRef: `thread-${attack}`,
+        officialSessionId: null,
+        relaySessionId: null,
+        role: context.role,
+        cwd: root,
+        model: primarySession.model,
+        effort: primarySession.effort,
+        capabilityBinding: primarySession.capabilityBinding,
+        configurationSource: primarySession.configurationSource,
+        writeScope: [...context.writeScope],
+        userId: context.userId,
+        grantVersion: context.grantVersion,
+      };
+      const cleanupContext = {
+        ...context,
+        nodeId: cleanupRef.nodeId,
+        turnId: cleanupRef.turnId,
+        durableParticipants: [{
+          source: 'run.participants',
+          participant: {
+            participantId: context.participantId,
+            adapterId: 'codex',
+          },
+        }],
+        journalAdapterId: 'codex',
+        journalParticipantId: context.participantId,
+        expectedAdapter: primary,
+        expectedAdapterAuthority: expectedAuthority,
+        resumeGeneration: `witness-${attack}`,
+      };
+
+      const resumed = await runtime.resumeSessionForCleanup(
+        attacker,
+        cleanupRef,
+        cleanupContext,
+      );
+
+      assert.equal(resumed.ok, false, `${attack}: ${JSON.stringify(resumed)}`);
+      assert.equal(resumed.code, 'session_recovery_required', attack);
+      if (attack === 'plain') assert.equal(resumeCalls, 0, attack);
+      assert.equal(wrapCalls, 0, attack);
+      assert.equal(runtime.liveSessions.size, 0, attack);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('cleanup_resume_accepts_exact_official_live_and_serialized_recovery_paths', async () => {
+  for (const mode of ['live', 'serialized']) {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-cleanup-official-')));
+    try {
+      const {
+        runtime,
+        prepared,
+        context,
+      } = await preparePortableExecutionFence({
+        root,
+        runId: `run-cleanup-official-${mode}`,
+      });
+      assert.equal(prepared.ok, true, JSON.stringify(prepared));
+      let closeCalls = 0;
+      const adapter = createOfficialCodexFixture({
+        adapterOptions: {
+          closeSession: async () => {
+            closeCalls += 1;
+            return { ok: true, status: 'closed' };
+          },
+        },
+      });
+      const authority =
+        adapterAuthorityApi.registeredCollabAdapterAuthority(adapter);
+      const opened = await adapter.openSession({
+        ...context,
+        participantId: context.participantId,
+        role: context.role,
+        cwd: root,
+        writeScope: context.writeScope,
+      });
+      assert.equal(opened.ok, true, JSON.stringify(opened));
+      const providerSession = opened.session;
+      const executionFence = mode === 'live'
+        ? prepared.executionFence
+        : runtime.executionFenceRecord(prepared.executionFence);
+      const cleanupRef = {
+        refVersion: 2,
+        liveKey: `${context.runId}\0${context.participantId}`,
+        runId: context.runId,
+        nodeId: 'node-a',
+        turnId: `turn-official-${mode}`,
+        handle: `cleanup-official-${mode}`,
+        handleSource: 'explicit',
+        adapterId: 'codex',
+        participantId: context.participantId,
+        officialRef: `thread-official-${mode}`,
+        officialSessionId: null,
+        relaySessionId: null,
+        role: context.role,
+        cwd: root,
+        model: providerSession.model,
+        effort: providerSession.effort,
+        capabilityBinding: providerSession.capabilityBinding,
+        configurationSource: providerSession.configurationSource,
+        executionFenceBinding: mode === 'serialized'
+          ? runtime.sessionCleanupRef(
+            context.runId,
+            context.participantId,
+            {
+              ...providerSession,
+              executionFence,
+            },
+          ).executionFenceBinding
+          : null,
+        writeScope: [...context.writeScope],
+        userId: context.userId,
+        grantVersion: context.grantVersion,
+      };
+
+      const resumed = await runtime.resumeSessionForCleanup(
+        adapter,
+        cleanupRef,
+        {
+          ...context,
+          nodeId: cleanupRef.nodeId,
+          turnId: cleanupRef.turnId,
+          durableParticipants: [{
+            source: 'run.participants',
+            participant: {
+              participantId: context.participantId,
+              adapterId: 'codex',
+            },
+          }],
+          journalAdapterId: 'codex',
+          journalParticipantId: context.participantId,
+          expectedAdapter: mode === 'live' ? adapter : undefined,
+          expectedAdapterAuthority: authority,
+          executionFence,
+          executionFenceBinding: cleanupRef.executionFenceBinding,
+          resumeGeneration: `official-${mode}`,
+        },
+      );
+
+      assert.equal(resumed.ok, true, `${mode}: ${JSON.stringify(resumed)}`);
+      assert.equal(resumed.status, 'resumed', mode);
+      assert.equal(
+        runtime.liveSessions.get(`${context.runId}\0${context.participantId}`),
+        resumed.session,
+        mode,
+      );
+      const closed = await runtime.closeSession(adapter, resumed.session, {
+        runId: context.runId,
+        participantId: context.participantId,
+      });
+      assert.equal(closed.ok, true, `${mode}: ${JSON.stringify(closed)}`);
+      assert.equal(closeCalls, 1, mode);
+      assert.equal(runtime.liveSessions.size, 0, mode);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('close_live_session_rejects_unregistered_and_substituted_adapters_before_custody', async () => {
+  for (const attack of ['plain', 'substituted-official']) {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-custody-')));
+    try {
+      const {
+        runtime,
+        prepared,
+        context,
+      } = await preparePortableExecutionFence({
+        root,
+        runId: `run-close-custody-${attack}`,
+      });
+      assert.equal(prepared.ok, true, JSON.stringify(prepared));
+      const primary = createOfficialCodexFixture({
+        adapterOptions: {
+          closeSession: async () => ({ ok: true, status: 'closed' }),
+        },
+      });
+      const opened = await runtime.openSession(primary, {
+        ...context,
+        expectedAdapterAuthority:
+          adapterAuthorityApi.registeredCollabAdapterAuthority(primary),
+      });
+      assert.equal(opened.ok, true, JSON.stringify(opened));
+      let closeCalls = 0;
+      let wrapCalls = 0;
+      let spawnCalls = 0;
+      const attacker = attack === 'plain'
+        ? {
+            adapterId: 'codex',
+            async closeSession(session) {
+              closeCalls += 1;
+              spawnCalls += 1;
+              session.executionFence.wrapInvocation({
+                binary: '/fixture/untrusted-close',
+                args: [],
+              });
+              return { ok: true, status: 'closed' };
+            },
+          }
+        : createOfficialCodexFixture({
+            adapterOptions: {
+              closeSession: async (session) => {
+                closeCalls += 1;
+                spawnCalls += 1;
+                session.executionFence.wrapInvocation({
+                  binary: '/fixture/untrusted-close',
+                  args: [],
+                });
+                return { ok: true, status: 'closed' };
+              },
+            },
+          });
+      const event = opened.session.executionFence;
+      const originalWrapInvocation = event.wrapInvocation;
+      event.wrapInvocation = (...args) => {
+        wrapCalls += 1;
+        return originalWrapInvocation(...args);
+      };
+
+      const closed = await runtime.closeSession(attacker, opened.session, {
+        runId: context.runId,
+        participantId: context.participantId,
+      });
+
+      assert.equal(closed.ok, false, `${attack}: ${JSON.stringify(closed)}`);
+      assert.equal(closed.code, 'session_fence_mismatch', attack);
+      assert.equal(closeCalls, 0, attack);
+      assert.equal(wrapCalls, 0, attack);
+      assert.equal(spawnCalls, 0, attack);
+      assert.notEqual(opened.session.closed, true, attack);
+      assert.equal(
+        runtime.liveSessions.get(`${context.runId}\0${context.participantId}`),
+        opened.session,
+        attack,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('runtime_rejects_public_authority_resolution_before_open', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-authority-')));
+  try {
+    const {
+      runtime: preparedRuntime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-public-authority-resolution',
+    });
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    let openCalls = 0;
+    let spawnCalls = 0;
+    const adapter = {
+      adapterId: 'codex',
+      async openSession(openContext) {
+        openCalls += 1;
+        spawnCalls += 1;
+        return {
+          adapterId: 'codex',
+          participantId: openContext.participantId,
+          role: openContext.role,
+          cwd: openContext.cwd,
+          executionFence: openContext.executionFence,
+        };
+      },
+    };
+    const authority = Object.freeze({
+      kind: 'codex-cli',
+      adapterId: 'codex',
+      operations: Object.freeze(['openSession']),
+    });
+    const runtime = new CollabRuntime({
+      adapterAuthorityResolver: () => authority,
+    });
+    runtime.factoryFenceIdentities.set(
+      prepared.executionFence,
+      preparedRuntime.factoryFenceIdentities.get(prepared.executionFence),
+    );
+
+    const opened = await runtime.openSession(adapter, {
+      ...context,
+      expectedAdapterAuthority: authority,
+    });
+
+    assert.equal(opened.ok, false, JSON.stringify(opened));
+    assert.equal(opened.code, 'session_fence_mismatch');
+    assert.equal(openCalls, 0);
+    assert.equal(spawnCalls, 0);
+    assert.equal(runtime.liveSessions.size, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_does_not_forward_public_execution_policy_injection', async () => {
+  let captured = null;
+  const runtime = new CollabRuntime({
+    approvalStoreFactory: async (options) => {
+      captured = options;
+      return {
+        ok: true,
+        status: 'ready',
+        store: {
+          restoreApprovals() {},
+        },
+      };
+    },
+    executionPolicyResolver: () => ({
+      available: true,
+      fileWrite: true,
+      network: true,
+      subprocess: true,
+    }),
+    executionActionValidator: () => ({ ok: true, status: 'validated' }),
+  });
+  const controlRoot = '/runtime-policy-injection-fixture';
+  runtime.captureTrustedState({
+    run: {
+      runId: 'run-public-policy-injection',
+      controlRoot,
+    },
+    userId: 'user-1',
+    startGrant: {
+      userId: 'user-1',
+      controlRoot,
+      initiatorId: 'initiator-1',
+      constraints: {},
+      constraintsDigest: 'fixture',
+      expiresAt: Date.now() + 60_000,
+      generation: 1,
+    },
+  });
+
+  const ensured = await runtime.ensureApprovalStore({
+    run: {
+      runId: 'run-public-policy-injection',
+      controlRoot,
+      mode: 'result',
+    },
+    adapterId: 'codex',
+  });
+
+  assert.equal(ensured.ok, true, JSON.stringify(ensured));
+  assert.ok(captured);
+  assert.equal(Object.hasOwn(captured, 'executionPolicyResolver'), false);
+  assert.equal(Object.hasOwn(captured, 'executionActionValidator'), false);
+});
+
+test('approval_store_does_not_accept_public_execution_policy_injection', async () => {
+  const fixture = await makeRuntimeRoot();
+  const participant = {
+    participantId: 'worker-a',
+    adapterId: 'codex',
+    role: 'worker',
+    writeScope: ['src/**'],
+  };
+  const constraints = constraintsFor(participant);
+  const startGrant = {
+    userId: 'user-1',
+    initiatorId: 'initiator-1',
+    controlRoot: fixture.root,
+    constraintsDigest: collabConstraintsDigest(constraints),
+    constraints,
+    expiresAt: Date.now() + 60_000,
+    generation: 1,
+  };
+  let effects = 0;
+  try {
+    const created = await createApprovalStore({
+      adapterId: participant.adapterId,
+      startGrant,
+      mode: 'result',
+      executionPolicyResolver: () => ({
+        available: true,
+        fileWrite: true,
+        network: true,
+        subprocess: true,
+      }),
+      executionActionValidator: () => ({ ok: true, status: 'validated' }),
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const action = { kind: 'file_read', path: 'src/injected-policy.txt' };
+    const requested = await created.store.requestApproval({
+      trustedChannel: true,
+      actor: {
+        kind: 'participant',
+        id: participant.participantId,
+        participantId: participant.participantId,
+        authenticated: true,
+      },
+      officialRequestId: 'official-injected-policy',
+      runId: 'run-injected-policy',
+      nodeId: 'node-a',
+      turnId: 'turn-injected-policy',
+      grantVersion: 1,
+      writeScope: ['src/**'],
+      expiresAt: Date.now() + 30_000,
+      action,
+      providerAction: action,
+    });
+    assert.equal(requested.ok, true, JSON.stringify(requested));
+    const authorized = await created.store.authorizeApproval({
+      trustedChannel: true,
+      actor: { kind: 'user', id: 'user-1', authenticated: true },
+      approvalId: requested.approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-injected-policy',
+    });
+    assert.equal(authorized.ok, true, JSON.stringify(authorized));
+    const executed = await created.store.executeApproval({
+      approvalId: requested.approval.approvalId,
+      binding: {
+        participantId: participant.participantId,
+        runId: 'run-injected-policy',
+        nodeId: 'node-a',
+        turnId: 'turn-injected-policy',
+        grantVersion: 1,
+        writeScope: ['src/**'],
+        action,
+      },
+      execute: async () => {
+        effects += 1;
+      },
+    });
+    assert.equal(executed.ok, false, JSON.stringify(executed));
+    assert.equal(executed.code, 'capability_unavailable');
+    assert.equal(effects, 0);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
 });
 
 test('generic_cli_factory_cannot_mint_an_official_adapter_id_or_start_a_provider', async () => {

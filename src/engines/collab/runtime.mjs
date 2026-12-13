@@ -507,19 +507,12 @@ const nextPermissionRequestsFromEvidence = (receipt, expected) => {
 };
 
 export class CollabRuntime {
-  #adapterAuthorityResolver;
-  #executionActionValidator;
-  #executionPolicyResolver;
-
   constructor({
     controlRoot = null,
     worktreeManager = null,
     startGrants = new Map(),
     approvalStoreFactory = createApprovalStore,
     now = () => Date.now(),
-    executionPolicyResolver = executionPolicyForProfile,
-    executionActionValidator = validateExecutionAction,
-    adapterAuthorityResolver = registeredCollabAdapterAuthority,
   } = {}) {
     this.controlRoot = controlRoot;
     this.worktreeManager = worktreeManager;
@@ -541,9 +534,6 @@ export class CollabRuntime {
     this.factoryFenceIdentities = new WeakMap();
     this.trustedStates = new Map();
     this.now = now;
-    this.#executionPolicyResolver = executionPolicyResolver;
-    this.#executionActionValidator = executionActionValidator;
-    this.#adapterAuthorityResolver = adapterAuthorityResolver;
   }
 
   captureTrustedState(state) {
@@ -581,7 +571,7 @@ export class CollabRuntime {
 
   #adapterAuthority(adapter) {
     const authority = expectedAdapterAuthority(
-      this.#adapterAuthorityResolver(adapter),
+      registeredCollabAdapterAuthority(adapter),
     );
     const adapterId = adapterOwnDataValue(adapter, 'adapterId');
     return authority
@@ -627,8 +617,6 @@ export class CollabRuntime {
       mode: run.mode,
       task: run.task ?? undefined,
       now: this.now,
-      executionPolicyResolver: this.#executionPolicyResolver,
-      executionActionValidator: this.#executionActionValidator,
     });
     if (!created?.ok || !created.store) {
       return normalizedFailure(created, 'createApprovalStore', 'permission_binding_unavailable');
@@ -1066,12 +1054,122 @@ export class CollabRuntime {
       journalParticipantId: context.journalParticipantId || null,
     });
     if (!resolvedIdentity.ok) return resolvedIdentity;
+    const authority = expectedAdapterAuthority(this.#adapterAuthority(adapter));
+    const expectedAuthority = expectedAdapterAuthority(
+      context.expectedAdapterAuthority,
+    );
+    if (
+      !authority
+      || !authority.operations.includes('resumeSession')
+      || (expectedAuthority && !authorityMatches(authority, expectedAuthority))
+      || (
+        context.expectedAdapter !== undefined
+        && context.expectedAdapter !== adapter
+      )
+    ) {
+      return sessionRecoveryRequired(
+        'the cleanup session requires the exact registered adapter authority',
+        {
+          causeCode: 'cleanup_adapter_authority_mismatch',
+          adapterId: adapter?.adapterId || cleanupRef.adapterId || null,
+        },
+      );
+    }
+    const contextIdentityMismatch = [
+      ['runId', context.runId, cleanupRef.runId],
+      ['participantId', context.participantId, cleanupRef.participantId],
+      ['nodeId', context.nodeId, cleanupRef.nodeId],
+      ['turnId', context.turnId, cleanupRef.turnId],
+      ['controlRoot', context.controlRoot, cleanupRef.controlRoot],
+      ['fence', context.fence, cleanupRef.fence],
+    ].find(([, actual, expected]) => (
+      nonEmptyString(actual)
+      && nonEmptyString(expected)
+      && actual !== expected
+    ));
+    if (contextIdentityMismatch) {
+      return sessionRecoveryRequired(
+        `the cleanup context ${contextIdentityMismatch[0]} does not match the persisted session`,
+        {
+          causeCode: 'cleanup_context_identity_mismatch',
+          field: contextIdentityMismatch[0],
+          expected: contextIdentityMismatch[2],
+          actual: contextIdentityMismatch[1],
+        },
+      );
+    }
     const resumeSession = adapterOwnOperation(adapter, 'resumeSession');
     if (!resumeSession) {
       return sessionRecoveryRequired(
         'the persisted cleanup session adapter cannot resume provider state',
         { adapterId: adapter?.adapterId || cleanupRef.adapterId || null },
       );
+    }
+    let liveExecutionFence = null;
+    let sessionExecutionFence = null;
+    if (context.executionFence != null) {
+      const candidate = context.executionFence;
+      const candidateIsLive = (
+        isTrustedCollabExecutionFence(candidate)
+        || this.factoryFenceIdentities.has(candidate)
+        || typeof candidate.wrapInvocation === 'function'
+      );
+      if (candidateIsLive) {
+        if (context.expectedAdapter !== adapter) {
+          return sessionRecoveryRequired(
+            'live cleanup resume requires the exact adapter object',
+            { causeCode: 'cleanup_adapter_identity_mismatch' },
+          );
+        }
+        const liveBinding = this.liveSessionFenceBindings.get(
+          this.liveSessionKey(context.runId, context.participantId),
+        );
+        if (
+          liveBinding
+          && (
+            liveBinding.executionFence !== candidate
+            || !authorityMatches(liveBinding.authority, authority)
+          )
+        ) {
+          return sessionRecoveryRequired(
+            'live cleanup resume does not match the existing live fence binding',
+            {
+              causeCode: 'cleanup_fence_binding_mismatch',
+            },
+          );
+        }
+        const factoryIdentity = this.factoryFenceIdentities.get(candidate);
+        if (
+          !factoryIdentity
+          && !isTrustedCollabExecutionFence(candidate)
+        ) {
+          return sessionRecoveryRequired(
+            'live cleanup resume requires a factory-issued execution fence',
+            { causeCode: 'cleanup_fence_identity_missing' },
+          );
+        }
+        const fenceCheck = await validateCollabExecutionFenceHandle(candidate, {
+          workspaceRoot: context.cwd || candidate.workspaceRoot,
+          writeScope: context.writeScope,
+          userId: context.userId,
+          grantVersion: context.grantVersion,
+          factoryVerified: factoryIdentity !== undefined,
+          trustedIdentity: factoryIdentity,
+        });
+        if (!fenceCheck.ok) {
+          return sessionRecoveryRequired(
+            'live cleanup resume requires the exact factory execution fence',
+            {
+              causeCode: 'cleanup_fence_identity_mismatch',
+              fence: normalizedFailure(fenceCheck, 'resumeSession'),
+            },
+          );
+        }
+        liveExecutionFence = candidate;
+        sessionExecutionFence = candidate;
+      } else {
+        sessionExecutionFence = sanitize(candidate);
+      }
     }
     const session = {
       runId: cleanupRef.runId || context.runId || null,
@@ -1102,16 +1200,16 @@ export class CollabRuntime {
       executionFenceBinding: cleanupResumeRecord(
         cleanupRef.executionFenceBinding || context.executionFenceBinding,
         CLEANUP_EXECUTION_FENCE_BINDING_FIELDS,
-      ) || (context.executionFence ? {
-        digest: collabConstraintsDigest(context.executionFence),
+      ) || (sessionExecutionFence ? {
+        digest: collabConstraintsDigest(sessionExecutionFence),
         writeScopeDigest: collabConstraintsDigest(
-          context.executionFence.writeScope || [],
+          sessionExecutionFence.writeScope || [],
         ),
-        backend: context.executionFence.backend || null,
-        workspaceRoot: context.executionFence.workspaceRoot || null,
-        userId: context.executionFence.userId ?? context.userId ?? null,
+        backend: sessionExecutionFence.backend || null,
+        workspaceRoot: sessionExecutionFence.workspaceRoot || null,
+        userId: sessionExecutionFence.userId ?? context.userId ?? null,
         grantVersion:
-          context.executionFence.grantVersion
+          sessionExecutionFence.grantVersion
           ?? context.grantVersion
           ?? null,
       } : null),
@@ -1120,7 +1218,7 @@ export class CollabRuntime {
         : [...(cleanupRef.writeScope || [])],
       userId: context.userId ?? cleanupRef.userId ?? null,
       grantVersion: context.grantVersion ?? cleanupRef.grantVersion ?? null,
-      executionFence: context.executionFence || null,
+      executionFence: sessionExecutionFence,
       closed: false,
     };
     const identityRef = resolvedIdentity.ref;
@@ -1149,7 +1247,7 @@ export class CollabRuntime {
         writeScope: context.writeScope,
         userId: context.userId,
         grantVersion: context.grantVersion,
-        executionFence: context.executionFence,
+        executionFence: sessionExecutionFence,
         executionFenceObservation: context.executionFenceObservation,
       });
       const resumeCurrent = this.#cleanupResumeIsCurrent(
@@ -1225,6 +1323,48 @@ export class CollabRuntime {
           },
         );
       }
+      if (liveExecutionFence) {
+        const observedExecutionFence = (
+          liveSession.runtimeExecutionFence
+          ?? liveSession.executionFence
+        );
+        if (observedExecutionFence !== liveExecutionFence) {
+          if (resumeGeneration && resumeCurrent) {
+            this.invalidateCleanupResume(
+              context.runId,
+              context.participantId,
+              resumeGeneration,
+            );
+          }
+          return sessionRecoveryRequired(
+            'the rehydrated cleanup session does not preserve the live execution fence',
+            {
+              causeCode: 'cleanup_fence_identity_mismatch',
+              ...(!resumeCurrent ? { resumeGeneration, late: true } : {}),
+            },
+          );
+        }
+      } else if (
+        liveSession.executionFence
+        && sessionExecutionFence
+        && collabConstraintsDigest(liveSession.executionFence)
+          !== collabConstraintsDigest(sessionExecutionFence)
+      ) {
+        if (resumeGeneration && resumeCurrent) {
+          this.invalidateCleanupResume(
+            context.runId,
+            context.participantId,
+            resumeGeneration,
+          );
+        }
+        return sessionRecoveryRequired(
+          'the rehydrated cleanup session changed its serialized execution fence binding',
+          {
+            causeCode: 'cleanup_fence_binding_mismatch',
+            ...(!resumeCurrent ? { resumeGeneration, late: true } : {}),
+          },
+        );
+      }
       if (!resumeCurrent) {
         const close = await this.closeSession(adapter, liveSession, {
           runId: context.runId,
@@ -1262,9 +1402,11 @@ export class CollabRuntime {
         context.runId,
         context.participantId,
         liveSession,
-        null,
+        liveExecutionFence
+          ? context
+          : { ...context, executionFence: null },
         adapter,
-        context.expectedAdapterAuthority,
+        expectedAuthority || authority,
       );
       return success('resumed', {
         session: liveSession,
@@ -1442,9 +1584,76 @@ export class CollabRuntime {
     participantId = session?.participantId || null,
     timeoutMs = null,
   } = {}) {
+    const key = runId && participantId
+      ? this.liveSessionKey(runId, participantId)
+      : null;
+    const liveEntries = [...this.liveSessions.entries()]
+      .filter(([, value]) => value === session);
+    const sessionAuthority = this.liveSessionAuthorities.get(session);
+    const executionFence = session?.runtimeExecutionFence
+      ?? session?.executionFence
+      ?? null;
+    const liveFence = executionFence && (
+      isTrustedCollabExecutionFence(executionFence)
+      || this.factoryFenceIdentities.has(executionFence)
+      || typeof executionFence.wrapInvocation === 'function'
+    );
+    const custody = Boolean(sessionAuthority || liveFence);
+    const closeSession = adapterOwnOperation(adapter, 'closeSession');
+    if (custody) {
+      const authority = expectedAdapterAuthority(this.#adapterAuthority(adapter));
+      const exactLiveBinding = (
+        liveEntries.length === 1
+        && liveEntries[0][0] === key
+        && sessionAuthority
+        && sessionAuthority.runId === runId
+        && sessionAuthority.participantId === participantId
+        && sessionAuthority.adapter === adapter
+        && authorityMatches(sessionAuthority.authority, authority)
+        && authorityMatches(sessionAuthority.expectedAuthority, authority)
+        && closeSession
+        && authority?.operations.includes('closeSession')
+      );
+      const factoryIdentity = liveFence
+        ? this.factoryFenceIdentities.get(executionFence)
+        : null;
+      const exactRecoveryFence = (
+        !sessionAuthority
+        && liveEntries.length === 0
+        && !this.liveSessions.has(key)
+        && liveFence
+        && closeSession
+        && authority?.operations.includes('closeSession')
+        && (
+          factoryIdentity !== undefined
+          || isTrustedCollabExecutionFence(executionFence)
+        )
+      );
+      if (!exactLiveBinding && !exactRecoveryFence) {
+        return failure(
+          'invalid_request',
+          'session_fence_mismatch',
+          'closeSession requires the exact live session and adapter authority',
+          { requirement: 'executionFence' },
+        );
+      }
+      if (liveFence) {
+        const fenceCheck = await validateCollabExecutionFenceHandle(
+          executionFence,
+          {
+            workspaceRoot: session.cwd || executionFence.workspaceRoot,
+            writeScope: session.writeScope || executionFence.writeScope,
+            userId: session.userId,
+            grantVersion: session.grantVersion,
+            factoryVerified: factoryIdentity !== undefined,
+            trustedIdentity: factoryIdentity,
+          },
+        );
+        if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'closeSession');
+      }
+    }
     let receipt;
     try {
-      const closeSession = adapterOwnOperation(adapter, 'closeSession');
       if (closeSession) {
         const closed = await withTimeout(closeSession.call(adapter, session), timeoutMs, {
           code: 'session_close_timeout',
@@ -2568,7 +2777,7 @@ export class CollabRuntime {
         'effective node scope or workspace handle changed after approval',
       );
     }
-    const currentPolicy = this.#executionPolicyResolver(pendingApproval.adapterId);
+    const currentPolicy = executionPolicyForProfile(pendingApproval.adapterId);
     if (collabConstraintsDigest(currentPolicy) !== current.policyDigest) {
       return failure(
         'paused',
@@ -2595,7 +2804,7 @@ export class CollabRuntime {
           'approved write path is outside the effective participant, node, and fence scope',
         );
       }
-      const policyCheck = this.#executionActionValidator(
+      const policyCheck = validateExecutionAction(
         pendingApproval.adapterId,
         current.action,
       );

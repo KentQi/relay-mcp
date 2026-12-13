@@ -16,7 +16,6 @@ import {
   createStartBarrier,
   createSyntheticAdapter,
   deferred,
-  schedulerFixtureAdapterAuthority,
 } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
 import {
   createCodexAdapter,
@@ -27,10 +26,7 @@ import {
 import {
   createCollabExecutionFence,
 } from '../src/engines/collab/execution-fence.mjs';
-import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
-import {
-  registeredCollabAdapterAuthority,
-} from '../src/engines/collab/adapter-authority.mjs';
+import { FixtureSchedulerRuntime } from './fixtures/collab/fixture-scheduler-runtime.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const STORE_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs');
@@ -43,14 +39,10 @@ const load = async (specifier) => {
     constructor(options = {}) {
       super({
         ...options,
-        runtime: options.runtime || new CollabRuntime({
+        runtime: options.runtime || new FixtureSchedulerRuntime({
           controlRoot: options.store?.controlRoot || null,
           worktreeManager: options.worktreeManager || null,
           now: options.now || (() => Date.now()),
-          adapterAuthorityResolver: (adapter) => (
-            registeredCollabAdapterAuthority(adapter)
-            || schedulerFixtureAdapterAuthority(adapter)
-          ),
         }),
       });
     }
