@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
+import { isTrustedCollabExecutionFence } from '../execution-fence.mjs';
 
 const DEFAULT_MAX_LINE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -30,13 +31,65 @@ const delay = (milliseconds) =>
 const asError = (value) =>
   value instanceof Error ? value : new Error(typeof value === 'string' ? value : 'JSONL RPC failure');
 
-export const spawnJsonlRpc = (options = {}) => {
-  const command = typeof options.command === 'string' ? options.command.trim() : '';
-  if (!command) throw new TypeError('spawnJsonlRpc requires command');
-  const args = options.args === undefined ? [] : options.args;
-  if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) {
-    throw new TypeError('spawnJsonlRpc args must be an array of strings');
+const trustedLaunch = ({ executionFence, command, args, cwd }) => {
+  if (
+    !isTrustedCollabExecutionFence(executionFence)
+    || typeof executionFence.wrapInvocation !== 'function'
+  ) {
+    throw new TypeError('spawnJsonlRpc requires a trusted execution fence');
   }
+  const invocation = executionFence.wrapInvocation({
+    binary: command,
+    args: [...args],
+    cwd,
+  });
+  if (
+    !invocation
+    || typeof invocation.binary !== 'string'
+    || invocation.binary.trim() === ''
+    || !Array.isArray(invocation.args)
+    || invocation.args.some((arg) => typeof arg !== 'string')
+  ) {
+    throw new TypeError('trusted execution fence returned an invalid launch invocation');
+  }
+  return {
+    command: invocation.binary.trim(),
+    args: [...invocation.args],
+    env: {
+      ...(executionFence.env || {}),
+    },
+    evidence: Object.freeze({
+      backend: executionFence.backend,
+      workspaceRoot: executionFence.workspaceRoot,
+      writeScope: [...(executionFence.writeScope || [])],
+    }),
+  };
+};
+
+// Protocol handling is transport-agnostic. Only spawnJsonlRpc may create a
+// production child, and it must do so through a branded execution fence.
+export const createJsonlRpc = (options = {}) => {
+  const child = options.child;
+  if (
+    !child
+    || !child.stdin
+    || !child.stdout
+    || !child.stderr
+    || typeof child.kill !== 'function'
+    || typeof child.on !== 'function'
+  ) {
+    throw new TypeError('createJsonlRpc requires a child process with stdio streams');
+  }
+  const command = typeof options.command === 'string'
+    ? options.command.trim()
+    : String(child.spawnfile || '');
+  const args = options.args === undefined
+    ? [...(child.spawnargs || [])].slice(1)
+    : options.args;
+  if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) {
+    throw new TypeError('createJsonlRpc args must be an array of strings');
+  }
+  const launch = options.launch ?? null;
 
   const maxLineBytes = boundedInteger(
     options.maxLineBytes,
@@ -64,14 +117,6 @@ export const spawnJsonlRpc = (options = {}) => {
     DEFAULT_MAX_PENDING_NOTIFICATIONS,
     1,
   );
-
-  const child = spawn(command, args, {
-    cwd: options.cwd,
-    env: options.env,
-    shell: false,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    detached: process.platform !== 'win32',
-  });
 
   const pending = new Map();
   const signals = [];
@@ -151,6 +196,7 @@ export const spawnJsonlRpc = (options = {}) => {
             message: protocolError.message,
           }
         : null,
+      launch,
     };
     rejectPending('process_exited', `JSONL RPC process exited${exitCode === null ? '' : ` with code ${exitCode}`}`);
     resolveExit(exitEvidence);
@@ -466,6 +512,39 @@ export const spawnJsonlRpc = (options = {}) => {
             message: protocolError.message,
           }
         : null,
+      launch,
     },
+  });
+};
+
+export const spawnJsonlRpc = (options = {}) => {
+  const command = typeof options.command === 'string' ? options.command.trim() : '';
+  if (!command) throw new TypeError('spawnJsonlRpc requires command');
+  const args = options.args === undefined ? [] : options.args;
+  if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) {
+    throw new TypeError('spawnJsonlRpc args must be an array of strings');
+  }
+  const launch = trustedLaunch({
+    executionFence: options.executionFence,
+    command,
+    args,
+    cwd: options.cwd,
+  });
+  const child = spawn(launch.command, launch.args, {
+    cwd: options.cwd,
+    env: {
+      ...(options.env || {}),
+      ...(launch.env || {}),
+    },
+    shell: false,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
+  });
+  return createJsonlRpc({
+    ...options,
+    child,
+    command: launch.command,
+    args: launch.args,
+    launch: launch.evidence,
   });
 };

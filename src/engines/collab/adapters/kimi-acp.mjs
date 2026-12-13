@@ -14,6 +14,10 @@ import {
   ADAPTER_OPERATIONS,
   collabConstraintsDigest,
 } from '../contract.mjs';
+import {
+  isTrustedCollabExecutionFence,
+  validateCollabExecutionFenceHandle,
+} from '../execution-fence.mjs';
 import { createKimiAcpStdioTransport } from './kimi-acp-stdio.mjs';
 import {
   collabAdapterCapability,
@@ -288,6 +292,9 @@ const receiptFromOutcome = (outcome, session, turn) => {
  */
 export const createKimiAcpAdapter = (options = {}) => {
   const profile = options.profile || {};
+  const injectedTransportFactory = typeof options.transportFactory === 'function'
+    ? options.transportFactory
+    : null;
   const binary = resolveAdapterBinary({
     binary: options.binary,
     envKey: 'RELAY_KIMI_BIN',
@@ -358,6 +365,7 @@ export const createKimiAcpAdapter = (options = {}) => {
   let initializePromise = null;
   let initializeResult = null;
   let verifiedWorkspaceRoot = options.workspaceRoot || profile.workspaceRoot || null;
+  let activeExecutionFence = options.executionFence || null;
   let protocolFailure = null;
   const sessions = new Map();
   const turns = new Map();
@@ -531,13 +539,21 @@ export const createKimiAcpAdapter = (options = {}) => {
   const createTransport = async ({
     cwd = verifiedWorkspaceRoot || options.workspaceRoot,
     purpose = 'session',
+    executionFence = activeExecutionFence,
   } = {}) => {
-    const transportFactory = options.transportFactory || ((handlers) =>
+    if (!injectedTransportFactory && !executionFence) {
+      throw capabilityError(
+        'execution_fence_required',
+        'a trusted execution fence is required before provider launch',
+      );
+    }
+    const transportFactory = injectedTransportFactory || ((handlers) =>
       createKimiAcpStdioTransport({
         ...handlers,
         binary,
         cwd,
         env: options.env,
+        executionFence,
         maxLineBytes: options.maxLineBytes,
         maxStderrBytes: options.maxStderrBytes,
         requestTimeoutMs: controlTimeoutMs,
@@ -663,11 +679,43 @@ export const createKimiAcpAdapter = (options = {}) => {
   };
 
   const validateExecutionFence = async (context, cwd) => {
-    if (options.requireExecutionFence === false) return null;
-    const candidate = context.executionFence;
+    const candidate =
+      context.executionFence
+      || activeExecutionFence
+      || null;
+    if (!candidate && injectedTransportFactory) return null;
+    if (!candidate) {
+      return failure(
+        'capability_unavailable',
+        'execution_fence_required',
+        'a trusted execution fence is required before provider launch',
+      );
+    }
+    if (!injectedTransportFactory) {
+      if (!isTrustedCollabExecutionFence(candidate)) {
+        return failure(
+          'capability_unavailable',
+          'execution_fence_required',
+          'a trusted execution fence is required before provider launch',
+        );
+      }
+      const checked = await validateCollabExecutionFenceHandle(candidate, {
+        workspaceRoot: cwd,
+        writeScope: context.writeScope || candidate.writeScope,
+        userId: context.userId,
+        grantVersion: context.grantVersion,
+      });
+      if (!checked.ok) {
+        return failure(
+          checked.status || 'capability_unavailable',
+          checked.code || 'execution_fence_required',
+          checked.message || 'execution fence validation failed',
+        );
+      }
+      return null;
+    }
     if (
-      !candidate
-      || candidate.verified !== true
+      candidate.verified !== true
       || typeof candidate.workspaceRoot !== 'string'
       || !Array.isArray(candidate.writeScope)
     ) {
@@ -1250,6 +1298,14 @@ export const createKimiAcpAdapter = (options = {}) => {
     getCapabilityError: () => clone(capabilityErrorValue),
 
     async probe(input = {}) {
+      const probeFence = input.executionFence || activeExecutionFence || null;
+      const fenceError = await validateExecutionFence({
+        executionFence: probeFence,
+        writeScope: probeFence?.writeScope || [],
+        userId: input.userId,
+        grantVersion: input.grantVersion,
+      }, probeFence?.workspaceRoot || input.workspaceRoot || verifiedWorkspaceRoot);
+      if (fenceError) return fenceError;
       let probeTransport = null;
       let probeWorkspace = null;
       let outcome;
@@ -1260,6 +1316,7 @@ export const createKimiAcpAdapter = (options = {}) => {
         probeTransport = await createTransport({
           cwd: probeWorkspace,
           purpose: 'probe',
+          executionFence: probeFence,
         });
         const response = await initializeTransport(probeTransport);
         if (input.runVerification === true) {
@@ -1425,6 +1482,10 @@ export const createKimiAcpAdapter = (options = {}) => {
       }
       const fenceError = await validateExecutionFence(context, cwd);
       if (fenceError) return fenceError;
+      activeExecutionFence =
+        context.executionFence
+        || activeExecutionFence
+        || null;
       try {
         await ensureInitialized();
         const rpc = await ensureTransport();
@@ -1525,6 +1586,23 @@ export const createKimiAcpAdapter = (options = {}) => {
           { session },
         );
       }
+      const launchFence =
+        activeExecutionFence
+        || session.executionFence
+        || null;
+      const fenceError = await validateExecutionFence({
+        executionFence: launchFence,
+        writeScope: session.writeScope || [],
+        userId: session.userId,
+        grantVersion: session.grantVersion,
+      }, session.cwd);
+      if (fenceError) {
+        return {
+          ...fenceError,
+          session,
+        };
+      }
+      if (launchFence) activeExecutionFence = launchFence;
       const isolationError = await requireToolIsolation('resumeSession', {
         officialSessionId: session.officialSessionId,
         cwd: session.cwd,

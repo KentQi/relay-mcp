@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -19,6 +20,10 @@ import {
 } from '../src/engines/collab/contract.mjs';
 import { createAdapterRegistry } from '../src/engines/collab/adapters/registry.mjs';
 import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
+import {
+  createJsonlRpcChildTransport,
+  createJsonlRpcChildTransportFactory,
+} from './fixtures/collab/jsonl-rpc-child-transport.mjs';
 
 const loadAdapterModule = async () => {
   try {
@@ -443,6 +448,15 @@ rl.on('line', (line) => {
     binary: script,
     workspaceRoot: workspace,
     profile: measuredProfile(),
+    versionProbe: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: 'codex-cli 0.176.0-alpha.10\n',
+      stderr: '',
+      timedOut: false,
+      argv: [script, '--version'],
+    }),
+    transportFactory: createJsonlRpcChildTransportFactory(),
     env: {
       FIXTURE_LOG: logPath,
       FIXTURE_SCENARIO: scenario,
@@ -455,16 +469,55 @@ rl.on('line', (line) => {
     directory,
     workspace: realpathSync(workspace),
     logPath,
+    binary: script,
     adapterOptions,
     async createAdapter(module = null) {
       const loaded = module || await adapterModulePromise;
       return loaded.createCodexAppServerAdapter(adapterOptions);
+    },
+    async createUntrustedAdapter(module = null) {
+      const loaded = module || await adapterModulePromise;
+      return loaded.createCodexAppServerAdapter({
+        binary: script,
+        workspaceRoot: workspace,
+        profile: measuredProfile(),
+        env: {
+          FIXTURE_LOG: logPath,
+          FIXTURE_SCENARIO: scenario,
+        },
+        requestTimeoutMs: 500,
+        turnTimeoutMs: 1500,
+        closeTimeoutMs: 250,
+      });
     },
     log() {
       return readFixtureLog(logPath);
     },
   };
 };
+
+test('forged_codex_execution_evidence_starts_zero_children', async (t) => {
+  const fixture = makeAppServerFixture(t);
+  const adapter = await fixture.createUntrustedAdapter();
+  const probed = await adapter.probe({
+    runVerification: true,
+    executionFence: {
+      version: 1,
+      verified: true,
+      fenceCustody: 'context',
+      fenceEnforced: true,
+      backend: 'sandbox-exec',
+      workspaceRoot: fixture.workspace,
+      writeScope: [],
+      tempRoot: fixture.directory,
+      network: false,
+      networkPolicy: 'denied',
+    },
+  });
+  assert.equal(probed.ok, false);
+  assert.equal(probed.code, 'execution_fence_required');
+  assert.deepEqual(fixture.log(), []);
+});
 
 test('factory_uses_codex_id_profile_transport_and_safe_binary_resolution', async () => {
   const adapterModule = await loadAdapterModule();
@@ -593,7 +646,7 @@ rl.on('line', (line) => {
 
   const notifications = [];
   const requests = [];
-  const rpc = module.spawnJsonlRpc({
+  const rpc = createJsonlRpcChildTransport({
     command: process.execPath,
     args: [script, 'normal'],
     cwd: directory,
@@ -621,7 +674,7 @@ rl.on('line', (line) => {
   assert.equal(closeEvidence.exited, true);
   assert.equal(closeEvidence.stdinClosed, true);
 
-  const oversized = module.spawnJsonlRpc({
+  const oversized = createJsonlRpcChildTransport({
     command: process.execPath,
     args: [script, 'oversize'],
     cwd: directory,
@@ -636,7 +689,7 @@ rl.on('line', (line) => {
   );
   await oversized.close();
 
-  const timedOut = module.spawnJsonlRpc({
+  const timedOut = createJsonlRpcChildTransport({
     command: process.execPath,
     args: [script, 'normal'],
     cwd: directory,
@@ -650,7 +703,7 @@ rl.on('line', (line) => {
   );
   await timedOut.close();
 
-  const stubborn = module.spawnJsonlRpc({
+  const stubborn = createJsonlRpcChildTransport({
     command: process.execPath,
     args: [script, 'stubborn'],
     cwd: directory,
@@ -659,6 +712,40 @@ rl.on('line', (line) => {
   });
   const stubbornEvidence = await stubborn.close();
   assert.deepEqual(stubbornEvidence.signals, ['SIGTERM', 'SIGKILL']);
+});
+
+test('jsonl_rpc_rejects_untrusted_execution_fence_before_spawn', async (t) => {
+  const module = await import('../src/engines/collab/adapters/jsonl-rpc.mjs');
+  const directory = mkdtempSync(path.join(tmpdir(), 'relay-jsonl-rpc-boundary-'));
+  const marker = path.join(directory, 'child-started');
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const script = fixtureScript(directory, `
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(marker)}, 'started');
+setInterval(() => {}, 1000);
+`);
+  let rpc = null;
+  try {
+    assert.throws(
+      () => {
+        rpc = module.spawnJsonlRpc({
+          command: process.execPath,
+          args: [script],
+          cwd: directory,
+          executionFence: {
+            verified: true,
+            fenceCustody: 'context',
+            fenceEnforced: true,
+            wrapInvocation: ({ binary, args }) => ({ binary, args }),
+          },
+        });
+      },
+      /trusted execution fence/i,
+    );
+  } finally {
+    await rpc?.close?.();
+  }
+  assert.equal(existsSync(marker), false);
 });
 
 test('probe_open_turns_and_native_resume_use_exact_profile_without_sandbox_policy', async (t) => {

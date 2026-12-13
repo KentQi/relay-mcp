@@ -14,7 +14,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
-import { spawnJsonlRpc } from '../src/engines/collab/adapters/jsonl-rpc.mjs';
+import { createKimiAcpStdioTransport } from '../src/engines/collab/adapters/kimi-acp-stdio.mjs';
+import {
+  createJsonlRpcChildTransport,
+  createJsonlRpcChildTransportFactory,
+} from './fixtures/collab/jsonl-rpc-child-transport.mjs';
 
 // Ordering and backpressure are properties, not latency budgets. Fixture process
 // startup on a loaded runner can exceed one second, so the race below only has to
@@ -44,6 +48,27 @@ const fixtureToolIsolation = {
     evidenceRef: `fixture://kimi-acp-stdio/tool-isolation/${operation}`,
   }),
 };
+
+const fixtureExecutionFence = (cwd) => ({
+  version: 1,
+  verified: true,
+  backend: 'fixture-transport',
+  workspaceRoot: cwd,
+  writeScope: [],
+  userId: 'user-1',
+  grantVersion: 1,
+  network: false,
+  networkPolicy: 'denied',
+});
+
+const createKimiFixtureTransportFactory = (binary) =>
+  createJsonlRpcChildTransportFactory({
+    command: binary,
+    args: ['acp'],
+    env: {
+      PATH: process.env.PATH,
+    },
+  });
 
 const measuredProfile = (overrides = {}) => ({
   status: 'ready',
@@ -173,12 +198,18 @@ const sessionConfig = () => ({
   }],
 });
 
-const readLog = async (filename) =>
-  (await readFile(filename, 'utf8'))
-    .trim()
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .map((line) => JSON.parse(line));
+const readLog = async (filename) => {
+  try {
+    return (await readFile(filename, 'utf8'))
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+};
 
 const waitForLogEntry = async (filename, predicate, timeoutMs = 2_000) => {
   const deadline = Date.now() + timeoutMs;
@@ -205,6 +236,130 @@ readline.createInterface({ input: process.stdin });
   return binary;
 };
 
+test('official_kimi_transports_reject_untrusted_execution_boundary_before_spawn', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-boundary-'));
+  const workspace = await realpath(directory);
+  const marker = path.join(directory, 'child-started');
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(path.join(directory, 'boundary-fixture.mjs'), `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(marker)}, 'started');
+setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+  const binary = path.join(directory, 'boundary-fixture.mjs');
+
+  let transport = null;
+  try {
+    assert.throws(
+      () => {
+        transport = createKimiAcpStdioTransport({
+          binary,
+          cwd: workspace,
+          executionFence: {
+            verified: true,
+            fenceCustody: 'context',
+            fenceEnforced: true,
+            wrapInvocation: ({ binary: command, args }) => ({
+              binary: command,
+              args,
+            }),
+          },
+        });
+      },
+      /trusted execution fence/i,
+    );
+  } finally {
+    await transport?.close?.();
+  }
+  await assert.rejects(access(marker), (error) => error?.code === 'ENOENT');
+});
+
+test('official_kimi_probe_open_and_resume_reject_untrusted_boundary_without_spawn', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-launch-boundary-'));
+  const workspace = await realpath(directory);
+  const probeScratchRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-probe-boundary-'));
+  const logPath = path.join(directory, 'fixture.jsonl');
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => rm(probeScratchRoot, { recursive: true, force: true }));
+  const binary = await writeKimiFixture(directory, logPath, {
+    result: sessionConfig(),
+  });
+  const { createKimiAcpAdapter } = await import(
+    '../src/engines/collab/adapters/kimi-acp.mjs'
+  );
+  const createAdapter = () => createKimiAcpAdapter({
+    binary,
+    profile: measuredProfile(),
+    workspaceRoot: workspace,
+    probeScratchRoot,
+    toolIsolation: fixtureToolIsolation,
+  });
+  const forgedFence = {
+    version: 1,
+    verified: true,
+    fenceCustody: 'context',
+    fenceEnforced: true,
+    backend: 'sandbox-exec',
+    workspaceRoot: workspace,
+    writeScope: [],
+    tempRoot: directory,
+    userId: 'user-1',
+    grantVersion: 1,
+    network: false,
+    networkPolicy: 'denied',
+    wrapInvocation: ({ binary: command, args }) => ({ binary: command, args }),
+  };
+
+  const probed = await createAdapter().probe({
+    runVerification: true,
+    workspaceRoot: workspace,
+  });
+  assert.equal(probed.ok, false);
+  assert.equal(probed.code, 'execution_fence_required');
+  assert.deepEqual(await readLog(logPath), []);
+
+  const opened = await createAdapter().openSession({
+    participantId: 'participant-1',
+    role: 'worker',
+    cwd: workspace,
+    model: 'kimi-k2.5',
+    writeScope: [],
+    executionFence: forgedFence,
+    userId: 'user-1',
+    grantVersion: 1,
+  });
+  assert.equal(opened.ok, false);
+  assert.equal(opened.code, 'execution_fence_required');
+  assert.deepEqual(await readLog(logPath), []);
+
+  const resumed = await createAdapter().resumeSession({
+    adapterId: 'kimi-code',
+    officialSessionId: 'fixture-session',
+    cwd: workspace,
+    participantId: 'participant-1',
+    role: 'worker',
+    model: 'kimi-k2.5',
+    models: ['kimi-k2', 'kimi-k2.5'],
+    writeScope: [],
+    executionFence: forgedFence,
+    userId: 'user-1',
+    grantVersion: 1,
+    status: 'ready',
+    closed: false,
+  }, {
+    cwd: workspace,
+    participantId: 'participant-1',
+    role: 'worker',
+    model: 'kimi-k2.5',
+    writeScope: [],
+    userId: 'user-1',
+    grantVersion: 1,
+  });
+  assert.equal(resumed.ok, false);
+  assert.equal(resumed.code, 'execution_fence_required');
+  assert.deepEqual(await readLog(logPath), []);
+});
+
 test('default_kimi_transport_spawns_acp_and_verifies_provider_session_capability', async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-stdio-'));
   const workspace = await realpath(directory);
@@ -230,6 +385,7 @@ test('default_kimi_transport_spawns_acp_and_verifies_provider_session_capability
     profile: measuredProfile(),
     workspaceRoot: workspace,
     probeScratchRoot,
+    transportFactory: createKimiFixtureTransportFactory(binary),
   });
   const probed = await adapter.probe({
     runVerification: true,
@@ -291,7 +447,7 @@ test('concurrent_probe_does_not_close_a_running_kimi_provider_session', async (t
     profile: measuredProfile(),
     workspaceRoot: workspace,
     probeScratchRoot,
-    requireExecutionFence: false,
+    transportFactory: createKimiFixtureTransportFactory(binary),
     toolIsolation: fixtureToolIsolation,
   });
   const opened = await adapter.openSession({
@@ -300,6 +456,7 @@ test('concurrent_probe_does_not_close_a_running_kimi_provider_session', async (t
     cwd: workspace,
     model: 'kimi-k2.5',
     writeScope: [],
+    executionFence: fixtureExecutionFence(workspace),
   });
   assert.equal(opened.ok, true, opened.message);
 
@@ -351,7 +508,7 @@ test('prompt_deadline_is_independent_from_the_shorter_control_deadline', async (
     probeScratchRoot,
     requestTimeoutMs: 3_000,
     promptTimeoutMs: 6_000,
-    requireExecutionFence: false,
+    transportFactory: createKimiFixtureTransportFactory(binary),
     toolIsolation: fixtureToolIsolation,
   });
   const opened = await adapter.openSession({
@@ -360,6 +517,7 @@ test('prompt_deadline_is_independent_from_the_shorter_control_deadline', async (
     cwd: workspace,
     model: 'kimi-k2.5',
     writeScope: [],
+    executionFence: fixtureExecutionFence(workspace),
   });
   assert.equal(opened.ok, true, opened.message);
   const turn = await adapter.startTurn(opened.session, {
@@ -394,7 +552,7 @@ test('prompt_timeout_is_bounded_and_reports_an_unknown_side_effect', async (t) =
     probeScratchRoot,
     requestTimeoutMs: 3_000,
     promptTimeoutMs: 100,
-    requireExecutionFence: false,
+    transportFactory: createKimiFixtureTransportFactory(binary),
     toolIsolation: fixtureToolIsolation,
   });
   const opened = await adapter.openSession({
@@ -403,6 +561,7 @@ test('prompt_timeout_is_bounded_and_reports_an_unknown_side_effect', async (t) =
     cwd: workspace,
     model: 'kimi-k2.5',
     writeScope: [],
+    executionFence: fixtureExecutionFence(workspace),
   });
   assert.equal(opened.ok, true, opened.message);
   const turn = await adapter.startTurn(opened.session, {
@@ -425,7 +584,7 @@ test('ordered_notifications_are_opt_in_and_bounded', async (t) => {
   const done = new Promise((resolve) => {
     resolveDone = resolve;
   });
-  const transport = spawnJsonlRpc({
+  const transport = createJsonlRpcChildTransport({
     command: binary,
     args: [],
     orderedNotifications: true,
@@ -448,7 +607,7 @@ test('ordered_notifications_are_opt_in_and_bounded', async (t) => {
   const backpressure = new Promise((resolve) => {
     resolveProtocolError = resolve;
   });
-  const blocked = spawnJsonlRpc({
+  const blocked = createJsonlRpcChildTransport({
     command: binary,
     args: [],
     orderedNotifications: true,
@@ -467,7 +626,7 @@ test('ordered_notifications_are_opt_in_and_bounded', async (t) => {
 });
 
 test('request_timeout_races_a_blocked_stdin_write', async () => {
-  const transport = spawnJsonlRpc({
+  const transport = createJsonlRpcChildTransport({
     command: process.execPath,
     args: ['-e', 'process.stdin.pause(); setInterval(() => {}, 1000);'],
     requestTimeoutMs: 100,
@@ -504,6 +663,7 @@ test('kimi_initialize_success_does_not_hide_session_new_provider_failure', async
     profile: measuredProfile(),
     workspaceRoot: workspace,
     probeScratchRoot,
+    transportFactory: createKimiFixtureTransportFactory(binary),
   });
   const probed = await adapter.probe({
     runVerification: true,
