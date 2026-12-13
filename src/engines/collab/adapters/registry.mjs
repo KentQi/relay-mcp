@@ -132,6 +132,7 @@ export const defaultCommandRunner = async ({
   input,
   signal,
   terminationGraceMs = 1000,
+  registerTree = registerProcessTree,
 }) =>
   new Promise((resolve) => {
     const child = spawn(binary, args, {
@@ -156,7 +157,31 @@ export const defaultCommandRunner = async ({
       settled = true;
       if (killTimer) clearTimeout(killTimer);
       Promise.resolve(registration)
-        .then(() => completeProcessTree(registeredTree))
+        .then(async () => {
+          if (!registration) return { state: 'dead', reason: 'not_registered' };
+          if (registrationError) {
+            return {
+              state: 'unconfirmable',
+              reason: 'registration_failed',
+            };
+          }
+          if (
+            registeredTree?.record === null
+            && registeredTree?.recordPath === null
+          ) {
+            return {
+              state: 'dead',
+              reason: 'exit_observed_before_registration',
+            };
+          }
+          if (!registeredTree?.recordPath) {
+            return {
+              state: 'unconfirmable',
+              reason: 'ownership_not_established',
+            };
+          }
+          return completeProcessTree(registeredTree);
+        })
         .catch((error) => ({
           state: 'unconfirmable',
           reason: error?.code || 'process_tree_completion_failed',
@@ -254,7 +279,7 @@ export const defaultCommandRunner = async ({
     const controllerGeneration =
       process.env.RELAY_COLLAB_PROCESS_TREE_CONTROLLER_GENERATION;
     if (ledgerDir && rootIdentity && controllerGeneration && child.pid) {
-      registration = registerProcessTree(child, {
+      registration = registerTree(child, {
         ledgerDir,
         rootIdentity,
         controllerGeneration,
