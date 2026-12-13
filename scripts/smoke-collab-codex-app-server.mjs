@@ -1238,9 +1238,19 @@ test('permission_responses_are_bound_to_the_current_turn_and_official_request', 
   );
 });
 
-test('codex_app_server_terminal_before_authorization_records_no_ack', async (t) => {
-  const fixture = makeAppServerFixture(t, 'precompleted-permission');
-  const adapter = await fixture.createAdapter();
+const assertCodexEarlyTerminal = async (t, duringWrite) => {
+  const fixture = makeAppServerFixture(t, duringWrite ? 'permission' : 'precompleted-permission');
+  const adapter = await fixture.createAdapter(null, duringWrite ? {
+    transportFactory: (options) => ({
+      ...fixture.adapterOptions.transportFactory(options),
+      async respond() {
+        await options.onNotification({
+          method: 'turn/completed',
+          params: { turn: { id: pending.turn.officialTurnId, status: 'completed' } },
+        });
+      },
+    }),
+  } : {});
   const probed = await adapter.probe({ runVerification: true });
   assert.equal(probed.ok, true, probed.message);
   const opened = await adapter.openSession({
@@ -1266,7 +1276,7 @@ test('codex_app_server_terminal_before_authorization_records_no_ack', async (t) 
   );
   assert.equal(pending.status, 'permission_required', JSON.stringify(pending));
   const permission = pending.turn.permissionRequests[0];
-  await waitFor(() => pending.turn.terminal?.status === 'completed');
+  if (!duringWrite) await waitFor(() => pending.turn.terminal?.status === 'completed');
   const approval = {
     approvalId: 'approval-precompleted-permission',
     officialRequestId: permission.data.officialRequestId,
@@ -1290,13 +1300,16 @@ test('codex_app_server_terminal_before_authorization_records_no_ack', async (t) 
     decision: 'allow',
   });
   assert.equal(failed.ok, false, JSON.stringify(failed));
-  assert.equal(failed.code, 'provider_terminal_before_authorization');
+  assert.equal(failed.code, duringWrite ? 'permission_response_unknown' : 'provider_terminal_before_authorization');
   assert.equal(
     failed.turn.events.some((event) => event.type === 'authorization_ack'),
     false,
     'a terminal Codex turn observed before authorization must not produce an ACK',
   );
-});
+};
+
+test('codex_app_server_terminal_before_authorization_records_no_ack', (t) => assertCodexEarlyTerminal(t, false));
+test('codex_app_server_terminal_during_permission_write_records_no_ack', (t) => assertCodexEarlyTerminal(t, true));
 
 test('cancel_interrupts_the_current_official_turn_and_returns_terminal_evidence', async (t) => {
   const fixture = makeAppServerFixture(t, 'cancel');

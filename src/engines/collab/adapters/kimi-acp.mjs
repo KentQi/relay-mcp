@@ -2259,10 +2259,16 @@ export const createKimiAcpAdapter = (options = {}) => {
           },
         );
       }
-      const progress = await waitForTurnProgress(
-        runtime,
-        seenPermissions,
-      );
+      if (runtime.finalized || pending.turn.permissionRequests.length !== seenPermissions) {
+        pending.turn.status = 'effect_unknown';
+        return failure(
+          'effect_unknown',
+          'permission_response_unknown',
+          'Kimi progressed before permission delivery was confirmed',
+          { session: pending.session, turn: pending.turn, sideEffect: 'unknown' },
+        );
+      }
+      const progress = await waitForTurnProgress(runtime, seenPermissions);
       if (progress.type === 'final' && !progress.receipt.ok) {
         return progress.receipt;
       }

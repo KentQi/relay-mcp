@@ -1620,10 +1620,16 @@ test('kimi_acp_disconnect_before_authorization_records_no_ack', async (t) => {
   );
 });
 
-test('kimi_acp_precompleted_provider_records_no_ack', async (t) => {
+const assertKimiEarlyTerminal = async (t, duringWrite) => {
   const adapterModule = await loadAdapterModule();
   const cwd = await tempWorkspace(t);
+  let releaseTerminal;
+  const writing = new Promise((resolve) => { releaseTerminal = resolve; });
   const harness = createTransportHarness({
+    respond: async () => {
+      releaseTerminal();
+      await waitFor(() => opened.session.activeTurn === null);
+    },
     initialize: async () => initializeResponse(),
     'session/new': async () => ({
       sessionId: 'official-kimi-precompleted',
@@ -1648,6 +1654,7 @@ test('kimi_acp_precompleted_provider_records_no_ack', async (t) => {
           ],
         },
       }).catch(() => {});
+      if (duringWrite) await writing;
       await context.dispatchNotification({
         method: 'session/update',
         params: {
@@ -1676,21 +1683,26 @@ test('kimi_acp_precompleted_provider_records_no_ack', async (t) => {
     inputFor('turn-kimi-precompleted'),
   );
   assert.equal(started.status, 'permission_required', JSON.stringify(started));
-  await waitFor(() => opened.session.activeTurn === null);
-  assert.equal(started.turn.status, 'completed');
+  if (!duringWrite) {
+    await waitFor(() => opened.session.activeTurn === null);
+    assert.equal(started.turn.status, 'completed');
+  }
   const request = started.turn.permissionRequests[0];
   const failed = await adapter.respondPermission(
     request,
     permissionDecisionFor(request),
   );
   assert.equal(failed.ok, false, JSON.stringify(failed));
-  assert.equal(failed.code, 'provider_terminal_before_authorization');
+  assert.equal(failed.code, duringWrite ? 'permission_response_unknown' : 'provider_terminal_before_authorization');
   assert.equal(
     failed.turn.events.some((event) => event.type === 'authorization_ack'),
     false,
     'a finalized Kimi prompt must not produce an authorization ACK',
   );
-});
+};
+
+test('kimi_acp_precompleted_provider_records_no_ack', (t) => assertKimiEarlyTerminal(t, false));
+test('kimi_acp_terminal_during_permission_write_records_no_ack', (t) => assertKimiEarlyTerminal(t, true));
 
 test('kimi_acp_permission_response_write_failure_records_no_ack', async (t) => {
   const adapterModule = await loadAdapterModule();

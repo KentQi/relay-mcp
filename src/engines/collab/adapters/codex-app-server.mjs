@@ -2059,6 +2059,9 @@ export const createCodexAppServerAdapter = (options = {}) => {
           located.officialRequestRawId,
           permissionPayload(located, decision),
         );
+        if (authorizationChannelUnavailable()) {
+          throw new Error('Codex turn or transport ended before permission delivery was confirmed');
+        }
         addEvent(turn, 'authorization_ack', {
           officialRequestId,
           approvalId: decision.approvalId,
