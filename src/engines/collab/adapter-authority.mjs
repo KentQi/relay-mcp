@@ -8,12 +8,12 @@ import {
   registeredKimiAcpAdapterAuthority,
 } from './adapters/kimi-acp.mjs';
 import {
-  registeredCliAdapterAuthority,
+  registeredOfficialCliAdapterAuthority,
 } from './adapters/registry.mjs';
 
 export const registeredCollabAdapterAuthority = (adapter) =>
   registeredCodexAppServerAdapterAuthority(adapter)
   || registeredClaudePermissionHostAdapterAuthority(adapter)
   || registeredKimiAcpAdapterAuthority(adapter)
-  || registeredCliAdapterAuthority(adapter)
+  || registeredOfficialCliAdapterAuthority(adapter)
   || null;

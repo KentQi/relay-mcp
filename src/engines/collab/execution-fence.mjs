@@ -372,25 +372,28 @@ export const validateCollabExecutionFenceObservation = async (
       return sessionFenceMismatch('session execution fence temp identity changed');
     }
   }
-  if (expectedObservation) {
-    const observed = normalizedObservation(value);
-    const authoritative = normalizedObservation(expectedObservation);
-    if (
-      !authoritative
-      || authoritative.version !== 1
-      || !Number.isInteger(authoritative.revision)
-      || authoritative.revision < 1
-      || typeof authoritative.tempRoot !== 'string'
-      || !SHA256_RE.test(String(authoritative.bindingDigest || ''))
-      || !observed
-      || observed.version !== authoritative.version
-      || observed.revision !== authoritative.revision
-      || observed.tempRoot !== authoritative.tempRoot
-      || !SHA256_RE.test(String(observed.bindingDigest || ''))
-      || collabConstraintsDigest(observed) !== collabConstraintsDigest(authoritative)
-    ) {
-      return sessionFenceMismatch('session execution fence binding digest changed');
-    }
+  if (!expectedObservation) {
+    return sessionFenceMismatch(
+      'authoritative execution fence observation is required',
+    );
+  }
+  const observed = normalizedObservation(value);
+  const authoritative = normalizedObservation(expectedObservation);
+  if (
+    !authoritative
+    || authoritative.version !== 1
+    || !Number.isInteger(authoritative.revision)
+    || authoritative.revision < 1
+    || typeof authoritative.tempRoot !== 'string'
+    || !SHA256_RE.test(String(authoritative.bindingDigest || ''))
+    || !observed
+    || observed.version !== authoritative.version
+    || observed.revision !== authoritative.revision
+    || observed.tempRoot !== authoritative.tempRoot
+    || !SHA256_RE.test(String(observed.bindingDigest || ''))
+    || collabConstraintsDigest(observed) !== collabConstraintsDigest(authoritative)
+  ) {
+    return sessionFenceMismatch('session execution fence binding digest changed');
   }
   return success('observed', {
     requirement: 'executionFence',

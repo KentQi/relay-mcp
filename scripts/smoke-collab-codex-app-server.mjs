@@ -38,6 +38,11 @@ const loadAdapterModule = async () => {
   }
 };
 
+const expectedCodexAuthority = async (adapter) => (
+  (await loadAdapterModule()).registeredCodexAppServerAdapterAuthority?.(adapter)
+  || null
+);
+
 const measuredProfile = () => ({
   ok: true,
   status: 'ready',
@@ -926,6 +931,7 @@ test('runtime_open_preserves_codex_session_identity_for_turn_and_events', async 
   const adapter = await fixture.createAdapter();
   const probed = await adapter.probe({ runVerification: true });
   assert.equal(probed.ok, true, probed.message);
+  const adapterAuthority = await expectedCodexAuthority(adapter);
 
   const tempRoot = path.join(fixture.directory, 'runtime-fence-tmp');
   mkdirSync(tempRoot);
@@ -1004,6 +1010,7 @@ test('runtime_open_preserves_codex_session_identity_for_turn_and_events', async 
     userId: 'user-1',
     grantVersion: 1,
     executionFence: prepared.executionFence,
+    expectedAdapterAuthority: adapterAuthority,
     sessionId: 'session-codex-runtime-identity',
   });
   assert.equal(opened.ok, true, JSON.stringify(opened));
@@ -1456,6 +1463,7 @@ const assertCodexRuntimeFollowUp = async (t, scenario) => {
   const adapter = await fixture.createAdapter();
   const probed = await adapter.probe({ runVerification: true });
   assert.equal(probed.ok, true, probed.message);
+  const adapterAuthority = await expectedCodexAuthority(adapter);
 
   const runId = 'run-codex-runtime-double-permission';
   const controlRoot = realpathSync(fixture.directory);
@@ -1521,6 +1529,7 @@ const assertCodexRuntimeFollowUp = async (t, scenario) => {
     writeScope: [],
     userId: 'user-1',
     grantVersion: 1,
+    expectedAdapterAuthority: adapterAuthority,
     sessionId: 'session-codex-runtime-double-permission',
   });
   assert.equal(opened.ok, true, JSON.stringify(opened));
@@ -1900,6 +1909,7 @@ test('native_codex_serialized_session_recovers_exact_authorization', async (t) =
   const adapter = await fixture.createAdapter();
   const probed = await adapter.probe({ runVerification: true });
   assert.equal(probed.ok, true, probed.message);
+  const adapterAuthority = await expectedCodexAuthority(adapter);
 
   const runId = 'run-native-codex-serialized-recovery';
   const controlRoot = realpathSync(fixture.directory);
@@ -1959,6 +1969,7 @@ test('native_codex_serialized_session_recovers_exact_authorization', async (t) =
     writeScope: [],
     userId: 'user-1',
     grantVersion: 1,
+    expectedAdapterAuthority: adapterAuthority,
     sessionId: 'session-codex-serialized-recovery',
   });
   assert.equal(opened.ok, true, JSON.stringify(opened));

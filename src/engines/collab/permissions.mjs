@@ -767,6 +767,8 @@ export const createApprovalStore = async ({
   mode,
   task,
   now = () => Date.now(),
+  executionPolicyResolver = executionPolicyForProfile,
+  executionActionValidator = validateExecutionAction,
 } = {}) => {
   if (!nonEmptyString(adapterId)) {
     return failure('invalid_request', 'invalid_request', 'adapterId is required');
@@ -928,7 +930,7 @@ export const createApprovalStore = async ({
       ? null
       : structuredClone(request.workspaceHandle);
     const workspaceDigest = collabConstraintsDigest(workspaceHandle);
-    const policy = executionPolicyForProfile(adapterId);
+    const policy = executionPolicyResolver(adapterId);
     const policyDigest = collabConstraintsDigest(policy);
     const sessionKey = nonEmptyString(request.sessionKey)
       ? request.sessionKey
@@ -1209,7 +1211,10 @@ export const createApprovalStore = async ({
     ) {
       return failure('paused', 'action_changed', 'provider action changed after approval');
     }
-    const policyCheck = validateExecutionAction(adapterId, normalizedBinding.action);
+    const policyCheck = executionActionValidator(
+      adapterId,
+      normalizedBinding.action,
+    );
     if (!policyCheck.ok) return policyCheck;
     if (normalizedBinding.action.kind === 'file_write') {
       return executeFencedFileWrite({

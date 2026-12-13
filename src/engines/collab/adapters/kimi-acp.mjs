@@ -556,11 +556,16 @@ export const createKimiAcpAdapter = (options = {}) => {
     identityDigest: fenceCheck.identity
       ? collabConstraintsDigest(fenceCheck.identity)
       : null,
+    expectedObservation: fenceCheck.expectedObservation || null,
+    observationDigest: fenceCheck.expectedObservation
+      ? collabConstraintsDigest(fenceCheck.expectedObservation)
+      : null,
   });
 
   const sameFenceBinding = (left, right) => (
     left?.fence === right?.fence
     && left?.identityDigest === right?.identityDigest
+    && left?.observationDigest === right?.observationDigest
   );
 
   const fenceBindingMismatch = () => capabilityError(
@@ -843,6 +848,9 @@ export const createKimiAcpAdapter = (options = {}) => {
       return success('verified', {
         fence: candidate,
         identity: checked.filesystemIdentity,
+      expectedObservation: context.executionFenceObservation
+        ? structuredClone(context.executionFenceObservation)
+        : null,
       });
     }
     if (
@@ -902,6 +910,9 @@ export const createKimiAcpAdapter = (options = {}) => {
         kind: 'injected',
         workspaceRoot: cwd,
       }),
+      expectedObservation: context.executionFenceObservation
+        ? structuredClone(context.executionFenceObservation)
+        : null,
     });
   };
 
@@ -1795,6 +1806,7 @@ export const createKimiAcpAdapter = (options = {}) => {
             writeScope: session.writeScope,
             userId: session.userId,
             grantVersion: session.grantVersion,
+            expectedObservation: transportFenceBinding.expectedObservation,
           },
         );
         if (observation.ok) launchFence = transportFenceBinding.fence;
@@ -1996,6 +2008,10 @@ export const createKimiAcpAdapter = (options = {}) => {
         writeScope: session.writeScope,
         userId: session.userId,
         grantVersion: session.grantVersion,
+        executionFenceObservation:
+          session.executionFence === transportFenceBinding?.fence
+            ? transportFenceBinding.expectedObservation
+            : null,
       }, session.cwd);
       if (!fenceCheck.ok) {
         return {
@@ -2522,10 +2538,19 @@ export const createKimiAcpAdapter = (options = {}) => {
   const authority = Object.freeze({
     kind: 'kimi-acp',
     adapterId: adapter.adapterId,
+    operations: Object.freeze([...(capability?.operations || [])]),
   });
-  adapter.createRestrictedFacade = (capability) => {
-    const facade = createAdapterCapabilityFacade(adapter, capability);
-    REGISTERED_KIMI_ADAPTERS.set(facade, authority);
+  adapter.createRestrictedFacade = (allowedOperations) => {
+    const facade = createAdapterCapabilityFacade(
+      adapter,
+      capability,
+      allowedOperations,
+    );
+    REGISTERED_KIMI_ADAPTERS.set(facade, Object.freeze({
+      kind: authority.kind,
+      adapterId: authority.adapterId,
+      operations: Object.freeze([...new Set(allowedOperations)]),
+    }));
     return facade;
   };
   const frozen = Object.freeze(adapter);

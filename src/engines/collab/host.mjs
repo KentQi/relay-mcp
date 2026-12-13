@@ -28,8 +28,12 @@ import {
 } from './adapters/kimi-acp.mjs';
 import { minimalAdapterEnvironment } from './adapters/registry.mjs';
 import {
+  adapterOwnOperation,
   restrictCapabilityOperations,
 } from './adapter-facade.mjs';
+import {
+  registeredCollabAdapterAuthority,
+} from './adapter-authority.mjs';
 import { TASK_LINE_RE } from '../verify.mjs';
 import { scanSecrets } from '../../util.mjs';
 
@@ -48,18 +52,21 @@ const START_MODES = new Set(['result', 'worktree']);
 const MODULE_PATH = fileURLToPath(import.meta.url);
 const OFFICIAL_ADAPTER_FACTORIES = Object.freeze({
   'codex-app-server': Object.freeze({
+    kind: 'codex-app-server',
     adapterId: 'codex',
     transport: CODEX_APP_SERVER_TRANSPORT,
     fields: new Set(['factory', 'binary', 'profile', 'workspaceRoot', 'permissionProfile']),
     create: (options) => createCodexAppServerAdapter(options),
   }),
   'kimi-acp': Object.freeze({
+    kind: 'kimi-acp',
     adapterId: KIMI_ACP_ADAPTER_ID,
     transport: KIMI_ACP_TRANSPORT,
     fields: new Set(['factory', 'binary', 'profile', 'workspaceRoot']),
     create: (options) => createKimiAcpAdapter(options),
   }),
   'claude-permission-host': Object.freeze({
+    kind: 'claude-permission-host',
     adapterId: 'claude-code-permission-host',
     transport: 'permission-host-stream-json',
     fields: new Set(['factory', 'binary', 'profile', 'workspaceRoot']),
@@ -1009,8 +1016,9 @@ export const loadConfiguredCoordinatorOptions = async ({
     }
     let probe;
     try {
-      probe = typeof adapter.probe === 'function'
-        ? await adapter.probe({
+      const probeAdapter = adapterOwnOperation(adapter, 'probe');
+      probe = probeAdapter
+        ? await probeAdapter.call(adapter, {
             runVerification: true,
             ...(factoryInstall
               ? {
@@ -1066,17 +1074,32 @@ export const loadConfiguredCoordinatorOptions = async ({
       normalized.capability,
       install?.expectedCapability?.operations || normalized.capability.operations,
     );
-    if (
-      install
-      && typeof adapter.createRestrictedFacade !== 'function'
-    ) {
+    const createRestrictedFacade = adapterOwnOperation(
+      adapter,
+      'createRestrictedFacade',
+    );
+    if (install && !createRestrictedFacade) {
       hostFailure(
         'adapter_capability_unavailable',
         `${binding.participantId}: core adapter factory did not provide a restricted facade`,
       );
     }
+    if (install) {
+      const definition = OFFICIAL_ADAPTER_FACTORIES[install.factory];
+      const authority = registeredCollabAdapterAuthority(adapter);
+      if (
+        !authority
+        || authority.kind !== definition.kind
+        || authority.adapterId !== definition.adapterId
+      ) {
+        hostFailure(
+          'adapter_capability_unavailable',
+          `${binding.participantId}: adapter authority does not match the configured factory`,
+        );
+      }
+    }
     installedAdapters[binding.participantId] = install
-      ? adapter.createRestrictedFacade(controllerCapability)
+      ? createRestrictedFacade.call(adapter, controllerCapability.operations)
       : adapter;
     capabilityByParticipant.set(binding.participantId, {
       [binding.adapterId]: controllerCapability,

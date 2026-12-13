@@ -2026,10 +2026,19 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
   const authority = Object.freeze({
     kind: 'claude-permission-host',
     adapterId: adapter.adapterId,
+    operations: Object.freeze([...(currentCapability?.operations || [])]),
   });
-  adapter.createRestrictedFacade = (capability) => {
-    const facade = createAdapterCapabilityFacade(adapter, capability);
-    REGISTERED_CLAUDE_ADAPTERS.set(facade, authority);
+  adapter.createRestrictedFacade = (allowedOperations) => {
+    const facade = createAdapterCapabilityFacade(
+      adapter,
+      currentCapability,
+      allowedOperations,
+    );
+    REGISTERED_CLAUDE_ADAPTERS.set(facade, Object.freeze({
+      kind: authority.kind,
+      adapterId: authority.adapterId,
+      operations: Object.freeze([...new Set(allowedOperations)]),
+    }));
     return facade;
   };
   const frozen = Object.freeze(adapter);

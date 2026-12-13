@@ -16,16 +16,50 @@ import {
   createStartBarrier,
   createSyntheticAdapter,
   deferred,
+  schedulerFixtureAdapterAuthority,
 } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
 import {
-  createSyntheticAdapter as createCoreCliSyntheticAdapter,
-} from './fixtures/collab/synthetic-adapter.mjs';
+  createCodexAdapter,
+} from '../src/engines/collab/adapters/codex.mjs';
+import {
+  createClaudeAdapter,
+} from '../src/engines/collab/adapters/claude.mjs';
+import {
+  createCollabExecutionFence,
+} from '../src/engines/collab/execution-fence.mjs';
+import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
+import {
+  registeredCollabAdapterAuthority,
+} from '../src/engines/collab/adapter-authority.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const STORE_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs');
 const SCHEDULER_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'scheduler.mjs');
 
-const load = async (specifier) => import(`${specifier}?test=${Date.now()}-${Math.random()}`);
+const load = async (specifier) => {
+  const loaded = await import(`${specifier}?test=${Date.now()}-${Math.random()}`);
+  if (specifier !== SCHEDULER_MODULE) return loaded;
+  class FixtureCollabScheduler extends loaded.CollabScheduler {
+    constructor(options = {}) {
+      super({
+        ...options,
+        runtime: options.runtime || new CollabRuntime({
+          controlRoot: options.store?.controlRoot || null,
+          worktreeManager: options.worktreeManager || null,
+          now: options.now || (() => Date.now()),
+          adapterAuthorityResolver: (adapter) => (
+            registeredCollabAdapterAuthority(adapter)
+            || schedulerFixtureAdapterAuthority(adapter)
+          ),
+        }),
+      });
+    }
+  }
+  return {
+    ...loaded,
+    CollabScheduler: FixtureCollabScheduler,
+  };
+};
 
 const makeRoot = async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-p3-'));
@@ -149,6 +183,93 @@ const setupRun = async ({
     constraints,
   };
 };
+
+test('official_adapter_runs_with_exact_factory_identity_custody', async () => {
+  const participants = [participant('codex', 'codex')];
+  let runtimeRoot = null;
+  const fixture = await setupRun({
+    runId: 'run-official-exact-factory',
+    participants,
+    nodes: [node('n1', 'codex')],
+    worktreeManager: {
+      async createResultWorkspace({ runId, nodeId }) {
+        const tempRoot = path.join(runtimeRoot, '.relay', 'collab', runId, 'tmp', nodeId);
+        await mkdir(tempRoot, { recursive: true });
+        const fenced = await createCollabExecutionFence({
+          workspaceRoot: runtimeRoot,
+          writeScope: [],
+          tempRoot,
+          grantVersion: 1,
+        });
+        assert.equal(fenced.ok, true, JSON.stringify(fenced));
+        return {
+          ok: true,
+          status: 'ready',
+          workspace: {
+            path: runtimeRoot,
+            writeScope: [],
+            executionFence: fenced.fence,
+          },
+        };
+      },
+    },
+    adapters: {
+      codex: createCodexAdapter({
+        binary: '/fixture/official-codex',
+        runCommand: async () => ({
+          exitCode: 0,
+          signal: null,
+          stdout: [
+            {
+              type: 'session.started',
+              session_id: 'official-eight-owner-session',
+            },
+            {
+              type: 'result',
+              subtype: 'success',
+              result: JSON.stringify({
+                outcome: 'propose',
+                body: { official: true },
+              }),
+            },
+            { type: 'turn.completed' },
+          ].map((event) => JSON.stringify(event)).join('\n') + '\n',
+          stderr: '',
+        }),
+        profile: {
+          status: 'ready',
+          verified: true,
+          models: ['fixture-model'],
+          catalogEvidenceRef: 'fixture://official-codex-catalog',
+          modelEfforts: {
+            'fixture-model': ['low'],
+          },
+          defaultModel: 'fixture-model',
+          defaultEffort: 'low',
+          effectiveConfigurations: [{
+            model: 'fixture-model',
+            effort: 'low',
+            evidenceRef: 'fixture://official-codex-configuration',
+          }],
+          supportsEffort: true,
+          efforts: ['low'],
+        },
+      }),
+    },
+  });
+  runtimeRoot = fixture.root;
+  try {
+    const result = await fixture.scheduler.run(fixture.runId);
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+    const snapshot = await fixture.scheduler.status(fixture.runId);
+    assert.deepEqual(
+      snapshot.run.results.find((item) => item.status === 'accepted')?.body,
+      { official: true },
+    );
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
 
 test('three_independent_nodes_overlap_through_start_barrier', async () => {
   const participants = [
@@ -1507,7 +1628,7 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
     await ensureBindingLedger(root);
     const store = new CollabStore({ controlRoot: root });
     const controlRoot = await realpath(root);
-    const participants = [participant('a')];
+    const participants = [participant('a', 'claude-code')];
     await store.initializeRun(runId, {
       run: {
         runId,
@@ -1547,8 +1668,28 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
       claimGeneration,
     });
     let calls = 0;
-    const adapter = createCoreCliSyntheticAdapter({
-      adapterId: 'a',
+    const adapter = createClaudeAdapter({
+      binary: '/fixture/official-claude',
+      profile: {
+        status: 'ready',
+        verified: true,
+        version: '2.1.325',
+        evidenceRef: 'fixture://official-claude-stale-binding',
+        models: ['fixture-model'],
+        catalogEvidenceRef: 'fixture://official-claude-catalog',
+        modelEfforts: {
+          'fixture-model': ['low'],
+        },
+        defaultModel: 'fixture-model',
+        defaultEffort: 'low',
+        effectiveConfigurations: [{
+          model: 'fixture-model',
+          effort: 'low',
+          evidenceRef: 'fixture://official-claude-configuration',
+        }],
+        supportsEffort: true,
+        efforts: ['low'],
+      },
       runCommand: async () => {
         calls += 1;
         return {

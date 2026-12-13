@@ -16,6 +16,7 @@ import {
 } from './managed-initiator.mjs';
 import { CollabRuntime } from './runtime.mjs';
 import { assertRootBindingCurrent } from './store.mjs';
+import { adapterOwnOperation } from './adapter-facade.mjs';
 
 const clone = (value) => structuredClone(value);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -4048,14 +4049,15 @@ export class CollabScheduler {
         `participant ${participant.participantId} is bound to adapter ${adapter.adapterId || '(missing)'} instead of ${participant.adapterId}`,
       );
     }
-    if (typeof adapter.getCapability !== 'function') {
+    const getCapability = adapterOwnOperation(adapter, 'getCapability');
+    if (!getCapability) {
       return failed(
         `adapter ${participant.adapterId} has no verified capability profile`,
       );
     }
     let rawCapability;
     try {
-      rawCapability = await adapter.getCapability();
+      rawCapability = await getCapability.call(adapter);
     } catch (error) {
       return failed(
         `adapter ${participant.adapterId} capability is unavailable: ${error?.message || String(error)}`,
@@ -4077,7 +4079,7 @@ export class CollabScheduler {
       );
     }
     const missingOperation = capability.operations.find(
-      (operation) => typeof adapter[operation] !== 'function',
+      (operation) => !adapterOwnOperation(adapter, operation),
     );
     if (missingOperation) {
       return failed(
@@ -5820,21 +5822,14 @@ export class CollabScheduler {
     const effectSettled = new Promise((resolve) => {
       resolveEffectSettled = resolve;
     });
-    const trackedAdapter = Object.create(adapter);
-    Object.defineProperty(trackedAdapter, 'startTurn', {
-      configurable: true,
-      value: (...args) => {
-        resolveEffectStarted();
-        return Reflect.apply(adapter.startTurn, adapter, args);
-      },
-    });
     let effectResult = null;
     const admitted = await this.store.withRunEffect(runId, async ({ state, assertOwned }) => {
       if (!this.#dispatchStillCurrentState(state, runId, prepared)) return false;
       await assertOwned();
       if (!this.#dispatchStillCurrentState(state, runId, prepared)) return false;
-      effectResult = this.runtime.startTurn(trackedAdapter, session, input, {
+      effectResult = this.runtime.startTurn(adapter, session, input, {
         artifactInput,
+        onEffectStart: resolveEffectStarted,
       });
       effectResult.then(resolveEffectSettled, resolveEffectSettled);
       await Promise.race([effectStarted, effectSettled]);
@@ -6113,7 +6108,7 @@ export class CollabScheduler {
     }
     if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
     const adapter = adapterSelection.adapter;
-    if (!adapter || typeof adapter.startTurn !== 'function') {
+    if (!adapter || !adapterOwnOperation(adapter, 'startTurn')) {
       await this.#markEffectUnknown(
         runId,
         prepared,
@@ -6208,6 +6203,7 @@ export class CollabScheduler {
       participant: prepared.participant,
       workspace: workspaceReceipt.workspace,
       executionFence: workspaceReceipt.executionFence,
+      adapter,
     });
     if (prepared.existingSession) {
       const resumed = await this.runtime.resumeSession(

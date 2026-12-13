@@ -8,7 +8,10 @@ import {
   collabConstraintsDigest,
   normalizeAdapterCapability,
 } from '../contract.mjs';
-import { createAdapterCapabilityFacade } from '../adapter-facade.mjs';
+import {
+  adapterOwnOperation,
+  createAdapterCapabilityFacade,
+} from '../adapter-facade.mjs';
 import { validateCollabExecutionFenceHandle } from '../execution-fence.mjs';
 import {
   completeProcessTree,
@@ -33,7 +36,21 @@ const ENV_KEYS = Object.freeze([
   'KIMI_CONFIG_HOME',
   'KIMI_HOME',
 ]);
-const REGISTERED_CLI_ADAPTERS = new WeakMap();
+const REGISTERED_OFFICIAL_CLI_ADAPTERS = new WeakMap();
+const OFFICIAL_CLI_AUTHORITIES = Object.freeze({
+  codex: Object.freeze({
+    kind: 'codex-cli',
+    adapterId: 'codex',
+  }),
+  claude: Object.freeze({
+    kind: 'claude-cli',
+    adapterId: 'claude-code',
+  }),
+  kimi: Object.freeze({
+    kind: 'kimi-cli',
+    adapterId: 'kimi-code',
+  }),
+});
 
 const safeMessage = (error) => error?.message || String(error);
 
@@ -752,7 +769,7 @@ const commandInputEvidence = (response = {}) => {
   };
 };
 
-export const createCliAdapter = (spec) => {
+const createCliAdapterInternal = (spec, officialAuthority = null) => {
   if (!spec || typeof spec !== 'object') throw new TypeError('adapter spec is required');
   const adapterId = String(spec.adapterId || '');
   if (!adapterId) throw new Error('adapterId is required');
@@ -2125,24 +2142,65 @@ export const createCliAdapter = (spec) => {
     },
   };
 
-  const authority = Object.freeze({
-    kind: 'core-cli',
-    adapterId: adapter.adapterId,
-  });
-  adapter.createRestrictedFacade = (capability) => {
-    const facade = createAdapterCapabilityFacade(adapter, capability);
-    REGISTERED_CLI_ADAPTERS.set(facade, authority);
-    return facade;
-  };
-  const frozen = Object.freeze(adapter);
-  REGISTERED_CLI_ADAPTERS.set(frozen, authority);
-  return frozen;
+  if (officialAuthority) {
+    const authority = Object.freeze({ ...officialAuthority });
+    adapter.createRestrictedFacade = (allowedOperations) => {
+      const facade = createAdapterCapabilityFacade(
+        adapter,
+        capability,
+        allowedOperations,
+      );
+      REGISTERED_OFFICIAL_CLI_ADAPTERS.set(facade, authority);
+      return facade;
+    };
+    const finalAdapter = Object.freeze(adapter);
+    REGISTERED_OFFICIAL_CLI_ADAPTERS.set(finalAdapter, authority);
+    return finalAdapter;
+  }
+  return Object.freeze(adapter);
 };
 
-export const registeredCliAdapterAuthority = (adapter) =>
-  adapter && typeof adapter === 'object'
-    ? REGISTERED_CLI_ADAPTERS.get(adapter) || null
-    : null;
+export const createCliAdapter = (spec) =>
+  createCliAdapterInternal(spec, null);
+
+const createOfficialCliAdapter = (definition, spec = {}) =>
+  createCliAdapterInternal({
+    ...spec,
+    adapterId: definition.adapterId,
+  }, {
+    kind: definition.kind,
+    adapterId: definition.adapterId,
+  });
+
+export const createOfficialCodexCliAdapter = (spec = {}) =>
+  createOfficialCliAdapter(OFFICIAL_CLI_AUTHORITIES.codex, spec);
+
+export const createOfficialClaudeCliAdapter = (spec = {}) =>
+  createOfficialCliAdapter(OFFICIAL_CLI_AUTHORITIES.claude, spec);
+
+export const createOfficialKimiCliAdapter = (spec = {}) =>
+  createOfficialCliAdapter(OFFICIAL_CLI_AUTHORITIES.kimi, spec);
+
+export const registeredOfficialCliAdapterAuthority = (adapter) => {
+  if (!adapter || typeof adapter !== 'object') return null;
+  const metadata = REGISTERED_OFFICIAL_CLI_ADAPTERS.get(adapter);
+  const getCapability = adapterOwnOperation(adapter, 'getCapability');
+  if (!metadata || !getCapability) return null;
+  let capability;
+  try {
+    capability = getCapability.call(adapter);
+  } catch {
+    return null;
+  }
+  const operations = Array.isArray(capability?.operations)
+    ? [...new Set(capability.operations)]
+    : [];
+  return Object.freeze({
+    kind: metadata.kind,
+    adapterId: metadata.adapterId,
+    operations: Object.freeze(operations),
+  });
+};
 
 export const createAdapterRegistry = (initialAdapters = []) => {
   const adapters = new Map();

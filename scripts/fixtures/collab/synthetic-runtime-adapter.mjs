@@ -8,6 +8,14 @@ export const deferred = () => {
   return { promise, resolve, reject };
 };
 
+const SCHEDULER_FIXTURE_AUTHORITIES = new WeakMap();
+
+export const schedulerFixtureAdapterAuthority = (adapter) => (
+  adapter && typeof adapter === 'object'
+    ? SCHEDULER_FIXTURE_AUTHORITIES.get(adapter) || null
+    : null
+);
+
 export const createStartBarrier = (expected) => {
   const waiting = [];
   let arrived = 0;
@@ -195,5 +203,11 @@ export const createSyntheticCollabAdapter = ({
     closeSession,
   };
 
+  const fixtureCapability = adapter.getCapability();
+  SCHEDULER_FIXTURE_AUTHORITIES.set(adapter, Object.freeze({
+    kind: 'scheduler-fixture',
+    adapterId,
+    operations: Object.freeze([...fixtureCapability.operations]),
+  }));
   return adapter;
 };

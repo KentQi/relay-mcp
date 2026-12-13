@@ -2342,10 +2342,19 @@ export const createCodexAppServerAdapter = (options = {}) => {
   const authority = Object.freeze({
     kind: 'codex-app-server',
     adapterId: adapter.adapterId,
+    operations: Object.freeze([...(state.currentCapability?.operations || [])]),
   });
-  adapter.createRestrictedFacade = (capability) => {
-    const facade = createAdapterCapabilityFacade(adapter, capability);
-    REGISTERED_CODEX_ADAPTERS.set(facade, authority);
+  adapter.createRestrictedFacade = (allowedOperations) => {
+    const facade = createAdapterCapabilityFacade(
+      adapter,
+      state.currentCapability,
+      allowedOperations,
+    );
+    REGISTERED_CODEX_ADAPTERS.set(facade, Object.freeze({
+      kind: authority.kind,
+      adapterId: authority.adapterId,
+      operations: Object.freeze([...new Set(allowedOperations)]),
+    }));
     return facade;
   };
   const frozen = Object.freeze(adapter);

@@ -9,6 +9,10 @@ import {
   validateCollabExecutionFenceHandle,
 } from './execution-fence.mjs';
 import {
+  adapterOwnDataValue,
+  adapterOwnOperation,
+} from './adapter-facade.mjs';
+import {
   collabEffectiveWriteScope,
   collabProviderEvidenceDigest,
   createApprovalStore,
@@ -18,6 +22,44 @@ import {
 import { registeredCollabAdapterAuthority } from './adapter-authority.mjs';
 
 const clone = (value) => structuredClone(value);
+
+const expectedAdapterAuthority = (value) => {
+  const kind = adapterOwnDataValue(value, 'kind');
+  const adapterId = adapterOwnDataValue(value, 'adapterId');
+  const operations = adapterOwnDataValue(value, 'operations');
+  if (
+    typeof kind !== 'string'
+    || kind === ''
+    || typeof adapterId !== 'string'
+    || adapterId === ''
+    || !Array.isArray(operations)
+    || operations.length === 0
+    || operations.some((operation) => typeof operation !== 'string' || operation === '')
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    kind,
+    adapterId,
+    operations: Object.freeze([...new Set(operations)]),
+  });
+};
+
+const sameOperationSet = (left, right) => {
+  if (!Array.isArray(left) || !Array.isArray(right)) return false;
+  const leftSet = new Set(left);
+  const rightSet = new Set(right);
+  return leftSet.size === rightSet.size
+    && [...leftSet].every((operation) => rightSet.has(operation));
+};
+
+const authorityMatches = (actual, expected) => (
+  actual
+  && expected
+  && actual.kind === expected.kind
+  && actual.adapterId === expected.adapterId
+  && sameOperationSet(actual.operations, expected.operations)
+);
 
 const CLEANUP_REF_VERSION = 2;
 const CLEANUP_HANDLE_SOURCE_EXPLICIT = 'explicit';
@@ -465,12 +507,19 @@ const nextPermissionRequestsFromEvidence = (receipt, expected) => {
 };
 
 export class CollabRuntime {
+  #adapterAuthorityResolver;
+  #executionActionValidator;
+  #executionPolicyResolver;
+
   constructor({
     controlRoot = null,
     worktreeManager = null,
     startGrants = new Map(),
     approvalStoreFactory = createApprovalStore,
     now = () => Date.now(),
+    executionPolicyResolver = executionPolicyForProfile,
+    executionActionValidator = validateExecutionAction,
+    adapterAuthorityResolver = registeredCollabAdapterAuthority,
   } = {}) {
     this.controlRoot = controlRoot;
     this.worktreeManager = worktreeManager;
@@ -487,10 +536,14 @@ export class CollabRuntime {
     this.cleanupResumeGenerations = new Map();
     this.liveTurns = new Map();
     this.sessionIdentities = new WeakMap();
+    this.liveSessionAuthorities = new WeakMap();
     this.nextSessionIdentity = 0;
     this.factoryFenceIdentities = new WeakMap();
     this.trustedStates = new Map();
     this.now = now;
+    this.#executionPolicyResolver = executionPolicyResolver;
+    this.#executionActionValidator = executionActionValidator;
+    this.#adapterAuthorityResolver = adapterAuthorityResolver;
   }
 
   captureTrustedState(state) {
@@ -524,6 +577,18 @@ export class CollabRuntime {
   startGrantFor(runId) {
     const grant = this.startGrants.get(runId);
     return grant ? clone(grant) : null;
+  }
+
+  #adapterAuthority(adapter) {
+    const authority = expectedAdapterAuthority(
+      this.#adapterAuthorityResolver(adapter),
+    );
+    const adapterId = adapterOwnDataValue(adapter, 'adapterId');
+    return authority
+      && typeof adapterId === 'string'
+      && authority.adapterId === adapterId
+      ? authority
+      : null;
   }
 
   trustedStateFor(runId) {
@@ -562,6 +627,8 @@ export class CollabRuntime {
       mode: run.mode,
       task: run.task ?? undefined,
       now: this.now,
+      executionPolicyResolver: this.#executionPolicyResolver,
+      executionActionValidator: this.#executionActionValidator,
     });
     if (!created?.ok || !created.store) {
       return normalizedFailure(created, 'createApprovalStore', 'permission_binding_unavailable');
@@ -999,7 +1066,8 @@ export class CollabRuntime {
       journalParticipantId: context.journalParticipantId || null,
     });
     if (!resolvedIdentity.ok) return resolvedIdentity;
-    if (typeof adapter?.resumeSession !== 'function') {
+    const resumeSession = adapterOwnOperation(adapter, 'resumeSession');
+    if (!resumeSession) {
       return sessionRecoveryRequired(
         'the persisted cleanup session adapter cannot resume provider state',
         { adapterId: adapter?.adapterId || cleanupRef.adapterId || null },
@@ -1066,7 +1134,7 @@ export class CollabRuntime {
       );
     }
     try {
-      const resumed = await adapter.resumeSession(session, {
+      const resumed = await resumeSession.call(adapter, session, {
         runId: context.runId,
         nodeId: context.nodeId,
         turnId: context.turnId,
@@ -1195,6 +1263,8 @@ export class CollabRuntime {
         context.participantId,
         liveSession,
         null,
+        adapter,
+        context.expectedAdapterAuthority,
       );
       return success('resumed', {
         session: liveSession,
@@ -1224,10 +1294,32 @@ export class CollabRuntime {
     }
   }
 
-  rememberLiveSession(runId, participantId, session, context = null) {
+  rememberLiveSession(
+    runId,
+    participantId,
+    session,
+    context = null,
+    adapter = null,
+    expectedAuthority = null,
+  ) {
     if (runId && participantId && session) {
       this.sessionIdentityFor(session);
       const key = `${runId}\0${participantId}`;
+      const authority = expectedAdapterAuthority(
+        this.#adapterAuthority(adapter),
+      );
+      const expected = expectedAdapterAuthority(expectedAuthority);
+      if (authority && expected && authorityMatches(authority, expected)) {
+        this.liveSessionAuthorities.set(session, Object.freeze({
+          runId,
+          participantId,
+          adapter,
+          authority,
+          expectedAuthority: expected,
+        }));
+      } else {
+        this.liveSessionAuthorities.delete(session);
+      }
       this.liveSessions.set(key, session);
       if (context?.executionFence) {
         this.liveSessionFenceBindings.set(key, Object.freeze({
@@ -1236,6 +1328,7 @@ export class CollabRuntime {
           writeScope: [...(context.writeScope || [])],
           userId: context.userId,
           grantVersion: context.grantVersion,
+          authority,
         }));
       } else {
         this.liveSessionFenceBindings.delete(key);
@@ -1335,6 +1428,7 @@ export class CollabRuntime {
             this.pendingPermissions.delete(pendingKey);
           }
         }
+        this.liveSessionAuthorities.delete(session);
         this.liveSessions.delete(key);
         this.liveSessionFenceBindings.delete(key);
         this.liveTurns.delete(key);
@@ -1350,8 +1444,9 @@ export class CollabRuntime {
   } = {}) {
     let receipt;
     try {
-      if (typeof adapter?.closeSession === 'function') {
-        const closed = await withTimeout(adapter.closeSession(session), timeoutMs, {
+      const closeSession = adapterOwnOperation(adapter, 'closeSession');
+      if (closeSession) {
+        const closed = await withTimeout(closeSession.call(adapter, session), timeoutMs, {
           code: 'session_close_timeout',
           message: `session close for ${participantId || 'unknown participant'} timed out`,
         });
@@ -1376,8 +1471,19 @@ export class CollabRuntime {
     return receipt;
   }
 
-  sessionContext({ run, node, participant, workspace, executionFence }) {
+  sessionContext({
+    run,
+    node,
+    participant,
+    workspace,
+    executionFence,
+    adapter = null,
+    adapterAuthority = null,
+  }) {
     const startGrant = this.startGrantFor(run.runId);
+    const normalizedAdapterAuthority = adapter
+      ? this.#adapterAuthority(adapter)
+      : expectedAdapterAuthority(adapterAuthority);
     const revision =
       Number.isInteger(run.planRevision) && run.planRevision > 0
         ? run.planRevision
@@ -1416,6 +1522,7 @@ export class CollabRuntime {
       writeScope: executionFence?.writeScope || node.writeScope || [],
       executionFence,
       executionFenceObservation,
+      expectedAdapterAuthority: normalizedAdapterAuthority,
       userId: startGrant?.userId || run.userId || null,
       grantVersion: node.grantVersion || run.grantVersion || 1,
       sessionId: participant.sessionRef || null,
@@ -1496,8 +1603,36 @@ export class CollabRuntime {
   }
 
   async openSession(adapter, context) {
-    if (typeof adapter?.openSession !== 'function') {
-      return failure('capability_unavailable', 'capability_unavailable', 'adapter does not implement openSession');
+    const authority = expectedAdapterAuthority(
+      this.#adapterAuthority(adapter),
+    );
+    const allowedAuthority = expectedAdapterAuthority(
+      context.expectedAdapterAuthority,
+    );
+    const openSession = adapterOwnOperation(adapter, 'openSession');
+    if (context.executionFence || allowedAuthority) {
+      if (
+        !authority
+        || !allowedAuthority
+        || !authorityMatches(authority, allowedAuthority)
+        || !authority.operations.includes('openSession')
+        || !allowedAuthority.operations.includes('openSession')
+        || !openSession
+      ) {
+        return failure(
+          'invalid_request',
+          'session_fence_mismatch',
+          'execution-fenced sessions require the exact core adapter operation',
+          { requirement: 'executionFence' },
+        );
+      }
+    }
+    if (!openSession) {
+      return failure(
+        'capability_unavailable',
+        'capability_unavailable',
+        'adapter does not implement openSession',
+      );
     }
     if (context.executionFence) {
       const factoryIdentity = this.factoryFenceIdentities.get(context.executionFence);
@@ -1513,17 +1648,9 @@ export class CollabRuntime {
         },
       );
       if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'openSession');
-      if (registeredCollabAdapterAuthority(adapter) === null) {
-        return failure(
-          'invalid_request',
-          'session_fence_mismatch',
-          'execution-fenced sessions require a core-registered adapter',
-          { requirement: 'executionFence' },
-        );
-      }
     }
     try {
-      const receipt = await adapter.openSession(context);
+      const receipt = await openSession.call(adapter, context);
       if (!receiptLike(receipt)) {
         const bound = await this.#validateSession(receipt, {
           adapter,
@@ -1540,6 +1667,8 @@ export class CollabRuntime {
             context.participantId,
             bound.session,
             context,
+            adapter,
+            context.expectedAdapterAuthority,
           );
           return bound;
         }
@@ -1562,6 +1691,8 @@ export class CollabRuntime {
           context.participantId,
           bound.session,
           context,
+          adapter,
+          context.expectedAdapterAuthority,
         );
         return bound;
       }
@@ -1578,14 +1709,32 @@ export class CollabRuntime {
 
   async resumeSession(adapter, sessionRecord, context) {
     if (!sessionRecord) return failure('not_found', 'session_missing', 'managed session is missing');
+    const authority = expectedAdapterAuthority(
+      this.#adapterAuthority(adapter),
+    );
+    const allowedAuthority = expectedAdapterAuthority(
+      context.expectedAdapterAuthority,
+    );
+    const resumeSession = adapterOwnOperation(adapter, 'resumeSession');
+    const requiresAuthority = Boolean(
+      sessionRecord.executionFence
+      || context.executionFence
+      || allowedAuthority,
+    );
     if (
-      (sessionRecord.executionFence || context.executionFence)
-      && registeredCollabAdapterAuthority(adapter) === null
+      requiresAuthority
+      && (
+        !authority
+        || !allowedAuthority
+        || !authorityMatches(authority, allowedAuthority)
+        || !authority.operations.includes('resumeSession')
+        || !allowedAuthority.operations.includes('resumeSession')
+      )
     ) {
       return failure(
         'invalid_request',
         'session_fence_mismatch',
-        'execution-fenced sessions require a core-registered adapter',
+        'execution-fenced sessions require the exact core adapter operation',
         { requirement: 'executionFence' },
       );
     }
@@ -1610,12 +1759,22 @@ export class CollabRuntime {
         ? this.executionFenceRecord(context.executionFence)
         : sessionRecord.executionFence || null,
     };
-    if (typeof adapter?.resumeSession !== 'function') {
+    if (!resumeSession) {
+      if (requiresAuthority) {
+        return failure(
+          'invalid_request',
+          'session_fence_mismatch',
+          'execution-fenced sessions require an own resumeSession operation',
+          { requirement: 'executionFence' },
+        );
+      }
       const liveSession = this.rememberLiveSession(
         context.runId,
         context.participantId,
         session,
         context,
+        adapter,
+        context.expectedAdapterAuthority,
       );
       return success('native', {
         session: liveSession,
@@ -1623,7 +1782,7 @@ export class CollabRuntime {
       });
     }
     try {
-      const receipt = await adapter.resumeSession(session, {
+      const receipt = await resumeSession.call(adapter, session, {
         participantId: context.participantId,
         role: context.role,
         cwd: context.cwd,
@@ -1649,6 +1808,8 @@ export class CollabRuntime {
             context.participantId,
             bound.session,
             context,
+            adapter,
+            context.expectedAdapterAuthority,
           );
         }
         return bound.ok
@@ -1693,6 +1854,8 @@ export class CollabRuntime {
           context.participantId,
           bound.session,
           context,
+          adapter,
+          context.expectedAdapterAuthority,
         );
       }
       return bound.ok
@@ -1721,15 +1884,57 @@ export class CollabRuntime {
     }
   }
 
-  async startTurn(adapter, session, input, { artifactInput = null } = {}) {
-    if (typeof adapter?.startTurn !== 'function') {
-      return failure('capability_unavailable', 'capability_unavailable', 'adapter does not implement startTurn');
+  async startTurn(
+    adapter,
+    session,
+    input,
+    {
+      artifactInput = null,
+      onEffectStart = null,
+    } = {},
+  ) {
+    if (
+      !input
+      || typeof input.runId !== 'string'
+      || input.runId === ''
+      || typeof input.participantId !== 'string'
+      || input.participantId === ''
+    ) {
+      return failure(
+        'invalid_request',
+        'session_fence_mismatch',
+        'startTurn requires the managed run and participant identity',
+        { requirement: 'executionFence' },
+      );
+    }
+    const key = `${input.runId}\0${input.participantId}`;
+    const authority = expectedAdapterAuthority(
+      this.#adapterAuthority(adapter),
+    );
+    const sessionAuthority = this.liveSessionAuthorities.get(session);
+    const startTurn = adapterOwnOperation(adapter, 'startTurn');
+    if (
+      !authority
+      || !startTurn
+      || !authority.operations.includes('startTurn')
+      || this.liveSessions.get(key) !== session
+      || !sessionAuthority
+      || sessionAuthority.runId !== input.runId
+      || sessionAuthority.participantId !== input.participantId
+      || sessionAuthority.adapter !== adapter
+      || !authorityMatches(sessionAuthority.authority, authority)
+      || !authorityMatches(sessionAuthority.expectedAuthority, authority)
+    ) {
+      return failure(
+        'invalid_request',
+        'session_fence_mismatch',
+        'startTurn requires the exact core live session and adapter authority',
+        { requirement: 'executionFence' },
+      );
     }
     this.pruneExpiredPermissionBindings(input.runId);
     const sessionIdentity = this.sessionIdentityFor(session);
-    const lockKey = sessionIdentity === null
-      ? ['sessionless', input.runId || null, input.participantId || null].join('\0')
-      : `session\0${sessionIdentity}`;
+    const lockKey = `session\0${sessionIdentity}`;
     if (this.startTurnLocks.has(lockKey)) {
       return failure(
         'paused',
@@ -1744,10 +1949,20 @@ export class CollabRuntime {
       startedAt: new Date(this.now()).toISOString(),
     };
     this.startTurnLocks.set(lockKey, lock);
-    const liveFenceBinding = this.liveSessionFenceBindings.get(
-      `${input.runId}\0${input.participantId}`,
-    );
+    const liveFenceBinding = this.liveSessionFenceBindings.get(key);
     if (liveFenceBinding) {
+      if (
+        !authorityMatches(liveFenceBinding.authority, authority)
+        || !authorityMatches(sessionAuthority.authority, authority)
+      ) {
+        this.startTurnLocks.delete(lockKey);
+        return failure(
+          'invalid_request',
+          'session_fence_mismatch',
+          'live session fence authority does not match the adapter factory',
+          { requirement: 'executionFence' },
+        );
+      }
       const factoryIdentity = this.factoryFenceIdentities.get(
         liveFenceBinding.executionFence,
       );
@@ -1793,7 +2008,8 @@ export class CollabRuntime {
           body: `Accepted upstream Git changes are available for read-only inspection under ${artifactInput.root}. Read ${artifactInput.manifestPath} for changed paths, Git modes, and deletions. File paths in the manifest are relative to their artifactId directory.`,
         }],
       } : input;
-      receipt = await adapter.startTurn(session, adapterInput);
+      if (typeof onEffectStart === 'function') onEffectStart();
+      receipt = await startTurn.call(adapter, session, adapterInput);
     } catch (error) {
       return {
         ...failure('effect_unknown', error?.code || 'adapter_error', error?.message || String(error)),
@@ -1993,7 +2209,8 @@ export class CollabRuntime {
   }
 
   async readEvents(adapter, turn, cursor = 0) {
-    if (typeof adapter?.readEvents !== 'function') {
+    const readEvents = adapterOwnOperation(adapter, 'readEvents');
+    if (!readEvents) {
       return failure(
         'capability_unavailable',
         'capability_unavailable',
@@ -2001,7 +2218,7 @@ export class CollabRuntime {
       );
     }
     try {
-      return await adapter.readEvents(turn, cursor);
+      return await readEvents.call(adapter, turn, cursor);
     } catch (error) {
       return failure(
         'error',
@@ -2351,7 +2568,7 @@ export class CollabRuntime {
         'effective node scope or workspace handle changed after approval',
       );
     }
-    const currentPolicy = executionPolicyForProfile(pendingApproval.adapterId);
+    const currentPolicy = this.#executionPolicyResolver(pendingApproval.adapterId);
     if (collabConstraintsDigest(currentPolicy) !== current.policyDigest) {
       return failure(
         'paused',
@@ -2378,7 +2595,7 @@ export class CollabRuntime {
           'approved write path is outside the effective participant, node, and fence scope',
         );
       }
-      const policyCheck = validateExecutionAction(
+      const policyCheck = this.#executionActionValidator(
         pendingApproval.adapterId,
         current.action,
       );
@@ -2412,7 +2629,18 @@ export class CollabRuntime {
     if (!authorized?.ok) {
       return normalizedFailure(authorized, 'authorizeApproval');
     }
-    const responded = await live.adapter.respondPermission(live.event, {
+    const respondPermission = adapterOwnOperation(
+      live.adapter,
+      'respondPermission',
+    );
+    if (!respondPermission) {
+      return failure(
+        'capability_unavailable',
+        'capability_unavailable',
+        'adapter does not implement respondPermission',
+      );
+    }
+    const responded = await respondPermission.call(live.adapter, live.event, {
       trustedChannel: true,
       actor: identity,
       decision,
@@ -2878,9 +3106,10 @@ export class CollabRuntime {
       turnId: observed.turnId,
       callRef: observed.callRef,
     };
-    if (typeof adapter?.probeTurn === 'function') {
+    const probeTurn = adapterOwnOperation(adapter, 'probeTurn');
+    if (probeTurn) {
       return this.normalizeProbe(
-        await adapter.probeTurn(observed.callRef),
+        await probeTurn.call(adapter, observed.callRef),
         binding,
       );
     }
@@ -2981,7 +3210,8 @@ export class CollabRuntime {
     runId,
     participantId,
   } = {}) {
-    if (typeof adapter?.cancelTurn !== 'function') {
+    const cancelTurn = adapterOwnOperation(adapter, 'cancelTurn');
+    if (!cancelTurn) {
       return {
         status: 'unknown',
         message: 'adapter does not implement cancelTurn',
@@ -3010,7 +3240,7 @@ export class CollabRuntime {
     };
     let cancellation;
     try {
-      const receipt = await adapter.cancelTurn(liveTurn);
+      const receipt = await cancelTurn.call(adapter, liveTurn);
       const evidenceTurn = receipt?.turn || receipt?.details?.turn || null;
       if (evidenceTurn) {
         this.rememberLiveTurn(runId, participantId, evidenceTurn);

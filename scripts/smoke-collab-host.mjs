@@ -25,6 +25,9 @@ import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
 import { deferred } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
+import {
+  createClaudeAdapter,
+} from '../src/engines/collab/adapters/claude.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI_PATH = path.join(ROOT, 'src', 'cli.mjs');
@@ -82,6 +85,57 @@ const measuredSyntheticCapability = async () => ({
     effort: 'low',
     evidenceRef: 'fixture://synthetic-configuration',
   }],
+});
+
+const createOfficialClaudeHostFixture = (runCommand) => createClaudeAdapter({
+  binary: '/fixture/official-claude',
+  runCommand,
+  probeVerifier: async () => ({
+    ok: true,
+    status: 'ready',
+    verified: true,
+    version: '2.1.325',
+    transport: 'stream-json',
+    evidenceRef: 'fixture://official-claude-host-runtime',
+    authentication: {
+      status: 'authenticated',
+      evidenceRef: 'fixture://official-claude-host-authentication',
+    },
+    catalogEvidenceRef: 'fixture://official-claude-host-catalog',
+    operations: [...ADAPTER_OPERATIONS],
+    models: ['fixture-model'],
+    modelEfforts: {
+      'fixture-model': ['low'],
+    },
+    defaultModel: 'fixture-model',
+    defaultEffort: 'low',
+    supportsEffort: true,
+    efforts: ['low'],
+    effectiveConfigurations: [{
+      model: 'fixture-model',
+      effort: 'low',
+      evidenceRef: 'fixture://official-claude-host-configuration',
+    }],
+  }),
+  profile: {
+    status: 'ready',
+    verified: true,
+    version: '2.1.325',
+    evidenceRef: 'fixture://official-claude-host-runtime',
+    models: ['fixture-model'],
+    modelEfforts: {
+      'fixture-model': ['low'],
+    },
+    defaultModel: 'fixture-model',
+    defaultEffort: 'low',
+    supportsEffort: true,
+    efforts: ['low'],
+    effectiveConfigurations: [{
+      model: 'fixture-model',
+      effort: 'low',
+      evidenceRef: 'fixture://official-claude-host-configuration',
+    }],
+  },
 });
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1128,25 +1182,23 @@ const createHostFixtureWorktreeManager = async (controlRoot) => {
   return created.manager;
 };
 
-test('same host runtime entry serves configured synthetic adapters through CLI and MCP', async () => {
+test('same host runtime entry serves trusted injected official adapters through CLI and MCP', async () => {
   const root = await makeRoot('relay-collab-host-runtime-');
   const fixture = await makeHostFixture({
     root,
-    participantAdapterId: 'synthetic',
+    participantAdapterId: 'claude-code',
     participantAdapter: null,
   });
   const turnStarted = deferred();
   const releaseTurn = deferred();
   let commandCalls = 0;
-  const adapter = createSyntheticAdapter({
-    adapterId: 'synthetic',
-    probeVerifier: measuredSyntheticCapability,
-    runCommand: async ({ args }) => {
+  const adapter = createOfficialClaudeHostFixture(
+    async ({ args }) => {
       if (args.includes('--version')) {
         return {
           exitCode: 0,
           signal: null,
-          stdout: 'synthetic 1.0.0\n',
+          stdout: '2.1.325\n',
           stderr: '',
         };
       }
@@ -1162,7 +1214,7 @@ test('same host runtime entry serves configured synthetic adapters through CLI a
         stderr: '',
       };
     },
-  });
+  );
   let handle = null;
   try {
     const { startConfiguredCoordinator } = await import(HOST_PATH);
@@ -1219,21 +1271,35 @@ test('same host runtime entry serves configured synthetic adapters through CLI a
           observedTimer = setTimeout(() => reject(new Error('synthetic host adapter did not start')), 5_000);
         }),
       ]);
+    } catch (error) {
+      const { CollabStore } = await import(
+        path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs')
+      );
+      const recovered = await new CollabStore({ controlRoot: root }).recover(runId);
+      throw new Error(
+        `${error.message}: ${JSON.stringify(recovered.state.run.blocked || recovered.state.run.turns)}`,
+      );
     } finally {
       clearTimeout(observedTimer);
     }
     releaseTurn.resolve();
 
+    let recoveredRun = null;
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const { CollabStore } = await import(
         path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs')
       );
       const store = new CollabStore({ controlRoot: root });
       const recovered = await store.recover(runId);
+      recoveredRun = recovered.state.run;
       if (recovered.state.run.status === 'completed') break;
       await sleep(20);
     }
-    assert.equal(commandCalls, 1);
+    assert.equal(
+      commandCalls,
+      1,
+      JSON.stringify(recoveredRun?.blocked || recoveredRun?.turns || null),
+    );
 
     const status = await runHostedMcp({
       root,
@@ -1349,26 +1415,25 @@ test('a hosted start automatically runs the configured initiator and consumes a 
   const root = await makeRoot('relay-collab-managed-host-');
   const fixture = await makeHostFixture({
     root,
-    participantAdapterId: 'synthetic',
+    participantAdapterId: 'claude-code',
     participantAdapter: null,
   });
   fixture.config.bindings.find((binding) => binding.role === 'initiator').managedParticipantId = 'worker-a';
   await writeFile(fixture.configPath, JSON.stringify(fixture.config));
   let commandCalls = 0;
-  const adapter = createSyntheticAdapter({
-    adapterId: 'synthetic',
-    probeVerifier: measuredSyntheticCapability,
-    runCommand: async ({ args }) => {
+  const adapter = createOfficialClaudeHostFixture(async ({ args }) => {
       if (args.includes('--version')) {
         return {
           exitCode: 0,
           signal: null,
-          stdout: 'synthetic 1.0.0\n',
+          stdout: '2.1.325\n',
           stderr: '',
         };
       }
       commandCalls += 1;
-      const prompt = args.at(-1);
+      const prompt = args.find((argument) => (
+        String(argument).includes('<relay_collab_data encoding=')
+      ));
       const encoded = prompt
         .split('<relay_collab_data encoding="json">')[1]
         .split('</relay_collab_data>')[0];
@@ -1403,7 +1468,6 @@ test('a hosted start automatically runs the configured initiator and consumes a 
         ),
         stderr: '',
       };
-    },
   });
   let handle;
   try {
@@ -1438,7 +1502,11 @@ test('a hosted start automatically runs the configured initiator and consumes a 
     assert.equal(details.run.planRevision, 1);
     assert.equal(details.run.results[0].body.worked, 1);
     assert.ok(details.run.messages[0].processedByTurn);
-    assert.equal(commandCalls, 3);
+    assert.equal(
+      commandCalls,
+      3,
+      JSON.stringify(details.run.blocked || details.run.turns || null),
+    );
   } finally {
     await handle?.close('test-cleanup');
     await rm(root, { recursive: true, force: true });
