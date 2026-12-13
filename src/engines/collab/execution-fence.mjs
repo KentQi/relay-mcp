@@ -11,6 +11,12 @@ import {
 const execFileAsync = promisify(execFile);
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 const TRUSTED_FENCE_IDENTITY = new WeakMap();
+const DIRECTORY_IDENTITY_FIELDS = Object.freeze([
+  'dev',
+  'ino',
+  'birthtimeNs',
+]);
+const DIRECTORY_IDENTITY_CAPABILITY = 'stable_directory_identity';
 
 export const isTrustedCollabExecutionFence = (value) =>
   TRUSTED_FENCE_IDENTITY.has(value);
@@ -40,34 +46,55 @@ const sessionFenceMismatch = (message, details = null) =>
     },
   );
 
-const directoryIdentity = async (target) => {
+const directoryIdentityCapability = (role, unavailableFields) => Object.freeze({
+  requirement: 'executionFence',
+  role,
+  capability: DIRECTORY_IDENTITY_CAPABILITY,
+  requiredFields: [...DIRECTORY_IDENTITY_FIELDS],
+  unavailableFields: [...unavailableFields],
+});
+
+const inspectDirectoryIdentity = async (target) => {
   const requested = await lstat(target, { bigint: true });
-  if (requested.isSymbolicLink() || !requested.isDirectory()) return null;
+  if (requested.isSymbolicLink() || !requested.isDirectory()) {
+    return { ok: false };
+  }
   const real = await realpath(target);
   const metadata = await lstat(real, { bigint: true });
-  if (metadata.isSymbolicLink() || !metadata.isDirectory()) return null;
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+    return { ok: false };
+  }
+  const unavailableFields = DIRECTORY_IDENTITY_FIELDS.filter((field) => {
+    const value = metadata[field];
+    return typeof value !== 'bigint'
+      || value < 0n
+      || ((field === 'ino' || field === 'birthtimeNs') && value === 0n);
+  });
+  if (unavailableFields.length > 0) {
+    return { ok: false, unavailableFields };
+  }
   // A filesystem can immediately reuse the inode of a deleted directory.
   // Require its creation time as well as the path, device and inode.
-  if (
-    typeof metadata.dev !== 'bigint'
-    || typeof metadata.ino !== 'bigint'
-    || metadata.ino <= 0n
-    || typeof metadata.birthtimeNs !== 'bigint'
-    || metadata.birthtimeNs <= 0n
-    || requested.dev !== metadata.dev
-    || requested.ino !== metadata.ino
-    || requested.birthtimeNs !== metadata.birthtimeNs
-    || await realpath(target) !== real
-  ) {
-    return null;
+  const changedFields = DIRECTORY_IDENTITY_FIELDS.filter(
+    (field) => requested[field] !== metadata[field],
+  );
+  const stablePath = await realpath(target).then(
+    (current) => current === real,
+    () => false,
+  );
+  if (changedFields.length > 0 || !stablePath) {
+    return { ok: false };
   }
-  return Object.freeze({
-    type: 'directory',
-    path: real,
-    device: String(metadata.dev),
-    inode: String(metadata.ino),
-    birthtimeNs: String(metadata.birthtimeNs),
-  });
+  return {
+    ok: true,
+    identity: Object.freeze({
+      type: 'directory',
+      path: real,
+      device: String(metadata.dev),
+      inode: String(metadata.ino),
+      birthtimeNs: String(metadata.birthtimeNs),
+    }),
+  };
 };
 
 const sameDirectoryIdentity = (left, right) => (
@@ -126,20 +153,35 @@ export const validateCollabExecutionFenceHandle = async (
   if (!liveRoot || !requestedRoot || liveRoot !== requestedRoot) {
     return sessionFenceMismatch('execution fence workspace identity changed');
   }
-  const [workspaceIdentity, tempIdentity] = await Promise.all([
-    directoryIdentity(value.workspaceRoot).catch(() => null),
-    directoryIdentity(value.tempRoot).catch(() => null),
+  const [workspaceCheck, tempCheck] = await Promise.all([
+    inspectDirectoryIdentity(value.workspaceRoot).catch(() => null),
+    inspectDirectoryIdentity(value.tempRoot).catch(() => null),
   ]);
-  if (!workspaceIdentity) {
+  const capabilityIssue = [
+    ['workspace', workspaceCheck],
+    ['temp', tempCheck],
+  ].find(([, check]) => check?.unavailableFields?.length > 0);
+  if (capabilityIssue) {
+    return sessionFenceMismatch(
+      `execution fence ${capabilityIssue[0]} filesystem identity is unavailable or changed`,
+      directoryIdentityCapability(
+        capabilityIssue[0],
+        capabilityIssue[1].unavailableFields,
+      ),
+    );
+  }
+  if (!workspaceCheck?.ok) {
     return sessionFenceMismatch(
       'execution fence workspace filesystem identity is unavailable or changed',
     );
   }
-  if (!tempIdentity) {
+  if (!tempCheck?.ok) {
     return sessionFenceMismatch(
       'execution fence temp filesystem identity is unavailable or changed',
     );
   }
+  const workspaceIdentity = workspaceCheck.identity;
+  const tempIdentity = tempCheck.identity;
   const filesystemIdentity = Object.freeze({
     workspace: workspaceIdentity,
     temp: tempIdentity,
@@ -405,25 +447,36 @@ export const createCollabExecutionFence = async ({
     networkPolicy,
   });
   if (!profileCheck.ok) return profileCheck;
-  let rootIdentity;
-  try {
-    rootIdentity = await directoryIdentity(workspaceRoot);
-    if (!rootIdentity) {
-      return failure('paused', 'invalid_request', 'execution fence root must be a real directory');
-    }
-  } catch (error) {
-    return failure('paused', 'invalid_request', error?.message || String(error));
+  const rootCheck = await inspectDirectoryIdentity(workspaceRoot).catch(() => null);
+  if (!rootCheck?.ok) {
+    return failure(
+      'paused',
+      'invalid_request',
+      'execution fence root must be a real directory',
+      rootCheck?.unavailableFields
+        ? directoryIdentityCapability('workspace', rootCheck.unavailableFields)
+        : null,
+    );
   }
+  const rootIdentity = rootCheck.identity;
   const root = rootIdentity.path;
   const normalizedScope = profileCheck.writeScope;
   const temp = path.resolve(tempRoot || path.join(root, '.relay-collab-tmp'));
   if (!existsSync(temp)) {
     return failure('paused', 'invalid_request', 'execution temp root must be pre-created');
   }
-  const tempIdentity = await directoryIdentity(temp).catch(() => null);
-  if (!tempIdentity) {
-    return failure('paused', 'invalid_request', 'execution temp root must be a real directory');
+  const tempCheck = await inspectDirectoryIdentity(temp).catch(() => null);
+  if (!tempCheck?.ok) {
+    return failure(
+      'paused',
+      'invalid_request',
+      'execution temp root must be a real directory',
+      tempCheck?.unavailableFields
+        ? directoryIdentityCapability('temp', tempCheck.unavailableFields)
+        : null,
+    );
   }
+  const tempIdentity = tempCheck.identity;
   const tempReal = tempIdentity.path;
   const normalizedDenyReadRoots = [];
   for (const requested of profileCheck.denyReadRoots) {

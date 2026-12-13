@@ -186,6 +186,112 @@ test('native_execution_backend_observation_is_explicit', async () => {
   }
 });
 
+test('fence_reports_locatable_missing_filesystem_identity_capabilities', () => {
+  const parent = realpathSync.native(
+    mkdtempSync(path.join(tmpdir(), 'relay-fence-capability-')),
+  );
+  const workspace = path.join(parent, 'workspace');
+  const tempRoot = path.join(parent, 'temp');
+  mkdirSync(workspace);
+  mkdirSync(tempRoot);
+  const preloadPath = path.join(parent, 'inject-directory-identity-capability.cjs');
+  writeFileSync(preloadPath, `
+    const fsPromises = require('node:fs/promises');
+    const path = require('node:path');
+    const { syncBuiltinESMExports } = require('node:module');
+    const originalLstat = fsPromises.lstat.bind(fsPromises);
+    fsPromises.lstat = async function injectedIdentityCapability(target, options) {
+      const stats = await originalLstat(target, options);
+      if (path.resolve(String(target)) !== process.env.RELAY_FENCE_IDENTITY_TARGET) {
+        return stats;
+      }
+      const field = process.env.RELAY_FENCE_IDENTITY_FIELD;
+      const mutation = process.env.RELAY_FENCE_IDENTITY_MUTATION;
+      return {
+        dev: stats.dev,
+        ino: stats.ino,
+        birthtimeNs: stats.birthtimeNs,
+        [field]: mutation === 'zero' ? 0n : undefined,
+        isDirectory: () => stats.isDirectory(),
+        isSymbolicLink: () => stats.isSymbolicLink(),
+      };
+    };
+    syncBuiltinESMExports();
+  `, 'utf8');
+
+  try {
+    const scenarios = [
+      { field: 'dev', mutation: 'missing' },
+      { field: 'ino', mutation: 'zero' },
+      { field: 'birthtimeNs', mutation: 'missing' },
+    ];
+    for (const scenario of scenarios) {
+      const child = spawnSync(process.execPath, [
+        '--require',
+        preloadPath,
+        '--input-type=module',
+        '-e',
+        `
+          const { validateCollabExecutionFenceHandle } = await import(
+            process.env.RELAY_FENCE_MODULE_URL
+          );
+          const workspaceRoot = process.env.RELAY_FENCE_IDENTITY_TARGET;
+          const tempRoot = process.env.RELAY_FENCE_TEMP_ROOT;
+          const writeScope = ['src/**'];
+          const result = await validateCollabExecutionFenceHandle({
+            verified: true,
+            backend: 'sandbox-exec',
+            workspaceRoot,
+            tempRoot,
+            writeScope,
+            network: false,
+            networkPolicy: 'denied',
+            wrapInvocation() {},
+          }, {
+            workspaceRoot,
+            writeScope,
+            factoryVerified: true,
+            captureIdentity: true,
+          });
+          process.stdout.write(JSON.stringify(result));
+        `,
+      ], {
+        cwd: process.cwd(),
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          RELAY_FENCE_IDENTITY_FIELD: scenario.field,
+          RELAY_FENCE_IDENTITY_MUTATION: scenario.mutation,
+          RELAY_FENCE_IDENTITY_TARGET: workspace,
+          RELAY_FENCE_MODULE_URL: new URL(
+            '../src/engines/collab/execution-fence.mjs',
+            import.meta.url,
+          ).href,
+          RELAY_FENCE_TEMP_ROOT: tempRoot,
+        },
+      });
+      assert.equal(child.status, 0, child.stderr);
+      const result = JSON.parse(child.stdout);
+      assert.equal(result.ok, false, JSON.stringify(result));
+      assert.equal(result.status, 'invalid_request');
+      assert.equal(result.code, 'session_fence_mismatch');
+      assert.equal(result.details?.role, 'workspace');
+      assert.equal(result.details?.capability, 'stable_directory_identity');
+      assert.deepEqual(result.details?.unavailableFields, [scenario.field]);
+      assert.equal(
+        result.message,
+        'execution fence workspace filesystem identity is unavailable or changed',
+      );
+      assert.doesNotMatch(
+        JSON.stringify(result),
+        new RegExp(workspace.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+      );
+    }
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
 test('windows_private_mode_fixture_does_not_claim_real_acl_enforcement', () => {
   const directory = {
     mode: 0o40777,
