@@ -170,6 +170,13 @@ const waitFor = async (probe, {
 const sha256 = (value) =>
   `sha256:${createHash('sha256').update(value).digest('hex')}`;
 
+const assertFileArtifactCapabilityFailure = (result) => {
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.status, 'capability_unavailable', JSON.stringify(result));
+  assert.equal(result.code, 'artifact_read_capability_unavailable', JSON.stringify(result));
+  assert.equal(result.details?.capability, 'linux_proc_fd_dirfd_open', JSON.stringify(result));
+};
+
 const addTask = (root, task, title, acceptance) => {
   const tasksPath = path.join(root, 'TASKS.md');
   const text = readFileSync(tasksPath, 'utf8');
@@ -3637,22 +3644,27 @@ test('result_workspace_release_uses_directory_cleanup', async () => {
     ref: { kind: 'file', path: 'result.json' },
     expectedSha256: sha256(resultBytes),
   });
-  assert.equal(recorded.ok, true, JSON.stringify(recorded));
-  const writtenReleased = await live.manager.releaseWriterWorktree({
-    runId,
-    nodeId: 'node-live-written',
-  });
-  assert.equal(writtenReleased.ok, true, JSON.stringify(writtenReleased));
-  assert.deepEqual(writtenReleased.cleanup.files, ['result.json']);
-  assert.deepEqual(writtenReleased.cleanup.directories, ['.tmp']);
-  assert.deepEqual(writtenReleased.cleanup.preserved, []);
-  assert.equal(existsSync(writtenWorkspace.workspace.path), false);
-  const verifiedDurable = await live.manager.verifyArtifact({
-    runId,
-    artifactId: recorded.artifact.artifactId,
-  });
-  assert.equal(verifiedDurable.ok, true, JSON.stringify(verifiedDurable));
-  assert.equal(verifiedDurable.actual, sha256(resultBytes));
+  const fileArtifactBytesAvailable = recorded.ok;
+  if (fileArtifactBytesAvailable) {
+    const writtenReleased = await live.manager.releaseWriterWorktree({
+      runId,
+      nodeId: 'node-live-written',
+    });
+    assert.equal(writtenReleased.ok, true, JSON.stringify(writtenReleased));
+    assert.deepEqual(writtenReleased.cleanup.files, ['result.json']);
+    assert.deepEqual(writtenReleased.cleanup.directories, ['.tmp']);
+    assert.deepEqual(writtenReleased.cleanup.preserved, []);
+    assert.equal(existsSync(writtenWorkspace.workspace.path), false);
+    const verifiedDurable = await live.manager.verifyArtifact({
+      runId,
+      artifactId: recorded.artifact.artifactId,
+    });
+    assert.equal(verifiedDurable.ok, true, JSON.stringify(verifiedDurable));
+    assert.equal(verifiedDurable.actual, sha256(resultBytes));
+  } else {
+    assertFileArtifactCapabilityFailure(recorded);
+    rmSync(resultPath);
+  }
 
   const unknownWorkspace = await live.manager.createResultWorkspace({
     runId,
@@ -3674,7 +3686,12 @@ test('result_workspace_release_uses_directory_cleanup', async () => {
     ref: { kind: 'file', path: 'result.json' },
     expectedSha256: sha256(resultBytes),
   });
-  assert.equal(unknownRecorded.ok, true, JSON.stringify(unknownRecorded));
+  if (fileArtifactBytesAvailable) {
+    assert.equal(unknownRecorded.ok, true, JSON.stringify(unknownRecorded));
+  } else {
+    assertFileArtifactCapabilityFailure(unknownRecorded);
+    rmSync(unknownResultPath);
+  }
   const userAddedPath = path.join(unknownWorkspace.workspace.path, 'user-note.txt');
   writeFileSync(userAddedPath, 'preserve live user content\n', 'utf8');
   const unknownReleased = await live.manager.releaseWriterWorktree({
@@ -3688,7 +3705,11 @@ test('result_workspace_release_uses_directory_cleanup', async () => {
     path: 'user-note.txt',
     reason: 'unknown_content',
   }]);
-  assert.equal(readFileSync(unknownResultPath, 'utf8'), resultBytes);
+  if (fileArtifactBytesAvailable) {
+    assert.equal(readFileSync(unknownResultPath, 'utf8'), resultBytes);
+  } else {
+    assert.equal(existsSync(unknownResultPath), false);
+  }
   assert.equal(readFileSync(userAddedPath, 'utf8'), 'preserve live user content\n');
 
   const legacyWorkspace = await live.manager.createResultWorkspace({
@@ -3711,26 +3732,31 @@ test('result_workspace_release_uses_directory_cleanup', async () => {
     ref: { kind: 'file', path: 'legacy.json' },
     expectedSha256: sha256(resultBytes),
   });
-  assert.equal(legacyRecorded.ok, true, JSON.stringify(legacyRecorded));
-  const artifactsPath = path.join(runRoot, 'artifacts.json');
-  const legacyArtifacts = JSON.parse(readFileSync(artifactsPath, 'utf8'));
-  const persistedLegacy = legacyArtifacts.artifacts.find(
-    (artifact) => artifact.artifactId === legacyRecorded.artifact.artifactId,
-  );
-  delete persistedLegacy.durableBytes;
-  writeFileSync(artifactsPath, `${JSON.stringify(legacyArtifacts, null, 2)}\n`, 'utf8');
-  const legacyReleased = await live.manager.releaseWriterWorktree({
-    runId,
-    nodeId: 'node-live-legacy',
-  });
-  assert.equal(legacyReleased.ok, false, JSON.stringify(legacyReleased));
-  assert.equal(legacyReleased.status, 'preserved', JSON.stringify(legacyReleased));
-  assert.equal(legacyReleased.code, 'artifact_referenced', JSON.stringify(legacyReleased));
-  assert.deepEqual(legacyReleased.details.preserved, [{
-    path: 'legacy.json',
-    reason: 'artifact_referenced',
-  }]);
-  assert.equal(readFileSync(legacyResultPath, 'utf8'), resultBytes);
+  if (fileArtifactBytesAvailable) {
+    assert.equal(legacyRecorded.ok, true, JSON.stringify(legacyRecorded));
+    const artifactsPath = path.join(runRoot, 'artifacts.json');
+    const legacyArtifacts = JSON.parse(readFileSync(artifactsPath, 'utf8'));
+    const persistedLegacy = legacyArtifacts.artifacts.find(
+      (artifact) => artifact.artifactId === legacyRecorded.artifact.artifactId,
+    );
+    delete persistedLegacy.durableBytes;
+    writeFileSync(artifactsPath, `${JSON.stringify(legacyArtifacts, null, 2)}\n`, 'utf8');
+    const legacyReleased = await live.manager.releaseWriterWorktree({
+      runId,
+      nodeId: 'node-live-legacy',
+    });
+    assert.equal(legacyReleased.ok, false, JSON.stringify(legacyReleased));
+    assert.equal(legacyReleased.status, 'preserved', JSON.stringify(legacyReleased));
+    assert.equal(legacyReleased.code, 'artifact_referenced', JSON.stringify(legacyReleased));
+    assert.deepEqual(legacyReleased.details.preserved, [{
+      path: 'legacy.json',
+      reason: 'artifact_referenced',
+    }]);
+    assert.equal(readFileSync(legacyResultPath, 'utf8'), resultBytes);
+  } else {
+    assertFileArtifactCapabilityFailure(legacyRecorded);
+    rmSync(legacyResultPath);
+  }
   await resultWorkspaceCreationPreservesReplacement();
   await resultWorkspaceCleanupPreservesReplacement();
 });
@@ -3797,7 +3823,10 @@ const resultWorkspaceCleanupPreservesReplacement = async () => {
     ref: { kind: 'file', path: 'artifacts/result.json' },
     expectedSha256: sha256(resultBytes),
   });
-  assert.equal(recorded.ok, true, JSON.stringify(recorded));
+  if (!recorded.ok) {
+    assertFileArtifactCapabilityFailure(recorded);
+    return;
+  }
   const outside = tempRoot('result-release-outside');
   const outsideResult = path.join(outside, 'result.json');
   writeFileSync(outsideResult, resultBytes, 'utf8');
@@ -3920,6 +3949,146 @@ test('result_workspace_release_rejects_ancestor_swap_after_quarantine_rescan', a
     runtimeState.worktrees.find((entry) => entry.nodeId === nodeId).status,
     'active',
   );
+});
+
+test('result_workspace_release_rejects_same_size_artifact_tampering_across_quarantine', async (t) => {
+  const setup = async ({ tag, nodeId, count }) => {
+    const root = await initRepository(tag);
+    const runId = `run-${tag}`;
+    const baseSha = git(root, 'rev-parse', 'HEAD');
+    const live = await createSyntheticFencedCollabWorktreeManager({ controlRoot: root });
+    const created = await live.manager.createResultWorkspace({
+      runId,
+      nodeId,
+      baseSha,
+      inputRefs: [],
+      dependencies: [],
+      environment: {},
+      gitInputs: [],
+      adapterId: 'synthetic',
+    });
+    assert.equal(created.ok, true, JSON.stringify(created));
+
+    const runRoot = path.join(root, '.relay', 'collab', runId);
+    mkdirSync(path.join(runRoot, 'artifact-bytes'), { recursive: true });
+    const artifacts = [];
+    const files = [];
+    for (let index = 0; index < count; index += 1) {
+      const suffix = String(index).padStart(3, '0');
+      const artifactId = `artifact-${suffix}`;
+      const relative = `artifacts/${artifactId}/result.txt`;
+      const original = Buffer.from(`artifact ${suffix} safe result\n`, 'utf8');
+      const tampered = Buffer.from(`artifact ${suffix} evil result\n`, 'utf8');
+      assert.equal(tampered.length, original.length);
+      const digest = sha256(original);
+      const absolute = path.join(created.workspace.path, ...relative.split('/'));
+      mkdirSync(path.dirname(absolute), { recursive: true });
+      writeFileSync(absolute, original);
+      const durablePath = `.relay/collab/${runId}/artifact-bytes/${artifactId}.blob`;
+      writeFileSync(path.join(root, ...durablePath.split('/')), original);
+      artifacts.push({
+        runId,
+        nodeId,
+        turnId: `turn-${suffix}`,
+        artifactId,
+        ref: { kind: 'file', path: relative },
+        sha256: digest,
+        bytes: original.length,
+        durableBytes: {
+          version: 1,
+          path: durablePath,
+          bytes: original.length,
+          sha256: digest,
+        },
+      });
+      files.push({ relative, original, tampered, absolute });
+    }
+    writeFileSync(
+      path.join(runRoot, 'artifacts.json'),
+      `${JSON.stringify({ version: 1, runId, artifacts }, null, 2)}\n`,
+      'utf8',
+    );
+    return {
+      root,
+      runId,
+      nodeId,
+      live,
+      created,
+      runRoot,
+      files,
+    };
+  };
+
+  const assertPreservedTamper = (fixture, target, released) => {
+    assert.equal(released.ok, false, JSON.stringify(released));
+    assert.equal(released.status, 'preserved', JSON.stringify(released));
+    assert.equal(released.code, 'artifact_hash_mismatch', JSON.stringify(released));
+    assert.deepEqual(released.details?.preserved, [{
+      path: target.relative,
+      reason: 'artifact_hash_mismatch',
+    }]);
+    assert.deepEqual(readFileSync(target.absolute), target.tampered);
+    const runtimeState = JSON.parse(
+      readFileSync(path.join(fixture.runRoot, 'worktrees.json'), 'utf8'),
+    );
+    assert.equal(
+      runtimeState.worktrees.find((entry) => entry.nodeId === fixture.nodeId).status,
+      'active',
+    );
+  };
+
+  await t.test('before release', async () => {
+    const fixture = await setup({
+      tag: 'result-same-size-before-release',
+      nodeId: 'node-before-release',
+      count: 1,
+    });
+    const target = fixture.files[0];
+    writeFileSync(target.absolute, target.tampered);
+    const released = await fixture.live.manager.releaseWriterWorktree({
+      runId: fixture.runId,
+      nodeId: fixture.nodeId,
+    });
+    assertPreservedTamper(fixture, target, released);
+  });
+
+  await t.test('between confirmed plan and quarantine', async () => {
+    const fixture = await setup({
+      tag: 'result-same-size-before-quarantine',
+      nodeId: 'node-before-quarantine',
+      count: 1,
+    });
+    const target = fixture.files[0];
+    const released = await fixture.live.manager.releaseWriterWorktree({
+      runId: fixture.runId,
+      nodeId: fixture.nodeId,
+      beforeResultWorkspaceDelete: async () => {
+        writeFileSync(target.absolute, target.tampered);
+      },
+    });
+    assertPreservedTamper(fixture, target, released);
+  });
+
+  await t.test('after quarantine rescan', async () => {
+    const fixture = await setup({
+      tag: 'result-same-size-post-quarantine',
+      nodeId: 'node-post-quarantine',
+      count: 2,
+    });
+    const target = fixture.files[1];
+    const released = await fixture.live.manager.releaseWriterWorktree({
+      runId: fixture.runId,
+      nodeId: fixture.nodeId,
+      afterResultWorkspaceFileDelete: async ({ path: quarantinedPath, relative }) => {
+        if (relative !== fixture.files[0].relative) return;
+        writeFileSync(
+          path.join(quarantinedPath, ...target.relative.split('/')),
+          target.tampered,
+        );
+      },
+    });
+    assertPreservedTamper(fixture, target, released);
+  });
 });
 
 const capturedWriter = (files, body = {}) => {

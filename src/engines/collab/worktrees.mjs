@@ -623,6 +623,7 @@ const readDurableFileArtifact = async ({
     || durable.path !== durableFileArtifactRelative(artifact.runId, artifact.artifactId)
     || !Number.isSafeInteger(durable.bytes)
     || durable.bytes < 0
+    || durable.bytes > MAX_ARTIFACT_BYTES
     || !/^sha256:[0-9a-f]{64}$/.test(String(durable.sha256 || ''))
     || durable.sha256 !== artifact.sha256
   ) {
@@ -675,6 +676,62 @@ const readDurableFileArtifact = async ({
     present: true,
     path: verified.path,
     bytes,
+  });
+};
+
+const inspectDurableFileArtifactForRelease = async ({ root, artifact }) => {
+  const durable = artifact?.durableBytes;
+  if (durable === undefined) return success('missing', { present: false });
+  if (
+    !durable
+    || durable.version !== 1
+    || durable.path !== durableFileArtifactRelative(artifact.runId, artifact.artifactId)
+    || !Number.isSafeInteger(durable.bytes)
+    || durable.bytes < 0
+    || !/^sha256:[0-9a-f]{64}$/.test(String(durable.sha256 || ''))
+    || durable.sha256 !== artifact.sha256
+  ) {
+    return failure(
+      'paused',
+      'runtime_state_corrupt',
+      'durable file artifact metadata is invalid',
+    );
+  }
+  const absolute = path.resolve(root, ...durable.path.split('/'));
+  if (!contained(root, absolute)) {
+    return failure('paused', 'path_escape', 'durable file artifact escapes the repository');
+  }
+  try {
+    await assertNoSymlinkComponents(root, path.posix.dirname(durable.path), 'durable file artifact');
+  } catch (error) {
+    return failure('paused', 'symlink_escape', error?.message || String(error));
+  }
+  const info = await lstat(absolute, { bigint: true }).catch((error) => {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (
+    !info
+    || info.isSymbolicLink()
+    || !info.isFile()
+    || info.nlink !== 1n
+  ) {
+    return failure(
+      'paused',
+      'artifact_bytes_missing',
+      'durable file artifact is missing or aliased',
+    );
+  }
+  if (info.size !== BigInt(durable.bytes)) {
+    return failure(
+      'paused',
+      'artifact_bytes_mismatch',
+      'durable file artifact bytes changed',
+    );
+  }
+  return success('available', {
+    present: true,
+    bytes: durable.bytes,
   });
 };
 
@@ -2339,7 +2396,6 @@ const resultWorkspaceReleasePlan = async ({
   nodeId,
   absolute,
   artifacts,
-  artifactReadCapability,
 }) => {
   const identity = await workspaceDirectoryIdentity(absolute);
   const rootInfo = await lstat(absolute, { bigint: true });
@@ -2352,6 +2408,7 @@ const resultWorkspaceReleasePlan = async ({
       .map((artifact) => [artifact.ref.path, artifact]),
   );
   const allowedFiles = [];
+  const allowedArtifacts = [];
   const allowedDirectories = new Set();
   const preserved = [];
   const walk = async (directory, relativeDirectory = '') => {
@@ -2409,32 +2466,42 @@ const resultWorkspaceReleasePlan = async ({
         preserved.push({ path: relative, reason: 'unknown_content' });
         continue;
       }
-      const durable = await readDurableFileArtifact({
+      const durable = await inspectDurableFileArtifactForRelease({
         root,
         artifact,
-        capability: artifactReadCapability,
       });
       if (!durable.ok) return durable;
       if (!durable.present) {
         preserved.push({ path: relative, reason: 'artifact_referenced' });
         continue;
       }
-      const currentArtifact = await readVerifiedArtifactFile({
-        root: absolute,
-        relative,
-        label: 'result workspace artifact',
-        maxBytes: MAX_ARTIFACT_BYTES,
-        capability: artifactReadCapability,
-      });
-      if (
-        !currentArtifact.ok
-        || sha256(currentArtifact.bytes) !== artifact.sha256
-      ) {
+      const entryIdentity = workspaceEntryIdentity(relative, info, 'file');
+      let currentBytes;
+      try {
+        currentBytes = await readResultWorkspaceFileForRelease({
+          workspace: absolute,
+          relative,
+          expected: entryIdentity,
+          expectedBytes: durable.bytes,
+        });
+      } catch (error) {
+        return failure(
+          'paused',
+          error?.code || 'workspace_status_unavailable',
+          error?.message || String(error),
+        );
+      }
+      if (sha256(currentBytes) !== artifact.sha256) {
         preserved.push({ path: relative, reason: 'artifact_hash_mismatch' });
         continue;
       }
       allowedFiles.push(relative);
-      entryIdentities.push(workspaceEntryIdentity(relative, info, 'file'));
+      allowedArtifacts.push({
+        path: relative,
+        digest: artifact.sha256,
+        bytes: durable.bytes,
+      });
+      entryIdentities.push(entryIdentity);
     }
     return success('ready');
   };
@@ -2456,6 +2523,9 @@ const resultWorkspaceReleasePlan = async ({
   return success('ready', {
     identity,
     allowedFiles: allowedFiles.sort(),
+    allowedArtifacts: allowedArtifacts.sort(
+      (left, right) => left.path.localeCompare(right.path),
+    ),
     allowedDirectories: [...allowedDirectories].sort(
       (left, right) => right.split('/').length - left.split('/').length
         || right.localeCompare(left),
@@ -2498,6 +2568,57 @@ const workspaceEntryIdentity = (relative, info, kind) => {
     birthtimeNs: workspaceBirthtimeIdentity(info),
     nlink: kind === 'file' ? String(info.nlink) : null,
   };
+};
+
+const readResultWorkspaceFileForRelease = async ({
+  workspace,
+  relative,
+  expected,
+  expectedBytes,
+}) => {
+  const absolute = path.join(workspace, ...relative.split('/'));
+  let handle = null;
+  try {
+    handle = await open(absolute, artifactFileReadFlags);
+    const opened = await handle.stat({ bigint: true });
+    if (opened.size !== BigInt(expectedBytes)) {
+      throw Object.assign(
+        new Error(`workspace release file size changed: ${relative}`),
+        { code: 'artifact_hash_mismatch' },
+      );
+    }
+    if (
+      !sameWorkspaceEntryIdentity(
+        expected,
+        workspaceEntryIdentity(relative, opened, 'file'),
+      )
+    ) {
+      throw workspaceIdentityMismatch(
+        `workspace release file changed before it could be read: ${relative}`,
+      );
+    }
+    const bytes = await handle.readFile();
+    const finalInfo = await handle.stat({ bigint: true });
+    if (finalInfo.size !== BigInt(expectedBytes)) {
+      throw Object.assign(
+        new Error(`workspace release file size changed while it was read: ${relative}`),
+        { code: 'artifact_hash_mismatch' },
+      );
+    }
+    if (
+      !sameWorkspaceEntryIdentity(
+        expected,
+        workspaceEntryIdentity(relative, finalInfo, 'file'),
+      )
+    ) {
+      throw workspaceIdentityMismatch(
+        `workspace release file changed while it was read: ${relative}`,
+      );
+    }
+    return bytes;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
 };
 
 const sameWorkspaceEntryIdentity = (left, right) =>
@@ -2639,6 +2760,7 @@ const assertWorkspaceReleaseEntryAndAncestors = async ({
 const sameWorkspaceReleaseTopology = (left, right) =>
   Boolean(left && right)
   && JSON.stringify(left.allowedFiles) === JSON.stringify(right.allowedFiles)
+  && JSON.stringify(left.allowedArtifacts) === JSON.stringify(right.allowedArtifacts)
   && JSON.stringify(left.allowedDirectories) === JSON.stringify(right.allowedDirectories)
   && JSON.stringify(left.entryIdentities) === JSON.stringify(right.entryIdentities);
 
@@ -4137,7 +4259,6 @@ export const createCollabWorktreeManager = ({
               nodeId,
               absolute: workspace.absolute,
               artifacts: readArtifacts.state.artifacts,
-              artifactReadCapability: fileArtifactReadCapability,
             });
           } catch (error) {
             return restoreActive(
@@ -4211,7 +4332,6 @@ export const createCollabWorktreeManager = ({
               nodeId,
               absolute: workspace.absolute,
               artifacts: readArtifacts.state.artifacts,
-              artifactReadCapability: fileArtifactReadCapability,
             });
           } catch (error) {
             return restoreActive(
@@ -4308,7 +4428,6 @@ export const createCollabWorktreeManager = ({
               nodeId,
               absolute: quarantineWorkspace,
               artifacts: readArtifacts.state.artifacts,
-              artifactReadCapability: fileArtifactReadCapability,
             });
             if (!quarantinedPlan.ok) {
               throw Object.assign(
@@ -4328,6 +4447,9 @@ export const createCollabWorktreeManager = ({
             const entryIdentities = new Map(
               quarantinedPlan.entryIdentities.map((entry) => [entry.path, entry]),
             );
+            const artifactSpecs = new Map(
+              quarantinedPlan.allowedArtifacts.map((entry) => [entry.path, entry]),
+            );
             for (const relative of quarantinedPlan.allowedFiles) {
               await assertWorkspaceDirectoryChain(quarantineWorkspaceChain);
               const beforeDelete = await workspaceDirectoryIdentity(quarantineWorkspace);
@@ -4342,6 +4464,50 @@ export const createCollabWorktreeManager = ({
                 relative,
                 entryIdentities,
               });
+              const artifactSpec = artifactSpecs.get(relative);
+              if (artifactSpec) {
+                let currentBytes;
+                try {
+                  currentBytes = await readResultWorkspaceFileForRelease({
+                    workspace: quarantineWorkspace,
+                    relative,
+                    expected: entryIdentities.get(relative),
+                    expectedBytes: artifactSpec.bytes,
+                  });
+                } catch (error) {
+                  throw Object.assign(
+                    new Error(error?.message || String(error)),
+                    {
+                      code: error?.code || 'workspace_identity_mismatch',
+                      details: {
+                        preserved: [{
+                          path: workspace.absolute,
+                          reason: error?.code || 'workspace_identity_mismatch',
+                        }],
+                      },
+                    },
+                  );
+                }
+                if (sha256(currentBytes) !== artifactSpec.digest) {
+                  throw Object.assign(
+                    new Error(`result workspace artifact content changed: ${relative}`),
+                    {
+                      code: 'artifact_hash_mismatch',
+                      details: {
+                        preserved: [{
+                          path: relative,
+                          reason: 'artifact_hash_mismatch',
+                        }],
+                      },
+                    },
+                  );
+                }
+                await assertWorkspaceReleaseEntryAndAncestors({
+                  workspace: quarantineWorkspace,
+                  relative,
+                  entryIdentities,
+                });
+              }
               await unlink(path.join(quarantineWorkspace, ...relative.split('/')));
               if (afterResultWorkspaceFileDelete !== null) {
                 await afterResultWorkspaceFileDelete({
