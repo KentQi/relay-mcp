@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { dispatch } from '../src/contract.mjs';
 import { listUnmergedTaskBranches } from '../src/engines/worktree.mjs';
 import { ensureBindingLedger, publishRootBinding, readClaimGeneration } from '../src/engines/collab/store.mjs';
+import { readGitObjectFormat } from '../src/engines/facts.mjs';
 import { acquireRepoLock, releaseRepoLock, serializeLock, writeProtocolFile, __setLockTimingForTest } from '../src/util.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1161,6 +1162,42 @@ try {
     const afterDelete = await listUnmergedTaskBranches(root);
     ok(!afterDelete.includes('relay/T102'), '不存在的分支不会作为未合并结果返回', afterDelete.join(','));
     ok(git(root, 'rev-parse', '--verify', 'refs/heads/relay/T101').length === 40 && base !== git(root, 'rev-parse', 'HEAD'), '查询不修改分支或 HEAD');
+  }
+  {
+    console.log('\n== L10: actual repository object formats ==');
+    for (const objectFormat of ['sha1', 'sha256']) {
+      const root = mkTmp(`object-format-${objectFormat}`);
+      try {
+        execFileSync('git', [
+          'init',
+          '-q',
+          '-b',
+          'main',
+          `--object-format=${objectFormat}`,
+          root,
+        ]);
+      } catch (error) {
+        if (objectFormat === 'sha256') {
+          skip('L10: SHA-256 object format', error?.stderr?.toString() || error?.message || String(error));
+          continue;
+        }
+        throw error;
+      }
+      git(root, 'config', 'user.name', 'fixture');
+      git(root, 'config', 'user.email', 'fixture@example.invalid');
+      git(root, 'commit', '--allow-empty', '-qm', 'base');
+      const detected = await readGitObjectFormat(root);
+      const head = git(root, 'rev-parse', 'HEAD');
+      ok(
+        detected === objectFormat && head.length === (objectFormat === 'sha256' ? 64 : 40),
+        `L10: ${objectFormat} 仓库按实际格式读取完整 oid`,
+        `${detected}/${head.length}`,
+      );
+      ok(
+        git(root, 'rev-parse', '--show-object-format') === objectFormat,
+        `L10: ${objectFormat} 夹具没有被默认 SHA-1 伪装`,
+      );
+    }
   }
 
 } catch (e) {

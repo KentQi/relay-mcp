@@ -1627,6 +1627,20 @@ test('_preflight_mutations_happen_before_any_write_and_post_create_failure_rolls
     );
     chmodSync(hook, 0o755);
     const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+    const target = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      'run-preflight',
+      'worktrees',
+      'node-b',
+    );
+    let injected = false;
+    const injector = setInterval(() => {
+      if (injected || !existsSync(target)) return;
+      injected = true;
+      writeFileSync(path.join(repo.root, 'late-user-change.txt'), 'user raced creation\n');
+    }, 1);
     const postCreate = await manager.manager.createWriterWorktree({
       runId: 'run-preflight',
       nodeId: 'node-b',
@@ -1638,19 +1652,14 @@ test('_preflight_mutations_happen_before_any_write_and_post_create_failure_rolls
       dependencies: [],
       environment: { node: process.version },
       gitInputs: [],
-    });
+    }).finally(() => clearInterval(injector));
     assert.equal(postCreate.ok, false);
     assert.equal(postCreate.code, 'user_state_changed');
-    assert.equal(existsSync(path.join(
-      repo.root,
-      '.relay',
-      'collab',
-      'run-preflight',
-      'worktrees',
-      'node-b',
-    )), false);
+    assert.equal(injected, true);
+    assert.equal(existsSync(target), false);
     assert.equal(readFileSync(path.join(repo.root, '.env'), 'utf8'), 'LOCAL_ONLY=1\n');
-    assert.equal(readFileSync(path.join(repo.root, 'hook-local.txt'), 'utf8'), 'hook-local\n');
+    assert.equal(readFileSync(path.join(repo.root, 'late-user-change.txt'), 'utf8'), 'user raced creation\n');
+    assert.equal(existsSync(path.join(repo.root, 'hook-local.txt')), false);
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }
@@ -3692,8 +3701,17 @@ test('two_writers_get_distinct_worktrees_and_artifact_hash_is_recomputable', asy
       runId: 'run-1',
       artifactId: recorded.artifact.artifactId,
     });
-    assert.equal(verified.ok, false);
-    assert.equal(verified.code, 'artifact_hash_mismatch');
+    assert.equal(verified.ok, true, JSON.stringify(verified));
+    assert.equal(verified.actual, expected);
+    const durablePath = path.join(repo.root, ...verified.artifact.durableBytes.path.split('/'));
+    chmodSync(durablePath, 0o600);
+    writeFileSync(durablePath, 'durable tampered\n');
+    const durableTampered = await manager.manager.verifyArtifact({
+      runId: 'run-1',
+      artifactId: recorded.artifact.artifactId,
+    });
+    assert.equal(durableTampered.ok, false);
+    assert.equal(durableTampered.code, 'artifact_bytes_mismatch');
 
     writeFileSync(path.join(second.worktree.path, '.env'), 'TOKEN=local-only\n');
     const preserved = await manager.manager.releaseWriterWorktree({

@@ -9,6 +9,7 @@ import {
   realpath,
   rm,
   rmdir,
+  stat,
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,6 +25,10 @@ import {
 } from './execution-fence.mjs';
 import { validateCollabWrite } from './permissions.mjs';
 import {
+  isGitObjectId,
+  readGitObjectFormat,
+} from '../facts.mjs';
+import {
   assertRootBindingCurrent,
   collabApprovedScopeDigest,
   collabCandidateApprovalDigest,
@@ -37,15 +42,22 @@ import { createCollabWorktreeManager } from './worktrees.mjs';
 import {
   assertNoSymlinkComponents,
   claimLockExpiry,
-  gitRun,
+  gitRun as rawGitRun,
   parseLockContent,
 } from '../../util.mjs';
 import '../session.mjs';
 
 const FINALIZE_VERSION = 1;
-const SHA_RE = /^[0-9a-f]{40}$/;
+const SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const FINALIZE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const COMPONENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const WINDOWS_RESERVED_COMPONENT_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const safePathComponent = (value) => (
+  COMPONENT_ID_RE.test(String(value || ''))
+  && !/[. ]$/.test(String(value || ''))
+  && !WINDOWS_RESERVED_COMPONENT_RE.test(String(value || ''))
+);
 const ACCEPTANCE_COPY_SKIP = new Set(['.git', '.relay', 'node_modules']);
 const ACCEPTANCE_SENSITIVE = new Set([
   '.env',
@@ -58,6 +70,76 @@ const ACCEPTANCE_SENSITIVE = new Set([
 ]);
 const MAX_ACCEPTANCE_FILES = 10_000;
 const MAX_ACCEPTANCE_BYTES = 128 * 1024 * 1024;
+const literalGitEnv = {
+  GIT_NO_REPLACE_OBJECTS: '1',
+  GIT_OPTIONAL_LOCKS: '0',
+};
+const noHooksPath = process.platform === 'win32' ? 'NUL' : '/dev/null';
+const nullConfigPath = process.platform === 'win32' ? 'NUL' : '/dev/null';
+
+const rawGitOptions = {
+  __gitOpts: true,
+  env: {
+    ...literalGitEnv,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: nullConfigPath,
+  },
+};
+
+const disabledFilterArgs = async (root) => {
+  const configured = await rawGitRun(
+    root,
+    'config',
+    '--local',
+    '--name-only',
+    '--get-regexp',
+    '^filter\\..*\\.(clean|smudge|process)$',
+    rawGitOptions,
+  );
+  if (!configured.ok) return [];
+  const drivers = new Set();
+  for (const key of configured.stdout.split('\n').map((line) => line.trim()).filter(Boolean)) {
+    const match = key.match(/^filter\.(.+)\.(?:clean|smudge|process)$/);
+    if (match) drivers.add(match[1]);
+  }
+  return [...drivers].flatMap((driver) => [
+    '-c', `filter.${driver}.clean=`,
+    '-c', `filter.${driver}.smudge=`,
+    '-c', `filter.${driver}.process=`,
+    '-c', `filter.${driver}.required=false`,
+  ]);
+};
+
+const trustedGitArgs = async (root) => [
+  '-c', `core.hooksPath=${noHooksPath}`,
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.untrackedCache=false',
+  '-c', `core.attributesFile=${nullConfigPath}`,
+  '-c', 'submodule.recurse=false',
+  '-c', 'diff.external=',
+  ...await disabledFilterArgs(root),
+];
+
+const gitRun = async (root, ...input) => {
+  const args = [...input];
+  const options = args.at(-1)?.__gitOpts === true ? args.pop() : {};
+  return rawGitRun(
+    root,
+    ...await trustedGitArgs(root),
+    ...args,
+    {
+      ...options,
+      __gitOpts: true,
+      env: {
+        ...process.env,
+        ...(options.env || {}),
+        ...literalGitEnv,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: nullConfigPath,
+      },
+    },
+  );
+};
 const isAcceptanceSensitive = (name) => {
   const lower = name.toLowerCase();
   return (
@@ -452,7 +534,14 @@ const validateArtifactDigests = (artifactDigests) => {
 const captureWorkingTree = async (executionRoot, head) => {
   const indexDir = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-index-'));
   const indexPath = path.join(indexDir, 'index');
-  const env = { GIT_INDEX_FILE: indexPath };
+  const objectFormat = await readGitObjectFormat(executionRoot);
+  if (!objectFormat) {
+    fail('tree_capture_failed', 'repository object format is unavailable');
+  }
+  const env = {
+    ...literalGitEnv,
+    GIT_INDEX_FILE: indexPath,
+  };
   try {
     const readTree = await gitRun(
       executionRoot,
@@ -477,7 +566,7 @@ const captureWorkingTree = async (executionRoot, head) => {
       'write-tree',
       { __gitOpts: true, env },
     );
-    if (!written.ok || !SHA_RE.test(written.stdout.trim())) {
+    if (!written.ok || !isGitObjectId(written.stdout.trim(), objectFormat)) {
       fail('tree_capture_failed', written.stderr || written.stdout || 'git write-tree failed');
     }
     return written.stdout.trim();
@@ -487,7 +576,10 @@ const captureWorkingTree = async (executionRoot, head) => {
 };
 
 const gitOrFail = async (root, ...args) => {
-  const result = await gitRun(root, ...args);
+  const result = await gitRun(root, ...args, {
+    __gitOpts: true,
+    env: { ...literalGitEnv },
+  });
   if (!result.ok) {
     fail('git_error', result.stderr || result.stdout || `git ${args.join(' ')} failed`);
   }
@@ -514,6 +606,44 @@ const candidateRootFor = (controlRoot, runId, finalizeId) => path.join(
   'finalize',
   finalizeId,
   'candidate',
+);
+
+const directoryIdentity = async (
+  target,
+  label,
+  { requirePrivate = false } = {},
+) => {
+  const lexical = path.resolve(target);
+  const info = await lstat(lexical);
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    fail('symlink_escape', `${label} is not a real directory`);
+  }
+  const [actual, bound] = await Promise.all([
+    realpath(lexical),
+    stat(lexical, { bigint: true }),
+  ]);
+  if (process.platform !== 'win32') {
+    if (
+      typeof process.getuid === 'function'
+      && bound.uid !== BigInt(process.getuid())
+    ) {
+      fail('symlink_escape', `${label} is owned by another user`);
+    }
+    if (requirePrivate && (bound.mode & 0o077n) !== 0n) {
+      fail('symlink_escape', `${label} is not private to the current user`);
+    }
+  }
+  return {
+    actual,
+    dev: bound.dev,
+    ino: bound.ino,
+  };
+};
+
+const sameDirectoryIdentity = (left, right) => (
+  left.actual === right.actual
+  && left.dev === right.dev
+  && left.ino === right.ino
 );
 
 const acceptancePathParts = (sourceRoot, sourcePath) => {
@@ -616,7 +746,9 @@ const gitWithFreshEmptyHooks = async (finalizeRoot, root, ...args) => {
       ...args,
     );
   } finally {
-    await rmdir(hooksRoot);
+    // A cleanup failure must not replace the real Git receipt with an unrelated
+    // filesystem error. The private finalize root keeps any leftover isolated.
+    await rmdir(hooksRoot).catch(() => {});
   }
 };
 
@@ -1832,8 +1964,30 @@ export class CollabFinalizer {
     } catch (error) {
       fail('symlink_escape', error?.message || String(error));
     }
-    await mkdir(finalizeRoot, { recursive: true, mode: 0o700 });
-    if (await registeredWorktree(binding.executionRoot, candidateRoot)) {
+    const finalizeParent = path.dirname(finalizeRoot);
+    await mkdir(finalizeParent, { recursive: true, mode: 0o700 });
+    await assertNoSymlinkComponents(
+      this.controlRoot,
+      path.relative(this.controlRoot, finalizeParent),
+      'candidate finalize parent',
+    );
+    let createdFinalizeRoot = false;
+    try {
+      await mkdir(finalizeRoot, { mode: 0o700 });
+      createdFinalizeRoot = true;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+    }
+    const finalizeIdentityBefore = await directoryIdentity(
+      finalizeRoot,
+      'candidate finalize root',
+      { requirePrivate: createdFinalizeRoot },
+    );
+    const candidateRegistered = await registeredWorktree(
+      binding.executionRoot,
+      candidateRoot,
+    );
+    if (candidateRegistered) {
       const removed = await gitWithFreshEmptyHooks(
         finalizeRoot,
         binding.executionRoot,
@@ -1889,6 +2043,33 @@ export class CollabFinalizer {
     );
     if (!added.ok) {
       fail('candidate_environment_failed', added.stderr || added.stdout || 'git worktree add failed');
+    }
+    try {
+      await assertNoSymlinkComponents(
+        this.controlRoot,
+        path.relative(this.controlRoot, candidateRoot),
+        'candidate root',
+      );
+      const [finalizeIdentityAfter, candidateInfo, candidateActual] = await Promise.all([
+        directoryIdentity(finalizeRoot, 'candidate finalize root'),
+        lstat(candidateRoot),
+        realpath(candidateRoot),
+      ]);
+      if (
+        !sameDirectoryIdentity(finalizeIdentityBefore, finalizeIdentityAfter)
+        || candidateInfo.isSymbolicLink()
+        || !candidateInfo.isDirectory()
+        || path.dirname(candidateActual) !== finalizeIdentityAfter.actual
+        || path.basename(candidateActual) !== path.basename(candidateRoot)
+      ) {
+        fail(
+          'symlink_escape',
+          'candidate root directory identity changed during creation',
+        );
+      }
+    } catch (error) {
+      if (error instanceof CollabFinalizeError) throw error;
+      fail('symlink_escape', error?.message || String(error));
     }
     return {
       path: candidateRoot,
@@ -2373,9 +2554,17 @@ export class CollabFinalizer {
         requestId: options.requestId || null,
       });
     }
+    if (!safePathComponent(runId)) {
+      return receipt({
+        status: COLLAB_STATUSES.REJECTED,
+        code: 'invalid_request',
+        message: 'runId is not a bounded portable path component',
+        requestId: options.requestId || null,
+      });
+    }
     const finalizeId = options.finalizeId
       || collabFinalizeId({ runId, candidateId, evidenceDigest });
-    if (!FINALIZE_ID_RE.test(finalizeId)) {
+    if (!safePathComponent(finalizeId) || !FINALIZE_ID_RE.test(finalizeId)) {
       return receipt({
         status: COLLAB_STATUSES.REJECTED,
         code: 'invalid_request',
