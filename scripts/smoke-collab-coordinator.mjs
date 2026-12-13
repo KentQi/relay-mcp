@@ -1827,6 +1827,7 @@ test('process_tree_ownership_survives_controller_restart', {
       'setInterval(() => {}, 1000);',
     ].join('\n');
     const controllerSource = [
+      "const { readFile, readdir } = await import('node:fs/promises');",
       'const { defaultCommandRunner } = await import(process.env.REGISTRY_MODULE);',
       'void defaultCommandRunner({',
       '  binary: process.execPath,',
@@ -1836,8 +1837,23 @@ test('process_tree_ownership_survives_controller_restart', {
       '  input: null,',
       '  signal: null,',
       '});',
-      'await new Promise((resolve) => setTimeout(resolve, 500));',
-      'process.stdout.write(JSON.stringify({ registered: true }));',
+      'const deadline = Date.now() + 5_000;',
+      'let registered = false;',
+      'while (!registered && Date.now() < deadline) {',
+      '  try {',
+      '    const leaderPid = Number((await readFile(process.env.LEADER_PID_PATH, "utf8")).trim());',
+      '    const names = await readdir(process.env.LEDGER_DIR);',
+      '    for (const name of names.filter((value) => value.endsWith(".json"))) {',
+      '      const record = JSON.parse(await readFile(`${process.env.LEDGER_DIR}/${name}`, "utf8"));',
+      '      if (record.leaderPid === leaderPid) {',
+      '        registered = true;',
+      '        break;',
+      '      }',
+      '    }',
+      '  } catch {}',
+      '  if (!registered) await new Promise((resolve) => setTimeout(resolve, 25));',
+      '}',
+      'process.stdout.write(JSON.stringify({ registered }));',
       'process.exit(0);',
     ].join('\n');
     const controller = spawn(process.execPath, ['--input-type=module', '-e', controllerSource], {
@@ -1879,7 +1895,7 @@ test('process_tree_ownership_survives_controller_restart', {
     });
     assert.equal(controllerExit, 0, controllerStderr);
     const controllerReceipt = JSON.parse(controllerStdout);
-    assert.equal(controllerReceipt.registered, true);
+    assert.equal(controllerReceipt.registered, true, 'process-tree registration was not durable');
     await waitForPath(leaderPidPath);
     ownedLeaderPid = Number(await readFile(leaderPidPath, 'utf8'));
     const ledgerRecords = await Promise.all(
@@ -3100,6 +3116,8 @@ test('live_owner_keeps_lock_across_competing_process_timezone_and_locale', {
     const readyPath = path.join(fixtureDir, 'owner-ready');
     releasePath = path.join(fixtureDir, 'owner-release');
     const ownerDonePath = path.join(fixtureDir, 'owner-callback-done');
+    const ownerStoreDonePath = path.join(fixtureDir, 'owner-store-done');
+    const ownerExitPath = path.join(fixtureDir, 'owner-exit');
     owner = runManagedChild(process.execPath, [
       '--input-type=module',
       '-e',
@@ -3119,6 +3137,8 @@ test('live_owner_keeps_lock_across_competing_process_timezone_and_locale', {
             events: [{ type: 'cross_environment_owner_committed' }],
           };
         });
+        await writeFile(process.env.RELAY_OWNER_STORE_DONE, 'done\\n', { mode: 0o600 });
+        while (!(await exists(process.env.RELAY_OWNER_EXIT))) await sleep(5);
         process.stdout.write(JSON.stringify({ ok: true, pid: process.pid }));
       `,
     ], {
@@ -3129,6 +3149,8 @@ test('live_owner_keeps_lock_across_competing_process_timezone_and_locale', {
         RELAY_OWNER_READY: readyPath,
         RELAY_OWNER_RELEASE: releasePath,
         RELAY_OWNER_DONE: ownerDonePath,
+        RELAY_OWNER_STORE_DONE: ownerStoreDonePath,
+        RELAY_OWNER_EXIT: ownerExitPath,
         TZ: 'Pacific/Honolulu',
         LC_ALL: 'C',
         LANG: 'C',
@@ -3159,7 +3181,10 @@ test('live_owner_keeps_lock_across_competing_process_timezone_and_locale', {
     }
     await writeFile(releasePath, 'release\n', { mode: 0o600 });
 
-    const [entrantResult, ownerResult] = await Promise.all([entrant, owner.result]);
+    const entrantResult = await entrant;
+    await waitForPath(ownerStoreDonePath);
+    await writeFile(ownerExitPath, 'exit\n', { mode: 0o600 });
+    const ownerResult = await owner.result;
     assert.equal(
       entrantRanBeforeOwnerRelease,
       false,
@@ -3691,6 +3716,7 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
     const paths = {
       start: path.join(raceDir, 'start'),
       releaseFirst: path.join(raceDir, 'release-first'),
+      exit: path.join(raceDir, 'exit'),
     };
 
     await writeFile(
@@ -3747,6 +3773,7 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
       const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       const exists = (target) => access(target).then(() => true, () => false);
       const role = process.env.RELAY_RACE_ROLE;
+      let outcome;
       try {
         await writeFile(process.env.RELAY_RACE_READY, \`\${process.pid}\\n\`, { mode: 0o600 });
         while (!(await exists(process.env.RELAY_RACE_START))) await sleep(5);
@@ -3770,15 +3797,18 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
             events: [{ type: 'race_writer_acquired', writer: role }],
           };
         });
-        process.stdout.write(JSON.stringify({ ok: true, role }));
+        outcome = { ok: true, role };
       } catch (error) {
-        process.stdout.write(JSON.stringify({
+        outcome = {
           ok: false,
           role,
           code: error?.code || null,
           message: error?.message || String(error),
-        }));
+        };
       }
+      await writeFile(process.env.RELAY_RACE_DONE, JSON.stringify(outcome), { mode: 0o600 });
+      while (!(await exists(process.env.RELAY_RACE_EXIT))) await sleep(5);
+      process.stdout.write(JSON.stringify(outcome));
     `;
     const childEnv = (role) => ({
       RELAY_RACE_ROOT: root,
@@ -3790,6 +3820,8 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
       RELAY_RACE_RELEASE_FIRST: paths.releaseFirst,
       RELAY_RACE_LOCK: lockPath,
       RELAY_RACE_WITNESS: path.join(raceDir, `${role.toLowerCase()}-witness.json`),
+      RELAY_RACE_DONE: path.join(raceDir, `${role.toLowerCase()}-done.json`),
+      RELAY_RACE_EXIT: paths.exit,
     });
     const childArgs = [
       '--input-type=module',
@@ -3830,6 +3862,11 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
     })}\n`, { mode: 0o600 });
     await writeFile(paths.releaseFirst, 'release\n', { mode: 0o600 });
 
+    await Promise.all([
+      waitForPath(path.join(raceDir, 'a-done.json')),
+      waitForPath(path.join(raceDir, 'b-done.json')),
+    ]);
+    await writeFile(paths.exit, 'exit\n', { mode: 0o600 });
     const [resultA, resultB] = await Promise.all([raceA.result, raceB.result]);
     const outcomeA = JSON.parse(resultA.stdout);
     const outcomeB = JSON.parse(resultB.stdout);
@@ -3882,6 +3919,7 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
     if (raceB?.child.exitCode == null) raceB.child.kill('SIGKILL');
     await writeFile(path.join(root, '.relay', 'stale-lock-race-fixture', 'start'), '').catch(() => {});
     await writeFile(path.join(root, '.relay', 'stale-lock-race-fixture', 'release-first'), 'release\n').catch(() => {});
+    await writeFile(path.join(root, '.relay', 'stale-lock-race-fixture', 'exit'), 'exit\n').catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -6980,8 +7018,15 @@ test('writer_inventory_compares_raw_argv_at_the_final_decision', {
       ...options,
       argvProbe: async (pid) => (
         pid === child.pid
-          ? [process.execPath, viewer, argvChanged ? 'changed-argument' : 'stable-argument']
-          : null
+          ? {
+              state: 'ok',
+              argv: [
+                process.execPath,
+                viewer,
+                argvChanged ? 'changed-argument' : 'stable-argument',
+              ],
+            }
+          : { state: 'unsupported' }
       ),
       onInventoryBarrier: async (stage) => {
         if (stage === 'classification-false') argvChanged = true;
@@ -7006,28 +7051,115 @@ test('writer_inventory_compares_raw_argv_at_the_final_decision', {
   }
 });
 
-test('writer_inventory_rejects_pid_churn_after_final_sampling', {
+test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_executing_node', {
   skip: process.platform === 'win32'
     ? 'POSIX process inventory fixture'
     : false,
   timeout: 30_000,
 }, async () => {
-  const root = await makeRoot('relay writer final sampling ');
-  let churn = null;
+  const root = await makeRoot('relay writer missing argv ');
+  const entry = path.join(root, 'src', 'index.mjs');
+  const viewer = path.join(root, 'viewer.mjs');
+  let child = null;
+  let restoreProcessInventory = null;
+  try {
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [entry], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    await sleep(50);
+    const actual = await execFile('/bin/ps', [
+      '-o',
+      'command=',
+      '-p',
+      String(child.pid),
+    ]);
+    assert.match(actual.stdout, new RegExp(entry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: child.pid,
+      name: 'node',
+      command: `node ${viewer}`,
+    }]);
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const token = 'relay-process-start-v1:linux:1234abcd-0000-4000-8000-123456789abc:123';
+    const failure = await discoverLegacyWriterInventory({
+      platform: 'linux',
+      executableProbe: async () => ({
+        ok: true,
+        executable: process.execPath,
+        source: 'controlled',
+      }),
+      strongIdentityInventory: async (pids) => ({
+        trusted: true,
+        tokens: new Map(pids.map((pid) => [pid, token])),
+      }),
+      argvProbe: async () => ({ state: 'missing', reason: 'EACCES' }),
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.match(failure?.message || '', /argv.*missing|missing.*argv|cmdline.*missing/i);
+  } finally {
+    restoreProcessInventory?.();
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_rejects_direct_writer_created_after_previous_closing_pid_kernel_snapshot', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 45_000,
+}, async () => {
+  const root = await makeRoot('relay writer final admission ');
+  const entry = path.join(root, 'src', 'index.mjs');
+  let writer = null;
   let barrierReached = false;
+  let writerObserved = false;
+  let barrierCount = 0;
   let handle = null;
   try {
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
     const { discoverLegacyWriterInventory, startCoordinator } = await load(COORDINATOR_MODULE);
     const writerInventory = async (options) => discoverLegacyWriterInventory({
       ...options,
       onInventoryBarrier: async (stage) => {
-        if (stage !== 'final-sampling' || churn) return;
+        if (stage !== 'after-previous-closing-pid-kernel-snapshot') return;
+        barrierCount += 1;
+        if (barrierCount < 2 || writer) return;
         barrierReached = true;
-        churn = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
-        await new Promise((resolve, reject) => {
-          churn.once('spawn', resolve);
-          churn.once('error', reject);
+        writer = spawn(process.execPath, [entry], {
+          cwd: root,
+          stdio: 'ignore',
         });
+        await new Promise((resolve, reject) => {
+          writer.once('spawn', resolve);
+          writer.once('error', reject);
+        });
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const observed = await execFile('/bin/ps', [
+            '-o',
+            'command=',
+            '-p',
+            String(writer.pid),
+          ]).catch(() => ({ stdout: '' }));
+          if (observed.stdout.includes(entry)) {
+            writerObserved = true;
+            break;
+          }
+          await sleep(20);
+        }
       },
     });
     const started = await startCoordinator({
@@ -7039,10 +7171,11 @@ test('writer_inventory_rejects_pid_churn_after_final_sampling', {
     assert.equal(
       barrierReached,
       true,
-      `the final-sampling witness did not run: ${started?.code || 'started'}: ${
+      `the post-closing-snapshot barrier did not run twice: ${started?.code || 'started'}: ${
         started?.cause?.message || started?.message || ''
       }`,
     );
+    assert.equal(writerObserved, true, 'the direct Relay writer was not observable');
     assert.equal(started?.code, 'writer_coverage_unknown');
     assert.match(
       started?.cause?.message || started?.message || '',
@@ -7050,15 +7183,139 @@ test('writer_inventory_rejects_pid_churn_after_final_sampling', {
     );
   } finally {
     if (handle) await handle.close().catch(() => {});
-    if (churn && churn.exitCode == null) {
-      churn.kill('SIGTERM');
-      await new Promise((resolve) => churn.once('exit', resolve));
+    if (writer && writer.exitCode == null) {
+      writer.kill('SIGTERM');
+      await new Promise((resolve) => writer.once('exit', resolve));
     }
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('coordinator_admission_lock_orders_writer_registration_after_final_sampling', {
+test('collab_store_write_fails_closed_during_coordinator_admission', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 45_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator store admission ');
+  const runId = 'run-store-admission';
+  let barrierReached = false;
+  let barrierCount = 0;
+  let writeError = null;
+  let handle = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    const { discoverLegacyWriterInventory, startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async (options) => discoverLegacyWriterInventory({
+      ...options,
+      onInventoryBarrier: async (stage) => {
+        if (stage !== 'before-final-closure') return;
+        barrierCount += 1;
+        if (barrierCount < 2 || barrierReached) return;
+        barrierReached = true;
+        writeError = await store.transact(runId, {}, (state) => {
+          state.value = 1;
+          return { state };
+        }).then(() => null, (error) => error);
+      },
+    });
+    const started = await startCoordinator({
+      controlRoot: root,
+      store,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.equal(
+      barrierReached,
+      true,
+      `the store admission barrier did not run twice: ${started?.code || 'started'}: ${
+        started?.cause?.message || started?.message || ''
+      }`,
+    );
+    assert.equal(writeError?.code, 'collab_admission_busy');
+    assert.ok(started && typeof started.close === 'function', JSON.stringify({
+      code: started?.code,
+      message: started?.message,
+    }));
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.value, 0);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('collab_store_write_fails_closed_when_admission_release_is_unsafe', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator store admission release ');
+  const runId = 'run-store-admission-release';
+  const signal = path.join(root, 'admission-release-signal');
+  const go = path.join(root, 'admission-release-go');
+  const lockPath = path.join(root, '.relay', 'relay.lock');
+  const savedHooks = process.env.RELAY_TEST_HOOKS;
+  const savedSignal = process.env.RELAY_TEST_RELEASE_LOCK_SIGNAL;
+  const savedGo = process.env.RELAY_TEST_RELEASE_LOCK_GO;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    process.env.RELAY_TEST_HOOKS = '1';
+    process.env.RELAY_TEST_RELEASE_LOCK_SIGNAL = signal;
+    process.env.RELAY_TEST_RELEASE_LOCK_GO = go;
+    const transaction = store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    });
+    await waitForPath(signal, { timeoutMs: 5_000 });
+    await writeFile(lockPath, `${JSON.stringify({
+      holder: 'replacement-admission-owner',
+      token: 'replacement-admission-token',
+      acquiredAt: new Date().toISOString(),
+      ttlMinutes: 120,
+    })}\n`, { mode: 0o600 });
+    await writeFile(go, 'go\n', { mode: 0o600 });
+    const failure = await transaction.catch((error) => error);
+    assert.equal(failure?.code, 'collab_admission_busy');
+    await rm(lockPath, { force: true });
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.value, 0);
+  } finally {
+    for (const [name, value] of Object.entries({
+      RELAY_TEST_HOOKS: savedHooks,
+      RELAY_TEST_RELEASE_LOCK_SIGNAL: savedSignal,
+      RELAY_TEST_RELEASE_LOCK_GO: savedGo,
+    })) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_admission_lock_orders_writer_registration_after_previous_closing_snapshot', {
   skip: process.platform === 'win32'
     ? 'POSIX admission fixture'
     : false,
@@ -7072,7 +7329,7 @@ test('coordinator_admission_lock_orders_writer_registration_after_final_sampling
   let handle = null;
   let registrationFinishedDuringBarrier = false;
   let barrierReached = false;
-  let finalSamplingCount = 0;
+  let closingSnapshotCount = 0;
   try {
     await writeFile(registrationChildPath, [
       "import { existsSync } from 'node:fs';",
@@ -7104,9 +7361,9 @@ test('coordinator_admission_lock_orders_writer_registration_after_final_sampling
     const writerInventory = async (options) => discoverLegacyWriterInventory({
       ...options,
       onInventoryBarrier: async (stage) => {
-        if (stage !== 'final-sampling') return;
-        finalSamplingCount += 1;
-        if (finalSamplingCount < 2 || barrierReached) return;
+        if (stage !== 'after-previous-closing-pid-kernel-snapshot') return;
+        closingSnapshotCount += 1;
+        if (closingSnapshotCount < 2 || barrierReached) return;
         barrierReached = true;
         await writeFile(trigger, 'register\n', { mode: 0o600 });
         registrationFinishedDuringBarrier = await Promise.race([
@@ -7124,11 +7381,11 @@ test('coordinator_admission_lock_orders_writer_registration_after_final_sampling
     assert.equal(
       barrierReached,
       true,
-      `the admission barrier did not run twice: ${started?.code || 'started'}: ${
+      `the closing-snapshot admission barrier did not run twice: ${started?.code || 'started'}: ${
         started?.cause?.message || started?.message || ''
       }`,
     );
-    assert.equal(finalSamplingCount, 2);
+    assert.equal(closingSnapshotCount, 2);
     assert.equal(registrationFinishedDuringBarrier, false);
     assert.ok(started && typeof started.close === 'function', JSON.stringify({
       code: started?.code,
@@ -7431,6 +7688,7 @@ test('absolute_entry_writer_with_spaced_control_root_blocks_from_external_cwd', 
 test('concurrent_public_reports_accept_the_active_turn_once', async () => {
   const root = await makeRoot();
   let handle = null;
+  let restoreProcessInventory = null;
   try {
     const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
     const { startCoordinator } = await load(COORDINATOR_MODULE);
@@ -7498,6 +7756,11 @@ test('concurrent_public_reports_accept_the_active_turn_once', async () => {
       acceptedCommands: {},
       cancelled: false,
     });
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: testProcessSentinel.pid,
+      name: 'sleep',
+      command: '/bin/sleep 3600',
+    }]);
     handle = await startCoordinator({
       controlRoot: root,
       store,
@@ -7537,6 +7800,7 @@ test('concurrent_public_reports_accept_the_active_turn_once', async () => {
     assert.equal(recovered.state.run.turns[0].status, 'completed');
   } finally {
     if (handle) await handle.close().catch(() => {});
+    restoreProcessInventory?.();
     await rm(root, { recursive: true, force: true });
   }
 });

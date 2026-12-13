@@ -437,19 +437,82 @@ const pidSetDifference = (left, right) => {
   };
 };
 
-const sameRawArgv = (left, right) => {
-  if (left == null || right == null) return left == null && right == null;
-  return Array.isArray(left)
-    && Array.isArray(right)
-    && left.length === right.length
-    && left.every((value, index) => value === right[index]);
+const normalizeArgvObservation = (observation) => {
+  if (observation?.state === 'ok' && Array.isArray(observation.argv)) {
+    return {
+      state: observation.argv.length > 0 ? 'ok' : 'missing',
+      argv: observation.argv.map(String),
+      ...(observation.argv.length > 0
+        ? {}
+        : { reason: observation.reason || 'empty_argv' }),
+    };
+  }
+  if (observation?.state === 'missing' || observation?.state === 'unsupported') {
+    return {
+      state: observation.state,
+      ...(observation.reason ? { reason: String(observation.reason) } : {}),
+    };
+  }
+  if (Array.isArray(observation) && observation.length > 0) {
+    return { state: 'ok', argv: observation.map(String) };
+  }
+  return {
+    state: 'missing',
+    reason: observation && typeof observation === 'object'
+      ? 'argv_probe_malformed'
+      : 'argv_unavailable',
+  };
 };
 
-const processArgv = async (pid) => {
-  if (process.platform !== 'linux') return null;
-  const source = await readFile(`/proc/${pid}/cmdline`).catch(() => null);
-  if (!source || source.length === 0) return null;
-  return source.toString('utf8').split('\0').filter(Boolean);
+const sameArgvObservation = (left, right) => {
+  const normalizedLeft = normalizeArgvObservation(left);
+  const normalizedRight = normalizeArgvObservation(right);
+  if (normalizedLeft.state !== normalizedRight.state) return false;
+  if (normalizedLeft.state !== 'ok') return true;
+  return normalizedLeft.argv.length === normalizedRight.argv.length
+    && normalizedLeft.argv.every((value, index) => value === normalizedRight.argv[index]);
+};
+
+const requireArgvObservation = ({
+  observation,
+  pid,
+  platform,
+}) => {
+  const normalized = normalizeArgvObservation(observation);
+  if (platform === 'linux' && normalized.state !== 'ok') {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      `Node process argv is ${normalized.state} for pid ${pid} on Linux; writer coverage is unknown`,
+      { retryable: false, pid, reason: normalized.reason || normalized.state },
+    );
+  }
+  if (platform !== 'darwin' && normalized.state === 'unsupported') {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      `Node process argv support is unproven for pid ${pid} on ${platform}`,
+      { retryable: false, pid },
+    );
+  }
+  return normalized;
+};
+
+const processArgv = async (pid, { platform = process.platform } = {}) => {
+  if (platform !== 'linux') {
+    return { state: 'unsupported', platform };
+  }
+  let source;
+  try {
+    source = await readFile(`/proc/${pid}/cmdline`);
+  } catch (error) {
+    return { state: 'missing', reason: error?.code || error?.message || 'unreadable' };
+  }
+  if (!source || source.length === 0) {
+    return { state: 'missing', reason: 'empty_cmdline' };
+  }
+  const argv = source.toString('utf8').split('\0').filter(Boolean);
+  return argv.length > 0
+    ? { state: 'ok', argv }
+    : { state: 'missing', reason: 'empty_argv' };
 };
 
 const NODE_OPTIONS_WITH_SEPARATE_VALUE_FALLBACK = new Set([
@@ -1260,7 +1323,12 @@ export const discoverLegacyWriterInventory = async ({
         );
       }
       const cwd = directories.get(pid) || null;
-      const argv = await argvProbe(pid);
+      const argvObservation = requireArgvObservation({
+        observation: await argvProbe(pid, { platform }),
+        pid,
+        platform,
+      });
+      const argv = argvObservation.state === 'ok' ? argvObservation.argv : null;
       const classification = await isDirectRelayEntryExecution(command, {
         argv,
         cwd,
@@ -1272,6 +1340,7 @@ export const discoverLegacyWriterInventory = async ({
         cwd,
         command,
         argv,
+        argvObservation,
         classification,
       });
     }
@@ -1371,12 +1440,17 @@ export const discoverLegacyWriterInventory = async ({
     const {
       pid,
       record,
-      argv: initialArgv,
+      argvObservation: initialArgvObservation,
       classification: initialClassification,
     } = decision;
     const command = finalCommands.get(pid) || null;
     const cwd = finalDirectories.get(pid) || null;
-    const argv = await argvProbe(pid);
+    const argvObservation = requireArgvObservation({
+      observation: await argvProbe(pid, { platform }),
+      pid,
+      platform,
+    });
+    const argv = argvObservation.state === 'ok' ? argvObservation.argv : null;
     if (!command) {
       await fireBarrier('command-miss', { pid, command: null });
       const rebindIdentity = await strongIdentityInventory([pid], { platform });
@@ -1397,7 +1471,7 @@ export const discoverLegacyWriterInventory = async ({
         { retryable: false, pid },
       );
     }
-    if (!sameRawArgv(initialArgv, argv)) {
+    if (!sameArgvObservation(initialArgvObservation, argvObservation)) {
       coordinatorFailure(
         'writer_coverage_unknown',
         `raw argv changed at the inventory decision boundary for pid ${pid}`,
@@ -1428,6 +1502,7 @@ export const discoverLegacyWriterInventory = async ({
       cwd,
       command,
       argv,
+      argvObservation,
       classification,
     });
   }
@@ -1513,7 +1588,14 @@ export const discoverLegacyWriterInventory = async ({
     const { pid, record, cwd, command, classification } = decision;
     const postCommand = postDecisionCommands.get(pid) || null;
     const postCwd = postDirectories.get(pid) || null;
-    const postArgv = await argvProbe(pid);
+    const postArgvObservation = requireArgvObservation({
+      observation: await argvProbe(pid, { platform }),
+      pid,
+      platform,
+    });
+    const postArgv = postArgvObservation.state === 'ok'
+      ? postArgvObservation.argv
+      : null;
     const postClassification = postCommand
       ? await isDirectRelayEntryExecution(postCommand, {
           argv: postArgv,
@@ -1525,13 +1607,13 @@ export const discoverLegacyWriterInventory = async ({
       !postCommand
       || postCommand !== command
       || postCwd !== cwd
-      || !sameRawArgv(postArgv, decision.argv)
+      || !sameArgvObservation(postArgvObservation, decision.argvObservation)
       || postClassification.writer !== classification.writer
       || postClassification.ambiguous !== classification.ambiguous
     ) {
       coordinatorFailure(
         'writer_coverage_unknown',
-        sameRawArgv(postArgv, decision.argv)
+        sameArgvObservation(postArgvObservation, decision.argvObservation)
           ? `post-decision classification fingerprint changed for pid ${pid}`
           : `post-decision raw argv changed for pid ${pid}`,
         { retryable: false, pid },
@@ -1539,26 +1621,41 @@ export const discoverLegacyWriterInventory = async ({
     }
   }
 
-  await fireBarrier('final-sampling', {
+  const previousClosingList = await processListSnapshot();
+  await assertPidSetClosed(previousClosingList, 'previous-closing-snapshot');
+  const previousClosingKernelNames = await processKernelNameSnapshot();
+  await assertKernelNamesClosed(
+    previousClosingKernelNames,
+    'previous-closing-kernel-identity',
+    initialKernelNames,
+  );
+  const previousClosingCommands = new Map(
+    previousClosingList.processes.map(({ pid, command }) => [pid, command]),
+  );
+  assertCommandFingerprintsClosed(
+    previousClosingCommands,
+    'previous-closing-command',
+  );
+  await fireBarrier('after-previous-closing-pid-kernel-snapshot', {
     pids: [...verifiedExecutables.keys()],
   });
   const closingList = await processListSnapshot();
-  await assertPidSetClosed(closingList, 'final-sampling');
+  await assertPidSetClosed(closingList, 'authoritative-closure');
   const closingKernelNames = await processKernelNameSnapshot();
   await assertKernelNamesClosed(
     closingKernelNames,
-    'final-sampling-kernel-identity',
+    'authoritative-closure-kernel-identity',
     initialKernelNames,
   );
   const closingCommands = new Map(
     closingList.processes.map(({ pid, command }) => [pid, command]),
   );
-  assertCommandFingerprintsClosed(closingCommands, 'final-sampling-command');
+  assertCommandFingerprintsClosed(closingCommands, 'authoritative-closure-command');
   const closingIdentity = await strongIdentityInventory(decisionPids, { platform });
   if (!closingIdentity.trusted) {
     coordinatorFailure(
       'writer_coverage_unknown',
-      'final-sampling strong process identities are unavailable',
+      'authoritative-closure strong process identities are unavailable',
       { retryable: false },
     );
   }
@@ -1571,14 +1668,18 @@ export const discoverLegacyWriterInventory = async ({
   if (!closingExecutables.trusted) {
     coordinatorFailure(
       'writer_coverage_unknown',
-      'final-sampling executable identities are unavailable',
+      'authoritative-closure executable identities are unavailable',
       { retryable: false },
     );
   }
   const closingDirectories = await processCwdInventory(finalNodePids);
   const closingArgv = new Map();
   for (const pid of finalNodePids) {
-    closingArgv.set(pid, await argvProbe(pid));
+    closingArgv.set(pid, requireArgvObservation({
+      observation: await argvProbe(pid, { platform }),
+      pid,
+      platform,
+    }));
   }
   for (const pid of decisionPids) {
     const record = verifiedExecutables.get(pid);
@@ -1586,29 +1687,40 @@ export const discoverLegacyWriterInventory = async ({
     if (!isStrongProcessStartToken(token, { platform })) {
       coordinatorFailure(
         'writer_coverage_unknown',
-        `final-sampling strong process identity is unavailable for pid ${pid}`,
+        `authoritative-closure strong process identity is unavailable for pid ${pid}`,
         { retryable: false, pid },
       );
     }
     if (token !== record.startToken) {
       coordinatorFailure(
         'writer_coverage_unknown',
-        `final-sampling process identity changed for pid ${pid}`,
+        `authoritative-closure process identity changed for pid ${pid}`,
         { retryable: false, pid },
       );
     }
   }
+  const authoritativeClassifications = [];
   for (const decision of finalClassifications) {
-    const { pid, record, cwd, command, argv } = decision;
+    const {
+      pid,
+      record,
+      cwd,
+      command,
+      argvObservation,
+      classification,
+    } = decision;
     const closingCommand = closingCommands.get(pid) ?? null;
     const closingCwd = closingDirectories.get(pid) ?? null;
-    const closingProcessArgv = closingArgv.get(pid) ?? null;
+    const closingProcessArgv = closingArgv.get(pid);
     const closingExecutable = closingExecutables.executables.get(pid);
     const closingObservation = closingExecutables.observations.get(pid);
+    const closingArgvValue = closingProcessArgv.state === 'ok'
+      ? closingProcessArgv.argv
+      : null;
     if (
       closingCommand !== command
       || closingCwd !== cwd
-      || !sameRawArgv(closingProcessArgv, argv)
+      || !sameArgvObservation(closingProcessArgv, argvObservation)
       || closingExecutable !== record.executable
       || (
         closingObservation?.startToken
@@ -1617,13 +1729,144 @@ export const discoverLegacyWriterInventory = async ({
     ) {
       coordinatorFailure(
         'writer_coverage_unknown',
-        `final-sampling process state changed for pid ${pid}`,
+        `authoritative-closure process state changed for pid ${pid}`,
+        { retryable: false, pid },
+      );
+    }
+    const closingClassification = await isDirectRelayEntryExecution(closingCommand, {
+      argv: closingArgvValue,
+      cwd: closingCwd,
+      executable: record.executable,
+    });
+    if (
+      closingClassification.writer !== classification.writer
+      || closingClassification.ambiguous !== classification.ambiguous
+    ) {
+      coordinatorFailure(
+        'writer_coverage_unknown',
+        `authoritative-closure classification changed for pid ${pid}`,
+        { retryable: false, pid },
+      );
+    }
+    authoritativeClassifications.push({
+      pid,
+      record,
+      cwd: closingCwd,
+      command: closingCommand,
+      argv: closingArgvValue,
+      argvObservation: closingProcessArgv,
+      classification: closingClassification,
+    });
+  }
+
+  const terminalIdentity = await strongIdentityInventory(decisionPids, { platform });
+  if (!terminalIdentity.trusted) {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      'terminal seal strong process identities are unavailable',
+      { retryable: false },
+    );
+  }
+  const terminalExecutables = await processExecutableInventory(finalNodePids, {
+    executableProbe,
+    platform,
+    darwinLsofCommand,
+    darwinLibprocCommand,
+  });
+  if (!terminalExecutables.trusted) {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      'terminal seal executable identities are unavailable',
+      { retryable: false },
+    );
+  }
+  const terminalDirectories = await processCwdInventory(finalNodePids);
+  const terminalArgv = new Map();
+  for (const pid of finalNodePids) {
+    terminalArgv.set(pid, requireArgvObservation({
+      observation: await argvProbe(pid, { platform }),
+      pid,
+      platform,
+    }));
+  }
+  const terminalKernelNames = await processKernelNameSnapshot();
+  const terminalList = await processListSnapshot();
+  await assertKernelNamesClosed(
+    terminalKernelNames,
+    'terminal-seal-kernel-identity',
+    initialKernelNames,
+  );
+  await assertPidSetClosed(terminalList, 'terminal-seal');
+  const terminalCommands = new Map(
+    terminalList.processes.map(({ pid, command }) => [pid, command]),
+  );
+  assertCommandFingerprintsClosed(terminalCommands, 'terminal-seal-command');
+  for (const pid of decisionPids) {
+    const record = verifiedExecutables.get(pid);
+    const token = terminalIdentity.tokens.get(pid);
+    if (
+      !isStrongProcessStartToken(token, { platform })
+      || token !== record.startToken
+    ) {
+      coordinatorFailure(
+        'writer_coverage_unknown',
+        `terminal seal process identity changed for pid ${pid}`,
         { retryable: false, pid },
       );
     }
   }
+  const terminalClassifications = [];
+  for (const decision of authoritativeClassifications) {
+    const { pid, record, cwd, command, argvObservation, classification } = decision;
+    const terminalCommand = terminalCommands.get(pid) ?? null;
+    const terminalCwd = terminalDirectories.get(pid) ?? null;
+    const terminalProcessArgv = terminalArgv.get(pid);
+    const terminalExecutable = terminalExecutables.executables.get(pid);
+    const terminalObservation = terminalExecutables.observations.get(pid);
+    const terminalArgvValue = terminalProcessArgv.state === 'ok'
+      ? terminalProcessArgv.argv
+      : null;
+    if (
+      terminalCommand !== command
+      || terminalCwd !== cwd
+      || !sameArgvObservation(terminalProcessArgv, argvObservation)
+      || terminalExecutable !== record.executable
+      || (
+        terminalObservation?.startToken
+        && terminalObservation.startToken !== record.startToken
+      )
+    ) {
+      coordinatorFailure(
+        'writer_coverage_unknown',
+        `terminal seal process state changed for pid ${pid}`,
+        { retryable: false, pid },
+      );
+    }
+    const terminalClassification = await isDirectRelayEntryExecution(terminalCommand, {
+      argv: terminalArgvValue,
+      cwd: terminalCwd,
+      executable: record.executable,
+    });
+    if (
+      terminalClassification.writer !== classification.writer
+      || terminalClassification.ambiguous !== classification.ambiguous
+    ) {
+      coordinatorFailure(
+        'writer_coverage_unknown',
+        `terminal seal classification changed for pid ${pid}`,
+        { retryable: false, pid },
+      );
+    }
+    terminalClassifications.push({
+      pid,
+      record,
+      cwd: terminalCwd,
+      command: terminalCommand,
+      classification: terminalClassification,
+    });
+  }
 
-  return finalClassifications
+  return terminalClassifications
     .filter(({ classification }) => classification.writer)
     .map(({ pid, record, cwd, command, classification }) => ({
       pid,

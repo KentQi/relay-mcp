@@ -194,6 +194,50 @@ const canonicalRoot = async (controlRoot) => {
   }
 };
 
+const assertCollabWriteAdmission = async (root, holder) => {
+  let lock;
+  try {
+    lock = await acquireRepoLock(root, holder, { waitMs: 0 });
+  } catch (error) {
+    fail(
+      'collab_admission_busy',
+      `collaboration write admission is unavailable: ${error?.message || String(error)}`,
+      { retryable: true, cause: error },
+    );
+  }
+  if (!lock.ok) {
+    if (!String(lock.holder || '').startsWith('collab-coordinator-admission:')) {
+      lock = await acquireRepoLock(root, holder, { waitMs: 5_000 });
+    }
+  }
+  if (!lock.ok) {
+    fail(
+      'collab_admission_busy',
+      `collaboration write admission is held by ${lock.holder || 'another writer'}`,
+      { retryable: true, holder: lock.holder || null },
+    );
+  }
+  try {
+    const release = await lock.release();
+    if (!release?.ok) {
+      fail(
+        'collab_admission_busy',
+        `collaboration write admission could not be released safely: ${
+          release?.warning || 'lock ownership changed during release'
+        }`,
+        { retryable: true, holder: release?.holder || null },
+      );
+    }
+  } catch (error) {
+    if (error instanceof CollabStoreError) throw error;
+    fail(
+      'collab_admission_busy',
+      `collaboration write admission could not be released: ${error?.message || String(error)}`,
+      { retryable: true, cause: error },
+    );
+  }
+};
+
 const assertPrivateDirectory = async (dir, label) => {
   const info = await lstat(dir).catch((error) => {
     fail('private_directory_unavailable', `${label} is unavailable: ${error?.message || String(error)}`);
@@ -2272,6 +2316,10 @@ export class CollabStore {
     ) {
       persistedState.run.rootIdentity = await readRootIdentity(root);
     }
+    await assertCollabWriteAdmission(
+      root,
+      `collab-store-initialize:${id}:${process.pid}`,
+    );
     await assertNoSymlinkComponents(
       root,
       COLLAB_REL,
@@ -2436,6 +2484,10 @@ export class CollabStore {
     if (this.halted.has(id)) {
       fail('store_halted', `collaboration store for ${id} is halted after an ambiguous history error`);
     }
+    await assertCollabWriteAdmission(
+      root,
+      `collab-store-transact:${id}:${process.pid}`,
+    );
     return withRunLock(root, id, async ({ assertOwned }) => {
       if (this.halted.has(id)) {
         fail('store_halted', `collaboration store for ${id} is halted after an ambiguous history error`);
@@ -2581,6 +2633,10 @@ export class CollabStore {
   async recover(runId, options = {}) {
     const id = ensureRunId(runId);
     const root = await canonicalRoot(this.controlRoot);
+    await assertCollabWriteAdmission(
+      root,
+      `collab-store-recover:${id}:${process.pid}`,
+    );
     return withRunLock(root, id, async ({ assertOwned }) => {
       await assertOwned();
       try {
@@ -2611,6 +2667,10 @@ export class CollabStore {
     const bytes = Buffer.isBuffer(data) ? data : Buffer.from(String(data ?? ''), 'utf8');
     const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
     const dir = path.join(await this.runDir(id), 'artifacts');
+    await assertCollabWriteAdmission(
+      await canonicalRoot(this.controlRoot),
+      `collab-store-artifact:${id}:${process.pid}`,
+    );
     await ensurePrivateDirectory(dir, `collaboration artifacts ${id}`);
     const target = path.join(dir, digest.slice('sha256:'.length));
     const temp = path.join(dir, `.${digest.slice(7)}.${process.pid}.${randomUUID()}.tmp`);
