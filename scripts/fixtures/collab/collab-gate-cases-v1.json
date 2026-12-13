@@ -114,7 +114,14 @@
         "different_task_can_claim_during_active_run",
         "writer_inventory_ignores_only_confirmed_exits_during_identity_lookup",
         "private_endpoint_is_per_user_root_and_generation",
-        "process_tree_ownership_survives_controller_restart"
+        "process_tree_ownership_survives_controller_restart",
+        "failed_process_tree_registration_is_not_reported_as_exited",
+        "process_exit_observed_before_tree_registration_remains_exited",
+        "windows_process_start_probe_unavailability_preserves_tristate_and_diagnostic",
+        "windows_process_tree_identity_probe_failure_is_unconfirmable",
+        "store_process_start_probe_failure_is_collab_store_error",
+        "process_start_identity_retries_after_unavailable_probe_and_reuses_success",
+        "process_start_identity_retries_after_rejected_probe_and_reuses_success"
       ]
     },
     {
@@ -371,7 +378,8 @@
         "candidate_process_group_containment_fails_closed_on_windows",
         "pre_acceptance_rejection_pauses_durably_and_retries_the_frozen_candidate",
         "later_rejection_cannot_unlock_an_uncertain_publication",
-        "candidate_exact_whitelisted_npm_test_uses_staged_runtime"
+        "candidate_exact_whitelisted_npm_test_uses_staged_runtime",
+        "result_workspace_release_rejects_ancestor_swap_after_quarantine_rescan"
       ]
     },
     {
@@ -496,7 +504,9 @@
         "recovery_ack_requires_both_request_ids",
         "close_session_removes_live_participant_permission",
         "native_claude_serialized_session_recovers_exact_authorization",
-        "native_kimi_serialized_session_recovers_exact_authorization"
+        "native_kimi_serialized_session_recovers_exact_authorization",
+        "session_turn_lock_uses_only_runtime_session_identity",
+        "sessionless_turn_locks_are_scoped_by_run_and_participant"
       ]
     },
     {
@@ -582,7 +592,9 @@
         "claude_host_rejects_unsafe_mcp_server_and_permission_tool_overrides",
         "claude_host_requires_authenticated_user_and_integer_grant_bindings",
         "claude_host_blocks_sessions_until_measurement_has_passed",
-        "claude_probe_never_starts_an_unfenced_configured_binary"
+        "claude_probe_never_starts_an_unfenced_configured_binary",
+        "claude_host_disconnect_before_authorization_records_no_ack",
+        "claude_host_records_ack_after_provider_accepts_allow_continuation"
       ]
     },
     {
@@ -606,7 +618,9 @@
         "resume_rejects_an_invalid_controller_fence_without_fallback",
         "cancel_timeout_clears_stale_transport_generation",
         "resume_model_selection_receipt_rolls_back_previous_binding",
-        "resume_model_selection_throw_rolls_back_previous_binding"
+        "resume_model_selection_throw_rolls_back_previous_binding",
+        "kimi_acp_disconnect_before_authorization_records_no_ack",
+        "kimi_acp_records_ack_after_provider_accepts_allow_continuation"
       ]
     },
     {
