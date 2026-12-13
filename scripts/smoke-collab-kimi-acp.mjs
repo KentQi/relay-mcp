@@ -114,6 +114,9 @@ const createTransportHarness = (scenarios = {}) => {
     calls,
     context,
     transport,
+    get handlers() {
+      return handlers;
+    },
     get closed() {
       return closed;
     },
@@ -794,6 +797,159 @@ test('failed_kimi_restore_keeps_the_previous_session_callback_binding', async (t
   );
 });
 
+test('transport_reuse_is_bound_to_the_validated_live_fence', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  let sessionCount = 0;
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: `official-fence-${++sessionCount}`,
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/prompt': async (params, context) => {
+      await context.dispatchNotification({
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'existing fence remained live' },
+          },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    },
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+
+  const opened = await adapter.openSession(openContext(cwd, {
+    executionFence: executionFence(cwd),
+  }));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+
+  const changedFence = await adapter.openSession(openContext(cwd, {
+    executionFence: executionFence(cwd),
+  }));
+  assert.equal(changedFence.ok, false, JSON.stringify(changedFence));
+  assert.equal(changedFence.code, 'execution_fence_mismatch');
+  assert.equal(harness.factoryCalls, 1);
+  assert.equal(harness.requests('session/new').length, 1);
+  assert.equal(harness.closed, false);
+
+  const turn = await adapter.startTurn(
+    opened.session,
+    inputFor('turn-existing-fence'),
+  );
+  assert.equal(turn.ok, true, JSON.stringify(turn));
+  assert.equal(turn.result.text, 'existing fence remained live');
+  await adapter.closeSession(opened.session);
+});
+
+test('resume_uses_the_controller_live_fence_and_ignores_adapter_options', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/resume': async () => ({}),
+  });
+  const liveFence = executionFence(cwd);
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+    executionFence: executionFence(cwd, { verified: false }),
+  });
+  const persisted = {
+    adapterId: 'kimi-code',
+    officialSessionId: 'official-controller-fence',
+    officialRef: 'official-controller-fence',
+    cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'kimi-k2.5',
+    models: ['kimi-k2', 'kimi-k2.5'],
+    effort: null,
+    executionFence: {
+      ...liveFence,
+      wrapInvocation: undefined,
+    },
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+    historyMode: 'native_resumed',
+    historyEvents: [],
+    historyReplay: [],
+    replayMode: null,
+    events: [],
+    eventSeq: 0,
+    activeTurn: null,
+    status: 'ready',
+    closed: false,
+  };
+
+  const resumed = await adapter.resumeSession(persisted, {
+    cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'kimi-k2.5',
+    effort: null,
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+    executionFence: liveFence,
+  });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal(resumed.status, 'resumed');
+  assert.equal(resumed.session.executionFence, liveFence);
+  assert.equal(harness.requests('session/resume').length, 1);
+  await adapter.closeSession(resumed.session);
+});
+
+test('resume_rejects_an_invalid_controller_fence_without_fallback', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-live-fence',
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/resume': async () => ({}),
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  const liveFence = executionFence(cwd);
+  const opened = await adapter.openSession(openContext(cwd, {
+    executionFence: liveFence,
+  }));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const persisted = new CollabRuntime().sessionRecord(opened.session);
+
+  const resumed = await adapter.resumeSession(persisted, {
+    cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'kimi-k2.5',
+    effort: null,
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+    executionFence: executionFence(cwd, { verified: false }),
+  });
+  assert.equal(resumed.ok, false, JSON.stringify(resumed));
+  assert.equal(resumed.code, 'execution_fence_required');
+  assert.equal(harness.requests('session/resume').length, 0);
+  await adapter.closeSession(opened.session);
+});
+
 test('cancel_uses_official_notification_and_requires_cancelled_stop_reason', async (t) => {
   const adapterModule = await loadAdapterModule();
   const cwd = await tempWorkspace(t);
@@ -889,6 +1045,178 @@ test('cancel_turn_has_an_independent_bounded_wait', async (t) => {
   assert.equal(harness.closed, true);
   resolvePrompt({ stopReason: 'cancelled' });
   await startedPromise;
+});
+
+test('cancel_timeout_clears_stale_transport_generation', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const promptWaiters = [];
+  const harnesses = [];
+  const scenarios = {
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-cancel-generation',
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/prompt': async () => new Promise((resolve) => {
+      promptWaiters.push(resolve);
+    }),
+  };
+  const transportFactory = async (receivedHandlers) => {
+    const harness = createTransportHarness(scenarios);
+    harnesses.push(harness);
+    await harness.factory(receivedHandlers);
+    return harness.transport;
+  };
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+    controlTimeoutMs: 25,
+  });
+
+  const opened = await adapter.openSession(openContext(cwd));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const startedPromise = adapter.startTurn(
+    opened.session,
+    inputFor('turn-cancel-generation'),
+  );
+  await waitFor(() => opened.session.activeTurn);
+  const staleNotification = harnesses[0].handlers.onNotification;
+  const cancelled = await adapter.cancelTurn(opened.session.activeTurn);
+  assert.equal(cancelled.ok, false, JSON.stringify(cancelled));
+  assert.equal(cancelled.code, 'cancel_timeout');
+  assert.equal(harnesses[0].closed, true);
+
+  const reopened = await adapter.openSession(openContext(cwd));
+  assert.equal(reopened.ok, true, JSON.stringify(reopened));
+  assert.equal(harnesses.length, 2);
+  assert.equal(harnesses[1].requests('initialize').length, 1);
+  const eventCount = reopened.session.events.length;
+  await staleNotification({
+    method: 'session/update',
+    params: {
+      sessionId: 'official-cancel-generation',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'stale generation event' },
+      },
+    },
+  });
+  assert.equal(reopened.session.events.length, eventCount);
+
+  promptWaiters[0]({ stopReason: 'cancelled' });
+  await startedPromise;
+  await adapter.closeSession(reopened.session);
+});
+
+test('resume_model_selection_receipt_rolls_back_previous_binding', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-model-receipt',
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/resume': async () => ({
+      configOptions: [],
+    }),
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  const opened = await adapter.openSession(openContext(cwd));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const persisted = new CollabRuntime().sessionRecord(opened.session);
+
+  const resumed = await adapter.resumeSession(persisted, {
+    cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'kimi-k2.5',
+    effort: null,
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+    executionFence: opened.session.executionFence,
+  });
+  assert.equal(resumed.ok, false, JSON.stringify(resumed));
+  assert.equal(resumed.code, 'model_config_unavailable');
+
+  const before = opened.session.events.length;
+  await harness.context.dispatchNotification({
+    method: 'session/update',
+    params: {
+      sessionId: opened.session.officialSessionId,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'previous binding survived receipt failure' },
+      },
+    },
+  });
+  assert.equal(opened.session.events.length, before + 1);
+  assert.equal(resumed.session.events.length, persisted.events.length);
+  await adapter.closeSession(opened.session);
+});
+
+test('resume_model_selection_throw_rolls_back_previous_binding', async (t) => {
+  const adapterModule = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({
+      sessionId: 'official-model-throw',
+      configOptions: modelOptions('kimi-k2.5'),
+    }),
+    'session/resume': async () => ({
+      configOptions: modelOptions('kimi-k2'),
+    }),
+    'session/set_config_option': async () => {
+      throw Object.assign(new Error('fixture model selection failed'), {
+        code: -32000,
+      });
+    },
+  });
+  const adapter = adapterModule.createKimiAcpAdapter({
+    transportFactory: harness.factory,
+    toolIsolation: fixtureToolIsolation,
+    profile: measuredProfile(),
+  });
+  const opened = await adapter.openSession(openContext(cwd));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const persisted = new CollabRuntime().sessionRecord(opened.session);
+
+  const resumed = await adapter.resumeSession(persisted, {
+    cwd,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'kimi-k2.5',
+    effort: null,
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
+    executionFence: opened.session.executionFence,
+  });
+  assert.equal(resumed.ok, false, JSON.stringify(resumed));
+  assert.equal(resumed.code, 'provider_unavailable');
+
+  const before = opened.session.events.length;
+  await harness.context.dispatchNotification({
+    method: 'session/update',
+    params: {
+      sessionId: opened.session.officialSessionId,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'previous binding survived thrown failure' },
+      },
+    },
+  });
+  assert.equal(opened.session.events.length, before + 1);
+  assert.equal(resumed.session.events.length, persisted.events.length);
+  await adapter.closeSession(opened.session);
 });
 
 test('runtime_errors_map_to_provider_unavailable_and_effect_unknown', async (t) => {
