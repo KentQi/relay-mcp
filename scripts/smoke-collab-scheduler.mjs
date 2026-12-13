@@ -4245,6 +4245,7 @@ for (const boundary of ['authorize', 'workspace', 'session']) {
     const releaseBoundary = deferred();
     let closeCount = 0;
     let releaseCount = 0;
+    let workspacePath = null;
     const adapter = createSyntheticAdapter({ adapterId: 'a' });
     adapter.closeSession = async () => {
       closeCount += 1;
@@ -4254,6 +4255,7 @@ for (const boundary of ['authorize', 'workspace', 'session']) {
       ? {
           async releaseWriterWorktree() {
             releaseCount += 1;
+            if (workspacePath) await rm(workspacePath, { recursive: true, force: true });
             return { ok: true, status: 'released' };
           },
         }
@@ -4273,14 +4275,16 @@ for (const boundary of ['authorize', 'workspace', 'session']) {
         : null,
     });
     if (boundary === 'workspace') {
+      workspacePath = path.join(fixture.root, 'abandoned-result-workspace');
       fixture.scheduler.runtime.prepareWorkspace = async () => {
+        await mkdir(workspacePath, { recursive: true });
         boundaryStarted.resolve();
         await releaseBoundary.promise;
         return {
           ok: true,
           status: 'ready',
           workspace: {
-            path: fixture.root,
+            path: workspacePath,
             writeScope: [],
             executionFence: {},
           },
@@ -4311,6 +4315,9 @@ for (const boundary of ['authorize', 'workspace', 'session']) {
       assert.equal(releaseCount, boundary === 'workspace' ? 1 : 0);
       assert.equal(closeCount, boundary === 'session' ? 1 : 0);
       assert.equal(fixture.scheduler.runtime.liveSessions.size, 0);
+      if (workspacePath) {
+        await assert.rejects(access(workspacePath), { code: 'ENOENT' });
+      }
       const recovered = await fixture.store.recover(fixture.runId);
       assert.equal(recovered.state.cancelled, true);
       assert.equal(recovered.state.cancelling, false);
