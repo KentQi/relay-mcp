@@ -154,14 +154,16 @@
         "normal_resume_without_cancellation_still_dispatches_a_turn",
         "run_loop_reports_waiting_after_another_node_was_cancelled",
         "late_unknown_cancel_replays_the_retry_that_already_committed",
-        "run_cancel_treats_explicit_no_live_adapter_session_as_isolation",
+        "missing_live_session_does_not_prove_isolation",
         "replanning_a_cancelled_run_preserves_terminal_state",
         "cancel_replay_repairs_polluted_cancellation_for_run_status_variants",
         "cancel_rejects_completed_run_without_rewriting_state",
         "cancelled_node_requires_replan_before_completion",
         "node_scoped_staged_cancel_survives_orphan_reconcile",
         "staged_node_cancel_requires_the_original_request_id",
-        "run_cancel_accepts_probe_terminal_evidence_for_a_persisted_turn"
+        "run_cancel_accepts_probe_terminal_evidence_for_a_persisted_turn",
+        "probe_rejects_wrong_call_or_turn_until_exact_cancel_retry_recovers",
+        "completed_probe_without_captured_result_never_redispatches"
       ]
     },
     {
@@ -437,7 +439,11 @@
         "unknown_p4_cancel_waits_for_real_exit_evidence_before_redispatch",
         "runtime_start_turn_reuses_open_context_fence_binding_for_context_custody",
         "claude_runtime_denies_consecutive_permissions_with_fresh_same_turn_events",
-        "permission_continuation_rejects_duplicate_and_stale_next_requests"
+        "permission_continuation_rejects_duplicate_and_stale_next_requests",
+        "probe_turn_rejects_wrong_call_or_turn_even_with_exit_evidence",
+        "cancel_turn_falls_back_to_probe_with_the_exact_live_call_ref",
+        "probe_and_cancel_require_trusted_terminal_or_isolation_evidence",
+        "persisted_call_ref_wins_over_a_live_turn_that_has_no_ref"
       ]
     },
     {
