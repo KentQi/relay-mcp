@@ -37,6 +37,49 @@ const collabWriteBlocked = (guard) => err([
   '修复:由受管协作 run 完成该写入,或在 run 结算后重试。',
 ].join('\n'));
 
+const relaySyncCollabConfigUpgrade = async (root, initialGuard) => {
+  const sLock = await acquireRepoLock(root, 'sync-collab-config-upgrade');
+  if (!sLock.ok) return err(`另一会话(**${sLock.holder}**)正在本仓库出场/认领,请稍后重试。`);
+  try {
+    const guard = await checkLegacyWriter({
+      controlRoot: root,
+      operation: 'legacy_protocol_write',
+    });
+    if (!guard.allowed && guard.code !== 'managed_binding_active') {
+      return collabWriteBlocked(guard);
+    }
+    const { manifest, manifestHash, manifestCorrupt, manifestError } = await readManifestConfig(root);
+    if (manifestCorrupt) return err(`${manifestError}。修复:恢复可读的 manifest JSON 后重跑 relay_sync。`);
+    if (!manifest) return collabWriteBlocked(initialGuard);
+    const collabConfig = ensureCollabManifestConfig(manifest);
+    if (!collabConfig.updated) return collabWriteBlocked(initialGuard);
+    if (collabConfig.invalid) {
+      return err('manifest.collab 必须是 JSON 对象;修复该配置后重跑 relay_sync。');
+    }
+    manifest.collab = collabConfig.manifest.collab;
+    const backup = await writeManifestAtomic(
+      join(root, '.relay', 'manifest.json'),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+      {
+        expectedHash: manifestHash,
+        fencing: async () => {
+          const { held, warning } = await sLock.check();
+          return { ok: held, warning };
+        },
+      },
+    );
+    return ok([
+      '## relay:sync — 协作配置兼容升级',
+      '',
+      `manifest 补入 collab.legacyWriterGuardVersion=${manifest.collab.legacyWriterGuardVersion}(备份: ${relOf(root, backup)})。`,
+      `活跃协作绑定 ${initialGuard.runId || '(未知)'} 保持不变,未修改协作账本、claim 或 writer 代次。`,
+      '入口投影与其他仓库写入仍受活跃绑定保护;请在 run 结算后重跑 relay_sync 完成其余对账。',
+    ].join('\n'));
+  } finally {
+    await releaseRepoLock(root, sLock.token);
+  }
+};
+
 // 提取用户保留区(标记对及其内容,不含尾随换行);无标记返回 null
 const extractUserBlock = (text) => {
   const i = String(text || '').indexOf(USER_START_PREFIX);
@@ -230,6 +273,9 @@ export const relaySync = async (args = {}) => {
       controlRoot: root,
       operation: 'legacy_protocol_write',
     });
+    if (!guard.allowed && guard.code === 'managed_binding_active') {
+      return relaySyncCollabConfigUpgrade(root, guard);
+    }
     if (!guard.allowed) return collabWriteBlocked(guard);
     // 仓库级写锁与认领、出场和协作绑定发布共用，锁内读取待升级的配置。
     const sLock = await acquireRepoLock(root, 'sync');

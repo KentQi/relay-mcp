@@ -121,6 +121,75 @@ try {
   }
 
   {
+    console.log('\n== upgrade_preserves_live_and_settled_records ==');
+    const collabSnapshot = (root) => {
+      const base = path.join(root, '.relay', 'collab');
+      const snapshot = {};
+      const visit = (relative) => {
+        for (const entry of readdirSync(path.join(base, relative), { withFileTypes: true })) {
+          const child = path.join(relative, entry.name);
+          if (entry.isDirectory()) visit(child);
+          else snapshot[child] = readFileSync(path.join(base, child)).toString('base64');
+        }
+      };
+      if (existsSync(base)) visit('');
+      return snapshot;
+    };
+
+    const emptyRoot = await freshRepo('collab-upgrade-empty');
+    mkdirSync(path.join(emptyRoot, '.relay', 'collab'), { recursive: true });
+    const emptyManifest = manifestOf(emptyRoot);
+    delete emptyManifest.collab;
+    writeManifest(emptyRoot, emptyManifest);
+    const emptySync = await dispatch('relay_sync', { root: emptyRoot });
+    ok(!emptySync.isError && manifestOf(emptyRoot).collab?.legacyWriterGuardVersion === 1,
+      'upgrade_preserves_live_and_settled_records: 旧配置与空目录只补静态 guard 版本', txt(emptySync));
+    ok(readdirSync(path.join(emptyRoot, '.relay', 'collab')).length === 0,
+      'upgrade_preserves_live_and_settled_records: 空目录不被误写成活跃绑定');
+
+    const root = await freshRepo('collab-upgrade-live');
+    const claimed = await dispatch('relay_claim', { root, task: 'T003', model: 'upgrade-fixture' });
+    if (claimed.isError) throw new Error(`relay_claim 失败:${txt(claimed)}`);
+    const executionRoot = realpathSync(path.join(root, '.relay', 'worktrees', 'T003'));
+    await ensureBindingLedger(root);
+    const claimGeneration = await readClaimGeneration(root, 'T003');
+    await publishRootBinding({
+      controlRoot: root,
+      runId: 'run-active-during-upgrade',
+      mode: 'worktree',
+      task: 'T003',
+      initiatorId: 'upgrade-fixture',
+      executionRoot,
+      executionBranch: 'relay/T003',
+      baseSha: git(root, 'rev-parse', 'HEAD'),
+      claimGeneration,
+    });
+    const settledDir = path.join(root, '.relay', 'collab', 'run-settled-before-upgrade');
+    mkdirSync(settledDir, { recursive: true });
+    writeFileSync(path.join(settledDir, 'summary.json'), '{"status":"settled","evidenceRef":"local-only"}\n');
+    const oldManifest = manifestOf(root);
+    delete oldManifest.collab;
+    writeManifest(root, oldManifest);
+    const agentsPath = path.join(root, 'AGENTS.md');
+    const agentsBefore = read(agentsPath);
+    writeFileSync(agentsPath, `${agentsBefore}\n<!-- active-run local edit must remain untouched -->\n`);
+    const agentsDuringUpgrade = read(agentsPath);
+    const before = collabSnapshot(root);
+    const synced = await dispatch('relay_sync', { root });
+    ok(!synced.isError && manifestOf(root).collab?.legacyWriterGuardVersion === 1,
+      'upgrade_preserves_live_and_settled_records: 有活跃与已结算记录时升级成功', txt(synced));
+    ok(JSON.stringify(collabSnapshot(root)) === JSON.stringify(before),
+      'upgrade_preserves_live_and_settled_records: 活跃绑定与已结算证据逐字节保留');
+    ok(await readClaimGeneration(root, 'T003') === claimGeneration,
+      'upgrade_preserves_live_and_settled_records: claim 与 writer 协议代次不变');
+    ok(read(agentsPath) === agentsDuringUpgrade,
+      'upgrade_preserves_live_and_settled_records: 活跃 run 期间不改写入口投影');
+    const repeated = await dispatch('relay_sync', { root });
+    ok(repeated.isError && txt(repeated).includes('被协作绑定阻止'),
+      'upgrade_preserves_live_and_settled_records: 配置已迁移后仍不放行一般协议写入');
+  }
+
+  {
     console.log('\n== existing_eol_and_user_sections_are_preserved ==');
     for (const eolCase of [
       { name: 'LF', eol: '\n' },

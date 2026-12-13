@@ -515,10 +515,11 @@ export const startServer = async ({ onInit, onMethod }) => {
 ## 2026-12-10 T088 补充契约(协作安全、兼容与离线总验收)
 
 - **公开兼容面**:`relay_collab` 是第 16 个工具;旧 15 个工具的名称、参数 schema 和代表性回执继续与 `scripts/fixtures/collab/legacy-tools-v1.json` / `legacy-receipts-v1.json` 对账。`tools/list` 预算沿用约 4096 tokens。
-- **离线总入口**:`scripts/smoke-collab.mjs` 依次运行 P1 contract、P2 coordinator、P3 scheduler、P4 adapters、P5 boundaries;`scripts/smoke-collab-finalize.mjs`、`scripts/smoke-collab-runtime.mjs` 与 `scripts/smoke-collab-host.mjs` 存在时依次自动运行,随后执行 P7 security。阶段分支允许三者尚未集成,但此时只输出「部分阶段检查通过」,明确不是 P1–P7 最终验收;最终集成必须把三个文件转为存在即必跑。
+- **离线总入口**:`scripts/smoke-collab.mjs` 固定运行 15 套协作测试,必跑集合与平台能力策略以 `scripts/fixtures/collab/collab-gate-cases-v1.json` 为准。套件或用例缺失、未登记用例、失败、超时、异常退出、非洁净进程回收及结构化证据缺失均失败;只有平台能力确实不可用时,清单中绑定该能力的用例才允许跳过。
 - **真实边界**:默认与 `npm test` 都不启动真实 Codex / Kimi Code / Claude Code。只有显式 `node scripts/smoke-collab.mjs --real` 才允许转交 P8 的 `scripts/e2e-collab.mjs --real`。
 - **安全断言**:安全套件覆盖签名约束被篡改、旧批准、跨 run 调用、提示注入数据化、协作运行时目录权限、账本中的凭据/用户路径不进入已跟踪文件、`.relay/collab/` 忽略和 R11 命中阻断。
 - **本机运行时**:`.relay/collab/` 加入统一 `.gitignore` 基线。协作账本可保留本机绝对路径和短期凭据,但仓库摘要只接收结构化、脱敏且可复算的内容;R11 继续扫描协议面与 `docs/archive/*.md`。
 - **新旧链路复核**:普通 claim/出场、单根/双根提交、认领 TTL 接管、旧 rescue state、入口 projection 与 ignored worktree cleanup 继续由既有 `npm test` 套件验证。
+- **安装与升级**:插件与打包入口精确暴露旧 15 个工具加 `relay_collab`;开发验收脚本不作为安装包运行依赖。`relay_sync` 对旧配置、未启用和空目录只补静态 guard 版本,空目录不构成绑定。活跃 run 下只允许该向后兼容配置迁移,入口投影与其他协议写入继续阻断;活跃绑定、已结算摘要、claim 和 writer 代次不得改写,结算后重跑 sync 完成其余对账。禁用先停派并排空,降级先核对旧版能否识别写权,卸载只移除客户端注册;均不得删除账本或强杀不明进程来绕过保护。
 - **P5 产物接线**:Runtime 只准备隔离工作区并把账本权威的 `baseSha`、`executionBranch`、`executionRoot` 传给 worktree manager。Scheduler 在适配器返回当前轮官方结果后先持久化 `capturing` result、由 Store 签发 capture capability,再调用真实 manager 捕获 Git tree;只有 artifact 验证、ref CAS 和 ledger 复核通过后才写 accepted result、下游唤醒与回执。Finalize 只消费 accepted result 的 `artifactId`、`artifactDigest`、`artifactIds` 与已登记 tree,不得重新解释调用方状态或自行捕获。
 - **P5 恢复与迁移**:workspace record 与 Git-tree artifact 必须携带 `baseSha`、`executionBranch`、`executionRoot`、`planRevision`、`nodeRevision`、`attempt`、`inputSnapshot`、`resultId`、`resultDigest`。旧记录缺字段时 fail-closed,需重规划或重新捕获;deterministic durable ref 是发布意图,registry 缺失但 ref 内容一致时按 CAS 证据补登记,ref 冲突时保留原 ref 并拒绝覆盖。

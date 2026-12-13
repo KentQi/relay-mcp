@@ -616,7 +616,8 @@ export const dispatch = async (name, args) => {
         controlRoot: writeRoot,
         operation: 'legacy_protocol_write',
       });
-      if (!guard.allowed) {
+      const collabConfigUpgrade = name === 'relay_sync' && guard.code === 'managed_binding_active';
+      if (!guard.allowed && !collabConfigUpgrade) {
         return textResult([
           `**${name} 被协作绑定阻止**`,
           '',

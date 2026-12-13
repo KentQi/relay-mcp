@@ -89,6 +89,13 @@ try {
     const paths = files.map((f) => f.path);
     ok(pack.status === 0 && paths.length > 0, 'npm pack dry-run 可执行', pack.stderr?.slice(0, 300));
     ok(paths.includes('scripts/relay-mcp-autoupdate.mjs'), '自更新启动器随 npm 包分发');
+    ok(paths.includes('src/engines/collab/runtime.mjs')
+      && paths.includes('src/engines/collab/adapters/codex-app-server.mjs')
+      && paths.includes('src/engines/collab/adapters/claude-permission-host.mjs')
+      && paths.includes('src/engines/collab/adapters/kimi-acp.mjs'),
+    'installed_package_exposes_exact_tool_set: 协作运行时与三端 adapter 随包分发');
+    ok(!paths.some((p) => p.startsWith('scripts/smoke-') || p === 'scripts/e2e-collab.mjs'),
+      'installed_package_exposes_exact_tool_set: 开发验收脚本不作为安装包运行依赖');
     ok(!paths.some((p) => p.startsWith('scripts/audit/')), '已退役审计探针不进包');
     ok(!paths.some((p) => p === 'TASKS.md' || p === 'LOG.md' || p.startsWith('.relay/') || p.startsWith('docs/')),
       '协议状态/本机接力单/docs 不进包');
@@ -107,6 +114,15 @@ try {
   const hs = await handshake(server.command, expArgs, expCwd, { ...process.env, PLUGIN_ROOT: ROOT, PLUGIN_DATA: dataDir });
   ok(hs.ok, '按 mcp.json 启动可完成 MCP initialize + tools/list', hs.error || '');
   ok(hs.tools?.length === 16 && hs.tools?.some((t) => t.name === 'relay_collab'), '工具清单 = 16 个 relay_* 且含 relay_collab', String(hs.tools?.length));
+  const expectedTools = [
+    'relay_archive_log', 'relay_claim', 'relay_collab', 'relay_doctor',
+    'relay_get', 'relay_init', 'relay_onboard', 'relay_recall', 'relay_rescue',
+    'relay_restructure', 'relay_rules', 'relay_session_end', 'relay_session_start',
+    'relay_sync', 'relay_verify', 'relay_worktree_cleanup',
+  ];
+  ok(JSON.stringify(hs.tools?.map((tool) => tool.name).sort()) === JSON.stringify(expectedTools),
+    'installed_package_exposes_exact_tool_set: 安装入口精确暴露旧 15 工具加 relay_collab',
+    hs.tools?.map((tool) => tool.name).sort().join(','));
   ok(hs.tools?.some((t) => t.name === 'relay_verify') && hs.tools?.some((t) => t.name === 'relay_session_end') && hs.tools?.some((t) => t.name === 'relay_archive_log'), '关键工具在清单内');
   const hsProps = (name) => hs.tools?.find((t) => t.name === name)?.inputSchema?.properties || {};
   ok(hsProps('relay_claim').ttl_minutes?.type === 'number', 'MCP tools/list 实际暴露 claim.ttl_minutes');

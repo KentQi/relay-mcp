@@ -83,6 +83,7 @@ compatibility: 需要 Node.js >= 22;relay-mcp MCP server 可用;配合 relay-pro
 ### 清理要等人决策
 
 - 过期 worktree 可以先报告;含未跟踪/ignored 内容(`.env`、`node_modules`、构建产物)的现场默认保留。
+- 协作升级、禁用、降级和卸载先停派、核对并排空;活跃绑定与已结算证据不得靠删除 `.relay/collab/` 或强杀不明 PID 清理。
 - 删除只走非强制的 `git worktree remove`;分支永远保留,合并是人的决定。
 - 落点:`relay_worktree_cleanup`(默认 dry-run)、`relay_archive_log`(默认 dry-run)。
 

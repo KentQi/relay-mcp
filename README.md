@@ -156,6 +156,14 @@ node scripts/e2e-collab.mjs --plan
 
 P8 三个真实 harness 的验收当前不可用。验收入口会等待外部进程执行和网络隔离得到验证；离线闸门通过只提供 P1–P7 证据。可以用 `--plan` 查看真实验收场景和前置条件。
 
+#### 启用、升级、禁用与卸载
+
+- **启用**：`relay_sync` 只补齐静态 `collab.legacyWriterGuardVersion`，不会自行启动协调器或取得写权。空 `.relay/collab/` 目录不等于存在绑定；实际 `start` 仍需受信 host 配置、用户 `startGrant` 和逐参与者能力证据，成功后以返回的 `runId` 查询。
+- **升级**：先在本机备份 `.relay/manifest.json` 与 `.relay/collab/`，再运行 `relay_sync`。旧配置、未启用和空目录只补兼容字段；存在活跃 run 时仅允许这项静态配置迁移，入口投影与其他仓库写入仍暂停到 run 结算后。活跃绑定、已结算摘要、claim 和 writer 代次逐字节保留，结算后再跑一次 `relay_sync` 完成其余对账。
+- **禁用**：先在宿主停止新的 `start`，再按 `runId` 取消或等待活动节点进入可核对的终态，用 `status` 确认没有待验收、待确认或未补交证据。不要删除 `.relay/collab/` 来“禁用”，也不要强杀无法确认归属的历史 PID。
+- **降级**：先停派、核对并排空活跃 run 和未补交证据，再切换旧版本。旧版无法识别当前活跃写权时不得继续写入；不得通过清理账本、claim 或不明 worktree 消除阻断。
+- **卸载**：确认没有活跃 run 后，从客户端移除 MCP server 或插件注册。仓库中的 `TASKS.md` / `LOG.md` 与本机 `.relay/collab/` 默认保留；只有在另行备份并明确不再需要历史证据后，才由用户手工删除。
+
 ### 配置
 
 ```json
@@ -392,6 +400,13 @@ For clients without Agent Plugins support, add this to their `mcpServers` config
 | Existing project | `relay_onboard {root}` |
 | Legacy layout | `relay_restructure {root, confirm?}` |
 | Every session | `relay_session_start` → work → `relay_session_end` |
+
+### Collaboration lifecycle and upgrades
+
+- An empty `.relay/collab/` directory or the static `collab.legacyWriterGuardVersion` key does not activate collaboration. `start` requires trusted host configuration, a user grant, and participant capability evidence; use the returned `runId` with `status`.
+- Back up `.relay/manifest.json` and `.relay/collab/` before upgrading, then run `relay_sync`. With an active run, sync only adds the backward-compatible guard version and leaves bindings, settled records, claims, writer generations, and entry projections untouched. Run it again after settlement for the remaining projection checks.
+- To disable collaboration, stop new starts, cancel or drain active runs, and confirm that no acceptance, confirmation, or publication evidence is pending. To downgrade, stop dispatch and drain those records before switching versions. Never erase ledgers or kill unidentified processes to bypass a guard.
+- To uninstall, remove the MCP server or plugin registration after all runs settle. Keep repository history and local collaboration evidence by default; delete them only after a separate backup and an explicit user decision.
 
 Design and interface contract: [docs-design/](docs-design/). Contribution: [CONTRIBUTING.md](CONTRIBUTING.md). Security: [SECURITY.md](SECURITY.md).
 

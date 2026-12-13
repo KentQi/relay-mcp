@@ -48,6 +48,13 @@ relay-mcp 把交接状态写进仓库文件(START / SPEC / DECISIONS / TASKS / L
 | worktree 清理(默认 dry-run) | `relay_worktree_cleanup` |
 | 子代理抢救(scan 只读;写操作需 confirm) | `relay_rescue` |
 
+## 本机多 harness 协作(relay_collab)
+
+- `start` 返回 `runId`,后续 `status/send/inbox/report/confirm/authorize/resume/cancel` 都以它定位;所有消息与任务经 Relay 协调,完整记录留在本机 `.relay/collab/<runId>/`,仓库只写脱敏摘要。
+- 用户指定的参与方、职责、顺序、写范围、模型和 effort 优先,发起方只补空白。原生会话恢复优先,上下文重建兜底;权限或范围变化先暂停。
+- 空目录或静态 guard 配置不等于活跃绑定。升级先备份再 `relay_sync`;活跃 run 下只做兼容配置迁移,结算后再完成其余投影。禁用、降级和卸载先停派、核对并排空,不能删除账本或强杀不明进程绕过保护。
+- P8 真实 provider 验收需单独授权;离线套件通过只证明 P1–P7,不得把假端结果写成真实三端通过。
+
 ## 子代理接力(relay_rescue)
 
 - 动作:`scan`(只读)→ `capture` / `checkpoint`(需 `confirm:true`)→ `show` / `takeover` / `report` / `drop`;`export` 生成 hash 可复核的 `handoff.json`。

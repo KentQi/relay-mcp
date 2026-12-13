@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Added（本机多 harness 协作 T088）
+
+- 新增第 16 个工具 `relay_collab`,由 Relay 居中协调本机 harness 的任务规划、派发、任务内对话、结果回传、权限审批、取消恢复和独立 worktree 集成;旧 15 个工具的名称、schema 与代表回执保持兼容。
+- 完整活动记录保存在本机 `.relay/collab/<runId>/`,仓库只投影结构化 ID、脱敏摘要、内容哈希和验收证据。固定 15 套离线门禁按清单绑定源码与平台能力,真实 provider 验收入口继续受 P8 单独授权与执行/网络隔离前置约束。
+- 补充安装包精确工具集、旧配置和活跃/已结算记录升级验证,以及启用、禁用、降级、卸载指引。活跃 run 下 `relay_sync` 只迁移向后兼容的静态 guard 配置,不改写绑定、claim、writer 代次或入口投影。
+
 ### Added（跨 harness 子代理接力 T079–T087）
 
 - **Rescue Card v2**：`capture`/`checkpoint` 在 `.relay/rescue/<id>/card.json` 落固定字段卡片（`source` / `receiver` / `task` / `workspace` / `interruption` / `evidence` / `actions` / `handoff` / `provenance`）；`state.cardSha256` 以文件字节 sha256 锚定卡片，读取与导出都复核。
