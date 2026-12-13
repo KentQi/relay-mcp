@@ -2154,6 +2154,12 @@ test('candidate_output_cannot_override_acceptance_failure_code', async () => {
   assert.equal(receipt.status, 'paused', JSON.stringify(receipt));
   assert.equal(receipt.code, 'candidate_command_failed', JSON.stringify(receipt));
   assert.match(receipt.error.message, /\[relay-code:publish_failed\]/);
+  const { state } = await fixture.store.recover(fixture.runId);
+  assert.equal(state.finalize.status, 'paused');
+  assert.equal(state.finalize.lastError.code, 'candidate_command_failed');
+  const cancelled = await finalizer.cancel(fixture.runId);
+  assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+  assert.equal((await fixture.store.recover(fixture.runId)).state.finalize.status, 'cancelled');
 });
 
 test('candidate_same_group_descendant_blocks_publication', async () => {
@@ -2596,6 +2602,7 @@ test('candidate_root_symlink_component_is_rejected', async (t) => {
   });
 
   assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal((await fixture.store.recover(fixture.runId)).state.finalize.status, 'paused');
   assert.equal(receipt.status, 'paused', JSON.stringify(receipt));
   assert.equal(receipt.code, 'symlink_escape', JSON.stringify(receipt));
   assert.equal(sessionCalls, 0);
@@ -2653,6 +2660,7 @@ test('candidate_leaf_sentinel_is_rejected_before_mutation', async () => {
   });
 
   assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal((await fixture.store.recover(fixture.runId)).state.finalize.status, 'paused');
   assert.equal(receipt.status, 'paused', JSON.stringify(receipt));
   assert.equal(receipt.code, 'symlink_escape', JSON.stringify(receipt));
   assert.equal(sessionCalls, 0);
@@ -3938,4 +3946,68 @@ test('stable_finalize_id_is_shared_by_confirmation_publish_and_completion', asyn
     recovered.state.finalize.published.finalizeId,
     expected,
   );
+});
+
+test('pre_acceptance_rejection_pauses_durably_and_retries_the_frozen_candidate', async () => {
+  const fixture = await setupManagedRun('pre-acceptance-retry', {
+    files: { 'src/result.txt': 'recoverable candidate\n' },
+  });
+  let reject = true;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: (args, internal) => collabSessionEnd(reject ? { ...args, summary: '' } : args, internal),
+  });
+  const finalizeRequest = {
+    model: fixture.model, summary: 'retry acceptance', requestId: 'pre-acceptance-retry',
+  };
+  await freezeAndConfirm({ ...fixture, finalizer, finalizeRequest });
+  const request = {
+    runId: fixture.runId, candidateId: 'candidate-1', evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  };
+  const snapshot = () => [
+    git(fixture.controlRoot, 'rev-parse', 'HEAD'),
+    git(fixture.executionRoot, 'rev-parse', 'HEAD'),
+    ...['TASKS.md', 'LOG.md'].map((file) => readFileSync(path.join(fixture.controlRoot, file), 'utf8')),
+  ];
+  const before = snapshot();
+  const first = await finalizer.finalize(request);
+  assert.equal(first.status, 'paused', JSON.stringify(first));
+  assert.equal(first.code, 'candidate_acceptance_failed');
+  const { state } = await fixture.store.recover(fixture.runId);
+  assert.equal(state.finalize.status, 'paused');
+  assert.equal(state.finalize.lastError.code, first.code);
+  assert.equal(state.finalize.publishIntent.candidateId, request.candidateId);
+  assert.deepEqual(snapshot(), before);
+  reject = false;
+  const retried = await finalizer.finalize(request);
+  assert.equal(retried.status, 'completed', JSON.stringify(retried));
+});
+
+test('later_rejection_cannot_unlock_an_uncertain_publication', async () => {
+  const fixture = await setupResultRun('prior-unknown');
+  let attempts = 0;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async () => {
+      if (++attempts === 1) throw new Error('lost publication response');
+      return {
+        isError: true, content: [{ type: 'text', text: 'later rejection' }],
+        details: { collabFinalizeErrorCode: 'candidate_command_failed' },
+      };
+    },
+  });
+  await freezeAndConfirm({
+    ...fixture, finalizer, resultRefs: [{ digest: sha256('prior unknown result') }],
+  });
+  const request = {
+    runId: fixture.runId, candidateId: 'candidate-1',
+    evidenceDigest: fixture.evidenceDigest, ...fixture.finalizeRequest,
+  };
+  assert.equal((await finalizer.finalize(request)).status, 'effect_unknown');
+  assert.equal((await finalizer.finalize(request)).status, 'effect_unknown');
+  assert.equal(attempts, 2);
+  assert.equal((await finalizer.cancel(fixture.runId)).code, 'publish_in_progress');
 });

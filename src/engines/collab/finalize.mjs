@@ -1560,7 +1560,7 @@ export class CollabFinalizer {
       evidenceDigest,
       publication: { model: effectiveRequest.model },
       allowClaimTakeover,
-      requireCleanHead: !(existing?.attempts > 0),
+      requireCleanHead: existing?.status === 'paused' || !(existing?.attempts > 0),
     });
     if (existing) {
       if (existing.finalizeId !== finalizeId) {
@@ -1694,6 +1694,7 @@ export class CollabFinalizer {
       }
       if (operation.status === 'completed') return { state, events: [] };
       operation.status = 'publishing';
+      operation.lastError = null;
       operation.attempts = (operation.attempts || 0) + 1;
       operation.publishIntent = clone(publishIntent);
       operation.publishStartedAt = new Date(this.now()).toISOString();
@@ -2558,7 +2559,7 @@ export class CollabFinalizer {
           evidenceDigest,
           publication: { model },
           allowClaimTakeover: options.allowClaimTakeover === true,
-          requireCleanHead: (initialOperation.attempts || 0) === 0,
+          requireCleanHead: initialOperation.status === 'paused' || !initialOperation.attempts,
         });
         const expectedCandidateRoot = checked.run.mode === 'worktree'
           ? candidateRootFor(this.controlRoot, runId, finalizeId)
@@ -2603,15 +2604,6 @@ export class CollabFinalizer {
           marker,
         };
         await this.#markPublishing(runId, finalizeId, publishIntent);
-        if (checked.run.mode === 'worktree') {
-          candidateRoot = await this.#createCandidateRoot({
-            runId,
-            finalizeId,
-            binding: checked.binding,
-            candidate: checked.candidate,
-          });
-        }
-
         const preflight = async () => {
           await this.#assertCandidate({
             runId,
@@ -2619,7 +2611,7 @@ export class CollabFinalizer {
             evidenceDigest,
             publication: { model },
             allowClaimTakeover: options.allowClaimTakeover === true,
-            requireCleanHead: (initialOperation.attempts || 0) === 0,
+            requireCleanHead: initialOperation.status === 'paused' || !initialOperation.attempts,
           });
         };
         const createAcceptance = async () => {
@@ -2637,6 +2629,7 @@ export class CollabFinalizer {
             executionRoot: checked.binding.executionRoot,
           });
         };
+        let acceptanceReached = false;
         const collabFinalize = {
           version: 1,
           runId,
@@ -2646,7 +2639,7 @@ export class CollabFinalizer {
           task: checked.run.mode === 'worktree' ? checked.run.task : null,
           treeSha: checked.run.mode === 'worktree' ? checked.candidate.treeSha : null,
           expectedHead: checked.run.mode === 'worktree' ? checked.candidate.expectedHead : null,
-          acceptanceRoot: checked.run.mode === 'worktree' ? candidateRoot.path : this.controlRoot,
+          acceptanceRoot: expectedCandidateRoot || this.controlRoot,
           resultOnly: checked.run.mode === 'result',
           marker,
           authorizationDigest,
@@ -2666,8 +2659,10 @@ export class CollabFinalizer {
           }),
           preflight,
           precommitCheck: preflight,
-          onAcceptance: async (acceptance) =>
-            this.#recordAcceptance(runId, finalizeId, acceptance),
+          onAcceptance: async (acceptance) => {
+            acceptanceReached = true;
+            return this.#recordAcceptance(runId, finalizeId, acceptance);
+          },
           onPublishEvidence: async (evidence) => {
             const verified = await this.#verifyCompletionEvidence({
               publishIntent,
@@ -2700,41 +2695,67 @@ export class CollabFinalizer {
             };
 
         let published;
+        let sessionStarted = false;
+        let sessionThrew = false;
         try {
+          if (checked.run.mode === 'worktree') {
+            candidateRoot = await this.#createCandidateRoot({
+              runId,
+              finalizeId,
+              binding: checked.binding,
+              candidate: checked.candidate,
+            });
+          }
+          sessionStarted = true;
           published = await this.sessionEnd(args, {
             finalize: collabFinalize,
           });
         } catch (error) {
+          sessionThrew = sessionStarted;
           published = {
+            details: sessionStarted ? null : {
+              collabFinalizeErrorCode: error instanceof CollabFinalizeError
+                ? error.code : 'candidate_environment_failed',
+            },
             content: [{ type: 'text', text: error?.message || String(error) }],
             isError: true,
           };
         }
         if (published?.isError) {
-          const failureCode = (
-            typeof published?.details?.collabFinalizeErrorCode === 'string'
-            && /^[a-z0-9_]+$/.test(published.details.collabFinalizeErrorCode)
-          )
-            ? published.details.collabFinalizeErrorCode
+          // A rejection before acceptance is reversible only for a fresh attempt.
+          // A prior uncertain publication must still be reconciled against Git.
+          const beforeAcceptance = !sessionThrew && !acceptanceReached
+            && ['prepared', 'paused'].includes(initialOperation.status);
+          const reported = published.details?.collabFinalizeErrorCode;
+          const failureCode = beforeAcceptance
+            ? (typeof reported === 'string' && /^[a-z0-9_]+$/.test(reported)
+              ? reported : 'candidate_acceptance_failed')
             : 'publish_failed';
-          const prePublishFailure = failureCode !== 'publish_failed';
-          await this.store.transact(runId, {}, (state) => {
-            if (state.finalize?.finalizeId === finalizeId) {
-              state.finalize.lastError = {
-                message: sessionFailureMessage(published).slice(0, 4_000),
-                at: new Date(this.now()).toISOString(),
-              };
-            }
+          const prePublishFailure = await this.store.transact(runId, {}, (state) => {
+            const current = state.finalize;
+            if (
+              current?.finalizeId !== finalizeId || current.status !== 'publishing'
+              || current.attempts !== (initialOperation.attempts || 0) + 1
+              || current.publishIntent?.authorizationDigest !== authorizationDigest
+            ) return { state, events: [], result: false };
+            const paused = beforeAcceptance && !current.acceptance && !current.published;
+            if (paused) current.status = 'paused';
+            current.lastError = {
+              code: failureCode,
+              message: sessionFailureMessage(published).slice(0, 4_000),
+              at: new Date(this.now()).toISOString(),
+            };
             return {
               state,
-              events: [{ type: 'finalize_publish_failed', finalizeId }],
+              events: [{ type: 'finalize_publish_failed', finalizeId, code: failureCode }],
+              result: paused,
             };
-          }).catch(() => {});
+          }).catch(() => false);
           return receipt({
             status: prePublishFailure
               ? 'paused'
               : COLLAB_STATUSES.EFFECT_UNKNOWN,
-            code: failureCode,
+            code: prePublishFailure ? failureCode : 'publish_failed',
             message: sessionFailureMessage(published),
             requestId: options.requestId || initialOperation.requestId,
             details: {
