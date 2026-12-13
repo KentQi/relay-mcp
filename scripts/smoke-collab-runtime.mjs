@@ -6230,11 +6230,13 @@ test('session_cleanup_ref_keeps_resumable_identity_without_process_identity_fall
   };
   const ref = runtime.sessionCleanupRef('run-cleanup-ref', 'a', resumable);
   assert.deepEqual(ref, {
+    refVersion: 2,
     liveKey: 'run-cleanup-ref\0a',
     runId: 'run-cleanup-ref',
     nodeId: 'n1',
     turnId: 'turn-n1-r1-a1',
     handle: 'provider-handle-a',
+    handleSource: 'explicit',
     adapterId: 'codex',
     participantId: 'a',
     officialRef: 'thread-official-a',
@@ -6281,7 +6283,9 @@ test('session_cleanup_ref_keeps_resumable_identity_without_process_identity_fall
   };
   const processIdentity = runtime.sessionIdentityFor(processOnly);
   const missing = runtime.sessionCleanupRef('run-cleanup-ref', 'b', processOnly);
+  assert.equal(missing.refVersion, 2);
   assert.equal(missing.handle, null);
+  assert.equal(missing.handleSource, null);
   assert.notEqual(missing.handle, processIdentity);
 
   const officialOnly = {
@@ -6290,6 +6294,54 @@ test('session_cleanup_ref_keeps_resumable_identity_without_process_identity_fall
     officialRef: 'thread-official-only',
   };
   const officialRef = runtime.sessionCleanupRef('run-cleanup-ref', 'c', officialOnly);
+  assert.equal(officialRef.refVersion, 2);
   assert.equal(officialRef.handle, null);
+  assert.equal(officialRef.handleSource, null);
   assert.equal(officialRef.officialRef, 'thread-official-only');
+});
+
+test('legacy_synthesized_handle_does_not_mask_real_provider_identity', () => {
+  const runtime = new CollabRuntime();
+  const legacyRef = {
+    adapterId: 'codex',
+    participantId: 'a',
+    handle: 'thread-legacy-a',
+    officialRef: 'thread-legacy-a',
+    officialSessionId: null,
+    relaySessionId: null,
+  };
+  const matching = {
+    adapterId: 'codex',
+    participantId: 'a',
+    officialRef: 'thread-legacy-a',
+  };
+  assert.equal(
+    runtime.cleanupSessionIdentityMismatch(legacyRef, matching),
+    null,
+  );
+  assert.deepEqual(
+    runtime.cleanupSessionIdentityMismatch(legacyRef, {
+      ...matching,
+      officialRef: 'thread-other-a',
+    }),
+    {
+      field: 'officialRef',
+      expected: 'thread-legacy-a',
+      actual: 'thread-other-a',
+    },
+  );
+  assert.equal(
+    runtime.cleanupSessionIdentityMismatch(legacyRef, {
+      ...matching,
+      adapterId: 'other-adapter',
+    }).field,
+    'adapterId',
+  );
+  assert.equal(
+    runtime.cleanupSessionIdentityMismatch(legacyRef, {
+      ...matching,
+      participantId: 'b',
+    }).field,
+    'participantId',
+  );
 });

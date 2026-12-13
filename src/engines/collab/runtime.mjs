@@ -18,6 +18,9 @@ import {
 
 const clone = (value) => structuredClone(value);
 
+const CLEANUP_REF_VERSION = 2;
+const CLEANUP_HANDLE_SOURCE_EXPLICIT = 'explicit';
+
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value || {}, key);
 
 const livePermissionKey = (runId, officialRequestId) =>
@@ -734,14 +737,15 @@ export class CollabRuntime {
     const relaySessionId = nonEmptyString(session.relaySessionId)
       ? session.relaySessionId
       : null;
+    const handle = nonEmptyString(session.handle) ? session.handle : null;
     return {
+      refVersion: CLEANUP_REF_VERSION,
       liveKey: this.liveSessionKey(runId, participantId),
       runId: session.runId || binding?.runId || runId || null,
       nodeId: session.nodeId || binding?.nodeId || null,
       turnId: session.turnId || binding?.turnId || null,
-      handle:
-        (nonEmptyString(session.handle) && session.handle)
-        || null,
+      handle,
+      handleSource: handle ? CLEANUP_HANDLE_SOURCE_EXPLICIT : null,
       adapterId: session.adapterId || null,
       participantId: session.participantId || participantId,
       officialRef,
@@ -788,8 +792,30 @@ export class CollabRuntime {
     return Boolean(key) && this.cleanupResumeGenerations.get(key) === generation;
   }
 
+  #cleanupHandleIsSynthesized(cleanupRef) {
+    const handle = nonEmptyString(cleanupRef?.handle) ? cleanupRef.handle : null;
+    if (!handle) return false;
+    if (cleanupRef?.refVersion === CLEANUP_REF_VERSION || cleanupRef?.handleSource) {
+      return cleanupRef.handleSource === 'synthesized';
+    }
+    return [
+      cleanupRef?.officialRef,
+      cleanupRef?.officialSessionId,
+      cleanupRef?.relaySessionId,
+    ].some((identity) => nonEmptyString(identity) && identity === handle);
+  }
+
   cleanupSessionIdentityMismatch(cleanupRef, session) {
-    for (const field of ['handle', 'officialRef', 'officialSessionId', 'relaySessionId']) {
+    const includeHandle = !this.#cleanupHandleIsSynthesized(cleanupRef);
+    const fields = [
+      'adapterId',
+      'participantId',
+      ...(includeHandle ? ['handle'] : []),
+      'officialRef',
+      'officialSessionId',
+      'relaySessionId',
+    ];
+    for (const field of fields) {
       const expected = nonEmptyString(cleanupRef?.[field]) ? cleanupRef[field] : null;
       if (!expected) continue;
       const actual = nonEmptyString(session?.[field]) ? session[field] : null;
@@ -875,6 +901,11 @@ export class CollabRuntime {
       executionFence: context.executionFence || null,
       closed: false,
     };
+    const identityRef = {
+      ...cleanupRef,
+      adapterId: session.adapterId,
+      participantId: session.participantId,
+    };
     const resumeGeneration = nonEmptyString(context.resumeGeneration)
       ? context.resumeGeneration
       : null;
@@ -933,56 +964,6 @@ export class CollabRuntime {
           },
         );
       }
-      if (
-        liveSession.adapterId
-        && session.adapterId
-        && liveSession.adapterId !== session.adapterId
-      ) {
-        if (resumeGeneration && resumeCurrent) {
-          this.invalidateCleanupResume(
-            context.runId,
-            context.participantId,
-            resumeGeneration,
-          );
-        }
-        return sessionRecoveryRequired(
-          'the rehydrated cleanup session belongs to another adapter',
-          {
-            expectedAdapterId: session.adapterId,
-            actualAdapterId: liveSession.adapterId,
-            ...(!resumeCurrent ? {
-              resumeGeneration,
-              late: true,
-              closeStatus: 'skipped_identity_mismatch',
-            } : {}),
-          },
-        );
-      }
-      if (
-        liveSession.participantId
-        && session.participantId
-        && liveSession.participantId !== session.participantId
-      ) {
-        if (resumeGeneration && resumeCurrent) {
-          this.invalidateCleanupResume(
-            context.runId,
-            context.participantId,
-            resumeGeneration,
-          );
-        }
-        return sessionRecoveryRequired(
-          'the rehydrated cleanup session belongs to another participant',
-          {
-            expectedParticipantId: session.participantId,
-            actualParticipantId: liveSession.participantId,
-            ...(!resumeCurrent ? {
-              resumeGeneration,
-              late: true,
-              closeStatus: 'skipped_identity_mismatch',
-            } : {}),
-          },
-        );
-      }
       if (liveSession.closed === true) {
         if (resumeGeneration && resumeCurrent) {
           this.invalidateCleanupResume(
@@ -998,7 +979,7 @@ export class CollabRuntime {
             : null,
         );
       }
-      const identityMismatch = this.cleanupSessionIdentityMismatch(cleanupRef, liveSession);
+      const identityMismatch = this.cleanupSessionIdentityMismatch(identityRef, liveSession);
       if (identityMismatch) {
         if (resumeGeneration && resumeCurrent) {
           this.invalidateCleanupResume(
