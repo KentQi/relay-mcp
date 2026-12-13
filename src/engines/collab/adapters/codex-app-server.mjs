@@ -2054,6 +2054,8 @@ export const createCodexAppServerAdapter = (options = {}) => {
       request.respondedAt = located.respondedAt;
       request.decision = decision.decision;
       const offset = turn.events.length;
+      // The peer can issue its next request before the local write callback.
+      turn.permissionGate = deferred();
       try {
         await runtime.rpc.respond(
           located.officialRequestRawId,
@@ -2086,7 +2088,6 @@ export const createCodexAppServerAdapter = (options = {}) => {
         );
       }
       approval.usedAt = nowIso();
-      turn.permissionGate = deferred();
       let signal;
       try {
         signal = await waitForTurn(turn, continuationTimeoutMs);

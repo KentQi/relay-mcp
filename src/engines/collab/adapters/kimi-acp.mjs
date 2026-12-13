@@ -2259,12 +2259,12 @@ export const createKimiAcpAdapter = (options = {}) => {
           },
         );
       }
-      if (runtime.finalized || pending.turn.permissionRequests.length !== seenPermissions) {
+      if (runtime.finalized) {
         pending.turn.status = 'effect_unknown';
         return failure(
           'effect_unknown',
           'permission_response_unknown',
-          'Kimi progressed before permission delivery was confirmed',
+          'Kimi finalized the prompt before permission delivery was confirmed',
           { session: pending.session, turn: pending.turn, sideEffect: 'unknown' },
         );
       }

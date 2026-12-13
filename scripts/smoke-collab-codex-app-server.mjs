@@ -1361,10 +1361,23 @@ test('cancel_interrupts_the_current_official_turn_and_returns_terminal_evidence'
   });
 });
 
-test('second_permission_request_is_returned_for_authorization', async (t) => {
+const assertCodexFollowUp = async (t, delayDelivery) => {
   const fixture = makeAppServerFixture(t, 'double-permission');
   fixture.adapterOptions.continuationTimeoutMs = 100;
-  const adapter = await fixture.createAdapter();
+  const adapter = await fixture.createAdapter(null, delayDelivery ? {
+    transportFactory: (options) => {
+      const rpc = fixture.adapterOptions.transportFactory(options);
+      return {
+        ...rpc,
+        async respond(id, result) {
+          await rpc.respond(id, result);
+          if (id === 'permission-request-1') {
+            await waitFor(() => pending.turn.permissionRequests.length === 2);
+          }
+        },
+      };
+    },
+  } : {});
   await adapter.probe({ runVerification: true });
   const opened = await adapter.openSession({
     sessionId: 'session-double-permission',
@@ -1421,7 +1434,10 @@ test('second_permission_request_is_returned_for_authorization', async (t) => {
   assert.equal(completed.ok, true, JSON.stringify(completed));
   assert.equal(completed.status, 'denied');
   await adapter.closeSession(session);
-});
+};
+
+test('second_permission_request_is_returned_for_authorization', (t) => assertCodexFollowUp(t, false));
+test('codex_preserves_second_request_during_permission_write', (t) => assertCodexFollowUp(t, true));
 
 test('runtime_codex_second_permission_uses_unique_official_request_evidence', async (t) => {
   const fixture = makeAppServerFixture(t, 'double-permission');

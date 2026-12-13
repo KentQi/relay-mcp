@@ -1319,7 +1319,7 @@ test('runtime_errors_map_to_provider_unavailable_and_effect_unknown', async (t) 
   assert.equal(timedOut.turn.status, 'effect_unknown');
 });
 
-test('permission_reply_is_bound_to_session_turn_request_and_exact_option', async (t) => {
+const assertKimiFollowUp = async (t, delayDelivery) => {
   const adapterModule = await loadAdapterModule();
   const cwd = await tempWorkspace(t);
   let permissionReply = null;
@@ -1420,7 +1420,18 @@ test('permission_reply_is_bound_to_session_turn_request_and_exact_option', async
   });
 
   const adapter = adapterModule.createKimiAcpAdapter({
-    transportFactory: harness.factory,
+    transportFactory: delayDelivery ? async (options) => {
+      const rpc = await harness.factory(options);
+      return {
+        ...rpc,
+        async respond(id, result) {
+          await rpc.respond(id, result);
+          if (id === 'permission-rpc-7') {
+            await waitFor(() => started.turn.permissionRequests.length === 2);
+          }
+        },
+      };
+    } : harness.factory,
     toolIsolation: fixtureToolIsolation,
     profile: measuredProfile(),
   });
@@ -1552,7 +1563,10 @@ test('permission_reply_is_bound_to_session_turn_request_and_exact_option', async
     }),
     (error) => error?.rpcCode === -32601,
   );
-});
+};
+
+test('permission_reply_is_bound_to_session_turn_request_and_exact_option', (t) => assertKimiFollowUp(t, false));
+test('kimi_preserves_second_request_during_permission_write', (t) => assertKimiFollowUp(t, true));
 
 test('kimi_acp_disconnect_before_authorization_records_no_ack', async (t) => {
   const adapterModule = await loadAdapterModule();
