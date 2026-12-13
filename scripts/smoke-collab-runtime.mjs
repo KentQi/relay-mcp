@@ -3470,6 +3470,84 @@ test('permission_continuation_rejects_missing_termination_stale_results_and_wron
   }
 });
 
+test('permission_continuation_rejects_foreign_turn_in_nested_text_result', async () => {
+  const runId = 'run-permission-nested-text-boundary';
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+  });
+  const user = {
+    kind: 'user',
+    id: 'user-1',
+    authenticated: true,
+  };
+  try {
+    await harness.scheduler.run(runId);
+    const pendingSnapshot = await harness.scheduler.status(runId);
+    const approval = Object.values(pendingSnapshot.run.pendingApprovals || {})[0];
+    const turn = pendingSnapshot.run.turns[0];
+    assert.ok(approval);
+    const live = harness.scheduler.runtime.pendingPermissions.get(
+      `${runId}\0${approval.officialRequestId}`,
+    );
+    assert.ok(live);
+    live.adapter = {
+      adapterId: harness.adapter.adapterId,
+      async respondPermission() {
+        return {
+          ok: true,
+          status: 'resumed',
+          events: [
+            {
+              turnId: turn.turnId,
+              type: 'result',
+              data: {
+                text: JSON.stringify({
+                  outcome: 'propose',
+                  body: { acceptedFromLiveText: true },
+                  turnId: 'turn-from-another-session',
+                }),
+              },
+            },
+            {
+              turnId: turn.turnId,
+              type: 'termination',
+              data: { completed: true },
+            },
+          ],
+          termination: { completed: true },
+        };
+      },
+    };
+
+    const allowed = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-nested-text-foreign-turn',
+    }, { identity: user });
+    assert.equal(allowed.status, 'rejected', JSON.stringify(allowed));
+    assert.equal(allowed.code, 'stale_turn', JSON.stringify(allowed));
+    const after = await harness.scheduler.status(runId);
+    assert.equal(after.run.results.length, 0);
+    assert.equal(after.run.turns[0].status, 'permission_required');
+    assert.equal(
+      after.run.pendingApprovals[approval.approvalId].status,
+      'pending',
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test('p4_wait_releases_the_turn_without_accepting_a_result', async () => {
   const runId = 'run-runtime-wait';
   const harness = await setupRuntimeHarness({
@@ -7117,6 +7195,114 @@ test('recovery_rejects_allow_result_envelope_for_foreign_turn_or_adapter', async
         `${label}: foreign result must not expose ${field}: ${JSON.stringify(recovered)}`,
       );
     }
+  }
+});
+
+test('recovery_rejects_allow_result_envelope_for_foreign_adapter_alias', async () => {
+  const adapter = createCodexAppServerAdapter();
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-codex-result-foreign-adapter-alias',
+    siblingId: 'official-codex-result-foreign-adapter-alias-sibling',
+    consumedId: 'official-codex-result-foreign-adapter-alias-consumed',
+    includeSibling: false,
+    includeTermination: false,
+  });
+  fixture.approval.decision = 'allow';
+  fixture.turn.events.find(
+    (event) => event.type === 'authorization_ack',
+  ).data.decision = 'allow';
+  fixture.turn.events.push(
+    {
+      seq: 11,
+      turnId: fixture.turn.turnId,
+      type: 'result',
+      data: {
+        text: JSON.stringify({
+          outcome: 'propose',
+          body: { foreign: 'adapter-alias' },
+          adapter_id: 'foreign-adapter',
+        }),
+      },
+    },
+    {
+      seq: 12,
+      turnId: fixture.turn.turnId,
+      type: 'termination',
+      data: { completed: true },
+    },
+  );
+
+  const recovered = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter,
+    session: fixture.session,
+    cursor: fixture.approval.providerEventSeq,
+  });
+  assert.equal(recovered.ok, false, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'effect_unknown', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'effect_unknown', JSON.stringify(recovered));
+  for (const field of ['result', 'capture', 'outcome', 'body', 'waitingOn']) {
+    assert.equal(
+      Object.hasOwn(recovered, field),
+      false,
+      `foreign adapter alias must not expose ${field}: ${JSON.stringify(recovered)}`,
+    );
+  }
+});
+
+test('recovery_rejects_allow_result_after_cursor_excluded_termination', async () => {
+  const adapter = createCodexAppServerAdapter();
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-codex-result-after-cursor-termination',
+    siblingId: 'official-codex-result-after-cursor-termination-sibling',
+    consumedId: 'official-codex-result-after-cursor-termination-consumed',
+    includeSibling: false,
+    includeTermination: false,
+  });
+  fixture.approval.decision = 'allow';
+  fixture.turn.events.find(
+    (event) => event.type === 'authorization_ack',
+  ).data.decision = 'allow';
+  fixture.turn.events.push(
+    {
+      seq: 11,
+      turnId: fixture.turn.turnId,
+      type: 'termination',
+      data: { completed: true },
+    },
+    {
+      seq: 12,
+      turnId: fixture.turn.turnId,
+      type: 'result',
+      data: {
+        text: JSON.stringify({
+          outcome: 'propose',
+          body: { lateAfterCursorExcludedTermination: true },
+        }),
+      },
+    },
+  );
+  fixture.turn.continuationTermination = { completed: true };
+
+  const recovered = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter,
+    session: fixture.session,
+    cursor: 11,
+  });
+  assert.equal(recovered.ok, false, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'effect_unknown', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'effect_unknown', JSON.stringify(recovered));
+  for (const field of ['result', 'capture', 'outcome', 'body', 'waitingOn']) {
+    assert.equal(
+      Object.hasOwn(recovered, field),
+      false,
+      `cursor-excluded termination must not expose ${field}: ${JSON.stringify(recovered)}`,
+    );
   }
 });
 

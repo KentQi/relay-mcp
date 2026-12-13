@@ -318,23 +318,34 @@ const terminationEvidenceOf = (receipt) => {
 
 const permissionResultBindingMismatch = (result, { turnId, adapterId }) => {
   if (!result || typeof result !== 'object') return null;
-  const resultTurnId = result.turnId ?? result.turn_id;
-  if (
-    resultTurnId !== undefined
-    && resultTurnId !== null
-    && resultTurnId !== turnId
-  ) {
+  const resultTurnIds = [result.turnId, result.turn_id];
+  if (resultTurnIds.some((value) => (
+    value !== undefined
+    && value !== null
+    && value !== turnId
+  ))) {
     return 'turn';
   }
-  const resultAdapterId = result.adapterId;
-  if (
-    resultAdapterId !== undefined
-    && resultAdapterId !== null
-    && resultAdapterId !== adapterId
-  ) {
+  const resultAdapterIds = [result.adapterId, result.adapter_id];
+  if (resultAdapterIds.some((value) => (
+    value !== undefined
+    && value !== null
+    && value !== adapterId
+  ))) {
     return 'adapter';
   }
   return null;
+};
+
+const normalizePermissionResult = (value, { turnId, adapterId }) => {
+  const payload = parseStructuredResult(value, { adapterId });
+  return {
+    payload,
+    bindingMismatch: (
+      permissionResultBindingMismatch(value, { turnId, adapterId })
+      || permissionResultBindingMismatch(payload, { turnId, adapterId })
+    ),
+  };
 };
 
 const permissionContinuationEvidence = (receipt, {
@@ -383,7 +394,10 @@ const permissionContinuationEvidence = (receipt, {
     ?? receipt?.turn?.result
     ?? resultEntry?.event?.data
     ?? null;
-  const bindingMismatch = permissionResultBindingMismatch(result, {
+  const {
+    payload,
+    bindingMismatch,
+  } = normalizePermissionResult(result, {
     turnId,
     adapterId,
   });
@@ -394,7 +408,7 @@ const permissionContinuationEvidence = (receipt, {
     return failure('stale_turn', 'stale_turn', 'permission result payload belongs to another adapter');
   }
   if (decision === 'allow') {
-    if (!result) {
+    if (!payload) {
       return failure(
         'effect_unknown',
         'effect_unknown',
@@ -414,7 +428,7 @@ const permissionContinuationEvidence = (receipt, {
     }
   }
   return success('continued', {
-    result,
+    result: payload,
     termination,
     permissionDenials: Array.isArray(receipt?.permissionDenials)
       ? clone(receipt.permissionDenials)
@@ -2727,9 +2741,7 @@ export class CollabRuntime {
         termination: sanitize(continuation.termination),
       });
     }
-    const payload = parseStructuredResult(continuation.result, {
-      adapterId: pendingApproval.adapterId,
-    });
+    const payload = continuation.result;
     if (!payload) {
       return failure(
         'error',
@@ -2894,14 +2906,30 @@ export class CollabRuntime {
     }
 
     const resultIndex = events.findLastIndex((event) => event?.type === 'result');
-    const terminationIndex = events.findLastIndex(
+    const windowTerminationIndex = events.findLastIndex(
       (event) => event?.type === 'termination',
     );
     const resultEntry = resultIndex >= 0 ? events[resultIndex] : null;
-    const terminationEntry = terminationIndex >= 0
-      ? events[terminationIndex]
+    const windowTerminationEntry = windowTerminationIndex >= 0
+      ? events[windowTerminationIndex]
       : null;
-    const termination = terminationEntry?.data
+    const persistedEvents = Array.isArray(officialTurn.events)
+      ? officialTurn.events
+      : [];
+    const persistedTerminationIndex = persistedEvents.findLastIndex((event) => (
+      event?.type === 'termination'
+      && (
+        !Number.isSafeInteger(exactAcknowledgement.seq)
+        || !Number.isSafeInteger(event.seq)
+        || event.seq > exactAcknowledgement.seq
+      )
+    ));
+    const persistedTerminationEntry = persistedTerminationIndex >= 0
+      ? persistedEvents[persistedTerminationIndex]
+      : null;
+    const terminationEntry = windowTerminationEntry || persistedTerminationEntry;
+    const termination = windowTerminationEntry?.data
+      ?? persistedTerminationEntry?.data
       ?? terminationEvidenceOf({ turn: officialTurn });
     if (!Number.isSafeInteger(pendingApproval.providerEventSeq)) {
       return failure(
@@ -3058,7 +3086,21 @@ export class CollabRuntime {
     if (
       resultEntry
       && terminationEntry
-      && resultIndex > terminationIndex
+      && (
+        (
+          Number.isSafeInteger(resultEntry.seq)
+          && Number.isSafeInteger(terminationEntry.seq)
+          && resultEntry.seq > terminationEntry.seq
+        )
+        || (
+          windowTerminationEntry
+          && resultIndex > windowTerminationIndex
+        )
+        || (
+          !windowTerminationEntry
+          && persistedEvents.indexOf(resultEntry) > persistedTerminationIndex
+        )
+      )
     ) {
       return failure(
         'effect_unknown',
@@ -3071,7 +3113,11 @@ export class CollabRuntime {
       ?? resultEntry.data
       ?? resultEntry.result
       ?? resultEntry.text;
-    const payload = parseStructuredResult(result, {
+    const {
+      payload,
+      bindingMismatch,
+    } = normalizePermissionResult(result, {
+      turnId: pendingApproval.turnId,
       adapterId: pendingApproval.adapterId,
     });
     if (!payload) {
@@ -3081,10 +3127,6 @@ export class CollabRuntime {
         'official continuation result could not be normalized',
       );
     }
-    const bindingMismatch = permissionResultBindingMismatch(payload, {
-      turnId: pendingApproval.turnId,
-      adapterId: pendingApproval.adapterId,
-    });
     if (bindingMismatch) {
       return failure(
         'effect_unknown',
