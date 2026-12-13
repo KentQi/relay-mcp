@@ -4972,14 +4972,27 @@ export class CollabScheduler {
     }
   }
 
-  async #releaseCloseInProgressDispatch(runId, prepared, adapterResult) {
+  async #releaseCloseInProgressDispatch(runId, prepared, adapterResult = null) {
+    let released = false;
     let blocked = null;
     await this.store.transact(runId, {}, (state) => {
-      if (!this.#dispatchStillCurrentState(state, runId, prepared)) {
-        return { state, events: [] };
-      }
       const run = state.run;
       const scheduler = ensureSchedulerState(run);
+      const pausedForClose = (
+        run.status === 'blocked'
+        && scheduler.blocked?.code === 'close_in_progress'
+      );
+      const pausingForClose = (
+        adapterResult !== null
+        && run.status === 'active'
+        && !scheduler.blocked
+      );
+      if (
+        (!pausedForClose && !pausingForClose)
+        || !this.#dispatchReservationCurrentState(state, runId, prepared)
+      ) {
+        return { state, events: [] };
+      }
       const turnIndex = run.turns.findIndex((turn) => (
         turn.turnId === prepared.turn.turnId
         && turn.dispatchId === prepared.turn.dispatchId
@@ -5012,28 +5025,35 @@ export class CollabScheduler {
         run,
         node.participantId,
       ).length > 0;
-      blocked = setBlocked(
-        run,
-        'close_in_progress',
-        adapterResult?.message
-          || 'the managed session cannot start a turn while close is in progress',
-        {
-          continueCondition: 'resume after the in-flight session close settles',
-          now: this.now(),
-        },
-      );
-      scheduler.blocked = clone(blocked);
+      if (pausedForClose) {
+        blocked = clone(scheduler.blocked);
+      } else {
+        blocked = setBlocked(
+          run,
+          'close_in_progress',
+          adapterResult?.message
+            || 'the managed session cannot start a turn while close is in progress',
+          {
+            continueCondition: 'resume after the in-flight session close settles',
+            now: this.now(),
+          },
+        );
+        scheduler.blocked = clone(blocked);
+      }
+      released = true;
       return {
         state,
         events: [{
-          type: 'dispatch_paused',
+          type: pausedForClose
+            ? 'dispatch_released_for_close_pause'
+            : 'dispatch_paused',
           turnId: turn.turnId,
           nodeId: node.nodeId,
           code: 'close_in_progress',
         }],
       };
     });
-    return blocked;
+    return { released, blocked };
   }
 
   async #persistPermissionRequired(runId, prepared, outcome) {
@@ -5137,7 +5157,7 @@ export class CollabScheduler {
     };
   }
 
-  #dispatchStillCurrentState(state, runId, prepared) {
+  #dispatchReservationCurrentState(state, runId, prepared) {
     const run = state.run;
     const scheduler = ensureSchedulerState(run);
     const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
@@ -5145,7 +5165,6 @@ export class CollabScheduler {
     const participant = participantOf(run, prepared.participant.participantId);
     return run.runId === runId
       && run.controlRoot === prepared.controlRoot
-      && run.status === 'active'
       && !cancellationCommitted(state, turn, node)
       && !cancellationRequested(state, turn, node)
       && turn?.status === 'active'
@@ -5162,6 +5181,11 @@ export class CollabScheduler {
       && participant?.participantId === prepared.participant.participantId
       && participant.adapterId === prepared.participant.adapterId
       && scheduler.executionSlots[turn.sessionKey] === turn.turnId;
+  }
+
+  #dispatchStillCurrentState(state, runId, prepared) {
+    return state.run.status === 'active'
+      && this.#dispatchReservationCurrentState(state, runId, prepared);
   }
 
   async #dispatchStillCurrent(runId, prepared) {
@@ -6178,7 +6202,10 @@ export class CollabScheduler {
     let guardedRun = null;
     try {
       const guarded = await this.#guardDispatch(runId, prepared);
-      if (!guarded) return null;
+      if (!guarded) {
+        await this.#releaseCloseInProgressDispatch(runId, prepared);
+        return null;
+      }
       guardedRun = guarded.run;
       adapterSelection = guarded.adapterSelection;
       this.runtime.captureTrustedState(guarded.state);
@@ -6186,7 +6213,10 @@ export class CollabScheduler {
       await this.#markBindingGuardFailure(runId, prepared, error);
       return null;
     }
-    if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
+    if (!await this.#dispatchStillCurrent(runId, prepared)) {
+      await this.#releaseCloseInProgressDispatch(runId, prepared);
+      return null;
+    }
     const adapter = adapterSelection.adapter;
     if (!adapter || !adapterOwnOperation(adapter, 'startTurn')) {
       await this.#markEffectUnknown(
@@ -6200,7 +6230,10 @@ export class CollabScheduler {
       run: guardedRun,
       adapterId: prepared.participant.adapterId,
     });
-    if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
+    if (!await this.#dispatchStillCurrent(runId, prepared)) {
+      await this.#releaseCloseInProgressDispatch(runId, prepared);
+      return null;
+    }
 
     const dependencyVersions = Array.isArray(prepared.inputSnapshot?.dependencyVersions)
       ? prepared.inputSnapshot.dependencyVersions
@@ -6239,6 +6272,9 @@ export class CollabScheduler {
       return null;
     }
     if (!await this.#dispatchStillCurrent(runId, prepared)) {
+      if ((await this.#releaseCloseInProgressDispatch(runId, prepared)).released) {
+        return null;
+      }
       await this.#abandonDispatch({
         runId,
         prepared,
@@ -6262,6 +6298,9 @@ export class CollabScheduler {
       }
     }
     if (!await this.#dispatchStillCurrent(runId, prepared)) {
+      if ((await this.#releaseCloseInProgressDispatch(runId, prepared)).released) {
+        return null;
+      }
       await this.#abandonDispatch({
         runId,
         prepared,
@@ -6309,6 +6348,9 @@ export class CollabScheduler {
         sessionEvidence = session?.evidenceRef || session?.evidence || resumed.evidence || null;
       }
       if (!await this.#dispatchStillCurrent(runId, prepared)) {
+        if ((await this.#releaseCloseInProgressDispatch(runId, prepared)).released) {
+          return null;
+        }
         await this.#abandonDispatch({
           runId,
           prepared,
@@ -6332,6 +6374,9 @@ export class CollabScheduler {
       historyOwner = session?.historyOwner || historyOwner;
       sessionEvidence = session?.evidenceRef || session?.evidence || null;
       if (!await this.#dispatchStillCurrent(runId, prepared)) {
+        if ((await this.#releaseCloseInProgressDispatch(runId, prepared)).released) {
+          return null;
+        }
         await this.#abandonDispatch({
           runId,
           prepared,
@@ -6369,6 +6414,9 @@ export class CollabScheduler {
       }
     }
     if (!await this.#dispatchStillCurrent(runId, prepared)) {
+      if ((await this.#releaseCloseInProgressDispatch(runId, prepared)).released) {
+        return null;
+      }
       await this.#abandonDispatch({
         runId,
         prepared,
@@ -6407,6 +6455,9 @@ export class CollabScheduler {
       artifactInput: workspaceReceipt.artifactInput || null,
     });
     if (!admission.admitted) {
+      if ((await this.#releaseCloseInProgressDispatch(runId, prepared)).released) {
+        return null;
+      }
       await this.#abandonDispatch({
         runId,
         prepared,
