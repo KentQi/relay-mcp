@@ -1173,9 +1173,19 @@ export const createKimiAcpAdapter = (options = {}) => {
     if (pendingPermissions.has(requestKey)) {
       throw rpcError(-32600, 'duplicate ACP permission request id');
     }
-    const actionDigest = collabConstraintsDigest({
-      sessionId: params.sessionId,
-      toolCall: params.toolCall,
+    const rawInput = params.toolCall.rawInput || {};
+    const action = params.toolCall.kind === 'execute'
+      ? {
+          kind: 'subprocess',
+          argv: [String(rawInput.command || '')],
+          ...(rawInput.cwd ? { cwd: String(rawInput.cwd) } : {}),
+          toolCallId: params.toolCall.toolCallId,
+        }
+      : { kind: 'control_plane' };
+    const actionDigest = collabConstraintsDigest(action);
+    const providerActionDigest = collabConstraintsDigest({
+      method: message.method,
+      params,
     });
     const request = {
       type: 'permission_request',
@@ -1184,13 +1194,21 @@ export const createKimiAcpAdapter = (options = {}) => {
       sessionId: params.sessionId,
       turnId: turn.turnId,
       officialRequestId,
+      runId: session.runId || null,
+      participantId: session.participantId,
+      action,
       actionDigest,
+      providerActionDigest,
       options: clone(params.options),
       data: {
         ...clone(params),
         officialRequestId,
+        runId: session.runId || null,
+        participantId: session.participantId,
         toolCallId: params.toolCall.toolCallId,
+        action,
         actionDigest,
+        providerActionDigest,
         grantVersion: session.grantVersion,
       },
     };
@@ -1213,6 +1231,10 @@ export const createKimiAcpAdapter = (options = {}) => {
     };
     pendingPermissions.set(requestKey, pending);
     turn.permissionRequests.push(request);
+    recordEvent(session, turn, 'permission_request', {
+      ...request,
+      data: request.data,
+    });
     const runtime = turnRuntime.get(turn.turnId);
     runtime?.permissionSignal.signal();
     return response;
@@ -1304,6 +1326,8 @@ export const createKimiAcpAdapter = (options = {}) => {
     if (runtime.finalized) return runtime.finalReceipt;
     runtime.finalized = true;
     const { session, turn, promptOutcome } = runtime;
+    session.turns ||= [];
+    if (!session.turns.includes(turn)) session.turns.push(turn);
     if (!promptOutcome.ok) {
       const mapped = transportFailure(
         promptOutcome.error,
@@ -1677,6 +1701,14 @@ export const createKimiAcpAdapter = (options = {}) => {
           writeScope: [...(context.writeScope || [])],
           userId: context.userId || context.executionFence?.userId || null,
           grantVersion: context.grantVersion || context.executionFence?.grantVersion || null,
+          runId: context.runId || null,
+          permissionApprovals: Array.isArray(context.permissionApprovals)
+            ? clone(context.permissionApprovals)
+            : [],
+          permissionApprovalConsumer:
+            typeof context.permissionApprovalConsumer === 'function'
+              ? context.permissionApprovalConsumer
+              : null,
           capabilityBinding: {
             adapterId: KIMI_ACP_ADAPTER_ID,
             version: initializeResult.agentInfo.version,
@@ -1693,6 +1725,7 @@ export const createKimiAcpAdapter = (options = {}) => {
           events: [],
           eventSeq: 0,
           activeTurn: null,
+        turns: [],
           status: 'ready',
           closed: false,
         };
@@ -2050,6 +2083,11 @@ export const createKimiAcpAdapter = (options = {}) => {
     },
 
     async respondPermission(request, decision = {}) {
+      request = request?.adapterId
+        ? request
+        : (request?.data?.adapterId
+            ? { ...request.data, seq: request.seq, rawType: request.rawType }
+            : request);
       if (!request || request.type !== 'permission_request') {
         return failure(
           'invalid_request',
@@ -2124,6 +2162,10 @@ export const createKimiAcpAdapter = (options = {}) => {
         || decision.actionDigest !== pending.request.actionDigest
         || decision.grantVersion !== pending.grantVersion
         || !Number.isFinite(decision.expiresAt)
+        || (
+          decision.providerActionDigest !== undefined
+          && decision.providerActionDigest !== pending.request.providerActionDigest
+        )
       ) {
         return failure(
           'invalid_request',
@@ -2169,6 +2211,23 @@ export const createKimiAcpAdapter = (options = {}) => {
       pending.turn.status = 'running';
       pending.request.respondedAt = new Date().toISOString();
       pending.request.decision = decision.decision;
+      const approval = pending.session.permissionApprovals?.find(
+        (item) => item.approvalId === decision.approvalId,
+      );
+      recordEvent(pending.session, pending.turn, 'authorization_ack', {
+        officialRequestId: pending.request.officialRequestId,
+        approvalId: decision.approvalId,
+        runId: approval?.runId ?? pending.session.runId ?? decision.runId,
+        nodeId: approval?.nodeId ?? pending.turn.nodeId,
+        turnId: pending.turn.turnId,
+        sessionId: pending.session.officialSessionId,
+        participantId: approval?.participantId ?? pending.session.participantId,
+        decision: decision.decision,
+        actionDigest: pending.request.actionDigest,
+        providerActionDigest: pending.request.providerActionDigest,
+        grantVersion: decision.grantVersion,
+        expiresAt: decision.expiresAt,
+      });
       pending.resolve({
         outcome: 'selected',
         optionId: option.optionId,
@@ -2201,6 +2260,17 @@ export const createKimiAcpAdapter = (options = {}) => {
       if (!progress.receipt.ok) {
         return progress.receipt;
       }
+      pending.turn.continuationRequestId = pending.request.officialRequestId;
+      pending.turn.continuationTermination = {
+        completed: true,
+        stopReason: pending.turn.officialStopReason,
+        terminalStatus: 'end_turn',
+      };
+      recordEvent(pending.session, pending.turn, 'termination', {
+        completed: true,
+        stopReason: pending.turn.officialStopReason,
+        terminalStatus: 'end_turn',
+      });
       return success(
         decision.decision === 'allow' ? 'resumed' : 'denied',
         {

@@ -620,6 +620,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       decision,
       message,
     },
+    authorization = null,
   ) => {
     if (!pending || pending.consumedAt) return false;
     if (pending.timer) {
@@ -633,6 +634,30 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     pending.request.decidedAt = decidedAt;
     pending.turn.continuationRequestId = pending.request.permissionRequestId;
     pending.turn.continuationDecision = decision;
+    if (authorization?.approvalId) {
+      const approval = pending.session.permissionApprovals?.find(
+        (item) => item.approvalId === authorization.approvalId,
+      );
+      pending.turn.events.push({
+        seq: pending.turn.events.length + 1,
+        turnId: pending.turn.turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: pending.request.officialRequestId,
+          approvalId: authorization.approvalId,
+          runId: pending.request.runId,
+          nodeId: approval?.nodeId ?? pending.turn.nodeId,
+          turnId: pending.turn.turnId,
+          sessionId: pending.request.sessionId,
+          participantId: approval?.participantId ?? pending.session.participantId,
+          decision,
+          actionDigest: pending.request.actionDigest,
+          providerActionDigest: pending.request.providerActionDigest,
+          grantVersion: pending.request.grantVersion,
+          expiresAt: pending.request.expiresAt,
+        },
+      });
+    }
     pending.responseResolve(mcpToolResult(
       decision === 'allow'
         ? {
@@ -675,9 +700,10 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     };
     try {
       try {
-        const permissionEvents = turn.events.filter(
-          (event) => event?.type === 'permission_request',
-        );
+        const permissionEvents = turn.events.filter((event) => (
+          event?.type === 'permission_request'
+          || event?.type === 'authorization_ack'
+        ));
         turn.events = [
           ...permissionEvents,
           ...parseJsonLines(response?.stdout),
@@ -905,6 +931,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     pendingPermissions.set(permissionRequestId, pending);
     turn.permissionRequests.push(request);
     turn.events.push({
+      seq: turn.events.length + 1,
       type: 'permission_request',
       turnId: turn.turnId,
       data: request,
@@ -1572,6 +1599,10 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         || decision.grantVersion !== pending.request.grantVersion
         || decision.actionDigest !== pending.request.actionDigest
         || decision.expiresAt !== pending.request.expiresAt
+        || (
+          decision.providerActionDigest !== undefined
+          && decision.providerActionDigest !== pending.request.providerActionDigest
+        )
       ) {
         return failure(
           'paused',
@@ -1587,7 +1618,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         status: decision.decision === 'allow' ? 'allowed' : 'denied',
         decision: decision.decision,
         message: denyMessage,
-      })) {
+      }, decision)) {
         return failure(
           'paused',
           'approval_consumed',

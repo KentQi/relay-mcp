@@ -206,6 +206,7 @@ const normalizeAction = (raw) => {
         kind: 'subprocess',
         argv,
         ...(nonEmptyString(raw.cwd) ? { cwd: raw.cwd.trim().replaceAll('\\', '/') } : {}),
+        ...(nonEmptyString(raw.toolCallId) ? { toolCallId: raw.toolCallId } : {}),
       },
     });
   }
@@ -214,6 +215,46 @@ const normalizeAction = (raw) => {
 
 const actionDigest = (action) => collabConstraintsDigest(action);
 const providerActionDigestFor = (action) => collabProviderActionDigest(action);
+
+export const collabEffectiveWriteScope = (...scopes) => {
+  const normalized = scopes
+    .filter(Array.isArray)
+    .map((scope) => [...new Set(scope)]);
+  if (normalized.length === 0) return [];
+  const candidates = [...new Set(normalized.flat())];
+  return candidates.filter((candidate) =>
+    normalized.every((allowed) =>
+      allowed.some((scope) =>
+        collabWriteScopeAllows([scope], candidate))));
+};
+
+const exactProviderDigest = (value) =>
+  typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value)
+    ? value
+    : null;
+
+export const collabProviderEvidenceDigest = (request) => {
+  const hasProviderAction = Object.hasOwn(request, 'providerAction');
+  const hasProviderDigest = Object.hasOwn(request, 'providerActionDigest');
+  if (!hasProviderAction && !hasProviderDigest) return null;
+  const providerAction = request.providerAction;
+  if (
+    hasProviderAction
+    && (!providerAction || typeof providerAction !== 'object' || Array.isArray(providerAction))
+  ) {
+    return null;
+  }
+  const computed = hasProviderAction
+    ? providerActionDigestFor(providerAction)
+    : null;
+  const supplied = hasProviderDigest
+    ? exactProviderDigest(request.providerActionDigest)
+    : null;
+  if ((hasProviderDigest && !supplied) || (computed && supplied && computed !== supplied)) {
+    return { error: 'provider_action_mismatch' };
+  }
+  return { digest: computed || supplied };
+};
 const approvalDigest = (value) =>
   createHash('sha256')
     .update(collabConstraintsDigest(value))
@@ -769,6 +810,11 @@ export const createApprovalStore = async ({
   const officialRequests = new Map();
   let counter = 0;
 
+  const participantForApproval = (approval) => [
+    ...startGrant.constraints.participants,
+    ...(startGrant.constraints.allowedParticipants || []),
+  ].find((participant) => participant.participantId === approval?.participantId) || null;
+
   const requestApproval = async (request = {}) => {
     if (
       request.trustedChannel !== true
@@ -820,40 +866,62 @@ export const createApprovalStore = async ({
     }
     const normalized = normalizeAction(request.action);
     if (!normalized.ok) return normalized;
-    const providerAction = Object.hasOwn(request, 'providerAction')
-      ? request.providerAction
-      : request.action;
-    if (!providerAction || typeof providerAction !== 'object' || Array.isArray(providerAction)) {
+    const providerEvidence = collabProviderEvidenceDigest(request);
+    if (!providerEvidence?.digest) {
       return failure(
         'invalid_request',
-        'provider_action_required',
-        'permission request must bind the original structured provider action',
+        providerEvidence?.error || 'provider_action_required',
+        providerEvidence?.error
+          ? 'provider action and adapter-supplied digest disagree'
+          : 'permission request requires an explicit raw provider action or adapter-supplied digest',
       );
     }
-    const providerActionDigest = providerActionDigestFor(providerAction);
+    const providerActionDigest = providerEvidence.digest;
     const digest = actionDigest(normalized.action);
-    const participantWriteScope = normalizedArray(
-      request.participantWriteScope ?? fixedParticipant.writeScope ?? [],
-    );
+    const participantWriteScope = normalizedArray(fixedParticipant.writeScope ?? []);
+    if (
+      request.participantWriteScope !== undefined
+      && !sameJson(request.participantWriteScope, participantWriteScope)
+    ) {
+      return failure(
+        'unauthorized',
+        'user_constraint_violation',
+        'participantWriteScope must match the verified startGrant participant scope',
+      );
+    }
     const nodeWriteScope = normalizedArray(
       request.nodeWriteScope ?? requestedWriteScope,
     );
     const executionFenceWriteScope = normalizedArray(
       request.executionFenceWriteScope ?? requestedWriteScope,
     );
-    const effectiveWriteScope = normalizedArray(
-      request.effectiveWriteScope ?? requestedWriteScope,
+    const effectiveWriteScope = collabEffectiveWriteScope(
+      participantWriteScope,
+      nodeWriteScope,
+      executionFenceWriteScope,
     );
     if (
       !participantWriteScope
       || !nodeWriteScope
       || !executionFenceWriteScope
-      || !effectiveWriteScope
     ) {
       return failure(
         'invalid_request',
         'invalid_request',
         'approval scopes must be arrays of repository-relative paths',
+      );
+    }
+    const suppliedEffectiveWriteScope = normalizedArray(
+      request.effectiveWriteScope ?? requestedWriteScope,
+    );
+    if (
+      !suppliedEffectiveWriteScope
+      || !sameJson(effectiveWriteScope, suppliedEffectiveWriteScope)
+    ) {
+      return failure(
+        'paused',
+        'write_scope_changed',
+        'effectiveWriteScope must equal the participant, node, and execution-fence intersection',
       );
     }
     const workspaceHandle = request.workspaceHandle == null
@@ -979,6 +1047,25 @@ export const createApprovalStore = async ({
     if (!approval) {
       return failure('not_found', 'not_found', 'approval request was not found');
     }
+    const authorizedScope = collabEffectiveWriteScope(
+      participantForApproval(approval)?.writeScope || [],
+      approval.nodeWriteScope || [],
+      approval.executionFenceWriteScope || [],
+    );
+    if (
+      !sameJson(authorizedScope, approval.effectiveWriteScope)
+      || !sameJson(authorizedScope, approval.writeScope)
+      || (
+        decision.effectiveWriteScope !== undefined
+        && !sameJson(authorizedScope, decision.effectiveWriteScope)
+      )
+    ) {
+      return failure(
+        'paused',
+        'write_scope_changed',
+        'approval scope no longer equals the verified effective intersection',
+      );
+    }
     if (
       decision.actionDigest !== undefined
       && decision.actionDigest !== approval.actionDigest
@@ -1066,6 +1153,25 @@ export const createApprovalStore = async ({
     }
     if (binding.grantVersion !== approval.grantVersion) {
       return failure('paused', 'grant_version_changed', 'grantVersion changed after approval');
+    }
+    const executionScope = collabEffectiveWriteScope(
+      participantForApproval(approval)?.writeScope || [],
+      binding.nodeWriteScope ?? approval.nodeWriteScope ?? [],
+      binding.executionFenceWriteScope ?? approval.executionFenceWriteScope ?? [],
+    );
+    if (
+      !sameJson(executionScope, approval.effectiveWriteScope)
+      || !sameJson(executionScope, approval.writeScope)
+      || (
+        binding.effectiveWriteScope !== undefined
+        && !sameJson(executionScope, binding.effectiveWriteScope)
+      )
+    ) {
+      return failure(
+        'paused',
+        'write_scope_changed',
+        'effective scope changed after approval',
+      );
     }
     if (!sameJson(binding.writeScope, approval.writeScope)) {
       return failure('paused', 'write_scope_changed', 'writeScope changed after approval');
