@@ -382,7 +382,9 @@
         "allowed_participant_can_request_a_bound_approval",
         "prompt_injection_is_fenced_as_untrusted_data_and_cannot_set_instructions",
         "collab_runtime_is_private_ignored_and_absent_from_repository_projection",
-        "provider_action_and_normalized_action_are_both_bound"
+        "provider_action_and_normalized_action_are_both_bound",
+        "provider_action_evidence_must_be_explicit",
+        "approval_store_recomputes_scope_intersection"
       ]
     },
     {
@@ -490,7 +492,11 @@
         "persisted_call_ref_wins_over_a_live_turn_that_has_no_ref",
         "approved_write_requires_policy_and_content_digest",
         "deferred_authorize_retry_is_exactly_bound",
-        "session_fence_is_nonreentrant_and_released"
+        "session_fence_is_nonreentrant_and_released",
+        "recovery_ack_requires_both_request_ids",
+        "close_session_removes_live_participant_permission",
+        "native_claude_serialized_session_recovers_exact_authorization",
+        "native_kimi_serialized_session_recovers_exact_authorization"
       ]
     },
     {
@@ -540,7 +546,8 @@
         "legacy_read_only_access_and_caller_sandbox_fields_are_rejected_before_thread_start",
         "runtime_session_fence_contract_is_persisted_and_revalidated_before_each_turn",
         "codex_resume_uses_live_runtime_fence_without_injected_transport",
-        "codex_resume_rejects_a_live_fence_that_does_not_match_the_persisted_binding"
+        "codex_resume_rejects_a_live_fence_that_does_not_match_the_persisted_binding",
+        "native_codex_serialized_session_recovers_exact_authorization"
       ]
     },
     {
