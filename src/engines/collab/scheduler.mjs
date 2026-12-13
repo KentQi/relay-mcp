@@ -717,10 +717,17 @@ export class CollabScheduler {
     worktreeManager = null,
     invokeInitiatorAction = null,
     cleanupTimeoutMs = 5_000,
+    cleanupLeaseMs = null,
   } = {}) {
     if (!store) throw new TypeError('CollabScheduler requires a durable CollabStore transaction interface');
     if (!Number.isSafeInteger(cleanupTimeoutMs) || cleanupTimeoutMs <= 0) {
       throw new TypeError('cleanupTimeoutMs must be a positive safe integer');
+    }
+    if (
+      cleanupLeaseMs !== null
+      && (!Number.isSafeInteger(cleanupLeaseMs) || cleanupLeaseMs <= 0)
+    ) {
+      throw new TypeError('cleanupLeaseMs must be a positive safe integer');
     }
     this.store = store;
     this.adapters = adapters instanceof Map ? Object.fromEntries(adapters) : adapters;
@@ -731,6 +738,7 @@ export class CollabScheduler {
     this.worktreeManager = worktreeManager || runtime?.worktreeManager || null;
     this.onResultAccepted = onResultAccepted;
     this.cleanupTimeoutMs = cleanupTimeoutMs;
+    this.cleanupLeaseMs = cleanupLeaseMs ?? Math.max(1_000, cleanupTimeoutMs * 2);
     this.runtime = runtime || new CollabRuntime({
       controlRoot: store.controlRoot || null,
       worktreeManager: this.worktreeManager,
@@ -5067,6 +5075,16 @@ export class CollabScheduler {
     return this.#dispatchStillCurrentState(recovered.state, runId, prepared);
   }
 
+  #newCleanupClaim(at = this.now()) {
+    const claimedAt = new Date(at).toISOString();
+    return {
+      attemptId: randomUUID(),
+      fence: randomUUID(),
+      claimedAt,
+      leaseUntil: new Date(at + this.cleanupLeaseMs).toISOString(),
+    };
+  }
+
   async #writeAbandonmentJournal({
     runId,
     prepared,
@@ -5075,7 +5093,8 @@ export class CollabScheduler {
     reason,
   }) {
     const cleanupId = randomUUID();
-    const createdAt = new Date(this.now()).toISOString();
+    const claim = this.#newCleanupClaim();
+    const createdAt = claim.claimedAt;
     await this.store.transact(runId, {}, (state) => {
       const scheduler = ensureSchedulerState(state.run);
       scheduler.abandonedDispatches = Array.isArray(scheduler.abandonedDispatches)
@@ -5091,10 +5110,20 @@ export class CollabScheduler {
         createdAt,
         updatedAt: createdAt,
         attempts: 1,
-        session: this.runtime.sessionRecord(session),
+        claim: {
+          ...claim,
+          status: 'active',
+        },
+        session: this.runtime.sessionCleanupRef(
+          runId,
+          prepared.participant.participantId,
+          session,
+        ),
         workspace: this.runtime.workspaceRecord(workspaceReceipt?.workspace || null),
         cleanup: {
           status: 'pending',
+          attemptId: claim.attemptId,
+          fence: claim.fence,
           startedAt: createdAt,
           completedAt: null,
           session: session ? { status: 'pending' } : null,
@@ -5108,16 +5137,27 @@ export class CollabScheduler {
         events: [{
           type: 'dispatch_cleanup_pending',
           cleanupId,
+          attemptId: claim.attemptId,
+          fence: claim.fence,
           turnId: prepared.turn.turnId,
           nodeId: prepared.node.nodeId,
           reason,
         }],
       };
     });
-    return cleanupId;
+    return {
+      cleanupId,
+      attemptId: claim.attemptId,
+      fence: claim.fence,
+    };
   }
 
-  async #updateAbandonmentJournal(runId, cleanupId, cleanup) {
+  async #updateAbandonmentJournal(runId, {
+    cleanupId,
+    attemptId,
+    fence,
+    cleanup,
+  }) {
     const updatedAt = new Date(this.now()).toISOString();
     return this.store.transact(runId, {}, (state) => {
       const scheduler = ensureSchedulerState(state.run);
@@ -5130,9 +5170,42 @@ export class CollabScheduler {
           { code: 'dispatch_cleanup_missing' },
         );
       }
+      if (
+        record.claim?.attemptId !== attemptId
+        || record.claim?.fence !== fence
+      ) {
+        return {
+          state,
+          events: [],
+          result: {
+            accepted: false,
+            code: 'cleanup_attempt_stale',
+            record: clone(record),
+          },
+        };
+      }
+      if (record.cleanup?.status === 'completed') {
+        return {
+          state,
+          events: [],
+          result: {
+            accepted: false,
+            code: 'cleanup_completed_terminal',
+            record: clone(record),
+          },
+        };
+      }
       record.updatedAt = updatedAt;
+      record.claim = {
+        ...record.claim,
+        status: cleanup.status,
+        leaseUntil: null,
+        releasedAt: updatedAt,
+      };
       record.cleanup = {
         ...clone(cleanup),
+        attemptId,
+        fence,
         completedAt: updatedAt,
       };
       if (cleanup.session?.ok === true) {
@@ -5152,16 +5225,25 @@ export class CollabScheduler {
       }
       return {
         state,
+        result: {
+          accepted: true,
+          code: null,
+          record: clone(record),
+        },
         events: [{
           type: cleanup.status === 'completed'
             ? 'dispatch_cleanup_completed'
             : 'dispatch_cleanup_retryable',
           cleanupId,
+          attemptId,
+          fence,
           turnId: record.turnId,
           nodeId: record.nodeId,
         }, {
           type: 'dispatch_abandoned',
           cleanupId,
+          attemptId,
+          fence,
           turnId: record.turnId,
           nodeId: record.nodeId,
           reason: record.reason,
@@ -5190,6 +5272,8 @@ export class CollabScheduler {
   async #performAbandonedCleanup(runId, record, adapter) {
     const cleanup = {
       status: 'pending',
+      attemptId: record.claim?.attemptId || null,
+      fence: record.claim?.fence || null,
       startedAt: new Date(this.now()).toISOString(),
       completedAt: null,
       session: clone(record.cleanup?.session || null),
@@ -5205,15 +5289,24 @@ export class CollabScheduler {
         };
       } else {
         try {
-          cleanup.session = await this.runtime.closeSession(
-            adapter,
-            clone(record.session),
-            {
-              runId,
-              participantId: record.participantId,
-              timeoutMs: this.cleanupTimeoutMs,
-            },
-          );
+          const liveSession = this.runtime.liveSession(runId, record.participantId);
+          if (!liveSession) {
+            cleanup.session = {
+              ok: false,
+              code: 'session_live_handle_missing',
+              message: `the original live session ${record.session.liveKey || ''} is unavailable`,
+            };
+          } else {
+            cleanup.session = await this.runtime.closeSession(
+              adapter,
+              liveSession,
+              {
+                runId,
+                participantId: record.participantId,
+                timeoutMs: this.cleanupTimeoutMs,
+              },
+            );
+          }
         } catch (error) {
           cleanup.session = {
             ok: false,
@@ -5272,7 +5365,7 @@ export class CollabScheduler {
     workspaceReceipt = null,
     reason,
   }) {
-    const cleanupId = await this.#writeAbandonmentJournal({
+    const journal = await this.#writeAbandonmentJournal({
       runId,
       prepared,
       session,
@@ -5281,62 +5374,124 @@ export class CollabScheduler {
     });
     const recovered = await this.store.recover(runId);
     const record = recovered.state.run.scheduler.abandonedDispatches.find(
-      (item) => item.cleanupId === cleanupId,
+      (item) => item.cleanupId === journal.cleanupId,
     );
     const cleanup = await this.#performAbandonedCleanup(runId, record, adapter);
-    const updated = await this.#updateAbandonmentJournal(runId, cleanupId, cleanup);
-    return updated.run.scheduler.abandonedDispatches.find(
-      (item) => item.cleanupId === cleanupId,
-    ).cleanup;
+    const updated = await this.#updateAbandonmentJournal(runId, {
+      ...journal,
+      cleanup,
+    });
+    return updated.record.cleanup;
   }
 
   async retryAbandonedDispatch(runId, cleanupId) {
-    const recovered = await this.store.recover(runId);
-    const current = (recovered.state.run.scheduler.abandonedDispatches || []).find(
-      (item) => item.cleanupId === cleanupId,
-    );
-    if (!current) {
-      return rejected(
-        'retry_cleanup',
-        'dispatch_cleanup_missing',
-        `abandoned dispatch ${cleanupId} is missing`,
-      );
-    }
-    if (current.cleanup?.status === 'completed') return clone(current);
-    const participant = participantOf(recovered.state.run, current.participantId)
-      || { participantId: current.participantId, adapterId: current.adapterId };
-    const adapter = this.#adapter(participant);
-    const pending = await this.store.transact(runId, {}, (state) => {
+    const now = this.now();
+    const claim = this.#newCleanupClaim(now);
+    const claimed = await this.store.transact(runId, {}, (state) => {
       const scheduler = ensureSchedulerState(state.run);
       const record = scheduler.abandonedDispatches.find(
         (item) => item.cleanupId === cleanupId,
       );
+      if (!record) {
+        return {
+          state,
+          result: { status: 'missing', record: null },
+        };
+      }
+      if (record.cleanup?.status === 'completed') {
+        return {
+          state,
+          result: { status: 'terminal', record: clone(record) },
+        };
+      }
+      const leaseUntil = Date.parse(record.claim?.leaseUntil || '');
+      if (
+        record.cleanup?.status === 'pending'
+        && Number.isFinite(leaseUntil)
+        && leaseUntil > now
+      ) {
+        return {
+          state,
+          result: {
+            status: 'busy',
+            record: clone(record),
+            leaseUntil: record.claim.leaseUntil,
+          },
+        };
+      }
       record.attempts = (record.attempts || 0) + 1;
-      record.updatedAt = new Date(this.now()).toISOString();
+      record.updatedAt = claim.claimedAt;
+      record.claim = {
+        ...claim,
+        status: 'active',
+      };
       record.cleanup = {
         ...record.cleanup,
         status: 'pending',
+        attemptId: claim.attemptId,
+        fence: claim.fence,
         startedAt: record.updatedAt,
         completedAt: null,
         error: null,
       };
       return {
         state,
+        result: {
+          status: 'claimed',
+          record: clone(record),
+        },
         events: [{
           type: 'dispatch_cleanup_retry_started',
           cleanupId,
+          attemptId: claim.attemptId,
+          fence: claim.fence,
           attempt: record.attempts,
         }],
       };
     });
-    const record = pending.run.scheduler.abandonedDispatches.find(
-      (item) => item.cleanupId === cleanupId,
-    );
+    if (claimed.status === 'missing') {
+      return rejected(
+        'retry_cleanup',
+        'dispatch_cleanup_missing',
+        `abandoned dispatch ${cleanupId} is missing`,
+      );
+    }
+    if (claimed.status === 'terminal') return clone(claimed.record);
+    if (claimed.status === 'busy') {
+      return rejected(
+        'retry_cleanup',
+        'cleanup_claim_busy',
+        `abandoned dispatch ${cleanupId} already has an active cleanup claim`,
+        { leaseUntil: claimed.leaseUntil },
+      );
+    }
+    const participant = participantOf(
+      (await this.store.recover(runId)).state.run,
+      claimed.record.participantId,
+    ) || {
+      participantId: claimed.record.participantId,
+      adapterId: claimed.record.adapterId,
+    };
+    const adapter = this.#adapter(participant);
+    const record = claimed.record;
     const cleanup = await this.#performAbandonedCleanup(runId, record, adapter);
-    const updated = await this.#updateAbandonmentJournal(runId, cleanupId, cleanup);
-    return clone(updated.run.scheduler.abandonedDispatches.find(
-      (item) => item.cleanupId === cleanupId,
-    ));
+    const updated = await this.#updateAbandonmentJournal(runId, {
+      cleanupId,
+      attemptId: claim.attemptId,
+      fence: claim.fence,
+      cleanup,
+    });
+    if (!updated.accepted) {
+      return rejected(
+        'retry_cleanup',
+        updated.code,
+        updated.code === 'cleanup_attempt_stale'
+          ? `cleanup attempt ${claim.attemptId} is no longer current`
+          : `cleanup ${cleanupId} already reached a terminal result`,
+        { currentAttemptId: updated.record.claim?.attemptId || null },
+      );
+    }
+    return clone(updated.record);
   }
 
   async #startTurnInRunLock({

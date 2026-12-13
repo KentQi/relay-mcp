@@ -664,6 +664,29 @@ export class CollabRuntime {
     return session ? sanitize(session) : null;
   }
 
+  liveSessionKey(runId, participantId) {
+    return runId && participantId ? `${runId}\0${participantId}` : null;
+  }
+
+  liveSession(runId, participantId) {
+    const key = this.liveSessionKey(runId, participantId);
+    return key ? this.liveSessions.get(key) || null : null;
+  }
+
+  sessionCleanupRef(runId, participantId, session) {
+    if (!session || typeof session !== 'object') return null;
+    return {
+      liveKey: this.liveSessionKey(runId, participantId),
+      handle:
+        (typeof session.handle === 'string' && session.handle)
+        || (typeof session.relaySessionId === 'string' && session.relaySessionId)
+        || (typeof session.officialSessionId === 'string' && session.officialSessionId)
+        || this.sessionIdentityFor(session),
+      adapterId: session.adapterId || null,
+      participantId: session.participantId || participantId,
+    };
+  }
+
   rememberLiveSession(runId, participantId, session, context = null) {
     if (runId && participantId && session) {
       this.sessionIdentityFor(session);
