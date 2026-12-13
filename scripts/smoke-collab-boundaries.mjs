@@ -638,6 +638,7 @@ const participantRequest = ({
   writeScope,
   expiresAt,
   action,
+  providerAction: action,
 });
 
 const binding = ({
