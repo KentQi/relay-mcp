@@ -7524,6 +7524,80 @@ test('collab_store_transaction_admitted_before_coordinator_fails_at_commit_bound
   }
 });
 
+test('collab_store_precommit_updater_failure_preserves_run_lock_during_coordinator_admission', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator precommit updater failure ');
+  const runId = 'run-precommit-updater-failure';
+  const runLockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+  const updaterEntered = deferred();
+  const releaseUpdater = deferred();
+  let coordinatorAdmission = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const { acquireRepoLock } = await load(path.join(ROOT, 'src', 'util.mjs'));
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    const transactionOutcome = store.transact(runId, {}, async () => {
+      updaterEntered.resolve();
+      await releaseUpdater.promise;
+      throw Object.assign(new Error('fixture updater failure'), {
+        code: 'fixture_updater_failure',
+      });
+    }).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    await updaterEntered.promise;
+    const lockedBefore = await lstat(runLockPath);
+    const contentBefore = await readFile(runLockPath, 'utf8');
+    const tokenBefore = JSON.parse(contentBefore).token;
+    assert.equal(typeof tokenBefore, 'string');
+    assert.notEqual(tokenBefore, '');
+
+    coordinatorAdmission = await acquireRepoLock(
+      root,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(coordinatorAdmission.ok, true);
+    releaseUpdater.resolve();
+    const outcome = await transactionOutcome;
+
+    const preserved = await lstat(runLockPath).then(async (lockedAfter) => ({
+      dev: lockedAfter.dev,
+      ino: lockedAfter.ino,
+      token: JSON.parse(await readFile(runLockPath, 'utf8')).token,
+    }), (error) => ({ error: error?.code || String(error) }));
+    assert.deepEqual(preserved, {
+      dev: lockedBefore.dev,
+      ino: lockedBefore.ino,
+      token: tokenBefore,
+    }, JSON.stringify({ outcome, preserved }));
+    assert.equal(outcome.ok, false, JSON.stringify(outcome));
+    assert.equal(outcome.error?.code, 'collab_admission_busy');
+    assert.equal(outcome.error?.cause?.code, 'fixture_updater_failure');
+  } finally {
+    releaseUpdater.resolve();
+    const released = await coordinatorAdmission?.release().catch((error) => ({
+      ok: false,
+      warning: error?.message || String(error),
+    }));
+    assert.equal(released?.ok, true, JSON.stringify(released ?? null));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('collab_store_does_not_create_run_lock_directory_during_coordinator_admission', {
   skip: process.platform === 'win32'
     ? 'POSIX admission fixture'

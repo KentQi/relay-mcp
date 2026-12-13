@@ -921,6 +921,7 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
     }
     fail('run_busy', `collaboration run ${runId} is busy`);
   }
+  let callbackFailure = null;
   try {
     if (!runLockLifecycle.skipRelease && !runLockLifecycle.admission) {
       runLockLifecycle.admission = await runLockLifecycle.acquireAdmission();
@@ -935,10 +936,21 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
       }
     };
     return await callback({ assertOwned });
+  } catch (error) {
+    callbackFailure = error;
+    throw error;
   } finally {
+    let cleanupAdmissionFailure = null;
     // Release only the owner record managed by this callback.
     try {
-      if (!runLockLifecycle.skipRelease) {
+      if (!runLockLifecycle.skipRelease && !runLockLifecycle.admission) {
+        try {
+          runLockLifecycle.admission = await runLockLifecycle.acquireAdmission();
+        } catch (error) {
+          cleanupAdmissionFailure = error;
+        }
+      }
+      if (!runLockLifecycle.skipRelease && !cleanupAdmissionFailure) {
         const current = await readRunLockIdentity(lockPath);
         if (sameRunLockIdentity(ownedIdentity, current)) {
           await unlink(lockPath).catch(() => {});
@@ -947,11 +959,24 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
     } catch {
       // A later lock scan can recover an unreadable release without replacing
       // the callback's already committed result.
+    } finally {
+      if (runLockLifecycle.admission) {
+        const admission = runLockLifecycle.admission;
+        runLockLifecycle.admission = null;
+        await admission.release();
+      }
     }
-    if (runLockLifecycle.admission) {
-      const admission = runLockLifecycle.admission;
-      runLockLifecycle.admission = null;
-      await admission.release();
+    if (cleanupAdmissionFailure) {
+      if (
+        callbackFailure
+        && typeof callbackFailure === 'object'
+        && cleanupAdmissionFailure
+        && typeof cleanupAdmissionFailure === 'object'
+        && cleanupAdmissionFailure.cause == null
+      ) {
+        cleanupAdmissionFailure.cause = callbackFailure;
+      }
+      throw cleanupAdmissionFailure;
     }
   }
 };
@@ -2673,17 +2698,6 @@ export class CollabStore {
           this.halted.set(id, error);
           throw error;
         }
-        const initialAdmission = lockLifecycle.admission;
-        if (!initialAdmission) {
-          fail('run_lock_publish_failed', `run lock admission is unavailable for ${id}`);
-        }
-        try {
-          await initialAdmission.release();
-        } catch (error) {
-          lockLifecycle.skipRelease = true;
-          throw error;
-        }
-        lockLifecycle.admission = null;
         const { idempotencyKey = null, requestDigest = null, faultAt = null } = options || {};
         if (idempotencyKey) {
           const existing = recovered.receipts.get(idempotencyKey);
@@ -2696,6 +2710,17 @@ export class CollabStore {
         }
 
         const nextState = clone(recovered.state);
+        const initialAdmission = lockLifecycle.admission;
+        if (!initialAdmission) {
+          fail('run_lock_publish_failed', `run lock admission is unavailable for ${id}`);
+        }
+        try {
+          await initialAdmission.release();
+        } catch (error) {
+          lockLifecycle.skipRelease = true;
+          throw error;
+        }
+        lockLifecycle.admission = null;
         let mutation;
         try {
           mutation = await updater(nextState);
