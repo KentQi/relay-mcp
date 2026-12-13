@@ -6,7 +6,9 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
+  readlink,
   readdir,
   realpath,
   rename,
@@ -100,6 +102,414 @@ const contained = (root, candidate, allowEqual = false) => {
     (allowEqual && relative === '')
     || (relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
   );
+};
+
+const ARTIFACT_READ_CAPABILITY = 'linux_proc_fd_dirfd_open';
+
+const artifactFileStatsCapability = (info) => {
+  const unavailableFields = [];
+  for (const field of [
+    'dev',
+    'ino',
+    'mode',
+    'nlink',
+    'uid',
+    'size',
+    'birthtimeNs',
+    'mtimeNs',
+    'ctimeNs',
+  ]) {
+    if (typeof info?.[field] !== 'bigint') unavailableFields.push(field);
+  }
+  return unavailableFields;
+};
+
+const artifactFileCapabilityFailure = ({
+  platform = process.platform,
+  reason = 'linux_proc_fd_dirfd_open_required',
+  unavailableFields = [],
+} = {}) => failure(
+  'capability_unavailable',
+  'artifact_read_capability_unavailable',
+  'dirfd-relative atomically-bound artifact reads are unavailable on this platform',
+  {
+    capability: ARTIFACT_READ_CAPABILITY,
+    platform,
+    reason,
+    ...(unavailableFields.length > 0 ? { unavailableFields } : {}),
+  },
+);
+
+const artifactFileReadFailure = (error) => {
+  if (error?.artifactCode) {
+    return failure(
+      'paused',
+      error.artifactCode,
+      error?.message || String(error),
+    );
+  }
+  if (error?.code === 'ENOENT') {
+    return failure('not_found', 'artifact_not_found', 'artifact file does not exist');
+  }
+  if (error?.code === 'ELOOP') {
+    return failure('paused', 'symlink_escape', error?.message || String(error));
+  }
+  if (error?.code === 'EACCES' || error?.code === 'EPERM') {
+    return failure('paused', 'artifact_unreadable', 'artifact file is not readable');
+  }
+  return failure(
+    'paused',
+    'artifact_read_failed',
+    error?.message || String(error),
+  );
+};
+
+const sameArtifactFileIdentity = (left, right) => (
+  Boolean(left && right)
+  && left.dev === right.dev
+  && left.ino === right.ino
+  && left.birthtimeNs === right.birthtimeNs
+);
+
+const sameArtifactFileVersion = (left, right) => (
+  sameArtifactFileIdentity(left, right)
+  && left.mode === right.mode
+  && left.nlink === right.nlink
+  && left.uid === right.uid
+  && left.size === right.size
+  && left.mtimeNs === right.mtimeNs
+  && left.ctimeNs === right.ctimeNs
+);
+
+const artifactIdentityFailure = (message) => Object.assign(
+  new Error(message),
+  { artifactCode: 'artifact_identity_changed' },
+);
+
+const capabilityUnavailableError = (message) => Object.assign(
+  new Error(message),
+  { capabilityUnavailable: true },
+);
+
+const directoryReadFlags =
+  constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+const artifactFileReadFlags =
+  constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
+const createLinuxProcFdArtifactReadCapability = () => {
+  const supported = process.platform === 'linux';
+  const procFdRoot = '/proc/self/fd';
+  const unavailableReason = supported
+    ? null
+    : 'linux_proc_fd_dirfd_open_required';
+  const anchoredTarget = (parentHandle, child) =>
+    path.join(procFdRoot, String(parentHandle.fd), child);
+  const openAnchored = async (parentHandle, child, flags) => {
+    try {
+      return await open(anchoredTarget(parentHandle, child), flags);
+    } catch (error) {
+      if (
+        ['ENOTDIR', 'ENOSYS', 'ENOTSUP'].includes(error?.code)
+        || (
+          error?.code === 'ENOENT'
+          && !existsSync(path.join(procFdRoot, String(parentHandle.fd)))
+        )
+      ) {
+        throw capabilityUnavailableError(
+          'procfs does not provide dirfd-relative artifact opens',
+        );
+      }
+      throw error;
+    }
+  };
+  return Object.freeze({
+    capability: ARTIFACT_READ_CAPABILITY,
+    platform: process.platform,
+    supported,
+    unavailableReason,
+    async ensureAvailable() {
+      if (!supported) {
+        return artifactFileCapabilityFailure({
+          platform: process.platform,
+          reason: unavailableReason,
+        });
+      }
+      try {
+        const info = await stat(procFdRoot, { bigint: true });
+        if (!info.isDirectory()) {
+          throw capabilityUnavailableError('procfs file descriptor namespace is unavailable');
+        }
+        return success('available');
+      } catch {
+        return artifactFileCapabilityFailure({
+          platform: process.platform,
+          reason: 'proc_self_fd_unavailable',
+        });
+      }
+    },
+    openRoot(target, flags) {
+      return open(target, flags);
+    },
+    openDirectoryAt(parentHandle, child, flags) {
+      return openAnchored(parentHandle, child, flags);
+    },
+    openFileAt(parentHandle, child, flags) {
+      return openAnchored(parentHandle, child, flags);
+    },
+    async descriptorPath(handle) {
+      try {
+        return await readlink(path.join(procFdRoot, String(handle.fd)));
+      } catch {
+        throw capabilityUnavailableError(
+          'procfs cannot resolve the opened artifact descriptor',
+        );
+      }
+    },
+  });
+};
+
+const defaultArtifactReadCapability = createLinuxProcFdArtifactReadCapability();
+
+const capabilityHasRequiredMethods = (capability) => (
+  capability
+  && typeof capability === 'object'
+  && typeof capability.ensureAvailable === 'function'
+  && typeof capability.openRoot === 'function'
+  && typeof capability.openDirectoryAt === 'function'
+  && typeof capability.openFileAt === 'function'
+  && typeof capability.descriptorPath === 'function'
+);
+
+const verifyOpenedArtifactDirectory = async ({
+  handle,
+  expectedOwner,
+  expectedPath,
+  capability,
+}) => {
+  const info = await handle.stat({ bigint: true });
+  const unavailableFields = artifactFileStatsCapability(info);
+  if (unavailableFields.length > 0) {
+    const error = capabilityUnavailableError('artifact directory identity fields are unavailable');
+    error.unavailableFields = unavailableFields;
+    throw error;
+  }
+  if (!info.isDirectory()) {
+    throw artifactIdentityFailure('artifact parent is not a directory');
+  }
+  if (info.uid !== expectedOwner) {
+    throw artifactIdentityFailure('artifact parent is owned by another principal');
+  }
+  const descriptorPath = path.resolve(String(await capability.descriptorPath(handle)));
+  if (descriptorPath !== expectedPath) {
+    throw artifactIdentityFailure('artifact parent descriptor does not match the trusted path');
+  }
+  return { handle, info, expectedPath };
+};
+
+const assertOpenedArtifactHandleIdentity = async ({
+  entry,
+  expectedOwner,
+  capability,
+  file = false,
+  initialInfo = null,
+}) => {
+  const info = await entry.handle.stat({ bigint: true });
+  if (
+    !sameArtifactFileIdentity(entry.info, info)
+    || info.uid !== expectedOwner
+    || (file ? !info.isFile() || info.nlink !== 1n : !info.isDirectory())
+  ) {
+    throw artifactIdentityFailure('opened artifact authority changed during read');
+  }
+  if (file && !sameArtifactFileVersion(initialInfo, info)) {
+    throw artifactIdentityFailure('artifact file changed while its bytes were read');
+  }
+  const descriptorPath = path.resolve(String(await capability.descriptorPath(entry.handle)));
+  if (descriptorPath !== entry.expectedPath) {
+    throw artifactIdentityFailure('artifact descriptor path changed during read');
+  }
+};
+
+const readVerifiedArtifactFile = async ({
+  root,
+  relative,
+  label,
+  maxBytes,
+  expectedSize = null,
+  expectedMode = null,
+  capability = defaultArtifactReadCapability,
+}) => {
+  if (!capabilityHasRequiredMethods(capability)) {
+    return artifactFileCapabilityFailure({
+      reason: 'artifact_read_capability_invalid',
+    });
+  }
+  if (capability.supported !== true) {
+    return artifactFileCapabilityFailure({
+      platform: capability.platform || process.platform,
+      reason: capability.unavailableReason || 'linux_proc_fd_dirfd_open_required',
+    });
+  }
+  if (
+    typeof process.getuid !== 'function'
+    || !Number.isInteger(constants.O_DIRECTORY)
+    || constants.O_DIRECTORY === 0
+    || !Number.isInteger(constants.O_NOFOLLOW)
+    || constants.O_NOFOLLOW === 0
+  ) {
+    const unavailableFields = [];
+    if (typeof process.getuid !== 'function') unavailableFields.push('uid');
+    if (!Number.isInteger(constants.O_DIRECTORY) || constants.O_DIRECTORY === 0) {
+      unavailableFields.push('O_DIRECTORY');
+    }
+    if (!Number.isInteger(constants.O_NOFOLLOW) || constants.O_NOFOLLOW === 0) {
+      unavailableFields.push('O_NOFOLLOW');
+    }
+    return artifactFileCapabilityFailure({
+      platform: capability.platform || process.platform,
+      reason: 'identity_primitives_unavailable',
+      unavailableFields,
+    });
+  }
+  const available = await capability.ensureAvailable();
+  if (!available.ok) return available;
+
+  const absolute = path.resolve(root, ...relative.split('/'));
+  if (!contained(root, absolute)) {
+    return failure('paused', 'path_escape', `${label} escapes its trusted root`);
+  }
+
+  const directories = [];
+  let fileHandle = null;
+  try {
+    const expectedOwner = BigInt(process.getuid());
+    const rootReal = await realpath(root);
+    const expectedLeaf = path.resolve(rootReal, ...relative.split('/'));
+    const rootHandle = await capability.openRoot(rootReal, directoryReadFlags);
+    directories.push(await verifyOpenedArtifactDirectory({
+      handle: rootHandle,
+      expectedOwner,
+      expectedPath: rootReal,
+      capability,
+    }));
+
+    let parentHandle = rootHandle;
+    let current = rootReal;
+    const segments = relative.split('/');
+    for (const segment of segments.slice(0, -1)) {
+      current = path.join(current, segment);
+      parentHandle = await capability.openDirectoryAt(
+        parentHandle,
+        segment,
+        directoryReadFlags,
+      );
+      directories.push(await verifyOpenedArtifactDirectory({
+        handle: parentHandle,
+        expectedOwner,
+        expectedPath: current,
+        capability,
+      }));
+    }
+
+    fileHandle = await capability.openFileAt(
+      parentHandle,
+      segments.at(-1),
+      artifactFileReadFlags,
+    );
+    const openedInfo = await fileHandle.stat({ bigint: true });
+    const unavailableFields = artifactFileStatsCapability(openedInfo);
+    if (unavailableFields.length > 0) {
+      return artifactFileCapabilityFailure({
+        platform: capability.platform || process.platform,
+        reason: 'file_identity_primitives_unavailable',
+        unavailableFields,
+      });
+    }
+    if (openedInfo.isSymbolicLink() || !openedInfo.isFile()) {
+      return failure('paused', 'artifact_kind_mismatch', `${label} is not a regular file`);
+    }
+    if (openedInfo.uid !== expectedOwner) {
+      return failure('paused', 'artifact_owner_mismatch', `${label} is owned by another principal`);
+    }
+    if (openedInfo.nlink !== 1n) {
+      return failure(
+        'paused',
+        'hardlink_target',
+        'artifact has multiple hard links and may alias content outside the node workspace',
+      );
+    }
+    if (expectedSize !== null && openedInfo.size !== BigInt(expectedSize)) {
+      return failure('paused', 'artifact_size_mismatch', `${label} size changed`);
+    }
+    if (openedInfo.size > BigInt(maxBytes)) {
+      return failure(
+        'paused',
+        'artifact_too_large',
+        `${label} exceeds the ${maxBytes}-byte registration limit`,
+      );
+    }
+    if (
+      expectedMode !== null
+      && Number(openedInfo.mode & 0o777n) !== expectedMode
+    ) {
+      return failure('paused', 'artifact_mode_mismatch', `${label} permissions changed`);
+    }
+    const fileDescriptorPath = path.resolve(
+      String(await capability.descriptorPath(fileHandle)),
+    );
+    if (
+      fileDescriptorPath !== expectedLeaf
+      || !contained(rootReal, fileDescriptorPath)
+    ) {
+      return failure(
+        'paused',
+        'artifact_identity_changed',
+        `${label} descriptor does not identify the trusted artifact path`,
+      );
+    }
+    const fileEntry = {
+      handle: fileHandle,
+      info: openedInfo,
+      expectedPath: expectedLeaf,
+    };
+
+    const bytes = await fileHandle.readFile();
+    await assertOpenedArtifactHandleIdentity({
+      entry: fileEntry,
+      expectedOwner,
+      capability,
+      file: true,
+      initialInfo: openedInfo,
+    });
+    if (bytes.length !== Number(openedInfo.size) || bytes.length > maxBytes) {
+      return failure('paused', 'artifact_size_mismatch', `${label} size changed during read`);
+    }
+    for (const directory of directories) {
+      await assertOpenedArtifactHandleIdentity({
+        entry: directory,
+        expectedOwner,
+        capability,
+      });
+    }
+    return success('read', {
+      bytes,
+      info: openedInfo,
+      path: fileDescriptorPath,
+    });
+  } catch (error) {
+    if (error?.capabilityUnavailable) {
+      return artifactFileCapabilityFailure({
+        platform: capability.platform || process.platform,
+        reason: 'linux_proc_fd_dirfd_open_failed_declared_available',
+      });
+    }
+    return artifactFileReadFailure(error);
+  } finally {
+    await fileHandle?.close().catch(() => {});
+    for (const directory of directories.reverse()) {
+      await directory.handle.close().catch(() => {});
+    }
+  }
 };
 
 const relativePath = (value) => {
@@ -200,7 +610,11 @@ const durableFileArtifactMetadata = (runId, artifactId, bytes, digest) => ({
   sha256: digest,
 });
 
-const readDurableFileArtifact = async ({ root, artifact }) => {
+const readDurableFileArtifact = async ({
+  root,
+  artifact,
+  capability = defaultArtifactReadCapability,
+}) => {
   const durable = artifact?.durableBytes;
   if (durable === undefined) return success('missing', { present: false });
   if (
@@ -218,40 +632,48 @@ const readDurableFileArtifact = async ({ root, artifact }) => {
       'durable file artifact metadata is invalid',
     );
   }
-  const absolute = path.resolve(root, ...durable.path.split('/'));
-  if (!contained(root, absolute)) {
-    return failure('paused', 'path_escape', 'durable file artifact escapes the repository');
-  }
-  try {
-    await assertNoSymlinkComponents(root, path.posix.dirname(durable.path), 'durable file artifact');
-    await assertNotSymlinkFile(absolute, 'durable file artifact');
-  } catch (error) {
-    return failure('paused', 'symlink_escape', error?.message || String(error));
-  }
-  const info = await lstat(absolute).catch((error) => {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
+  const verified = await readVerifiedArtifactFile({
+    root,
+    relative: durable.path,
+    label: 'durable file artifact',
+    maxBytes: durable.bytes,
+    expectedSize: durable.bytes,
+    expectedMode: 0o400,
+    capability,
   });
-  if (
-    !info?.isFile()
-    || info.isSymbolicLink()
-    || info.nlink !== 1
-    || (process.getuid && info.uid !== process.getuid())
-  ) {
-    return failure('paused', 'artifact_bytes_missing', 'durable file artifact is missing or aliased');
+  if (!verified.ok) {
+    if (verified.code === 'artifact_read_capability_unavailable') return verified;
+    if (verified.code === 'path_escape' || verified.code === 'symlink_escape') {
+      return verified;
+    }
+    if (
+      [
+        'artifact_kind_mismatch',
+        'artifact_owner_mismatch',
+        'hardlink_target',
+        'artifact_not_found',
+        'artifact_identity_changed',
+      ].includes(verified.code)
+    ) {
+      return failure(
+        'paused',
+        'artifact_bytes_missing',
+        'durable file artifact is missing or aliased',
+      );
+    }
+    return failure(
+      'paused',
+      'artifact_bytes_mismatch',
+      'durable file artifact bytes changed',
+    );
   }
-  if (info.size !== durable.bytes) {
-    return failure('paused', 'artifact_bytes_mismatch', 'durable file artifact size changed');
-  }
-  const bytes = await readFile(absolute, {
-    flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  }).catch(() => null);
+  const { bytes } = verified;
   if (!bytes || sha256(bytes) !== durable.sha256) {
     return failure('paused', 'artifact_bytes_mismatch', 'durable file artifact bytes changed');
   }
   return success('ready', {
     present: true,
-    path: absolute,
+    path: verified.path,
     bytes,
   });
 };
@@ -262,6 +684,7 @@ const persistDurableFileArtifact = async ({
   artifactId,
   bytes,
   digest,
+  capability = defaultArtifactReadCapability,
 }) => {
   const relative = durableFileArtifactRelative(runId, artifactId);
   const absolute = path.resolve(root, ...relative.split('/'));
@@ -274,14 +697,24 @@ const persistDurableFileArtifact = async ({
     return failure('paused', 'symlink_escape', error?.message || String(error));
   }
   await ensureDir(path.dirname(absolute));
-  const existing = await readFile(absolute, {
-    flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  }).catch((error) => {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
+  const existing = await readVerifiedArtifactFile({
+    root,
+    relative,
+    label: 'durable file artifact',
+    maxBytes: MAX_ARTIFACT_BYTES,
+    expectedMode: 0o400,
+    capability,
   });
-  if (existing) {
-    if (!existing.equals(bytes)) {
+  if (!existing.ok && existing.code !== 'artifact_not_found') {
+    if (existing.code === 'artifact_read_capability_unavailable') return existing;
+    return failure(
+      'paused',
+      'artifact_bytes_mismatch',
+      'durable file artifact could not be revalidated',
+    );
+  }
+  if (existing.ok) {
+    if (!existing.bytes.equals(bytes)) {
       return failure('paused', 'artifact_hash_mismatch', 'durable file artifact collides with different bytes');
     }
   } else {
@@ -299,6 +732,7 @@ const persistDurableFileArtifact = async ({
       sha256: digest,
       durableBytes: durable,
     },
+    capability,
   });
   if (!checked.ok) return checked;
   return success('stored', { durableBytes: durable });
@@ -1905,6 +2339,7 @@ const resultWorkspaceReleasePlan = async ({
   nodeId,
   absolute,
   artifacts,
+  artifactReadCapability,
 }) => {
   const identity = await workspaceDirectoryIdentity(absolute);
   const rootInfo = await lstat(absolute, { bigint: true });
@@ -1974,16 +2409,27 @@ const resultWorkspaceReleasePlan = async ({
         preserved.push({ path: relative, reason: 'unknown_content' });
         continue;
       }
-      const durable = await readDurableFileArtifact({ root, artifact });
+      const durable = await readDurableFileArtifact({
+        root,
+        artifact,
+        capability: artifactReadCapability,
+      });
       if (!durable.ok) return durable;
       if (!durable.present) {
         preserved.push({ path: relative, reason: 'artifact_referenced' });
         continue;
       }
-      const bytes = await readFile(current, {
-        flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-      }).catch(() => null);
-      if (!bytes || sha256(bytes) !== artifact.sha256) {
+      const currentArtifact = await readVerifiedArtifactFile({
+        root: absolute,
+        relative,
+        label: 'result workspace artifact',
+        maxBytes: MAX_ARTIFACT_BYTES,
+        capability: artifactReadCapability,
+      });
+      if (
+        !currentArtifact.ok
+        || sha256(currentArtifact.bytes) !== artifact.sha256
+      ) {
         preserved.push({ path: relative, reason: 'artifact_hash_mismatch' });
         continue;
       }
@@ -2240,10 +2686,16 @@ const validateRegisteredGitInputs = async (root, record) => {
   return success('valid');
 };
 
-export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = null } = {}) => {
+export const createCollabWorktreeManager = ({
+  controlRoot,
+  captureAuthority = null,
+  artifactReadCapability = null,
+} = {}) => {
   if (typeof controlRoot !== 'string' || controlRoot.trim() === '') {
     return failure('invalid_request', 'invalid_request', 'controlRoot is required');
   }
+  const fileArtifactReadCapability =
+    artifactReadCapability || defaultArtifactReadCapability;
 
   const resolveRoot = async () => {
     const roots = await resolveRelayRoots(controlRoot);
@@ -2990,42 +3442,15 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
       if (!contained(worktreePath, absolute)) {
         return failure('invalid_request', 'path_escape', 'artifact path escapes the node worktree');
       }
-      const parentRelative = path.posix.dirname(filePath);
-      try {
-        if (parentRelative !== '.') {
-          await assertNoSymlinkComponents(worktreePath, parentRelative, 'artifact path');
-        }
-        await assertNotSymlinkFile(absolute, 'artifact');
-      } catch (error) {
-        return failure('paused', 'symlink_escape', error?.message || String(error));
-      }
-      const itemStat = await stat(absolute).catch(() => null);
-      if (!itemStat?.isFile()) {
-        return failure('not_found', 'artifact_not_found', 'artifact file does not exist');
-      }
-      if (itemStat.size > MAX_ARTIFACT_BYTES) {
-        return failure(
-          'paused',
-          'artifact_too_large',
-          `artifact exceeds the ${MAX_ARTIFACT_BYTES}-byte registration limit`,
-        );
-      }
-      if (itemStat.nlink > 1) {
-        return failure(
-          'paused',
-          'hardlink_target',
-          'artifact has multiple hard links and may alias content outside the node workspace',
-        );
-      }
-      const actual = await realpath(absolute);
-      if (!contained(await realpath(worktreePath), actual)) {
-        return failure('paused', 'path_escape', 'artifact realpath escapes the node worktree');
-      }
-      const bytes = await readFile(actual);
-      if (bytes.length > MAX_ARTIFACT_BYTES) {
-        return failure('paused', 'artifact_too_large', 'artifact exceeded the registration size limit');
-      }
-      return success('read', { bytes, worktree });
+      const read = await readVerifiedArtifactFile({
+        root: worktreePath,
+        relative: filePath,
+        label: 'artifact',
+        maxBytes: MAX_ARTIFACT_BYTES,
+        capability: fileArtifactReadCapability,
+      });
+      if (!read.ok) return read;
+      return success('read', { bytes: read.bytes, worktree });
     }
     if (ref.kind === 'git') {
       const source = ref.source || 'input';
@@ -3466,6 +3891,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
           artifactId: artifact.artifactId,
           bytes: owned.bytes,
           digest,
+          capability: fileArtifactReadCapability,
         });
         if (!durable.ok) return durable;
         artifact.durableBytes = durable.durableBytes;
@@ -3603,7 +4029,11 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
       if (!bytes) return failure('not_found', 'artifact_not_found', 'durable git artifact is unreadable');
       actual = sha256(bytes);
     } else {
-      const durable = await readDurableFileArtifact({ root, artifact });
+      const durable = await readDurableFileArtifact({
+        root,
+        artifact,
+        capability: fileArtifactReadCapability,
+      });
       if (!durable.ok) return durable;
       if (durable.present) {
         actual = sha256(durable.bytes);
@@ -3707,6 +4137,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
               nodeId,
               absolute: workspace.absolute,
               artifacts: readArtifacts.state.artifacts,
+              artifactReadCapability: fileArtifactReadCapability,
             });
           } catch (error) {
             return restoreActive(
@@ -3780,6 +4211,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
               nodeId,
               absolute: workspace.absolute,
               artifacts: readArtifacts.state.artifacts,
+              artifactReadCapability: fileArtifactReadCapability,
             });
           } catch (error) {
             return restoreActive(
@@ -3876,6 +4308,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
               nodeId,
               absolute: quarantineWorkspace,
               artifacts: readArtifacts.state.artifacts,
+              artifactReadCapability: fileArtifactReadCapability,
             });
             if (!quarantinedPlan.ok) {
               throw Object.assign(
