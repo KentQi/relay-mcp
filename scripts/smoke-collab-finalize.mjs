@@ -5004,3 +5004,436 @@ test('later_rejection_cannot_unlock_an_uncertain_publication', async () => {
   assert.equal(attempts, 2);
   assert.equal((await finalizer.cancel(fixture.runId)).code, 'publish_in_progress');
 });
+
+test('result_maintenance_executes_scripts_test_from_captured_control_root', async () => {
+  const fixture = await setupResultRun('result-scripts-test');
+  await writeFile(
+    path.join(fixture.controlRoot, 'package.json'),
+    `${JSON.stringify({
+      name: 'result-scripts-test',
+      private: true,
+      scripts: {
+        test: 'node -e "process.exit(0)"',
+      },
+    }, null, 2)}\n`,
+    'utf8',
+  );
+  git(fixture.controlRoot, 'add', 'package.json');
+  git(fixture.controlRoot, 'commit', '-m', 'test: add result maintenance project test');
+  const expectedSourceHead = git(fixture.controlRoot, 'rev-parse', 'HEAD');
+  const expectedSourceTree = git(fixture.controlRoot, 'rev-parse', 'HEAD^{tree}');
+
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+  });
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest: fixture.finalizeRequest,
+    evidenceDigest: fixture.evidenceDigest,
+    resultRefs: [{ digest: sha256('result scripts test') }],
+  });
+  const request = {
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: fixture.evidenceDigest,
+    ...fixture.finalizeRequest,
+  };
+
+  const completed = await finalizer.finalize(request);
+  assert.equal(completed.ok, true, JSON.stringify(completed));
+  assert.equal(completed.status, 'completed', JSON.stringify(completed));
+  const { state } = await fixture.store.recover(fixture.runId);
+  assert.equal(state.finalize.status, 'completed');
+  assert.equal(state.finalize.acceptance.candidateId, 'candidate-1');
+  assert.equal(state.finalize.acceptance.executed, 1);
+  assert.equal(state.finalize.acceptance.sourceRoot, fixture.controlRoot);
+  assert.equal(state.finalize.acceptance.sourceHead, expectedSourceHead);
+  assert.equal(state.finalize.acceptance.sourceTree, expectedSourceTree);
+  assert.match(state.finalize.acceptance.acceptanceDigest, /^[a-f0-9]{64}$/);
+});
+
+test('result_maintenance_red_scripts_test_blocks_publication_without_log_write', async () => {
+  const fixture = await setupResultRun('result-red-scripts-test');
+  await writeFile(
+    path.join(fixture.controlRoot, 'package.json'),
+    `${JSON.stringify({
+      name: 'result-red-scripts-test',
+      private: true,
+      scripts: { test: 'node -e "process.exit(7)"' },
+    }, null, 2)}\n`,
+    'utf8',
+  );
+  git(fixture.controlRoot, 'add', 'package.json');
+  git(fixture.controlRoot, 'commit', '-m', 'test: add failing result project test');
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+  });
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest: fixture.finalizeRequest,
+    evidenceDigest: fixture.evidenceDigest,
+    resultRefs: [{ digest: sha256('red result scripts test') }],
+  });
+  const logBefore = readFileSync(path.join(fixture.controlRoot, 'LOG.md'), 'utf8');
+  const failed = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: fixture.evidenceDigest,
+    ...fixture.finalizeRequest,
+  });
+
+  assert.equal(failed.status, 'paused', JSON.stringify(failed));
+  assert.equal(failed.code, 'candidate_command_failed', JSON.stringify(failed));
+  assert.equal(readFileSync(path.join(fixture.controlRoot, 'LOG.md'), 'utf8'), logBefore);
+  const { state } = await fixture.store.recover(fixture.runId);
+  assert.equal(state.finalize.status, 'paused');
+  assert.equal(state.finalize.acceptance, null);
+  const cancelled = await finalizer.cancel(fixture.runId);
+  assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+});
+
+test('auto_commit_disabled_result_finalize_pauses_without_duplicate_log_writes', async () => {
+  const fixture = await setupResultRun('result-auto-commit-disabled');
+  const manifestPath = path.join(fixture.controlRoot, '.relay', 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  await writeFile(
+    manifestPath,
+    `${JSON.stringify({ ...manifest, autoCommit: false }, null, 2)}\n`,
+    'utf8',
+  );
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+  });
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest: fixture.finalizeRequest,
+    evidenceDigest: fixture.evidenceDigest,
+    resultRefs: [{ digest: sha256('auto commit disabled result') }],
+  });
+  const request = {
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: fixture.evidenceDigest,
+    ...fixture.finalizeRequest,
+  };
+  const logBefore = readFileSync(path.join(fixture.controlRoot, 'LOG.md'), 'utf8');
+
+  const first = await finalizer.finalize(request);
+  assert.equal(first.status, 'paused', JSON.stringify(first));
+  assert.equal(first.code, 'auto_commit_disabled', JSON.stringify(first));
+  const firstState = await fixture.store.recover(fixture.runId);
+  assert.equal(firstState.state.finalize.status, 'paused');
+  assert.equal(firstState.state.finalize.lastError.code, 'auto_commit_disabled');
+
+  const retried = await finalizer.finalize(request);
+  assert.equal(retried.status, 'paused', JSON.stringify(retried));
+  assert.equal(retried.code, 'auto_commit_disabled', JSON.stringify(retried));
+  assert.equal(
+    readFileSync(path.join(fixture.controlRoot, 'LOG.md'), 'utf8'),
+    logBefore,
+  );
+
+  const cancelled = await finalizer.cancel(fixture.runId, {
+    requestId: 'cancel-auto-commit-disabled',
+  });
+  assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+  const cancelledState = await fixture.store.recover(fixture.runId);
+  assert.equal(cancelledState.state.finalize.status, 'cancelled');
+  assert.equal(cancelledState.state.run.status, 'cancelled');
+});
+
+const prepareSupersededResultFinalize = async (tag) => {
+  const fixture = await setupResultRun(tag);
+  const firstEvidence = sha256(`${tag} candidate one`);
+  const secondEvidence = sha256(`${tag} candidate two`);
+  const firstRequest = {
+    model: 'model-result',
+    summary: `first ${tag}`,
+    requestId: `${tag}-first`,
+  };
+  const secondRequest = {
+    model: 'model-result',
+    summary: `second ${tag}`,
+    requestId: `${tag}-second`,
+  };
+  let failBeforeAcceptance = true;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => (
+      failBeforeAcceptance
+        ? {
+            content: [{ type: 'text', text: 'fixture pre-acceptance failure' }],
+            isError: true,
+            details: { collabFinalizeErrorCode: 'candidate_acceptance_failed' },
+          }
+        : fakePublishResult(args, internal)
+    ),
+  });
+  const firstFrozen = await finalizer.freezeCandidate({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: firstEvidence,
+    artifactDigests: [],
+    acceptanceDigest: sha256(`${tag} first acceptance`),
+    resultRefs: [{ digest: sha256(`${tag} first result`) }],
+    finalizeRequest: firstRequest,
+  });
+  assert.equal(firstFrozen.ok, true, JSON.stringify(firstFrozen));
+  assert.equal((await confirmCandidate({
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: firstEvidence,
+    requestId: `${tag}-confirm-first`,
+  })).status, 'completed');
+  const paused = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: firstEvidence,
+    ...firstRequest,
+  });
+  assert.equal(paused.status, 'paused', JSON.stringify(paused));
+
+  const secondFrozen = await finalizer.freezeCandidate({
+    runId: fixture.runId,
+    candidateId: 'candidate-2',
+    evidenceDigest: secondEvidence,
+    artifactDigests: [],
+    acceptanceDigest: sha256(`${tag} second acceptance`),
+    resultRefs: [{ digest: sha256(`${tag} second result`) }],
+    finalizeRequest: secondRequest,
+  });
+  assert.equal(secondFrozen.ok, true, JSON.stringify(secondFrozen));
+  assert.equal((await confirmCandidate({
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    candidateId: 'candidate-2',
+    evidenceDigest: secondEvidence,
+    requestId: `${tag}-confirm-second`,
+  })).status, 'completed');
+  failBeforeAcceptance = false;
+  return {
+    fixture,
+    finalizer,
+    firstRequest: {
+      runId: fixture.runId,
+      candidateId: 'candidate-1',
+      evidenceDigest: firstEvidence,
+      ...firstRequest,
+    },
+    secondRequest: {
+      runId: fixture.runId,
+      candidateId: 'candidate-2',
+      evidenceDigest: secondEvidence,
+      ...secondRequest,
+    },
+  };
+};
+
+test('old_finalize_retry_cannot_invalidate_the_new_current_candidate', async () => {
+  const {
+    fixture,
+    finalizer,
+    firstRequest,
+  } = await prepareSupersededResultFinalize('superseded-protection');
+
+  const retried = await finalizer.finalize(firstRequest);
+  assert.equal(retried.status, 'paused', JSON.stringify(retried));
+  assert.equal(retried.code, 'candidate_changed', JSON.stringify(retried));
+
+  const { state } = await fixture.store.recover(fixture.runId);
+  assert.equal(state.run.currentCandidateId, 'candidate-2');
+  assert.equal(
+    state.run.candidates.find((candidate) => candidate.candidateId === 'candidate-2').status,
+    'confirmed',
+  );
+  assert.equal(state.confirmation.candidateId, 'candidate-2');
+  assert.equal(state.finalize.status, 'invalidated');
+  assert.equal(state.finalize.candidateId, 'candidate-1');
+});
+
+test('invalidated_finalize_intent_can_be_replaced_by_the_new_candidate', async () => {
+  const {
+    fixture,
+    finalizer,
+    firstRequest,
+    secondRequest,
+  } = await prepareSupersededResultFinalize('superseded-replacement');
+  const invalidated = await finalizer.finalize(firstRequest);
+  assert.equal(invalidated.code, 'candidate_changed', JSON.stringify(invalidated));
+  assert.equal(
+    (await fixture.store.recover(fixture.runId)).state.finalize.status,
+    'invalidated',
+  );
+
+  const completed = await finalizer.finalize(secondRequest);
+  assert.equal(completed.ok, true, JSON.stringify(completed));
+  assert.equal(completed.status, 'completed', JSON.stringify(completed));
+  const { state } = await fixture.store.recover(fixture.runId);
+  assert.equal(state.finalize.status, 'completed');
+  assert.equal(state.finalize.candidateId, 'candidate-2');
+  assert.equal(state.run.currentCandidateId, 'candidate-2');
+});
+
+test('paused_intent_is_replaced_directly_by_the_new_current_candidate', async () => {
+  const {
+    fixture,
+    finalizer,
+    secondRequest,
+  } = await prepareSupersededResultFinalize('paused-direct-replacement');
+
+  const completed = await finalizer.finalize(secondRequest);
+  assert.equal(completed.ok, true, JSON.stringify(completed));
+  assert.equal(completed.status, 'completed', JSON.stringify(completed));
+  const { state } = await fixture.store.recover(fixture.runId);
+  assert.equal(state.finalize.status, 'completed');
+  assert.equal(state.finalize.candidateId, 'candidate-2');
+  assert.equal(state.run.currentCandidateId, 'candidate-2');
+  assert.equal(state.confirmation.candidateId, 'candidate-2');
+});
+
+test('acceptance_binding_mismatch_pauses_before_log_and_allows_cancel', async (t) => {
+  const cases = [
+    {
+      name: 'candidate_id',
+      mode: 'result',
+      mutate: (acceptance) => ({ ...acceptance, candidateId: 'candidate-other' }),
+    },
+    {
+      name: 'acceptance_root',
+      mode: 'result',
+      mutate: (acceptance) => ({
+        ...acceptance,
+        acceptanceRoot: path.join(acceptance.acceptanceRoot, 'mismatch'),
+      }),
+    },
+    {
+      name: 'worktree_tree',
+      mode: 'worktree',
+      mutate: (acceptance) => ({ ...acceptance, treeSha: '0'.repeat(40) }),
+    },
+  ];
+  for (const { name, mode, mutate } of cases) {
+    await t.test(name, async () => {
+      const fixture = mode === 'result'
+        ? await setupResultRun(`acceptance-mismatch-${name}`)
+        : await setupManagedRun(`acceptance-mismatch-${name}`, {
+            files: { 'src/result.txt': 'acceptance binding\n' },
+          });
+      const finalizeRequest = mode === 'result'
+        ? fixture.finalizeRequest
+        : {
+            model: fixture.model,
+            summary: `reject ${name} acceptance mismatch`,
+            requestId: `finalize-${name}`,
+          };
+      const finalizer = new CollabFinalizer({
+        controlRoot: fixture.controlRoot,
+        store: fixture.store,
+        sessionEnd: async (args, internal) => {
+          const recordAcceptance = internal.finalize.onAcceptance;
+          internal.finalize.onAcceptance = (acceptance) => (
+            recordAcceptance(mutate(acceptance))
+          );
+          return collabSessionEnd(args, internal);
+        },
+      });
+      await freezeAndConfirm({
+        finalizer,
+        store: fixture.store,
+        controlRoot: fixture.controlRoot,
+        runId: fixture.runId,
+        finalizeRequest,
+        ...(mode === 'result'
+          ? {
+              evidenceDigest: fixture.evidenceDigest,
+              resultRefs: [{ digest: sha256(`${name} result`) }],
+            }
+          : {}),
+      });
+      const logBefore = readFileSync(path.join(fixture.controlRoot, 'LOG.md'), 'utf8');
+      const failed = await finalizer.finalize({
+        runId: fixture.runId,
+        candidateId: 'candidate-1',
+        evidenceDigest: mode === 'result' ? fixture.evidenceDigest : sha256('evidence'),
+        ...finalizeRequest,
+      });
+
+      assert.equal(failed.status, 'paused', JSON.stringify(failed));
+      assert.equal(failed.code, 'candidate_changed', JSON.stringify(failed));
+      assert.equal(readFileSync(path.join(fixture.controlRoot, 'LOG.md'), 'utf8'), logBefore);
+      const { state } = await fixture.store.recover(fixture.runId);
+      assert.equal(state.finalize.status, 'paused');
+      assert.equal(state.finalize.acceptance, null);
+      assert.equal(state.finalize.lastError.code, 'candidate_changed');
+      const cancelled = await finalizer.cancel(fixture.runId);
+      assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+    });
+  }
+});
+
+test('auto_commit_enabled_retry_completes_and_replays_one_log_entry', async () => {
+  const fixture = await setupResultRun('result-auto-commit-retry');
+  const manifestPath = path.join(fixture.controlRoot, '.relay', 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  await writeFile(
+    manifestPath,
+    `${JSON.stringify({ ...manifest, autoCommit: false }, null, 2)}\n`,
+    'utf8',
+  );
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+  });
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest: fixture.finalizeRequest,
+    evidenceDigest: fixture.evidenceDigest,
+    resultRefs: [{ digest: sha256('auto commit retry result') }],
+  });
+  const request = {
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: fixture.evidenceDigest,
+    ...fixture.finalizeRequest,
+  };
+  const logBefore = readFileSync(path.join(fixture.controlRoot, 'LOG.md'), 'utf8');
+  const paused = await finalizer.finalize(request);
+  assert.equal(paused.status, 'paused', JSON.stringify(paused));
+  assert.equal(paused.code, 'auto_commit_disabled', JSON.stringify(paused));
+  assert.equal(readFileSync(path.join(fixture.controlRoot, 'LOG.md'), 'utf8'), logBefore);
+
+  await writeFile(
+    manifestPath,
+    `${JSON.stringify({ ...manifest, autoCommit: true }, null, 2)}\n`,
+    'utf8',
+  );
+  const completed = await finalizer.finalize(request);
+  assert.equal(completed.ok, true, JSON.stringify(completed));
+  const replayed = await finalizer.finalize(request);
+  assert.equal(replayed.ok, true, JSON.stringify(replayed));
+  const log = readFileSync(path.join(fixture.controlRoot, 'LOG.md'), 'utf8');
+  assert.equal((log.match(/result result-auto-commit-retry/g) || []).length, 1);
+});

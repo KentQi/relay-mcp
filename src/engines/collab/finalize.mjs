@@ -1114,22 +1114,34 @@ export class CollabFinalizer {
     };
   }
 
-  async #invalidateCandidate(runId, reason) {
+  async #invalidateCandidate(runId, {
+    candidateId,
+    finalizeId,
+    reason,
+  }) {
+    if (!candidateId || !finalizeId) return;
     const invalidatedAt = new Date(this.now()).toISOString();
     await this.store.transact(runId, {}, (state) => {
-      const candidate =
-        candidateOf(state.run, state.run.currentCandidateId)
-        || (state.run.candidates || []).find(
-          (item) => item.candidateId === state.confirmation?.candidateId,
-        );
+      const candidate = candidateOf(state.run, candidateId);
       if (candidate) {
         candidate.status = 'invalidated';
         candidate.invalidatedAt = invalidatedAt;
         candidate.invalidatedReason = reason;
       }
-      state.confirmation = null;
-      state.run.currentCandidateId = null;
-      if (state.finalize) {
+      const ownsCurrentSlot = state.run.currentCandidateId === candidateId;
+      const danglingCurrent = !candidateOf(state.run, state.run.currentCandidateId);
+      const confirmationTargetsInvalidated =
+        state.confirmation?.candidateId === candidateId;
+      if (ownsCurrentSlot || danglingCurrent) {
+        state.confirmation = null;
+        state.run.currentCandidateId = null;
+      } else if (confirmationTargetsInvalidated) {
+        state.confirmation = null;
+      }
+      if (
+        state.finalize?.finalizeId === finalizeId
+        && state.finalize.candidateId === candidateId
+      ) {
         state.finalize.status = 'invalidated';
         state.finalize.invalidatedAt = invalidatedAt;
         state.finalize.invalidatedReason = reason;
@@ -1625,27 +1637,48 @@ export class CollabFinalizer {
       evidenceDigest,
       publication: { model: effectiveRequest.model },
       allowClaimTakeover,
-      requireCleanHead: existing?.status === 'paused' || !(existing?.attempts > 0),
+      requireCleanHead: existing?.status === 'invalidated'
+        || existing?.status === 'paused'
+        || !(existing?.attempts > 0),
     });
     if (existing) {
       if (existing.finalizeId !== finalizeId) {
-        fail('finalize_conflict', 'run already owns a different finalize operation');
-      }
-      if (existing.status === 'completed') {
+        const replacesSupersededIntent = ['prepared', 'paused'].includes(existing.status)
+          && before.state.run.currentCandidateId !== existing.candidateId;
+        if (existing.status !== 'invalidated' && !replacesSupersededIntent) {
+          fail('finalize_conflict', 'run already owns a different finalize operation');
+        }
+      } else if (existing.status === 'completed') {
         return { checked, state: checked.recovered.state, completed: true };
-      }
-      if (existing.status === 'cancelled') {
+      } else if (existing.status === 'cancelled') {
         fail('run_cancelled', 'finalize operation was cancelled');
+      } else if (existing.status === 'invalidated') {
+        fail('candidate_changed', 'finalize operation was invalidated');
+      } else {
+        return { checked, state: checked.recovered.state, completed: false };
       }
-      return { checked, state: checked.recovered.state, completed: false };
     }
     const prepared = await this.store.transact(runId, {}, (state) => {
       if (state.finalize) {
-        return {
-          state,
-          events: [],
-          result: state.finalize,
-        };
+        if (state.finalize.finalizeId === finalizeId) {
+          if (state.finalize.status === 'invalidated') {
+            fail('candidate_changed', 'finalize operation was invalidated before preparation');
+          }
+          return {
+            state,
+            events: [],
+            result: state.finalize,
+          };
+        }
+        const replacesSupersededIntent = ['prepared', 'paused'].includes(state.finalize.status)
+          && state.run.currentCandidateId !== state.finalize.candidateId;
+        if (state.finalize.status !== 'invalidated' && !replacesSupersededIntent) {
+          return {
+            state,
+            events: [],
+            result: state.finalize,
+          };
+        }
       }
       const intent = {
         version: FINALIZE_VERSION,
@@ -1693,6 +1726,37 @@ export class CollabFinalizer {
       }
       if (operation.status === 'cancelled') {
         fail('run_cancelled', 'finalize was cancelled before acceptance completed');
+      }
+      assertCompletionAuthorization(state, runId, finalizeId);
+      const expectedAcceptanceRoot = operation.publishIntent?.acceptanceRoot;
+      const expectedTree = operation.mode === 'worktree'
+        ? operation.publishIntent?.treeSha
+        : null;
+      const expectedSourceRoot = operation.publishIntent?.acceptanceSourceRoot;
+      const expectedSourceHead = operation.publishIntent?.acceptanceSourceHead;
+      const expectedSourceTree = operation.publishIntent?.acceptanceSourceTree;
+      if (
+        !acceptance
+        || acceptance.candidateId !== operation.candidateId
+        || typeof acceptance.acceptanceRoot !== 'string'
+        || typeof expectedAcceptanceRoot !== 'string'
+        || path.resolve(acceptance.acceptanceRoot) !== path.resolve(expectedAcceptanceRoot)
+        || acceptance.treeSha !== expectedTree
+        || typeof acceptance.sourceRoot !== 'string'
+        || typeof expectedSourceRoot !== 'string'
+        || path.resolve(acceptance.sourceRoot) !== path.resolve(expectedSourceRoot)
+        || acceptance.sourceHead !== expectedSourceHead
+        || acceptance.sourceTree !== expectedSourceTree
+        || !SHA_RE.test(String(acceptance.sourceHead || ''))
+        || !SHA_RE.test(String(acceptance.sourceTree || ''))
+        || !Number.isInteger(acceptance.executed)
+        || acceptance.executed < 0
+        || !/^[a-f0-9]{64}$/.test(String(acceptance.acceptanceDigest || ''))
+      ) {
+        fail(
+          'candidate_changed',
+          'acceptance does not match the current candidate and execution source',
+        );
       }
       if (operation.status !== 'publishing') {
         operation.status = 'accepted';
@@ -1861,7 +1925,11 @@ export class CollabFinalizer {
     } catch (error) {
       if (!(error instanceof CollabFinalizeError)) throw error;
       if (error.code === 'candidate_changed') {
-        await this.#invalidateCandidate(runId, error.message).catch(() => {});
+        await this.#invalidateCandidate(runId, {
+          candidateId: evidence?.candidateId || null,
+          finalizeId,
+          reason: error.message,
+        }).catch(() => {});
       }
       return receipt({
         status: 'paused',
@@ -2612,7 +2680,11 @@ export class CollabFinalizer {
       } catch (error) {
         if (error instanceof CollabFinalizeError) {
           if (error.code === 'candidate_changed') {
-            await this.#invalidateCandidate(runId, error.message).catch(() => {});
+            await this.#invalidateCandidate(runId, {
+              candidateId,
+              finalizeId,
+              reason: error.message,
+            }).catch(() => {});
           }
           return receipt({
             status: 'paused',
@@ -2683,9 +2755,14 @@ export class CollabFinalizer {
           allowClaimTakeover: options.allowClaimTakeover === true,
           requireCleanHead: initialOperation.status === 'paused' || !initialOperation.attempts,
         });
-        const expectedCandidateRoot = checked.run.mode === 'worktree'
-          ? candidateRootFor(this.controlRoot, runId, finalizeId)
-          : null;
+        const acceptanceSourceRoot = checked.binding?.executionRoot || this.controlRoot;
+        const acceptanceSourceHead = checked.run.mode === 'worktree'
+          ? checked.candidate.expectedHead
+          : await gitOrFail(acceptanceSourceRoot, 'rev-parse', 'HEAD');
+        const acceptanceSourceTree = checked.run.mode === 'worktree'
+          ? checked.candidate.treeSha
+          : await captureWorkingTree(acceptanceSourceRoot, acceptanceSourceHead);
+        const expectedCandidateRoot = candidateRootFor(this.controlRoot, runId, finalizeId);
         const authorization = {
           version: FINALIZE_VERSION,
           runId,
@@ -2702,7 +2779,10 @@ export class CollabFinalizer {
           scopeDigest: checked.candidate.scopeDigest,
           controlRoot: this.controlRoot,
           executionRoot: checked.binding?.executionRoot || this.controlRoot,
-          acceptanceRoot: expectedCandidateRoot || this.controlRoot,
+          acceptanceRoot: expectedCandidateRoot,
+          acceptanceSourceRoot,
+          acceptanceSourceHead,
+          acceptanceSourceTree,
         };
         const authorizationDigest = digestOf(authorization);
         const marker = publicationMarkerFor({
@@ -2718,7 +2798,10 @@ export class CollabFinalizer {
           candidateId,
           expectedHead: checked.candidate.expectedHead,
           treeSha: checked.candidate.treeSha,
-          acceptanceRoot: expectedCandidateRoot || this.controlRoot,
+          acceptanceRoot: expectedCandidateRoot,
+          acceptanceSourceRoot,
+          acceptanceSourceHead,
+          acceptanceSourceTree,
           controlRoot: this.controlRoot,
           executionRoot: checked.binding?.executionRoot || this.controlRoot,
           authorization,
@@ -2737,18 +2820,24 @@ export class CollabFinalizer {
           });
         };
         const createAcceptance = async () => {
-          if (checked.run.mode !== 'worktree' || !candidateRoot || !checked.binding) {
-            fail(
-              'candidate_acceptance_unavailable',
-              'result-mode collaboration has no frozen worktree for mandatory command execution',
-            );
-          }
           await preflight();
+          if (!candidateRoot) {
+            candidateRoot = await this.#createCandidateRoot({
+              runId,
+              finalizeId,
+              binding: { executionRoot: acceptanceSourceRoot },
+              candidate: {
+                candidateId,
+                expectedHead: acceptanceSourceHead,
+                treeSha: acceptanceSourceTree,
+              },
+            });
+          }
           return this.#createCandidateAcceptanceEnvironment({
             sourceRoot: candidateRoot.path,
             expectedHead: candidateRoot.commit,
-            expectedTree: checked.candidate.treeSha,
-            executionRoot: checked.binding.executionRoot,
+            expectedTree: acceptanceSourceTree,
+            executionRoot: acceptanceSourceRoot,
           });
         };
         let acceptanceReached = false;
@@ -2761,7 +2850,10 @@ export class CollabFinalizer {
           task: checked.run.mode === 'worktree' ? checked.run.task : null,
           treeSha: checked.run.mode === 'worktree' ? checked.candidate.treeSha : null,
           expectedHead: checked.run.mode === 'worktree' ? checked.candidate.expectedHead : null,
-          acceptanceRoot: expectedCandidateRoot || this.controlRoot,
+          acceptanceRoot: expectedCandidateRoot,
+          sourceRoot: acceptanceSourceRoot,
+          sourceHead: acceptanceSourceHead,
+          sourceTree: acceptanceSourceTree,
           resultOnly: checked.run.mode === 'result',
           marker,
           authorizationDigest,
@@ -2782,8 +2874,8 @@ export class CollabFinalizer {
           preflight,
           precommitCheck: preflight,
           onAcceptance: async (acceptance) => {
+            await this.#recordAcceptance(runId, finalizeId, acceptance);
             acceptanceReached = true;
-            return this.#recordAcceptance(runId, finalizeId, acceptance);
           },
           onPublishEvidence: async (evidence) => {
             const verified = await this.#verifyCompletionEvidence({
@@ -2820,12 +2912,16 @@ export class CollabFinalizer {
         let sessionStarted = false;
         let sessionThrew = false;
         try {
-          if (checked.run.mode === 'worktree') {
+          if (!candidateRoot) {
             candidateRoot = await this.#createCandidateRoot({
               runId,
               finalizeId,
-              binding: checked.binding,
-              candidate: checked.candidate,
+              binding: { executionRoot: acceptanceSourceRoot },
+              candidate: {
+                candidateId,
+                expectedHead: acceptanceSourceHead,
+                treeSha: acceptanceSourceTree,
+              },
             });
           }
           sessionStarted = true;
@@ -2910,7 +3006,11 @@ export class CollabFinalizer {
       } catch (error) {
         if (error instanceof CollabFinalizeError) {
           if (error.code === 'candidate_changed') {
-            await this.#invalidateCandidate(runId, error.message).catch(() => {});
+            await this.#invalidateCandidate(runId, {
+              candidateId,
+              finalizeId,
+              reason: error.message,
+            }).catch(() => {});
           }
           return receipt({
             status: 'paused',
