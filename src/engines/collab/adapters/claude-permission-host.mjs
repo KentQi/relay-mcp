@@ -4,6 +4,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { createTurnObservations } from './turn-observations.mjs';
+import { createAdapterCapabilityFacade } from '../adapter-facade.mjs';
 import {
   OBSERVABLE_ADAPTER_OPERATIONS,
   collabConstraintsDigest,
@@ -18,7 +19,6 @@ import {
   resolveAdapterBinary,
 } from './registry.mjs';
 import { validateCollabExecutionFenceHandle } from '../execution-fence.mjs';
-import { createTrustedCollabAdapter } from '../adapter-authority.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 
 export const CLAUDE_PERMISSION_HOST_DEFAULT_BINARY = 'claude';
@@ -35,9 +35,45 @@ const SESSION_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const CLAUDE_VERSION_RE = /\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/;
 const MCP_COMPONENT_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const REGISTERED_CLAUDE_ADAPTERS = new WeakMap();
 
 const safeMessage = (error) => error?.message || String(error);
 const clone = (value) => structuredClone(value);
+const EXECUTION_FENCE_RECORD_FIELDS = Object.freeze([
+  'version',
+  'revision',
+  'verified',
+  'backend',
+  'workspaceRoot',
+  'writeScope',
+  'tempRoot',
+  'userId',
+  'grantVersion',
+  'denyReadRoots',
+  'readMode',
+  'readPaths',
+  'env',
+  'network',
+  'networkPolicy',
+  'bindingDigest',
+]);
+const executionFenceRecord = (value) => {
+  const source = typeof value?.toRecord === 'function' ? value.toRecord() : value;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+  return Object.fromEntries(
+    EXECUTION_FENCE_RECORD_FIELDS
+      .filter((field) => Object.hasOwn(source, field))
+      .map((field) => [field, structuredClone(source[field])]),
+  );
+};
+const defineRuntimeField = (target, key, value) => {
+  Object.defineProperty(target, key, {
+    configurable: true,
+    enumerable: false,
+    writable: true,
+    value,
+  });
+};
 
 const receipt = ({
   ok,
@@ -1328,6 +1364,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         writeScope: [...writeScope],
         userId,
         grantVersion,
+        executionFence: executionFenceRecord(fence),
         officialSessionSeed: requestedSessionId,
         officialRef: requestedSessionId,
         relaySessionId: requestedSessionId,
@@ -1336,6 +1373,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         turns: [],
         closed: false,
       };
+      defineRuntimeField(session, 'runtimeExecutionFence', fence);
       sessions.set(session.sessionIdentity, {
         session,
         executionFence: fence,
@@ -1985,8 +2023,24 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     },
   };
 
-  return createTrustedCollabAdapter(adapter, { fenceCustody: 'context' });
+  const authority = Object.freeze({
+    kind: 'claude-permission-host',
+    adapterId: adapter.adapterId,
+  });
+  adapter.createRestrictedFacade = (capability) => {
+    const facade = createAdapterCapabilityFacade(adapter, capability);
+    REGISTERED_CLAUDE_ADAPTERS.set(facade, authority);
+    return facade;
+  };
+  const frozen = Object.freeze(adapter);
+  REGISTERED_CLAUDE_ADAPTERS.set(frozen, authority);
+  return frozen;
 };
+
+export const registeredClaudePermissionHostAdapterAuthority = (adapter) =>
+  adapter && typeof adapter === 'object'
+    ? REGISTERED_CLAUDE_ADAPTERS.get(adapter) || null
+    : null;
 
 if (
   process.argv[1] === MODULE_PATH

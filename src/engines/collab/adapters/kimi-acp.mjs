@@ -11,6 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createTurnObservations } from './turn-observations.mjs';
+import { createAdapterCapabilityFacade } from '../adapter-facade.mjs';
 import {
   OBSERVABLE_ADAPTER_OPERATIONS,
   collabConstraintsDigest,
@@ -25,7 +26,6 @@ import {
   collabAdapterCapability,
   resolveAdapterBinary,
 } from './registry.mjs';
-import { createTrustedCollabAdapter } from '../adapter-authority.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 
 export const KIMI_ACP_ADAPTER_ID = 'kimi-code';
@@ -37,6 +37,7 @@ const DEFAULT_CONTROL_TIMEOUT_MS = 30_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000;
 const MAX_CONTROL_TIMEOUT_MS = 5 * 60_000;
 const MAX_PROMPT_TIMEOUT_MS = 4 * 60 * 60_000;
+const REGISTERED_KIMI_ADAPTERS = new WeakMap();
 
 const REVERSE_DENIED_METHODS = new Set([
   'fs/read_text_file',
@@ -2518,7 +2519,23 @@ export const createKimiAcpAdapter = (options = {}) => {
     },
   };
 
-  return createTrustedCollabAdapter(adapter, { fenceCustody: 'context' });
+  const authority = Object.freeze({
+    kind: 'kimi-acp',
+    adapterId: adapter.adapterId,
+  });
+  adapter.createRestrictedFacade = (capability) => {
+    const facade = createAdapterCapabilityFacade(adapter, capability);
+    REGISTERED_KIMI_ADAPTERS.set(facade, authority);
+    return facade;
+  };
+  const frozen = Object.freeze(adapter);
+  REGISTERED_KIMI_ADAPTERS.set(frozen, authority);
+  return frozen;
 };
+
+export const registeredKimiAcpAdapterAuthority = (adapter) =>
+  adapter && typeof adapter === 'object'
+    ? REGISTERED_KIMI_ADAPTERS.get(adapter) || null
+    : null;
 
 export const createKimiAcpAdapterFactory = createKimiAcpAdapter;

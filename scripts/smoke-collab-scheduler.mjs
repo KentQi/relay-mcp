@@ -17,6 +17,9 @@ import {
   createSyntheticAdapter,
   deferred,
 } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
+import {
+  createSyntheticAdapter as createCoreCliSyntheticAdapter,
+} from './fixtures/collab/synthetic-adapter.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const STORE_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs');
@@ -1544,21 +1547,31 @@ test('stale_root_binding_generation_cannot_start_a_new_adapter_side_effect', asy
       claimGeneration,
     });
     let calls = 0;
-    const adapter = createSyntheticAdapter({
+    const adapter = createCoreCliSyntheticAdapter({
       adapterId: 'a',
-      script: async () => {
+      runCommand: async () => {
         calls += 1;
-        return { outcome: 'propose', body: { shouldNotRun: true } };
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: [
+            {
+              type: 'session.started',
+              session_id: 'stale-root-official-session',
+            },
+            {
+              type: 'result',
+              subtype: 'success',
+              result: JSON.stringify({
+                outcome: 'propose',
+                body: { shouldNotRun: true },
+              }),
+            },
+            { type: 'turn.completed' },
+          ].map((event) => JSON.stringify(event)).join('\n') + '\n',
+          stderr: '',
+        };
       },
-    });
-    const openSession = adapter.openSession.bind(adapter);
-    adapter.openSession = async (context) => ({
-      ...await openSession(context),
-      cwd: context.cwd,
-      writeScope: context.writeScope,
-      executionFence: context.executionFence,
-      userId: context.userId,
-      grantVersion: context.grantVersion,
     });
     const workspacePath = path.join(
       root,

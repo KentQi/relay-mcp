@@ -4,9 +4,9 @@ import {
   collabWriteScopeAllows,
 } from './contract.mjs';
 import {
+  createCollabExecutionFenceObservation,
   isTrustedCollabExecutionFence,
   validateCollabExecutionFenceHandle,
-  validateCollabExecutionFenceObservation,
 } from './execution-fence.mjs';
 import {
   collabEffectiveWriteScope,
@@ -15,7 +15,7 @@ import {
   executionPolicyForProfile,
   validateExecutionAction,
 } from './permissions.mjs';
-import { trustedCollabAdapterFenceCustody } from './adapter-authority.mjs';
+import { registeredCollabAdapterAuthority } from './adapter-authority.mjs';
 
 const clone = (value) => structuredClone(value);
 
@@ -1082,6 +1082,7 @@ export class CollabRuntime {
         userId: context.userId,
         grantVersion: context.grantVersion,
         executionFence: context.executionFence,
+        executionFenceObservation: context.executionFenceObservation,
       });
       const resumeCurrent = this.#cleanupResumeIsCurrent(
         context.runId,
@@ -1377,6 +1378,28 @@ export class CollabRuntime {
 
   sessionContext({ run, node, participant, workspace, executionFence }) {
     const startGrant = this.startGrantFor(run.runId);
+    const revision =
+      Number.isInteger(run.planRevision) && run.planRevision > 0
+        ? run.planRevision
+        : Number.isInteger(node.nodeRevision) && node.nodeRevision > 0
+          ? node.nodeRevision
+          : 1;
+    const executionFenceObservation = executionFence
+      ? createCollabExecutionFenceObservation(executionFence, {
+          version: 1,
+          revision,
+          runId: run.runId,
+          planRevision: run.planRevision ?? null,
+          nodeId: node.nodeId ?? null,
+          nodeRevision: node.nodeRevision ?? null,
+          participantId: participant.participantId,
+          adapterId: participant.adapterId,
+          grantVersion: node.grantVersion || run.grantVersion || 1,
+          mode: run.mode ?? null,
+          task: run.task ?? null,
+          controlRoot: run.controlRoot ?? null,
+        })
+      : null;
     const approval = this.approvalStores.get(
       this.approvalStoreKey(run.runId, participant.adapterId),
     );
@@ -1392,6 +1415,7 @@ export class CollabRuntime {
       effort: node.effort || participant.effort || null,
       writeScope: executionFence?.writeScope || node.writeScope || [],
       executionFence,
+      executionFenceObservation,
       userId: startGrant?.userId || run.userId || null,
       grantVersion: node.grantVersion || run.grantVersion || 1,
       sessionId: participant.sessionRef || null,
@@ -1404,7 +1428,13 @@ export class CollabRuntime {
     };
   }
 
-  async #validateSession(session, { adapter, participant, node, workspace, executionFence }) {
+  async #validateSession(session, {
+    adapter,
+    participant,
+    node,
+    workspace,
+    executionFence,
+  }) {
     if (!session || typeof session !== 'object') {
       return failure('invalid_request', 'invalid_session', 'adapter did not return a session');
     }
@@ -1425,7 +1455,10 @@ export class CollabRuntime {
       }
     }
     let fenceObservation = null;
-    if (session.executionFence != null) {
+    const observedExecutionFence =
+      session.runtimeExecutionFence
+      ?? session.executionFence;
+    if (observedExecutionFence != null) {
       if (!executionFence) {
         return failure(
           'invalid_request',
@@ -1434,29 +1467,27 @@ export class CollabRuntime {
           { requirement: 'executionFence' },
         );
       }
-      const fenceCheck = await validateCollabExecutionFenceObservation(
-        session.executionFence,
-        {
-          expected: executionFence,
-          workspaceRoot: workspace?.path || executionFence.workspaceRoot,
-          writeScope: executionFence.writeScope,
-          userId: executionFence.userId,
-          grantVersion: executionFence.grantVersion,
-        },
-      );
-      if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'openSession');
-      fenceObservation = { observed: true, omitted: false, custody: 'adapter' };
-    } else if (executionFence) {
-      if (trustedCollabAdapterFenceCustody(adapter) === 'context') {
-        fenceObservation = { observed: false, omitted: true, custody: 'context' };
+      if (observedExecutionFence === executionFence) {
+        fenceObservation = {
+          observed: true,
+          omitted: false,
+          custody: 'live-handle',
+        };
       } else {
         return failure(
           'invalid_request',
           'session_fence_mismatch',
-          'adapter omitted the execution fence without context custody or enforcement evidence',
+          'adapter did not return the live execution fence handle used for custody',
           { requirement: 'executionFence' },
         );
       }
+    } else if (executionFence) {
+      return failure(
+        'invalid_request',
+        'session_fence_mismatch',
+        'adapter omitted the execution fence without a live observation',
+        { requirement: 'executionFence' },
+      );
     }
     return success('bound', {
       session,
@@ -1482,14 +1513,11 @@ export class CollabRuntime {
         },
       );
       if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'openSession');
-      if (
-        adapter?.fenceCustody === 'context'
-        && trustedCollabAdapterFenceCustody(adapter) !== 'context'
-      ) {
+      if (registeredCollabAdapterAuthority(adapter) === null) {
         return failure(
           'invalid_request',
           'session_fence_mismatch',
-          'adapter context custody is not authorized by relay',
+          'execution-fenced sessions require a core-registered adapter',
           { requirement: 'executionFence' },
         );
       }
@@ -1550,6 +1578,17 @@ export class CollabRuntime {
 
   async resumeSession(adapter, sessionRecord, context) {
     if (!sessionRecord) return failure('not_found', 'session_missing', 'managed session is missing');
+    if (
+      (sessionRecord.executionFence || context.executionFence)
+      && registeredCollabAdapterAuthority(adapter) === null
+    ) {
+      return failure(
+        'invalid_request',
+        'session_fence_mismatch',
+        'execution-fenced sessions require a core-registered adapter',
+        { requirement: 'executionFence' },
+      );
+    }
     if (sessionRecord.executionFence || context.executionFence) {
       const factoryIdentity = this.factoryFenceIdentities.get(context.executionFence);
       const fenceCheck = await validateCollabExecutionFenceHandle(
@@ -1564,17 +1603,6 @@ export class CollabRuntime {
         },
       );
       if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'resumeSession');
-      if (
-        adapter?.fenceCustody === 'context'
-        && trustedCollabAdapterFenceCustody(adapter) !== 'context'
-      ) {
-        return failure(
-          'invalid_request',
-          'session_fence_mismatch',
-          'adapter context custody is not authorized by relay',
-          { requirement: 'executionFence' },
-        );
-      }
     }
     const session = {
       ...clone(sessionRecord),
@@ -1605,6 +1633,7 @@ export class CollabRuntime {
         userId: context.userId,
         grantVersion: context.grantVersion,
         executionFence: context.executionFence,
+        executionFenceObservation: context.executionFenceObservation,
       });
       if (!receiptLike(receipt)) {
         const bound = await this.#validateSession(receipt, {

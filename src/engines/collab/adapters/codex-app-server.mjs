@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { createTurnObservations } from './turn-observations.mjs';
+import { createAdapterCapabilityFacade } from '../adapter-facade.mjs';
 import {
   OBSERVABLE_ADAPTER_OPERATIONS,
   collabConstraintsDigest,
@@ -17,7 +18,6 @@ import {
   minimalAdapterEnvironment,
   resolveAdapterBinary,
 } from './registry.mjs';
-import { createTrustedCollabAdapter } from '../adapter-authority.mjs';
 
 export const CODEX_APP_SERVER_DEFAULT_BINARY = 'codex';
 export const CODEX_APP_SERVER_TRANSPORT = 'app-server';
@@ -43,6 +43,7 @@ const PERMISSION_REQUEST_METHODS = new Set([
 ]);
 const PERMISSION_PROFILE_RE = /^[A-Za-z0-9_-]+$/;
 const MAX_TIMER_MS = 2_147_000_000;
+const REGISTERED_CODEX_ADAPTERS = new WeakMap();
 
 const nowIso = () => new Date().toISOString();
 const safeMessage = (error) => error?.message || String(error);
@@ -1515,6 +1516,9 @@ export const createCodexAppServerAdapter = (options = {}) => {
         audit: [],
       };
       if (executionFence.handle) {
+        defineRuntimeField(session, 'runtimeExecutionFence', executionFence.handle);
+      }
+      if (executionFence.handle) {
         executionFenceHandles.set(session, executionFence.handle);
       }
       defineRuntimeField(
@@ -1620,6 +1624,9 @@ export const createCodexAppServerAdapter = (options = {}) => {
       }
       if (launchFence.handle && !executionFenceHandles.has(session)) {
         executionFenceHandles.set(session, launchFence.handle);
+      }
+      if (launchFence.handle) {
+        defineRuntimeField(session, 'runtimeExecutionFence', launchFence.handle);
       }
       if (!session.officialRef) {
         session.historyRefs ||= [];
@@ -2332,8 +2339,24 @@ export const createCodexAppServerAdapter = (options = {}) => {
     }
     return opened;
   };
-  return createTrustedCollabAdapter(adapter, { fenceCustody: 'context' });
+  const authority = Object.freeze({
+    kind: 'codex-app-server',
+    adapterId: adapter.adapterId,
+  });
+  adapter.createRestrictedFacade = (capability) => {
+    const facade = createAdapterCapabilityFacade(adapter, capability);
+    REGISTERED_CODEX_ADAPTERS.set(facade, authority);
+    return facade;
+  };
+  const frozen = Object.freeze(adapter);
+  REGISTERED_CODEX_ADAPTERS.set(frozen, authority);
+  return frozen;
 };
+
+export const registeredCodexAppServerAdapterAuthority = (adapter) =>
+  adapter && typeof adapter === 'object'
+    ? REGISTERED_CODEX_ADAPTERS.get(adapter) || null
+    : null;
 
 export const createCodexAppServerAdapterFactory = createCodexAppServerAdapter;
 export const codexAppServerAdapterRegistration = Object.freeze({

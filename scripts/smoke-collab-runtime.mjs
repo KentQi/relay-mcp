@@ -24,11 +24,19 @@ import {
 } from '../src/engines/collab/store.mjs';
 import {
   createCollabExecutionFence,
+  createCollabExecutionFenceObservation,
   isTrustedCollabExecutionFence,
   validateCollabExecutionFenceHandle,
   validateCollabExecutionFenceObservation,
 } from '../src/engines/collab/execution-fence.mjs';
+import * as adapterAuthorityApi from '../src/engines/collab/adapter-authority.mjs';
+import {
+  createAdapterCapabilityFacade,
+} from '../src/engines/collab/adapter-facade.mjs';
 import { CollabRuntime } from '../src/engines/collab/runtime.mjs';
+import {
+  createSyntheticAdapter as createSyntheticCollabAdapter,
+} from './fixtures/collab/synthetic-scheduler-adapter.mjs';
 import { CollabScheduler } from '../src/engines/collab/scheduler.mjs';
 import { createClaudePermissionHostAdapter, defaultRunCommand } from '../src/engines/collab/adapters/claude-permission-host.mjs';
 import { createKimiAcpAdapter } from '../src/engines/collab/adapters/kimi-acp.mjs';
@@ -746,6 +754,12 @@ test('runtime_rejects_a_factory_record_without_executable_proof', async () => {
   }
 });
 
+test('adapter_authority_exposes_no_generic_mint_transfer_or_facade_capability', () => {
+  assert.equal('createTrustedCollabAdapter' in adapterAuthorityApi, false);
+  assert.equal('transferTrustedCollabAdapter' in adapterAuthorityApi, false);
+  assert.equal('createRestrictedRegisteredCollabAdapter' in adapterAuthorityApi, false);
+});
+
 test('runtime_rejects_untrusted_context_custody_before_adapter_opens', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
   try {
@@ -784,6 +798,81 @@ test('runtime_rejects_untrusted_context_custody_before_adapter_opens', async () 
   }
 });
 
+test('runtime_rejects_plain_spread_clone_and_wrapped_adapters_before_open', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-unregistered-adapter-clones',
+    });
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    const registered = createSyntheticCollabAdapter({
+      adapterId: 'registered-source',
+    });
+    let openCalls = 0;
+    let spawnCalls = 0;
+    const openSession = async (openContext) => {
+      openCalls += 1;
+      spawnCalls += 1;
+      return {
+        adapterId: openContext.adapterId || 'unregistered-clone',
+        participantId: openContext.participantId,
+        cwd: openContext.cwd,
+        executionFence: openContext.executionFence,
+      };
+    };
+    const variants = (() => {
+      const plain = {
+        adapterId: 'plain-forgery',
+        fenceCustody: 'context',
+        openSession,
+      };
+      const spread = {
+        ...registered,
+        adapterId: 'spread-forgery',
+        openSession,
+      };
+      const jsonClone = JSON.parse(JSON.stringify({
+        adapterId: 'json-forgery',
+        fenceCustody: 'context',
+      }));
+      jsonClone.openSession = openSession;
+      const structuredClone = globalThis.structuredClone({
+        adapterId: 'structured-forgery',
+        fenceCustody: 'context',
+      });
+      structuredClone.openSession = openSession;
+      const wrapped = {
+        adapterId: 'wrapped-forgery',
+        fenceCustody: 'context',
+        openSession: (...args) => registered.openSession(...args),
+      };
+      const facade = createAdapterCapabilityFacade(plain, {
+        operations: ['openSession'],
+      });
+      return [plain, spread, jsonClone, structuredClone, wrapped, facade];
+    })();
+
+    for (const adapter of variants) {
+      const rejected = await runtime.openSession(adapter, {
+        ...context,
+        adapterId: adapter.adapterId,
+      });
+      assert.equal(rejected.ok, false, `${adapter.adapterId}: ${JSON.stringify(rejected)}`);
+      assert.equal(rejected.code, 'session_fence_mismatch');
+    }
+    assert.equal(openCalls, 0);
+    assert.equal(spawnCalls, 0);
+    assert.equal(runtime.liveSessions.size, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('runtime_rejects_session_self_reported_fence_enforcement', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
   try {
@@ -796,10 +885,12 @@ test('runtime_rejects_session_self_reported_fence_enforcement', async () => {
       runId: 'run-self-attested-fence',
     });
     assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    let openCalls = 0;
     let providerStarts = 0;
     const adapter = {
       adapterId: 'self-attested-fixture',
       async openSession(openContext) {
+        openCalls += 1;
         return {
           adapterId: 'self-attested-fixture',
           participantId: openContext.participantId,
@@ -818,6 +909,7 @@ test('runtime_rejects_session_self_reported_fence_enforcement', async () => {
 
     assert.equal(rejected.ok, false, JSON.stringify(rejected));
     assert.equal(rejected.code, 'session_fence_mismatch');
+    assert.equal(openCalls, 0);
     assert.equal(providerStarts, 0);
     assert.equal(runtime.liveSessions.size, 0);
   } finally {
@@ -825,7 +917,7 @@ test('runtime_rejects_session_self_reported_fence_enforcement', async () => {
   }
 });
 
-test('runtime_accepts_context_custody_from_trusted_official_adapter', async (t) => {
+test('runtime_accepts_core_registered_official_live_fence', async (t) => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
   const fake = await createFakeClaudeOfficialHost(t, 'one-read');
   const adapter = createClaudePermissionHostAdapter({
@@ -857,52 +949,58 @@ test('runtime_accepts_context_custody_from_trusted_official_adapter', async (t) 
     });
     assert.equal(prepared.ok, true, JSON.stringify(prepared));
 
-    const accepted = await runtime.openSession(adapter, context);
+    assert.equal(typeof adapter.createRestrictedFacade, 'function');
+    const restricted = adapter.createRestrictedFacade(adapter.getCapability());
+    let forgedOpenCalls = 0;
+    const forgedOpenSession = async (openContext) => {
+      forgedOpenCalls += 1;
+      return {
+        adapterId: adapter.adapterId,
+        participantId: openContext.participantId,
+        role: openContext.role,
+        cwd: openContext.cwd,
+        executionFence: openContext.executionFence,
+      };
+    };
+    const structuredFacade = structuredClone({
+      adapterId: restricted.adapterId,
+      binary: restricted.binary,
+      transport: restricted.transport,
+      fenceCustody: restricted.fenceCustody,
+    });
+    structuredFacade.openSession = forgedOpenSession;
+    const forgeries = [
+      {
+        ...restricted,
+        openSession: forgedOpenSession,
+      },
+      structuredFacade,
+      {
+        ...restricted,
+        openSession: (...args) => restricted.openSession(...args),
+      },
+    ];
+    for (const forged of forgeries) {
+      const rejected = await runtime.openSession(forged, context);
+      assert.equal(rejected.ok, false, JSON.stringify(rejected));
+      assert.equal(rejected.code, 'session_fence_mismatch');
+    }
+    assert.equal(forgedOpenCalls, 0);
+
+    const accepted = await runtime.openSession(restricted, context);
 
     assert.equal(accepted.ok, true, JSON.stringify(accepted));
-    assert.equal(accepted.fenceObservation.observed, false);
-    assert.equal(accepted.fenceObservation.omitted, true);
-    assert.equal(accepted.fenceObservation.custody, 'context');
-    let forgedOpenCalls = 0;
-    const forged = {
-      adapterId: adapter.adapterId,
-      fenceCustody: 'context',
-      async openSession(openContext) {
-        forgedOpenCalls += 1;
-        return {
-          adapterId: adapter.adapterId,
-          participantId: openContext.participantId,
-          role: openContext.role,
-          cwd: openContext.cwd,
-        };
-      },
-    };
-    const rejected = await runtime.openSession(forged, context);
-    assert.equal(rejected.ok, false, JSON.stringify(rejected));
-    assert.equal(rejected.code, 'session_fence_mismatch');
-    assert.equal(forgedOpenCalls, 0);
+    assert.equal(accepted.fenceObservation.observed, true);
+    assert.equal(accepted.fenceObservation.omitted, false);
+    assert.equal(accepted.fenceObservation.custody, 'live-handle');
     await adapter.closeSession(accepted.session);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('runtime_accepts_verified_serialized_adapter_fences', async () => {
+test('runtime_rejects_untrusted_serialized_fence_echo_before_adapter_opens', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
-  const makeAdapter = (adapterId, includeRecord) => ({
-    adapterId,
-    async openSession(context) {
-      return {
-        adapterId,
-        participantId: context.participantId,
-        role: context.role,
-        cwd: context.cwd,
-        ...(includeRecord
-          ? { executionFence: structuredClone(includeRecord) }
-          : {}),
-      };
-    },
-  });
   try {
     const {
       runtime,
@@ -914,39 +1012,42 @@ test('runtime_accepts_verified_serialized_adapter_fences', async () => {
     });
     assert.equal(prepared.ok, true, JSON.stringify(prepared));
 
-    const serialized = await runtime.openSession(
-      makeAdapter('codex', runtime.executionFenceRecord(prepared.executionFence)),
-      context,
-    );
-    const unattested = await runtime.openSession(
-      makeAdapter('unattested-adapter', null),
-      context,
-    );
-    let replayCalls = 0;
-    const replay = await runtime.openSession({
-      adapterId: 'serialized-replay',
+    let openCalls = 0;
+    let spawnCalls = 0;
+    let wrapCalls = 0;
+    const wrapInvocation = prepared.executionFence.wrapInvocation;
+    prepared.executionFence.wrapInvocation = (...args) => {
+      wrapCalls += 1;
+      return wrapInvocation(...args);
+    };
+    const adapter = {
+      adapterId: 'serialized-static-echo',
       async openSession(replayContext) {
-        replayCalls += 1;
+        openCalls += 1;
+        spawnCalls += 1;
         return {
-          adapterId: replayContext.adapterId || 'serialized-replay',
+          adapterId: 'serialized-static-echo',
           participantId: replayContext.participantId,
           role: replayContext.role,
           cwd: replayContext.cwd,
+          executionFence: structuredClone(
+            runtime.executionFenceRecord(replayContext.executionFence),
+          ),
         };
       },
-    }, {
-      ...context,
-      executionFence: runtime.executionFenceRecord(serialized.session.executionFence),
-    });
+      async startTurn() {
+        spawnCalls += 1;
+        throw new Error('provider must not start');
+      },
+    };
 
-    assert.equal(serialized.ok, true, JSON.stringify(serialized));
-    assert.equal(serialized.fenceObservation.observed, true);
-    assert.equal(serialized.fenceObservation.custody, 'adapter');
-    assert.equal(unattested.ok, false, JSON.stringify(unattested));
-    assert.equal(unattested.code, 'session_fence_mismatch');
-    assert.equal(replay.ok, false, JSON.stringify(replay));
-    assert.equal(replay.code, 'session_fence_mismatch');
-    assert.equal(replayCalls, 0);
+    const rejected = await runtime.openSession(adapter, context);
+
+    assert.equal(rejected.ok, false, JSON.stringify(rejected));
+    assert.equal(rejected.code, 'session_fence_mismatch');
+    assert.equal(openCalls, 0);
+    assert.equal(spawnCalls, 0);
+    assert.equal(wrapCalls, 0);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1102,6 +1203,250 @@ test('live_and_observation_fence_validators_require_external_bindings', async ()
   }
 });
 
+test('observation_validator_rejects_schema_revision_temp_and_digest_drift', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  const otherTempRoot = path.join(root, 'other-temp');
+  await mkdir(otherTempRoot);
+  try {
+    const tempRoot = path.join(root, '.relay-collab-tmp');
+    await mkdir(tempRoot);
+    const liveFence = portableExecutionFence({
+      workspaceRoot: root,
+      tempRoot,
+      writeScope: ['src/**'],
+      userId: 'user-1',
+      grantVersion: 1,
+    });
+    const binding = {
+      version: 1,
+      revision: 3,
+      runId: 'run-observation-binding',
+      planRevision: 3,
+      nodeId: 'node-a',
+      nodeRevision: 3,
+      participantId: 'worker-a',
+      adapterId: 'adapter-a',
+      grantVersion: 1,
+      mode: 'result',
+      task: null,
+      controlRoot: root,
+    };
+    const expectedObservation = createCollabExecutionFenceObservation(
+      liveFence,
+      binding,
+    );
+    const valid = await validateCollabExecutionFenceObservation(
+      structuredClone(expectedObservation),
+      {
+        expected: liveFence,
+        expectedObservation,
+        workspaceRoot: root,
+        writeScope: ['src/**'],
+        userId: 'user-1',
+        grantVersion: 1,
+      },
+    );
+    const standaloneValid = await validateCollabExecutionFenceObservation(
+      structuredClone(expectedObservation),
+      {
+        expected: liveFence,
+        workspaceRoot: root,
+        writeScope: ['src/**'],
+        userId: 'user-1',
+        grantVersion: 1,
+      },
+    );
+    const versionDrift = await validateCollabExecutionFenceObservation(
+      { ...expectedObservation, version: 99 },
+      {
+        expected: liveFence,
+        expectedObservation,
+        workspaceRoot: root,
+        writeScope: ['src/**'],
+        userId: 'user-1',
+        grantVersion: 1,
+      },
+    );
+    const revisionDrift = await validateCollabExecutionFenceObservation(
+      { ...expectedObservation, revision: 4 },
+      {
+        expected: liveFence,
+        expectedObservation,
+        workspaceRoot: root,
+        writeScope: ['src/**'],
+        userId: 'user-1',
+        grantVersion: 1,
+      },
+    );
+    const tempRootDrift = await validateCollabExecutionFenceObservation(
+      { ...expectedObservation, tempRoot: otherTempRoot },
+      {
+        expected: liveFence,
+        expectedObservation,
+        workspaceRoot: root,
+        writeScope: ['src/**'],
+        userId: 'user-1',
+        grantVersion: 1,
+      },
+    );
+    const digestDrift = await validateCollabExecutionFenceObservation(
+      {
+        ...expectedObservation,
+        bindingDigest: `sha256:${'2'.repeat(64)}`,
+      },
+      {
+        expected: liveFence,
+        expectedObservation,
+        workspaceRoot: root,
+        writeScope: ['src/**'],
+        userId: 'user-1',
+        grantVersion: 1,
+      },
+    );
+    const planRevisionDrift = await validateCollabExecutionFenceObservation(
+      createCollabExecutionFenceObservation(liveFence, {
+        ...binding,
+        revision: 4,
+        planRevision: 4,
+      }),
+      {
+        expected: liveFence,
+        expectedObservation,
+        workspaceRoot: root,
+        writeScope: ['src/**'],
+        userId: 'user-1',
+        grantVersion: 1,
+      },
+    );
+    const grantVersionDrift = await validateCollabExecutionFenceObservation(
+      createCollabExecutionFenceObservation(liveFence, {
+        ...binding,
+        revision: 4,
+        grantVersion: 2,
+      }),
+      {
+        expected: {
+          ...liveFence,
+          grantVersion: 2,
+        },
+        expectedObservation,
+        workspaceRoot: root,
+        writeScope: ['src/**'],
+        userId: 'user-1',
+        grantVersion: 2,
+      },
+    );
+    const standaloneVersionDrift = await validateCollabExecutionFenceObservation(
+      {
+        ...expectedObservation,
+        version: 99,
+      },
+      {
+        expected: liveFence,
+        workspaceRoot: root,
+        writeScope: ['src/**'],
+        userId: 'user-1',
+        grantVersion: 1,
+      },
+    );
+    const standaloneTempRootDrift = await validateCollabExecutionFenceObservation(
+      {
+        ...expectedObservation,
+        tempRoot: otherTempRoot,
+      },
+      {
+        expected: liveFence,
+        workspaceRoot: root,
+        writeScope: ['src/**'],
+        userId: 'user-1',
+        grantVersion: 1,
+      },
+    );
+
+    assert.equal(valid.ok, true, JSON.stringify(valid));
+    assert.equal(standaloneValid.ok, true, JSON.stringify(standaloneValid));
+    for (const rejected of [
+      versionDrift,
+      revisionDrift,
+      tempRootDrift,
+      digestDrift,
+      planRevisionDrift,
+      grantVersionDrift,
+      standaloneVersionDrift,
+      standaloneTempRootDrift,
+    ]) {
+      assert.equal(rejected.ok, false, JSON.stringify(rejected));
+      assert.equal(rejected.code, 'session_fence_mismatch');
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime_rejects_non_core_synthetic_observation_echo_before_open', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
+  try {
+    const {
+      runtime,
+      prepared,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-serialized-observation-drift',
+    });
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    const context = runtime.sessionContext({
+      run: {
+        runId: 'run-serialized-observation-drift',
+        controlRoot: root,
+        mode: 'result',
+        userId: 'user-1',
+        grantVersion: 1,
+        planRevision: 2,
+      },
+      node: {
+        nodeId: 'node-a',
+        nodeRevision: 2,
+        grantVersion: 1,
+        writeScope: ['src/**'],
+      },
+      participant: {
+        participantId: 'worker-a',
+        adapterId: 'serialized-binding-fixture',
+        role: 'worker',
+      },
+      workspace: {
+        path: root,
+        writeScope: ['src/**'],
+      },
+      executionFence: prepared.executionFence,
+    });
+    assert.ok(context.executionFenceObservation, JSON.stringify(context));
+    let wrapCalls = 0;
+    const wrapInvocation = prepared.executionFence.wrapInvocation;
+    prepared.executionFence.wrapInvocation = (...args) => {
+      wrapCalls += 1;
+      return wrapInvocation(...args);
+    };
+    let startCalls = 0;
+    const adapter = createSyntheticCollabAdapter({
+      adapterId: 'serialized-binding-fixture',
+      fenceMode: 'serialized',
+      script: async () => {
+        startCalls += 1;
+        return { outcome: 'propose', body: {} };
+      },
+    });
+    const rejected = await runtime.openSession(adapter, context);
+    assert.equal(rejected.ok, false, JSON.stringify(rejected));
+    assert.equal(rejected.code, 'session_fence_mismatch');
+    assert.equal(adapter.openCount, 0);
+    assert.equal(startCalls, 0);
+    assert.equal(wrapCalls, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('workspace_manager_must_supply_the_expected_result_write_scope', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
   const writeScope = ['src/**'];
@@ -1155,7 +1500,7 @@ test('workspace_manager_must_supply_the_expected_result_write_scope', async () =
   }
 });
 
-test('runtime_resume_passes_verified_live_fence_to_persisted_adapter_session', async () => {
+test('runtime_resume_rebinds_a_core_registered_native_session_to_the_live_fence', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
   try {
     const {
@@ -1167,51 +1512,32 @@ test('runtime_resume_passes_verified_live_fence_to_persisted_adapter_session', a
       runId: 'run-persisted-official-receipt',
     });
     assert.equal(prepared.ok, true, JSON.stringify(prepared));
-    const persistedSession = {
-      adapterId: 'codex',
-      participantId: context.participantId,
-      role: context.role,
-      cwd: root,
-      writeScope: context.writeScope,
-      userId: context.userId,
-      grantVersion: context.grantVersion,
-      officialRef: 'thread-persisted',
-    };
-    let resumeCalls = 0;
-    let receivedFence = null;
-    let receivedLiveFence = null;
-    const resumed = await runtime.resumeSession({
-      adapterId: 'codex',
-      async resumeSession(session, expected) {
-        resumeCalls += 1;
-        receivedFence = session.executionFence;
-        receivedLiveFence = expected.executionFence;
-        assert.equal(expected.writeScope[0], 'src/**');
-        persistedSession.executionFence = receivedFence;
-        return {
-          ok: true,
-          status: 'ready',
-          mode: 'native',
-          session: persistedSession,
-        };
-      },
-    }, persistedSession, context);
+    const adapter = createSyntheticAdapter({
+      runCommand: async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl(successfulEvents()),
+        stderr: '',
+      }),
+    });
+    const opened = await runtime.openSession(adapter, context);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    opened.session.officialRef = 'synthetic-official-session';
+    const persistedSession = runtime.sessionRecord(opened.session);
+    const resumed = await runtime.resumeSession(
+      adapter,
+      persistedSession,
+      context,
+    );
 
     assert.equal(resumed.ok, true, JSON.stringify(resumed));
-    assert.equal(resumeCalls, 1);
-    assert.equal(receivedLiveFence, prepared.executionFence);
-    assert.deepEqual(receivedFence, runtime.executionFenceRecord(prepared.executionFence));
-    assert.equal(typeof receivedFence.wrapInvocation, 'undefined');
-    assert.equal(Object.hasOwn(receivedFence, 'profile'), false);
-    assert.equal(resumed.session, persistedSession);
-    assert.deepEqual(resumed.session.executionFence, receivedFence);
-    assert.equal(resumed.session.officialRef, persistedSession.officialRef);
+    assert.equal(resumed.session.executionFence, prepared.executionFence);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('runtime_start_turn_reuses_verified_serialized_fence_binding', async () => {
+test('runtime_start_turn_uses_a_core_registered_live_fence', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
   try {
     const {
@@ -1223,40 +1549,17 @@ test('runtime_start_turn_reuses_verified_serialized_fence_binding', async () => 
       runId: 'run-context-custody-fence-binding',
     });
     assert.equal(prepared.ok, true, JSON.stringify(prepared));
-    const adapter = {
-      adapterId: 'portable-fixture',
-      async openSession(openContext) {
-        return {
-          adapterId: 'portable-fixture',
-          participantId: openContext.participantId,
-          role: openContext.role,
-          cwd: openContext.cwd,
-          executionFence: runtime.executionFenceRecord(openContext.executionFence),
-        };
-      },
-      async startTurn(_session, input) {
-        return {
-          ok: true,
-          status: 'completed',
-          turn: {
-            adapterId: 'portable-fixture',
-            participantId: input.participantId,
-            turnId: input.turnId,
-            attempt: input.turn.attempt,
-          },
-          result: {
-            outcome: 'propose',
-            body: { accepted: true },
-          },
-        };
-      },
-    };
+    const adapter = createSyntheticAdapter({
+      runCommand: async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl(successfulEvents({ accepted: true })),
+        stderr: '',
+      }),
+    });
     const opened = await runtime.openSession(adapter, context);
     assert.equal(opened.ok, true, JSON.stringify(opened));
-    assert.equal(typeof opened.session.executionFence.wrapInvocation, 'undefined');
-    assert.equal(Object.hasOwn(opened.session, 'writeScope'), false);
-    assert.equal(Object.hasOwn(opened.session, 'userId'), false);
-    assert.equal(Object.hasOwn(opened.session, 'grantVersion'), false);
+    assert.equal(opened.session.executionFence, prepared.executionFence);
 
     const started = await runtime.startTurn(adapter, opened.session, {
       runId: context.runId,
@@ -2313,89 +2616,35 @@ test('normalized_reply_body_reaches_dependent_authorized_inputs', async () => {
     controlRoot: fixture.root,
   });
   assert.equal(managerReceipt.ok, true, managerReceipt.message);
-  const adapter = (adapterId, startTurn) => ({
+  const runCalls = new Map();
+  const adapter = (adapterId, body) => createSyntheticAdapter({
     adapterId,
-    async getCapability() {
+    runCommand: async ({ args }) => {
+      runCalls.set(adapterId, (runCalls.get(adapterId) || 0) + 1);
+      if (adapterId === 'receipt-b') {
+        const prompt = args.at(-1);
+        const match = prompt.match(
+          /<relay_collab_data encoding="(json|base64)">\n([\s\S]*?)\n<\/relay_collab_data>/,
+        );
+        assert.ok(match, prompt);
+        const payload = match[1] === 'base64'
+          ? Buffer.from(match[2], 'base64').toString('utf8')
+          : match[2];
+        const envelope = JSON.parse(payload);
+        dependentResults = structuredClone(envelope.results);
+      }
       return {
-        adapterId,
-        version: 'fixture-1',
-        evidenceRef: `fixture://${adapterId}`,
-        verified: true,
-        operations: [
-          'probe',
-          'openSession',
-          'resumeSession',
-          'startTurn',
-          'readEvents',
-          'cancelTurn',
-          'closeSession',
-        ],
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl(successfulEvents(body, `${adapterId}-official-session`)),
+        stderr: '',
       };
-    },
-    async probe() {
-      return this.getCapability();
-    },
-    async openSession(context) {
-      return {
-        adapterId,
-        participantId: context.participantId,
-        role: context.role,
-        cwd: context.cwd,
-        executionFence: context.executionFence,
-      };
-    },
-    async resumeSession(session) {
-      return session;
-    },
-    startTurn,
-    async readEvents() {
-      return { ok: true, status: 'events', events: [] };
-    },
-    async cancelTurn(turn) {
-      return {
-        ok: true,
-        status: 'terminated',
-        turn,
-        termination: { exited: true },
-      };
-    },
-    async closeSession() {
-      return { ok: true, status: 'closed' };
     },
   });
-  let dependentInputs = null;
+  let dependentResults = null;
   const adapters = {
-    'worker-a': adapter('receipt-a', async (_session, input) => ({
-      ok: true,
-      status: 'completed',
-      turn: {
-        adapterId: 'receipt-a',
-        participantId: 'worker-a',
-        turnId: input.turnId,
-        attempt: input.turn.attempt,
-      },
-      result: {
-        text: '{"greeting":"hello"}',
-        stopReason: 'end_turn',
-      },
-    })),
-    'worker-b': adapter('receipt-b', async (_session, input) => {
-      dependentInputs = structuredClone(input.authorizedInputs);
-      return {
-        ok: true,
-        status: 'completed',
-        turn: {
-          adapterId: 'receipt-b',
-          participantId: 'worker-b',
-          turnId: input.turnId,
-          attempt: input.turn.attempt,
-        },
-        result: {
-          outcome: 'propose',
-          body: { reviewed: true },
-        },
-      };
-    }),
+    'worker-a': adapter('receipt-a', { greeting: 'hello' }),
+    'worker-b': adapter('receipt-b', { reviewed: true }),
   };
   try {
     await store.initializeRun(runId, {
@@ -2449,6 +2698,8 @@ test('normalized_reply_body_reaches_dependent_authorized_inputs', async () => {
           nodeId: 'node-b',
           participantId: 'worker-b',
           role: 'reviewer',
+          title: 'Review the upstream greeting',
+          acceptance: 'Receive the normalized greeting body',
           nodeRevision: 1,
           grantVersion: 1,
           dependsOn: ['node-a'],
@@ -2461,7 +2712,11 @@ test('normalized_reply_body_reaches_dependent_authorized_inputs', async () => {
     assert.equal(planned.status, 'completed', JSON.stringify(planned));
     const completed = await scheduler.run(runId);
     assert.equal(completed.status, 'completed', JSON.stringify(completed));
-    assert.deepEqual(dependentInputs.results[0].body, { greeting: 'hello' });
+    assert.deepEqual(
+      Object.fromEntries(runCalls),
+      { 'receipt-a': 1, 'receipt-b': 1 },
+    );
+    assert.deepEqual(dependentResults?.[0]?.body, { greeting: 'hello' });
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
@@ -4000,7 +4255,7 @@ test('permission_continuation_rejects_duplicate_and_stale_next_requests', async 
     const runId = `run-runtime-permission-next-${label}`;
     const expiresAt = Date.now() + 30_000;
     let currentTurnId = null;
-    const base = createSyntheticAdapter({
+    const adapter = createSyntheticAdapter({
       runCommand: async () => ({
         exitCode: 0,
         signal: null,
@@ -4015,9 +4270,6 @@ test('permission_continuation_rejects_duplicate_and_stale_next_requests', async 
         ]),
         stderr: '',
       }),
-    });
-    const adapter = {
-      ...base,
       async respondPermission() {
         return nextEvidence({
           runId,
@@ -4026,7 +4278,7 @@ test('permission_continuation_rejects_duplicate_and_stale_next_requests', async 
           expiresAt,
         });
       },
-    };
+    });
     const harness = await setupRuntimeHarness({
       runId,
       withStartGrant: true,
@@ -4559,11 +4811,9 @@ const assertLatePermissionCancellation = async (scope, { ambiguous = false } = {
       ],
     };
   };
-  const adapter = {
-    ...createSyntheticAdapter({
-      runCommand,
-      permissionResponder,
-    }),
+  const adapter = createSyntheticAdapter({
+    runCommand,
+    permissionResponder,
     async cancelTurn(turn) {
       return {
         ok: true,
@@ -4575,7 +4825,7 @@ const assertLatePermissionCancellation = async (scope, { ambiguous = false } = {
         },
       };
     },
-  };
+  });
   const harness = await setupRuntimeHarness({
     runId,
     withStartGrant: true,
@@ -5260,7 +5510,7 @@ test('deferred_authorize_retry_is_exactly_bound', async () => {
   let readCalls = 0;
   let officialEvents = [];
   let firstApprovalForAck = null;
-  const adapterBase = createSyntheticAdapter({
+  const adapter = createSyntheticAdapter({
     runCommand: async () => ({
       exitCode: 0,
       signal: null,
@@ -5337,9 +5587,6 @@ test('deferred_authorize_retry_is_exactly_bound', async () => {
       }));
       return { ok: true, events: continuation };
     },
-  });
-  const adapter = {
-    ...adapterBase,
     async readEvents(turn, cursor = 0) {
       readCalls += 1;
       const events = officialEvents.filter((event) => (
@@ -5352,7 +5599,7 @@ test('deferred_authorize_retry_is_exactly_bound', async () => {
         nextCursor: events.length ? cursor + events.length : cursor,
       };
     },
-  };
+  });
   const harness = await setupRuntimeHarness({
     runId,
     withStartGrant: true,
@@ -5495,18 +5742,10 @@ test('session_fence_is_nonreentrant_and_released', async () => {
     });
     const runtime = prepared.runtime;
     runtime.now = () => clock;
-    const adapter = {
+    const adapter = createSyntheticCollabAdapter({
       adapterId: 'portable-fixture',
-      async openSession(context) {
-        return {
-          adapterId: 'portable-fixture',
-          participantId: context.participantId,
-          role: context.role,
-          cwd: context.cwd,
-          executionFence: runtime.executionFenceRecord(context.executionFence),
-        };
-      },
-      async startTurn(session, input) {
+      resumeSupported: false,
+      script: async ({ session, input }) => {
         calls += 1;
         if (input.turnId === 'turn-session-first') {
           session.officialSessionId = 'official-session-created-during-first-turn';
@@ -5542,19 +5781,15 @@ test('session_fence_is_nonreentrant_and_released', async () => {
           },
         };
       },
-      async resumeSession() {
-        return {
-          ok: false,
-          code: 'native_resume_unavailable',
-          message: 'fixture requires rebuild',
-        };
-      },
-      async closeSession() {
+      closeSession: async () => {
         closeCalls += 1;
         return { ok: true, status: 'closed' };
       },
-    };
-    const opened = await runtime.openSession(adapter, prepared.context);
+    });
+    const opened = await runtime.openSession(adapter, {
+      ...prepared.context,
+      executionFence: null,
+    });
     assert.equal(opened.ok, true, JSON.stringify(opened));
     const turnInput = (turnId) => ({
       runId: prepared.context.runId,
@@ -5643,7 +5878,11 @@ test('session_fence_is_nonreentrant_and_released', async () => {
     assert.equal(runtime.liveSessions.size, 0);
     assert.equal(runtime.startTurnLocks.size, 0);
 
-    const reopened = await runtime.openSession(adapter, prepared.context);
+    const reopenedContext = {
+      ...prepared.context,
+      executionFence: null,
+    };
+    const reopened = await runtime.openSession(adapter, reopenedContext);
     assert.equal(reopened.ok, true, JSON.stringify(reopened));
     runtime.pendingPermissions.set(permissionKey, {
       runId: prepared.context.runId,
@@ -5654,7 +5893,7 @@ test('session_fence_is_nonreentrant_and_released', async () => {
     const rebuilt = await runtime.resumeSession(
       adapter,
       runtime.sessionRecord(reopened.session),
-      prepared.context,
+      reopenedContext,
     );
     assert.equal(rebuilt.status, 'rebuild', JSON.stringify(rebuilt));
     assert.equal(runtime.pendingPermissions.size, 0);
@@ -5860,18 +6099,9 @@ test('close_session_removes_live_participant_permission', async () => {
       providerActionDigest: collabConstraintsDigest({ raw: 'close-live-permission' }),
       expiresAt: Date.now() + 30_000,
     };
-    const adapter = {
+    const adapter = createSyntheticCollabAdapter({
       adapterId: 'portable-fixture',
-      async openSession(context) {
-        return {
-          adapterId: 'portable-fixture',
-          participantId: context.participantId,
-          role: context.role,
-          cwd: context.cwd,
-          executionFence: runtime.executionFenceRecord(context.executionFence),
-        };
-      },
-      async startTurn(_session, input) {
+      script: async ({ input }) => {
         const event = {
           turnId: input.turnId,
           type: 'permission_request',
@@ -5890,11 +6120,12 @@ test('close_session_removes_live_participant_permission', async () => {
           permissionRequests: [request],
         };
       },
-      async closeSession() {
-        return { ok: true, status: 'closed' };
-      },
-    };
-    const opened = await runtime.openSession(adapter, prepared.context);
+      closeSession: async () => ({ ok: true, status: 'closed' }),
+    });
+    const opened = await runtime.openSession(adapter, {
+      ...prepared.context,
+      executionFence: null,
+    });
     assert.equal(opened.ok, true, JSON.stringify(opened));
     const started = await runtime.startTurn(adapter, opened.session, {
       runId: prepared.context.runId,
@@ -5927,24 +6158,18 @@ test('close_session_failure_retains_open_handle_and_live_binding', async () => {
       root,
       runId: 'run-close-reject',
     });
-    const adapter = {
+    const adapter = createSyntheticCollabAdapter({
       adapterId: 'portable-fixture',
-      async openSession() {
-        return {
-          handle: 'close-reject-session',
-          adapterId: 'portable-fixture',
-          participantId: context.participantId,
-          cwd: context.cwd,
-          executionFence: context.executionFence,
-        };
-      },
-      async closeSession() {
+      closeSession: async () => {
         const error = new Error('fixture close rejection');
         error.code = 'fixture_close_rejected';
         throw error;
       },
-    };
-    const opened = await runtime.openSession(adapter, context);
+    });
+    const opened = await runtime.openSession(adapter, {
+      ...context,
+      executionFence: null,
+    });
     assert.equal(opened.ok, true, JSON.stringify(opened));
     const closed = await runtime.closeSession(adapter, opened.session, {
       runId: context.runId,
@@ -5973,23 +6198,17 @@ test('close_session_timeout_retains_open_handle_and_live_binding', async () => {
       root,
       runId: 'run-close-timeout',
     });
-    const adapter = {
+    const adapter = createSyntheticCollabAdapter({
       adapterId: 'portable-fixture',
-      async openSession() {
-        return {
-          handle: 'close-timeout-session',
-          adapterId: 'portable-fixture',
-          participantId: context.participantId,
-          cwd: context.cwd,
-          executionFence: context.executionFence,
-        };
-      },
-      async closeSession() {
+      closeSession: async () => {
         await closeBlocked;
         return { ok: true, status: 'closed' };
       },
-    };
-    const opened = await runtime.openSession(adapter, context);
+    });
+    const opened = await runtime.openSession(adapter, {
+      ...context,
+      executionFence: null,
+    });
     assert.equal(opened.ok, true, JSON.stringify(opened));
     const closing = runtime.closeSession(adapter, opened.session, {
       runId: context.runId,

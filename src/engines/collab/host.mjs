@@ -27,7 +27,9 @@ import {
   createKimiAcpAdapter,
 } from './adapters/kimi-acp.mjs';
 import { minimalAdapterEnvironment } from './adapters/registry.mjs';
-import { transferTrustedCollabAdapter } from './adapter-authority.mjs';
+import {
+  restrictCapabilityOperations,
+} from './adapter-facade.mjs';
 import { TASK_LINE_RE } from '../verify.mjs';
 import { scanSecrets } from '../../util.mjs';
 
@@ -368,69 +370,6 @@ const assertMeasuredCapabilityMatches = (measured, expected, label) => {
       );
     }
   }
-};
-
-const restrictCapabilityOperations = (capability, allowedOperations) => {
-  if (!isPlainObject(capability) || !Array.isArray(capability.operations)) {
-    return capability;
-  }
-  const allowed = new Set(allowedOperations);
-  return {
-    ...capability,
-    operations: [...new Set(capability.operations)].filter(
-      (operation) => allowed.has(operation),
-    ),
-  };
-};
-
-const restrictProbeReceipt = (receipt, allowedOperations) => {
-  if (!isPlainObject(receipt)) return receipt;
-  const restricted = Array.isArray(receipt.operations)
-    ? restrictCapabilityOperations(receipt, allowedOperations)
-    : { ...receipt };
-  if (isPlainObject(receipt.capability)) {
-    restricted.capability = restrictCapabilityOperations(
-      receipt.capability,
-      allowedOperations,
-    );
-  }
-  if (isPlainObject(receipt.result?.capability)) {
-    restricted.result = {
-      ...receipt.result,
-      capability: restrictCapabilityOperations(
-        receipt.result.capability,
-        allowedOperations,
-      ),
-    };
-  }
-  return restricted;
-};
-
-const restrictInstalledAdapter = (adapter, capability) => {
-  // Expose the agreed ABI only. Forwarding arbitrary methods (even valueOf)
-  // can hand callers the unrestricted adapter.
-  const allowed = [...capability.operations];
-  const facade = {
-    adapterId: adapter.adapterId,
-    binary: adapter.binary,
-    transport: adapter.transport,
-    fenceCustody: adapter.fenceCustody,
-  };
-  if (typeof adapter.getCapability === 'function') {
-    facade.getCapability = () => {
-      const current = adapter.getCapability();
-      const restrict = (value) => restrictCapabilityOperations(value, allowed);
-      return typeof current?.then === 'function' ? current.then(restrict) : restrict(current);
-    };
-  }
-  for (const operation of allowed) {
-    if (typeof adapter[operation] !== 'function') continue;
-    const invoke = adapter[operation].bind(adapter);
-    facade[operation] = operation === 'probe'
-      ? async (...args) => restrictProbeReceipt(await invoke(...args), allowed)
-      : invoke;
-  }
-  return transferTrustedCollabAdapter(adapter, Object.freeze(facade));
 };
 
 const normalizeStartScope = (value, index, label) => {
@@ -1056,6 +995,12 @@ export const loadConfiguredCoordinatorOptions = async ({
       }
       factoryInstall = true;
     }
+    if (install && !factoryInstall) {
+      hostFailure(
+        'adapter_capability_unavailable',
+        `${binding.participantId}: installed adapters must be created by the configured core factory`,
+      );
+    }
     if (!adapter) {
       hostFailure(
         'adapter_install_required',
@@ -1121,8 +1066,17 @@ export const loadConfiguredCoordinatorOptions = async ({
       normalized.capability,
       install?.expectedCapability?.operations || normalized.capability.operations,
     );
+    if (
+      install
+      && typeof adapter.createRestrictedFacade !== 'function'
+    ) {
+      hostFailure(
+        'adapter_capability_unavailable',
+        `${binding.participantId}: core adapter factory did not provide a restricted facade`,
+      );
+    }
     installedAdapters[binding.participantId] = install
-      ? restrictInstalledAdapter(adapter, controllerCapability)
+      ? adapter.createRestrictedFacade(controllerCapability)
       : adapter;
     capabilityByParticipant.set(binding.participantId, {
       [binding.adapterId]: controllerCapability,

@@ -8,6 +8,7 @@ import {
   collabConstraintsDigest,
   normalizeAdapterCapability,
 } from '../contract.mjs';
+import { createAdapterCapabilityFacade } from '../adapter-facade.mjs';
 import { validateCollabExecutionFenceHandle } from '../execution-fence.mjs';
 import {
   completeProcessTree,
@@ -32,6 +33,7 @@ const ENV_KEYS = Object.freeze([
   'KIMI_CONFIG_HOME',
   'KIMI_HOME',
 ]);
+const REGISTERED_CLI_ADAPTERS = new WeakMap();
 
 const safeMessage = (error) => error?.message || String(error);
 
@@ -1334,6 +1336,9 @@ export const createCliAdapter = (spec) => {
           return failure('invalid_request', 'configuration_mismatch', 'cwd does not match the managed session');
         }
       }
+      if (expected.executionFence) {
+        session.executionFence = expected.executionFence;
+      }
       const bindingError = sessionBindingError(session);
       if (bindingError) {
         invalidateOfficialSession(session);
@@ -1806,6 +1811,9 @@ export const createCliAdapter = (spec) => {
     },
 
     async readEvents(turn, cursor = 0) {
+      if (typeof spec.readEvents === 'function') {
+        return spec.readEvents(turn, cursor);
+      }
       if (!turn || !Array.isArray(turn.events)) {
         return failure('invalid_request', 'invalid_request', 'turn is missing its event log');
       }
@@ -1818,6 +1826,9 @@ export const createCliAdapter = (spec) => {
     },
 
     async respondPermission(request, decision = {}) {
+      if (typeof spec.respondPermission === 'function') {
+        return spec.respondPermission(request, decision);
+      }
       if (!request || request.type !== 'permission_request') {
         return failure('invalid_request', 'invalid_request', 'official permission request is required');
       }
@@ -2041,6 +2052,9 @@ export const createCliAdapter = (spec) => {
     },
 
     async cancelTurn(turn) {
+      if (typeof spec.cancelTurn === 'function') {
+        return spec.cancelTurn(turn);
+      }
       if (!turn || turn.adapterId !== adapterId) {
         return failure('invalid_request', 'invalid_request', 'turn belongs to another adapter');
       }
@@ -2074,6 +2088,9 @@ export const createCliAdapter = (spec) => {
     },
 
     async closeSession(session) {
+      if (typeof spec.closeSession === 'function') {
+        return spec.closeSession(session);
+      }
       if (!session || session.adapterId !== adapterId) {
         return failure('invalid_request', 'invalid_request', 'session belongs to another adapter');
       }
@@ -2108,8 +2125,24 @@ export const createCliAdapter = (spec) => {
     },
   };
 
-  return Object.freeze(adapter);
+  const authority = Object.freeze({
+    kind: 'core-cli',
+    adapterId: adapter.adapterId,
+  });
+  adapter.createRestrictedFacade = (capability) => {
+    const facade = createAdapterCapabilityFacade(adapter, capability);
+    REGISTERED_CLI_ADAPTERS.set(facade, authority);
+    return facade;
+  };
+  const frozen = Object.freeze(adapter);
+  REGISTERED_CLI_ADAPTERS.set(frozen, authority);
+  return frozen;
 };
+
+export const registeredCliAdapterAuthority = (adapter) =>
+  adapter && typeof adapter === 'object'
+    ? REGISTERED_CLI_ADAPTERS.get(adapter) || null
+    : null;
 
 export const createAdapterRegistry = (initialAdapters = []) => {
   const adapters = new Map();

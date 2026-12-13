@@ -2,7 +2,7 @@ import { createCliAdapter } from '../../../src/engines/collab/adapters/registry.
 
 export const createSyntheticAdapter = (options = {}) =>
   createCliAdapter({
-    adapterId: 'synthetic',
+    adapterId: options.adapterId || 'synthetic',
     binary: options.binary || '/fixture/synthetic-harness',
     version: 'fixture-1',
     evidenceRef: 'fixture://collab/synthetic-adapter',
@@ -13,6 +13,10 @@ export const createSyntheticAdapter = (options = {}) =>
     terminationGraceMs: options.terminationGraceMs,
     probeVerifier: options.probeVerifier,
     runCommand: options.runCommand,
+    respondPermission: options.respondPermission,
+    readEvents: options.readEvents,
+    cancelTurn: options.cancelTurn,
+    closeSession: options.closeSession,
     env: options.env,
     cwd: options.cwd,
     profile: options.profile || {
