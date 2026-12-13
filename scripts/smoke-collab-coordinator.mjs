@@ -887,6 +887,53 @@ test('failed_process_tree_registration_is_not_reported_as_exited', {
   }
 });
 
+test('process_exit_observed_before_tree_registration_remains_exited', async () => {
+  const root = await makeRoot('relay-process-tree-exit-before-registration-');
+  const ledgerDir = await mkdtemp(path.join(os.tmpdir(), 'relay-empty-ledger-'));
+  const environmentKeys = [
+    'RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR',
+    'RELAY_COLLAB_PROCESS_TREE_ROOT',
+    'RELAY_COLLAB_PROCESS_TREE_CONTROLLER_GENERATION',
+  ];
+  const previousEnvironment = new Map(
+    environmentKeys.map((key) => [key, process.env[key]]),
+  );
+  try {
+    process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR = ledgerDir;
+    process.env.RELAY_COLLAB_PROCESS_TREE_ROOT = await realpath(root);
+    process.env.RELAY_COLLAB_PROCESS_TREE_CONTROLLER_GENERATION =
+      'exit-before-registration-controller';
+
+    const result = await defaultCommandRunner({
+      binary: process.execPath,
+      args: ['-e', 'process.exit(0)'],
+      cwd: root,
+      env: process.env,
+      input: null,
+      signal: null,
+      registerTree: async () => Object.freeze({
+        record: null,
+        recordPath: null,
+      }),
+    });
+
+    assert.equal(result.termination.exited, true);
+    assert.equal(result.termination.effect, 'exited');
+    assert.equal(result.termination.processTreeState, 'dead');
+    assert.equal(
+      result.termination.processTreeReason,
+      'exit_observed_before_registration',
+    );
+  } finally {
+    for (const [key, value] of previousEnvironment) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(ledgerDir, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('process_tree_ownership_survives_controller_restart', {
   skip: process.platform === 'win32'
     ? 'native Windows process-tree evidence is gated separately'
@@ -2112,6 +2159,43 @@ test('local_process_start_identity_is_cached_across_locks', async () => {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('process_start_identity_retries_after_timed_out_probe_and_reuses_success', async () => {
+  const { processStartTokenFor } = await load(path.join(
+    ROOT,
+    'src',
+    'engines',
+    'collab',
+    'platform.mjs',
+  ));
+  const reads = [];
+  const successfulToken = 'relay-process-start-v1:win32:133900000000000000';
+  const readToken = async (pid) => {
+    reads.push(pid);
+    if (reads.length === 1) {
+      throw Object.assign(new Error('synthetic process identity probe timeout'), {
+        code: 'run_lock_identity_unavailable',
+        details: {
+          state: 'timeout',
+          timedOut: true,
+          exitCode: null,
+        },
+      });
+    }
+    return successfulToken;
+  };
+
+  await assert.rejects(
+    processStartTokenFor(process.pid, { readToken }),
+    { code: 'run_lock_identity_unavailable' },
+  );
+  const second = await processStartTokenFor(process.pid, { readToken });
+  const third = await processStartTokenFor(process.pid, { readToken });
+
+  assert.equal(second, successfulToken);
+  assert.equal(third, successfulToken);
+  assert.deepEqual(reads, [process.pid, process.pid]);
 });
 
 test('reused_stale_owner_pid_is_reclaimed_by_process_start_identity', async () => {

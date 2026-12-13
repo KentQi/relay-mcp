@@ -278,8 +278,21 @@ const processProbe = (pid, { processGroup = false } = {}) => {
   }
 };
 
-const runCapture = async (command, args, { timeoutMs = 5_000 } = {}) =>
+const runCapture = async (
+  command,
+  args,
+  {
+    timeoutMs = 5_000,
+    killGraceMs = 2_000,
+  } = {},
+) =>
   new Promise((resolve) => {
+    const timeout = Number.isFinite(timeoutMs)
+      ? Math.max(25, Math.min(timeoutMs, 60_000))
+      : 5_000;
+    const killGrace = Number.isFinite(killGraceMs)
+      ? Math.max(25, Math.min(killGraceMs, 10_000))
+      : 2_000;
     let child;
     try {
       child = spawn(command, args, {
@@ -292,52 +305,113 @@ const runCapture = async (command, args, { timeoutMs = 5_000 } = {}) =>
           LC_TIME: 'C',
           TZ: 'UTC',
         },
-        stdio: ['ignore', 'pipe', 'ignore'],
+        stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (error) {
-      resolve({ state: 'unknown', output: '', error });
+      resolve({
+        state: 'unknown',
+        output: '',
+        stderr: '',
+        timedOut: false,
+        killAccepted: null,
+        error,
+      });
       return;
     }
     let output = '';
+    let stderr = '';
     let settled = false;
-    const finish = (value) => {
+    let timedOut = false;
+    let killAccepted = null;
+    let timeoutTimer = null;
+    let killSettleTimer = null;
+    const finish = (state, details = {}) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      resolve(value);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (killSettleTimer) clearTimeout(killSettleTimer);
+      resolve({
+        state,
+        output,
+        stderr,
+        timedOut,
+        killAccepted,
+        ...details,
+      });
     };
-    const timer = setTimeout(() => {
-      child.kill();
-      finish({ state: 'unknown', output });
-    }, timeoutMs);
     child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => { output += chunk; });
-    child.once('error', (error) => finish({ state: 'unknown', output, error }));
-    child.once('close', (code) => finish({
-      state: code === 0 ? 'ok' : 'missing',
-      output,
-      exitCode: code,
-    }));
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.once('error', (error) => finish(
+      timedOut ? 'timeout' : 'unknown',
+      { error, killSettled: false },
+    ));
+    child.once('close', (code, signal) => finish(
+      timedOut ? 'timeout' : code === 0 ? 'ok' : 'missing',
+      {
+        exitCode: code,
+        signal,
+        killSettled: timedOut ? true : null,
+      },
+    ));
+    timeoutTimer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      try {
+        killAccepted = child.kill('SIGKILL');
+      } catch (error) {
+        finish('timeout', {
+          error,
+          exitCode: null,
+          signal: null,
+          killSettled: false,
+        });
+        return;
+      }
+      if (!killAccepted) {
+        finish('timeout', {
+          exitCode: child.exitCode ?? null,
+          signal: child.signalCode ?? null,
+          killSettled: child.exitCode !== null || child.signalCode !== null,
+        });
+        return;
+      }
+      killSettleTimer = setTimeout(() => finish('timeout', {
+        exitCode: child.exitCode ?? null,
+        signal: child.signalCode ?? null,
+        killSettled: child.exitCode !== null || child.signalCode !== null,
+      }), killGrace);
+    }, timeout);
   });
 
-const readLinuxProcessStartToken = async (pid) => {
-  try {
-    const [bootIdSource, statSource] = await Promise.all([
-      readFile('/proc/sys/kernel/random/boot_id', 'utf8'),
-      readFile(`/proc/${pid}/stat`, 'utf8'),
-    ]);
-    const bootId = bootIdSource.trim();
-    const closeParen = statSource.lastIndexOf(')');
-    if (!bootId || closeParen < 0) return undefined;
-    const fields = statSource.slice(closeParen + 1).trim().split(/\s+/);
-    const startTicks = fields[19];
-    if (!/^\d+$/.test(startTicks || '')) return undefined;
-    return `${PROCESS_START_TOKEN_PREFIX}linux:${bootId}:${startTicks}`;
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    return undefined;
-  }
+const boundedProbeOutput = (value) =>
+  String(value || '').replace(/\s+/g, ' ').trim().slice(0, 2_048);
+
+const windowsProbeFailure = (result) => {
+  const details = Object.freeze({
+    state: result.state,
+    timedOut: result.timedOut === true,
+    killAccepted: result.killAccepted ?? null,
+    killSettled: result.killSettled ?? null,
+    exitCode: result.exitCode ?? null,
+    signal: result.signal ?? null,
+    stdout: boundedProbeOutput(result.output),
+    stderr: boundedProbeOutput(result.stderr),
+  });
+  const error = new Error(
+    'Windows process start identity probe failed '
+      + `(state=${details.state}, exitCode=${details.exitCode}, `
+      + `timedOut=${details.timedOut}, stdout=${JSON.stringify(details.stdout)}, `
+      + `stderr=${JSON.stringify(details.stderr)})`,
+  );
+  error.code = 'run_lock_identity_unavailable';
+  error.details = details;
+  return error;
 };
+
+const WINDOWS_PROCESS_START_TIMEOUT_MS = 15_000;
+const WINDOWS_PROCESS_START_KILL_GRACE_MS = 2_000;
 
 const readWindowsProcessStartToken = async (pid) => {
   const root = process.env.SystemRoot;
@@ -357,13 +431,17 @@ const readWindowsProcessStartToken = async (pid) => {
     `try { $p = [System.Diagnostics.Process]::GetProcessById(${pid}); `
       + '[Console]::WriteLine($p.StartTime.ToUniversalTime().Ticks) } '
       + 'catch [System.ArgumentException] { exit 3 } catch { exit 2 }',
-  ]);
+  ], {
+    timeoutMs: WINDOWS_PROCESS_START_TIMEOUT_MS,
+    killGraceMs: WINDOWS_PROCESS_START_KILL_GRACE_MS,
+  });
   if (result.exitCode === 3) return null;
-  if (result.state !== 'ok') return undefined;
+  if (result.state !== 'ok') throw windowsProbeFailure(result);
   const ticks = result.output.trim();
-  return /^[1-9]\d{16,18}$/.test(ticks)
-    ? `${PROCESS_START_TOKEN_PREFIX}win32:${ticks}`
-    : undefined;
+  if (!/^[1-9]\d{16,18}$/.test(ticks)) {
+    throw windowsProbeFailure({ ...result, state: 'invalid_output' });
+  }
+  return `${PROCESS_START_TOKEN_PREFIX}win32:${ticks}`;
 };
 
 export const readProcessStartToken = async (pid) => {
@@ -384,10 +462,25 @@ export const readProcessStartToken = async (pid) => {
 };
 
 let ownProcessStartTokenPromise = null;
-export const processStartTokenFor = (pid) => {
-  if (pid !== process.pid) return readProcessStartToken(pid);
-  ownProcessStartTokenPromise ??= readProcessStartToken(pid);
-  return ownProcessStartTokenPromise;
+export const processStartTokenFor = (
+  pid,
+  { readToken = readProcessStartToken } = {},
+) => {
+  if (pid !== process.pid) return readToken(pid);
+  if (ownProcessStartTokenPromise) return ownProcessStartTokenPromise;
+  const pendingProbe = Promise.resolve()
+    .then(() => readToken(pid))
+    .then((token) => {
+      if (typeof token !== 'string' || token.trim() === '') {
+        ownProcessStartTokenPromise = null;
+      }
+      return token;
+    }, (error) => {
+      ownProcessStartTokenPromise = null;
+      throw error;
+    });
+  ownProcessStartTokenPromise = pendingProbe;
+  return pendingProbe;
 };
 
 const writeJsonPrivate = async (target, value) => {
