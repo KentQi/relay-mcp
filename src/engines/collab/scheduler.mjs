@@ -4153,29 +4153,77 @@ export class CollabScheduler {
     evidence = null,
     evidenceIdentifier = null,
     confirm = false,
+    publicRequest = null,
+    idempotencyKey = null,
   } = {}) {
+    const publicMode = publicRequest?.action === 'resolve_cancel_effect';
+    const publicReceipt = (result) => makeCollabReceipt({
+      action: 'resolve_cancel_effect',
+      status: result?.status === COLLAB_STATUSES.EFFECT_UNKNOWN
+        ? COLLAB_STATUSES.EFFECT_UNKNOWN
+        : result?.status === 'blocked'
+          ? COLLAB_STATUSES.WAITING
+          : COLLAB_STATUSES.COMPLETED,
+      code: result?.code || result?.blocked?.code || null,
+      message: result?.message || result?.blocked?.message || null,
+      requestId: publicRequest?.requestId || null,
+      details: result?.details || result || null,
+    });
+    const resultOrReceipt = (state, result, events = []) => (
+      publicMode
+        ? { state, events, receipt: publicReceipt(result) }
+        : { state, events, result }
+    );
+    const immediateResult = (result) => (
+      publicMode ? publicReceipt(result) : result
+    );
     if (confirm !== true) {
-      return blockedResult({
+      return immediateResult(blockedResult({
         code: 'cancel_effect_resolution_confirmation_required',
         message: 'manual cancellation-effect resolution requires confirm: true',
-      });
+      }));
     }
     if (!['not_entered', 'terminated', 'isolated'].includes(resolution)) {
-      return blockedResult({
+      return immediateResult(blockedResult({
         code: 'invalid_cancel_effect_resolution',
         message: 'resolution must be not_entered, terminated, or isolated',
-      });
+      }));
     }
     if (
       !nonEmptyString(turnId)
       || !nonEmptyString(effectGeneration)
     ) {
-      return blockedResult({
+      return immediateResult(blockedResult({
         code: 'invalid_cancel_effect_resolution',
         message: 'turnId and effectGeneration are required',
-      });
+      }));
     }
-    return this.store.transact(runId, {}, (state) => {
+    if (publicMode) {
+      if (!idempotencyKey) {
+        return rejected(
+          'resolve_cancel_effect',
+          'invalid_request',
+          'resolve_cancel_effect requires a durable idempotency key',
+          publicRequest.requestId,
+        );
+      }
+      const recovered = await this.store.recover(runId);
+      const prior = recovered.receipts.get(idempotencyKey);
+      if (prior) {
+        return prior.requestDigest === requestDigest(publicRequest)
+          ? clone(prior.receipt)
+          : rejected(
+              'resolve_cancel_effect',
+              COLLAB_ERROR_CODES.IDEMPOTENCY_CONFLICT,
+              'resolve_cancel_effect idempotency key was reused with a different request',
+              publicRequest.requestId,
+            );
+      }
+    }
+    const transactionOptions = publicMode
+      ? { idempotencyKey, requestDigest: requestDigest(publicRequest) }
+      : {};
+    return this.store.transact(runId, transactionOptions, (state) => {
       const scheduler = ensureSchedulerState(state.run);
       const intent = cancelIntentForTurn(scheduler, runId, turnId);
       const currentTurn = state.run.turns.find((turn) => turn.turnId === turnId);
@@ -4187,25 +4235,25 @@ export class CollabScheduler {
         || currentEffect.generation !== effectGeneration
         || currentTurn.callRef !== currentEffect.callRef
       ) {
-        return {
+        return resultOrReceipt(
           state,
-          result: blockedResult({
+          blockedResult({
             code: 'stale_cancel_effect',
             message: 'cancellation effect changed before manual resolution',
           }),
-        };
+        );
       }
       if (!validCancelEffect(currentEffect, {
         turnId,
         callRef: currentTurn.callRef,
       })) {
-        return {
+        return resultOrReceipt(
           state,
-          result: blockedResult({
+          blockedResult({
             code: 'cancel_effect_corrupt',
             message: 'cancellation effect identity is corrupt',
           }),
-        };
+        );
       }
       const resolutions = (
         intent.manualResolutions
@@ -4220,9 +4268,7 @@ export class CollabScheduler {
         && item.evidenceIdentifier === evidenceIdentifier
       ));
       if (duplicate) {
-        return {
-          state,
-          result: {
+        return resultOrReceipt(state, {
             status: COLLAB_STATUSES.EFFECT_UNKNOWN,
             code: 'cancel_effect_manual_resolution_recorded',
             details: {
@@ -4232,20 +4278,19 @@ export class CollabScheduler {
               resolution,
               replayed: true,
             },
-          },
-        };
+          });
       }
       const at = new Date(this.now()).toISOString();
       let proof = null;
       if (resolution === 'not_entered') {
         if (!nonEmptyString(evidenceIdentifier)) {
-          return {
+          return resultOrReceipt(
             state,
-            result: blockedResult({
+            blockedResult({
               code: 'cancel_effect_resolution_evidence_required',
               message: 'not_entered resolution requires an evidenceIdentifier',
             }),
-          };
+          );
         }
         delete intent.cancelEffects[turnId];
         currentTurn.status = 'cancelling';
@@ -4265,13 +4310,13 @@ export class CollabScheduler {
         const identifier = evidenceIdentifier || evidence?.identifier;
         const source = evidence?.source === 'process' ? 'process' : 'provider';
         if (!terminalStatus || !nonEmptyString(identifier)) {
-          return {
+          return resultOrReceipt(
             state,
-            result: blockedResult({
+            blockedResult({
               code: 'cancel_effect_resolution_evidence_required',
               message: 'terminal manual resolution requires terminalStatus, source, and identifier evidence',
             }),
-          };
+          );
         }
         const context = terminationProofContextFor(state, currentTurn);
         proof = buildTerminationProof({
@@ -4311,13 +4356,13 @@ export class CollabScheduler {
           adapterId: evidence?.adapterId || null,
         });
         if (!proof) {
-          return {
+          return resultOrReceipt(
             state,
-            result: blockedResult({
+            blockedResult({
               code: 'cancel_effect_resolution_evidence_invalid',
               message: 'manual terminal evidence does not match the current turn and cancellation effect',
             }),
-          };
+          );
         }
         currentTurn.manualTerminationEvidence = clone(proof);
         currentEffect.status = 'manual_resolved';
@@ -4335,15 +4380,9 @@ export class CollabScheduler {
           at,
         },
       ];
-      return {
+      return resultOrReceipt(
         state,
-        events: [{
-          type: 'cancel_effect_manual_resolved',
-          turnId,
-          effectGeneration,
-          resolution,
-        }],
-        result: {
+        {
           status: COLLAB_STATUSES.EFFECT_UNKNOWN,
           code: 'cancel_effect_manual_resolution_recorded',
           details: {
@@ -4356,7 +4395,13 @@ export class CollabScheduler {
               : 'retry the original cancel requestId to commit the manual terminal proof',
           },
         },
-      };
+        [{
+          type: 'cancel_effect_manual_resolved',
+          turnId,
+          effectGeneration,
+          resolution,
+        }],
+      );
     });
   }
 

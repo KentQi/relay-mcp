@@ -20,11 +20,32 @@ export const COLLAB_ACTIONS = Object.freeze([
   'resume',
   'cancel',
 ]);
+export const COLLAB_PUBLIC_ACTIONS = Object.freeze([
+  ...COLLAB_ACTIONS,
+  'resolve_cancel_effect',
+]);
 
 export const COLLAB_MODES = Object.freeze(['worktree', 'result']);
 export const COLLAB_OUTCOMES = Object.freeze(['wait', 'propose', 'fail']);
 export const COLLAB_CONFIRM_DECISIONS = Object.freeze(['accept', 'revise']);
 export const COLLAB_AUTHORIZATION_DECISIONS = Object.freeze(['allow', 'deny']);
+export const COLLAB_CANCEL_EFFECT_RESOLUTIONS = Object.freeze([
+  'not_entered',
+  'terminated',
+  'isolated',
+]);
+export const COLLAB_TERMINAL_STATUSES = Object.freeze([
+  'cancelled',
+  'completed',
+  'end_turn',
+  'error',
+  'exited',
+  'failed',
+  'interrupted',
+  'refusal',
+  'terminated',
+]);
+export const COLLAB_TERMINAL_SOURCES = Object.freeze(['provider', 'process']);
 
 export const ADAPTER_OPERATIONS = Object.freeze([
   'probe',
@@ -123,6 +144,26 @@ const ACTION_SPECS = Object.freeze({
     fields: ['runId', 'nodeId', 'requestId'],
     required: ['runId', 'requestId'],
   },
+  resolve_cancel_effect: {
+    fields: [
+      'runId',
+      'turnId',
+      'effectGeneration',
+      'resolution',
+      'evidence',
+      'evidenceIdentifier',
+      'confirm',
+      'requestId',
+    ],
+    required: [
+      'runId',
+      'turnId',
+      'effectGeneration',
+      'resolution',
+      'confirm',
+      'requestId',
+    ],
+  },
 });
 
 const PARTICIPANT_FIELDS = new Set([
@@ -188,6 +229,15 @@ const EFFECTIVE_CONFIGURATION_FIELDS = new Set([
   'evidenceRef',
 ]);
 
+const CANCEL_EFFECT_EVIDENCE_FIELDS = new Set([
+  'terminalStatus',
+  'source',
+  'identifier',
+  'processIdentifier',
+  'adapterId',
+  'reason',
+]);
+
 const START_GRANT_FIELDS = new Set([
   'userId',
   'initiatorId',
@@ -234,6 +284,29 @@ const stringValue = (value, label, { allowEmpty = false } = {}) => {
   }
   return { ok: true, value: normalized };
 };
+
+const boundedStringValue = (value, label, { maxLength, allowEmpty = false } = {}) => {
+  const read = stringValue(value, label, { allowEmpty });
+  if (!read.ok) return read;
+  if (read.value.length > maxLength) {
+    return failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      `${label} must not exceed ${maxLength} characters`,
+      { path: label },
+    );
+  }
+  return read;
+};
+
+const booleanValue = (value, label) => (
+  typeof value === 'boolean'
+    ? { ok: true, value }
+    : failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        `${label} must be a boolean`,
+        { path: label },
+      )
+);
 
 const taskValue = (value) => {
   const read = stringValue(value, 'task');
@@ -597,6 +670,47 @@ const enumValue = (value, allowed, label, code = COLLAB_ERROR_CODES.INVALID_REQU
   return read;
 };
 
+const normalizeCancelEffectEvidence = (value, label) => {
+  if (!isObject(value)) {
+    return failure(COLLAB_ERROR_CODES.INVALID_REQUEST, `${label} must be an object`, {
+      path: label,
+    });
+  }
+  const extra = unknownFields(value, CANCEL_EFFECT_EVIDENCE_FIELDS, label);
+  if (extra) return extra;
+  const evidence = {};
+  if (Object.hasOwn(value, 'terminalStatus')) {
+    const terminalStatus = enumValue(
+      value.terminalStatus,
+      COLLAB_TERMINAL_STATUSES,
+      `${label}.terminalStatus`,
+    );
+    if (!terminalStatus.ok) return terminalStatus;
+    evidence.terminalStatus = terminalStatus.value;
+  }
+  if (Object.hasOwn(value, 'source')) {
+    const source = enumValue(
+      value.source,
+      COLLAB_TERMINAL_SOURCES,
+      `${label}.source`,
+    );
+    if (!source.ok) return source;
+    evidence.source = source.value;
+  }
+  for (const [key, maxLength] of [
+    ['identifier', 512],
+    ['processIdentifier', 512],
+    ['adapterId', 256],
+    ['reason', 2_000],
+  ]) {
+    if (!Object.hasOwn(value, key)) continue;
+    const read = boundedStringValue(value[key], `${label}.${key}`, { maxLength });
+    if (!read.ok) return read;
+    evidence[key] = read.value;
+  }
+  return { ok: true, value: evidence };
+};
+
 const normalizeActionField = (action, field, value) => {
   switch (field) {
     case 'mode':
@@ -623,6 +737,15 @@ const normalizeActionField = (action, field, value) => {
       return integerValue(value, field, { min: 1 });
     case 'limit':
       return integerValue(value, field, { min: 1, max: 100 });
+    case 'confirm':
+      return booleanValue(value, field);
+    case 'resolution':
+      return enumValue(value, COLLAB_CANCEL_EFFECT_RESOLUTIONS, field);
+    case 'evidence':
+      return normalizeCancelEffectEvidence(value, field);
+    case 'effectGeneration':
+    case 'evidenceIdentifier':
+      return boundedStringValue(value, field, { maxLength: field === 'effectGeneration' ? 256 : 512 });
     case 'body':
       return messageBodyValue(value, 'body');
     default:
@@ -642,7 +765,7 @@ export const normalizeCollabRequest = (args) => {
     return { ok: false, action: null, requestId: null, receipt: rejectedReceipt(null, error) };
   }
   const action = rawAction.trim();
-  if (!COLLAB_ACTIONS.includes(action)) {
+  if (!COLLAB_PUBLIC_ACTIONS.includes(action)) {
     const error = failure(
       COLLAB_ERROR_CODES.UNSUPPORTED_ACTION,
       `unsupported relay_collab action: ${action}`,
@@ -909,7 +1032,7 @@ const authorizeRequest = (request, context) => {
     }
   }
 
-  if (['resume', 'cancel'].includes(request.action)) {
+  if (['resume', 'cancel', 'resolve_cancel_effect'].includes(request.action)) {
     const allowed =
       identity.kind === 'user'
       || (identity.kind === 'initiator' && identity.id === initiatorId);
@@ -1423,6 +1546,55 @@ const validateInbox = (request, context) => {
   return null;
 };
 
+const validateResolveCancelEffect = (request) => {
+  if (request.confirm !== true) {
+    return failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      'resolve_cancel_effect requires confirm: true',
+    );
+  }
+  if (request.resolution === 'not_entered') {
+    if (!Object.hasOwn(request, 'evidenceIdentifier')) {
+      return failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        'not_entered resolution requires evidenceIdentifier',
+      );
+    }
+    if (Object.hasOwn(request, 'evidence')) {
+      return failure(
+        COLLAB_ERROR_CODES.INVALID_REQUEST,
+        'not_entered resolution must not provide terminal evidence',
+      );
+    }
+    return null;
+  }
+  const evidence = request.evidence;
+  if (
+    !evidence
+    || !Object.hasOwn(evidence, 'terminalStatus')
+    || !Object.hasOwn(evidence, 'source')
+    || (
+      !Object.hasOwn(evidence, 'identifier')
+      && !Object.hasOwn(request, 'evidenceIdentifier')
+    )
+  ) {
+    return failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      `${request.resolution} resolution requires terminalStatus, source, and identifier evidence`,
+    );
+  }
+  if (
+    request.resolution === 'isolated'
+    && Object.hasOwn(evidence, 'processIdentifier')
+  ) {
+    return failure(
+      COLLAB_ERROR_CODES.INVALID_REQUEST,
+      'isolated resolution must not provide a processIdentifier',
+    );
+  }
+  return null;
+};
+
 const validateSemantics = (request, context) => {
   switch (request.action) {
     case 'start':
@@ -1437,6 +1609,8 @@ const validateSemantics = (request, context) => {
       return validateSend(request, context);
     case 'inbox':
       return validateInbox(request, context);
+    case 'resolve_cancel_effect':
+      return validateResolveCancelEffect(request);
     case 'status':
     case 'authorize':
     case 'resume':

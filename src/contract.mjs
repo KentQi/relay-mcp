@@ -4,9 +4,12 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { templatesDir, readFileSafe, toolText } from './util.mjs';
 import {
-  COLLAB_ACTIONS,
   COLLAB_AUTHORIZATION_DECISIONS,
+  COLLAB_CANCEL_EFFECT_RESOLUTIONS,
   COLLAB_CONFIRM_DECISIONS,
+  COLLAB_PUBLIC_ACTIONS,
+  COLLAB_TERMINAL_SOURCES,
+  COLLAB_TERMINAL_STATUSES,
 } from './engines/collab/contract.mjs';
 
 /* ------------------------------- TOOLS ------------------------------- */
@@ -272,7 +275,7 @@ export const TOOLS = [
       additionalProperties: false,
       properties: {
         root: { type: 'string', description: ROOT_DESC },
-        action: { type: 'string', enum: [...COLLAB_ACTIONS], description: 'Collaboration action.' },
+        action: { type: 'string', enum: [...COLLAB_PUBLIC_ACTIONS], description: 'Collaboration action.' },
         runId: { type: 'string' },
         requestId: { type: 'string', description: 'Idempotency key.' },
         mode: { type: 'string', enum: ['worktree', 'result'] },
@@ -304,6 +307,31 @@ export const TOOLS = [
           enum: [...COLLAB_CONFIRM_DECISIONS, ...COLLAB_AUTHORIZATION_DECISIONS],
         },
         approvalId: { type: 'string' },
+        effectGeneration: { type: 'string' },
+        resolution: {
+          type: 'string',
+          enum: [...COLLAB_CANCEL_EFFECT_RESOLUTIONS],
+        },
+        evidence: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            terminalStatus: {
+              type: 'string',
+              enum: [...COLLAB_TERMINAL_STATUSES],
+            },
+            source: {
+              type: 'string',
+              enum: [...COLLAB_TERMINAL_SOURCES],
+            },
+            identifier: { type: 'string' },
+            processIdentifier: { type: 'string' },
+            adapterId: { type: 'string' },
+            reason: { type: 'string' },
+          },
+        },
+        evidenceIdentifier: { type: 'string' },
+        confirm: { type: 'boolean' },
       },
       required: ['action'],
     },

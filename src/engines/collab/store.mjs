@@ -6,6 +6,7 @@ import {
   lstat,
   mkdir,
   open,
+  opendir,
   readFile,
   readdir,
   realpath,
@@ -38,6 +39,15 @@ export const LEGACY_WRITER_GUARD_VERSION = DEFAULT_LEGACY_WRITER_GUARD_VERSION;
 export const COLLAB_WRITER_REGISTRY_VERSION = 1;
 export const COLLAB_SETTLEMENT_INDEX_VERSION = 1;
 export const MAX_SETTLEMENT_INDEX_ENTRIES = 256;
+export const MAX_ACTIVE_BINDINGS = 256;
+export const MAX_BINDING_LEDGER_ENTRIES = 1024;
+export const MAX_BINDING_LEDGER_BYTES = 1024 * 1024;
+const MAX_SETTLEMENT_INDEX_BYTES = 1024 * 1024;
+export const MAX_SETTLEMENT_CENSUS_BYTES =
+  MAX_BINDING_LEDGER_BYTES + MAX_SETTLEMENT_INDEX_BYTES;
+export const MAX_LEGACY_GUARD_RUNS = 512;
+export const MAX_LEGACY_GUARD_BYTES = 16 * 1024 * 1024;
+export const MAX_LEGACY_GUARD_MS = 10_000;
 
 const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SHA256_RE = /^sha256:[a-f0-9]{64}$/;
@@ -48,7 +58,7 @@ const PRIVATE_FILE_MODE = 0o600;
 const MAX_REPLAY_BYTES = 64 * 1024 * 1024;
 const MAX_REPLAY_RECORDS = 100_000;
 const MAX_BOUNDARY_BYTES = 1024 * 1024;
-const MAX_SETTLEMENT_INDEX_BYTES = 1024 * 1024;
+const MAX_AUTHORITY_CACHE_BYTES = 4 * 1024 * 1024;
 const RECOVERY_DIAGNOSTIC_VERSION = 1;
 const COORDINATOR_CONTROL_RUN_ID = 'coordinator-control';
 const RUN_LOCK_STALE_MS = 120_000;
@@ -111,6 +121,11 @@ const canonicalValue = (value) => {
 
 const canonicalJson = (value) => JSON.stringify(canonicalValue(value));
 const digestOf = (value) => `sha256:${createHash('sha256').update(canonicalJson(value)).digest('hex')}`;
+const validTimestamp = (value) => (
+  typeof value === 'string'
+  && value.trim() !== ''
+  && Number.isFinite(Date.parse(value))
+);
 
 export const collabApprovedScopeDigest = (run) => digestOf({
   version: 1,
@@ -1461,6 +1476,101 @@ const validateBindingRecord = (record) => {
   return true;
 };
 
+const bindingAuthorityViolation = ({
+  binding,
+  runState,
+  controlRoot,
+  expectedStatus,
+}) => {
+  const run = runState?.run;
+  const intent = runState?.rootBindingIntent;
+  if (
+    !binding
+    || !run
+    || !intent
+    || binding.status !== expectedStatus
+    || binding.runId !== run.runId
+    || binding.mode !== run.mode
+    || binding.mode !== intent.mode
+    || binding.task !== (run.mode === 'worktree' ? run.task || null : null)
+    || binding.task !== intent.task
+    || binding.bindingId !== intent.bindingId
+    || binding.generation !== intent.generation
+    || binding.controlRoot !== controlRoot
+    || binding.initiatorId !== (run.initiatorId || run.initiator?.id || null)
+    || !validTimestamp(binding.createdAt)
+  ) {
+    return 'durable identity fields do not match the run or binding intent';
+  }
+  if (
+    expectedStatus === 'active'
+      ? binding.settledAt !== null || binding.settleReason !== null
+      : !validTimestamp(binding.settledAt)
+  ) {
+    return 'binding settlement fields are inconsistent with its status';
+  }
+  if (
+    binding.migration != null
+    && canonicalJson(binding.migration) !== canonicalJson(intent.migration)
+  ) {
+    return 'binding migration evidence does not match its durable intent';
+  }
+  if (binding.mode === 'worktree') {
+    if (
+      !path.isAbsolute(String(binding.executionRoot || ''))
+      || typeof binding.executionBranch !== 'string'
+      || binding.executionBranch.trim() === ''
+      || !/^[a-f0-9]{40,64}$/.test(String(binding.baseSha || ''))
+      || !/^claim:[a-f0-9]{64}$/.test(String(binding.claimGeneration || ''))
+      || (
+        typeof run.executionRoot === 'string'
+        && binding.executionRoot !== path.resolve(run.executionRoot)
+      )
+      || (
+        typeof (run.executionBranch || run.branch) === 'string'
+        && binding.executionBranch !== (run.executionBranch || run.branch)
+      )
+      || (
+        typeof run.baseSha === 'string'
+        && binding.baseSha !== run.baseSha
+      )
+    ) {
+      return 'worktree binding evidence does not match the durable run';
+    }
+  }
+
+  const history = rootBindingHistoryFor(runState);
+  const published = history.findLast((entry) => (
+    ['published', 'refreshed'].includes(entry.status)
+  ));
+  const publicationRecord = {
+    ...binding,
+    status: 'active',
+    settledAt: null,
+    settleReason: null,
+  };
+  if (
+    !published
+    || published.bindingId !== binding.bindingId
+    || published.generation !== binding.generation
+    || published.recordDigest !== digestOf(publicationRecord)
+  ) {
+    return 'active binding record does not match its published digest';
+  }
+  if (expectedStatus === 'settled') {
+    const settledHistory = history.findLast((entry) => entry.status === 'settled');
+    if (
+      !settledHistory
+      || settledHistory.bindingId !== binding.bindingId
+      || settledHistory.generation !== binding.generation
+      || settledHistory.recordDigest !== digestOf(binding)
+    ) {
+      return 'settled binding record does not match its terminal digest';
+    }
+  }
+  return null;
+};
+
 const validRootBindingIntent = (intent, { runId, mode, task = null } = {}) => (
   intent
   && typeof intent === 'object'
@@ -1476,6 +1586,7 @@ const validRootBindingIntent = (intent, { runId, mode, task = null } = {}) => (
     'not_armed',
     'armed',
     'published',
+    'refreshed',
     'settled',
     'absent',
   ].includes(intent.status)
@@ -1502,7 +1613,8 @@ const legalBindingHistoryTransition = (from, to) => (
     ? ['armed', 'published', 'absent'].includes(to)
     : (
         (from === 'armed' && to === 'published')
-        || (from === 'published' && to === 'settled')
+        || (from === 'published' && ['refreshed', 'settled'].includes(to))
+        || (from === 'refreshed' && ['refreshed', 'settled'].includes(to))
       )
 );
 
@@ -1589,7 +1701,7 @@ const validateRootBindingState = (state, {
       );
     }
     if (
-      ['published', 'settled'].includes(entry.status)
+      ['published', 'refreshed', 'settled'].includes(entry.status)
       && !SHA256_RE.test(String(entry.recordDigest || ''))
     ) {
       fail('binding_history_corrupt', `binding history entry ${index + 1} has no record digest`);
@@ -1877,23 +1989,38 @@ const repositoryIdentityShape = (value) => (
   )
 );
 
-const repositoryIdentityStableCore = (value) => (
-  value?.version === 3
-    ? {
-        version: 3,
-        cloneInstanceId: value.cloneInstanceId,
-        commonDirIdentity: value.commonDirIdentity,
-        rootCommits: [...value.rootCommits],
-      }
-    : null
-);
+const repositoryIdentityStableCore = (value) => {
+  if (value?.version === 3 || value?.version === 2) {
+    return {
+      version: value.version,
+      cloneInstanceId: value.cloneInstanceId,
+      commonDirIdentity: value.commonDirIdentity,
+      rootCommits: [...value.rootCommits],
+    };
+  }
+  if (value?.version === 1) {
+    return {
+      version: 1,
+      rootCommits: [...value.rootCommits],
+    };
+  }
+  return null;
+};
 
-const repositoryIdentityMatches = (recorded, current) => (
-  repositoryIdentityShape(recorded)
-  && repositoryIdentityShape(current)
-  && canonicalJson(repositoryIdentityStableCore(recorded))
-    === canonicalJson(repositoryIdentityStableCore(current))
-);
+const repositoryIdentityMatches = (recorded, current) => {
+  if (
+    !repositoryIdentityShape(recorded)
+    || !repositoryIdentityShape(current)
+    || recorded.version !== current.version
+  ) {
+    return false;
+  }
+  const recordedCore = repositoryIdentityStableCore(recorded);
+  const currentCore = repositoryIdentityStableCore(current);
+  return recordedCore !== null
+    && currentCore !== null
+    && canonicalJson(recordedCore) === canonicalJson(currentCore);
+};
 
 const repositoryIdentityMigrationFor = (recorded, current, boundaryHead) => {
   if (
@@ -2077,10 +2204,64 @@ const classifyDurableRunState = async ({
   };
 };
 
+const createLegacyGuardBudget = () => {
+  const startedAt = Date.now();
+  let runs = 0;
+  let bytes = 0;
+  const failBacklog = (resource, limit, used) => {
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    fail(
+      'legacy_guard_backlog',
+      `legacy writer guard ${resource} budget exceeded: ${used} > ${limit}`,
+      {
+        resource,
+        limit,
+        used,
+        runs,
+        bytes,
+        elapsedMs,
+      },
+    );
+  };
+  const checkTime = () => {
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    if (elapsedMs > MAX_LEGACY_GUARD_MS) {
+      failBacklog('elapsed_ms', MAX_LEGACY_GUARD_MS, elapsedMs);
+    }
+  };
+  return {
+    checkTime,
+    consumeRun() {
+      runs += 1;
+      if (runs > MAX_LEGACY_GUARD_RUNS) {
+        failBacklog('runs', MAX_LEGACY_GUARD_RUNS, runs);
+      }
+      checkTime();
+    },
+    assertCanRead(byteLength) {
+      checkTime();
+      if (!Number.isSafeInteger(byteLength) || byteLength < 0) {
+        fail('committed_history_corrupt', 'collaboration run reported an invalid byte length');
+      }
+      if (bytes + byteLength > MAX_LEGACY_GUARD_BYTES) {
+        failBacklog('bytes', MAX_LEGACY_GUARD_BYTES, bytes + byteLength);
+      }
+    },
+    consumeBytes(byteLength) {
+      bytes += byteLength;
+      if (bytes > MAX_LEGACY_GUARD_BYTES) {
+        failBacklog('bytes', MAX_LEGACY_GUARD_BYTES, bytes);
+      }
+      checkTime();
+    },
+  };
+};
+
 const readStableRunFile = async (target, {
   label,
   maxBytes,
   readBytes = null,
+  budget = null,
   missingCode = 'committed_history_corrupt',
   missingMessage = `${label} is missing`,
 } = {}) => {
@@ -2103,6 +2284,10 @@ const readStableRunFile = async (target, {
   if (Number.isSafeInteger(maxBytes) && observed.size > BigInt(maxBytes)) {
     fail('replay_limit_exceeded', `${label} exceeds the ${maxBytes}-byte read limit`);
   }
+  const expectedReadBytes = readBytes == null
+    ? Number(observed.size)
+    : readBytes;
+  budget?.assertCanRead(expectedReadBytes);
 
   let handle;
   try {
@@ -2176,6 +2361,7 @@ const readStableRunFile = async (target, {
     ) {
       fail('committed_history_corrupt', `${label} changed after it was read`);
     }
+    budget?.consumeBytes(bytes.length);
     return {
       bytes,
       info: {
@@ -2190,7 +2376,7 @@ const readStableRunFile = async (target, {
   }
 };
 
-const readCommittedRange = async (controlRoot, runId) => {
+const readCommittedRange = async (controlRoot, runId, { budget = null } = {}) => {
   const id = ensureRunId(runId);
   const root = await canonicalRoot(controlRoot);
   const dir = path.join(root, COLLAB_REL, id);
@@ -2208,6 +2394,7 @@ const readCommittedRange = async (controlRoot, runId) => {
   const { bytes: boundaryBytes } = await readStableRunFile(boundaryPath, {
     label: 'committed boundary',
     maxBytes: MAX_BOUNDARY_BYTES,
+    budget,
   });
   const boundary = parseBoundaryRecord(boundaryBytes.toString('utf8'), id);
   const {
@@ -2217,6 +2404,7 @@ const readCommittedRange = async (controlRoot, runId) => {
     label: 'collaboration ledger',
     maxBytes: MAX_REPLAY_BYTES,
     readBytes: boundary.offset,
+    budget,
     missingCode: 'run_not_initialized',
     missingMessage: `collaboration run ${id} is not initialized`,
   });
@@ -2300,11 +2488,12 @@ const readCommittedRun = async (controlRoot, runId, {
   };
 };
 
-const readRepairableInitialization = async (root, runId) => {
+const readRepairableInitialization = async (root, runId, { budget = null } = {}) => {
   const ledgerPath = path.join(root, COLLAB_REL, runId, 'ledger.log');
   const { bytes } = await readStableRunFile(ledgerPath, {
     label: 'collaboration ledger without its boundary',
     maxBytes: MAX_REPLAY_BYTES,
+    budget,
     missingCode: 'run_not_initialized',
     missingMessage: `collaboration run ${runId} is not initialized`,
   });
@@ -2474,14 +2663,31 @@ const writeAuthorityCache = async (root, runId, state, boundary, {
   );
 };
 
-const readAuthorityCache = async (root, runId, boundary, ledgerIdentity) => {
+const readAuthorityCache = async (
+  root,
+  runId,
+  boundary,
+  ledgerIdentity,
+  budget = null,
+) => {
   let raw;
   try {
+    const info = await lstat(authorityCachePath(root, runId), { bigint: true });
+    if (
+      info.isSymbolicLink()
+      || !info.isFile()
+      || info.size > BigInt(MAX_AUTHORITY_CACHE_BYTES)
+    ) {
+      return null;
+    }
+    budget?.assertCanRead(Number(info.size));
     raw = await readFile(authorityCachePath(root, runId), 'utf8');
   } catch (error) {
     if (error?.code === 'ENOENT') return null;
+    if (error?.code === 'legacy_guard_backlog') throw error;
     return null;
   }
+  budget?.consumeBytes(Buffer.byteLength(raw));
   let cached;
   try {
     cached = JSON.parse(raw);
@@ -2502,13 +2708,19 @@ const readAuthorityCache = async (root, runId, boundary, ledgerIdentity) => {
   return cached;
 };
 
-const readLegacyAuthority = async (root, runId, currentRootIdentity) => {
+const readLegacyAuthority = async (
+  root,
+  runId,
+  currentRootIdentity,
+  budget = null,
+) => {
   const dir = path.join(root, COLLAB_REL, runId);
   const boundaryPath = path.join(dir, 'boundary.json');
   const ledgerPath = path.join(dir, 'ledger.log');
   const boundaryRead = await readStableRunFile(boundaryPath, {
     label: 'committed boundary',
     maxBytes: MAX_BOUNDARY_BYTES,
+    budget,
   });
   const boundary = parseBoundaryRecord(boundaryRead.bytes.toString('utf8'), runId);
   const ledgerInfo = await lstat(ledgerPath, { bigint: true });
@@ -2524,7 +2736,13 @@ const readLegacyAuthority = async (root, runId, currentRootIdentity) => {
     size: ledgerInfo.size.toString(),
     ctimeNs: ledgerInfo.ctimeNs.toString(),
   };
-  const cached = await readAuthorityCache(root, runId, boundary, ledgerIdentity);
+  const cached = await readAuthorityCache(
+    root,
+    runId,
+    boundary,
+    ledgerIdentity,
+    budget,
+  );
   if (cached) {
     return classifyDurableRunState({
       state: cached.state,
@@ -2533,7 +2751,7 @@ const readLegacyAuthority = async (root, runId, currentRootIdentity) => {
       currentRootIdentity,
     });
   }
-  const range = await readCommittedRange(root, runId);
+  const range = await readCommittedRange(root, runId, { budget });
   const { state } = replayCommittedRange(range);
   let cacheFailure = null;
   try {
@@ -2553,10 +2771,17 @@ const readLegacyAuthority = async (root, runId, currentRootIdentity) => {
 
 const findDurableRunEvidence = async (root) => {
   const collabDir = path.join(root, COLLAB_REL);
-  const entries = await readdir(collabDir, { withFileTypes: true });
-  const currentRootIdentity = await readRootIdentity(root);
-  const evidence = [];
-  for (const entry of entries) {
+  const budget = createLegacyGuardBudget();
+  const runIds = [];
+  let directory;
+  try {
+    directory = await opendir(collabDir);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+  for await (const entry of directory) {
+    budget.checkTime();
     if (
       !RUN_ID_RE.test(entry.name)
       || entry.name === '.locks'
@@ -2566,10 +2791,17 @@ const findDurableRunEvidence = async (root) => {
     ) {
       continue;
     }
-    const runDir = path.join(collabDir, entry.name);
+    budget.consumeRun();
+    runIds.push(entry.name);
+  }
+  runIds.sort();
+  const currentRootIdentity = await readRootIdentity(root);
+  const evidence = [];
+  for (const runId of runIds) {
+    const runDir = path.join(collabDir, runId);
     const runInfo = await lstat(runDir).catch((error) => {
       evidence.push({
-        runId: entry.name,
+        runId,
         authority: 'ambiguous',
         reason: `run path is unreadable: ${error?.message || String(error)}`,
         causeCode: error?.code || null,
@@ -2579,7 +2811,7 @@ const findDurableRunEvidence = async (root) => {
     if (!runInfo) continue;
     if (runInfo.isSymbolicLink()) {
       evidence.push({
-        runId: entry.name,
+        runId,
         authority: 'ambiguous',
         reason: 'run path is a symbolic link',
       });
@@ -2595,7 +2827,7 @@ const findDurableRunEvidence = async (root) => {
     } catch (error) {
       if (error?.code !== 'ENOENT') {
         evidence.push({
-          runId: entry.name,
+          runId,
           authority: 'ambiguous',
           reason: `ledger path is unreadable: ${error?.message || String(error)}`,
           causeCode: error?.code || null,
@@ -2609,7 +2841,7 @@ const findDurableRunEvidence = async (root) => {
     } catch (error) {
       if (error?.code !== 'ENOENT') {
         evidence.push({
-          runId: entry.name,
+          runId,
           authority: 'ambiguous',
           reason: `boundary path is unreadable: ${error?.message || String(error)}`,
           causeCode: error?.code || null,
@@ -2639,13 +2871,13 @@ const findDurableRunEvidence = async (root) => {
       const recovered = ledgerInfo?.isFile()
         && ledgerInfo.size > 0
         && !boundaryInfo
-        ? await readRepairableInitialization(root, entry.name)
+        ? await readRepairableInitialization(root, runId, { budget })
         : null;
       const authority = recovered
-        ? await classifyDurableRunState({ state: recovered.state, runId: entry.name, root, currentRootIdentity })
-        : await readLegacyAuthority(root, entry.name, currentRootIdentity);
+        ? await classifyDurableRunState({ state: recovered.state, runId, root, currentRootIdentity })
+        : await readLegacyAuthority(root, runId, currentRootIdentity, budget);
       evidence.push({
-        runId: entry.name,
+        runId,
         ...authority,
         ...(recovered?.initializationOffset
           ? { initializationOffset: recovered.initializationOffset }
@@ -2653,8 +2885,9 @@ const findDurableRunEvidence = async (root) => {
         ...fileEvidence,
       });
     } catch (error) {
+      if (error?.code === 'legacy_guard_backlog') throw error;
       evidence.push({
-        runId: entry.name,
+        runId,
         authority: 'ambiguous',
         reason: error?.message || String(error),
         causeCode: error?.code || 'committed_history_corrupt',
@@ -2721,18 +2954,34 @@ const readBindings = async (controlRoot, { missing = 'empty' } = {}) => {
   await assertNoSymlinkComponents(root, COLLAB_REL, '协作绑定目录');
   let info = null;
   try {
-    info = await lstat(target);
+    info = await lstat(target, { bigint: true });
   } catch (error) {
     if (error?.code === 'ENOENT') {
       if (missing === 'error') {
         fail('binding_store_missing', 'collaboration binding ledger is missing');
       }
-      return { controlRoot: root, version: COLLAB_BINDING_VERSION, bindings: [] };
+      return {
+        controlRoot: root,
+        version: COLLAB_BINDING_VERSION,
+        bindings: [],
+        byteLength: 0,
+      };
     }
     fail('binding_store_corrupt', `cannot inspect collaboration binding ledger: ${error?.message || String(error)}`);
   }
   if (info.isSymbolicLink() || !info.isFile()) {
     fail('binding_store_corrupt', 'collaboration binding ledger must be a regular file');
+  }
+  if (info.size > BigInt(MAX_BINDING_LEDGER_BYTES)) {
+    fail(
+      'binding_store_overflow',
+      `collaboration binding ledger exceeds ${MAX_BINDING_LEDGER_BYTES} bytes`,
+      {
+        resource: 'binding_ledger_bytes',
+        limit: MAX_BINDING_LEDGER_BYTES,
+        observed: Number(info.size),
+      },
+    );
   }
   let parsed;
   try {
@@ -2744,11 +2993,17 @@ const readBindings = async (controlRoot, { missing = 'empty' } = {}) => {
     !parsed
     || parsed.version !== COLLAB_BINDING_VERSION
     || !Array.isArray(parsed.bindings)
+    || parsed.bindings.length > MAX_BINDING_LEDGER_ENTRIES
     || parsed.bindings.some((record) => !validateBindingRecord(record))
   ) {
     fail('binding_store_corrupt', 'collaboration binding ledger has an invalid shape');
   }
-  return { controlRoot: root, version: COLLAB_BINDING_VERSION, bindings: parsed.bindings };
+  return {
+    controlRoot: root,
+    version: COLLAB_BINDING_VERSION,
+    bindings: parsed.bindings,
+    byteLength: Number(info.size),
+  };
 };
 
 const writeBindings = async (controlRoot, bindings) => {
@@ -2757,12 +3012,40 @@ const writeBindings = async (controlRoot, bindings) => {
   await assertNoSymlinkComponents(root, COLLAB_REL, '协作绑定目录');
   await ensurePrivateDirectory(collabDir, 'collaboration record directory');
   const target = path.join(root, COLLAB_BINDING_REL);
+  const activeBindings = bindings.filter((record) => record.status === 'active');
+  const payload = `${JSON.stringify({ version: COLLAB_BINDING_VERSION, bindings }, null, 2)}\n`;
+  const byteLength = Buffer.byteLength(payload);
+  if (
+    bindings.length > MAX_BINDING_LEDGER_ENTRIES
+    || activeBindings.length > MAX_ACTIVE_BINDINGS
+    || byteLength > MAX_BINDING_LEDGER_BYTES
+  ) {
+    fail(
+      'binding_store_overflow',
+      `collaboration binding ledger exceeds its ${MAX_ACTIVE_BINDINGS}-active-entry or ${MAX_BINDING_LEDGER_BYTES}-byte bound`,
+      {
+        entries: bindings.length,
+        activeBindings: activeBindings.length,
+        bytes: byteLength,
+        limits: {
+          entries: MAX_BINDING_LEDGER_ENTRIES,
+          activeBindings: MAX_ACTIVE_BINDINGS,
+          bytes: MAX_BINDING_LEDGER_BYTES,
+        },
+      },
+    );
+  }
   await writePrivateFileAtomic(
     target,
-    `${JSON.stringify({ version: COLLAB_BINDING_VERSION, bindings }, null, 2)}\n`,
+    payload,
     'collaboration binding ledger',
   );
-  return { controlRoot: root, version: COLLAB_BINDING_VERSION, bindings };
+  return {
+    controlRoot: root,
+    version: COLLAB_BINDING_VERSION,
+    bindings,
+    byteLength,
+  };
 };
 
 const emptySettlementIndex = (root) => ({
@@ -2802,7 +3085,7 @@ export const readSettlementIndex = async (controlRoot, { missing = 'empty' } = {
     if (missing === 'error') {
       fail('settlement_index_missing', 'collaboration settlement index is missing');
     }
-    return emptySettlementIndex(root);
+    return { ...emptySettlementIndex(root), byteLength: 0 };
   }
   if (
     info.isSymbolicLink()
@@ -2842,6 +3125,7 @@ export const readSettlementIndex = async (controlRoot, { missing = 'empty' } = {
     controlRoot: root,
     version: COLLAB_SETTLEMENT_INDEX_VERSION,
     entries: clone(parsed.entries),
+    byteLength: Number(info.size),
   };
 };
 
@@ -2974,6 +3258,31 @@ export const settlementRecoveryCensus = async (controlRoot) => {
     readBindings(root),
   ]);
   const activeBindings = bindings.bindings.filter((record) => record.status === 'active');
+  const targetCount = index.entries.length + activeBindings.length;
+  const targetBytes = index.byteLength + bindings.byteLength;
+  if (targetCount > MAX_SETTLEMENT_INDEX_ENTRIES) {
+    fail(
+      'cancel_settlement_backlog_full',
+      `collaboration settlement census exceeds ${MAX_SETTLEMENT_INDEX_ENTRIES} indexed or active targets`,
+      {
+        limit: MAX_SETTLEMENT_INDEX_ENTRIES,
+        backlog: targetCount,
+        indexEntries: index.entries.length,
+        activeBindings: activeBindings.length,
+      },
+    );
+  }
+  if (targetBytes > MAX_SETTLEMENT_CENSUS_BYTES) {
+    fail(
+      'cancel_settlement_backlog_full',
+      `collaboration settlement census exceeds ${MAX_SETTLEMENT_CENSUS_BYTES} bytes`,
+      {
+        resource: 'settlement_census_bytes',
+        limit: MAX_SETTLEMENT_CENSUS_BYTES,
+        observed: targetBytes,
+      },
+    );
+  }
   const targets = new Map();
   for (const entry of index.entries) {
     targets.set(entry.runId, {
@@ -3000,7 +3309,11 @@ export const settlementRecoveryCensus = async (controlRoot) => {
     )),
     limits: {
       entries: MAX_SETTLEMENT_INDEX_ENTRIES,
-      bytes: MAX_SETTLEMENT_INDEX_BYTES,
+      activeBindings: MAX_ACTIVE_BINDINGS,
+      bindingEntries: MAX_BINDING_LEDGER_ENTRIES,
+      bytes: MAX_SETTLEMENT_CENSUS_BYTES,
+      indexBytes: MAX_SETTLEMENT_INDEX_BYTES,
+      bindingBytes: MAX_BINDING_LEDGER_BYTES,
     },
   };
 };
@@ -3009,7 +3322,8 @@ const seedBindingHistory = ({
   bindingId,
   generation,
   status,
-  recordDigest,
+  publishedRecordDigest,
+  settledRecordDigest = null,
   publishedAt,
   settledAt = null,
 }) => {
@@ -3030,10 +3344,10 @@ const seedBindingHistory = ({
     entries.push(entry);
   };
   if (status === 'settled') {
-    add('published', publishedAt, recordDigest);
-    add('settled', settledAt || publishedAt, recordDigest);
+    add('published', publishedAt, publishedRecordDigest);
+    add('settled', settledAt, settledRecordDigest);
   } else {
-    add(status === 'active' ? 'published' : status, publishedAt, recordDigest);
+    add(status === 'active' ? 'published' : status, publishedAt, publishedRecordDigest);
   }
   return entries;
 };
@@ -3124,6 +3438,25 @@ const migrateRootBindingSchema = async ({
     let intent = hasIntent ? state.rootBindingIntent : null;
     let history = hasHistory ? rootBindingHistoryFor(state) : [];
     if (record && !Object.hasOwn(record, 'generation')) {
+      const createdAt = validTimestamp(record.createdAt)
+        ? record.createdAt
+        : null;
+      const settledAt = record.status === 'settled'
+        ? (validTimestamp(record.settledAt) ? record.settledAt : null)
+        : null;
+      if (
+        !createdAt
+        || (record.status === 'settled' && !settledAt)
+        || (
+          settledAt
+          && Date.parse(settledAt) < Date.parse(createdAt)
+        )
+      ) {
+        fail(
+          'binding_history_corrupt',
+          `base-era binding ${record.bindingId} has invalid or missing timing evidence`,
+        );
+      }
       const sourceRecordDigest = digestOf(record);
       migration = {
         version: BASE_BINDING_MIGRATION_VERSION,
@@ -3138,9 +3471,7 @@ const migrateRootBindingSchema = async ({
         migration,
       };
       if (!intent) {
-        const publishedAt = typeof record.createdAt === 'string' && record.createdAt.trim()
-          ? record.createdAt
-          : nowIso();
+        const publishedAt = createdAt;
         const status = record.status === 'active' ? 'published' : 'settled';
         intent = {
           version: 1,
@@ -3153,7 +3484,7 @@ const migrateRootBindingSchema = async ({
           createdAt: publishedAt,
           publishedAt,
           ...(status === 'settled'
-            ? { settledAt: record.settledAt || publishedAt }
+            ? { settledAt }
             : {}),
           migration,
         };
@@ -3161,9 +3492,17 @@ const migrateRootBindingSchema = async ({
           bindingId: record.bindingId,
           generation: 1,
           status: record.status,
-          recordDigest: digestOf(normalizedRecord),
+          publishedRecordDigest: digestOf({
+            ...normalizedRecord,
+            status: 'active',
+            settledAt: null,
+            settleReason: null,
+          }),
+          settledRecordDigest: record.status === 'settled'
+            ? digestOf(normalizedRecord)
+            : null,
           publishedAt,
-          settledAt: record.settledAt,
+          settledAt,
         });
       } else if (
         intent.bindingId !== record.bindingId
@@ -3749,6 +4088,13 @@ export const publishRootBinding = async ({
       ) {
         fail('binding_history_corrupt', 'collaboration binding intent identity changed');
       }
+      if (
+        state.run.initiatorId != null
+        && state.run.initiatorId !== initiatorId
+      ) {
+        fail('binding_history_corrupt', 'collaboration binding initiator changed');
+      }
+      if (state.run.initiatorId == null) state.run.initiatorId = initiatorId;
       if (currentIntent.status === 'not_armed') {
         currentIntent.status = 'armed';
         currentIntent.armedAt = nowIso();
@@ -3838,7 +4184,7 @@ export const publishRootBinding = async ({
           const currentIntent = state.rootBindingIntent;
           if (
             currentIntent?.bindingId !== bindingId
-            || !['armed', 'published'].includes(currentIntent?.status)
+            || !['armed', 'published', 'refreshed'].includes(currentIntent?.status)
           ) {
             fail('binding_history_corrupt', 'active binding has no matching durable intent');
           }
@@ -3868,7 +4214,7 @@ export const publishRootBinding = async ({
         `run ${runId} already has settled binding ${settledConflict.bindingId}`,
       );
     }
-    if (durableIntent.status === 'published') {
+    if (['published', 'refreshed'].includes(durableIntent.status)) {
       fail(
         'binding_history_corrupt',
         `published binding ${bindingId} is missing for run ${runId}`,
@@ -3992,6 +4338,23 @@ export const settleRootBinding = async ({
         && (!bindingId || record.bindingId === bindingId)
       ));
       if (settled) {
+        const publicationViolation = bindingAuthorityViolation({
+          binding: {
+            ...settled,
+            status: 'active',
+            settledAt: null,
+            settleReason: null,
+          },
+          runState,
+          controlRoot: root,
+          expectedStatus: 'active',
+        });
+        if (publicationViolation) {
+          fail(
+            'binding_history_corrupt',
+            `settled binding for ${runId} is not authoritative: ${publicationViolation}`,
+          );
+        }
         await store.transact(runId, {}, (state) => {
           const currentIntent = state.rootBindingIntent;
           if (!validRootBindingIntent(currentIntent, {
@@ -4006,6 +4369,20 @@ export const settleRootBinding = async ({
             || currentIntent.generation !== settled.generation
           ) {
             fail('binding_history_corrupt', 'settled binding identity differs from its intent');
+          }
+          if (currentIntent.status === 'settled') {
+            const terminalViolation = bindingAuthorityViolation({
+              binding: settled,
+              runState: state,
+              controlRoot: root,
+              expectedStatus: 'settled',
+            });
+            if (terminalViolation) {
+              fail(
+                'binding_history_corrupt',
+                `settled binding for ${runId} is not authoritative: ${terminalViolation}`,
+              );
+            }
           }
           if (currentIntent.status !== 'settled') {
             currentIntent.status = 'settled';
@@ -4105,13 +4482,16 @@ export const settleRootBinding = async ({
     if (binding.runId !== runId || (task && binding.task !== task)) {
       fail('binding_identity_changed', `collaboration binding identity changed for ${runId}`);
     }
-    if (
-      binding.bindingId !== intent.bindingId
-      || binding.generation !== intent.generation
-    ) {
+    const authorityViolation = bindingAuthorityViolation({
+      binding,
+      runState,
+      controlRoot: root,
+      expectedStatus: 'active',
+    });
+    if (authorityViolation) {
       fail(
         'binding_history_corrupt',
-        `active binding identity differs from the durable intent for ${runId}`,
+        `active binding for ${runId} is not authoritative: ${authorityViolation}`,
       );
     }
     if (requireCurrentGeneration && binding.mode !== 'worktree') {
@@ -4187,13 +4567,56 @@ export const refreshRootBindingClaim = async ({
       fail('invalid_binding', 'only a worktree binding has a claim generation');
     }
     const claimGeneration = await readClaimGeneration(root, binding.task);
+    if (binding.claimGeneration === claimGeneration) return clone(binding);
+    const store = new CollabStore({ controlRoot: root });
+    const recovered = await store.recover(runId);
+    const authorityViolation = bindingAuthorityViolation({
+      binding,
+      runState: recovered.state,
+      controlRoot: root,
+      expectedStatus: 'active',
+    });
+    if (authorityViolation) {
+      fail(
+        'binding_history_corrupt',
+        `active binding for ${runId} cannot refresh claim authority: ${authorityViolation}`,
+      );
+    }
+    const refreshedAt = nowIso();
     const refreshed = {
       ...binding,
       claimGeneration,
-      claimRefreshedAt: nowIso(),
+      claimRefreshedAt: refreshedAt,
     };
     current.bindings[index] = refreshed;
     await writeBindings(root, current.bindings);
+    await store.transact(runId, {}, (state) => {
+      const currentIntent = state.rootBindingIntent;
+      if (
+        currentIntent?.bindingId !== binding.bindingId
+        || currentIntent?.generation !== binding.generation
+        || !['published', 'refreshed'].includes(currentIntent?.status)
+      ) {
+        fail('binding_history_corrupt', 'claim refresh lost its durable binding intent');
+      }
+      currentIntent.status = 'refreshed';
+      currentIntent.refreshedAt = refreshedAt;
+      appendRootBindingHistory(state, {
+        bindingId: refreshed.bindingId,
+        generation: refreshed.generation,
+        status: 'refreshed',
+        recordDigest: digestOf(refreshed),
+        at: refreshedAt,
+      });
+      return {
+        state,
+        events: [{
+          type: 'root_binding_claim_refreshed',
+          bindingId: refreshed.bindingId,
+          generation: refreshed.generation,
+        }],
+      };
+    });
     return clone(refreshed);
   } finally {
     await lock.release();
@@ -4281,6 +4704,14 @@ export const checkLegacyWriter = async ({
       allowed: false,
       code: error?.code || 'binding_store_corrupt',
       message: error?.message || String(error),
+      ...(error?.resource ? {
+        resource: error.resource,
+        limit: error.limit,
+        used: error.used,
+        runs: error.runs,
+        bytes: error.bytes,
+        elapsedMs: error.elapsedMs,
+      } : {}),
     };
   }
   const rootOperations = new Set([
@@ -5304,4 +5735,5 @@ export const collabStoreInternals = Object.freeze({
   canonicalJson,
   recordDigest,
   digestOf,
+  repositoryIdentityMatches,
 });

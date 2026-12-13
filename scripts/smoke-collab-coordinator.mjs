@@ -5418,6 +5418,148 @@ test('public_cancel_and_resume_route_through_the_same_scheduler_state_machine', 
   }
 });
 
+test('public_resolve_cancel_effect_requires_authority_and_replays_durably', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const rootReal = await realpath(root);
+    const runId = 'run-public-resolve-cancel-effect';
+    const turnId = 'turn-public-resolve';
+    const callRef = 'call-public-resolve';
+    const effectGeneration = 'effect-public-resolve-1';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: rootReal,
+        mode: 'result',
+        task: null,
+        initiatorId: 'initiator-1',
+        status: 'cancelling',
+        planRevision: 1,
+        constraints: { version: 1, participants: [] },
+        participants: [],
+        nodes: [],
+        turns: [{
+          turnId,
+          nodeId: 'node-public-resolve',
+          participantId: 'worker-a',
+          status: 'effect_unknown',
+          callRef,
+        }],
+        messages: [],
+        results: [],
+        candidates: [],
+        blocked: null,
+        scheduler: {
+          cancelIntents: {
+            'cancel-public-resolve': {
+              target: {
+                runId,
+                turnIds: [turnId],
+              },
+              cancelEffects: {
+                [turnId]: {
+                  version: 1,
+                  owner: 'fixture-adapter',
+                  generation: effectGeneration,
+                  turnId,
+                  callRef,
+                  status: 'unknown',
+                  acquiredAt: '2026-12-13T00:00:00.000Z',
+                  leaseExpiresAt: '2026-12-13T00:01:00.000Z',
+                },
+              },
+              manualResolutions: {},
+            },
+          },
+        },
+      },
+      cancelled: false,
+      cancelling: true,
+    });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [
+        initiatorBroker(),
+        participantBroker('worker-a'),
+      ],
+      writerInventory: async () => [],
+    });
+
+    const malformedResponse = await runMcpCollab({
+      root: rootReal,
+      action: 'resolve_cancel_effect',
+      runId,
+      turnId,
+      resolution: 'not_entered',
+      evidenceIdentifier: 'operator-log-missing-generation',
+      confirm: true,
+      requestId: 'resolve-cancel-effect-malformed',
+    }, handle.brokerTokens.initiator);
+    assert.equal(malformedResponse.code, 0, malformedResponse.stderr);
+    const malformed = JSON.parse(malformedResponse.response.result.content[0].text);
+    assert.equal(malformed.status, 'rejected', JSON.stringify(malformed));
+    assert.equal(malformed.code, 'invalid_request', JSON.stringify(malformed));
+
+    const resolutionRequest = {
+      root: rootReal,
+      action: 'resolve_cancel_effect',
+      runId,
+      turnId,
+      effectGeneration,
+      resolution: 'not_entered',
+      evidenceIdentifier: 'operator-verified-no-adapter-entry',
+      confirm: true,
+      requestId: 'resolve-cancel-effect-public-1',
+    };
+    const unauthorized = await handle.createBrokerClient('participant-worker-a').invoke(resolutionRequest);
+    assert.equal(unauthorized.receipt.status, 'rejected', JSON.stringify(unauthorized));
+    assert.equal(unauthorized.receipt.code, 'unauthorized', JSON.stringify(unauthorized));
+
+    const resolved = await runCliCollab(
+      resolutionRequest,
+      handle.brokerTokens.initiator,
+    );
+    assert.equal(resolved.code, 1, resolved.stderr);
+    assert.equal(resolved.receipt.status, 'effect_unknown', JSON.stringify(resolved.receipt));
+    assert.equal(
+      resolved.receipt.code,
+      'cancel_effect_manual_resolution_recorded',
+      JSON.stringify(resolved.receipt),
+    );
+
+    const replayResponse = await runMcpCollab(
+      resolutionRequest,
+      handle.brokerTokens.initiator,
+    );
+    assert.equal(replayResponse.code, 0, replayResponse.stderr);
+    const replay = JSON.parse(replayResponse.response.result.content[0].text);
+    assert.deepEqual(replay, resolved.receipt);
+    const recovered = await store.recover(runId);
+    const intent = Object.values(recovered.state.run.scheduler.cancelIntents)[0];
+    assert.equal(intent.cancelEffects[turnId], undefined);
+    assert.deepEqual(
+      intent.manualResolutions[turnId].map((item) => ({
+        effectGeneration: item.effectGeneration,
+        resolution: item.resolution,
+        evidenceIdentifier: item.evidenceIdentifier,
+      })),
+      [{
+        effectGeneration,
+        resolution: 'not_entered',
+        evidenceIdentifier: 'operator-verified-no-adapter-entry',
+      }],
+    );
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('cancel_settlement_rejects_absent_after_active_binding_is_deleted', async () => {
   const root = await makeRoot();
   await makeManagedWorktreeFixture(root, { task: 'T980' });
@@ -5676,6 +5818,131 @@ test('base_era_binding_migrates_idempotently_across_the_state_ledger_gap', async
   }
 });
 
+test('base_era_binding_migration_rejects_missing_created_at', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T991' });
+  try {
+    const {
+      CollabStore,
+      COLLAB_BINDING_REL,
+      ensureBindingLedger,
+      readClaimGeneration,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const runId = 'run-base-era-binding-missing-created-at';
+    const baseBinding = {
+      version: 1,
+      bindingId: 'binding-11111111-1111-4111-8111-111111111111',
+      runId,
+      mode: 'worktree',
+      controlRoot: await realpath(root),
+      initiatorId: 'initiator-1',
+      status: 'active',
+      task: 'T991',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T991',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T991'),
+      settledAt: null,
+      settleReason: null,
+    };
+    const bindingPath = path.join(root, COLLAB_BINDING_REL);
+    const bindingBytes = `${JSON.stringify({ version: 1, bindings: [baseBinding] }, null, 2)}\n`;
+    await writeFile(bindingPath, bindingBytes, 'utf8');
+
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T991',
+        initiatorId: 'initiator-1',
+        status: 'preparing',
+        repositoryIdentity: {
+          version: 1,
+          rootCommits: [managed.baseline],
+        },
+      },
+      rootBindingIntent: undefined,
+      rootBindingHistory: undefined,
+      acceptedCommands: {},
+      cancelled: false,
+    });
+
+    const failed = await new CollabStore({ controlRoot: root })
+      .initializeRun(runId, {})
+      .then(() => null, (error) => error);
+    assert.equal(failed?.code, 'binding_history_corrupt', String(failed?.stack || ''));
+    assert.equal(await readFile(bindingPath, 'utf8'), bindingBytes);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('base_era_binding_migration_rejects_invalid_settled_at', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T991' });
+  try {
+    const {
+      CollabStore,
+      COLLAB_BINDING_REL,
+      ensureBindingLedger,
+      readClaimGeneration,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const runId = 'run-base-era-binding-invalid-settled-at';
+    const baseBinding = {
+      version: 1,
+      bindingId: 'binding-22222222-2222-4222-8222-222222222222',
+      runId,
+      mode: 'worktree',
+      controlRoot: await realpath(root),
+      initiatorId: 'initiator-1',
+      status: 'settled',
+      task: 'T991',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T991',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T991'),
+      createdAt: '2026-12-13T00:00:00.000Z',
+      settledAt: 'not-a-timestamp',
+      settleReason: 'fixture completed',
+    };
+    const bindingPath = path.join(root, COLLAB_BINDING_REL);
+    const bindingBytes = `${JSON.stringify({ version: 1, bindings: [baseBinding] }, null, 2)}\n`;
+    await writeFile(bindingPath, bindingBytes, 'utf8');
+
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T991',
+        initiatorId: 'initiator-1',
+        status: 'completed',
+        repositoryIdentity: {
+          version: 1,
+          rootCommits: [managed.baseline],
+        },
+      },
+      rootBindingIntent: undefined,
+      rootBindingHistory: undefined,
+      acceptedCommands: {},
+      cancelled: false,
+    });
+
+    const failed = await new CollabStore({ controlRoot: root })
+      .initializeRun(runId, {})
+      .then(() => null, (error) => error);
+    assert.equal(failed?.code, 'binding_history_corrupt', String(failed?.stack || ''));
+    assert.equal(await readFile(bindingPath, 'utf8'), bindingBytes);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('repository_instance_identity_creation_is_atomic_under_256_way_concurrency', {
   timeout: 60_000,
 }, async () => {
@@ -5731,6 +5998,34 @@ test('repository_instance_identity_creation_is_atomic_under_256_way_concurrency'
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('repository_identity_comparison_is_version_specific', async () => {
+  const { collabStoreInternals } = await load(STORE_MODULE);
+  const compare = collabStoreInternals.repositoryIdentityMatches;
+  const rootA = 'a'.repeat(40);
+  const rootB = 'b'.repeat(40);
+  const common = `sha256:${'c'.repeat(64)}`;
+  const cloneA = '11111111-1111-4111-8111-111111111111';
+  const cloneB = '22222222-2222-4222-8222-222222222222';
+
+  assert.equal(compare, typeof compare === 'function' ? compare : () => false);
+  assert.equal(compare(
+    { version: 1, rootCommits: [rootA] },
+    { version: 1, rootCommits: [rootB] },
+  ), false);
+  assert.equal(compare(
+    { version: 2, cloneInstanceId: cloneA, commonDirIdentity: common, rootCommits: [rootA] },
+    { version: 2, cloneInstanceId: cloneB, commonDirIdentity: common, rootCommits: [rootA] },
+  ), false);
+  assert.equal(compare(
+    { version: 2, cloneInstanceId: cloneA, commonDirIdentity: common, rootCommits: [rootA] },
+    { version: 2, cloneInstanceId: cloneA, commonDirIdentity: common, rootCommits: [rootA] },
+  ), true);
+  assert.equal(compare(
+    { version: 4, rootCommits: [rootA] },
+    { version: 4, rootCommits: [rootA] },
+  ), false);
 });
 
 test('binding_settlement_rejects_terminal_intent_and_history_chain_corruption', async () => {
@@ -5813,6 +6108,81 @@ test('binding_settlement_rejects_terminal_intent_and_history_chain_corruption', 
       'binding_history_corrupt',
       String(brokenDigest?.stack || ''),
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('binding_settlement_rejects_an_active_record_that_diverged_from_its_publication', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T993' });
+  try {
+    const {
+      CollabStore,
+      COLLAB_BINDING_REL,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+      settleRootBinding,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const runId = 'run-binding-publication-digest';
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T993',
+        initiatorId: 'initiator-1',
+        status: 'active',
+        planRevision: 0,
+        constraints: { version: 1, participants: [] },
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    await publishRootBinding({
+      controlRoot: root,
+      runId,
+      mode: 'worktree',
+      task: 'T993',
+      initiatorId: 'initiator-1',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T993',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T993'),
+    });
+
+    const bindingPath = path.join(root, COLLAB_BINDING_REL);
+    const bindingLedger = JSON.parse(await readFile(bindingPath, 'utf8'));
+    bindingLedger.bindings.find((entry) => entry.runId === runId).initiatorId = 'mutated-initiator';
+    await writeFile(bindingPath, `${JSON.stringify(bindingLedger, null, 2)}\n`, { mode: 0o600 });
+    const historyBefore = structuredClone(
+      (await store.recover(runId)).state.rootBindingHistory,
+    );
+
+    const failed = await settleRootBinding({
+      controlRoot: root,
+      runId,
+      task: 'T993',
+      reason: 'must reject changed active evidence',
+      requireCurrentGeneration: true,
+    }).then(() => null, (error) => error);
+    assert.equal(failed?.code, 'binding_history_corrupt', String(failed?.stack || ''));
+
+    const after = await store.recover(runId);
+    assert.deepEqual(after.state.rootBindingHistory, historyBefore);
+    assert.equal(after.state.rootBindingIntent.status, 'published');
+    const activeBinding = JSON.parse(await readFile(bindingPath, 'utf8'))
+      .bindings.find((entry) => entry.runId === runId);
+    assert.equal(activeBinding.status, 'active');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -7641,6 +8011,101 @@ test('cancel_settlement_index_enforces_a_bounded_visible_backlog', async () => {
   }
 });
 
+test('cancel_settlement_census_bounds_the_active_binding_union', async () => {
+  const root = await makeRoot();
+  try {
+    const {
+      COLLAB_BINDING_REL,
+      ensureBindingLedger,
+      settlementRecoveryCensus,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const controlRoot = await realpath(root);
+    const bindings = Array.from({ length: 257 }, (_, index) => ({
+      version: 1,
+      bindingId: `binding-${String(index).padStart(8, '0')}-0000-4000-8000-000000000000`,
+      runId: `run-active-binding-overflow-${index}`,
+      mode: 'result',
+      controlRoot,
+      initiatorId: 'initiator-1',
+      status: 'active',
+      task: null,
+      executionRoot: null,
+      executionBranch: null,
+      baseSha: null,
+      claimGeneration: null,
+      createdAt: '2026-12-13T00:00:00.000Z',
+      settledAt: null,
+      settleReason: null,
+    }));
+    await writeFile(
+      path.join(root, COLLAB_BINDING_REL),
+      `${JSON.stringify({ version: 1, bindings }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+
+    const failed = await settlementRecoveryCensus(root)
+      .then(() => null, (error) => error);
+    assert.equal(failed?.code, 'cancel_settlement_backlog_full', String(failed?.stack || ''));
+    assert.equal(failed?.limit, 256);
+    assert.equal(failed?.backlog, 257);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('binding_ledger_rejects_oversized_bytes_before_parsing', async () => {
+  const root = await makeRoot();
+  try {
+    const {
+      CollabStore,
+      COLLAB_BINDING_REL,
+      ensureBindingLedger,
+      settlementRecoveryCensus,
+    } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    const runId = 'run-oversized-binding-ledger';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        status: 'active',
+      },
+      cancelled: false,
+    });
+    await writeFile(
+      path.join(root, COLLAB_BINDING_REL),
+      JSON.stringify({
+        version: 1,
+        bindings: [{
+          version: 1,
+          bindingId: 'binding-33333333-3333-4333-8333-333333333333',
+          runId,
+          mode: 'result',
+          controlRoot: await realpath(root),
+          initiatorId: 'initiator-1',
+          status: 'active',
+          task: null,
+          createdAt: '2026-12-13T00:00:00.000Z',
+          settledAt: null,
+          settleReason: null,
+          oversizedPadding: 'x'.repeat(1024 * 1024 + 1),
+        }],
+      }),
+      { mode: 0o600 },
+    );
+
+    const failed = await settlementRecoveryCensus(root)
+      .then(() => null, (error) => error);
+    assert.equal(failed?.code, 'binding_store_overflow', String(failed?.stack || ''));
+    assert.equal(failed?.limit, 1024 * 1024);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('unknown_legacy_writer_coverage_pauses_collaboration_start', async () => {
   const root = await makeRoot();
   try {
@@ -8012,6 +8477,85 @@ test('missing_binding_ledger_fails_closed_once_collaboration_store_exists', asyn
   }
 });
 
+test('legacy_guard_returns_a_visible_backlog_at_the_global_run_limit', async () => {
+  const root = await makeRoot();
+  try {
+    const { checkLegacyWriter, ensureBindingLedger } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    await Promise.all(Array.from({ length: 513 }, (_, index) => (
+      mkdir(path.join(root, '.relay', 'collab', `run-global-budget-${index}`))
+    )));
+
+    const verdict = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T952',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, false, JSON.stringify(verdict));
+    assert.equal(verdict.code, 'legacy_guard_backlog', JSON.stringify(verdict));
+    assert.equal(verdict.resource, 'runs');
+    assert.equal(verdict.limit, 512);
+    assert.equal(verdict.used, 513);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_guard_returns_a_visible_backlog_at_the_global_byte_limit', async () => {
+  const root = await makeRoot();
+  try {
+    const { checkLegacyWriter, ensureBindingLedger } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const runDir = path.join(root, '.relay', 'collab', 'run-global-byte-budget');
+    await mkdir(runDir);
+    await writeFile(
+      path.join(runDir, 'ledger.log'),
+      'x'.repeat(16 * 1024 * 1024 + 1),
+      { mode: 0o600 },
+    );
+
+    const verdict = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T953',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, false, JSON.stringify(verdict));
+    assert.equal(verdict.code, 'legacy_guard_backlog', JSON.stringify(verdict));
+    assert.equal(verdict.resource, 'bytes');
+    assert.equal(verdict.limit, 16 * 1024 * 1024);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_guard_returns_a_visible_backlog_at_the_global_time_limit', async (t) => {
+  const root = await makeRoot();
+  try {
+    const { checkLegacyWriter, ensureBindingLedger } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    await Promise.all(['one', 'two', 'three'].map((name) => (
+      mkdir(path.join(root, '.relay', 'collab', `run-global-time-${name}`))
+    )));
+    let now = 1_000;
+    t.mock.method(Date, 'now', () => {
+      now += 5_000;
+      return now;
+    });
+
+    const verdict = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T954',
+      operation: 'claim',
+    });
+    assert.equal(verdict.allowed, false, JSON.stringify(verdict));
+    assert.equal(verdict.code, 'legacy_guard_backlog', JSON.stringify(verdict));
+    assert.equal(verdict.resource, 'elapsed_ms');
+    assert.equal(verdict.limit, 10_000);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('legacy_guard_replay_cost_is_bounded', async (t) => {
   const root = await makeRoot();
   const { checkLegacyWriter, collabStoreInternals, ensureBindingLedger } = await load(STORE_MODULE);
@@ -8039,22 +8583,41 @@ test('legacy_guard_replay_cost_is_bounded', async (t) => {
     await ensureBindingLedger(root);
     const parse = JSON.parse;
     let replayed = 0;
+    let replayedRunIds = [];
     t.mock.method(JSON, 'parse', (...args) => {
       const value = parse(...args);
-      if (value?.kind === 'run_initialized') replayed++;
+      if (value?.kind === 'run_initialized') {
+        replayed++;
+        replayedRunIds.push(value.runId);
+      }
       return value;
     });
     let count = 0;
     let priorSize = 0;
-    for (const size of [0, 100, 1000]) {
+    for (const size of [0, 120, 500]) {
       while (count < size) {
         await Promise.all(Array.from({ length: 20 }, () => writeRun(count++)));
       }
       for (const pass of ['first', 'repeat']) {
         replayed = 0;
+        replayedRunIds = [];
         const start = performance.now();
         const result = await guard();
-        t.diagnostic(JSON.stringify({ size, pass, ledgerBytes, replayed, ms: performance.now() - start }));
+        t.diagnostic(JSON.stringify({
+          size,
+          pass,
+          ledgerBytes,
+          replayed,
+          uniqueReplayed: new Set(replayedRunIds).size,
+          unexpectedRunIds: replayedRunIds.filter((runId) => {
+            const match = /^history-(\d+)$/.exec(runId);
+            return !match || Number(match[1]) >= size;
+          }),
+          duplicateRunIds: replayedRunIds.filter(
+            (runId, index) => replayedRunIds.indexOf(runId) !== index,
+          ),
+          ms: performance.now() - start,
+        }));
         assert.equal(result.allowed, true, JSON.stringify(result));
         assert.equal(replayed, pass === 'first' ? size - priorSize : 0);
       }

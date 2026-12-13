@@ -1699,6 +1699,32 @@ const invokeReceipt = async ({
         identity,
       }));
       break;
+    case 'resolve_cancel_effect': {
+      const recovered = await store.recover(canonicalRequest.runId);
+      const validation = validateCollabRequest(canonicalRequest, {
+        trustedChannel: true,
+        identity,
+        capabilities: connection.capabilities,
+        confirmation: recovered.state.confirmation || null,
+        run: recovered.state.run,
+        now: Date.now(),
+      });
+      if (validation.status !== COLLAB_STATUSES.VALIDATED) {
+        receipt = validation;
+        break;
+      }
+      receipt = await scheduler.resolveCancelEffect(canonicalRequest.runId, {
+        turnId: canonicalRequest.turnId,
+        effectGeneration: canonicalRequest.effectGeneration,
+        resolution: canonicalRequest.resolution,
+        evidence: canonicalRequest.evidence || null,
+        evidenceIdentifier: canonicalRequest.evidenceIdentifier || null,
+        confirm: canonicalRequest.confirm,
+        publicRequest: validation.details.request,
+        idempotencyKey: validation.details.idempotencyKey,
+      });
+      break;
+    }
     case 'cancel': {
       const recovered = await store.recover(canonicalRequest.runId);
       const validation = validateCollabRequest(canonicalRequest, {
