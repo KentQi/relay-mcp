@@ -2269,14 +2269,14 @@ test('dead_reclaimer_with_reused_pid_is_recovered_by_start_identity', async () =
       generation: 'exited-owner-generation-id',
     })}\n`, { mode: 0o600 });
     await writeFile(reclaimPath, `${JSON.stringify({
-      version: 1,
+      version: 2,
       pid: process.pid,
       startToken: 'crashed-reclaimer-generation',
       startTokenVersion: 1,
       acquiredAt: '2026-12-10T00:00:01.000Z',
       runId,
-      token: 'crashed-reclaimer-token',
       generation: 'crashed-reclaimer-generation-id',
+      token: 'crashed-reclaimer-generation-id',
     })}\n`, { mode: 0o600 });
 
     const updated = await store.transact(runId, {}, (state) => {
@@ -2336,7 +2336,7 @@ test('dead_interrupted_reclaimer_cleanup_marker_is_recovered', async () => {
       startTokenVersion: 1,
       acquiredAt: '2026-12-10T00:00:01.000Z',
       runId,
-      token: 'dead-reclaimer-token',
+      token: 'dead-reclaimer-generation',
       generation: 'dead-reclaimer-generation',
     };
     await writeFile(lockPath, `${JSON.stringify(staleOwner)}\n`, { mode: 0o600 });
@@ -2350,7 +2350,7 @@ test('dead_interrupted_reclaimer_cleanup_marker_is_recovered', async () => {
     await writeFile(cleanupPath, `${JSON.stringify({
       ...interruptedReclaimer,
       acquiredAt: '2026-12-10T00:00:02.000Z',
-      token: 'interrupted-cleanup-token',
+      token: 'interrupted-cleanup-generation',
       generation: 'interrupted-cleanup-generation',
     })}\n`, { mode: 0o600 });
 
@@ -2370,6 +2370,104 @@ test('dead_interrupted_reclaimer_cleanup_marker_is_recovered', async () => {
       (await readdir(lockDir)).filter((name) => name.includes('.cleanup-')),
       [],
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('reclaimer_release_preserves_a_same_token_replacement', async () => {
+  const root = await makeRoot();
+  try {
+    const {
+      CollabStore,
+      collabStoreInternals,
+    } = await load(STORE_MODULE);
+    const initialStore = new CollabStore({ controlRoot: root });
+    const runId = 'run-reclaimer-release-cas';
+    await initialStore.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+
+    const exited = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const deadPid = exited.pid;
+    await new Promise((resolve, reject) => {
+      exited.once('error', reject);
+      exited.once('close', resolve);
+    });
+
+    const lockDir = path.join(root, '.relay', 'collab', '.locks');
+    const lockPath = path.join(lockDir, `${runId}.lock`);
+    const reclaimPath = path.join(lockDir, `${runId}.reclaim`);
+    const staleOwner = {
+      version: 2,
+      pid: deadPid,
+      startToken: 'dead-owner-for-release-cas',
+      startTokenVersion: 1,
+      acquiredAt: '2026-12-10T00:00:00.000Z',
+      runId,
+      token: 'dead-owner-token',
+      generation: 'dead-owner-generation',
+    };
+    const interruptedReclaimer = {
+      version: 2,
+      pid: deadPid,
+      startToken: 'dead-reclaimer-for-release-cas',
+      startTokenVersion: 1,
+      acquiredAt: '2026-12-10T00:00:01.000Z',
+      runId,
+      token: 'dead-reclaimer-generation',
+      generation: 'dead-reclaimer-generation',
+    };
+    await writeFile(lockPath, `${JSON.stringify(staleOwner)}\n`, { mode: 0o600 });
+    await writeFile(reclaimPath, `${JSON.stringify(interruptedReclaimer)}\n`, { mode: 0o600 });
+    const reclaimInfo = await lstat(reclaimPath);
+    const markerIdentity = createHash('sha256')
+      .update(`${reclaimInfo.dev}\0${reclaimInfo.ino}\0${collabStoreInternals.canonicalJson(interruptedReclaimer)}`)
+      .digest('hex')
+      .slice(0, 24);
+    const cleanupPath = `${reclaimPath}.cleanup-${markerIdentity}`;
+    const cleanupRecord = {
+      ...interruptedReclaimer,
+      acquiredAt: '2026-12-10T00:00:02.000Z',
+      token: 'interrupted-cleanup-generation',
+      generation: 'interrupted-cleanup-generation',
+    };
+    await writeFile(cleanupPath, `${JSON.stringify(cleanupRecord)}\n`, { mode: 0o600 });
+
+    let ownerReplacementPath = null;
+    const store = new CollabStore({
+      controlRoot: root,
+      faults: {
+        async afterInterruptedReclaimerAcquire({ cleanupPath: acquiredPath }) {
+          ownerReplacementPath = `${acquiredPath}.owner`;
+          await rename(acquiredPath, ownerReplacementPath);
+          await writeFile(acquiredPath, `${JSON.stringify(cleanupRecord, null, 2)}\n`, {
+            mode: 0o600,
+          });
+        },
+      },
+    });
+    const result = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    }).then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+    assert.equal(
+      result.error?.code,
+      'run_reclaimer_release_conflict',
+      String(result.error?.stack || result.value?.value || ''),
+    );
+    assert.deepEqual(
+      JSON.parse(await readFile(cleanupPath, 'utf8')),
+      cleanupRecord,
+    );
+    const ownerRecord = JSON.parse(await readFile(ownerReplacementPath, 'utf8'));
+    assert.equal(ownerRecord.runId, runId);
+    assert.equal(ownerRecord.token, ownerRecord.generation);
+    assert.equal((await lstat(cleanupPath)).ino === (await lstat(ownerReplacementPath)).ino, false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -2408,7 +2506,7 @@ test('aged_lock_does_not_evict_live_owner_with_matching_start_identity', async (
 
 test('live_owner_keeps_lock_across_competing_process_timezone_and_locale', {
   timeout: 20_000,
-  skip: !supportsProcessStartIdentity,
+  skip: !supportsProcessStartIdentity || process.platform === 'darwin',
 }, async () => {
   const root = await makeRoot();
   const fixtureDir = path.join(root, '.relay', 'cross-environment-owner');
@@ -2553,6 +2651,54 @@ test('live_legacy_owner_identity_is_preserved_fail_closed', {
     releaseOwner.resolve();
     await assert.rejects(ownerTransaction, { code: 'run_lock_lost' });
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('darwin_second_precision_owner_identity_fails_closed', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  const root = await makeRoot();
+  let child = null;
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-darwin-weak-start-token';
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+    child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore',
+    });
+    await sleep(50);
+    const startToken = await processStartToken(child.pid);
+    const lockDir = path.join(root, '.relay', 'collab', '.locks');
+    const lockPath = path.join(lockDir, `${runId}.lock`);
+    const owner = {
+      version: 2,
+      pid: child.pid,
+      startToken,
+      startTokenVersion: 1,
+      acquiredAt: new Date().toISOString(),
+      runId,
+      token: 'darwin-weak-owner-generation',
+      generation: 'darwin-weak-owner-generation',
+    };
+    await writeFile(lockPath, `${JSON.stringify(owner)}\n`, { mode: 0o600 });
+    await assert.rejects(
+      store.transact(runId, {}, (state) => {
+        state.value = 1;
+        return { state };
+      }),
+      (error) => error?.code === 'run_recovery_incomplete',
+    );
+    assert.deepEqual(JSON.parse(await readFile(lockPath, 'utf8')), owner);
+  } finally {
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -2904,7 +3050,10 @@ test('release_failure_preserves_committed_result_and_owner_record', async () => 
   }
 });
 
-test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async () => {
+test('two_processes_cannot_both_acquire_stale_lock', {
+  timeout: 30_000,
+  skip: process.platform === 'darwin',
+}, async () => {
   const root = await makeRoot();
   let reclaimer = null;
   let raceA = null;
@@ -2975,8 +3124,8 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
       startTokenVersion: 1,
       acquiredAt: '2026-12-10T00:00:01.000Z',
       runId,
-      token: 'interrupted-reclaimer-token',
       generation: 'interrupted-reclaimer-generation',
+      token: 'interrupted-reclaimer-generation',
     })}\n`, { mode: 0o600 });
     const reclaimerClosed = new Promise((resolve, reject) => {
       reclaimer.once('error', reject);
@@ -5213,7 +5362,7 @@ test('public_cancel_and_resume_route_through_the_same_scheduler_state_machine', 
   }
 });
 
-test('cancel_settlement_converges_when_root_binding_is_absent', async () => {
+test('cancel_settlement_rejects_absent_after_active_binding_is_deleted', async () => {
   const root = await makeRoot();
   await makeManagedWorktreeFixture(root, { task: 'T980' });
   let handle = null;
@@ -5265,19 +5414,129 @@ test('cancel_settlement_converges_when_root_binding_is_absent', async () => {
       requestId: 'cancel-missing-binding',
     };
     const cancelled = await client.invoke(request);
-    assert.equal(cancelled.receipt.status, 'completed', JSON.stringify(cancelled));
-    assert.equal(cancelled.receipt.details.cancelSettlement.bindingStatus, 'absent');
+    assert.equal(cancelled.receipt.status, 'effect_unknown', JSON.stringify(cancelled));
+    assert.equal(cancelled.receipt.code, 'binding_settlement_failed');
+    assert.equal(cancelled.receipt.details.binding.code, 'binding_history_corrupt');
     const recovered = await store.recover(runId);
-    assert.equal(recovered.state.cancelSettlement.status, 'settled');
-    assert.equal(recovered.state.cancelSettlement.bindingStatus, 'absent');
+    assert.equal(recovered.state.cancelSettlement.status, 'pending');
+    assert.notEqual(recovered.state.cancelSettlement.bindingStatus, 'absent');
     assert.equal(recovered.state.run.status, 'cancelled');
 
     const replay = await client.invoke(request);
-    assert.deepEqual(replay.receipt, cancelled.receipt);
+    assert.equal(replay.receipt.status, 'effect_unknown', JSON.stringify(replay));
+    assert.equal(replay.receipt.code, 'binding_settlement_failed');
+    assert.equal(replay.receipt.details.binding.code, 'binding_history_corrupt');
     const afterReplay = await store.recover(runId);
-    assert.deepEqual(afterReplay.state.cancelSettlement, recovered.state.cancelSettlement);
+    assert.equal(afterReplay.state.cancelSettlement.status, 'pending');
   } finally {
     if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('binding_publication_arms_its_durable_intent_before_ledger_write', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T985' });
+  try {
+    const {
+      CollabStore,
+      COLLAB_BINDING_REL,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-binding-intent-before-publish';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T985',
+        status: 'preparing',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    const published = await publishRootBinding({
+      controlRoot: root,
+      runId,
+      mode: 'worktree',
+      task: 'T985',
+      initiatorId: 'initiator-1',
+      deriveBinding: async () => {
+        const current = await store.recover(runId);
+        assert.equal(current.state.rootBindingIntent.status, 'armed');
+        assert.deepEqual(
+          JSON.parse(await readFile(path.join(root, COLLAB_BINDING_REL), 'utf8')).bindings,
+          [],
+        );
+        return {
+          executionRoot: managed.executionRoot,
+          executionBranch: 'relay/T985',
+          baseSha: managed.baseline,
+          claimGeneration: await readClaimGeneration(root, 'T985'),
+        };
+      },
+    });
+    assert.equal(published.bindingId, (
+      await store.recover(runId)
+    ).state.rootBindingIntent.bindingId);
+    assert.equal((await store.recover(runId)).state.rootBindingIntent.status, 'published');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('binding_absence_requires_never_armed_intent_and_replays_idempotently', async () => {
+  const root = await makeRoot();
+  try {
+    const {
+      CollabStore,
+      ensureBindingLedger,
+      settleRootBinding,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-binding-never-armed';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T986',
+        status: 'preparing',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    const absent = await settleRootBinding({
+      controlRoot: root,
+      runId,
+      task: 'T986',
+      allowMissing: true,
+    });
+    assert.equal(absent.status, 'absent');
+    assert.equal(absent.replayed, false);
+    const replay = await settleRootBinding({
+      controlRoot: root,
+      runId,
+      task: 'T986',
+      allowMissing: true,
+    });
+    assert.deepEqual(
+      { ...replay, replayed: false },
+      absent,
+    );
+    assert.equal(replay.replayed, true);
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.rootBindingIntent.status, 'absent');
+    assert.deepEqual(
+      recovered.state.rootBindingHistory.map((entry) => entry.status),
+      ['absent'],
+    );
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -6138,7 +6397,6 @@ test('legacy_guard_replay_cost_is_bounded', async (t) => {
     });
     let count = 0;
     for (const size of [0, 100, 1000]) {
-      const added = size - count;
       while (count < size) {
         await Promise.all(Array.from({ length: 20 }, () => writeRun(count++)));
       }
@@ -6148,7 +6406,7 @@ test('legacy_guard_replay_cost_is_bounded', async (t) => {
         const result = await guard();
         t.diagnostic(JSON.stringify({ size, pass, ledgerBytes, replayed, ms: performance.now() - start }));
         assert.equal(result.allowed, true, JSON.stringify(result));
-        assert.equal(replayed, pass === 'first' ? added : 0);
+        assert.equal(replayed, size);
       }
     }
     const file = path.join(dir(0), 'ledger.log');
@@ -6164,7 +6422,7 @@ test('legacy_guard_replay_cost_is_bounded', async (t) => {
   }
 });
 
-test('legacy_guard_repeat_reuses_committed_io_cache_and_invalidates_on_change', async () => {
+test('legacy_guard_replays_committed_history_without_unsafe_metadata_cache', async () => {
   const root = await makeRoot();
   try {
     const {
@@ -6199,11 +6457,9 @@ test('legacy_guard_repeat_reuses_committed_io_cache_and_invalidates_on_change', 
     await probe.close();
     const originalRead = handlePrototype.read;
     let committedReads = 0;
-    handlePrototype.read = async function blockedCommittedRead() {
+    handlePrototype.read = async function countCommittedRead(...args) {
       committedReads += 1;
-      throw Object.assign(new Error('committed history read was not expected'), {
-        code: 'EIO',
-      });
+      return originalRead.apply(this, args);
     };
     let repeated;
     try {
@@ -6211,7 +6467,7 @@ test('legacy_guard_repeat_reuses_committed_io_cache_and_invalidates_on_change', 
     } finally {
       handlePrototype.read = originalRead;
     }
-    assert.equal(committedReads, 0, 'repeat legacy guard must not reread committed history');
+    assert.ok(committedReads > 0, 'repeat legacy guard must replay committed history');
     assert.equal(repeated.allowed, true, JSON.stringify(repeated));
 
     const ledgerPath = path.join(root, '.relay', 'collab', runId, 'ledger.log');
@@ -6310,6 +6566,64 @@ test('store_publication_removes_temp_files_on_enospc', async () => {
       [],
       'artifact publication failure must remove its private temp file',
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('boundary_publication_preserves_a_replaced_temp_file', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const runId = 'run-boundary-temp-replacement';
+    const initialStore = new CollabStore({ controlRoot: root });
+    await initialStore.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+    const runDir = await initialStore.runDir(runId);
+    const boundaryPath = path.join(runDir, 'boundary.json');
+    const targetBefore = await readFile(boundaryPath);
+    let hookReached = false;
+    let ownerReplacementPath = null;
+    let replacementBytes = null;
+    const store = new CollabStore({
+      controlRoot: root,
+      faults: {
+        async afterBoundaryTempSync({ temp }) {
+          hookReached = true;
+          ownerReplacementPath = `${temp}.owner-replaced`;
+          replacementBytes = Buffer.from('{"replacement":true}\n');
+          await rename(temp, ownerReplacementPath);
+          await writeFile(temp, replacementBytes, { mode: 0o600 });
+        },
+      },
+    });
+    const result = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    }).then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+    assert.equal(hookReached, true, 'publication fault barrier must be reached');
+    assert.equal(
+      result.error?.code,
+      'publication_target_replaced',
+      String(result.error?.stack || ''),
+    );
+    assert.equal(
+      result.error?.cleanupFailures?.[0]?.code,
+      'publication_cleanup_preserved_foreign_file',
+      JSON.stringify(result.error?.cleanupFailures || []),
+    );
+    const ownerBytes = await readFile(ownerReplacementPath, 'utf8');
+    assert.match(ownerBytes, /"seq": 2/);
+    assert.deepEqual(await readFile(boundaryPath), targetBefore);
+    const tempNames = (await readdir(runDir))
+      .filter((name) => name.startsWith('.boundary.json.') && name.endsWith('.tmp'));
+    assert.equal(tempNames.length, 1);
+    assert.deepEqual(await readFile(path.join(runDir, tempNames[0])), replacementBytes);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -6783,8 +7097,8 @@ test('legacy_guard_rejects_ambiguous_durable_worktree_authority_even_when_bindin
     const {
       CollabStore,
       checkLegacyWriter,
+      COLLAB_BINDING_REL,
       ensureBindingLedger,
-      publishRootBinding,
     } = await load(STORE_MODULE);
     const { relayClaim } = await load(SESSION_MODULE);
     await ensureBindingLedger(root);
@@ -6801,12 +7115,22 @@ test('legacy_guard_rejects_ambiguous_durable_worktree_authority_even_when_bindin
       acceptedCommands: {},
       cancelled: false,
     });
-    await publishRootBinding({
-      controlRoot: root,
-      runId,
-      mode: 'result',
-      initiatorId: 'initiator-1',
-    });
+    await writeFile(path.join(root, COLLAB_BINDING_REL), `${JSON.stringify({
+      version: 1,
+      bindings: [{
+        version: 1,
+        bindingId: 'binding-ambiguous-result-claim',
+        runId,
+        mode: 'result',
+        controlRoot: await realpath(root),
+        initiatorId: 'initiator-1',
+        status: 'active',
+        task: null,
+        createdAt: new Date().toISOString(),
+        settledAt: null,
+        settleReason: null,
+      }],
+    }, null, 2)}\n`, { mode: 0o600 });
 
     const runDir = await store.runDir(runId);
     const ledger = path.join(runDir, 'ledger.log');

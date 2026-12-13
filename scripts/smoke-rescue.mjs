@@ -1417,6 +1417,20 @@ try {
     });
     ok(takeover.status === 1 && /managed_binding_active|协作 run|协作绑定/.test(out(takeover)),
       'taskless takeover 被 active managed binding 拒绝', out(takeover).slice(0, 900));
+    const hintedTakeover = cli(repo, 'relay_rescue', {
+      action: 'takeover',
+      id,
+      model: 'taskless-binding-hinted-taker',
+      confirm: true,
+      task: 'T999',
+      acceptance: TAKEOVER_ACCEPTANCE,
+    });
+    ok(
+      hintedTakeover.status === 1
+        && /managed_binding_active|协作 run|协作绑定/.test(out(hintedTakeover)),
+      'taskless takeover 不得用任意 task hint 降级为 T999 scope',
+      out(hintedTakeover).slice(0, 900),
+    );
     ok(read(path.join(repo, 'TASKS.md')) === tasksBefore,
       '被拒绝的 taskless takeover 不改写 TASKS.md');
     ok(!JSON.parse(read(statePath)).takeover,
