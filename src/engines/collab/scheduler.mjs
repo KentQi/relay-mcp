@@ -3239,7 +3239,7 @@ export class CollabScheduler {
           if (
             (!nodeId || node.nodeId === nodeId)
             && (
-              ['blocked', 'waiting', 'effect_unknown'].includes(node.status)
+              ['blocked', 'waiting', 'effect_unknown', 'failed'].includes(node.status)
               || (node.status === 'cancelled' && terminatedCancellation)
             )
           ) {
@@ -4660,6 +4660,18 @@ export class CollabScheduler {
           const run = state.run;
           const scheduler = ensureSchedulerState(run);
           const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
+          const node = nodeOf(run, prepared.node.nodeId);
+          if (cancellationCommitted(state, turn, node)) {
+            return {
+              state,
+              events: [{
+                type: 'late_effect_unknown_ignored_after_cancellation',
+                turnId: prepared.turn.turnId,
+                callRef: callRef || turn?.callRef || null,
+                reason: message,
+              }],
+            };
+          }
           const committedResult = turn ? terminalResultForTurn(run, turn) : null;
           const committedReceipt = error?.committedReceipt;
           const receiptCommitted = (
@@ -4688,7 +4700,6 @@ export class CollabScheduler {
                 : [],
             };
           }
-          const node = nodeOf(run, prepared.node.nodeId);
           const callRefBinding = bindTurnCallRef(run, turn, callRef);
           const persistedCallRef = callRefBinding.callRef || turn?.callRef || null;
           if (turn) {

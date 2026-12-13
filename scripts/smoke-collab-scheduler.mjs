@@ -3981,3 +3981,192 @@ test('plan_replay_preserves_active_node_cancel_and_prior_receipt', async () => {
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+test('committed_cancel_ignores_a_late_adapter_report', async () => {
+  const started = deferred();
+  const releaseTurn = deferred();
+  const reportReady = deferred();
+  const releaseReport = deferred();
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => {
+      started.resolve();
+      await releaseTurn.promise;
+      return { outcome: 'propose', body: { late: true } };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-committed-cancel-late-report',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await started.promise;
+    const before = await fixture.scheduler.status(fixture.runId);
+    const activeTurn = before.run.turns.find((turn) => turn.status === 'active');
+    assert.ok(activeTurn);
+    assert.equal(before.run.scheduler.executionSlots.a, activeTurn.turnId);
+
+    const report = fixture.scheduler.report.bind(fixture.scheduler);
+    let delayed = false;
+    fixture.scheduler.report = async (request, options) => {
+      if (!delayed && request.requestId === `adapter-report-${activeTurn.turnId}`) {
+        delayed = true;
+        reportReady.resolve();
+        await releaseReport.promise;
+      }
+      return report(request, options);
+    };
+
+    releaseTurn.resolve();
+    await reportReady.promise;
+    // The adapter report passed its active-turn read and is now racing this
+    // committed cancellation transaction.
+    const cancellation = await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.cancelled = true;
+      state.cancelling = false;
+      state.run.status = 'cancelled';
+      state.run.blocked = null;
+      state.run.scheduler.executionSlots = {};
+      state.run.scheduler.blocked = null;
+      for (const turn of state.run.turns) {
+        if (turn.status === 'active') {
+          turn.status = 'cancelled';
+          turn.permissionStatus = 'cancelled';
+          turn.terminationEvidence = {
+            status: 'terminated',
+            callRef: turn.callRef,
+            termination: { exited: true, reason: 'fixture cancellation committed' },
+          };
+        }
+      }
+      for (const item of state.run.nodes) item.status = 'cancelled';
+      return {
+        state,
+        events: [{ type: 'cancel_committed' }],
+      };
+    });
+    assert.equal(cancellation.run.status, 'cancelled');
+    releaseReport.resolve();
+    const result = await running;
+    assert.equal(result.status, 'cancelled', JSON.stringify(result));
+
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.cancelled, true);
+    assert.equal(recovered.state.cancelling, false);
+    assert.equal(recovered.state.run.status, 'cancelled');
+    assert.equal(recovered.state.run.turns[0].status, 'cancelled');
+    assert.equal(recovered.state.run.nodes[0].status, 'cancelled');
+    assert.equal(recovered.state.run.scheduler.executionSlots.a, undefined);
+    assert.equal(recovered.state.run.results.length, 0);
+    assert.equal(
+      recovered.events.some((event) => (
+        event.type === 'late_effect_unknown_ignored_after_cancellation'
+        && event.turnId === activeTurn.turnId
+      )),
+      true,
+      JSON.stringify(recovered.events),
+    );
+  } finally {
+    releaseTurn.resolve();
+    releaseReport.resolve();
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('resume_retries_an_explicitly_failed_node_within_turn_budget', async () => {
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async ({ attempt }) => {
+      if (attempt === 1) {
+        return {
+          outcome: 'fail',
+          body: {
+            error: {
+              code: 'retryable_fixture_failure',
+              message: 'retry after an explicit resume',
+            },
+          },
+        };
+      }
+      return { outcome: 'propose', body: { retriedOnAttempt: attempt } };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-resume-failed-node',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    limits: { maxTurns: 2 },
+  });
+  try {
+    const failedRun = await fixture.scheduler.run(fixture.runId);
+    assert.equal(failedRun.status, 'blocked', JSON.stringify(failedRun));
+    assert.equal(failedRun.blocked.code, 'node_failed', JSON.stringify(failedRun));
+    const failed = await fixture.store.recover(fixture.runId);
+    assert.equal(failed.state.run.turns[0].status, 'failed');
+    assert.equal(failed.state.run.nodes[0].status, 'failed');
+    assert.equal(failed.state.run.scheduler.turnCounter, 1);
+    assert.equal(adapter.calls, 1);
+
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-failed-node',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 2);
+
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.run.status, 'completed');
+    assert.equal(recovered.state.run.nodes[0].status, 'completed');
+    assert.equal(recovered.state.run.turns[0].status, 'failed');
+    assert.equal(recovered.state.run.turns[1].status, 'completed');
+    assert.equal(recovered.state.run.scheduler.turnCounter, 2);
+    assert.equal(recovered.state.run.results.length, 1);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('failed_node_resume_does_not_waive_the_turn_budget', async () => {
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => ({
+      outcome: 'fail',
+      body: {
+        error: {
+          code: 'fixture_failure',
+          message: 'fixture failure consumes the turn budget',
+        },
+      },
+    }),
+  });
+  const fixture = await setupRun({
+    runId: 'run-resume-failed-node-budget',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    limits: { maxTurns: 1 },
+  });
+  try {
+    const failedRun = await fixture.scheduler.run(fixture.runId);
+    assert.equal(failedRun.status, 'blocked');
+    assert.equal(failedRun.blocked.code, 'node_failed');
+
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-failed-node-without-budget',
+    });
+    assert.equal(resumed.status, 'blocked', JSON.stringify(resumed));
+    assert.equal(resumed.blocked.code, 'turn_budget_exhausted', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 1);
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.run.scheduler.turnCounter, 1);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
