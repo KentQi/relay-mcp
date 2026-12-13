@@ -11,6 +11,7 @@ import {
 import { validateCollabExecutionFenceHandle } from '../execution-fence.mjs';
 import {
   completeProcessTree,
+  observeProcessTreeExit,
   registerProcessTree,
 } from '../platform.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
@@ -134,6 +135,8 @@ export const defaultCommandRunner = async ({
   onStdoutLine = null,
   terminationGraceMs = 1000,
   registerTree = registerProcessTree,
+  completeTree = completeProcessTree,
+  observeTreeExit = observeProcessTreeExit,
 }) =>
   new Promise((resolve) => {
     const child = spawn(binary, args, {
@@ -151,6 +154,7 @@ export const defaultCommandRunner = async ({
     let killTimer = null;
     let registration = null;
     let registeredTree = null;
+    let completedTree = null;
     let registrationError = null;
     const sentSignals = [];
     const emitStdoutLine = (line) => {
@@ -181,14 +185,18 @@ export const defaultCommandRunner = async ({
       emitStdoutLine(line);
     };
 
-    const finish = (value) => {
+    const finish = (value, { exitObserved = false } = {}) => {
       if (settled) return;
       flushStdoutLine();
       settled = true;
       if (killTimer) clearTimeout(killTimer);
       Promise.resolve(registration)
         .then(async () => {
-          if (!registration) return { state: 'dead', reason: 'not_registered' };
+          if (!registration) {
+            return exitObserved
+              ? { state: 'dead', reason: 'not_registered' }
+              : { state: 'unconfirmable', reason: 'child_exit_unobserved' };
+          }
           if (registrationError) {
             return {
               state: 'unconfirmable',
@@ -210,7 +218,21 @@ export const defaultCommandRunner = async ({
               reason: 'ownership_not_established',
             };
           }
-          return completeProcessTree(registeredTree);
+          completedTree = registeredTree;
+          if (exitObserved) {
+            try {
+              completedTree = await observeTreeExit(registeredTree, {
+                exitCode: value.exitCode ?? null,
+                signal: value.signal ?? null,
+              });
+            } catch (error) {
+              return {
+                state: 'unconfirmable',
+                reason: error?.code || 'process_exit_observation_failed',
+              };
+            }
+          }
+          return completeTree(completedTree);
         })
         .catch((error) => ({
           state: 'unconfirmable',
@@ -231,7 +253,7 @@ export const defaultCommandRunner = async ({
               effect: exited ? 'exited' : 'effect_unknown',
               exitCode: value.exitCode ?? null,
               signal: value.signal ?? null,
-              processTree: registeredTree?.record || null,
+              processTree: completedTree?.record || registeredTree?.record || null,
               processTreeState: completion.state,
               processTreeReason: completion.reason,
               ownershipError: registrationError?.code || null,
@@ -275,12 +297,15 @@ export const defaultCommandRunner = async ({
       stderr += chunk.toString('utf8');
     });
     child.on('error', (error) => {
-      finish({
-        exitCode: null,
-        signal: null,
-        stdout,
-        stderr: `${stderr}${safeMessage(error)}`,
-      });
+      stderr += safeMessage(error);
+      if (!Number.isSafeInteger(child.pid)) {
+        finish({
+          exitCode: null,
+          signal: null,
+          stdout,
+          stderr,
+        }, { exitObserved: false });
+      }
     });
     child.on('close', (exitCode, childSignal) => {
       finish({
@@ -291,7 +316,7 @@ export const defaultCommandRunner = async ({
           ? `${stderr}${safeMessage(registrationError)}`
           : stderr,
         aborted: aborted || Boolean(registrationError),
-      });
+      }, { exitObserved: true });
     });
 
     if (signal) {
@@ -299,12 +324,10 @@ export const defaultCommandRunner = async ({
       else signal.addEventListener('abort', terminate, { once: true });
     }
     child.stdin.on('error', (error) => {
-      finish({
-        exitCode: null,
-        signal: null,
-        stdout,
-        stderr: `${stderr}${safeMessage(error)}`,
-      });
+      stderr += safeMessage(error);
+      // A closed stdin pipe only proves that the transport is unavailable.
+      // Terminate the child, but wait for its close event before recording exit.
+      terminate();
     });
     const ledgerDir = process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR;
     const rootIdentity = process.env.RELAY_COLLAB_PROCESS_TREE_ROOT;

@@ -1421,6 +1421,36 @@ export const createKimiAcpAdapter = (options = {}) => {
     return runtime.finalReceipt;
   };
 
+  const retireTimedOutPrompt = async (runtime, error) => {
+    if (!isTimeout(error)) return null;
+    const { session, rpc } = runtime;
+    session.activeTurn = null;
+    session.status = 'effect_unknown';
+    let cancellationError = null;
+    try {
+      await rpc.notify('session/cancel', {
+        sessionId: session.officialSessionId,
+      });
+    } catch (failure) {
+      cancellationError = transportFailure(failure, 'session/cancel');
+    }
+    // The timed-out prompt can no longer carry a trustworthy turn identity.
+    // Retire this generation before closing so late notifications cannot
+    // attach to a prompt accepted by a rebuilt transport.
+    clearTransportGeneration();
+    const termination = await rpc.close({ force: true }).catch((closeError) => ({
+      exited: false,
+      error: safeMessage(closeError),
+    }));
+    runtime.timeoutIsolation = {
+      cancelMethod: 'session/cancel',
+      cancellationError,
+      transportGeneration: session.transportGeneration ?? null,
+      termination,
+    };
+    return runtime.timeoutIsolation;
+  };
+
   // Expose each request exactly once, even if ACP queues several before the first decision.
   const nextPermission = (turn) => turn.permissionRequests.find((item) => !item.respondedAt);
 
@@ -2022,6 +2052,7 @@ export const createKimiAcpAdapter = (options = {}) => {
             }],
           }, {
             timeoutMs: promptTimeoutMs,
+            timeoutNotification: false,
           })
         ));
         runtime.finalizePromise = promptPromise.then(
@@ -2032,11 +2063,12 @@ export const createKimiAcpAdapter = (options = {}) => {
             };
             return finalizeTurn(runtime);
           },
-          (error) => {
+          async (error) => {
             runtime.promptOutcome = {
               ok: false,
               error,
             };
+            await retireTimedOutPrompt(runtime, error);
             return finalizeTurn(runtime);
           },
         );

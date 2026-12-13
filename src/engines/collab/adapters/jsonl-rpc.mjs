@@ -457,14 +457,19 @@ export const createJsonlRpc = (options = {}) => {
       defaultRequestTimeoutMs,
       1,
     );
+    const timeoutNotification = requestOptions.timeoutNotification === undefined
+      ? {
+          method: '$/cancelRequest',
+          params: { id, reason: 'timeout' },
+        }
+      : requestOptions.timeoutNotification;
     const result = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(idKey(id));
         reject(new JsonlRpcError('rpc_timeout', `JSONL RPC ${method} timed out after ${timeoutMs}ms`));
-        void sendMessage({
-          method: '$/cancelRequest',
-          params: { id, reason: 'timeout' },
-        }).catch(() => {});
+        if (timeoutNotification !== false) {
+          void sendMessage(timeoutNotification).catch(() => {});
+        }
       }, timeoutMs);
       pending.set(idKey(id), {
         method,
