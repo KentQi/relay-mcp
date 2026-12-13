@@ -81,6 +81,7 @@ const setupRun = async ({
   faults = null,
   authorizeDispatch = null,
   worktreeManager = null,
+  cleanupTimeoutMs = 5_000,
 }) => {
   const root = await makeRoot();
   const { CollabStore } = await load(STORE_MODULE);
@@ -116,6 +117,7 @@ const setupRun = async ({
     adapters,
     authorizeDispatch,
     worktreeManager,
+    cleanupTimeoutMs,
     limits: {
       maxConcurrent: 4,
       maxTurns: 20,
@@ -4522,6 +4524,177 @@ test('store_with_run_effect_serializes_transactions_until_effect_entry', async (
     assert.equal(transactionEntered, true);
   } finally {
     releaseEffect.resolve();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('abandonment_journal_precedes_bounded_session_cleanup_and_retries_original_handle', async () => {
+  const openStarted = deferred();
+  const releaseOpen = deferred();
+  const closeStarted = deferred();
+  const releaseClose = deferred();
+  const receivedHandles = [];
+  let closeAttempts = 0;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.openSession = async (context) => {
+    openStarted.resolve();
+    await releaseOpen.promise;
+    return {
+      handle: 'journal-session-a',
+      expectedRoot: context.controlRoot,
+      participantId: 'a',
+      adapterId: 'a',
+      cwd: context.cwd || null,
+    };
+  };
+  adapter.closeSession = async (session) => {
+    closeAttempts += 1;
+    receivedHandles.push(structuredClone(session));
+    if (closeAttempts === 1) {
+      closeStarted.resolve();
+      await releaseClose.promise;
+    }
+    return { ok: true, status: 'closed' };
+  };
+  const fixture = await setupRun({
+    runId: 'run-cleanup-journal-session',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    cleanupTimeoutMs: 250,
+  });
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await openStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releaseOpen.resolve();
+    await closeStarted.promise;
+
+    const pending = await fixture.store.recover(fixture.runId);
+    const pendingRecord = pending.state.run.scheduler.abandonedDispatches?.[0];
+    assert.ok(pendingRecord, JSON.stringify(pending.state.run.scheduler));
+    assert.equal(pendingRecord.cleanup.status, 'pending');
+    assert.equal(pendingRecord.session.handle, 'journal-session-a');
+
+    const bounded = await Promise.race([
+      running.then(() => 'settled', () => 'settled'),
+      new Promise((resolve) => setTimeout(() => resolve('timeout'), 1_000)),
+    ]);
+    assert.equal(bounded, 'settled');
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+    assert.equal(failedRecord.cleanup.session.code, 'session_close_timeout');
+    assert.equal(failedRecord.session.handle, 'journal-session-a');
+    assert.equal(fixture.scheduler.runtime.liveSessions.size, 1);
+    assert.notEqual(
+      [...fixture.scheduler.runtime.liveSessions.values()][0].closed,
+      true,
+    );
+
+    releaseClose.resolve();
+    const retried = await fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'completed', JSON.stringify(retried));
+    assert.equal(closeAttempts, 2);
+    assert.equal(receivedHandles[0].handle, 'journal-session-a');
+    assert.equal(receivedHandles[1].handle, 'journal-session-a');
+    assert.equal(fixture.scheduler.runtime.liveSessions.size, 0);
+    const completed = await fixture.store.recover(fixture.runId);
+    const completedRecord = completed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(completedRecord.cleanup.status, 'completed');
+    assert.equal(completedRecord.cleanup.session.status, 'closed');
+  } finally {
+    releaseOpen.resolve();
+    releaseClose.resolve();
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('abandonment_journal_precedes_bounded_workspace_release_and_retries_original_handle', async () => {
+  const prepareStarted = deferred();
+  const releasePrepare = deferred();
+  const releaseStarted = deferred();
+  const releaseFirst = deferred();
+  let releaseAttempts = 0;
+  let workspacePath = null;
+  const worktreeManager = {
+    async releaseWriterWorktree() {
+      releaseAttempts += 1;
+      if (releaseAttempts === 1) {
+        releaseStarted.resolve();
+        await releaseFirst.promise;
+      }
+      await rm(workspacePath, { recursive: true, force: true });
+      return { ok: true, status: 'released' };
+    },
+  };
+  const fixture = await setupRun({
+    runId: 'run-cleanup-journal-workspace',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: createSyntheticAdapter({ adapterId: 'a' }) },
+    worktreeManager,
+    cleanupTimeoutMs: 250,
+  });
+  workspacePath = path.join(fixture.root, 'journal-result-workspace');
+  fixture.scheduler.runtime.prepareWorkspace = async () => {
+    await mkdir(workspacePath, { recursive: true });
+    prepareStarted.resolve();
+    await releasePrepare.promise;
+    return {
+      ok: true,
+      status: 'ready',
+      workspace: {
+        path: workspacePath,
+        writeScope: [],
+        executionFence: {},
+      },
+      executionFence: {},
+    };
+  };
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await prepareStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+    releasePrepare.resolve();
+    await releaseStarted.promise;
+
+    const pending = await fixture.store.recover(fixture.runId);
+    const pendingRecord = pending.state.run.scheduler.abandonedDispatches?.[0];
+    assert.ok(pendingRecord, JSON.stringify(pending.state.run.scheduler));
+    assert.equal(pendingRecord.cleanup.status, 'pending');
+    assert.equal(pendingRecord.workspace.path, workspacePath);
+
+    const bounded = await Promise.race([
+      running.then(() => 'settled', () => 'settled'),
+      new Promise((resolve) => setTimeout(() => resolve('timeout'), 1_000)),
+    ]);
+    assert.equal(bounded, 'settled');
+    const failed = await fixture.store.recover(fixture.runId);
+    const failedRecord = failed.state.run.scheduler.abandonedDispatches[0];
+    assert.equal(failedRecord.cleanup.status, 'retryable');
+    assert.equal(failedRecord.cleanup.workspace.code, 'workspace_release_timeout');
+    assert.equal(failedRecord.workspace.path, workspacePath);
+    await access(workspacePath);
+
+    releaseFirst.resolve();
+    const retried = await fixture.scheduler.retryAbandonedDispatch(
+      fixture.runId,
+      failedRecord.cleanupId,
+    );
+    assert.equal(retried.cleanup.status, 'completed', JSON.stringify(retried));
+    assert.equal(releaseAttempts, 2);
+    await assert.rejects(access(workspacePath), { code: 'ENOENT' });
+  } finally {
+    releasePrepare.resolve();
+    releaseFirst.resolve();
+    await running?.catch(() => {});
     await rm(fixture.root, { recursive: true, force: true });
   }
 });

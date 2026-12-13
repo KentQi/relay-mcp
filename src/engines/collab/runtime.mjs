@@ -139,6 +139,26 @@ const failure = (status, code, message, details = null) => ({
   details,
 });
 
+const withTimeout = async (promise, timeoutMs, {
+  code = 'operation_timeout',
+  message = 'operation timed out',
+} = {}) => {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(Object.assign(new Error(message), { code }));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+};
+
 const hasEvidenceValue = (value) => {
   if (typeof value === 'string') return value.trim() !== '';
   if (Array.isArray(value)) return value.length > 0;
@@ -766,27 +786,33 @@ export class CollabRuntime {
   async closeSession(adapter, session, {
     runId = session?.runId || null,
     participantId = session?.participantId || null,
+    timeoutMs = null,
   } = {}) {
-    let receipt = success('closed');
+    let receipt;
     try {
       if (typeof adapter?.closeSession === 'function') {
-        const closed = await adapter.closeSession(session);
+        const closed = await withTimeout(adapter.closeSession(session), timeoutMs, {
+          code: 'session_close_timeout',
+          message: `session close for ${participantId || 'unknown participant'} timed out`,
+        });
         receipt = receiptLike(closed)
           ? (closed.ok === true
               ? closed
               : normalizedFailure(closed, 'closeSession'))
           : success('closed', { receipt: sanitize(closed ?? null) });
+      } else {
+        receipt = success('closed');
       }
-      if (session && typeof session === 'object') session.closed = true;
     } catch (error) {
-      receipt = failure(
+      return failure(
         'error',
         error?.code || 'adapter_error',
         error?.message || String(error),
       );
-    } finally {
-      this.releaseSessionBindings({ runId, participantId });
     }
+    if (!receipt.ok) return receipt;
+    if (session && typeof session === 'object') session.closed = true;
+    this.releaseSessionBindings({ runId, participantId });
     return receipt;
   }
 

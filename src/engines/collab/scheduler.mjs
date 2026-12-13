@@ -716,8 +716,12 @@ export class CollabScheduler {
     runtime = null,
     worktreeManager = null,
     invokeInitiatorAction = null,
+    cleanupTimeoutMs = 5_000,
   } = {}) {
     if (!store) throw new TypeError('CollabScheduler requires a durable CollabStore transaction interface');
+    if (!Number.isSafeInteger(cleanupTimeoutMs) || cleanupTimeoutMs <= 0) {
+      throw new TypeError('cleanupTimeoutMs must be a positive safe integer');
+    }
     this.store = store;
     this.adapters = adapters instanceof Map ? Object.fromEntries(adapters) : adapters;
     this.limits = normalizeSchedulerLimits(limits);
@@ -726,6 +730,7 @@ export class CollabScheduler {
     this.invokeInitiatorAction = invokeInitiatorAction;
     this.worktreeManager = worktreeManager || runtime?.worktreeManager || null;
     this.onResultAccepted = onResultAccepted;
+    this.cleanupTimeoutMs = cleanupTimeoutMs;
     this.runtime = runtime || new CollabRuntime({
       controlRoot: store.controlRoot || null,
       worktreeManager: this.worktreeManager,
@@ -5062,6 +5067,203 @@ export class CollabScheduler {
     return this.#dispatchStillCurrentState(recovered.state, runId, prepared);
   }
 
+  async #writeAbandonmentJournal({
+    runId,
+    prepared,
+    session,
+    workspaceReceipt,
+    reason,
+  }) {
+    const cleanupId = randomUUID();
+    const createdAt = new Date(this.now()).toISOString();
+    await this.store.transact(runId, {}, (state) => {
+      const scheduler = ensureSchedulerState(state.run);
+      scheduler.abandonedDispatches = Array.isArray(scheduler.abandonedDispatches)
+        ? scheduler.abandonedDispatches
+        : [];
+      const record = {
+        cleanupId,
+        turnId: prepared.turn.turnId,
+        nodeId: prepared.node.nodeId,
+        participantId: prepared.participant.participantId,
+        adapterId: prepared.participant.adapterId,
+        reason,
+        createdAt,
+        updatedAt: createdAt,
+        attempts: 1,
+        session: this.runtime.sessionRecord(session),
+        workspace: this.runtime.workspaceRecord(workspaceReceipt?.workspace || null),
+        cleanup: {
+          status: 'pending',
+          startedAt: createdAt,
+          completedAt: null,
+          session: session ? { status: 'pending' } : null,
+          workspace: workspaceReceipt?.workspace ? { status: 'pending' } : null,
+          error: null,
+        },
+      };
+      scheduler.abandonedDispatches.push(record);
+      return {
+        state,
+        events: [{
+          type: 'dispatch_cleanup_pending',
+          cleanupId,
+          turnId: prepared.turn.turnId,
+          nodeId: prepared.node.nodeId,
+          reason,
+        }],
+      };
+    });
+    return cleanupId;
+  }
+
+  async #updateAbandonmentJournal(runId, cleanupId, cleanup) {
+    const updatedAt = new Date(this.now()).toISOString();
+    return this.store.transact(runId, {}, (state) => {
+      const scheduler = ensureSchedulerState(state.run);
+      const record = (scheduler.abandonedDispatches || []).find(
+        (item) => item.cleanupId === cleanupId,
+      );
+      if (!record) {
+        throw Object.assign(
+          new Error(`abandoned dispatch ${cleanupId} is missing`),
+          { code: 'dispatch_cleanup_missing' },
+        );
+      }
+      record.updatedAt = updatedAt;
+      record.cleanup = {
+        ...clone(cleanup),
+        completedAt: updatedAt,
+      };
+      if (cleanup.session?.ok === true) {
+        record.session = {
+          ...(record.session || {}),
+          closed: true,
+        };
+      }
+      if (cleanup.workspace?.ok === true) {
+        record.workspace = cleanup.workspace.worktree
+          ? clone(cleanup.workspace.worktree)
+          : {
+              ...(record.workspace || {}),
+              status: 'released',
+              releasedAt: updatedAt,
+            };
+      }
+      return {
+        state,
+        events: [{
+          type: cleanup.status === 'completed'
+            ? 'dispatch_cleanup_completed'
+            : 'dispatch_cleanup_retryable',
+          cleanupId,
+          turnId: record.turnId,
+          nodeId: record.nodeId,
+        }, {
+          type: 'dispatch_abandoned',
+          cleanupId,
+          turnId: record.turnId,
+          nodeId: record.nodeId,
+          reason: record.reason,
+          cleanup: clone(cleanup),
+        }],
+      };
+    });
+  }
+
+  async #boundedCleanup(promise, code, message) {
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(Object.assign(new Error(message), { code }));
+          }, this.cleanupTimeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async #performAbandonedCleanup(runId, record, adapter) {
+    const cleanup = {
+      status: 'pending',
+      startedAt: new Date(this.now()).toISOString(),
+      completedAt: null,
+      session: clone(record.cleanup?.session || null),
+      workspace: clone(record.cleanup?.workspace || null),
+      error: null,
+    };
+    if (record.session && cleanup.session?.ok !== true) {
+      if (!adapter) {
+        cleanup.session = {
+          ok: false,
+          code: 'session_adapter_unavailable',
+          message: 'the original session adapter is unavailable for cleanup retry',
+        };
+      } else {
+        try {
+          cleanup.session = await this.runtime.closeSession(
+            adapter,
+            clone(record.session),
+            {
+              runId,
+              participantId: record.participantId,
+              timeoutMs: this.cleanupTimeoutMs,
+            },
+          );
+        } catch (error) {
+          cleanup.session = {
+            ok: false,
+            code: error?.code || 'session_cleanup_failed',
+            message: error?.message || String(error),
+          };
+        }
+      }
+    }
+    if (record.workspace && cleanup.workspace?.ok !== true) {
+      const release = this.worktreeManager?.releaseWriterWorktree;
+      if (typeof release !== 'function') {
+        cleanup.workspace = {
+          ok: false,
+          code: 'workspace_release_unavailable',
+          message: 'the workspace manager cannot release the abandoned dispatch workspace',
+        };
+      } else {
+        try {
+          cleanup.workspace = await this.#boundedCleanup(
+            Promise.resolve().then(() => release.call(this.worktreeManager, {
+              runId,
+              nodeId: record.nodeId,
+            })),
+            'workspace_release_timeout',
+            `workspace release for ${record.nodeId} timed out`,
+          );
+        } catch (error) {
+          cleanup.workspace = {
+            ok: false,
+            code: error?.code || 'workspace_release_failed',
+            message: error?.message || String(error),
+          };
+        }
+      }
+    }
+    const receipts = [cleanup.session, cleanup.workspace].filter(Boolean);
+    const completed = receipts.every((receipt) => receipt.ok === true);
+    cleanup.status = completed ? 'completed' : 'retryable';
+    cleanup.completedAt = completed ? new Date(this.now()).toISOString() : null;
+    const failed = receipts.find((receipt) => receipt.ok !== true);
+    cleanup.error = failed
+      ? {
+          code: failed.code || 'cleanup_failed',
+          message: failed.message || 'dispatch cleanup did not complete',
+        }
+      : null;
+    return cleanup;
+  }
+
   async #abandonDispatch({
     runId,
     prepared,
@@ -5070,74 +5272,71 @@ export class CollabScheduler {
     workspaceReceipt = null,
     reason,
   }) {
-    const cleanup = {
-      session: null,
-      workspace: null,
-    };
-    if (session && adapter) {
-      try {
-        cleanup.session = await this.runtime.closeSession(adapter, session, {
-          runId,
-          participantId: prepared.participant.participantId,
-        });
-      } catch (error) {
-        cleanup.session = {
-          ok: false,
-          code: error?.code || 'session_cleanup_failed',
-          message: error?.message || String(error),
-        };
-      }
+    const cleanupId = await this.#writeAbandonmentJournal({
+      runId,
+      prepared,
+      session,
+      workspaceReceipt,
+      reason,
+    });
+    const recovered = await this.store.recover(runId);
+    const record = recovered.state.run.scheduler.abandonedDispatches.find(
+      (item) => item.cleanupId === cleanupId,
+    );
+    const cleanup = await this.#performAbandonedCleanup(runId, record, adapter);
+    const updated = await this.#updateAbandonmentJournal(runId, cleanupId, cleanup);
+    return updated.run.scheduler.abandonedDispatches.find(
+      (item) => item.cleanupId === cleanupId,
+    ).cleanup;
+  }
+
+  async retryAbandonedDispatch(runId, cleanupId) {
+    const recovered = await this.store.recover(runId);
+    const current = (recovered.state.run.scheduler.abandonedDispatches || []).find(
+      (item) => item.cleanupId === cleanupId,
+    );
+    if (!current) {
+      return rejected(
+        'retry_cleanup',
+        'dispatch_cleanup_missing',
+        `abandoned dispatch ${cleanupId} is missing`,
+      );
     }
-    if (workspaceReceipt?.workspace) {
-      const release = this.worktreeManager?.releaseWriterWorktree;
-      if (typeof release === 'function') {
-        try {
-          cleanup.workspace = await release.call(this.worktreeManager, {
-            runId,
-            nodeId: prepared.node.nodeId,
-          });
-        } catch (error) {
-          cleanup.workspace = {
-            ok: false,
-            code: error?.code || 'workspace_release_failed',
-            message: error?.message || String(error),
-          };
-        }
-      } else {
-        cleanup.workspace = {
-          ok: false,
-          code: 'workspace_release_unavailable',
-          message: 'the workspace manager cannot release the abandoned dispatch workspace',
-        };
-      }
-    }
-    await this.store.transact(runId, {}, (state) => {
+    if (current.cleanup?.status === 'completed') return clone(current);
+    const participant = participantOf(recovered.state.run, current.participantId)
+      || { participantId: current.participantId, adapterId: current.adapterId };
+    const adapter = this.#adapter(participant);
+    const pending = await this.store.transact(runId, {}, (state) => {
       const scheduler = ensureSchedulerState(state.run);
-      scheduler.abandonedDispatches = Array.isArray(scheduler.abandonedDispatches)
-        ? scheduler.abandonedDispatches
-        : [];
-      scheduler.abandonedDispatches.push({
-        turnId: prepared.turn.turnId,
-        nodeId: prepared.node.nodeId,
-        participantId: prepared.participant.participantId,
-        reason,
-        abandonedAt: new Date(this.now()).toISOString(),
-        session: this.runtime.sessionRecord(session),
-        workspace: this.runtime.workspaceRecord(workspaceReceipt?.workspace || null),
-        cleanup: clone(cleanup),
-      });
+      const record = scheduler.abandonedDispatches.find(
+        (item) => item.cleanupId === cleanupId,
+      );
+      record.attempts = (record.attempts || 0) + 1;
+      record.updatedAt = new Date(this.now()).toISOString();
+      record.cleanup = {
+        ...record.cleanup,
+        status: 'pending',
+        startedAt: record.updatedAt,
+        completedAt: null,
+        error: null,
+      };
       return {
         state,
         events: [{
-          type: 'dispatch_abandoned',
-          turnId: prepared.turn.turnId,
-          nodeId: prepared.node.nodeId,
-          reason,
-          cleanup: clone(cleanup),
+          type: 'dispatch_cleanup_retry_started',
+          cleanupId,
+          attempt: record.attempts,
         }],
       };
     });
-    return cleanup;
+    const record = pending.run.scheduler.abandonedDispatches.find(
+      (item) => item.cleanupId === cleanupId,
+    );
+    const cleanup = await this.#performAbandonedCleanup(runId, record, adapter);
+    const updated = await this.#updateAbandonmentJournal(runId, cleanupId, cleanup);
+    return clone(updated.run.scheduler.abandonedDispatches.find(
+      (item) => item.cleanupId === cleanupId,
+    ));
   }
 
   async #startTurnInRunLock({

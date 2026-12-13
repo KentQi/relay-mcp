@@ -5796,6 +5796,102 @@ test('close_session_removes_live_participant_permission', async () => {
   }
 });
 
+test('close_session_failure_retains_open_handle_and_live_binding', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-reject-')));
+  try {
+    const { runtime, context } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-close-reject',
+    });
+    const adapter = {
+      adapterId: 'portable-fixture',
+      async openSession() {
+        return {
+          handle: 'close-reject-session',
+          adapterId: 'portable-fixture',
+          participantId: context.participantId,
+          cwd: context.cwd,
+          executionFence: context.executionFence,
+        };
+      },
+      async closeSession() {
+        const error = new Error('fixture close rejection');
+        error.code = 'fixture_close_rejected';
+        throw error;
+      },
+    };
+    const opened = await runtime.openSession(adapter, context);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const closed = await runtime.closeSession(adapter, opened.session, {
+      runId: context.runId,
+      participantId: context.participantId,
+    });
+    assert.equal(closed.ok, false, JSON.stringify(closed));
+    assert.equal(closed.code, 'fixture_close_rejected');
+    assert.notEqual(opened.session.closed, true);
+    assert.equal(
+      runtime.liveSessions.has(`${context.runId}\0${context.participantId}`),
+      true,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('close_session_timeout_retains_open_handle_and_live_binding', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-timeout-')));
+  let releaseClose;
+  const closeBlocked = new Promise((resolve) => {
+    releaseClose = resolve;
+  });
+  try {
+    const { runtime, context } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-close-timeout',
+    });
+    const adapter = {
+      adapterId: 'portable-fixture',
+      async openSession() {
+        return {
+          handle: 'close-timeout-session',
+          adapterId: 'portable-fixture',
+          participantId: context.participantId,
+          cwd: context.cwd,
+          executionFence: context.executionFence,
+        };
+      },
+      async closeSession() {
+        await closeBlocked;
+        return { ok: true, status: 'closed' };
+      },
+    };
+    const opened = await runtime.openSession(adapter, context);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const closing = runtime.closeSession(adapter, opened.session, {
+      runId: context.runId,
+      participantId: context.participantId,
+      timeoutMs: 25,
+    });
+    const order = await Promise.race([
+      closing.then(() => 'returned', () => 'returned'),
+      new Promise((resolve) => setTimeout(() => resolve('outer_timeout'), 500)),
+    ]);
+    releaseClose();
+    const closed = await closing;
+    assert.equal(order, 'returned');
+    assert.equal(closed.ok, false, JSON.stringify(closed));
+    assert.equal(closed.code, 'session_close_timeout');
+    assert.notEqual(opened.session.closed, true);
+    assert.equal(
+      runtime.liveSessions.has(`${context.runId}\0${context.participantId}`),
+      true,
+    );
+  } finally {
+    releaseClose?.();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('native_claude_serialized_session_recovers_exact_authorization', async (t) => {
   const runId = 'run-native-claude-serialized-recovery';
   const fake = await createFakeClaudeOfficialHost(t, 'one-read');
