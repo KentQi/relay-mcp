@@ -3498,6 +3498,159 @@ export class CollabScheduler {
     return blockedAfterProbe || this.run(runId);
   }
 
+  async reconcileCancelledTurns(runId, {
+    turnIds = null,
+  } = {}) {
+    const recovered = await this.store.recover(runId);
+    const run = recovered.state.run;
+    if (!cancellationCommitted(recovered.state)) {
+      return blockedResult({
+        code: 'run_not_cancelled',
+        message: 'cancelled-turn reconciliation requires a committed cancellation',
+      });
+    }
+    const selected = new Set(Array.isArray(turnIds) ? turnIds : []);
+    const unresolved = run.turns.filter((turn) => (
+      turn.status === 'cancelled'
+      && !['terminated', 'isolated'].includes(turn.terminationEvidence?.status)
+      && (selected.size === 0 || selected.has(turn.turnId))
+    ));
+    if (unresolved.length === 0) {
+      return { status: 'completed', evidence: [] };
+    }
+
+    const probes = [];
+    for (const turn of unresolved) {
+      const { node, participant } = recoveryContextFor(
+        run,
+        turn.nodeId,
+        turn.nodeRevision,
+      );
+      if (!node || !participant) {
+        return blockedResult({
+          code: 'cancel_termination_unknown',
+          message: `cancelled turn ${turn.turnId} has no recoverable node or participant binding`,
+          waitingOn: [turn.nodeId],
+          continueCondition: 'restore the removed node and participant evidence before retrying settlement',
+        });
+      }
+      const adapter = this.#adapter(participant);
+      const observed = this.runtime.observeTurnCallRef(adapter, turn, {
+        runId,
+        participantId: participant.participantId,
+      });
+      if (!observed.ok || !observed.callRef) {
+        return blockedResult({
+          code: 'cancel_termination_unknown',
+          message: observed.message || `cancelled turn ${turn.turnId} has no exact callRef`,
+          waitingOn: [turn.turnId],
+          continueCondition: 'restore the original official call binding, then retry cancellation settlement',
+        });
+      }
+      let probe;
+      try {
+        probe = await this.runtime.probeTurn(adapter, {
+          ...turn,
+          callRef: observed.callRef,
+        }, {
+          runId,
+          participantId: participant.participantId,
+        });
+      } catch (error) {
+        probe = {
+          status: 'unknown',
+          callRef: observed.callRef,
+          message: error?.message || String(error),
+          evidence: error?.evidence || null,
+        };
+      }
+      const evidenceTurnId = probe?.evidence?.turnId
+        ?? probe?.evidence?.turn?.turnId
+        ?? null;
+      if (
+        !['terminated', 'isolated'].includes(probe?.status)
+        || probe.callRef !== observed.callRef
+        || evidenceTurnId !== turn.turnId
+      ) {
+        return blockedResult({
+          code: 'cancel_termination_unknown',
+          message: probe?.message
+            || `cancelled turn ${turn.turnId} still has no matching terminal evidence`,
+          waitingOn: [turn.turnId],
+          continueCondition: 'obtain a probe whose callRef and turnId match this cancelled turn, then retry',
+          evidence: clone(probe || null),
+        });
+      }
+      probes.push({
+        turn,
+        callRef: observed.callRef,
+        probe,
+      });
+    }
+
+    const committed = await this.store.transact(runId, {}, (state) => {
+      if (!cancellationCommitted(state)) {
+        return {
+          state,
+          result: blockedResult({
+            code: 'run_not_cancelled',
+            message: 'cancelled-turn reconciliation lost its committed cancellation',
+          }),
+        };
+      }
+      for (const { turn, callRef, probe } of probes) {
+        const current = state.run.turns.find((item) => item.turnId === turn.turnId);
+        if (
+          !current
+          || current.status !== 'cancelled'
+          || current.callRef !== callRef
+        ) {
+          return {
+            state,
+            result: blockedResult({
+              code: 'stale_turn',
+              message: `cancelled turn ${turn.turnId} changed while termination evidence was probed`,
+              continueCondition: 'refresh run status before retrying cancellation settlement',
+            }),
+          };
+        }
+        if (['terminated', 'isolated'].includes(current.terminationEvidence?.status)) {
+          if (
+            current.terminationEvidence.status !== probe.status
+            || current.terminationEvidence.callRef !== probe.callRef
+          ) {
+            return {
+              state,
+              result: blockedResult({
+                code: 'cancel_termination_conflict',
+                message: `cancelled turn ${turn.turnId} already has different terminal evidence`,
+                continueCondition: 'inspect the conflicting termination records and resolve them manually',
+              }),
+            };
+          }
+          continue;
+        }
+        current.terminationEvidence = clone(probe);
+        current.cancelProbeResolvedAt = new Date(this.now()).toISOString();
+      }
+      return {
+        state,
+        events: [{
+          type: 'cancelled_turn_evidence_reconciled',
+          turnIds: probes.map(({ turn }) => turn.turnId),
+        }],
+        result: {
+          status: 'completed',
+          evidence: probes.map(({ turn, probe }) => ({
+            turnId: turn.turnId,
+            probe: clone(probe),
+          })),
+        },
+      };
+    });
+    return committed;
+  }
+
   async cancel(runId, {
     nodeId = null,
     requestId = null,

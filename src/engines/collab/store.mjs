@@ -259,18 +259,18 @@ const writePrivateFileAtomic = async (target, content, label) => {
 const writeBoundary = async (target, boundary) => {
   const dir = path.dirname(target);
   const temp = path.join(dir, `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`);
-  const handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
+  let handle = null;
   try {
+    handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
     await handle.writeFile(`${JSON.stringify(boundary, null, 2)}\n`, 'utf8');
     await handle.sync();
-  } finally {
     await handle.close();
-  }
-  try {
+    handle = null;
     await rename(temp, target);
     await chmod(target, PRIVATE_FILE_MODE);
     await syncDirectory(dir);
   } finally {
+    await handle?.close().catch(() => {});
     await unlink(temp).catch(() => {});
   }
 };
@@ -349,19 +349,40 @@ const reduceRecords = (records) => {
   let authority = null;
   const events = [];
   const receipts = new Map();
-  const observeStateAuthority = (nextState) => {
+  const observeStateAuthority = (nextState, transition = null) => {
     const next = committedStateAuthority(nextState);
     if (!next) return;
     if (authority == null) {
       authority = next;
       return;
     }
-    if (canonicalJson(authority) !== canonicalJson(next)) {
+    if (canonicalJson(authority) === canonicalJson(next)) return;
+    const fromIdentity = transition?.fromRootIdentity;
+    const toIdentity = transition?.toRootIdentity;
+    const validTransition = (
+      authority.kind === 'run'
+      && next.kind === 'run'
+      && transition
+      && typeof transition === 'object'
+      && transition.fromControlRoot === authority.controlRoot
+      && transition.toControlRoot === next.controlRoot
+      && authority.runId === next.runId
+      && authority.mode === next.mode
+      && rootIdentityMatches(fromIdentity, fromIdentity)
+      && rootIdentityMatches(toIdentity, toIdentity)
+      && rootIdentityMatches(nextState.run?.rootIdentity, toIdentity)
+      && SHA256_RE.test(String(transition.fromBoundaryHead || ''))
+      && SHA256_RE.test(String(transition.repositoryDigest || ''))
+      && typeof transition.reboundAt === 'string'
+      && transition.reboundAt.trim() !== ''
+    );
+    if (!validTransition) {
       fail(
         'committed_history_corrupt',
         'committed ledger changed collaboration run authority',
       );
     }
+    authority = next;
   };
   for (const record of records) {
     if (record.kind === 'run_initialized') {
@@ -372,7 +393,7 @@ const reduceRecords = (records) => {
       events.push({ seq: record.seq, at: record.at, ...record.data });
     } else if (record.kind === 'state_snapshot') {
       state = clone(record.data.state);
-      observeStateAuthority(state);
+      observeStateAuthority(state, record.data.authorityTransition || null);
     } else if (record.kind === 'receipt') {
       receipts.set(record.data.idempotencyKey, {
         requestDigest: record.data.requestDigest,
@@ -586,6 +607,31 @@ const recoverInterruptedReclaimer = async ({
     .digest('hex')
     .slice(0, 24);
   const cleanupPath = `${reclaimPath}.cleanup-${markerIdentity}`;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const cleanupIdentity = await readRunLockIdentity(cleanupPath);
+    if (!cleanupIdentity) break;
+    const cleanupOwnerState = await assertReclaimerProgress(
+      cleanupIdentity,
+      runId,
+      cleanupPath,
+    );
+    if (cleanupOwnerState !== 'dead' && cleanupOwnerState !== 'reused') {
+      return false;
+    }
+    const currentCleanup = await readRunLockIdentity(cleanupPath);
+    if (!sameRunLockIdentity(cleanupIdentity, currentCleanup)) continue;
+    await unlink(cleanupPath).catch((error) => {
+      if (error?.code !== 'ENOENT') {
+        fail(
+          'run_recovery_incomplete',
+          `cannot clear the interrupted cleanup marker for ${runId}: ${error?.message || String(error)}`,
+          { cleanupPath },
+        );
+      }
+    });
+  }
+  if (await readRunLockIdentity(cleanupPath)) return false;
+
   const generation = randomUUID();
   const published = await publishPrivateExclusiveRecord({
     directory: path.dirname(cleanupPath),
@@ -826,6 +872,28 @@ const readRootIdentity = async (root) => {
   }
 };
 
+const readRepositoryIdentity = async (root) => {
+  const topLevel = await gitRun(root, 'rev-parse', '--show-toplevel');
+  if (!topLevel.ok || !topLevel.stdout.trim()) return null;
+  const topLevelReal = await realpath(topLevel.stdout.trim()).catch(() => null);
+  if (!topLevelReal || topLevelReal !== root) return null;
+  const roots = await gitRun(root, 'rev-list', '--max-parents=0', 'HEAD');
+  if (!roots.ok) return null;
+  const rootCommits = [...new Set(
+    roots.stdout
+      .split(/\r?\n/)
+      .map((value) => value.trim())
+      .filter(Boolean),
+  )].sort();
+  if (
+    rootCommits.length === 0
+    || rootCommits.some((commit) => !/^[a-f0-9]{40,64}$/.test(commit))
+  ) {
+    return null;
+  }
+  return { version: 1, rootCommits };
+};
+
 const rootIdentityMatches = (recorded, current) => (
   recorded
   && current
@@ -840,11 +908,24 @@ const rootIdentityMatches = (recorded, current) => (
   && recorded.birthtimeNs === current.birthtimeNs
 );
 
+const repositoryIdentityMatches = (recorded, current) => (
+  recorded
+  && current
+  && typeof recorded === 'object'
+  && !Array.isArray(recorded)
+  && recorded.version === 1
+  && Array.isArray(recorded.rootCommits)
+  && recorded.rootCommits.length > 0
+  && recorded.rootCommits.every((commit) => typeof commit === 'string')
+  && canonicalJson(recorded) === canonicalJson(current)
+);
+
 const classifyDurableRunState = async ({
   state,
   runId,
   root,
   currentRootIdentity,
+  allowRootIdentityRebind = false,
 }) => {
   if (!state || typeof state !== 'object' || Array.isArray(state)) {
     return {
@@ -916,10 +997,11 @@ const classifyDurableRunState = async ({
       reason: 'committed run controlRoot is missing or invalid',
     };
   }
-  if (
+  const rootIdentityMismatch = (
     run.rootIdentity != null
     && !rootIdentityMatches(run.rootIdentity, currentRootIdentity)
-  ) {
+  );
+  if (rootIdentityMismatch && !allowRootIdentityRebind) {
     return {
       authority: 'ambiguous',
       reason: 'committed run root identity does not match the guarded root',
@@ -964,6 +1046,7 @@ const classifyDurableRunState = async ({
     authority: run.mode,
     task: run.task || null,
     status: run.status,
+    rootIdentityMismatch,
   };
 };
 
@@ -979,18 +1062,18 @@ const readStableRunFile = async (target, {
   }
   let observed;
   try {
-    observed = await lstat(target);
+    observed = await lstat(target, { bigint: true });
   } catch (error) {
     if (error?.code === 'ENOENT') fail(missingCode, missingMessage);
     fail('committed_history_corrupt', `cannot inspect ${label}: ${error?.message || String(error)}`);
   }
-  if (observed.isSymbolicLink() || !observed.isFile() || observed.nlink !== 1) {
+  if (observed.isSymbolicLink() || !observed.isFile() || observed.nlink !== 1n) {
     fail('committed_history_corrupt', `${label} must be a regular file with exactly one link`);
   }
-  if (readBytes != null && observed.size < readBytes) {
+  if (readBytes != null && observed.size < BigInt(readBytes)) {
     fail('committed_history_corrupt', `${label} is shorter than the committed boundary`);
   }
-  if (Number.isSafeInteger(maxBytes) && observed.size > maxBytes) {
+  if (Number.isSafeInteger(maxBytes) && observed.size > BigInt(maxBytes)) {
     fail('replay_limit_exceeded', `${label} exceeds the ${maxBytes}-byte read limit`);
   }
 
@@ -1005,27 +1088,29 @@ const readStableRunFile = async (target, {
     fail('committed_history_corrupt', `${label} is unreadable: ${error?.message || String(error)}`);
   }
   try {
-    const opened = await handle.stat();
-    const current = await lstat(target);
+    const [opened, current] = await Promise.all([
+      handle.stat({ bigint: true }),
+      lstat(target, { bigint: true }),
+    ]);
     if (
       !opened.isFile()
       || !current.isFile()
       || current.isSymbolicLink()
-      || opened.nlink !== 1
-      || current.nlink !== 1
+      || opened.nlink !== 1n
+      || current.nlink !== 1n
       || opened.dev !== observed.dev
       || opened.ino !== observed.ino
       || current.dev !== opened.dev
       || current.ino !== opened.ino
-      || (Number.isSafeInteger(maxBytes) && opened.size > maxBytes)
-      || (readBytes != null && opened.size < readBytes)
+      || (Number.isSafeInteger(maxBytes) && opened.size > BigInt(maxBytes))
+      || (readBytes != null && opened.size < BigInt(readBytes))
     ) {
       fail('committed_history_corrupt', `${label} changed while it was being read`);
     }
     let bytes;
     if (readBytes == null) {
       bytes = await handle.readFile();
-      if (bytes.length !== opened.size) {
+      if (bytes.length !== Number(opened.size)) {
         fail('committed_history_corrupt', `${label} changed while it was being read`);
       }
     } else {
@@ -1044,13 +1129,75 @@ const readStableRunFile = async (target, {
         offset += bytesRead;
       }
     }
-    return { bytes, info: opened };
+    const final = await lstat(target, { bigint: true });
+    const identity = {
+      dev: opened.dev.toString(),
+      ino: opened.ino.toString(),
+      size: opened.size.toString(),
+      mtimeNs: opened.mtimeNs.toString(),
+      ctimeNs: opened.ctimeNs.toString(),
+    };
+    if (
+      final.isSymbolicLink()
+      || !final.isFile()
+      || final.nlink !== 1n
+      || final.dev !== opened.dev
+      || final.ino !== opened.ino
+      || final.size !== opened.size
+      || final.mtimeNs !== opened.mtimeNs
+      || final.ctimeNs !== opened.ctimeNs
+    ) {
+      fail('committed_history_corrupt', `${label} changed after it was read`);
+    }
+    return {
+      bytes,
+      info: {
+        size: Number(opened.size),
+        dev: opened.dev,
+        ino: opened.ino,
+      },
+      identity,
+    };
   } finally {
     await handle.close().catch(() => {});
   }
 };
 
-const readCommittedRange = async (controlRoot, runId) => {
+const readRunFileIdentity = async (target, {
+  label,
+  maxBytes,
+  minBytes = 0,
+  missingCode = 'committed_history_corrupt',
+  missingMessage = `${label} is missing`,
+}) => {
+  let info;
+  try {
+    info = await lstat(target, { bigint: true });
+  } catch (error) {
+    if (error?.code === 'ENOENT') fail(missingCode, missingMessage);
+    fail('committed_history_corrupt', `cannot inspect ${label}: ${error?.message || String(error)}`);
+  }
+  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1n) {
+    fail('committed_history_corrupt', `${label} must be a regular file with exactly one link`);
+  }
+  if (info.size < BigInt(minBytes)) {
+    fail('committed_history_corrupt', `${label} is shorter than the committed boundary`);
+  }
+  if (Number.isSafeInteger(maxBytes) && info.size > BigInt(maxBytes)) {
+    fail('replay_limit_exceeded', `${label} exceeds the ${maxBytes}-byte read limit`);
+  }
+  return {
+    dev: info.dev.toString(),
+    ino: info.ino.toString(),
+    size: info.size.toString(),
+    mtimeNs: info.mtimeNs.toString(),
+    ctimeNs: info.ctimeNs.toString(),
+  };
+};
+
+const readCommittedRange = async (controlRoot, runId, {
+  readCommittedBytes = true,
+} = {}) => {
   const id = ensureRunId(runId);
   const root = await canonicalRoot(controlRoot);
   const dir = path.join(root, COLLAB_REL, id);
@@ -1065,12 +1212,33 @@ const readCommittedRange = async (controlRoot, runId) => {
   }
   const ledgerPath = path.join(dir, 'ledger.log');
   const boundaryPath = path.join(dir, 'boundary.json');
-  const { bytes: boundaryBytes } = await readStableRunFile(boundaryPath, {
+  const { bytes: boundaryBytes, identity: boundaryIdentity } = await readStableRunFile(boundaryPath, {
     label: 'committed boundary',
     maxBytes: MAX_BOUNDARY_BYTES,
   });
   const boundary = parseBoundaryRecord(boundaryBytes.toString('utf8'), id);
-  const { bytes: committedBytes, info: ledgerInfo } = await readStableRunFile(ledgerPath, {
+  if (!readCommittedBytes) {
+    const ledgerIdentity = await readRunFileIdentity(ledgerPath, {
+      label: 'collaboration ledger',
+      maxBytes: MAX_REPLAY_BYTES,
+      minBytes: boundary.offset,
+      missingCode: 'run_not_initialized',
+      missingMessage: `collaboration run ${id} is not initialized`,
+    });
+    return {
+      id,
+      boundary,
+      ledgerPath,
+      tailBytes: Number(ledgerIdentity.size) - boundary.offset,
+      boundaryIdentity,
+      ledgerIdentity,
+    };
+  }
+  const {
+    bytes: committedBytes,
+    info: ledgerInfo,
+    identity: ledgerIdentity,
+  } = await readStableRunFile(ledgerPath, {
     label: 'collaboration ledger',
     maxBytes: MAX_REPLAY_BYTES,
     readBytes: boundary.offset,
@@ -1084,7 +1252,15 @@ const readCommittedRange = async (controlRoot, runId) => {
     fail('committed_history_corrupt', 'committed ledger range is incomplete or does not end at a record boundary');
   }
 
-  return { id, boundary, committedBytes, ledgerPath, tailBytes: ledgerInfo.size - boundary.offset };
+  return {
+    id,
+    boundary,
+    committedBytes,
+    ledgerPath,
+    tailBytes: ledgerInfo.size - boundary.offset,
+    boundaryIdentity,
+    ledgerIdentity,
+  };
 };
 
 const replayCommittedRange = ({ id, boundary, committedBytes }) => {
@@ -1193,17 +1369,76 @@ const readRepairableInitialization = async (root, runId) => {
   };
 };
 
-// Cache only the small terminal authority projection. Always reopen both files,
-// hash the committed bytes, and check live bindings on every legacy write.
+// Cache only the small terminal authority projection. A hit still re-stats both
+// files and requires stable dev/ino/size/time identity before skipping replay.
 const terminalAuthorities = new Map();
 const MAX_TERMINAL_AUTHORITIES = 2048;
 
+const sameRunFileIdentity = (left, right) => (
+  left
+  && right
+  && canonicalJson(left) === canonicalJson(right)
+);
+
+const terminalAuthorityKey = ({
+  root,
+  runId,
+  currentRootIdentity,
+  boundary,
+  boundaryIdentity,
+  ledgerIdentity,
+}) => digestOf({
+  root,
+  runId,
+  currentRootIdentity,
+  boundary: {
+    seq: boundary.seq,
+    offset: boundary.offset,
+    headDigest: boundary.headDigest,
+  },
+  boundaryIdentity,
+  ledgerIdentity,
+});
+
 const readLegacyAuthority = async (root, runId, currentRootIdentity) => {
+  const metadata = await readCommittedRange(root, runId, {
+    readCommittedBytes: false,
+  });
+  const observedKey = terminalAuthorityKey({
+    root,
+    runId,
+    currentRootIdentity,
+    ...metadata,
+  });
+  const cached = terminalAuthorities.get(observedKey);
+  if (cached) {
+    const [boundaryIdentity, ledgerIdentity] = await Promise.all([
+      readRunFileIdentity(path.join(root, COLLAB_REL, runId, 'boundary.json'), {
+        label: 'committed boundary',
+        maxBytes: MAX_BOUNDARY_BYTES,
+      }),
+      readRunFileIdentity(metadata.ledgerPath, {
+        label: 'collaboration ledger',
+        maxBytes: MAX_REPLAY_BYTES,
+        minBytes: metadata.boundary.offset,
+        missingCode: 'run_not_initialized',
+        missingMessage: `collaboration run ${runId} is not initialized`,
+      }),
+    ]);
+    if (
+      sameRunFileIdentity(metadata.boundaryIdentity, boundaryIdentity)
+      && sameRunFileIdentity(metadata.ledgerIdentity, ledgerIdentity)
+    ) {
+      return cached;
+    }
+  }
+
   const range = await readCommittedRange(root, runId);
-  const { seq, offset, headDigest } = range.boundary;
-  const key = digestOf({
-    root, runId, currentRootIdentity, seq, offset, headDigest,
-    bytes: createHash('sha256').update(range.committedBytes).digest('hex'),
+  const key = terminalAuthorityKey({
+    root,
+    runId,
+    currentRootIdentity,
+    ...range,
   });
   if (terminalAuthorities.has(key)) return terminalAuthorities.get(key);
   const { state } = replayCommittedRange(range);
@@ -1922,6 +2157,7 @@ export const settleRootBinding = async ({
   reason = '',
   bindingId = '',
   requireCurrentGeneration = false,
+  allowMissing = false,
 }) => {
   const root = await canonicalRoot(controlRoot);
   const lock = await acquireRepoLock(root, `collab-binding-settle:${runId}`);
@@ -1944,6 +2180,21 @@ export const settleRootBinding = async ({
         && (!bindingId || record.bindingId === bindingId)
       ));
       if (settled) return { ...clone(settled), replayed: true };
+      if (allowMissing && !current.bindings.some((record) => record.runId === runId)) {
+        return {
+          version: 1,
+          bindingId: null,
+          runId,
+          mode: 'worktree',
+          status: 'absent',
+          task: task || null,
+          createdAt: null,
+          settledAt: null,
+          settleReason: null,
+          absent: true,
+          replayed: false,
+        };
+      }
       fail('binding_not_found', `active collaboration binding not found for ${runId}`);
     }
     const binding = current.bindings[index];
@@ -2124,10 +2375,15 @@ export const checkLegacyWriter = async ({
       message: `legacy writer operation ${JSON.stringify(operation)} has no collaboration guard coverage`,
     };
   }
+  const tasklessTakeoverRequiresRootGuard = operation === 'rescue_takeover' && task === '';
   const binding = current.bindings.find((record) => (
     record.status === 'active'
     && record.mode === 'worktree'
-    && (rootOperations.has(operation) || record.task === task)
+    && (
+      rootOperations.has(operation)
+      || tasklessTakeoverRequiresRootGuard
+      || record.task === task
+    )
   ));
   if (binding) {
     return {
@@ -2149,6 +2405,140 @@ export const checkLegacyWriter = async ({
     };
   }
   return { allowed: true, code: null, operation };
+};
+
+export const rebindRunRoot = async ({
+  controlRoot,
+  runId,
+  expectedBoundaryHead = '',
+  expectedRepositoryDigest = '',
+  confirm = false,
+} = {}) => {
+  if (confirm !== true) {
+    fail(
+      'root_rebind_confirmation_required',
+      'run root rebind requires explicit confirm: true',
+    );
+  }
+  if (!SHA256_RE.test(String(expectedBoundaryHead || ''))) {
+    fail(
+      'root_rebind_evidence_required',
+      'run root rebind requires the exact committed boundary head digest',
+    );
+  }
+  if (expectedRepositoryDigest && !SHA256_RE.test(String(expectedRepositoryDigest))) {
+    fail(
+      'root_rebind_evidence_required',
+      'expectedRepositoryDigest must be a sha256 digest when supplied',
+    );
+  }
+
+  const id = ensureRunId(runId);
+  const root = await canonicalRoot(controlRoot);
+  const currentRootIdentity = await readRootIdentity(root);
+  if (!currentRootIdentity) {
+    fail('root_rebind_invalid', 'cannot read the current root filesystem identity');
+  }
+
+  const initial = await readCommittedRun(root, id, { truncateUncommitted: false });
+  const authority = await classifyDurableRunState({
+    state: initial.state,
+    runId: id,
+    root,
+    currentRootIdentity,
+    allowRootIdentityRebind: true,
+  });
+  if (authority.authority === 'ambiguous') {
+    fail('root_rebind_invalid', `committed run cannot be rebound safely: ${authority.reason}`);
+  }
+  if (!authority.rootIdentityMismatch) {
+    fail('root_rebind_not_required', `collaboration run ${id} already matches the current root identity`);
+  }
+  if (initial.boundary.headDigest !== expectedBoundaryHead) {
+    fail(
+      'root_rebind_evidence_mismatch',
+      `committed boundary head changed for ${id}; inspect the run boundary before rebinding`,
+    );
+  }
+
+  const run = initial.state.run;
+  if (!rootIdentityMatches(run.rootIdentity, run.rootIdentity)) {
+    fail(
+      'root_rebind_evidence_missing',
+      `collaboration run ${id} has no valid durable root identity to migrate`,
+    );
+  }
+  if (!repositoryIdentityMatches(run.repositoryIdentity, run.repositoryIdentity)) {
+    fail(
+      'root_rebind_evidence_missing',
+      `collaboration run ${id} has no valid durable repository identity to validate`,
+    );
+  }
+  const repositoryDigest = digestOf(run.repositoryIdentity);
+  if (expectedRepositoryDigest && repositoryDigest !== expectedRepositoryDigest) {
+    fail(
+      'root_rebind_evidence_mismatch',
+      `repository identity evidence changed for ${id}`,
+    );
+  }
+  const currentRepositoryIdentity = await readRepositoryIdentity(root);
+  if (!repositoryIdentityMatches(run.repositoryIdentity, currentRepositoryIdentity)) {
+    fail(
+      'root_rebind_repository_mismatch',
+      `root ${root} does not match the repository identity recorded by collaboration run ${id}`,
+    );
+  }
+  const bindings = await readBindings(root);
+  const activeBinding = bindings.bindings.find((record) => (
+    record.runId === id && record.status === 'active'
+  ));
+  if (activeBinding) {
+    fail(
+      'root_rebind_binding_active',
+      `collaboration run ${id} still has active binding ${activeBinding.bindingId}; settle it before rebinding the root`,
+    );
+  }
+
+  const store = new CollabStore({ controlRoot: root });
+  const expectedState = initial.state;
+  const updated = await store.transact(id, {}, (state) => {
+    if (canonicalJson(state) !== canonicalJson(expectedState)) {
+      fail(
+        'root_rebind_stale_evidence',
+        `collaboration run ${id} changed after root recovery was inspected; rerun the rebind`,
+      );
+    }
+    const rebind = {
+      fromControlRoot: state.run.controlRoot,
+      fromRootIdentity: clone(state.run.rootIdentity),
+      fromBoundaryHead: expectedBoundaryHead,
+      toControlRoot: root,
+      toRootIdentity: clone(currentRootIdentity),
+      repositoryDigest,
+      reboundAt: nowIso(),
+    };
+    state.run.controlRoot = root;
+    state.run.rootIdentity = clone(currentRootIdentity);
+    state.run.rootRebind = rebind;
+    return {
+      state,
+      authorityTransition: clone(rebind),
+      events: [{
+        type: 'run_root_rebound',
+        fromControlRoot: rebind.fromControlRoot,
+        toControlRoot: rebind.toControlRoot,
+        boundaryHead: rebind.fromBoundaryHead,
+        repositoryDigest,
+      }],
+    };
+  });
+  return {
+    ok: true,
+    runId: id,
+    boundaryHead: expectedBoundaryHead,
+    repositoryDigest,
+    state: updated,
+  };
 };
 
 export class CollabStore {
@@ -2256,13 +2646,21 @@ export class CollabStore {
     const root = await canonicalRoot(this.controlRoot);
     const dir = path.join(root, COLLAB_REL, id);
     const persistedState = clone(state);
+    const [rootIdentity, repositoryIdentity] = await Promise.all([
+      readRootIdentity(root),
+      readRepositoryIdentity(root),
+    ]);
     if (
       persistedState?.run
       && typeof persistedState.run === 'object'
       && !Array.isArray(persistedState.run)
-      && !Object.hasOwn(persistedState.run, 'rootIdentity')
     ) {
-      persistedState.run.rootIdentity = await readRootIdentity(root);
+      if (!Object.hasOwn(persistedState.run, 'rootIdentity')) {
+        persistedState.run.rootIdentity = rootIdentity;
+      }
+      if (!Object.hasOwn(persistedState.run, 'repositoryIdentity') && repositoryIdentity) {
+        persistedState.run.repositoryIdentity = repositoryIdentity;
+      }
     }
     await assertNoSymlinkComponents(
       root,
@@ -2491,7 +2889,12 @@ export class CollabStore {
           receipt: mutation.receipt,
         });
       }
-      addRecord('state_snapshot', { state: mutation.state });
+      addRecord('state_snapshot', {
+        state: mutation.state,
+        ...(mutation.authorityTransition
+          ? { authorityTransition: mutation.authorityTransition }
+          : {}),
+      });
 
       const ledger = path.join(await this.runDir(id), 'ledger.log');
       const boundaryPath = path.join(await this.runDir(id), 'boundary.json');
@@ -2637,18 +3040,18 @@ export class CollabStore {
     await ensurePrivateDirectory(dir, `collaboration artifacts ${id}`);
     const target = path.join(dir, digest.slice('sha256:'.length));
     const temp = path.join(dir, `.${digest.slice(7)}.${process.pid}.${randomUUID()}.tmp`);
-    const handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
+    let handle = null;
     try {
+      handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
       await handle.writeFile(bytes);
       await handle.sync();
-    } finally {
       await handle.close();
-    }
-    try {
+      handle = null;
       await rename(temp, target);
       await chmod(target, PRIVATE_FILE_MODE);
       await syncDirectory(dir);
     } finally {
+      await handle?.close().catch(() => {});
       await unlink(temp).catch(() => {});
     }
     const persisted = await readFile(target);
