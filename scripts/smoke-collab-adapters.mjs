@@ -1558,6 +1558,24 @@ test('default_command_runner_reports_stdout_lines_before_process_completion', as
   ]);
 });
 
+test('command_runner_without_line_observer_keeps_baseline_stdout_semantics', async () => {
+  const result = await defaultCommandRunner({
+    binary: process.execPath,
+    args: [
+      '-e',
+      "process.stdout.write('first\\ntw'); setTimeout(() => process.stdout.write('o\\nthird'), 25);",
+    ],
+    cwd: ROOT,
+    env: { PATH: process.env.PATH },
+    input: null,
+    signal: null,
+  });
+
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout, 'first\ntwo\nthird');
+  assert.equal(result.stderr, '');
+});
+
 test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group', async () => {
   const signalFixture = new URL('./fixtures/collab/signal-ignore.mjs', import.meta.url).pathname;
   const makeAdapter = () => createCliAdapter({

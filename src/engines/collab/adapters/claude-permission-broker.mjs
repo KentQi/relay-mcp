@@ -527,12 +527,22 @@ export const createPermissionBroker = async ({
           }
         };
         socket.once('close', () => {
-          if (!responseWriteStarted) {
-            reportResponseWrite(false, 'socket_closed_before_write');
-          }
+          reportResponseWrite(
+            false,
+            responseWriteStarted
+              ? 'socket_closed_before_write_completion'
+              : 'socket_closed_before_write',
+          );
         });
         const observeResponseWrite = (observer) => {
-          if (typeof observer === 'function') responseWriteObserver = observer;
+          if (typeof observer !== 'function') return;
+          responseWriteObserver = observer;
+          if (!responseWrite) return;
+          try {
+            observer(responseWrite);
+          } catch {
+            // Delivery observers cannot change the managed permission response.
+          }
         };
         try {
           const result = await onPermission({
