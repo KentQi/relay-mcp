@@ -389,7 +389,9 @@ const normalizeParticipant = (value, label, { roleRequired = true } = {}) => {
 
   const participant = {};
   for (const key of ['participantId', 'adapterId']) {
-    const read = stringValue(value[key], `${label}.${key}`);
+    const read = key === 'participantId'
+      ? dynamicKeyValue(value[key], `${label}.${key}`)
+      : stringValue(value[key], `${label}.${key}`);
     if (!read.ok) return read;
     participant[key] = read.value;
   }

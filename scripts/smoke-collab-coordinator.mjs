@@ -3259,6 +3259,162 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
   }
 });
 
+test('broker_connections_release_after_one_shot_calls_timeouts_and_stale_tokens', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  try {
+    const {
+      invokeCoordinator,
+      startCoordinator,
+    } = await load(COORDINATOR_MODULE);
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun('run-connection-lifecycle', {
+      run: {
+        runId: 'run-connection-lifecycle',
+        controlRoot: await realpath(root),
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        planRevision: 0,
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      sequence: 0,
+    });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      writerInventory: async () => [],
+      testMode: true,
+    });
+    assert.equal(handle.connectionCount(), 0);
+
+    const request = {
+      root,
+      action: 'status',
+      runId: 'run-connection-lifecycle',
+    };
+    const client = handle.createBrokerClient('initiator');
+    const success = await client.invoke(request);
+    assert.equal(success.ok, true, JSON.stringify(success));
+    assert.equal(handle.connectionCount(), 0, 'successful invoke must release its connection');
+
+    const failure = await client.invoke({
+      ...request,
+      thatWasNotInTheContract: true,
+    });
+    assert.equal(failure.ok, true, JSON.stringify(failure));
+    assert.equal(failure.receipt.code, 'extra_field');
+    assert.equal(handle.connectionCount(), 0, 'business failure must release its connection');
+
+    const firstConnection = await connectOnce({
+      socketPath: handle.socketPath,
+      token: handle.token,
+      body: {
+        kind: 'broker_connect',
+        brokerToken: handle.brokerTokens.initiator,
+      },
+    });
+    assert.equal(firstConnection.ok, true, JSON.stringify(firstConnection));
+    assert.equal(handle.connectionCount(), 1);
+    const firstDisconnect = await connectOnce({
+      socketPath: handle.socketPath,
+      token: handle.token,
+      body: {
+        kind: 'broker_disconnect',
+        connectionToken: firstConnection.connectionToken,
+      },
+    });
+    assert.equal(firstDisconnect.ok, true, JSON.stringify(firstDisconnect));
+    assert.equal(firstDisconnect.disconnected, true);
+    const repeatedDisconnect = await connectOnce({
+      socketPath: handle.socketPath,
+      token: handle.token,
+      body: {
+        kind: 'broker_disconnect',
+        connectionToken: firstConnection.connectionToken,
+      },
+    });
+    assert.equal(repeatedDisconnect.ok, true, JSON.stringify(repeatedDisconnect));
+    assert.equal(repeatedDisconnect.disconnected, false);
+    assert.equal(repeatedDisconnect.stale, true);
+    const staleDisconnect = await connectOnce({
+      socketPath: handle.socketPath,
+      token: handle.token,
+      body: {
+        kind: 'broker_disconnect',
+        connectionToken: '0'.repeat(64),
+      },
+    });
+    assert.equal(staleDisconnect.ok, true, JSON.stringify(staleDisconnect));
+    assert.equal(staleDisconnect.disconnected, false);
+    assert.equal(staleDisconnect.stale, true);
+    const staleInvoke = await connectOnce({
+      socketPath: handle.socketPath,
+      token: handle.token,
+      body: {
+        kind: 'invoke',
+        connectionToken: firstConnection.connectionToken,
+        request,
+      },
+    });
+    assert.equal(staleInvoke.ok, false, JSON.stringify(staleInvoke));
+    assert.equal(staleInvoke.code, 'unauthorized');
+    assert.equal(handle.connectionCount(), 0);
+
+    const persistent = handle.createBrokerClient('initiator', { persistent: true });
+    const persistentFirst = await persistent.invoke(request);
+    const persistentSecond = await persistent.invoke(request);
+    assert.equal(persistentFirst.ok, true, JSON.stringify(persistentFirst));
+    assert.equal(persistentSecond.ok, true, JSON.stringify(persistentSecond));
+    assert.equal(handle.connectionCount(), 1);
+    const closed = await persistent.close();
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    assert.equal(closed.disconnected, true);
+    assert.equal(handle.connectionCount(), 0);
+    const repeatedClose = await persistent.close();
+    assert.equal(repeatedClose.ok, true, JSON.stringify(repeatedClose));
+    assert.equal(repeatedClose.disconnected, false);
+
+    const pendingStatus = deferred();
+    const originalStatus = handle.scheduler.status;
+    handle.scheduler.status = async () => pendingStatus.promise;
+    const timeoutClient = handle.createBrokerClient('initiator', {
+      timeoutMs: 60,
+      disconnectTimeoutMs: 1_000,
+    });
+    await assert.rejects(
+      timeoutClient.invoke({
+        root,
+        action: 'status',
+        runId: 'timeout-connection-lifecycle',
+      }),
+      (error) => error?.code === 'coordinator_unavailable',
+    );
+    pendingStatus.resolve();
+    await sleep(20);
+    assert.equal(handle.connectionCount(), 0, 'timeout must release its connection');
+    handle.scheduler.status = originalStatus;
+
+    const publicCall = await invokeCoordinator(root, {
+      request,
+      brokerToken: handle.brokerTokens.initiator,
+    });
+    assert.equal(publicCall.ok, true, JSON.stringify(publicCall));
+    assert.equal(handle.connectionCount(), 0, 'invokeCoordinator must release its connection');
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('production_endpoint_rejects_unscoped_raw_status_and_cancel', async () => {
   const root = await makeRoot();
   let handle = null;

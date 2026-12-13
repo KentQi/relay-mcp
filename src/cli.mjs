@@ -145,7 +145,6 @@ if (toolSchema) {
     const schema = Object.hasOwn(properties, key) ? properties[key]
       : UNIVERSAL_KEYS.has(key) ? { type: 'string' } : null;
     if (!schema) {
-      if (tool === 'relay_collab') continue;
       const available = Object.keys(properties).join(', ');
       failUsage(
         available

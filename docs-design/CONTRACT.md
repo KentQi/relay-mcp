@@ -489,11 +489,11 @@ export const startServer = async ({ onInit, onMethod }) => {
 ## 2026-11-29 T075 补充契约(历史校正证据)
 
 - **第三类证据**:完成证据此前只有两类——引擎写出的完成条目(`task=T### 完成`)与归档里的同名条目。新增「历史校正」:`task=T### 历史校正`,用于「代码已交付、但旧引擎一次只能记一个完成任务」造成的历史缺口。
-- **形状**:`model` 必须带 `(历史校正)` 后缀;正文恰有一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`;只写 `docs/archive/LOG-*.md`,**不写 live LOG**(否则会成为 R10 的最新完成目标并逼出假事实行),不写 `事实(v2)` / `worktree:` 行。
+- **形状**:`model` 必须带 `(历史校正)` 后缀;正文恰有一条 `- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>`;只写 `docs/archive/LOG-*.md`,**不写 live LOG**(否则会成为 R10 的最新完成目标并逼出假事实行),不写 `事实(v2)` / `worktree:` 行。
 - **批准锚点**:DECISIONS 条目标题以 `(T###)` 结尾、含 `- 状态: 现行`、未标「已废弃」,且含 `- 历史校正批准: <T###,…> | 依据: <含 evidence sha 的文本> | 决定: <文本>`。条目的 `decision=` 必须等于锚点标题的任务号,`evidence` 必须出现在锚点的依据文本里。
 - **执法**:形状非法、缺锚点、锚点已废弃、锚点与条目不一致、同一任务多条校正 → R9 ERROR(阻断出场);校正被删除或改名 → 缺口 → R9 ERROR(不再回落成不阻断的 WARN)。D8 用同一份证据面,缺口与无效校正都点名报告。
 - **不越界**:校正标题不匹配 `DONE_TASK_RE`,因此不进入 R7 发散窗口、R10 事实对账、recall 的完成语义与 registry 收尾检查;机器校验的是批准锚点与证据形状,**不能证明人工批准本身**,证据 commit 的存在性由校正任务自带的验收脚本核对。
-- **机检**:`scripts/smoke-history-correction.mjs`(21 断言)覆盖有效校正、缺批准行、决定不存在/已废弃、evidence 与依据不一致、model 缺后缀、重复校正、反向对账、删除/改名后 ERROR、校正不进入完成语义,以及真实仓库的证据 commit 存在性;接入 `npm test`(32 套)。
+- **机检**:`scripts/smoke-history-correction.mjs`(23 断言)覆盖 SHA-1/SHA-256 有效校正、缺批准行、决定不存在/已废弃、evidence 与依据不一致、model 缺后缀、重复校正、反向对账、删除/改名后 ERROR、校正不进入完成语义,以及真实仓库的证据 commit 存在性;接入 `npm test`(32 套)。
 
 ## 2026-12-02 T079–T087 补充契约(跨 harness 接力:Card v2 / receiver / liveness / 幂等)
 
@@ -518,6 +518,7 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **离线总入口**:`scripts/smoke-collab.mjs` 固定运行 15 套协作测试,必跑集合与平台能力策略以 `scripts/fixtures/collab/collab-gate-cases-v1.json` 为准。套件或用例缺失、未登记用例、失败、超时、异常退出、非洁净进程回收及结构化证据缺失均失败;只有平台能力确实不可用时,清单中绑定该能力的用例才允许跳过。
 - **真实边界**:默认与 `npm test` 都不启动真实 Codex / Kimi Code / Claude Code。只有显式 `node scripts/smoke-collab.mjs --real` 才允许转交 P8 的 `scripts/e2e-collab.mjs --real`。
 - **安全断言**:安全套件覆盖签名约束被篡改、旧批准、跨 run 调用、提示注入数据化、协作运行时目录权限、账本中的凭据/用户路径不进入已跟踪文件、`.relay/collab/` 忽略和 R11 命中阻断。
+- **Broker 连接生命周期**:`createBrokerClient().invoke`、`invokeCoordinator` 与 host 预检每次 `broker_connect` 后都发送兼容的 `broker_disconnect`,成功、业务失败和超时路径都释放连接;需要多次调用的客户端可传 `{persistent:true}` 显式持有连接,并在 `close()` 时释放。daemon 对重复或陈旧 token 的 disconnect 按幂等成功处理。
 - **本机运行时**:`.relay/collab/` 加入统一 `.gitignore` 基线。协作账本可保留本机绝对路径和短期凭据,但仓库摘要只接收结构化、脱敏且可复算的内容;R11 继续扫描协议面与 `docs/archive/*.md`。
 - **新旧链路复核**:普通 claim/出场、单根/双根提交、认领 TTL 接管、旧 rescue state、入口 projection 与 ignored worktree cleanup 继续由既有 `npm test` 套件验证。
 - **安装与升级**:插件与打包入口精确暴露旧 15 个工具加 `relay_collab`;开发验收脚本不作为安装包运行依赖。`relay_sync` 对旧配置、未启用和空目录只补静态 guard 版本,空目录不构成绑定。活跃 run 下只允许该向后兼容配置迁移,入口投影与其他协议写入继续阻断;活跃绑定、已结算摘要、claim 和 writer 代次不得改写,结算后重跑 sync 完成其余对账。禁用先停派并排空,降级先核对旧版能否识别写权,卸载只移除客户端注册;均不得删除账本或强杀不明进程来绕过保护。

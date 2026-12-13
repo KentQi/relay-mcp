@@ -1230,8 +1230,18 @@ const runBrokerCommand = async ({
         `configured daemon rejected broker binding ${brokerId}`,
       );
     }
-    if (endpoint.controlRoot !== state.controlRoot) {
-      hostFailure('configured_daemon_unavailable', 'configured daemon root mismatch');
+    try {
+      if (endpoint.controlRoot !== state.controlRoot) {
+        hostFailure('configured_daemon_unavailable', 'configured daemon root mismatch');
+      }
+    } finally {
+      await callCoordinator(state.controlRoot, {
+        kind: 'broker_disconnect',
+        connectionToken: broker.connectionToken,
+      }, {
+        runtimeBaseDir,
+        timeoutMs: 2_000,
+      });
     }
   } finally {
     if (previousConfigEnv === undefined) delete process.env[COLLAB_HOST_CONFIG_ENV];

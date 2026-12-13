@@ -1294,6 +1294,36 @@ test('kimi_effort_preserves_capability_unsupported', async () => {
   assert.doesNotMatch(receipt.error.message, /default|fallback/i);
 });
 
+test('participant_ids_reject_unsafe_dynamic_keys_in_plan_and_cli', async () => {
+  const { validateCollabRequest } = await loadCollab();
+  for (const participantId of ['__proto__', 'prototype', 'constructor']) {
+    const args = planArgs();
+    args.participants[0].participantId = participantId;
+    args.nodes[1].participantId = participantId;
+
+    const normalized = validateCollabRequest(args, runContext());
+    assertRejected(normalized, 'invalid_request');
+    assert.match(normalized.error.message, /unsupported dynamic key/i);
+    assert.equal(normalized.error.code, 'invalid_request');
+
+    const cli = spawnSync(
+      process.execPath,
+      [
+        path.join(ROOT, 'src', 'cli.mjs'),
+        'relay_collab',
+        '--json',
+        JSON.stringify(args),
+      ],
+      { cwd: ROOT, encoding: 'utf8' },
+    );
+    assert.equal(cli.status, 1, cli.stderr);
+    const cliReceipt = JSON.parse(cli.stdout);
+    assertRejected(cliReceipt, 'invalid_request');
+    assert.match(cliReceipt.error.message, /unsupported dynamic key/i);
+    assert.doesNotMatch(cli.stdout, /turn_budget_exhausted/);
+  }
+});
+
 test('mcp_and_cli_return_shared_machine_receipts_and_reject_extra_fields', async () => {
   const unavailable = await dispatch('relay_collab', { action: 'status', runId: 'run-1' });
   assert.equal(unavailable.isError, true);
@@ -1333,9 +1363,10 @@ test('mcp_and_cli_return_shared_machine_receipts_and_reject_extra_fields', async
     ],
     { cwd: ROOT, encoding: 'utf8' },
   );
-  assert.equal(cliExtra.status, 1, cliExtra.stderr);
-  assert.deepEqual(JSON.parse(cliExtra.stdout), extraReceipt);
-  assert.equal(cliExtra.stderr, '');
+  assert.equal(cliExtra.status, 2, cliExtra.stderr);
+  assert.equal(cliExtra.stdout, '');
+  assert.match(cliExtra.stderr, /unknown parameter|未知参数/i);
+  assert.match(cliExtra.stderr, /thatWasNotInTheContract/);
 
   const legacyCliExtra = spawnSync(
     process.execPath,
