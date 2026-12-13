@@ -254,6 +254,10 @@ try {
     ok(/可抢救\(0\)/.test(r), '未声明 SQLite 来源时不扫描任何库', r.slice(0, 300));
   }
 
+  if (process.env.RELAY_TEST_SQLITE !== undefined) {
+    const actual = DatabaseSync ? 'required' : 'unavailable';
+    ok(process.env.RELAY_TEST_SQLITE === actual, 'SQLite capability matches the CI matrix', process.version);
+  }
   if (DatabaseSync) {
     runDatabaseCases();
   } else {

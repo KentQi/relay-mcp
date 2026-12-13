@@ -152,11 +152,11 @@ test('standard CI uses explicit per-OS matrix rows without CI_RUNNER', () => {
   assert.match(core, /name: relay-core-\$\{\{ matrix\.os \}\}-\$\{\{ matrix\.arch \}\}-node\$\{\{ matrix\.node \}\}/);
   assert.match(core, /runs-on: \$\{\{ matrix\.runner \}\}/);
   assert.match(core, /fail-fast: false/);
-  assert.match(core, /- \{os: linux, platform: linux, arch: x64, node: 22, runner: ubuntu-24\.04, tier: required\}/);
-  assert.match(core, /- \{os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24\.04, tier: required\}/);
-  assert.match(core, /- \{os: linux, platform: linux, arch: x64, node: 26, runner: ubuntu-24\.04, tier: required\}/);
-  assert.match(core, /- \{os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15, tier: informational\}/);
-  assert.match(core, /- \{os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025, tier: informational\}/);
+  assert.match(core, /- \{os: linux, platform: linux, arch: x64, node: 22, runner: ubuntu-24\.04\}/);
+  assert.match(core, /- \{os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24\.04\}/);
+  assert.match(core, /- \{os: linux, platform: linux, arch: x64, node: 26, runner: ubuntu-24\.04\}/);
+  assert.match(core, /- \{os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15\}/);
+  assert.match(core, /- \{os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025\}/);
   assert.match(core, /node \.github\/workflows\/assert-runner\.mjs/);
   assert.match(core, /EXPECTED_PLATFORM: \$\{\{ matrix\.platform \}\}/);
   assert.match(core, /EXPECTED_ARCH: \$\{\{ matrix\.arch \}\}/);
@@ -170,8 +170,19 @@ test('standard CI uses explicit per-OS matrix rows without CI_RUNNER', () => {
   assert.ok(existsSync(path.join(ROOT, 'scripts', 'smoke-windows-core-feasibility.mjs')));
 });
 
+test('ci_matrix_failures_are_visible_and_sqlite_capabilities_are_exercised_separately', () => {
+  const ci = read(CI_PATH);
+  assert.doesNotMatch(ci, /tier:|^ +continue-on-error:/m);
+  const sqlite = jobBlock(ci, 'sqlite-boundary');
+  assert.match(sqlite, /node: '22\.0\.0', sqlite: unavailable/);
+  assert.match(sqlite, /node: '22\.13\.0', sqlite: required/);
+  assert.match(sqlite, /node-version: \$\{\{ matrix\.node \}\}/);
+  assert.match(sqlite, /RELAY_TEST_SQLITE: \$\{\{ matrix\.sqlite \}\}/);
+  assert.match(sqlite, /run: node scripts\/smoke-rescue-zcode-db\.mjs/);
+});
+
 test('workflow actions are pinned and each checkout uses full history without credentials', () => {
-  for (const [file, count] of [[CI_PATH, 5], [MAINTENANCE_PATH, 1]]) {
+  for (const [file, count] of [[CI_PATH, 6], [MAINTENANCE_PATH, 1]]) {
     const workflow = read(file);
     const steps = [...workflow.matchAll(/^ {6}- uses: ([^\s]+)[^\r\n]*((?:\r?\n {8,}[^\r\n]+)*)/gm)];
     assert.equal(steps.length, count * 2);
@@ -200,9 +211,9 @@ test('CI exposes independent gate, protocol, and fence checks', () => {
   assert.match(fence, /name: relay-fence-\$\{\{ matrix\.os \}\}-\$\{\{ matrix\.arch \}\}-node24/);
   assert.doesNotMatch(ci, /relay-collab-fence/);
   for (const job of [protocol, fence]) {
-    assert.match(job, /- \{os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24\.04, tier: informational\}/);
-    assert.match(job, /- \{os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15, tier: informational\}/);
-    assert.match(job, /- \{os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025, tier: informational\}/);
+    assert.match(job, /- \{os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24\.04\}/);
+    assert.match(job, /- \{os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15\}/);
+    assert.match(job, /- \{os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025\}/);
     assert.match(job, /runs-on: \$\{\{ matrix\.runner \}\}/);
   }
   assert.match(protocol, /run: node --test scripts\/smoke-collab-contract\.mjs/);

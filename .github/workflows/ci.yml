@@ -34,11 +34,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: linux, platform: linux, arch: x64, node: 22, runner: ubuntu-24.04, tier: required}
-          - {os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24.04, tier: required}
-          - {os: linux, platform: linux, arch: x64, node: 26, runner: ubuntu-24.04, tier: required}
-          - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15, tier: informational}
-          - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025, tier: informational}
+          - {os: linux, platform: linux, arch: x64, node: 22, runner: ubuntu-24.04}
+          - {os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24.04}
+          - {os: linux, platform: linux, arch: x64, node: 26, runner: ubuntu-24.04}
+          - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15}
+          - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -65,9 +65,28 @@ jobs:
         env:
           RELAY_WINDOWS_FEASIBILITY_REQUIRE_NATIVE: '1'
         run: node --test scripts/smoke-windows-core-feasibility.mjs
-      - name: Record W0 rule tier
-        run: |
-          node -e "require('node:fs').appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'W0 rule tier: ${{ matrix.tier }}\n')"
+
+  sqlite-boundary:
+    name: relay-sqlite-linux-x64-node${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {node: '22.0.0', sqlite: unavailable}
+          - {node: '22.13.0', sqlite: required}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Exercise the expected SQLite capability
+        env:
+          RELAY_TEST_SQLITE: ${{ matrix.sqlite }}
+        run: node scripts/smoke-rescue-zcode-db.mjs
 
   collab-protocol:
     name: relay-collab-protocol-${{ matrix.os }}-${{ matrix.arch }}-node${{ matrix.node }}
@@ -76,9 +95,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24.04, tier: informational}
-          - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15, tier: informational}
-          - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025, tier: informational}
+          - {os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24.04}
+          - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15}
+          - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -105,9 +124,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24.04, tier: informational}
-          - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15, tier: informational}
-          - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025, tier: informational}
+          - {os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24.04}
+          - {os: macos, platform: darwin, arch: arm64, node: 24, runner: macos-15}
+          - {os: windows, platform: win32, arch: x64, node: 24, runner: windows-2025}
     env:
       RELAY_COLLAB_REQUIRED_SUITE: scripts/smoke-collab-gate.mjs
       RELAY_COLLAB_REQUIRED_CASE: gate_provider_tripwire_uses_argv_and_observes_every_provider
