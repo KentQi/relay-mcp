@@ -15,9 +15,11 @@ import {
 } from '../util.mjs';
 import {
   stat as fsStat, writeFile as fsWriteFile, mkdir as fsMkdir, lstat as fsLstat, realpath as fsRealpath,
-  unlink as fsUnlink,
+  unlink as fsUnlink, cp as fsCp,
 } from 'node:fs/promises';
-import { join, resolve, sep, isAbsolute as pathIsAbsolute } from 'node:path';
+import {
+  basename, dirname, join, resolve, sep, isAbsolute as pathIsAbsolute,
+} from 'node:path';
 import { spawn } from 'node:child_process';
 import { runChecks, formatChecks, runTaskTreeChecks, TASK_LINE_RE, LOG_TITLE_RE, parseLogEntries, collectCompletionEvidence, completedTaskIds, completionWorktreePair } from './verify.mjs';
 import { readManifestConfig, DEFAULT_ACCEPTANCE_TIMEOUT_MS, DEFAULT_COMMIT_TEMPLATE } from '../config.mjs';
@@ -180,21 +182,92 @@ const sanitizeAcceptanceEnv = () => {
   return env;
 };
 const MAX_ACCEPTANCE_OUTPUT = 4 * 1024 * 1024;
-const terminateProcessTree = async (child) => {
+const terminateProcessTree = async (child, platform = process.platform) => {
   if (!child || !child.pid) return;
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     await new Promise((resolve) => { killer.once('error', resolve); killer.once('close', resolve); });
     return;
   }
   try { process.kill(-child.pid, 'SIGKILL'); } catch { /* 进程组已退出 */ }
 };
+const processGroupExists = (pid) => {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+};
+// Only inspect and signal the process group relay created for this command.
+// A descendant that creates a new session/group is outside this ownership boundary.
+const reapCandidateProcessGroup = async (child, platform = process.platform) => {
+  if (!child?.pid) {
+    return {
+      ok: false,
+      terminated: false,
+      reason: 'candidate process group has no leader pid',
+    };
+  }
+  if (platform === 'win32') {
+    return {
+      ok: false,
+      terminated: false,
+      reason: 'candidate process-group containment cannot be verified on Windows',
+    };
+  }
+  const hadResidualGroup = processGroupExists(child.pid);
+  await terminateProcessTree(child, platform);
+  if (hadResidualGroup) {
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+  }
+  const remaining = processGroupExists(child.pid);
+  return {
+    ok: !remaining,
+    terminated: hadResidualGroup,
+    pid: child.pid,
+    reason: remaining
+      ? `candidate process group ${child.pid} survived SIGKILL`
+      : null,
+  };
+};
+const containmentEvidence = (containment) => {
+  if (!containment.ok) {
+    return `candidate process-tree containment failed: ${containment.reason || 'not verified'}`;
+  }
+  if (containment.terminated) {
+    return `candidate command left a surviving POSIX process-group member after exit; process group ${containment.pid} was terminated`;
+  }
+  return null;
+};
+const appendAcceptanceEvidence = (result, evidence) => {
+  if (!evidence) return result;
+  return {
+    ...result,
+    ok: false,
+    out: [result.out, evidence].filter(Boolean).join('\n'),
+  };
+};
 // POSIX 杀独立进程组,Windows 用 taskkill /T /F。给 close 有限时间,避免进程遗留的管道挂住出场。
-const executeAcceptance = (command, args, { cwd, timeoutMs, shell = false, env }) => new Promise((resolve) => {
+const executeAcceptance = (command, args, {
+  cwd,
+  timeoutMs,
+  shell = false,
+  env,
+  processGroupPolicy = null,
+}) => new Promise((resolve) => {
+  const platform = processGroupPolicy?.platform || process.platform;
+  if (processGroupPolicy?.requireClean && platform === 'win32') {
+    resolve({
+      ok: false,
+      out: 'candidate process-group containment cannot be verified on Windows; command was not started',
+    });
+    return;
+  }
   let child;
   try {
     child = spawn(command, args, {
-      cwd, env, shell, detached: process.platform !== 'win32', windowsHide: true,
+      cwd, env, shell, detached: platform !== 'win32', windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (e) {
@@ -228,7 +301,7 @@ const executeAcceptance = (command, args, { cwd, timeoutMs, shell = false, env }
       child.unref();
       resolve(timeoutResult(false));
     }, 1000);
-    void terminateProcessTree(child).catch(() => {
+    void terminateProcessTree(child, platform).catch(() => {
       try { child.kill('SIGKILL'); } catch { /* 进程已退出 */ }
     });
   }, timeoutMs);
@@ -236,16 +309,34 @@ const executeAcceptance = (command, args, { cwd, timeoutMs, shell = false, env }
   child.stdout.on('data', capture(stdout));
   child.stderr.on('data', capture(stderr));
   child.once('error', (e) => { spawnError = e; });
-  child.once('close', (code, signal) => {
+  child.once('close', async (code, signal) => {
     clearTimeout(timer);
     clearTimeout(closeTimer);
     if (settled) return;
     settled = true;
-    if (timedOut) { resolve(timeoutResult(true)); return; }
+    if (timedOut) {
+      const containment = processGroupPolicy?.requireClean
+        ? await reapCandidateProcessGroup(child, platform)
+        : { ok: true, terminated: false, reason: null };
+      resolve(appendAcceptanceEvidence(
+        timeoutResult(true),
+        containmentEvidence(containment),
+      ));
+      return;
+    }
     if (spawnError?.code === 'ENOENT') { resolve({ ok: null, out: `未找到可执行文件 ${command}` }); return; }
     if (spawnError) { resolve({ ok: false, out: String(spawnError.message || spawnError) }); return; }
     const out = `${Buffer.concat(stdout).toString()}\n${Buffer.concat(stderr).toString()}`.trim();
-    resolve({ ok: code === 0, out: out || (code === 0 ? '' : `执行失败(exit=${code ?? '?'},signal=${signal || '无'})`) });
+    const result = {
+      ok: code === 0,
+      out: out || (code === 0 ? '' : `执行失败(exit=${code ?? '?'},signal=${signal || '无'})`),
+    };
+    if (processGroupPolicy?.requireClean) {
+      const containment = await reapCandidateProcessGroup(child, platform);
+      resolve(appendAcceptanceEvidence(result, containmentEvidence(containment)));
+      return;
+    }
+    resolve(result);
   });
 });
 const runCmd = (cmd, args, cwd, timeoutMs = DEFAULT_ACCEPTANCE_TIMEOUT_MS) => executeAcceptance(cmd, args, {
@@ -256,8 +347,81 @@ const runCmd = (cmd, args, cwd, timeoutMs = DEFAULT_ACCEPTANCE_TIMEOUT_MS) => ex
 const runWhitelistedCmd = (cmdStr, cwd, timeoutMs = DEFAULT_ACCEPTANCE_TIMEOUT_MS) => executeAcceptance(cmdStr, [], {
   cwd, timeoutMs, shell: true, env: sanitizeAcceptanceEnv(),
 });
+const candidateRuntimeError = (message) => Object.assign(
+  new Error(message),
+  { code: 'candidate_runtime_unavailable' },
+);
+// The fence denies the host home. Stage only the bundled npm runtime into the
+// already-readable private TMPDIR instead of widening host filesystem access.
+const stageCandidateNpmRuntime = async (env) => {
+  const tempDir = env?.TMPDIR;
+  if (typeof tempDir !== 'string' || !pathIsAbsolute(tempDir)) {
+    throw candidateRuntimeError('candidate npm runtime requires an absolute private TMPDIR');
+  }
+  const installedCli = resolve(
+    dirname(process.execPath),
+    '..',
+    'lib',
+    'node_modules',
+    'npm',
+    'bin',
+    'npm-cli.js',
+  );
+  let npmCli;
+  try {
+    const stat = await fsStat(installedCli);
+    if (!stat.isFile()) throw new Error('npm CLI is not a file');
+    npmCli = await fsRealpath(installedCli);
+  } catch (error) {
+    throw candidateRuntimeError(`candidate npm runtime is unavailable: ${error?.message || error}`);
+  }
+  if (basename(npmCli) !== 'npm-cli.js') {
+    throw candidateRuntimeError('candidate npm runtime resolved to an unexpected executable');
+  }
+  const packageRoot = dirname(dirname(npmCli));
+  const packageJson = join(packageRoot, 'package.json');
+  const packageInfo = await fsStat(packageJson).catch(() => null);
+  if (!packageInfo?.isFile()) {
+    throw candidateRuntimeError('candidate npm runtime is missing its package metadata');
+  }
+  const runtimeRoot = resolve(tempDir, 'relay-candidate-runtime');
+  const stagedPackage = join(runtimeRoot, 'node_modules', 'npm');
+  try {
+    await fsMkdir(dirname(stagedPackage), { recursive: true, mode: 0o700 });
+    await fsCp(packageRoot, stagedPackage, {
+      recursive: true,
+      force: false,
+      errorOnExist: false,
+    });
+  } catch (error) {
+    throw candidateRuntimeError(`candidate npm runtime could not be staged: ${error?.message || error}`);
+  }
+  const stagedCli = join(stagedPackage, 'bin', 'npm-cli.js');
+  const stagedStat = await fsStat(stagedCli).catch(() => null);
+  if (!stagedStat?.isFile()) {
+    throw candidateRuntimeError('candidate npm runtime staging did not produce npm-cli.js');
+  }
+  return stagedCli;
+};
+const runCandidateCmd = (
+  cmd,
+  args,
+  cwd,
+  timeoutMs = DEFAULT_ACCEPTANCE_TIMEOUT_MS,
+  {
+    platform = process.platform,
+  } = {},
+) => executeAcceptance(cmd, args, {
+  cwd,
+  timeoutMs,
+  env: sanitizeAcceptanceEnv(),
+  processGroupPolicy: {
+    platform,
+    requireClean: true,
+  },
+});
 // @internal 仅供隔离冒烟验证进程组超时;生产调用走上面的验收门。
-export const __runAcceptanceForTest = { runCmd, runWhitelistedCmd };
+export const __runAcceptanceForTest = { runCmd, runWhitelistedCmd, runCandidateCmd };
 
 const tailOf = (s, n = 500) => {
   const t = String(s || '').trim();
@@ -447,6 +611,7 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
   const notes = [];
   let executed = 0;
   let testPath = null;
+  let structuredCode = null;
   const timeoutMs = cfg.acceptanceTimeoutMs;
   const runCommand = (kind, command, args, cwd, timeout, shell = false) => (
     typeof commandRunner === 'function'
@@ -461,8 +626,20 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
     if (result.timedOut) {
       return `\`${cmd}\` ${result.out}。核对实际耗时;确需延长时,由仓库属主调整 manifest.acceptance.timeoutMs。${codeTag}`;
     }
+    // Legacy core acceptance keeps its original multiline receipt. The tagged
+    // single-line form is reserved for the candidate command runner.
     if (!commandRunner) return `\`${cmd}\` 失败(${context}):\n${tailOf(result.out)}`;
     return `\`${cmd}\` 失败(${context}${code}): ${flattenText(tailOf(result.out))}${codeTag}`;
+  };
+  const recordFailure = (cmd, context, result) => {
+    if (
+      structuredCode == null
+      && typeof result?.code === 'string'
+      && /^[a-z0-9_]+$/.test(result.code)
+    ) {
+      structuredCode = result.code;
+    }
+    fails.push(failure(cmd, context, result));
   };
   const recordCommandEvidence = (result) => {
     if (!result?.acceptance) return;
@@ -506,7 +683,7 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
       recordCommandEvidence(r);
       if (r.ok === null && !commandRunner) {
         notes.push(`验收 test:${testPath} 命中白名单,但无法执行(${r.out})——人工确认`);
-      } else if (!r.ok) fails.push(failure(verdict.cmd, '验收 test: 不绿', r));
+      } else if (!r.ok) recordFailure(verdict.cmd, '验收 test: 不绿', r);
       else lines.push(`- 验收 \`test:\`:\`${verdict.cmd}\`(manifest.acceptance.commands 白名单)通过`);
     } else if (verdict.bad) {
       fails.push(`验收 test: 安检未通过——${verdict.bad}(裁判只执行真正的测试文件)`);
@@ -524,8 +701,8 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
       recordCommandEvidence(r);
       if (r.ok === null && !commandRunner) {
         notes.push(`验收 test:${testPath} 存在,但无法执行(${r.out})——人工确认`);
-      } else if (!r.ok || r.ok === null) {
-        fails.push(failure(`node --test ${testPath}`, '验收 test: 不绿', r));
+      } else if (!r.ok) {
+        recordFailure(`node --test ${testPath}`, '验收 test: 不绿', r);
       }
       else lines.push(`- 验收 \`test:\`:node --test ${testPath} 通过`);
     } else {
@@ -559,11 +736,14 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
     recordCommandEvidence(r);
     if (r.ok === null && !commandRunner) {
       notes.push(`发现 scripts.test 但无法执行(${r.out})——人工跑测试后手动提交`);
-    } else if (!r.ok) fails.push(failure('npm test', '项目测试入口不绿', r));
+    } else if (!r.ok) recordFailure('npm test', '项目测试入口不绿', r);
     else lines.push('- 项目测试入口:`npm test` 通过');
   }
   if (runProjectTest && !executed) notes.push('未发现可执行验收(无 test: 路径、无 package.json scripts.test)——本次绿闸仅做结构检查,代码事实由人工验收兜底');
-  return { lines, fails, executed, notes };
+  if (fails.length && typeof commandRunner === 'function' && structuredCode == null) {
+    structuredCode = 'candidate_command_failed';
+  }
+  return { lines, fails, executed, notes, code: structuredCode };
 };
 
 // —— 红灯核验(出场时对 next.acceptance=test: 的提示,不阻断)——
@@ -1472,7 +1652,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
             },
           );
         }
-        const invocation = shell
+        let invocation = shell
           ? {
               binary: process.platform === 'win32'
                 ? process.env.ComSpec || 'cmd.exe'
@@ -1485,6 +1665,12 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
               binary: command === 'node' ? process.execPath : command,
               args: [...args],
             };
+        if (!shell && command === 'npm' && process.platform !== 'win32') {
+          invocation = {
+            binary: process.execPath,
+            args: [await stageCandidateNpmRuntime(isolation.env), ...args],
+          };
+        }
         const wrapped = isolation.fence.wrapInvocation({
           ...invocation,
           cwd: isolation.workspaceRoot,
@@ -1503,6 +1689,9 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
           cwd: isolation.workspaceRoot,
           timeoutMs,
           env: { ...isolation.env },
+          processGroupPolicy: {
+            requireClean: true,
+          },
         });
         result.code = result.ok
           ? null
@@ -1962,8 +2151,10 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
         isError: true,
         details: {
           collabFinalizeErrorCode: (
-            extraAcc.fails.join('\n').match(/\[relay-code:([a-z0-9_]+)\]/) || []
-          )[1] || null,
+            collabFinalizeActive
+              ? extraAcc.code
+              : (extraAcc.fails.join('\n').match(/\[relay-code:([a-z0-9_]+)\]/) || [])[1]
+          ) || null,
         },
       };
     }
@@ -1971,6 +2162,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
     acc.lines.push(...extraAcc.lines.map((l) => `[${t}] ${l}`));
     acc.notes.push(...extraAcc.notes.map((n) => `[${t}] ${n}`));
     acc.executed += extraAcc.executed;
+    if (acc.code == null && extraAcc.code != null) acc.code = extraAcc.code;
   }
   if (acc.fails.length) {
     out.push('## 验收执行门:未通过 — 未提交', '',
@@ -1990,8 +2182,10 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
       isError: true,
       details: {
         collabFinalizeErrorCode: (
-          acc.fails.join('\n').match(/\[relay-code:([a-z0-9_]+)\]/) || []
-        )[1] || null,
+          collabFinalizeActive
+            ? acc.code
+            : (acc.fails.join('\n').match(/\[relay-code:([a-z0-9_]+)\]/) || [])[1]
+        ) || null,
       },
     };
   }
