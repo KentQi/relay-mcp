@@ -10,6 +10,7 @@ import { run } from 'node:test';
 import { createNodeTestEvidenceAccumulator, isLeafTestEvent } from './collab-gate-evidence.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PROCESS_CLEANUP_CONTRACT = 'relay-collab-process-cleanup-v1';
 const requestedCaseTimeout = Number(process.env.RELAY_COLLAB_CASE_TIMEOUT_MS || 0);
 const caseTimeoutMs = Number.isSafeInteger(requestedCaseTimeout) && requestedCaseTimeout > 0
   ? requestedCaseTimeout
@@ -80,7 +81,21 @@ const main = async () => {
         },
       },
     });
-    await writeEvidence(options.outputPath, accumulator.finish());
+    const evidence = accumulator.finish();
+    evidence.processCleanup = process.platform === 'win32'
+      ? {
+        contract: PROCESS_CLEANUP_CONTRACT,
+        platform: process.platform,
+        status: 'platform_limitation',
+        reason: 'native Windows process-tree termination is deferred to the task 12 process host',
+      }
+      : {
+        contract: PROCESS_CLEANUP_CONTRACT,
+        platform: process.platform,
+        status: 'parent_reap_required',
+        reason: 'the detached parent must reap the runner process group after case timeout',
+      };
+    await writeEvidence(options.outputPath, evidence);
     process.exit(1);
   };
   const timerKey = (data) => data.testId
