@@ -3553,6 +3553,15 @@ export class CollabScheduler {
           && typeof scheduler.cancelIntents === 'object'
           && !Array.isArray(scheduler.cancelIntents)
         ) ? scheduler.cancelIntents : {};
+        // Older snapshots retained staged entries after committing a receipt.
+        // Only a matching durable receipt makes one safe to forget.
+        for (const [key, intent] of Object.entries(existingCancelIntents)) {
+          const prior = recovered.receipts.get(key);
+          if (prior && prior.requestDigest === intent?.requestDigest
+            && prior.receipt?.status === COLLAB_STATUSES.COMPLETED) {
+            delete existingCancelIntents[key];
+          }
+        }
         const existingIntent = existingCancelIntents[idempotencyKey] || null;
         if (existingIntent) {
           const existingTurns = intentTargetTurns(state, existingIntent);
@@ -3570,7 +3579,10 @@ export class CollabScheduler {
           return { state, result: completedRunReceipt };
         }
         const targetTurns = state.run.turns.filter((turn) => !nodeId || turn.nodeId === nodeId);
-        const unfinished = targetTurns.find((turn) => ['capturing', 'cancelling'].includes(turn.status));
+        const unfinished = targetTurns.find((turn) => (
+          ['capturing', 'cancelling'].includes(turn.status)
+          || (turn.status === 'effect_unknown' && cancelIntentForTurn(scheduler, runId, turn.turnId))
+        ));
         if (unfinished) {
           const stagedIntent = cancelIntentForTurn(
             scheduler,
@@ -3934,6 +3946,8 @@ export class CollabScheduler {
         }
         scheduler.blocked = null;
         state.run.blocked = null;
+        // The store commits this snapshot and its replay receipt atomically.
+        delete cancelIntents[idempotencyKey];
         return {
           state,
           events: [{ type: 'cancel_committed', nodeId }],

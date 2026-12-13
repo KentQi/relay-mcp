@@ -2616,6 +2616,11 @@ test('probe_rejects_wrong_call_or_turn_until_exact_cancel_retry_recovers', async
     assert.equal(afterWrongCall.run.scheduler.executionSlots.a, 'turn-n1');
     assert.equal(adapter.calls, 0);
 
+    const unrelated = await fixture.scheduler.cancel(fixture.runId, { requestId: 'new-unknown-retry' });
+    assert.equal(unrelated.status, 'blocked');
+    assert.match(unrelated.blocked.continueCondition, /cancel-exact-probe-binding/);
+    assert.equal(probeCalls, 1);
+
     const wrongTurn = await fixture.scheduler.cancel(fixture.runId, options);
     assert.equal(wrongTurn.status, 'blocked', JSON.stringify(wrongTurn));
     assert.equal(wrongTurn.blocked.code, 'effect_unknown');
@@ -3076,6 +3081,52 @@ test('cancel_retry_after_interrupted_first_transaction_reaches_adapter_and_cance
     assert.equal(recovered.state.cancelling, false);
     assert.equal(recovered.state.run.status, 'cancelled');
     assert.equal(recovered.state.run.turns[0].status, 'cancelled');
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('terminal_intents_are_compacted_without_losing_replay', async () => {
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  const fixture = await setupRun({
+    runId: 'run-bounded-cancel-intents',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a'), node('n2', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await seedActiveCancelTurns(fixture, [
+      { turnId: 'turn-n1', nodeId: 'n1', participantId: 'a' },
+    ]);
+    const options = { nodeId: 'n1', requestId: 'first-node-cancel' };
+    const first = await fixture.scheduler.cancel(fixture.runId, options);
+    assert.equal(first.status, 'completed');
+    // Simulate a pre-compaction snapshot with an already receipted intent.
+    const saved = await fixture.store.recover(fixture.runId);
+    const [key, row] = [...saved.receipts].find(([, item]) => item.receipt.requestId === options.requestId);
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.run.scheduler.cancelIntents = {
+        [key]: { requestId: options.requestId, requestDigest: row.requestDigest,
+          target: { runId: fixture.runId, nodeId: 'n1', turnIds: ['turn-n1'] } },
+      };
+      return { state };
+    });
+    for (let i = 0; i < 20; i++) {
+      const next = await fixture.scheduler.cancel(fixture.runId, {
+        nodeId: 'n1', requestId: `repeat-cancel-${i}`,
+      });
+      assert.equal(next.status, 'completed');
+    }
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const store = new fixture.store.constructor({ controlRoot: fixture.root });
+    const restarted = new CollabScheduler({ store, adapters: { a: adapter } });
+    const recovered = await store.recover(fixture.runId);
+    assert.deepEqual(Object.keys(recovered.state.run.scheduler.cancelIntents), []);
+    assert.deepEqual(await restarted.cancel(fixture.runId, options), first);
+    const conflict = await restarted.cancel(fixture.runId, { ...options, nodeId: 'n2' });
+    assert.equal(conflict.code, 'idempotency_conflict');
+    assert.equal(adapter.events.filter((event) => event.type === 'cancelTurn').length, 1);
+    assert.deepEqual((await store.recover(fixture.runId)).boundary, recovered.boundary);
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
