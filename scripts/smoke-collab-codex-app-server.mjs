@@ -1965,9 +1965,11 @@ test('native_codex_serialized_session_recovers_exact_authorization', async (t) =
     writeScope: [],
     userId: 'user-1',
     grantVersion: 1,
-    sessionId: 'session-codex-serialized-recovery',
   });
   assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(opened.session.relaySessionId, null);
+  assert.equal(typeof opened.session.officialRef, 'string');
+  assert.notEqual(opened.session.officialRef, '');
 
   try {
     const turnId = 'turn-codex-serialized-recovery';
@@ -2020,6 +2022,10 @@ test('native_codex_serialized_session_recovers_exact_authorization', async (t) =
     });
     assert.equal(authorized.ok, true, JSON.stringify(authorized));
     assert.equal(authorized.status, 'denied');
+    const nativeAck = opened.session.turns[0].events.find(
+      (event) => event.type === 'authorization_ack',
+    );
+    assert.equal(nativeAck.data.sessionId, null);
 
     const serialized = JSON.parse(JSON.stringify(opened.session));
     const restarted = new CollabRuntime({ controlRoot });

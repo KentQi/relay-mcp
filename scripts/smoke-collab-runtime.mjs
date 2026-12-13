@@ -1087,6 +1087,42 @@ test('runtime_resume_passes_verified_live_fence_to_persisted_adapter_session', a
   }
 });
 
+test('runtime_resume_rebuilds_from_a_nested_claude_native_unavailable_code', async () => {
+  const runtime = new CollabRuntime();
+  const resumed = await runtime.resumeSession({
+    adapterId: 'claude-code-permission-host',
+    async resumeSession() {
+      return {
+        ok: false,
+        status: 'capability_unavailable',
+        result: {
+          code: 'native_resume_unavailable',
+        },
+      };
+    },
+  }, {
+    adapterId: 'claude-code-permission-host',
+    participantId: 'claude-audit',
+    role: 'reviewer',
+    cwd: process.cwd(),
+    officialRef: 'claude-session-daemon-restart',
+  }, {
+    runId: 'run-claude-native-unavailable',
+    participantId: 'claude-audit',
+    role: 'reviewer',
+    cwd: process.cwd(),
+    model: 'claude-fixture',
+    writeScope: [],
+    userId: 'user-1',
+    grantVersion: 1,
+    executionFence: null,
+  });
+
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal(resumed.status, 'rebuild');
+  assert.equal(resumed.evidence.result.code, 'native_resume_unavailable');
+});
+
 test('runtime_start_turn_reuses_open_context_fence_binding_for_context_custody', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
   try {
@@ -3228,6 +3264,16 @@ test('official_permission_request_binds_exact_user_turn_action_and_is_consumed_o
       requestId: 'authorize-official-allow',
     }, { identity: user });
     assert.equal(allowed.status, 'completed', JSON.stringify(allowed));
+    assert.equal(
+      harness.scheduler.runtime.approvalBindings.has(approval.approvalId),
+      false,
+    );
+    assert.equal(
+      harness.scheduler.runtime.pendingPermissions.has(
+        `${runId}\0${approval.officialRequestId}`,
+      ),
+      false,
+    );
     const completed = await harness.scheduler.status(runId);
     assert.equal(completed.run.results.length, 1);
     assert.deepEqual(completed.run.results[0].body, {
@@ -5631,6 +5677,122 @@ test('sessionless_turn_locks_are_scoped_by_run_and_participant', async () => {
   const completed = await Promise.all([first, second]);
   assert.equal(callsBeforeRelease, 2, 'sessionless turns must not share the null identity lock');
   assert.equal(completed.every((receipt) => receipt.ok === true), true, JSON.stringify(completed));
+});
+
+test('recovery_keeps_unconsumed_sibling_before_ack_without_replaying_consumed_request', async () => {
+  const sessionId = 'session-recovery-prior-sibling';
+  const action = { kind: 'file_read', path: 'src/a.txt' };
+  const approval = {
+    approvalId: 'approval-recovery-prior-sibling',
+    officialRequestId: 'official-recovery-prior-sibling',
+    runId: 'run-recovery-prior-sibling',
+    nodeId: 'node-a',
+    turnId: 'turn-recovery-prior-sibling',
+    participantId: 'worker-a',
+    adapterId: 'synthetic',
+    decision: 'allow',
+    actionDigest: collabConstraintsDigest(action),
+    providerActionDigest: collabConstraintsDigest({ raw: 'provider-action-current' }),
+    providerEventSeq: 0,
+    expiresAt: Date.now() + 30_000,
+    grantVersion: 1,
+  };
+  const permissionRequest = (officialRequestId, rawAction) => ({
+    officialRequestId,
+    runId: approval.runId,
+    nodeId: approval.nodeId,
+    turnId: approval.turnId,
+    participantId: approval.participantId,
+    adapterId: approval.adapterId,
+    action,
+    providerActionDigest: collabConstraintsDigest({ raw: rawAction }),
+    expiresAt: approval.expiresAt,
+    sessionId,
+  });
+  const siblingRequest = permissionRequest(
+    'official-recovery-prior-sibling-unconsumed',
+    'provider-action-sibling',
+  );
+  const consumedRequest = permissionRequest(
+    approval.officialRequestId,
+    'provider-action-current',
+  );
+  const turn = {
+    adapterId: approval.adapterId,
+    turnId: approval.turnId,
+    sessionId,
+    permissionRequests: [],
+    events: [
+      {
+        seq: 5,
+        turnId: approval.turnId,
+        type: 'permission_request',
+        data: siblingRequest,
+      },
+      {
+        seq: 7,
+        turnId: approval.turnId,
+        type: 'permission_request',
+        data: {
+          ...consumedRequest,
+          respondedAt: new Date().toISOString(),
+          decision: 'allow',
+        },
+      },
+      {
+        seq: 10,
+        turnId: approval.turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: approval.officialRequestId,
+          approvalId: approval.approvalId,
+          runId: approval.runId,
+          nodeId: approval.nodeId,
+          turnId: approval.turnId,
+          sessionId,
+          participantId: approval.participantId,
+          decision: 'allow',
+          actionDigest: approval.actionDigest,
+          providerActionDigest: approval.providerActionDigest,
+          grantVersion: 1,
+          expiresAt: approval.expiresAt,
+        },
+      },
+      {
+        seq: 11,
+        turnId: approval.turnId,
+        type: 'result',
+        data: {
+          text: JSON.stringify({ outcome: 'propose', body: { ok: true } }),
+        },
+      },
+      {
+        seq: 12,
+        turnId: approval.turnId,
+        type: 'termination',
+        data: { completed: true },
+      },
+    ],
+  };
+  const runtime = new CollabRuntime();
+  const recovered = await runtime.reconcilePermissionDecision({
+    run: { runId: approval.runId },
+    pendingApproval: approval,
+    adapter: {
+      adapterId: approval.adapterId,
+      async readEvents() {
+        return { ok: true, status: 'events', events: turn.events };
+      },
+    },
+    session: { activeTurn: turn, turns: [turn], officialSessionId: sessionId },
+    cursor: 0,
+  });
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'permission_required');
+  assert.deepEqual(
+    recovered.permissionRequests.map((request) => request.officialRequestId),
+    [siblingRequest.officialRequestId],
+  );
 });
 
 test('recovery_ack_requires_both_request_ids', async () => {

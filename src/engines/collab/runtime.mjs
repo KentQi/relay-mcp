@@ -172,6 +172,13 @@ const nonEmptyString = (value) => (
   typeof value === 'string' && value.trim() !== ''
 );
 
+const receiptCode = (receipt) => {
+  for (const code of [receipt?.code, receipt?.result?.code]) {
+    if (nonEmptyString(code)) return code.trim();
+  }
+  return null;
+};
+
 const CLEANUP_CAPABILITY_FIELDS = Object.freeze([
   'adapterId',
   'version',
@@ -1606,7 +1613,10 @@ export class CollabRuntime {
           : bound;
       }
       if (receipt.ok !== true) {
-        if (['native_resume_unavailable', 'capability_unsupported'].includes(receipt.code)) {
+        if (
+          ['native_resume_unavailable', 'capability_unsupported']
+            .includes(receiptCode(receipt))
+        ) {
           this.releaseSessionBindings({
             runId: context.runId,
             participantId: context.participantId,
@@ -1649,7 +1659,10 @@ export class CollabRuntime {
         ? success('native', { session: bound.session, mode: receipt.mode || 'native' })
         : bound;
     } catch (error) {
-      if (['native_resume_unavailable', 'capability_unsupported'].includes(error?.code)) {
+      if (
+        ['native_resume_unavailable', 'capability_unsupported']
+          .includes(receiptCode(error))
+      ) {
         this.releaseSessionBindings({
           runId: context.runId,
           participantId: context.participantId,
@@ -2434,6 +2447,7 @@ export class CollabRuntime {
       for (const [key, request] of nextRequests) {
         this.pendingPermissions.set(key, request);
       }
+      this.releaseApprovalBinding(pendingApproval.approvalId);
       return success('permission_required', {
         decision,
         session: live.session,
@@ -2452,6 +2466,7 @@ export class CollabRuntime {
     });
     if (!continuation.ok) return continuation;
     if (decision === 'deny') {
+      this.releaseApprovalBinding(pendingApproval.approvalId);
       return success('denied', {
         decision,
         evidence: sanitize(responded),
@@ -2468,6 +2483,7 @@ export class CollabRuntime {
         'allowed permission did not produce a current-turn result',
       );
     }
+    this.releaseApprovalBinding(pendingApproval.approvalId);
     return success('resumed', {
       decision,
       outcome: ['wait', 'propose', 'fail'].includes(payload.outcome)
@@ -2544,11 +2560,13 @@ export class CollabRuntime {
       event?.type === 'authorization_ack'
       || event?.type === 'authorization.ack'
     ));
-    const expectedSessionId = officialTurn.sessionId
-      || session?.officialSessionId
-      || session?.officialRef
-      || session?.relaySessionId
-      || null;
+    const durableSessionIds = new Set([
+      officialTurn.officialRef,
+      officialTurn.sessionId,
+      session?.officialRef,
+      session?.officialSessionId,
+      session?.relaySessionId,
+    ].filter(nonEmptyString));
     const acknowledgementMatches = (event) => {
       const data = event.data || {};
       const rawAction = data.action || null;
@@ -2558,6 +2576,11 @@ export class CollabRuntime {
           ? { providerActionDigest: data.providerActionDigest }
           : {}),
       });
+      const acknowledgementSessionId = [
+        data.officialRef,
+        data.officialSessionId,
+        data.sessionId,
+      ].find(nonEmptyString) || null;
       return (
         Number.isSafeInteger(event.seq)
         && event.seq > cursor
@@ -2567,8 +2590,11 @@ export class CollabRuntime {
         && data.runId === pendingApproval.runId
         && data.nodeId === pendingApproval.nodeId
         && data.turnId === pendingApproval.turnId
-        && data.sessionId
-        && data.sessionId === expectedSessionId
+        && durableSessionIds.size > 0
+        && (
+          acknowledgementSessionId === null
+          || durableSessionIds.has(acknowledgementSessionId)
+        )
         && data.participantId === pendingApproval.participantId
         && data.decision === pendingApproval.decision
         && data.actionDigest === pendingApproval.actionDigest
@@ -2611,10 +2637,16 @@ export class CollabRuntime {
     ) || null;
     const termination = terminationEntry?.data
       ?? terminationEvidenceOf({ turn: officialTurn });
+    const acknowledgedRequestIds = new Set(
+      acknowledgements
+        .map((event) => event?.data?.officialRequestId)
+        .filter((officialRequestId) => typeof officialRequestId === 'string' && officialRequestId),
+    );
     const permissionEvents = events.filter((event) => (
       event?.type === 'permission_request'
       && Number.isSafeInteger(event.seq)
-      && event.seq > exactAcknowledgement.seq
+      && event.seq > cursor
+      && !acknowledgedRequestIds.has(event.data?.officialRequestId)
     ));
     if (permissionEvents.length > 0) {
       const permissionRequests = permissionEvents.map((event) => event.data);
