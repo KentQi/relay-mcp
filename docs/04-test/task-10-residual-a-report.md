@@ -98,7 +98,7 @@ participant_ids_reject_unsafe_dynamic_keys_in_plan_and_cli
 
 ### Commit
 
-- Implementation commit：`PENDING_FINAL_SHA`
+- Implementation commit：`0fce50e60eb231b12f9c0e12951961a5a755f1c7`
 
 ## Concerns
 
