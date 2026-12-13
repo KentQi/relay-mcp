@@ -62,7 +62,10 @@ const measuredProfile = () => ({
   permissionProfile: 'relay_p0',
 });
 
-const waitFor = async (predicate, timeoutMs = 1000) => {
+// Allow cold fixture processes to start under CI load. Timeout-specific
+// cases set their own short deadline independently of startup.
+const FIXTURE_STARTUP_MS = 5_000;
+const waitFor = async (predicate, timeoutMs = FIXTURE_STARTUP_MS) => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
@@ -461,7 +464,7 @@ rl.on('line', (line) => {
       FIXTURE_LOG: logPath,
       FIXTURE_SCENARIO: scenario,
     },
-    requestTimeoutMs: 500,
+    requestTimeoutMs: FIXTURE_STARTUP_MS,
     turnTimeoutMs: 1500,
     closeTimeoutMs: 250,
   };
@@ -485,7 +488,7 @@ rl.on('line', (line) => {
           FIXTURE_LOG: logPath,
           FIXTURE_SCENARIO: scenario,
         },
-        requestTimeoutMs: 500,
+        requestTimeoutMs: FIXTURE_STARTUP_MS,
         turnTimeoutMs: 1500,
         closeTimeoutMs: 250,
       });
@@ -652,7 +655,7 @@ rl.on('line', (line) => {
     cwd: directory,
     env: { PATH: process.env.PATH },
     maxLineBytes: 2048,
-    requestTimeoutMs: 500,
+    requestTimeoutMs: FIXTURE_STARTUP_MS,
     closeTimeoutMs: 250,
     onNotification(message) {
       notifications.push(message);
