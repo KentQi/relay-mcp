@@ -347,17 +347,14 @@ const processStartToken = async (pid) => {
   return result.ok ? result.output.trim() || null : null;
 };
 
-const processCwd = async (pid) => {
-  if (process.platform === 'linux') {
-    return readlink(`/proc/${pid}/cwd`).catch(() => null);
-  }
-  const result = await spawnCapture('lsof', ['-a', '-d', 'cwd', '-p', String(pid), '-Fn']);
-  if (!result.ok) return null;
-  const row = result.output.split('\n').find((line) => line.startsWith('n'));
-  return row ? row.slice(1) : null;
+const processArgv = async (pid) => {
+  if (process.platform !== 'linux') return null;
+  const source = await readFile(`/proc/${pid}/cmdline`).catch(() => null);
+  if (!source || source.length === 0) return null;
+  return source.toString('utf8').split('\0').filter(Boolean);
 };
 
-const NODE_OPTIONS_WITH_SEPARATE_VALUE = new Set([
+const NODE_OPTIONS_WITH_SEPARATE_VALUE_FALLBACK = new Set([
   '-C',
   '-r',
   '--build-snapshot-config',
@@ -367,6 +364,7 @@ const NODE_OPTIONS_WITH_SEPARATE_VALUE = new Set([
   '--debug-port',
   '--diagnostic-dir',
   '--disable-warning',
+  '--dns-result-order',
   '--env-file',
   '--env-file-if-exists',
   '--experimental-default-type',
@@ -399,6 +397,26 @@ const NODE_OPTIONS_WITH_SEPARATE_VALUE = new Set([
   '--watch-kill-signal',
   '--watch-path',
 ]);
+
+let nodeOptionCapabilitiesPromise = null;
+
+const nodeOptionCapabilities = async () => {
+  if (!nodeOptionCapabilitiesPromise) {
+    nodeOptionCapabilitiesPromise = spawnCapture(process.execPath, ['--help'])
+      .then((result) => {
+        const options = new Set(NODE_OPTIONS_WITH_SEPARATE_VALUE_FALLBACK);
+        if (!result.ok) return options;
+        for (const line of result.output.split('\n')) {
+          const match = line.match(/^\s+(?:(-[A-Za-z]), )?(--[A-Za-z0-9-]+)=/);
+          if (!match) continue;
+          options.add(match[2]);
+          if (match[1]) options.add(match[1]);
+        }
+        return options;
+      }, () => new Set(NODE_OPTIONS_WITH_SEPARATE_VALUE_FALLBACK));
+  }
+  return nodeOptionCapabilitiesPromise;
+};
 
 const readCommandToken = (text, start = 0) => {
   let index = start;
@@ -443,72 +461,303 @@ const isRelayEntryPath = (candidate) => {
     );
 };
 
-const scriptPathEndingAtRelayEntry = async (text, start) => {
+const resolveScriptCandidate = async (text, start, cwd) => {
   const remainder = text.slice(start);
-  const match = remainder.match(
-    /^(.+?[\\/]src[\\/](?:index|cli)\.mjs)(?=\s|$)/i,
-  );
-  if (!match) return false;
+  const match = remainder.match(/^(.+?\.[cm]?js)(?=\s|$)/i);
+  if (!match) return null;
   const candidate = match[1].replace(/^["'`]|["'`]$/g, '');
-  if (!isRelayEntryPath(candidate)) return false;
-  return lstat(candidate).then((info) => info.isFile(), () => false);
+  if (
+    !path.isAbsolute(candidate)
+    && !/^(?:\.{1,2}[\\/]|[A-Za-z]:[\\/])/.test(candidate)
+    && candidate.includes(' ')
+  ) {
+    return null;
+  }
+  if (!path.isAbsolute(candidate) && !cwd) {
+    return {
+      exists: false,
+      isEntry: isRelayEntryPath(candidate),
+      unresolved: true,
+    };
+  }
+  const resolved = path.isAbsolute(candidate)
+    ? candidate
+    : path.resolve(cwd, candidate);
+  const info = await lstat(resolved).catch(() => null);
+  return {
+    exists: info?.isFile() === true,
+    isEntry: isRelayEntryPath(candidate),
+    path: resolved,
+    unresolved: false,
+  };
 };
 
-const isDirectRelayEntryExecution = async (command) => {
-  const text = String(command || '').trim();
-  const first = readCommandToken(text);
-  if (first && isRelayEntryPath(first.value)) return true;
-  if (!first) return false;
-
-  let cursor = first.end;
-  let binary = first;
-  if (/^(?:env|env\.exe)$/i.test(path.basename(binary.value))) {
-    binary = readCommandToken(text, cursor);
-    if (!binary) return false;
-    cursor = binary.end;
+const exactScriptCandidate = async (candidate, cwd) => {
+  if (!path.isAbsolute(candidate) && !cwd) {
+    return {
+      exists: false,
+      isEntry: isRelayEntryPath(candidate),
+      unresolved: true,
+    };
   }
-  if (!/^node(?:js)?(?:\.exe)?$/i.test(path.basename(binary.value))) return false;
+  const resolved = path.isAbsolute(candidate)
+    ? candidate
+    : path.resolve(cwd, candidate);
+  const info = await lstat(resolved).catch(() => null);
+  return {
+    exists: info?.isFile() === true,
+    isEntry: isRelayEntryPath(candidate),
+    path: resolved,
+    unresolved: false,
+  };
+};
 
-  let parsesOnly = false;
-  while (cursor < text.length) {
-    const option = readCommandToken(text, cursor);
-    if (!option) return false;
-    cursor = option.end;
+const isNodeExecutablePath = (candidate) => {
+  const name = path.basename(String(candidate || '').replace(/ \(deleted\)$/, ''));
+  return /^node(?:js)?(?:[-_.]?\d+(?:\.\d+)*)?(?:\.exe)?$/i.test(name);
+};
+
+const lsofPathMap = (output) => {
+  const paths = new Map();
+  let pid = null;
+  for (const line of output.split('\n')) {
+    if (line.startsWith('p')) {
+      pid = Number(line.slice(1));
+    } else if (line.startsWith('n') && Number.isSafeInteger(pid) && !paths.has(pid)) {
+      paths.set(pid, line.slice(1));
+    }
+  }
+  return paths;
+};
+
+const macExecutableMap = async (pids) => {
+  if (pids.length === 0) return { executables: new Map(), trusted: true };
+  const source = [
+    'import ctypes,json,sys',
+    "lib=ctypes.CDLL('/usr/lib/libproc.dylib',use_errno=True)",
+    'lib.proc_pidpath.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_uint32]',
+    'out={}',
+    'for value in sys.argv[1:]:',
+    '  buffer=ctypes.create_string_buffer(4096)',
+    '  size=lib.proc_pidpath(int(value),buffer,len(buffer))',
+    "  if size>0: out[value]=buffer.value.decode('utf-8','replace')",
+    'print(json.dumps(out))',
+  ].join('\n');
+  const result = await spawnCapture('/usr/bin/python3', ['-c', source, ...pids.map(String)]);
+  if (!result.ok) return { executables: new Map(), trusted: false };
+  try {
+    const parsed = JSON.parse(result.output.trim() || '{}');
+    return {
+      executables: new Map(Object.entries(parsed).map(([pid, executable]) => [
+        Number(pid),
+        executable,
+      ])),
+      trusted: true,
+    };
+  } catch {
+    return { executables: new Map(), trusted: false };
+  }
+};
+
+const processExecutableInventory = async (pids) => {
+  const executables = new Map();
+  if (process.platform === 'linux') {
+    await Promise.all(pids.map(async (pid) => {
+      const executable = await readlink(`/proc/${pid}/exe`).catch(() => null);
+      if (executable) executables.set(pid, executable);
+    }));
+    return { executables, trusted: true };
+  }
+  if (process.platform === 'darwin') {
+    for (let offset = 0; offset < pids.length; offset += 128) {
+      const chunk = pids.slice(offset, offset + 128);
+      const result = await spawnCapture('/usr/bin/lsof', [
+        '-a',
+        '-d',
+        'txt',
+        '-p',
+        chunk.join(','),
+        '-Fn',
+      ]);
+      if (result.output) {
+        for (const [pid, executable] of lsofPathMap(result.output)) {
+          executables.set(pid, executable);
+        }
+      }
+    }
+    const missing = pids.filter((pid) => !executables.has(pid));
+    const fallback = await macExecutableMap(missing);
+    for (const [pid, executable] of fallback.executables) {
+      executables.set(pid, executable);
+    }
+    return { executables, trusted: fallback.trusted };
+  }
+  const result = await spawnCapture('ps', ['-axo', 'pid=,comm=']);
+  if (!result.ok) return { executables, trusted: false };
+  for (const line of result.output.split('\n')) {
+    const match = line.match(/^\s*(\d+)\s+(.+)$/);
+    if (match) executables.set(Number(match[1]), match[2].trim());
+  }
+  return { executables, trusted: true };
+};
+
+const processCwdInventory = async (pids) => {
+  const directories = new Map();
+  if (pids.length === 0) return directories;
+  if (process.platform === 'linux') {
+    await Promise.all(pids.map(async (pid) => {
+      const cwd = await readlink(`/proc/${pid}/cwd`).catch(() => null);
+      if (cwd) directories.set(pid, cwd);
+    }));
+    return directories;
+  }
+  for (let offset = 0; offset < pids.length; offset += 128) {
+    const chunk = pids.slice(offset, offset + 128);
+    const result = await spawnCapture('lsof', [
+      '-a',
+      '-d',
+      'cwd',
+      '-p',
+      chunk.join(','),
+      '-Fn',
+    ]);
+    if (!result.output) continue;
+    for (const [pid, cwd] of lsofPathMap(result.output)) {
+      directories.set(pid, cwd);
+    }
+  }
+  return directories;
+};
+
+const visibleNodeCommand = (command, executable) => {
+  const text = String(command || '').trim();
+  if (executable && text.startsWith(`${executable} `)) return true;
+  if (
+    executable
+    && text.startsWith(`env ${executable} `)
+  ) {
+    return true;
+  }
+  const first = readCommandToken(text);
+  if (!first) return false;
+  const tokens = [first.value];
+  if (/^(?:env|env\.exe)$/i.test(path.basename(first.value))) {
+    const next = readCommandToken(text, first.end);
+    if (!next) return false;
+    tokens.push(next.value);
+  }
+  const nodeToken = tokens.at(-1);
+  return isNodeExecutablePath(nodeToken)
+    && isNodeExecutablePath(executable);
+};
+
+const isDirectRelayEntryExecution = async (command, {
+  cwd,
+  executable,
+  argv = null,
+} = {}) => {
+  if (!isNodeExecutablePath(executable)) return { ambiguous: false, writer: false };
+  const rawCommand = String(command || '').trim();
+  const visibleFromArgv = Array.isArray(argv)
+    && argv.length > 0
+    && (
+      isNodeExecutablePath(argv[0])
+      || (
+        /^(?:env|env\.exe)$/i.test(path.basename(argv[0]))
+        && isNodeExecutablePath(argv[1])
+      )
+    );
+  if (!visibleFromArgv && !visibleNodeCommand(rawCommand, executable)) {
+    return { ambiguous: true, writer: true };
+  }
+  const tokens = Array.isArray(argv) && argv.length > 0
+    ? argv.map((value) => ({ value: String(value) }))
+    : null;
+  let text = rawCommand;
+  if (!tokens) {
+    let prefixEnd = 0;
+    if (rawCommand.startsWith(`${executable} `)) {
+      prefixEnd = executable.length;
+    } else if (rawCommand.startsWith(`env ${executable} `)) {
+      prefixEnd = `env ${executable}`.length;
+    } else {
+      const first = readCommandToken(rawCommand);
+      if (!first) return { ambiguous: true, writer: true };
+      let binary = first;
+      if (/^(?:env|env\.exe)$/i.test(path.basename(binary.value))) {
+        binary = readCommandToken(rawCommand, binary.end);
+        if (!binary) return { ambiguous: true, writer: true };
+      }
+      prefixEnd = binary.end;
+    }
+    text = rawCommand.slice(prefixEnd).trimStart();
+  }
+  const capabilities = await nodeOptionCapabilities();
+  let cursor = 0;
+  let index = 0;
+  const nextToken = () => {
+    if (tokens) {
+      if (index >= tokens.length) return null;
+      return tokens[index++];
+    }
+    const token = readCommandToken(text, cursor);
+    if (!token) return null;
+    cursor = token.end;
+    return token;
+  };
+
+  if (tokens) {
+    let binary = nextToken();
+    if (binary && /^(?:env|env\.exe)$/i.test(path.basename(binary.value))) {
+      binary = nextToken();
+    }
+    if (!binary || !isNodeExecutablePath(binary.value)) {
+      return { ambiguous: true, writer: true };
+    }
+  }
+  while (true) {
+    const option = nextToken();
+    if (!option) return { ambiguous: false, writer: false };
     if (option.value === '--') {
-      const script = readCommandToken(text, cursor);
-      return !parsesOnly
-        && Boolean(script)
-        && (
-          isRelayEntryPath(script.value)
-          || await scriptPathEndingAtRelayEntry(text, script.start)
-        );
+      const script = nextToken();
+      if (!script) return { ambiguous: false, writer: false };
+      const candidate = tokens
+        ? await exactScriptCandidate(script.value, cwd)
+        : await resolveScriptCandidate(text, script.start, cwd);
+      return {
+        ambiguous: false,
+        writer: Boolean(candidate?.exists && candidate.isEntry),
+      };
     }
     if (!option.value.startsWith('-')) {
-      return !parsesOnly
-        && (
-          isRelayEntryPath(option.value)
-          || await scriptPathEndingAtRelayEntry(text, option.start)
-        );
+      const candidate = tokens
+        ? await exactScriptCandidate(option.value, cwd)
+        : await resolveScriptCandidate(text, option.start, cwd);
+      if (candidate?.exists) {
+        return { ambiguous: false, writer: candidate.isEntry };
+      }
+      if (/\.[cm]?js$/i.test(option.value)) {
+        return { ambiguous: true, writer: true };
+      }
+      continue;
     }
     const optionName = option.value.split('=', 1)[0];
     if (
       ['--check', '-c', '-e', '--eval', '-p', '--print', '--run'].includes(optionName)
       || /^-[ep].+/.test(option.value)
     ) {
-      parsesOnly = true;
+      return { ambiguous: false, writer: false };
     }
     if (option.value.includes('=')) continue;
     if (/^-[rC].+/.test(option.value)) continue;
-    if (NODE_OPTIONS_WITH_SEPARATE_VALUE.has(option.value)) {
-      const value = readCommandToken(text, cursor);
-      if (!value) return false;
-      cursor = value.end;
+    if (capabilities.has(option.value)) {
+      const value = nextToken();
+      if (!value) return { ambiguous: false, writer: false };
     }
   }
-  return false;
 };
 
-export const discoverLegacyWriterInventory = async () => {
+export const discoverLegacyWriterInventory = async ({ controlRoot = null } = {}) => {
   const result = await spawnCapture('ps', ['-axo', 'pid=,command=']);
   if (!result.ok) {
     coordinatorFailure(
@@ -517,19 +766,52 @@ export const discoverLegacyWriterInventory = async () => {
       { retryable: false },
     );
   }
-  const writers = [];
+  const processes = [];
   for (const line of result.output.split('\n')) {
     const match = line.match(/^\s*(\d+)\s+(.+)$/);
     if (!match) continue;
-    const pid = Number(match[1]);
-    const command = match[2];
-    if (pid === process.pid || !await isDirectRelayEntryExecution(command)) continue;
+    processes.push({ pid: Number(match[1]), command: match[2] });
+  }
+  const executableInventory = await processExecutableInventory(
+    processes.filter(({ pid }) => pid !== process.pid).map(({ pid }) => pid),
+  );
+  if (!executableInventory.trusted || executableInventory.executables.size === 0) {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      'process executable inventory is unavailable; active Relay writers cannot be excluded',
+      { retryable: false },
+    );
+  }
+  const writers = [];
+  const nodeProcesses = processes.filter(({ pid }) => (
+    pid !== process.pid
+    && isNodeExecutablePath(executableInventory.executables.get(pid))
+  ));
+  const directories = await processCwdInventory(nodeProcesses.map(({ pid }) => pid));
+  for (const { pid, command } of processes) {
+    if (pid === process.pid) continue;
+    const executable = executableInventory.executables.get(pid);
+    if (!isNodeExecutablePath(executable)) continue;
+    const cwd = directories.get(pid) || null;
+    const argv = await processArgv(pid);
+    const classification = await isDirectRelayEntryExecution(command, {
+      argv,
+      cwd,
+      executable,
+    });
+    if (!classification.writer) continue;
     const startToken = await processStartToken(pid);
-    const cwd = await processCwd(pid);
     // A short-lived CLI can exit between ps and either identity probe.
     // Only a confirmed exit removes the entry. Unknown identities still block.
     if (!processAlive(pid)) continue;
-    writers.push({ pid, startToken, cwd, command });
+    writers.push({
+      pid,
+      startToken,
+      cwd,
+      command,
+      ambiguous: classification.ambiguous,
+      ...(classification.ambiguous && controlRoot ? { controlRoot } : {}),
+    });
   }
   return writers;
 };

@@ -5853,8 +5853,10 @@ test('writer_inventory_parses_node_option_prefixes_and_excludes_check_mode', {
   let child = null;
   try {
     const entry = path.join(root, 'src', 'index.mjs');
+    const viewer = path.join(root, 'viewer.mjs');
     await mkdir(path.dirname(entry), { recursive: true });
     await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
     child = spawn(process.execPath, [
       '-e',
       'setInterval(() => {}, 1000);',
@@ -5892,7 +5894,7 @@ test('writer_inventory_parses_node_option_prefixes_and_excludes_check_mode', {
       ['option-terminator', `node -- ${entry}`, true],
       ['check-mode', `node --check ${entry}`, false],
       ['eval-argv', `node -e "console.log(process.argv)" ${entry}`, false],
-      ['viewer-script', `node /tmp/viewer.mjs ${entry}`, false],
+      ['viewer-script', `node ${viewer} ${entry}`, false],
     ];
     const observed = [];
     for (const [name, command] of cases) {
@@ -5919,6 +5921,95 @@ test('writer_inventory_parses_node_option_prefixes_and_excludes_check_mode', {
     }
     await rm(root, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_uses_node_executable_and_real_script_paths', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer executable scripts ');
+  const spacedRoot = await makeRoot('relay writer spaced scripts ');
+  const checkRoot = await makeRoot('relay writer check scripts ');
+  const roots = [root, spacedRoot, checkRoot];
+  const children = [];
+  try {
+    for (const target of roots) {
+      const entry = path.join(target, 'src', 'index.mjs');
+      await mkdir(path.dirname(entry), { recursive: true });
+      await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    }
+    const entry = path.join(root, 'src', 'index.mjs');
+    const viewer = path.join(root, 'viewer.mjs');
+    const spacedEntry = path.join(spacedRoot, 'src', 'index.mjs');
+    const checkEntry = path.join(checkRoot, 'src', 'index.mjs');
+    await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
+    await rm(checkEntry, { force: true });
+    await execFile('mkfifo', [checkEntry]);
+
+    const spawnWriter = (name, args, cwd = root) => {
+      const child = spawn(process.execPath, args, {
+        cwd,
+        stdio: 'ignore',
+      });
+      children.push({ child, name });
+      return child;
+    };
+    const dns = spawnWriter('dns', [
+      '--dns-result-order',
+      'ipv4first',
+      entry,
+    ]);
+    const titled = spawnWriter('title', [
+      '--title',
+      'relay writer title',
+      entry,
+    ]);
+    const viewerProcess = spawnWriter('viewer', [
+      viewer,
+      entry,
+    ]);
+    const checking = spawnWriter('check', [
+      '--check',
+      checkEntry,
+    ], checkRoot);
+    const evaluating = spawnWriter('eval', [
+      '--eval',
+      'setInterval(() => {}, 1000)',
+      entry,
+    ]);
+    const terminatedOptions = spawnWriter('terminator', [
+      '--',
+      entry,
+    ]);
+    const spaced = spawnWriter('spaced', [
+      spacedEntry,
+    ], spacedRoot);
+    await sleep(150);
+
+    const expected = [dns.pid, titled.pid, terminatedOptions.pid, spaced.pid]
+      .sort((left, right) => left - right);
+    const excluded = [viewerProcess.pid, checking.pid, evaluating.pid]
+      .sort((left, right) => left - right);
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const writers = await discoverLegacyWriterInventory({ controlRoot: root });
+    const observed = writers
+      .map((writer) => writer.pid)
+      .filter((pid) => [...expected, ...excluded].includes(pid))
+      .sort((left, right) => left - right);
+    assert.deepEqual(observed, expected);
+  } finally {
+    for (const { child } of children) {
+      if (child.exitCode == null) {
+        child.kill('SIGKILL');
+        await new Promise((resolve) => child.once('exit', resolve)).catch(() => {});
+      }
+    }
+    await rm(root, { recursive: true, force: true });
+    await rm(spacedRoot, { recursive: true, force: true });
+    await rm(checkRoot, { recursive: true, force: true });
   }
 });
 
@@ -7678,6 +7769,12 @@ test('different_task_can_claim_during_active_run', async (t) => {
 test('writer_inventory_ignores_only_confirmed_exits_during_identity_lookup', async () => {
   const root = await makeRoot();
   try {
+    await mkdir(path.join(root, 'src'), { recursive: true });
+    await writeFile(
+      path.join(root, 'src', 'index.mjs'),
+      'setInterval(() => {}, 1000);\n',
+      'utf8',
+    );
     const { pid } = await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
       child.once('error', reject);
