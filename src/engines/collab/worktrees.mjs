@@ -15,7 +15,6 @@ import {
   rm,
   rmdir,
   stat,
-  unlink,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -105,6 +104,7 @@ const contained = (root, candidate, allowEqual = false) => {
 };
 
 const ARTIFACT_READ_CAPABILITY = 'linux_proc_fd_dirfd_open';
+const RESULT_RELEASE_CAPABILITY = 'linux_proc_fd_dirfd_release';
 
 const artifactFileStatsCapability = (info) => {
   const unavailableFields = [];
@@ -125,6 +125,7 @@ const artifactFileStatsCapability = (info) => {
 };
 
 const artifactFileCapabilityFailure = ({
+  capability = ARTIFACT_READ_CAPABILITY,
   platform = process.platform,
   reason = 'linux_proc_fd_dirfd_open_required',
   unavailableFields = [],
@@ -133,7 +134,7 @@ const artifactFileCapabilityFailure = ({
   'artifact_read_capability_unavailable',
   'dirfd-relative atomically-bound artifact reads are unavailable on this platform',
   {
-    capability: ARTIFACT_READ_CAPABILITY,
+    capability,
     platform,
     reason,
     ...(unavailableFields.length > 0 ? { unavailableFields } : {}),
@@ -141,6 +142,13 @@ const artifactFileCapabilityFailure = ({
 );
 
 const artifactFileReadFailure = (error) => {
+  if (error?.capabilityCode) {
+    return failure(
+      'paused',
+      error.capabilityCode,
+      error?.message || String(error),
+    );
+  }
   if (error?.artifactCode) {
     return failure(
       'paused',
@@ -196,17 +204,113 @@ const directoryReadFlags =
 const artifactFileReadFlags =
   constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
-const createLinuxProcFdArtifactReadCapability = () => {
+const capabilityMethodError = (code, message) => Object.assign(
+  new Error(message),
+  {
+    capabilityInvalid: true,
+    capabilityCode: code,
+  },
+);
+
+const assertSingleCapabilityChildName = (child) => {
+  if (
+    typeof child !== 'string'
+    || child === ''
+    || child === '.'
+    || child === '..'
+    || /[\\/\u0000]/.test(child)
+    || path.posix.basename(child) !== child
+    || path.win32.basename(child) !== child
+  ) {
+    throw capabilityMethodError(
+      'result_release_child_name_invalid',
+      'capability child must be a single basename',
+    );
+  }
+};
+
+const assertOwnedCapabilityHandle = (ownedHandles, handle, role) => {
+  if (
+    !handle
+    || typeof handle !== 'object'
+    || !ownedHandles.has(handle)
+    || !Number.isInteger(handle.fd)
+    || handle.fd < 0
+  ) {
+    throw capabilityMethodError(
+      'result_release_parent_handle_invalid',
+      `${role} is not an owned open capability handle`,
+    );
+  }
+};
+
+const guardDirfdCapabilityHandles = (capability) => {
+  const ownedHandles = new WeakSet();
+  const remember = (handle) => {
+    ownedHandles.add(handle);
+    return handle;
+  };
+  const guarded = {
+    capability: capability.capability,
+    platform: capability.platform,
+    supported: capability.supported,
+    unavailableReason: capability.unavailableReason,
+    async ensureAvailable(...args) {
+      return capability.ensureAvailable(...args);
+    },
+    async openRoot(...args) {
+      return remember(await capability.openRoot(...args));
+    },
+    async openDirectoryAt(parentHandle, child, ...args) {
+      assertOwnedCapabilityHandle(ownedHandles, parentHandle, 'directory parent handle');
+      assertSingleCapabilityChildName(child);
+      return remember(await capability.openDirectoryAt(parentHandle, child, ...args));
+    },
+    async openFileAt(parentHandle, child, ...args) {
+      assertOwnedCapabilityHandle(ownedHandles, parentHandle, 'file parent handle');
+      assertSingleCapabilityChildName(child);
+      return remember(await capability.openFileAt(parentHandle, child, ...args));
+    },
+    async descriptorPath(handle) {
+      assertOwnedCapabilityHandle(ownedHandles, handle, 'descriptor handle');
+      return capability.descriptorPath(handle);
+    },
+  };
+  if (typeof capability.removeDirectoryAt === 'function') {
+    guarded.removeDirectoryAt = async (parentHandle, child) => {
+      assertOwnedCapabilityHandle(
+        ownedHandles,
+        parentHandle,
+        'directory-removal parent handle',
+      );
+      assertSingleCapabilityChildName(child);
+      return capability.removeDirectoryAt(parentHandle, child);
+    };
+  }
+  return Object.freeze(guarded);
+};
+
+const createLinuxProcFdArtifactReadCapability = (
+  capability = ARTIFACT_READ_CAPABILITY,
+) => {
   const supported = process.platform === 'linux';
   const procFdRoot = '/proc/self/fd';
+  const ownedHandles = new WeakSet();
   const unavailableReason = supported
     ? null
     : 'linux_proc_fd_dirfd_open_required';
-  const anchoredTarget = (parentHandle, child) =>
-    path.join(procFdRoot, String(parentHandle.fd), child);
-  const openAnchored = async (parentHandle, child, flags) => {
+  const remember = (handle) => {
+    ownedHandles.add(handle);
+    return handle;
+  };
+  const anchoredTarget = (parentHandle, child) => {
+    assertOwnedCapabilityHandle(ownedHandles, parentHandle, 'procfs parent handle');
+    assertSingleCapabilityChildName(child);
+    return path.join(procFdRoot, String(parentHandle.fd), child);
+  };
+  const runAnchored = async (parentHandle, child, operation) => {
     try {
-      return await open(anchoredTarget(parentHandle, child), flags);
+      return await operation(anchoredTarget(parentHandle, child));
     } catch (error) {
       if (
         ['ENOTDIR', 'ENOSYS', 'ENOTSUP'].includes(error?.code)
@@ -222,14 +326,22 @@ const createLinuxProcFdArtifactReadCapability = () => {
       throw error;
     }
   };
+  const openAnchored = (parentHandle, child, flags) => (
+    runAnchored(
+      parentHandle,
+      child,
+      async (target) => remember(await open(target, flags)),
+    )
+  );
   return Object.freeze({
-    capability: ARTIFACT_READ_CAPABILITY,
+    capability,
     platform: process.platform,
     supported,
     unavailableReason,
     async ensureAvailable() {
       if (!supported) {
         return artifactFileCapabilityFailure({
+          capability,
           platform: process.platform,
           reason: unavailableReason,
         });
@@ -242,13 +354,14 @@ const createLinuxProcFdArtifactReadCapability = () => {
         return success('available');
       } catch {
         return artifactFileCapabilityFailure({
+          capability,
           platform: process.platform,
           reason: 'proc_self_fd_unavailable',
         });
       }
     },
-    openRoot(target, flags) {
-      return open(target, flags);
+    async openRoot(target, flags) {
+      return remember(await open(target, flags));
     },
     openDirectoryAt(parentHandle, child, flags) {
       return openAnchored(parentHandle, child, flags);
@@ -256,7 +369,15 @@ const createLinuxProcFdArtifactReadCapability = () => {
     openFileAt(parentHandle, child, flags) {
       return openAnchored(parentHandle, child, flags);
     },
+    removeDirectoryAt(parentHandle, child) {
+      return runAnchored(
+        parentHandle,
+        child,
+        (target) => rmdir(target),
+      );
+    },
     async descriptorPath(handle) {
+      assertOwnedCapabilityHandle(ownedHandles, handle, 'procfs descriptor handle');
       try {
         return await readlink(path.join(procFdRoot, String(handle.fd)));
       } catch {
@@ -269,6 +390,9 @@ const createLinuxProcFdArtifactReadCapability = () => {
 };
 
 const defaultArtifactReadCapability = createLinuxProcFdArtifactReadCapability();
+const defaultResultReleaseCapability = createLinuxProcFdArtifactReadCapability(
+  RESULT_RELEASE_CAPABILITY,
+);
 
 const capabilityHasRequiredMethods = (capability) => (
   capability
@@ -279,6 +403,70 @@ const capabilityHasRequiredMethods = (capability) => (
   && typeof capability.openFileAt === 'function'
   && typeof capability.descriptorPath === 'function'
 );
+
+const resultReleaseCapabilityHasRequiredMethods = (capability) => (
+  capabilityHasRequiredMethods(capability)
+  && typeof capability.removeDirectoryAt === 'function'
+);
+
+const resultReleaseCapabilityFailure = ({
+  platform = process.platform,
+  reason = 'linux_proc_fd_dirfd_open_required',
+  unavailableFields = [],
+} = {}) => failure(
+  'capability_unavailable',
+  'result_release_capability_unavailable',
+  'identity-bound result workspace release is unavailable on this platform',
+  {
+    capability: RESULT_RELEASE_CAPABILITY,
+    platform,
+    reason,
+    ...(unavailableFields.length > 0 ? { unavailableFields } : {}),
+  },
+);
+
+const ensureResultReleaseCapability = async (capability) => {
+  if (!resultReleaseCapabilityHasRequiredMethods(capability)) {
+    return resultReleaseCapabilityFailure({
+      reason: 'result_release_capability_invalid',
+    });
+  }
+  if (capability.supported !== true) {
+    return resultReleaseCapabilityFailure({
+      platform: capability.platform || process.platform,
+      reason: capability.unavailableReason || 'linux_proc_fd_dirfd_open_required',
+    });
+  }
+  if (
+    typeof process.getuid !== 'function'
+    || !Number.isInteger(constants.O_DIRECTORY)
+    || constants.O_DIRECTORY === 0
+    || !Number.isInteger(constants.O_NOFOLLOW)
+    || constants.O_NOFOLLOW === 0
+  ) {
+    const unavailableFields = [];
+    if (typeof process.getuid !== 'function') unavailableFields.push('uid');
+    if (!Number.isInteger(constants.O_DIRECTORY) || constants.O_DIRECTORY === 0) {
+      unavailableFields.push('O_DIRECTORY');
+    }
+    if (!Number.isInteger(constants.O_NOFOLLOW) || constants.O_NOFOLLOW === 0) {
+      unavailableFields.push('O_NOFOLLOW');
+    }
+    return resultReleaseCapabilityFailure({
+      platform: capability.platform || process.platform,
+      reason: 'identity_primitives_unavailable',
+      unavailableFields,
+    });
+  }
+  const available = await capability.ensureAvailable();
+  if (!available.ok) {
+    return resultReleaseCapabilityFailure({
+      platform: capability.platform || process.platform,
+      reason: available.details?.reason || 'result_release_capability_unavailable',
+    });
+  }
+  return success('available');
+};
 
 const verifyOpenedArtifactDirectory = async ({
   handle,
@@ -328,6 +516,61 @@ const assertOpenedArtifactHandleIdentity = async ({
   if (descriptorPath !== entry.expectedPath) {
     throw artifactIdentityFailure('artifact descriptor path changed during read');
   }
+};
+
+const readBoundedFileHandle = async ({
+  handle,
+  info,
+  label,
+  maxBytes,
+  expectedSize = null,
+}) => {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    return failure('paused', 'artifact_too_large', `${label} has no safe read limit`);
+  }
+  if (info.size < 0n || info.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return failure('paused', 'artifact_too_large', `${label} has an unsafe byte size`);
+  }
+  const expected = expectedSize === null ? Number(info.size) : expectedSize;
+  if (!Number.isSafeInteger(expected) || expected < 0) {
+    return failure('paused', 'artifact_size_mismatch', `${label} has an invalid expected size`);
+  }
+  if (expected > maxBytes) {
+    return failure(
+      'paused',
+      'artifact_too_large',
+      `${label} exceeds the ${maxBytes}-byte read limit`,
+    );
+  }
+
+  const readLimit = expected + 1;
+  const chunks = [];
+  let total = 0;
+  while (total < readLimit) {
+    const requested = Math.min(64 * 1024, readLimit - total);
+    const buffer = Buffer.allocUnsafe(requested);
+    const { bytesRead } = await handle.read(buffer, 0, requested, total);
+    if (bytesRead === 0) break;
+    chunks.push(buffer.subarray(0, bytesRead));
+    total += bytesRead;
+    if (total > expected) {
+      return failure(
+        'paused',
+        'artifact_size_mismatch',
+        `${label} grew beyond its expected ${expected}-byte size`,
+      );
+    }
+  }
+  if (total !== expected) {
+    return failure(
+      'paused',
+      'artifact_size_mismatch',
+      `${label} no longer has its expected ${expected}-byte size`,
+    );
+  }
+  return success('read', {
+    bytes: Buffer.concat(chunks, total),
+  });
 };
 
 const readVerifiedArtifactFile = async ({
@@ -386,29 +629,40 @@ const readVerifiedArtifactFile = async ({
     const rootReal = await realpath(root);
     const expectedLeaf = path.resolve(rootReal, ...relative.split('/'));
     const rootHandle = await capability.openRoot(rootReal, directoryReadFlags);
-    directories.push(await verifyOpenedArtifactDirectory({
-      handle: rootHandle,
-      expectedOwner,
-      expectedPath: rootReal,
-      capability,
-    }));
+    try {
+      directories.push(await verifyOpenedArtifactDirectory({
+        handle: rootHandle,
+        expectedOwner,
+        expectedPath: rootReal,
+        capability,
+      }));
+    } catch (error) {
+      await rootHandle.close().catch(() => {});
+      throw error;
+    }
 
     let parentHandle = rootHandle;
     let current = rootReal;
     const segments = relative.split('/');
     for (const segment of segments.slice(0, -1)) {
       current = path.join(current, segment);
-      parentHandle = await capability.openDirectoryAt(
+      const childHandle = await capability.openDirectoryAt(
         parentHandle,
         segment,
         directoryReadFlags,
       );
-      directories.push(await verifyOpenedArtifactDirectory({
-        handle: parentHandle,
-        expectedOwner,
-        expectedPath: current,
-        capability,
-      }));
+      try {
+        parentHandle = childHandle;
+        directories.push(await verifyOpenedArtifactDirectory({
+          handle: parentHandle,
+          expectedOwner,
+          expectedPath: current,
+          capability,
+        }));
+      } catch (error) {
+        await childHandle.close().catch(() => {});
+        throw error;
+      }
     }
 
     fileHandle = await capability.openFileAt(
@@ -473,7 +727,15 @@ const readVerifiedArtifactFile = async ({
       expectedPath: expectedLeaf,
     };
 
-    const bytes = await fileHandle.readFile();
+    const bounded = await readBoundedFileHandle({
+      handle: fileHandle,
+      info: openedInfo,
+      label,
+      maxBytes,
+      expectedSize: expectedSize === null ? Number(openedInfo.size) : expectedSize,
+    });
+    if (!bounded.ok) return bounded;
+    const { bytes } = bounded;
     await assertOpenedArtifactHandleIdentity({
       entry: fileEntry,
       expectedOwner,
@@ -614,9 +876,17 @@ const readDurableFileArtifact = async ({
   root,
   artifact,
   capability = defaultArtifactReadCapability,
+  expectedMode = 0o400,
 }) => {
   const durable = artifact?.durableBytes;
   if (durable === undefined) return success('missing', { present: false });
+  if (Number.isSafeInteger(durable?.bytes) && durable.bytes > MAX_ARTIFACT_BYTES) {
+    return failure(
+      'paused',
+      'artifact_too_large',
+      `durable file artifact exceeds the ${MAX_ARTIFACT_BYTES}-byte limit`,
+    );
+  }
   if (
     !durable
     || durable.version !== 1
@@ -638,7 +908,7 @@ const readDurableFileArtifact = async ({
     label: 'durable file artifact',
     maxBytes: durable.bytes,
     expectedSize: durable.bytes,
-    expectedMode: 0o400,
+    expectedMode,
     capability,
   });
   if (!verified.ok) {
@@ -675,6 +945,70 @@ const readDurableFileArtifact = async ({
     present: true,
     path: verified.path,
     bytes,
+  });
+};
+
+const inspectDurableFileArtifactForRelease = async ({
+  root,
+  artifact,
+  capability,
+}) => {
+  const durable = artifact?.durableBytes;
+  if (durable === undefined) return success('missing', { present: false });
+  if (Number.isSafeInteger(durable?.bytes) && durable.bytes > MAX_ARTIFACT_BYTES) {
+    return failure(
+      'paused',
+      'artifact_too_large',
+      `durable file artifact exceeds the ${MAX_ARTIFACT_BYTES}-byte limit`,
+    );
+  }
+  if (
+    !durable
+    || durable.version !== 1
+    || durable.path !== durableFileArtifactRelative(artifact.runId, artifact.artifactId)
+    || !Number.isSafeInteger(durable.bytes)
+    || durable.bytes < 0
+    || !/^sha256:[0-9a-f]{64}$/.test(String(durable.sha256 || ''))
+    || durable.sha256 !== artifact.sha256
+  ) {
+    return failure(
+      'paused',
+      'runtime_state_corrupt',
+      'durable file artifact metadata is invalid',
+    );
+  }
+  const verified = await readDurableFileArtifact({
+    root,
+    artifact,
+    capability,
+    expectedMode: null,
+  });
+  if (!verified.ok) {
+    if (verified.code === 'artifact_read_capability_unavailable') {
+      return resultReleaseCapabilityFailure({
+        platform: verified.details?.platform || capability.platform || process.platform,
+        reason: verified.details?.reason || 'linux_proc_fd_dirfd_open_required',
+      });
+    }
+    if (verified.code === 'artifact_bytes_mismatch') {
+      return failure(
+        'paused',
+        'artifact_hash_mismatch',
+        'durable file artifact bytes changed',
+      );
+    }
+    return verified;
+  }
+  if (!verified.present) {
+    return failure(
+      'paused',
+      'artifact_bytes_missing',
+      'durable file artifact is missing',
+    );
+  }
+  return success('available', {
+    present: true,
+    bytes: durable.bytes,
   });
 };
 
@@ -2339,8 +2673,10 @@ const resultWorkspaceReleasePlan = async ({
   nodeId,
   absolute,
   artifacts,
-  artifactReadCapability,
+  capability,
 }) => {
+  const available = await ensureResultReleaseCapability(capability);
+  if (!available.ok) return available;
   const identity = await workspaceDirectoryIdentity(absolute);
   const rootInfo = await lstat(absolute, { bigint: true });
   const entryIdentities = [
@@ -2352,8 +2688,11 @@ const resultWorkspaceReleasePlan = async ({
       .map((artifact) => [artifact.ref.path, artifact]),
   );
   const allowedFiles = [];
+  const allowedArtifacts = [];
+  const allowedEvidence = [];
   const allowedDirectories = new Set();
   const preserved = [];
+  let evidenceTree = null;
   const walk = async (directory, relativeDirectory = '') => {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const relative = relativeDirectory
@@ -2393,15 +2732,42 @@ const resultWorkspaceReleasePlan = async ({
         relative === '.tmp/termination-evidence.json'
         && (process.getuid == null || info.uid === BigInt(process.getuid()))
       ) {
+        if (info.size > BigInt(MAX_ARTIFACT_BYTES)) {
+          return failure(
+            'paused',
+            'artifact_too_large',
+            `termination evidence exceeds the ${MAX_ARTIFACT_BYTES}-byte limit`,
+          );
+        }
+        const entryIdentity = workspaceEntryIdentity(relative, info, 'file');
+        evidenceTree ||= await createHeldReleaseTree({
+          capability,
+          root: absolute,
+          expectedIdentity: identity,
+        });
+        const evidenceRead = await readHeldReleaseFile({
+          tree: evidenceTree,
+          relative,
+          expectedBytes: Number(info.size),
+          expectedIdentity: entryIdentity,
+        });
+        if (!evidenceRead.ok) return evidenceRead;
+        let evidence = null;
         try {
-          const evidence = JSON.parse(await readFile(current, 'utf8'));
-          if (evidence?.status === 'terminated') {
-            allowedFiles.push(relative);
-            entryIdentities.push(workspaceEntryIdentity(relative, info, 'file'));
-            continue;
-          }
+          evidence = JSON.parse(evidenceRead.bytes.toString('utf8'));
         } catch {
-          // Unknown temp content is preserved below.
+          evidence = null;
+        }
+        if (evidence?.status === 'terminated') {
+          allowedFiles.push(relative);
+          allowedEvidence.push({
+            path: relative,
+            bytes: evidenceRead.bytes.length,
+            digest: evidenceRead.digest,
+            identity: evidenceRead.identity,
+          });
+          entryIdentities.push(entryIdentity);
+          continue;
         }
       }
       const artifact = fileArtifacts.get(relative);
@@ -2409,36 +2775,61 @@ const resultWorkspaceReleasePlan = async ({
         preserved.push({ path: relative, reason: 'unknown_content' });
         continue;
       }
-      const durable = await readDurableFileArtifact({
+      const durable = await inspectDurableFileArtifactForRelease({
         root,
         artifact,
-        capability: artifactReadCapability,
+        capability,
       });
       if (!durable.ok) return durable;
       if (!durable.present) {
         preserved.push({ path: relative, reason: 'artifact_referenced' });
         continue;
       }
-      const currentArtifact = await readVerifiedArtifactFile({
+      const entryIdentity = workspaceEntryIdentity(relative, info, 'file');
+      const currentRead = await readVerifiedArtifactFile({
         root: absolute,
         relative,
         label: 'result workspace artifact',
         maxBytes: MAX_ARTIFACT_BYTES,
-        capability: artifactReadCapability,
+        expectedSize: durable.bytes,
+        capability,
       });
-      if (
-        !currentArtifact.ok
-        || sha256(currentArtifact.bytes) !== artifact.sha256
-      ) {
+      if (!currentRead.ok) {
+        if (currentRead.code === 'artifact_read_capability_unavailable') {
+          return resultReleaseCapabilityFailure({
+            platform: currentRead.details?.platform || capability.platform || process.platform,
+            reason: currentRead.details?.reason || 'linux_proc_fd_dirfd_open_required',
+          });
+        }
+        if (currentRead.code === 'artifact_size_mismatch') {
+          return failure(
+            'paused',
+            'artifact_hash_mismatch',
+            `${currentRead.message}`,
+          );
+        }
+        return currentRead;
+      }
+      if (sha256(currentRead.bytes) !== artifact.sha256) {
         preserved.push({ path: relative, reason: 'artifact_hash_mismatch' });
         continue;
       }
       allowedFiles.push(relative);
-      entryIdentities.push(workspaceEntryIdentity(relative, info, 'file'));
+      allowedArtifacts.push({
+        path: relative,
+        digest: artifact.sha256,
+        bytes: durable.bytes,
+      });
+      entryIdentities.push(entryIdentity);
     }
     return success('ready');
   };
-  const walked = await walk(absolute);
+  let walked;
+  try {
+    walked = await walk(absolute);
+  } finally {
+    await evidenceTree?.close().catch(() => {});
+  }
   if (!walked.ok) return walked;
   if (preserved.length > 0) {
     const reason = preserved.some((item) => item.reason === 'artifact_referenced')
@@ -2456,6 +2847,12 @@ const resultWorkspaceReleasePlan = async ({
   return success('ready', {
     identity,
     allowedFiles: allowedFiles.sort(),
+    allowedArtifacts: allowedArtifacts.sort(
+      (left, right) => left.path.localeCompare(right.path),
+    ),
+    allowedEvidence: allowedEvidence.sort(
+      (left, right) => left.path.localeCompare(right.path),
+    ),
     allowedDirectories: [...allowedDirectories].sort(
       (left, right) => right.split('/').length - left.split('/').length
         || right.localeCompare(left),
@@ -2500,14 +2897,215 @@ const workspaceEntryIdentity = (relative, info, kind) => {
   };
 };
 
-const sameWorkspaceEntryIdentity = (left, right) =>
-  Boolean(left && right)
-  && left.path === right.path
-  && left.kind === right.kind
-  && left.dev === right.dev
-  && left.ino === right.ino
-  && left.birthtimeNs === right.birthtimeNs
-  && left.nlink === right.nlink;
+const createHeldReleaseTree = async ({
+  capability,
+  root,
+  expectedIdentity = null,
+}) => {
+  const expectedOwner = BigInt(process.getuid());
+  const rootReal = await realpath(root);
+  const entries = new Map();
+  const rootHandle = await capability.openRoot(rootReal, directoryReadFlags);
+  let rootEntry;
+  try {
+    rootEntry = await verifyOpenedArtifactDirectory({
+      handle: rootHandle,
+      expectedOwner,
+      expectedPath: rootReal,
+      capability,
+    });
+  } catch (error) {
+    await rootHandle.close().catch(() => {});
+    throw error;
+  }
+  if (
+    expectedIdentity
+    && (
+      rootEntry.info.dev !== expectedIdentity.dev
+      || rootEntry.info.ino !== expectedIdentity.ino
+      || rootEntry.info.birthtimeNs !== expectedIdentity.birthtimeNs
+    )
+  ) {
+    await rootHandle.close().catch(() => {});
+    throw workspaceIdentityMismatch(
+      `held release directory opened a different identity: ${root}`,
+    );
+  }
+  entries.set('', rootEntry);
+  const openDirectory = async (relative) => {
+    if (entries.has(relative)) return entries.get(relative);
+    const parentRelative = path.posix.dirname(relative);
+    const parent = await openDirectory(parentRelative === '.' ? '' : parentRelative);
+    const child = path.posix.basename(relative);
+    const expectedPath = path.join(rootReal, ...relative.split('/'));
+    const handle = await capability.openDirectoryAt(
+      parent.handle,
+      child,
+      directoryReadFlags,
+    );
+    let entry;
+    try {
+      entry = await verifyOpenedArtifactDirectory({
+        handle,
+        expectedOwner,
+        expectedPath,
+        capability,
+      });
+    } catch (error) {
+      await handle.close().catch(() => {});
+      throw error;
+    }
+    entries.set(relative, entry);
+    return entry;
+  };
+  return {
+    capability,
+    entries,
+    expectedOwner,
+    rootReal,
+    openDirectory,
+    async close() {
+      for (const entry of [...entries.values()].reverse()) {
+        await entry.handle.close().catch(() => {});
+      }
+      entries.clear();
+    },
+  };
+};
+
+const readHeldReleaseFile = async ({
+  tree,
+  relative,
+  expectedBytes,
+  digest = null,
+  expectedIdentity = null,
+}) => {
+  if (
+    !Number.isSafeInteger(expectedBytes)
+    || expectedBytes < 0
+    || expectedBytes > MAX_ARTIFACT_BYTES
+  ) {
+    return failure(
+      'paused',
+      'artifact_too_large',
+      `result workspace artifact exceeds the ${MAX_ARTIFACT_BYTES}-byte limit`,
+    );
+  }
+  const parentRelative = path.posix.dirname(relative);
+  const parent = await tree.openDirectory(parentRelative === '.' ? '' : parentRelative);
+  const child = path.posix.basename(relative);
+  let handle = null;
+  try {
+    handle = await tree.capability.openFileAt(
+      parent.handle,
+      child,
+      artifactFileReadFlags,
+    );
+    const opened = await handle.stat({ bigint: true });
+    if (
+      expectedIdentity
+      && (
+        expectedIdentity.dev !== String(opened.dev)
+        || expectedIdentity.ino !== String(opened.ino)
+        || expectedIdentity.birthtimeNs !== workspaceBirthtimeIdentity(opened)
+        || expectedIdentity.kind !== 'file'
+      )
+    ) {
+      return failure(
+        'paused',
+        'artifact_identity_changed',
+        'result workspace artifact directory entry changed before it was opened',
+      );
+    }
+    if (opened.isSymbolicLink() || !opened.isFile()) {
+      return failure('paused', 'artifact_kind_mismatch', 'result workspace artifact is not a regular file');
+    }
+    if (opened.uid !== tree.expectedOwner) {
+      return failure('paused', 'artifact_owner_mismatch', 'result workspace artifact owner changed');
+    }
+    if (opened.nlink !== 1n) {
+      return failure('paused', 'hardlink_target', 'result workspace artifact is linked');
+    }
+    if (opened.size !== BigInt(expectedBytes)) {
+      return failure('paused', 'artifact_hash_mismatch', 'result workspace artifact size changed');
+    }
+    if (opened.size > BigInt(MAX_ARTIFACT_BYTES)) {
+      return failure(
+        'paused',
+        'artifact_too_large',
+        `result workspace artifact exceeds the ${MAX_ARTIFACT_BYTES}-byte limit`,
+      );
+    }
+    const expectedPath = path.join(tree.rootReal, ...relative.split('/'));
+    const descriptorPath = path.resolve(String(
+      await tree.capability.descriptorPath(handle),
+    ));
+    if (descriptorPath !== expectedPath) {
+      return failure(
+        'paused',
+        'artifact_identity_changed',
+        'result workspace artifact descriptor changed',
+      );
+    }
+    const entry = {
+      handle,
+      info: opened,
+      expectedPath,
+    };
+    const bounded = await readBoundedFileHandle({
+      handle,
+      info: opened,
+      label: 'result workspace artifact',
+      maxBytes: MAX_ARTIFACT_BYTES,
+      expectedSize: expectedBytes,
+    });
+    if (!bounded.ok) {
+      return failure(
+        'paused',
+        bounded.code === 'artifact_too_large'
+          ? 'artifact_too_large'
+          : 'artifact_hash_mismatch',
+        bounded.message,
+      );
+    }
+    const { bytes } = bounded;
+    await assertOpenedArtifactHandleIdentity({
+      entry,
+      expectedOwner: tree.expectedOwner,
+      capability: tree.capability,
+      file: true,
+      initialInfo: opened,
+    });
+    const actualDigest = sha256(bytes);
+    if (bytes.length !== expectedBytes || (digest !== null && actualDigest !== digest)) {
+      return failure(
+        'paused',
+        'artifact_hash_mismatch',
+        'result workspace artifact content changed',
+      );
+    }
+    return success('read', {
+      bytes,
+      digest: actualDigest,
+      info: opened,
+      identity: workspaceEntryIdentity(relative, opened, 'file'),
+    });
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+};
+
+const removeHeldReleaseDirectory = async ({ tree, relative }) => {
+  const parentRelative = path.posix.dirname(relative);
+  const parent = await tree.openDirectory(parentRelative === '.' ? '' : parentRelative);
+  const child = path.posix.basename(relative);
+  const childEntry = tree.entries.get(relative);
+  if (childEntry) {
+    await childEntry.handle.close().catch(() => {});
+    tree.entries.delete(relative);
+  }
+  await tree.capability.removeDirectoryAt(parent.handle, child);
+};
 
 const workspaceDirectoryIdentity = async (target) => {
   const info = await lstat(target, { bigint: true });
@@ -2538,107 +3136,11 @@ const sameWorkspaceInode = (left, right) => (
   && left.birthtimeNs === right.birthtimeNs
 );
 
-const workspaceDirectoryChain = async (root, target) => {
-  const actualRoot = await realpath(root);
-  const resolvedTarget = path.resolve(target);
-  if (!contained(actualRoot, resolvedTarget, true)) {
-    throw workspaceIdentityMismatch('workspace release path escapes the control root');
-  }
-  const relative = path.relative(actualRoot, resolvedTarget);
-  const segments = relative === '' ? [] : relative.split(path.sep).filter(Boolean);
-  const chain = [];
-  let current = actualRoot;
-  for (let index = 0; index <= segments.length; index += 1) {
-    if (index > 0) current = path.join(current, segments[index - 1]);
-    const info = await lstat(current, { bigint: true });
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      throw workspaceIdentityMismatch(
-        `workspace release ancestor is not a real directory: ${current}`,
-      );
-    }
-    chain.push({
-      path: current,
-      identity: workspaceEntryIdentity(
-        index === segments.length ? '' : segments.slice(0, index).join('/'),
-        info,
-        'directory',
-      ),
-    });
-  }
-  return chain;
-};
-
-const assertWorkspaceDirectoryChain = async (chain) => {
-  for (const entry of chain) {
-    const info = await lstat(entry.path, { bigint: true }).catch(() => null);
-    if (
-      !info
-      || !sameWorkspaceEntryIdentity(
-        entry.identity,
-        workspaceEntryIdentity(entry.identity.path, info, 'directory'),
-      )
-    ) {
-      throw workspaceIdentityMismatch(
-        `workspace release ancestor identity changed: ${entry.path}`,
-      );
-    }
-  }
-};
-
-const assertWorkspaceEntry = async ({
-  workspace,
-  relative,
-  expected,
-}) => {
-  const absolute = path.join(workspace, ...relative.split('/'));
-  const info = await lstat(absolute, { bigint: true }).catch(() => null);
-  if (
-    !info
-    || !sameWorkspaceEntryIdentity(
-      expected,
-      workspaceEntryIdentity(relative, info, expected.kind),
-    )
-  ) {
-    throw workspaceIdentityMismatch(
-      `workspace release entry identity changed: ${relative}`,
-    );
-  }
-};
-
-const assertWorkspaceReleaseEntryAndAncestors = async ({
-  workspace,
-  relative,
-  entryIdentities,
-}) => {
-  const expected = entryIdentities.get(relative);
-  if (!expected) {
-    throw workspaceIdentityMismatch(`workspace release entry was not registered: ${relative}`);
-  }
-  const segments = relative.split('/');
-  for (let index = 1; index < segments.length; index += 1) {
-    const ancestor = segments.slice(0, index).join('/');
-    const expectedAncestor = entryIdentities.get(ancestor);
-    if (!expectedAncestor || expectedAncestor.kind !== 'directory') {
-      throw workspaceIdentityMismatch(
-        `workspace release ancestor was not registered: ${ancestor}`,
-      );
-    }
-    await assertWorkspaceEntry({
-      workspace,
-      relative: ancestor,
-      expected: expectedAncestor,
-    });
-  }
-  await assertWorkspaceEntry({
-    workspace,
-    relative,
-    expected,
-  });
-};
-
 const sameWorkspaceReleaseTopology = (left, right) =>
   Boolean(left && right)
   && JSON.stringify(left.allowedFiles) === JSON.stringify(right.allowedFiles)
+  && JSON.stringify(left.allowedArtifacts) === JSON.stringify(right.allowedArtifacts)
+  && JSON.stringify(left.allowedEvidence || []) === JSON.stringify(right.allowedEvidence || [])
   && JSON.stringify(left.allowedDirectories) === JSON.stringify(right.allowedDirectories)
   && JSON.stringify(left.entryIdentities) === JSON.stringify(right.entryIdentities);
 
@@ -2690,12 +3192,16 @@ export const createCollabWorktreeManager = ({
   controlRoot,
   captureAuthority = null,
   artifactReadCapability = null,
+  resultReleaseCapability = null,
 } = {}) => {
   if (typeof controlRoot !== 'string' || controlRoot.trim() === '') {
     return failure('invalid_request', 'invalid_request', 'controlRoot is required');
   }
   const fileArtifactReadCapability =
-    artifactReadCapability || defaultArtifactReadCapability;
+    guardDirfdCapabilityHandles(artifactReadCapability || defaultArtifactReadCapability);
+  const resultRelease = guardDirfdCapabilityHandles(
+    resultReleaseCapability || defaultResultReleaseCapability,
+  );
 
   const resolveRoot = async () => {
     const roots = await resolveRelayRoots(controlRoot);
@@ -3366,8 +3872,12 @@ export const createCollabWorktreeManager = ({
           status: 'active',
           createdAt: new Date().toISOString(),
         };
-        if (previous) Object.assign(previous, record);
-        else state.worktrees.push(record);
+        if (previous) {
+          Object.assign(previous, record);
+          for (const field of ['release', 'releaseCleanup', 'releaseIntent', 'releasedAt']) {
+            delete previous[field];
+          }
+        } else state.worktrees.push(record);
         await writeJsonState(paths.worktrees, state, { expectedHash: readWorktrees.hash });
         return success('ready', {
           workspace: publicWorktree(record, fenced.fence),
@@ -4067,6 +4577,7 @@ export const createCollabWorktreeManager = ({
     nodeId,
     beforeResultWorkspaceDelete = null,
     afterResultWorkspaceFileDelete = null,
+    afterResultWorkspaceCleanupPersisted = null,
   } = {}) => {
     if (!safeId(runId) || !safeId(nodeId)) {
       return failure('invalid_request', 'invalid_request', 'runId and nodeId are required');
@@ -4086,7 +4597,32 @@ export const createCollabWorktreeManager = ({
       const worktree = worktreeState.worktrees.find((entry) => entry.nodeId === nodeId);
       if (!worktree) return failure('not_found', 'not_found', 'node worktree is not registered');
       if (worktree.status === 'released') {
-        return success('released', { worktree: structuredClone(worktree) });
+        return success('released', {
+          worktree: structuredClone(worktree),
+          ...(worktree.release?.cleanup || worktree.releaseCleanup
+            ? { cleanup: structuredClone(worktree.release?.cleanup || worktree.releaseCleanup) }
+            : {}),
+        });
+      }
+      if (worktree.status === 'preserved') {
+        const release = worktree.release || {};
+        return Object.assign(
+          failure(
+            'preserved',
+            release.code || 'result_release_identity_unlink_unavailable',
+            release.message || 'result workspace is preserved without identity-bound leaf unlink',
+            {
+              ...(release.details || {}),
+              terminal: true,
+              worktree: structuredClone(worktree),
+            },
+          ),
+          {
+            retryable: false,
+            recoveryRequired: true,
+            ...(release.cleanup ? { cleanup: structuredClone(release.cleanup) } : {}),
+          },
+        );
       }
       if (!['active', 'releasing'].includes(worktree.status)) {
         return failure(
@@ -4125,8 +4661,17 @@ export const createCollabWorktreeManager = ({
         }
         return failure('preserved', code, message, details);
       };
+      const releasePlanErrorCode = (error) => (
+        error?.capabilityCode
+        || error?.artifactCode
+        || (['ELOOP', 'ENOTDIR'].includes(error?.code)
+          ? 'artifact_identity_changed'
+          : error?.code)
+        || 'workspace_status_unavailable'
+      );
 
       let releasePlan = null;
+      let releaseCleanup = null;
       if (!workspace.missing) {
         const readArtifacts = await readRuntimeState(paths.artifacts, emptyArtifactState(runId));
         if (!readArtifacts.ok) return readArtifacts;
@@ -4137,12 +4682,12 @@ export const createCollabWorktreeManager = ({
               nodeId,
               absolute: workspace.absolute,
               artifacts: readArtifacts.state.artifacts,
-              artifactReadCapability: fileArtifactReadCapability,
+              capability: resultRelease,
             });
           } catch (error) {
             return restoreActive(
               error?.message || String(error),
-              'workspace_status_unavailable',
+              releasePlanErrorCode(error),
             );
           }
           if (!releasePlan.ok) {
@@ -4150,6 +4695,73 @@ export const createCollabWorktreeManager = ({
               releasePlan.message,
               releasePlan.code,
               releasePlan.details,
+            );
+          }
+          if (releasePlan.allowedFiles.length > 0) {
+            const preservedEntries = releasePlan.allowedFiles.map((relative) => ({
+              path: relative,
+              reason: 'identity_bound_unlink_unavailable',
+            }));
+            const cleanup = {
+              strategy: 'preserve',
+              files: [],
+              directories: [],
+              preserved: preservedEntries,
+            };
+            const message = [
+              'result workspace contains file entries, but portable Node cannot bind',
+              'an unlink to the already-opened file identity',
+            ].join(' ');
+            const release = {
+              status: 'preserved',
+              code: 'result_release_identity_unlink_unavailable',
+              message,
+              strategy: 'identity_unlink_unavailable',
+              terminal: true,
+              cleanup,
+              recordedAt: new Date().toISOString(),
+            };
+            worktree.status = 'preserved';
+            worktree.release = release;
+            delete worktree.releaseIntent;
+            try {
+              stateHash = await writeJsonState(paths.worktrees, worktreeState, {
+                expectedHash: stateHash,
+              });
+            } catch (error) {
+              return Object.assign(
+                failure(
+                  'effect_unknown',
+                  'effect_unknown',
+                  `result workspace was preserved but its terminal registry CAS failed: ${error?.message || error}`,
+                  {
+                    worktree: structuredClone(worktree),
+                    preserved: preservedEntries,
+                  },
+                ),
+                {
+                  retryable: false,
+                  recoveryRequired: true,
+                  cleanup: structuredClone(cleanup),
+                },
+              );
+            }
+            return Object.assign(
+              failure(
+                'preserved',
+                release.code,
+                release.message,
+                {
+                  preserved: preservedEntries,
+                  worktree: structuredClone(worktree),
+                  terminal: true,
+                },
+              ),
+              {
+                retryable: false,
+                recoveryRequired: true,
+                cleanup: structuredClone(cleanup),
+              },
             );
           }
         } else if (
@@ -4211,12 +4823,12 @@ export const createCollabWorktreeManager = ({
               nodeId,
               absolute: workspace.absolute,
               artifacts: readArtifacts.state.artifacts,
-              artifactReadCapability: fileArtifactReadCapability,
+              capability: resultRelease,
             });
           } catch (error) {
             return restoreActive(
               error?.message || String(error),
-              'workspace_status_unavailable',
+              releasePlanErrorCode(error),
             );
           }
           if (!confirmedPlan.ok) {
@@ -4251,6 +4863,14 @@ export const createCollabWorktreeManager = ({
               );
             }
           }
+          if (afterResultWorkspaceCleanupPersisted !== null) {
+            if (typeof afterResultWorkspaceCleanupPersisted !== 'function') {
+              return restoreActive(
+                'afterResultWorkspaceCleanupPersisted must be a function',
+                'invalid_request',
+              );
+            }
+          }
           if (beforeResultWorkspaceDelete !== null) {
             try {
               await beforeResultWorkspaceDelete({
@@ -4267,6 +4887,8 @@ export const createCollabWorktreeManager = ({
           let quarantineParent = null;
           let quarantineWorkspace = null;
           let moved = false;
+          let workspaceRemoved = false;
+          let cleanupWarning = null;
           const rollbackQuarantine = async () => {
             if (moved) {
               const original = await lstat(workspace.absolute).catch(() => null);
@@ -4274,7 +4896,6 @@ export const createCollabWorktreeManager = ({
                 await rename(quarantineWorkspace, workspace.absolute).catch(() => {});
               }
             }
-            if (quarantineParent) await rmdir(quarantineParent).catch(() => {});
           };
           try {
             const beforeMove = await workspaceDirectoryIdentity(workspace.absolute);
@@ -4288,6 +4909,9 @@ export const createCollabWorktreeManager = ({
               path.dirname(workspace.absolute),
               '.release-',
             ));
+            const quarantineParentIdentity = await workspaceDirectoryIdentity(
+              quarantineParent,
+            );
             quarantineWorkspace = path.join(quarantineParent, 'workspace');
             await rename(workspace.absolute, quarantineWorkspace);
             moved = true;
@@ -4298,17 +4922,15 @@ export const createCollabWorktreeManager = ({
                 { code: 'workspace_identity_mismatch' },
               );
             }
-            const quarantineParentChain = await workspaceDirectoryChain(root, quarantineParent);
-            const quarantineWorkspaceChain = await workspaceDirectoryChain(
-              root,
-              quarantineWorkspace,
+            const grandparentIdentity = await workspaceDirectoryIdentity(
+              path.dirname(quarantineParent),
             );
             const quarantinedPlan = await resultWorkspaceReleasePlan({
               root,
               nodeId,
               absolute: quarantineWorkspace,
               artifacts: readArtifacts.state.artifacts,
-              artifactReadCapability: fileArtifactReadCapability,
+              capability: resultRelease,
             });
             if (!quarantinedPlan.ok) {
               throw Object.assign(
@@ -4325,67 +4947,137 @@ export const createCollabWorktreeManager = ({
                 { code: 'workspace_identity_mismatch' },
               );
             }
-            const entryIdentities = new Map(
-              quarantinedPlan.entryIdentities.map((entry) => [entry.path, entry]),
-            );
-            for (const relative of quarantinedPlan.allowedFiles) {
-              await assertWorkspaceDirectoryChain(quarantineWorkspaceChain);
-              const beforeDelete = await workspaceDirectoryIdentity(quarantineWorkspace);
-              if (!sameWorkspaceIdentity(beforeDelete, movedIdentity)) {
-                throw Object.assign(
-                  new Error('quarantined result workspace changed before file deletion'),
-                  { code: 'workspace_identity_mismatch' },
-                );
-              }
-              await assertWorkspaceReleaseEntryAndAncestors({
-                workspace: quarantineWorkspace,
-                relative,
-                entryIdentities,
+            let workspaceTree = null;
+            let parentTree = null;
+            let grandparentTree = null;
+            try {
+              workspaceTree = await createHeldReleaseTree({
+                capability: resultRelease,
+                root: quarantineWorkspace,
+                expectedIdentity: movedIdentity,
               });
-              await unlink(path.join(quarantineWorkspace, ...relative.split('/')));
-              if (afterResultWorkspaceFileDelete !== null) {
-                await afterResultWorkspaceFileDelete({
-                  path: quarantineWorkspace,
+              parentTree = await createHeldReleaseTree({
+                capability: resultRelease,
+                root: quarantineParent,
+                expectedIdentity: quarantineParentIdentity,
+              });
+              grandparentTree = await createHeldReleaseTree({
+                capability: resultRelease,
+                root: path.dirname(quarantineParent),
+                expectedIdentity: grandparentIdentity,
+              });
+              for (const relative of [...quarantinedPlan.allowedDirectories].reverse()) {
+                await workspaceTree.openDirectory(relative);
+              }
+
+              for (const relative of quarantinedPlan.allowedDirectories) {
+                await removeHeldReleaseDirectory({
+                  tree: workspaceTree,
                   relative,
                 });
               }
-            }
-            for (const relative of quarantinedPlan.allowedDirectories) {
-              await assertWorkspaceDirectoryChain(quarantineWorkspaceChain);
-              await assertWorkspaceReleaseEntryAndAncestors({
-                workspace: quarantineWorkspace,
-                relative,
-                entryIdentities,
+              await workspaceTree.close();
+              await removeHeldReleaseDirectory({
+                tree: parentTree,
+                relative: 'workspace',
               });
-              await rmdir(path.join(quarantineWorkspace, ...relative.split('/')));
+              workspaceRemoved = true;
+              await parentTree.close();
+              await removeHeldReleaseDirectory({
+                tree: grandparentTree,
+                relative: path.basename(quarantineParent),
+              });
+              quarantineParent = null;
+            } finally {
+              await workspaceTree?.close().catch(() => {});
+              await parentTree?.close().catch(() => {});
+              await grandparentTree?.close().catch(() => {});
             }
-            await assertWorkspaceDirectoryChain(quarantineWorkspaceChain);
-            await assertWorkspaceEntry({
-              workspace: quarantineWorkspace,
-              relative: '',
-              expected: entryIdentities.get(''),
-            });
-            await rmdir(quarantineWorkspace);
-            await assertWorkspaceDirectoryChain(quarantineParentChain);
-            await rmdir(quarantineParent);
-            quarantineParent = null;
           } catch (error) {
-            await rollbackQuarantine();
-            return restoreActive(
-              error?.message || String(error),
-              error?.code || 'workspace_remove_failed',
-              error?.details || {
-                preserved: [{
-                  path: workspace.absolute,
-                  reason: 'workspace_identity_mismatch',
-                }],
-              },
-            );
+            if (workspaceRemoved) {
+              cleanupWarning = {
+                code: error?.code || 'workspace_cleanup_failed',
+                message: error?.message || String(error),
+                path: quarantineParent,
+              };
+            } else {
+              await rollbackQuarantine();
+              return restoreActive(
+                error?.message || String(error),
+                error?.code || 'workspace_remove_failed',
+                error?.details || {
+                  preserved: [{
+                    path: workspace.absolute,
+                    reason: 'workspace_identity_mismatch',
+                  }],
+                },
+              );
+            }
           }
           releasePlan = {
             ...confirmedPlan,
             preserved: [],
+            strategy: 'directory_entries',
+            ...(cleanupWarning ? { cleanupWarning } : {}),
           };
+          releaseCleanup = {
+            strategy: 'directory_entries',
+            files: confirmedPlan.allowedFiles,
+            directories: confirmedPlan.allowedDirectories,
+            preserved: confirmedPlan.preserved,
+            ...(cleanupWarning ? { warning: cleanupWarning } : {}),
+          };
+          if (cleanupWarning) {
+            worktree.releaseCleanup = structuredClone(releaseCleanup);
+            try {
+              stateHash = await writeJsonState(paths.worktrees, worktreeState, {
+                expectedHash: stateHash,
+              });
+            } catch (error) {
+              return Object.assign(
+                failure(
+                  'effect_unknown',
+                  'effect_unknown',
+                  `result workspace was removed but its cleanup warning CAS failed: ${error?.message || error}`,
+                  {
+                    worktree: structuredClone(worktree),
+                    warning: structuredClone(cleanupWarning),
+                  },
+                ),
+                {
+                  retryable: false,
+                  recoveryRequired: true,
+                  cleanup: structuredClone(releaseCleanup),
+                },
+              );
+            }
+            if (afterResultWorkspaceCleanupPersisted !== null) {
+              try {
+                await afterResultWorkspaceCleanupPersisted({
+                  warning: structuredClone(cleanupWarning),
+                  cleanup: structuredClone(releaseCleanup),
+                  worktree: structuredClone(worktree),
+                });
+              } catch (error) {
+                return Object.assign(
+                  failure(
+                    'effect_unknown',
+                    'effect_unknown',
+                    `cleanup warning was persisted but release continuation failed: ${error?.message || error}`,
+                    {
+                      worktree: structuredClone(worktree),
+                      warning: structuredClone(cleanupWarning),
+                    },
+                  ),
+                  {
+                    retryable: false,
+                    recoveryRequired: true,
+                    cleanup: structuredClone(releaseCleanup),
+                  },
+                );
+              }
+            }
+          }
         } else {
           const removed = await gitRun(root, 'worktree', 'remove', workspace.absolute);
           if (!removed.ok) {
@@ -4398,29 +5090,59 @@ export const createCollabWorktreeManager = ({
         }
       }
 
+      if (worktree.mode === 'result' && releaseCleanup === null) {
+        releaseCleanup = worktree.releaseCleanup || {
+          strategy: 'directory_entries',
+          files: releasePlan?.allowedFiles || [],
+          directories: releasePlan?.allowedDirectories || [],
+          preserved: releasePlan?.preserved || [],
+        };
+      }
       worktree.status = 'released';
       worktree.releasedAt = new Date().toISOString();
+      if (worktree.mode === 'result') {
+        worktree.release = {
+          status: 'released',
+          cleanup: structuredClone(releaseCleanup),
+          recordedAt: worktree.releasedAt,
+        };
+        delete worktree.releaseCleanup;
+      }
       try {
         await writeJsonState(paths.worktrees, worktreeState, {
           expectedHash: stateHash,
         });
       } catch (error) {
-        return failure(
-          'effect_unknown',
-          'effect_unknown',
-          `worktree was removed but release state CAS failed: ${error?.message || error}`,
+        const current = await readRuntimeState(paths.worktrees, emptyWorktreeState(runId));
+        const currentWorktree = current.ok
+          ? current.state.worktrees.find((entry) => entry.nodeId === nodeId)
+          : null;
+        const persistedCleanup = currentWorktree?.release?.cleanup
+          || currentWorktree?.releaseCleanup
+          || releaseCleanup;
+        return Object.assign(
+          failure(
+            'effect_unknown',
+            'effect_unknown',
+            `worktree was removed but release state CAS failed: ${error?.message || error}`,
+            {
+              worktree: structuredClone(currentWorktree || worktree),
+            },
+          ),
+          {
+            retryable: false,
+            recoveryRequired: true,
+            ...(persistedCleanup
+              ? { cleanup: structuredClone(persistedCleanup) }
+              : {}),
+          },
         );
       }
       return success('released', {
         worktree: structuredClone(worktree),
         ...(worktree.mode === 'result'
           ? {
-              cleanup: {
-                strategy: 'directory_entries',
-                files: releasePlan?.allowedFiles || [],
-                directories: releasePlan?.allowedDirectories || [],
-                preserved: releasePlan?.preserved || [],
-              },
+              cleanup: structuredClone(releaseCleanup),
             }
           : {}),
       });
