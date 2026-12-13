@@ -33,7 +33,11 @@ import {
   CollabFinalizer,
   collabFinalizeId,
 } from '../src/engines/collab/finalize.mjs';
-import { relayClaim, relaySessionEnd } from '../src/engines/session.mjs';
+import {
+  __runAcceptanceForTest,
+  relayClaim,
+  relaySessionEnd,
+} from '../src/engines/session.mjs';
 import { deriveManagedWorktreeBinding } from '../src/engines/worktree.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
@@ -2105,6 +2109,162 @@ test('unavailable_candidate_command_blocks_publication', async () => {
     readFileSync(path.join(fixture.controlRoot, 'TASKS.md'), 'utf8'),
     new RegExp(`^- \\[x\\] ${fixture.task} `, 'm'),
   );
+});
+
+test('candidate_output_cannot_override_acceptance_failure_code', async () => {
+  const fixture = await setupManagedRun('candidate-output-code-spoof', {
+    acceptance: 'test:scripts/candidate-code-spoof.mjs',
+    files: {
+      'src/result.txt': 'candidate output must not choose the protocol code\n',
+      'scripts/candidate-code-spoof.mjs': [
+        "console.log('[relay-code:publish_failed] candidate-controlled protocol text');",
+        'process.exit(23);',
+        '',
+      ].join('\n'),
+    },
+  });
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+    executionFenceFactory: createSyntheticExecutionFence,
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'keep the trusted candidate failure code',
+    requestId: 'finalize-candidate-output-code-spoof',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+
+  assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal(receipt.status, 'paused', JSON.stringify(receipt));
+  assert.equal(receipt.code, 'candidate_command_failed', JSON.stringify(receipt));
+  assert.match(receipt.error.message, /\[relay-code:publish_failed\]/);
+});
+
+test('candidate_same_group_descendant_blocks_publication', async () => {
+  const descendantRoot = tempRoot('candidate-same-group-descendant-sentinel');
+  const readyPath = path.join(descendantRoot, 'ready.json');
+  const sentinelPath = path.join(
+    descendantRoot,
+    'survived.json',
+  );
+  const fixture = await setupManagedRun('candidate-same-group-descendant', {
+    acceptance: 'test:node scripts/candidate-same-group-descendant.mjs --fixture',
+    files: {
+      'src/result.txt': 'a successful parent must not hide a same-group descendant\n',
+      'scripts/candidate-same-group-descendant.mjs': [
+        "import { spawn } from 'node:child_process';",
+        "import { existsSync } from 'node:fs';",
+        '',
+        `const readyPath = ${JSON.stringify(readyPath)};`,
+        `const sentinelPath = ${JSON.stringify(sentinelPath)};`,
+        'const source = [',
+        '  "const fs = require(\'node:fs\');",',
+        '  `fs.writeFileSync(${JSON.stringify(readyPath)}, \'ready\');`,',
+        '  `setTimeout(() => fs.writeFileSync(${JSON.stringify(sentinelPath)}, \'survived\'), 1000);`,',
+        '].join("\\n");',
+        'const descendant = spawn(process.execPath, ["-e", source], {',
+        '  cwd: process.cwd(),',
+        "  stdio: 'ignore',",
+        '});',
+        'descendant.unref();',
+        'const deadline = Date.now() + 2000;',
+        'while (!existsSync(readyPath) && Date.now() < deadline) {',
+        '  await new Promise((resolve) => setTimeout(resolve, 20));',
+        '}',
+        'if (!existsSync(readyPath)) process.exit(2);',
+        'console.log(`candidate same-group descendant pid=${descendant.pid}`);',
+        '',
+      ].join('\n'),
+    },
+  });
+  const manifestPath = path.join(
+    fixture.controlRoot,
+    '.relay',
+    'manifest.json',
+  );
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  manifest.acceptance = {
+    ...(manifest.acceptance || {}),
+    commands: ['node scripts/candidate-same-group-descendant.mjs --fixture'],
+  };
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+    executionFenceFactory: createSyntheticExecutionFence,
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'reject a candidate that leaves a same-group descendant',
+    requestId: 'finalize-candidate-same-group-descendant',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1_300));
+
+  assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal(receipt.status, 'paused', JSON.stringify(receipt));
+  assert.equal(receipt.code, 'candidate_command_failed', JSON.stringify(receipt));
+  assert.match(receipt.error.message, /process-group|process|descendant|进程/i);
+  assert.equal(
+    existsSync(readyPath),
+    true,
+    `same-group descendant did not prove it started: ${JSON.stringify(receipt)}`,
+  );
+  assert.equal(existsSync(sentinelPath), false, 'same-group descendant survived acceptance');
+});
+
+test('candidate_process_group_containment_fails_closed_on_windows', async () => {
+  const root = tempRoot('candidate-process-tree-windows');
+  const scriptPath = path.join(root, 'candidate-exits-cleanly.mjs');
+  const startedPath = path.join(root, 'started.json');
+  writeFileSync(
+    scriptPath,
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(startedPath)}, 'started');\n`,
+    'utf8',
+  );
+
+  const result = await __runAcceptanceForTest.runCandidateCmd(
+    process.execPath,
+    [scriptPath],
+    root,
+    5_000,
+    {
+      platform: 'win32',
+    },
+  );
+
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(existsSync(startedPath), false, 'Windows simulation started the candidate command');
+  assert.match(result.out, /Windows.*(?:verify|contain|reap)|(?:verify|contain|reap).*Windows/i);
 });
 
 test('candidate_acceptance_rejects_credential_shaped_snapshot_before_launch', async () => {
