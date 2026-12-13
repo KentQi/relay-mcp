@@ -7008,6 +7008,118 @@ test('claude_recovery_retains_ack_until_native_delayed_allow_result', async () =
   assert.equal(second.evidence.acknowledgement.seq, 10);
 });
 
+test('recovery_rejects_allow_result_observed_after_termination', async () => {
+  const adapter = createCodexAppServerAdapter();
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-codex-result-after-termination',
+    siblingId: 'official-codex-result-after-termination-sibling',
+    consumedId: 'official-codex-result-after-termination-consumed',
+    includeSibling: false,
+    includeTermination: false,
+  });
+  fixture.approval.decision = 'allow';
+  fixture.turn.events.find(
+    (event) => event.type === 'authorization_ack',
+  ).data.decision = 'allow';
+  fixture.turn.events.push(
+    {
+      seq: 11,
+      turnId: fixture.turn.turnId,
+      type: 'termination',
+      data: { completed: true },
+    },
+    {
+      seq: 12,
+      turnId: fixture.turn.turnId,
+      type: 'result',
+      data: {
+        text: JSON.stringify({
+          outcome: 'propose',
+          body: { late: true },
+        }),
+      },
+    },
+  );
+
+  const recovered = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter,
+    session: fixture.session,
+    cursor: fixture.approval.providerEventSeq,
+  });
+  assert.equal(recovered.ok, false, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'effect_unknown', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'effect_unknown', JSON.stringify(recovered));
+  for (const field of ['result', 'capture', 'outcome', 'body', 'waitingOn']) {
+    assert.equal(
+      Object.hasOwn(recovered, field),
+      false,
+      `late result must not expose ${field}: ${JSON.stringify(recovered)}`,
+    );
+  }
+});
+
+test('recovery_rejects_allow_result_envelope_for_foreign_turn_or_adapter', async () => {
+  const adapter = createCodexAppServerAdapter();
+  for (const [label, binding] of [
+    ['turn', { turnId: 'turn-from-another-session' }],
+    ['adapter', { adapterId: 'adapter-from-another-session' }],
+  ]) {
+    const fixture = await createPermissionRecoveryFixture({
+      adapter,
+      sessionId: `session-codex-result-foreign-${label}`,
+      siblingId: `official-codex-result-foreign-${label}-sibling`,
+      consumedId: `official-codex-result-foreign-${label}-consumed`,
+      includeSibling: false,
+      includeTermination: false,
+    });
+    fixture.approval.decision = 'allow';
+    fixture.turn.events.find(
+      (event) => event.type === 'authorization_ack',
+    ).data.decision = 'allow';
+    fixture.turn.events.push(
+      {
+        seq: 11,
+        turnId: fixture.turn.turnId,
+        type: 'result',
+        data: {
+          text: JSON.stringify({
+            outcome: 'propose',
+            body: { foreign: label },
+            ...binding,
+          }),
+        },
+      },
+      {
+        seq: 12,
+        turnId: fixture.turn.turnId,
+        type: 'termination',
+        data: { completed: true },
+      },
+    );
+
+    const recovered = await fixture.runtime.reconcilePermissionDecision({
+      run: fixture.run,
+      pendingApproval: fixture.approval,
+      adapter,
+      session: fixture.session,
+      cursor: fixture.approval.providerEventSeq,
+    });
+    assert.equal(recovered.ok, false, `${label}: ${JSON.stringify(recovered)}`);
+    assert.equal(recovered.status, 'effect_unknown', `${label}: ${JSON.stringify(recovered)}`);
+    assert.equal(recovered.code, 'effect_unknown', `${label}: ${JSON.stringify(recovered)}`);
+    for (const field of ['result', 'capture', 'outcome', 'body', 'waitingOn']) {
+      assert.equal(
+        Object.hasOwn(recovered, field),
+        false,
+        `${label}: foreign result must not expose ${field}: ${JSON.stringify(recovered)}`,
+      );
+    }
+  }
+});
+
 test('recovery_rejects_null_and_duplicate_consumed_permission_identity', async () => {
   const adapter = createCodexAppServerAdapter();
 

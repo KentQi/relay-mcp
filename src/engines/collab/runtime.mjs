@@ -316,6 +316,27 @@ const terminationEvidenceOf = (receipt) => {
   );
 };
 
+const permissionResultBindingMismatch = (result, { turnId, adapterId }) => {
+  if (!result || typeof result !== 'object') return null;
+  const resultTurnId = result.turnId ?? result.turn_id;
+  if (
+    resultTurnId !== undefined
+    && resultTurnId !== null
+    && resultTurnId !== turnId
+  ) {
+    return 'turn';
+  }
+  const resultAdapterId = result.adapterId;
+  if (
+    resultAdapterId !== undefined
+    && resultAdapterId !== null
+    && resultAdapterId !== adapterId
+  ) {
+    return 'adapter';
+  }
+  return null;
+};
+
 const permissionContinuationEvidence = (receipt, {
   turnId,
   adapterId,
@@ -362,28 +383,14 @@ const permissionContinuationEvidence = (receipt, {
     ?? receipt?.turn?.result
     ?? resultEntry?.event?.data
     ?? null;
-  const resultTurnId = (
-    result
-    && typeof result === 'object'
-    && (result.turnId ?? result.turn_id)
-  );
-  if (
-    resultTurnId !== undefined
-    && resultTurnId !== null
-    && resultTurnId !== turnId
-  ) {
+  const bindingMismatch = permissionResultBindingMismatch(result, {
+    turnId,
+    adapterId,
+  });
+  if (bindingMismatch === 'turn') {
     return failure('stale_turn', 'stale_turn', 'permission result payload belongs to another turn');
   }
-  const resultAdapterId = (
-    result
-    && typeof result === 'object'
-    && result.adapterId
-  );
-  if (
-    resultAdapterId !== undefined
-    && resultAdapterId !== null
-    && resultAdapterId !== adapterId
-  ) {
+  if (bindingMismatch === 'adapter') {
     return failure('stale_turn', 'stale_turn', 'permission result payload belongs to another adapter');
   }
   if (decision === 'allow') {
@@ -2886,10 +2893,14 @@ export class CollabRuntime {
       );
     }
 
-    const resultEntry = events.findLast((event) => event?.type === 'result') || null;
-    const terminationEntry = events.findLast(
+    const resultIndex = events.findLastIndex((event) => event?.type === 'result');
+    const terminationIndex = events.findLastIndex(
       (event) => event?.type === 'termination',
-    ) || null;
+    );
+    const resultEntry = resultIndex >= 0 ? events[resultIndex] : null;
+    const terminationEntry = terminationIndex >= 0
+      ? events[terminationIndex]
+      : null;
     const termination = terminationEntry?.data
       ?? terminationEvidenceOf({ turn: officialTurn });
     if (!Number.isSafeInteger(pendingApproval.providerEventSeq)) {
@@ -3044,6 +3055,17 @@ export class CollabRuntime {
         'official decision was acknowledged without a current-turn result',
       );
     }
+    if (
+      resultEntry
+      && terminationEntry
+      && resultIndex > terminationIndex
+    ) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'permission result was observed after turn termination',
+      );
+    }
     const result = resultEntry.data?.result
       ?? resultEntry.data?.text
       ?? resultEntry.data
@@ -3057,6 +3079,17 @@ export class CollabRuntime {
         'effect_unknown',
         'effect_unknown',
         'official continuation result could not be normalized',
+      );
+    }
+    const bindingMismatch = permissionResultBindingMismatch(payload, {
+      turnId: pendingApproval.turnId,
+      adapterId: pendingApproval.adapterId,
+    });
+    if (bindingMismatch) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        `permission result payload belongs to another ${bindingMismatch}`,
       );
     }
     return success('resumed', {
