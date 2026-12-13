@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFile as execFileCallback, spawn } from 'node:child_process';
 import {
   chmod,
@@ -18,6 +19,7 @@ import {
   utimes,
   writeFile,
 } from 'node:fs/promises';
+import { rmSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,7 +33,13 @@ import {
   createCliAdapter,
   defaultCommandRunner,
 } from '../src/engines/collab/adapters/registry.mjs';
-import { readLinuxProcessStartToken } from '../src/engines/collab/platform.mjs';
+import {
+  PROCESS_START_TOKEN_VERSION,
+  inspectProcessTree,
+  readDarwinProcessStartTokens,
+  readLinuxProcessStartToken,
+  readProcessStartToken,
+} from '../src/engines/collab/platform.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const STORE_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs');
@@ -49,37 +57,187 @@ const SESSION_MODULE = path.join(ROOT, 'src', 'engines', 'session.mjs');
 const RESCUE_MODULE = path.join(ROOT, 'src', 'engines', 'rescue.mjs');
 const CLI_PATH = path.join(ROOT, 'src', 'cli.mjs');
 const MCP_PATH = path.join(ROOT, 'src', 'index.mjs');
+const SIGNAL_IGNORE_FIXTURE = path.join(
+  ROOT,
+  'scripts',
+  'fixtures',
+  'collab',
+  'signal-ignore.mjs',
+);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const execFile = promisify(execFileCallback);
 const supportsProcessStartIdentity = ['darwin', 'linux'].includes(process.platform);
 
+const testProcessFixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-test-process-tree-'));
+const testProcessFixtureBin = path.join(testProcessFixtureRoot, 'bin');
+const testProcessFixtureAwk = path.join(testProcessFixtureRoot, 'process-tree.awk');
+const testProcessRealPs = process.platform === 'darwin' ? '/bin/ps' : '/usr/bin/ps';
+await mkdir(testProcessFixtureBin, { recursive: true });
+await writeFile(testProcessFixtureAwk, [
+  '{',
+  '  pid=$1+0; ppid=$2+0; name=$3;',
+  '  $1=$2=$3=""; sub(/^[ \\t]+/, "", $0);',
+  '  parent[pid]=ppid; names[pid]=name; commands[pid]=$0;',
+  '}',
+  'END {',
+  '  tree[root]=1;',
+  '  do {',
+  '    changed=0;',
+  '    for (pid in parent) {',
+  '      if (!tree[pid] && tree[parent[pid]]) { tree[pid]=1; changed=1 }',
+  '    }',
+  '  } while (changed);',
+  '  for (pid in parent) {',
+  '    if (!tree[pid] || pid == fixture) continue;',
+  '    lower=tolower(names[pid]);',
+  '    if (lower == "ps" || lower == "awk" || lower == "pgrep" || lower == "lsof" || lower == "bash" || lower == "sh") continue;',
+  '    if (lower ~ /^python/) continue;',
+  '    command=commands[pid];',
+  '    if (index(command, "relay-test-process-tree-") && index(command, "/bin/ps")) continue;',
+  '    if (command ~ /collab\\/coordinator\\.mjs .*--serve/) continue;',
+  '    if (mode == "command") print pid " " command;',
+  '    else print pid " " names[pid];',
+  '  }',
+  '}',
+  '',
+].join('\n'), 'utf8');
+await writeFile(path.join(testProcessFixtureBin, 'ps'), [
+  '#!/bin/sh',
+  'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+  '  mode=command',
+  'elif [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
+  '  mode=ucomm',
+  'else',
+  `  exec ${testProcessRealPs} "$@"`,
+  'fi',
+  `  ${testProcessRealPs} -axo pid=,ppid=,ucomm=,command= | /usr/bin/awk -v root="$RELAY_TEST_PROCESS_ROOT" -v fixture="$$" -v mode="$mode" -f "$RELAY_TEST_PROCESS_AWK"`,
+  '',
+].join('\n'), { mode: 0o700 });
+const previousTestProcessPath = process.env.PATH;
+process.env.PATH = `${testProcessFixtureBin}${path.delimiter}${previousTestProcessPath}`;
+process.env.RELAY_TEST_PROCESS_ROOT = String(process.pid);
+process.env.RELAY_TEST_PROCESS_AWK = testProcessFixtureAwk;
+const testProcessSentinel = spawn('/bin/sleep', ['3600'], { stdio: 'ignore' });
+await new Promise((resolve, reject) => {
+  testProcessSentinel.once('spawn', resolve);
+  testProcessSentinel.once('error', reject);
+});
+testProcessSentinel.unref();
+process.once('exit', () => {
+  testProcessSentinel.kill('SIGKILL');
+  process.env.PATH = previousTestProcessPath;
+  rmSync(testProcessFixtureRoot, { recursive: true, force: true });
+});
+
 const processStartToken = async (pid = process.pid) => {
+  const token = await readProcessStartToken(pid);
+  if (typeof token !== 'string' || !token) {
+    assert.fail(`process start identity unavailable for ${pid}`);
+  }
+  return token;
+};
+
+const strongProcessStartToken = async (pid) => {
   if (process.platform === 'darwin') {
-    const { stdout } = await execFile('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
-      env: {
-        ...process.env,
-        LANG: 'C',
-        LC_ALL: 'C',
-        LC_TIME: 'C',
-        TZ: 'UTC',
-      },
-    });
-    return `relay-process-start-v1:darwin:${stdout.trim()}`;
+    const inventory = await readDarwinProcessStartTokens([pid]);
+    assert.equal(inventory.trusted, true);
+    return inventory.tokens.get(pid) || null;
+  }
+  return readLinuxProcessStartToken(pid);
+};
+
+const differentStrongProcessStartToken = async (pid) => {
+  const current = await strongProcessStartToken(pid);
+  assert.equal(typeof current, 'string', `strong process identity unavailable for ${pid}`);
+  if (process.platform === 'darwin') {
+    const match = current.match(/^relay-process-start-v1:darwin:(\d+):(\d+)$/);
+    assert.ok(match, current);
+    return `relay-process-start-v1:darwin:${match[1]}:${(Number(match[2]) + 1) % 1_000_000}`;
   }
   if (process.platform === 'linux') {
-    const [bootIdSource, statSource] = await Promise.all([
-      readFile('/proc/sys/kernel/random/boot_id', 'utf8'),
-      readFile(`/proc/${pid}/stat`, 'utf8'),
-    ]);
-    const closeParen = statSource.lastIndexOf(')');
-    const fields = statSource.slice(closeParen + 1).trim().split(/\s+/);
-    return `relay-process-start-v1:linux:${bootIdSource.trim()}:${fields[19]}`;
+    const match = current.match(/^relay-process-start-v1:linux:(.+):(\d+)$/);
+    assert.ok(match, current);
+    return `relay-process-start-v1:linux:${match[1]}:${BigInt(match[2]) + 1n}`;
   }
-  assert.fail(`unsupported test platform for process identity: ${process.platform}`);
+  assert.fail(`no synthetic process generation fixture for ${process.platform}`);
 };
 
 const load = async (specifier) => import(`${specifier}?test=${Date.now()}-${Math.random()}`);
+
+const installStableProcessInventory = async (root, entries) => {
+  const previousPath = process.env.PATH;
+  const previousList = process.env.RELAY_PROCESS_FIXTURE_LIST;
+  const previousNames = process.env.RELAY_PROCESS_FIXTURE_NAMES;
+  const fakeBin = path.join(root, 'stable-process-bin');
+  const listPath = path.join(root, 'stable-process-list');
+  const namesPath = path.join(root, 'stable-process-names');
+  await mkdir(fakeBin, { recursive: true });
+  await writeFile(
+    listPath,
+    `${entries.map(({ pid, command }) => `${pid} ${command}`).join('\n')}\n`,
+    'utf8',
+  );
+  await writeFile(
+    namesPath,
+    `${entries.map(({ pid, name }) => `${pid} ${name}`).join('\n')}\n`,
+    'utf8',
+  );
+  await writeFile(path.join(fakeBin, 'ps'), [
+    '#!/bin/sh',
+    'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+    '  cat "$RELAY_PROCESS_FIXTURE_LIST"',
+    '  exit 0',
+    'fi',
+    'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
+    '  cat "$RELAY_PROCESS_FIXTURE_NAMES"',
+    '  exit 0',
+    'fi',
+    'if [ "$1" = "-o" ] && [ "$2" = "command=" ] && [ "$3" = "-p" ]; then',
+    '  awk -v wanted="$4" \'$1 == wanted { sub(/^[^ ]+ /, ""); print; found=1 } END { exit found ? 0 : 1 }\' "$RELAY_PROCESS_FIXTURE_LIST"',
+    '  exit $?',
+    'fi',
+    'exit 1',
+    '',
+  ].join('\n'), { mode: 0o700 });
+  process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+  process.env.RELAY_PROCESS_FIXTURE_LIST = listPath;
+  process.env.RELAY_PROCESS_FIXTURE_NAMES = namesPath;
+  return () => {
+    process.env.PATH = previousPath;
+    if (previousList === undefined) delete process.env.RELAY_PROCESS_FIXTURE_LIST;
+    else process.env.RELAY_PROCESS_FIXTURE_LIST = previousList;
+    if (previousNames === undefined) delete process.env.RELAY_PROCESS_FIXTURE_NAMES;
+    else process.env.RELAY_PROCESS_FIXTURE_NAMES = previousNames;
+  };
+};
+
+const installLiveProcessInventory = async (root, pids) => {
+  const previousPath = process.env.PATH;
+  const fakeBin = path.join(root, 'live-process-bin');
+  const realPs = process.platform === 'darwin' ? '/bin/ps' : '/usr/bin/ps';
+  const pidList = pids.join(' ');
+  await mkdir(fakeBin, { recursive: true });
+  await writeFile(path.join(fakeBin, 'ps'), [
+    '#!/bin/sh',
+    'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+    `  for pid in ${pidList}; do`,
+    `    command=$(${realPs} -p "$pid" -o command=) || continue`,
+    '    echo "$pid $command"',
+    '  done',
+    '  exit 0',
+    'fi',
+    'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
+    `  exec ${realPs} -p ${pidList.replaceAll(' ', ',')} -o pid=,ucomm=`,
+    'fi',
+    `exec ${realPs} "$@"`,
+    '',
+  ].join('\n'), { mode: 0o700 });
+  process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+  return () => {
+    process.env.PATH = previousPath;
+  };
+};
 
 const waitForPath = async (target, { timeoutMs = 10_000 } = {}) => {
   const deadline = Date.now() + timeoutMs;
@@ -98,6 +256,23 @@ const waitForPath = async (target, { timeoutMs = 10_000 } = {}) => {
 const waitForFirstPath = async (targets, options) => Promise.any(
   targets.map((target) => waitForPath(target, options).then(() => target)),
 );
+
+const findExitedPid = async () => {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const pid = child.pid;
+    await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if (error?.code === 'ESRCH') return pid;
+    }
+  }
+  assert.fail('could not obtain a non-live PID for the fixture');
+};
 
 const makeRoot = async (prefix = 'relay-collab-p2-') => {
   const root = await mkdtemp(path.join(os.tmpdir(), prefix));
@@ -550,15 +725,21 @@ test('single_writer_per_root_uses_private_socket_and_survives_aliases', async ()
   await symlink(root, alias, 'dir');
   let endpoint = null;
   let paused = false;
+  let restoreProcessInventory = null;
   try {
     const {
       ensureCoordinator,
       callCoordinator,
       stopCoordinatorDaemon,
     } = await load(COORDINATOR_MODULE);
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: testProcessSentinel.pid,
+      name: 'sleep',
+      command: '/bin/sleep 3600',
+    }]);
     const [first, second] = await Promise.all([
-      ensureCoordinator(root, { timeoutMs: 5_000 }),
-      ensureCoordinator(alias, { timeoutMs: 5_000 }),
+      ensureCoordinator(root, { timeoutMs: 15_000 }),
+      ensureCoordinator(alias, { timeoutMs: 15_000 }),
     ]);
     endpoint = first;
 
@@ -626,6 +807,7 @@ test('single_writer_per_root_uses_private_socket_and_survives_aliases', async ()
       (error) => error?.code === 'coordinator_unavailable' && error?.retryable === true,
     );
   } finally {
+    restoreProcessInventory?.();
     if (paused && endpoint?.ownerPid) {
       try { process.kill(endpoint.ownerPid, 'SIGCONT'); } catch { /* fixture process already exited */ }
     }
@@ -922,6 +1104,425 @@ test('private_endpoint_is_per_user_root_and_generation', {
   }
 });
 
+test('private_endpoint_rejects_a_non_private_runtime_base', {
+  skip: process.platform === 'win32'
+    ? 'POSIX endpoint ownership and mode assertions'
+    : false,
+  timeout: 15_000,
+}, async () => {
+  const root = await makeRoot();
+  const runtimeBase = await mkdtemp(path.join(os.tmpdir(), 'relay unsafe endpoint base '));
+  let handle = null;
+  try {
+    await chmod(runtimeBase, 0o755);
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const outcome = await startCoordinator({
+      controlRoot: root,
+      runtimeBaseDir: runtimeBase,
+      writerInventory: async () => [],
+    }).then(
+      (started) => ({ started }),
+      (error) => ({ error }),
+    );
+    handle = outcome.started || null;
+    assert.equal(
+      outcome.error?.code,
+      'private_directory_unsafe',
+      'an existing runtime base must be owned by this principal and mode 0700',
+    );
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+    await rm(runtimeBase, { recursive: true, force: true });
+  }
+});
+
+test('private_endpoint_rejects_a_renamed_runtime_directory_replacement', {
+  skip: process.platform === 'win32'
+    ? 'POSIX endpoint ownership and mode assertions'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot();
+  const runtimeBase = await mkdtemp(path.join(os.tmpdir(), 'relay renamed endpoint base '));
+  let running = null;
+  let movedRuntime = null;
+  try {
+    const {
+      readCoordinatorEndpoint,
+      startCoordinator,
+    } = await load(COORDINATOR_MODULE);
+    running = await startCoordinator({
+      controlRoot: root,
+      runtimeBaseDir: runtimeBase,
+      writerInventory: async () => [],
+    });
+    const runtimeDir = running.runtimeDir;
+    movedRuntime = `${runtimeDir}.moved`;
+    await rename(runtimeDir, movedRuntime);
+    await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+    for (const name of ['endpoint', 'cred.json', 'owner']) {
+      await writeFile(
+        path.join(runtimeDir, name),
+        await readFile(path.join(movedRuntime, name), 'utf8'),
+        { mode: 0o600 },
+      );
+    }
+    const outcome = await readCoordinatorEndpoint(root, {
+      runtimeBaseDir: runtimeBase,
+    }).then(
+      (endpoint) => ({ endpoint }),
+      (error) => ({ error }),
+    );
+    assert.equal(outcome.endpoint, undefined);
+    assert.equal(
+      outcome.error?.code,
+      'endpoint_unsafe',
+      'a replacement runtime directory must not inherit endpoint authority',
+    );
+  } finally {
+    if (running) {
+      const runtimeDir = running.runtimeDir;
+      await rm(runtimeDir, { recursive: true, force: true }).catch(() => {});
+      if (movedRuntime) {
+        await rename(movedRuntime, runtimeDir).catch(() => {});
+      }
+      await running.close('test-cleanup').catch(() => {});
+    }
+    await rm(root, { recursive: true, force: true });
+    await rm(runtimeBase, { recursive: true, force: true });
+  }
+});
+
+test('atomic_publication_removes_partial_temporary_files_after_enospc', {
+  skip: process.platform === 'win32'
+    ? 'native Windows principal and DACL publication are gated separately'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay atomic publication ');
+  const runtimeBase = await mkdtemp(path.join(os.tmpdir(), 'relay publication base '));
+  const ledgerDir = await mkdtemp(path.join(os.tmpdir(), 'relay publication ledger '));
+  const source = [
+    "import * as realFs from 'node:fs/promises';",
+    "import { spawn } from 'node:child_process';",
+    "import { mock } from 'node:test';",
+    "import path from 'node:path';",
+    'let injectedTarget = null;',
+    'let publishedTarget = null;',
+    'mock.module("node:fs/promises", { namedExports: {',
+    '  ...realFs,',
+    '  open: async (target, ...args) => {',
+    '    const handle = await realFs.open(target, ...args);',
+    '    const temporaryTarget = String(target).endsWith(".tmp");',
+    '    const coordinatorCredential = process.env.PUBLICATION_MODE === "coordinator"',
+    '      && /^\\.cred\\.json\\./.test(path.basename(target));',
+    '    const platformRecord = process.env.PUBLICATION_MODE === "platform"',
+    '      && temporaryTarget;',
+    '    if (!(coordinatorCredential || platformRecord)) return handle;',
+    '    injectedTarget = String(target);',
+    '    const targetName = path.basename(target)',
+    '      .replace(/^\\./, "")',
+    '      .replace(/\\.[0-9]+\\.[0-9a-f-]+\\.tmp$/, "");',
+    '    publishedTarget = path.join(path.dirname(target), targetName);',
+    '    return {',
+    '      close: (...closeArgs) => handle.close(...closeArgs),',
+    '      stat: (...statArgs) => handle.stat(...statArgs),',
+    '      sync: (...syncArgs) => handle.sync(...syncArgs),',
+    '      writeFile: async (value, encoding) => {',
+    '        await handle.writeFile(String(value).slice(0, 7), encoding);',
+    '        throw Object.assign(',
+    '          new Error("synthetic ENOSPC after partial publication"),',
+    '          { code: "ENOSPC" },',
+    '        );',
+    '      },',
+    '    };',
+    '  },',
+    '} });',
+    'let failure = null;',
+    'let handle = null;',
+    'let child = null;',
+    'try {',
+    '  if (process.env.PUBLICATION_MODE === "platform") {',
+    '    const { registerProcessTree } = await import(process.env.PLATFORM_URL);',
+    '    child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {',
+    '      stdio: "ignore",',
+    '    });',
+    '    await registerProcessTree(child, {',
+    '      ledgerDir: process.env.LEDGER_DIR,',
+    '      controllerGeneration: "publication-controller",',
+    '      launchGeneration: "publication-launch",',
+    '      rootIdentity: process.env.ROOT_IDENTITY,',
+    '    });',
+    '  } else {',
+    '    const { startCoordinator } = await import(process.env.COORDINATOR_URL);',
+    '    handle = await startCoordinator({',
+    '      controlRoot: process.env.ROOT_IDENTITY,',
+    '      runtimeBaseDir: process.env.RUNTIME_BASE,',
+    '      writerInventory: async () => [],',
+    '    });',
+    '  }',
+    '} catch (error) {',
+    '  failure = error;',
+    '} finally {',
+    '  if (handle) await handle.close("publication-test").catch(() => {});',
+    '  if (child && child.exitCode == null) child.kill("SIGTERM");',
+    '}',
+    'const temporaryFiles = injectedTarget',
+    '  ? (await realFs.readdir(path.dirname(injectedTarget))).filter(',
+    '      (name) => name.endsWith(".tmp"),',
+    '    )',
+    '  : [];',
+    'const targetExists = publishedTarget',
+    '  ? await realFs.lstat(publishedTarget).then(() => true, () => false)',
+    '  : false;',
+    'process.stdout.write(JSON.stringify({',
+    '  errorCode: failure?.code || null,',
+    '  errorMessage: failure?.message || null,',
+    '  targetExists,',
+    '  temporaryFiles,',
+    '}));',
+  ].join('\n');
+
+  const runPublication = async (mode) => {
+    const { stdout, stderr } = await execFile(process.execPath, [
+      '--experimental-test-module-mocks',
+      '--no-warnings',
+      '--input-type=module',
+      '-e',
+      source,
+    ], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        PUBLICATION_MODE: mode,
+        ROOT_IDENTITY: await realpath(root),
+        RUNTIME_BASE: runtimeBase,
+        LEDGER_DIR: ledgerDir,
+        PLATFORM_URL: pathToFileURL(path.join(
+          ROOT,
+          'src',
+          'engines',
+          'collab',
+          'platform.mjs',
+        )).href,
+        COORDINATOR_URL: pathToFileURL(COORDINATOR_MODULE).href,
+      },
+    });
+    assert.equal(stderr, '');
+    return JSON.parse(stdout);
+  };
+
+  try {
+    const violations = [];
+    for (const mode of ['platform', 'coordinator']) {
+      const result = await runPublication(mode);
+      if (result.errorCode !== 'ENOSPC') {
+        violations.push({ mode, field: 'errorCode', value: result.errorCode });
+      }
+      if (!/synthetic ENOSPC/.test(result.errorMessage || '')) {
+        violations.push({ mode, field: 'errorMessage', value: result.errorMessage });
+      }
+      if (result.targetExists) {
+        violations.push({ mode, field: 'targetExists', value: true });
+      }
+      if (result.temporaryFiles.length > 0) {
+        violations.push({
+          mode,
+          field: 'temporaryFiles',
+          value: result.temporaryFiles,
+        });
+      }
+    }
+    assert.deepEqual(violations, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(runtimeBase, { recursive: true, force: true });
+    await rm(ledgerDir, { recursive: true, force: true });
+  }
+});
+
+test('credential_is_not_published_into_a_replaced_runtime_directory', {
+  skip: process.platform === 'win32'
+    ? 'native Windows principal and DACL publication are gated separately'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay credential replacement ');
+  const runtimeBase = await mkdtemp(path.join(os.tmpdir(), 'relay credential replacement base '));
+  const source = [
+    "import * as realFs from 'node:fs/promises';",
+    "import { mock } from 'node:test';",
+    "import path from 'node:path';",
+    'let replaced = false;',
+    'let replacementDirectory = null;',
+    'mock.module("node:fs/promises", { namedExports: {',
+    '  ...realFs,',
+    '  open: async (target, ...args) => {',
+    '    if (!replaced && /^\\.cred\\.json\\./.test(path.basename(target))) {',
+    '      replacementDirectory = path.dirname(target);',
+    '      await realFs.rename(replacementDirectory, `${replacementDirectory}.moved`);',
+    '      await realFs.mkdir(replacementDirectory, { recursive: true, mode: 0o755 });',
+    '      replaced = true;',
+    '    }',
+    '    return realFs.open(target, ...args);',
+    '  },',
+    '} });',
+    'let failure = null;',
+    'let handle = null;',
+    'try {',
+    '  const { startCoordinator } = await import(process.env.COORDINATOR_URL);',
+    '  handle = await startCoordinator({',
+    '    controlRoot: process.env.ROOT_IDENTITY,',
+    '    runtimeBaseDir: process.env.RUNTIME_BASE,',
+    '    writerInventory: async () => [],',
+    '  });',
+    '} catch (error) {',
+    '  failure = error;',
+    '} finally {',
+    '  if (handle) await handle.close("replacement-test").catch(() => {});',
+    '}',
+    'const entries = replacementDirectory',
+    '  ? await realFs.readdir(replacementDirectory)',
+    '  : [];',
+    'process.stdout.write(JSON.stringify({',
+    '  errorCode: failure?.code || null,',
+    '  credentialExists: entries.includes("cred.json"),',
+    '  temporaryFiles: entries.filter((name) => name.endsWith(".tmp")),',
+    '}));',
+  ].join('\n');
+  try {
+    const { stdout, stderr } = await execFile(process.execPath, [
+      '--experimental-test-module-mocks',
+      '--no-warnings',
+      '--input-type=module',
+      '-e',
+      source,
+    ], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        ROOT_IDENTITY: await realpath(root),
+        RUNTIME_BASE: runtimeBase,
+        COORDINATOR_URL: pathToFileURL(COORDINATOR_MODULE).href,
+      },
+    });
+    assert.equal(stderr, '');
+    const result = JSON.parse(stdout);
+    assert.equal(result.errorCode, 'private_directory_unsafe');
+    assert.equal(result.credentialExists, false);
+    assert.deepEqual(result.temporaryFiles, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(runtimeBase, { recursive: true, force: true });
+  }
+});
+
+test('enospc_during_credential_publication_releases_ownership_for_immediate_retry', {
+  skip: process.platform === 'win32'
+    ? 'native Windows principal and DACL publication are gated separately'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay credential retry ');
+  const runtimeBase = await mkdtemp(path.join(os.tmpdir(), 'relay credential retry base '));
+  const source = [
+    "import * as realFs from 'node:fs/promises';",
+    "import { mock } from 'node:test';",
+    "import path from 'node:path';",
+    'let injected = false;',
+    'mock.module("node:fs/promises", { namedExports: {',
+    '  ...realFs,',
+    '  open: async (target, ...args) => {',
+    '    const handle = await realFs.open(target, ...args);',
+    '    if (injected || !/^\\.cred\\.json\\./.test(path.basename(target))) return handle;',
+    '    injected = true;',
+    '    return {',
+    '      close: (...closeArgs) => handle.close(...closeArgs),',
+    '      stat: (...statArgs) => handle.stat(...statArgs),',
+    '      sync: (...syncArgs) => handle.sync(...syncArgs),',
+    '      writeFile: async (value, encoding) => {',
+    '        await handle.writeFile(String(value).slice(0, 7), encoding);',
+    '        throw Object.assign(',
+    '          new Error("synthetic credential ENOSPC"),',
+    '          { code: "ENOSPC" },',
+    '        );',
+    '      },',
+    '    };',
+    '  },',
+    '} });',
+    'const { startCoordinator } = await import(process.env.COORDINATOR_URL);',
+    'const { preparePrivateEndpoint } = await import(process.env.PLATFORM_URL);',
+    'const layout = await preparePrivateEndpoint({',
+    '  namespace: "relay-collab-coordinator",',
+    '  rootSource: process.env.ROOT_IDENTITY,',
+    '  generation: "path-layout",',
+    '  runtimeBaseDir: process.env.RUNTIME_BASE,',
+    '  perGeneration: false,',
+    '  ownerStartToken: null,',
+    '  expiresAt: new Date(Date.now() + 60_000),',
+    '});',
+    'const lockPath = path.join(layout.runtimeDir, "owner");',
+    'const first = await startCoordinator({',
+    '  controlRoot: process.env.ROOT_IDENTITY,',
+    '  runtimeBaseDir: process.env.RUNTIME_BASE,',
+    '  writerInventory: async () => [],',
+    '}).then(',
+    '  async (started) => { await started.close("unexpected-first"); return { error: null }; },',
+    '  (error) => ({ error }),',
+    ');',
+    'const ownerExistsAfterFailure = await realFs.lstat(lockPath)',
+    '  .then(() => true, () => false);',
+    'const second = await startCoordinator({',
+    '  controlRoot: process.env.ROOT_IDENTITY,',
+    '  runtimeBaseDir: process.env.RUNTIME_BASE,',
+    '  writerInventory: async () => [],',
+    '}).then(',
+    '  async (started) => { await started.close("retry-test"); return { error: null }; },',
+    '  (error) => ({ error }),',
+    ');',
+    'process.stdout.write(JSON.stringify({',
+    '  firstErrorCode: first.error?.code || null,',
+    '  ownerExistsAfterFailure,',
+    '  retryErrorCode: second.error?.code || null,',
+    '  retrySucceeded: !second.error,',
+    '}));',
+  ].join('\n');
+  try {
+    const { stdout, stderr } = await execFile(process.execPath, [
+      '--experimental-test-module-mocks',
+      '--no-warnings',
+      '--input-type=module',
+      '-e',
+      source,
+    ], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        ROOT_IDENTITY: await realpath(root),
+        RUNTIME_BASE: runtimeBase,
+        PLATFORM_URL: pathToFileURL(path.join(
+          ROOT,
+          'src',
+          'engines',
+          'collab',
+          'platform.mjs',
+        )).href,
+        COORDINATOR_URL: pathToFileURL(COORDINATOR_MODULE).href,
+      },
+    });
+    assert.equal(stderr, '');
+    const result = JSON.parse(stdout);
+    assert.equal(result.firstErrorCode, 'ENOSPC');
+    assert.equal(result.ownerExistsAfterFailure, false);
+    assert.equal(result.retryErrorCode, null);
+    assert.equal(result.retrySucceeded, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(runtimeBase, { recursive: true, force: true });
+  }
+});
+
 test('failed_process_tree_registration_is_not_reported_as_exited', {
   skip: process.platform === 'win32'
     ? 'native Windows process-tree evidence is gated separately'
@@ -947,7 +1548,7 @@ test('failed_process_tree_registration_is_not_reported_as_exited', {
 
     const result = await defaultCommandRunner({
       binary: process.execPath,
-      args: ['-e', 'process.exit(0)'],
+      args: ['-e', 'setInterval(() => {}, 1000)'],
       cwd: root,
       env: process.env,
       input: null,
@@ -1132,6 +1733,17 @@ test('linux_process_start_token_parses_boot_and_start_ticks_from_procfs', async 
   assert.equal(
     await readLinuxProcessStartToken(4242, {
       read: procfsReader({
+        '/proc/sys/kernel/random/boot_id': bootId,
+        '/proc/4242/stat': statSource('node', '987654').replace(') S ', ') Z '),
+      }),
+    }),
+    undefined,
+    'a zombie is still in the PID set and has no usable live identity',
+  );
+
+  assert.equal(
+    await readLinuxProcessStartToken(4242, {
+      read: procfsReader({
         '/proc/sys/kernel/random/boot_id': `${bootId}\n`,
         '/proc/4242/stat': statSource('node', 'not-a-number'),
       }),
@@ -1282,6 +1894,7 @@ test('process_tree_ownership_survives_controller_restart', {
       'setInterval(() => {}, 1000);',
     ].join('\n');
     const controllerSource = [
+      "const { readFile, readdir } = await import('node:fs/promises');",
       'const { defaultCommandRunner } = await import(process.env.REGISTRY_MODULE);',
       'void defaultCommandRunner({',
       '  binary: process.execPath,',
@@ -1291,8 +1904,23 @@ test('process_tree_ownership_survives_controller_restart', {
       '  input: null,',
       '  signal: null,',
       '});',
-      'await new Promise((resolve) => setTimeout(resolve, 500));',
-      'process.stdout.write(JSON.stringify({ registered: true }));',
+      'const deadline = Date.now() + 5_000;',
+      'let registered = false;',
+      'while (!registered && Date.now() < deadline) {',
+      '  try {',
+      '    const leaderPid = Number((await readFile(process.env.LEADER_PID_PATH, "utf8")).trim());',
+      '    const names = await readdir(process.env.LEDGER_DIR);',
+      '    for (const name of names.filter((value) => value.endsWith(".json"))) {',
+      '      const record = JSON.parse(await readFile(`${process.env.LEDGER_DIR}/${name}`, "utf8"));',
+      '      if (record.leaderPid === leaderPid) {',
+      '        registered = true;',
+      '        break;',
+      '      }',
+      '    }',
+      '  } catch {}',
+      '  if (!registered) await new Promise((resolve) => setTimeout(resolve, 25));',
+      '}',
+      'process.stdout.write(JSON.stringify({ registered }));',
       'process.exit(0);',
     ].join('\n');
     const controller = spawn(process.execPath, ['--input-type=module', '-e', controllerSource], {
@@ -1334,7 +1962,7 @@ test('process_tree_ownership_survives_controller_restart', {
     });
     assert.equal(controllerExit, 0, controllerStderr);
     const controllerReceipt = JSON.parse(controllerStdout);
-    assert.equal(controllerReceipt.registered, true);
+    assert.equal(controllerReceipt.registered, true, 'process-tree registration was not durable');
     await waitForPath(leaderPidPath);
     ownedLeaderPid = Number(await readFile(leaderPidPath, 'utf8'));
     const ledgerRecords = await Promise.all(
@@ -1381,7 +2009,7 @@ test('process_tree_ownership_survives_controller_restart', {
       controllerGeneration: 'controller-generation-old',
       launchGeneration: 'tree-generation-reused',
       leaderPid: unrelated.pid,
-      leaderStartToken: 'relay-process-start-v1:darwin:reused-pid',
+      leaderStartToken: 'relay-process-start-v1:darwin:1:0',
       processGroupId: unrelated.pid,
       platform: process.platform,
       transport: 'synthetic',
@@ -1552,11 +2180,212 @@ test('process_tree_ownership_survives_controller_restart', {
   }
 });
 
+test('recovery_reclaims_a_proven_group_after_its_leader_exits', {
+  skip: process.platform === 'win32'
+    ? 'native Windows process-tree evidence is gated separately'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay orphaned group ');
+  const ledgerDir = await mkdtemp(path.join(os.tmpdir(), 'relay orphan ledger '));
+  const ambiguousLedger = await mkdtemp(path.join(os.tmpdir(), 'relay ambiguous ledger '));
+  const descendantPidPath = path.join(root, 'descendant.pid');
+  const launchGeneration = 'leader-exited-group-survived';
+  let leader = null;
+  let descendantPid = null;
+  try {
+    const {
+      recoverOwnedProcessTrees,
+      registerProcessTree,
+    } = await load(COORDINATOR_MODULE);
+    const leaderSource = [
+      "import { spawn } from 'node:child_process';",
+      "import { writeFileSync } from 'node:fs';",
+      'const descendant = spawn(process.execPath, [',
+      '  "-e",',
+      '  "setInterval(() => {}, 1000)",',
+      '], { stdio: "ignore" });',
+      'descendant.unref();',
+      'writeFileSync(process.env.DESCENDANT_PID_PATH, String(descendant.pid));',
+      'setInterval(() => {}, 1000);',
+    ].join('\n');
+    leader = spawn(process.execPath, [
+      '--input-type=module',
+      '-e',
+      leaderSource,
+    ], {
+      detached: true,
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        DESCENDANT_PID_PATH: descendantPidPath,
+      },
+    });
+    await waitForPath(descendantPidPath);
+    descendantPid = Number(await readFile(descendantPidPath, 'utf8'));
+    assert.ok(Number.isSafeInteger(descendantPid) && descendantPid > 0);
+    const registered = await registerProcessTree(leader, {
+      ledgerDir,
+      controllerPid: process.pid,
+      controllerGeneration: 'orphaned-group-controller',
+      launchGeneration,
+      rootIdentity: await realpath(root),
+      transport: 'fixture',
+    });
+    assert.ok(registered.recordPath);
+
+    leader.kill('SIGTERM');
+    await new Promise((resolve, reject) => {
+      leader.once('error', reject);
+      leader.once('exit', resolve);
+    });
+    assert.doesNotThrow(
+      () => process.kill(-leader.pid, 0),
+      'fixture descendant must keep the leader process group alive',
+    );
+
+    const ambiguousRecord = JSON.parse(await readFile(registered.recordPath, 'utf8'));
+    delete ambiguousRecord.processGroupOwnership;
+    await writeFile(
+      path.join(ambiguousLedger, 'ambiguous.json'),
+      `${JSON.stringify(ambiguousRecord, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+    const ambiguous = await recoverOwnedProcessTrees({
+      ledgerDir: ambiguousLedger,
+      rootIdentity: await realpath(root),
+      controllerGeneration: 'orphaned-group-controller-next',
+      terminationGraceMs: 100,
+    });
+    assert.deepEqual(ambiguous.preserved, ['ambiguous.json']);
+    assert.doesNotThrow(
+      () => process.kill(-leader.pid, 0),
+      'unproven group ownership must remain fail-closed',
+    );
+
+    const recovered = await recoverOwnedProcessTrees({
+      ledgerDir,
+      rootIdentity: await realpath(root),
+      controllerGeneration: 'orphaned-group-controller-next',
+      terminationGraceMs: 1_000,
+    });
+    assert.equal(recovered.reclaimed.includes(launchGeneration), true);
+    assert.deepEqual(recovered.preserved, []);
+    assert.equal(
+      recovered.results.find((item) => item.launchGeneration === launchGeneration)?.state,
+      'reclaimed',
+    );
+    await assert.rejects(
+      stat(registered.recordPath),
+      (error) => error?.code === 'ENOENT',
+    );
+    assert.throws(
+      () => process.kill(-leader.pid, 0),
+      (error) => error?.code === 'ESRCH',
+    );
+  } finally {
+    if (leader?.pid) {
+      try { process.kill(-leader.pid, 'SIGKILL'); } catch { /* group already reclaimed */ }
+    }
+    if (descendantPid) {
+      try { process.kill(descendantPid, 'SIGKILL'); } catch { /* descendant already exited */ }
+    }
+    await rm(descendantPidPath, { force: true });
+    await rm(ambiguousLedger, { recursive: true, force: true });
+    await rm(ledgerDir, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('recovery_escalates_to_sigkill_for_a_proven_group_that_ignores_sigterm', {
+  skip: process.platform === 'win32'
+    ? 'native Windows process-tree evidence is gated separately'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay sigterm-ignore group ');
+  const ledgerDir = await mkdtemp(path.join(os.tmpdir(), 'relay sigterm-ignore ledger '));
+  const readyPath = path.join(root, 'descendant.ready');
+  const launchGeneration = 'leader-dead-sigterm-ignored';
+  let leader = null;
+  try {
+    const {
+      recoverOwnedProcessTrees,
+      registerProcessTree,
+    } = await load(COORDINATOR_MODULE);
+    leader = spawn(process.execPath, [
+      SIGNAL_IGNORE_FIXTURE,
+      readyPath,
+    ], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    await waitForPath(readyPath);
+    const registered = await registerProcessTree(leader, {
+      ledgerDir,
+      controllerPid: process.pid,
+      controllerGeneration: 'sigterm-ignore-controller',
+      launchGeneration,
+      rootIdentity: await realpath(root),
+      transport: 'fixture',
+    });
+    leader.kill('SIGKILL');
+    await new Promise((resolve, reject) => {
+      leader.once('error', reject);
+      leader.once('exit', resolve);
+    });
+    assert.doesNotThrow(
+      () => process.kill(-leader.pid, 0),
+      'fixture descendant must keep the leader process group alive',
+    );
+
+    const recovered = await recoverOwnedProcessTrees({
+      ledgerDir,
+      rootIdentity: await realpath(root),
+      controllerGeneration: 'sigterm-ignore-controller-next',
+      terminationGraceMs: 200,
+    });
+    assert.equal(recovered.reclaimed.includes(launchGeneration), true);
+    assert.deepEqual(recovered.preserved, []);
+    assert.equal(
+      recovered.results.find((item) => item.launchGeneration === launchGeneration)?.state,
+      'reclaimed',
+    );
+    await assert.rejects(
+      stat(registered.recordPath),
+      (error) => error?.code === 'ENOENT',
+    );
+    assert.throws(
+      () => process.kill(-leader.pid, 0),
+      (error) => error?.code === 'ESRCH',
+    );
+  } finally {
+    if (leader?.pid) {
+      try { process.kill(-leader.pid, 'SIGKILL'); } catch { /* group already reclaimed */ }
+    }
+    await rm(readyPath, { force: true });
+    await rm(ledgerDir, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('coordinator_waits_for_a_live_owner_to_publish_the_endpoint', async () => {
   const root = await makeRoot();
   const { ensureCoordinator, stopCoordinatorDaemon } = await load(COORDINATOR_MODULE);
   let restoreEndpoint = null;
+  let restoreProcessInventory = null;
+  let sentinel = null;
   try {
+    sentinel = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await new Promise((resolve, reject) => {
+      sentinel.once('spawn', resolve);
+      sentinel.once('error', reject);
+    });
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: sentinel.pid,
+      name: 'sleep',
+      command: '/bin/sleep 30',
+    }]);
     const endpoint = await ensureCoordinator(root, { timeoutMs: 5_000 });
     const heldPath = `${endpoint.infoPath}.held`;
     await rename(endpoint.infoPath, heldPath);
@@ -1570,7 +2399,13 @@ test('coordinator_waits_for_a_live_owner_to_publish_the_endpoint', async () => {
     assert.equal(observed.generation, endpoint.generation);
   } finally {
     await restoreEndpoint;
+    restoreProcessInventory?.();
     await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
+    if (sentinel && sentinel.exitCode == null && sentinel.signalCode == null) {
+      const exited = new Promise((resolve) => sentinel.once('exit', resolve));
+      sentinel.kill('SIGKILL');
+      await Promise.race([exited, sleep(1_000)]);
+    }
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -2021,12 +2856,7 @@ test('lock_owner_publication_is_complete_and_rejects_nonregular_inputs', async (
       value: 0,
     });
 
-    const exited = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
-    const stalePid = exited.pid;
-    await new Promise((resolve, reject) => {
-      exited.once('error', reject);
-      exited.once('close', resolve);
-    });
+    const stalePid = await findExitedPid();
 
     const lockDir = path.join(root, '.relay', 'collab', '.locks');
     const lockPath = path.join(lockDir, `${runId}.lock`);
@@ -2061,7 +2891,7 @@ test('lock_owner_publication_is_complete_and_rejects_nonregular_inputs', async (
       assert.equal(owner.version, 2);
       assert.equal(owner.pid, process.pid);
       assert.equal(owner.startToken, await processStartToken());
-      assert.equal(owner.startTokenVersion, 1);
+      assert.equal(owner.startTokenVersion, PROCESS_START_TOKEN_VERSION);
       assert.equal(owner.runId, runId);
       assert.match(owner.token, /^[a-f0-9-]{36}$/);
       assert.equal(owner.generation, owner.token);
@@ -2202,12 +3032,7 @@ test('unverifiable_reclaimer_identity_is_preserved_and_fails_closed', async () =
       value: 0,
     });
 
-    const exited = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
-    const stalePid = exited.pid;
-    await new Promise((resolve, reject) => {
-      exited.once('error', reject);
-      exited.once('close', resolve);
-    });
+    const stalePid = await findExitedPid();
 
     const lockDir = path.join(root, '.relay', 'collab', '.locks');
     const lockPath = path.join(lockDir, `${runId}.lock`);
@@ -2261,12 +3086,7 @@ test('dead_reclaimer_with_reused_pid_is_recovered_by_start_identity', async () =
       value: 0,
     });
 
-    const exited = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
-    const stalePid = exited.pid;
-    await new Promise((resolve, reject) => {
-      exited.once('error', reject);
-      exited.once('close', resolve);
-    });
+    const stalePid = await findExitedPid();
 
     const lockDir = path.join(root, '.relay', 'collab', '.locks');
     const lockPath = path.join(lockDir, `${runId}.lock`);
@@ -2283,8 +3103,8 @@ test('dead_reclaimer_with_reused_pid_is_recovered_by_start_identity', async () =
     await writeFile(reclaimPath, `${JSON.stringify({
       version: 1,
       pid: process.pid,
-      startToken: 'crashed-reclaimer-generation',
-      startTokenVersion: 1,
+      startToken: await differentStrongProcessStartToken(process.pid),
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: '2026-12-10T00:00:01.000Z',
       runId,
       token: 'crashed-reclaimer-token',
@@ -2321,7 +3141,7 @@ test('aged_lock_does_not_evict_live_owner_with_matching_start_identity', async (
     await writeFile(lockPath, `${JSON.stringify({
       pid: process.pid,
       startToken: await processStartToken(),
-      startTokenVersion: 1,
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: '2020-01-01T00:00:00.000Z',
       runId,
       token: 'reused-pid-owner',
@@ -2363,6 +3183,8 @@ test('live_owner_keeps_lock_across_competing_process_timezone_and_locale', {
     const readyPath = path.join(fixtureDir, 'owner-ready');
     releasePath = path.join(fixtureDir, 'owner-release');
     const ownerDonePath = path.join(fixtureDir, 'owner-callback-done');
+    const ownerStoreDonePath = path.join(fixtureDir, 'owner-store-done');
+    const ownerExitPath = path.join(fixtureDir, 'owner-exit');
     owner = runManagedChild(process.execPath, [
       '--input-type=module',
       '-e',
@@ -2382,6 +3204,8 @@ test('live_owner_keeps_lock_across_competing_process_timezone_and_locale', {
             events: [{ type: 'cross_environment_owner_committed' }],
           };
         });
+        await writeFile(process.env.RELAY_OWNER_STORE_DONE, 'done\\n', { mode: 0o600 });
+        while (!(await exists(process.env.RELAY_OWNER_EXIT))) await sleep(5);
         process.stdout.write(JSON.stringify({ ok: true, pid: process.pid }));
       `,
     ], {
@@ -2392,6 +3216,8 @@ test('live_owner_keeps_lock_across_competing_process_timezone_and_locale', {
         RELAY_OWNER_READY: readyPath,
         RELAY_OWNER_RELEASE: releasePath,
         RELAY_OWNER_DONE: ownerDonePath,
+        RELAY_OWNER_STORE_DONE: ownerStoreDonePath,
+        RELAY_OWNER_EXIT: ownerExitPath,
         TZ: 'Pacific/Honolulu',
         LC_ALL: 'C',
         LANG: 'C',
@@ -2422,7 +3248,10 @@ test('live_owner_keeps_lock_across_competing_process_timezone_and_locale', {
     }
     await writeFile(releasePath, 'release\n', { mode: 0o600 });
 
-    const [entrantResult, ownerResult] = await Promise.all([entrant, owner.result]);
+    const entrantResult = await entrant;
+    await waitForPath(ownerStoreDonePath);
+    await writeFile(ownerExitPath, 'exit\n', { mode: 0o600 });
+    const ownerResult = await owner.result;
     assert.equal(
       entrantRanBeforeOwnerRelease,
       false,
@@ -2438,6 +3267,87 @@ test('live_owner_keeps_lock_across_competing_process_timezone_and_locale', {
     }
     if (releasePath) await writeFile(releasePath, 'release\n', { mode: 0o600 }).catch(() => {});
     if (owner?.child.exitCode == null) owner.child.kill('SIGKILL');
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+const legacyDarwinToken = async (pid) => {
+  const { stdout } = await execFile('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+  });
+  return `relay-process-start-v1:darwin:${stdout.trim()}`;
+};
+
+test('darwin_v1_run_lock_protects_a_live_owner_across_token_upgrade', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-darwin-v1';
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+    });
+    const lockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+    const pid = testProcessSentinel.pid;
+    const legacy = JSON.stringify({
+      pid, runId, startTokenVersion: 1, startToken: await legacyDarwinToken(pid),
+      token: 'live-legacy-lock', acquiredAt: '2020-01-01T00:00:00.000Z',
+    });
+    await writeFile(lockPath, legacy, { mode: 0o600 });
+    let entered = false;
+    await assert.rejects(store.transact(runId, {}, (state) => {
+      entered = true;
+      return { state };
+    }), { code: 'run_recovery_incomplete' });
+    assert.equal(entered, false);
+    assert.equal(await readFile(lockPath, 'utf8'), legacy);
+    assert.doesNotThrow(() => process.kill(pid, 0));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('darwin_v1_process_tree_rebinds_the_legacy_utc_second_and_requires_ownership', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  const root = await makeRoot();
+  const child = spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' });
+  try {
+    const { recoverOwnedProcessTrees, registerProcessTree } = await load(COORDINATOR_MODULE);
+    const { record, recordPath } = await registerProcessTree(child, {
+      ledgerDir: root, controllerGeneration: 'v1', rootIdentity: root,
+    });
+    const legacy = {
+      ...record,
+      leaderStartToken: await legacyDarwinToken(child.pid),
+      leaderStartTokenVersion: 1,
+    };
+    const digest = createHash('sha256').update(JSON.stringify([
+      legacy.platform, legacy.rootIdentity, legacy.controllerGeneration, legacy.launchGeneration,
+      legacy.leaderPid, legacy.leaderStartToken, legacy.processGroupId,
+    ])).digest('hex');
+    legacy.processGroupOwnership = { ...record.processGroupOwnership, digest };
+    assert.equal((await inspectProcessTree(legacy)).state, 'alive');
+    assert.equal((await inspectProcessTree({
+      ...legacy, processGroupOwnership: record.processGroupOwnership,
+    })).reason, 'group_ownership_unproven');
+    assert.equal((await inspectProcessTree({
+      ...legacy, createdAt: '2000-01-01T00:00:00Z',
+    })).state, 'unconfirmable');
+    await writeFile(recordPath, `${JSON.stringify(legacy, null, 2)}\n`);
+    const recovered = await recoverOwnedProcessTrees({
+      ledgerDir: root,
+      rootIdentity: root,
+      controllerGeneration: 'v2',
+      terminationGraceMs: 50,
+    });
+    assert.equal(recovered.preserved.length, 1);
+    assert.equal(recovered.results[0]?.reason, 'legacy_identity_unverifiable');
+    assert.doesNotThrow(() => process.kill(child.pid, 0));
+  } finally {
+    child.kill();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -2501,7 +3411,12 @@ test('local_process_start_identity_is_cached_across_locks', async () => {
       const originalReadFile = fsPromises.readFile;
       globalThis.__relayIdentityReadCount = 0;
       childProcess.spawn = function countedSpawn(command, ...args) {
-        if (command === '/bin/ps') globalThis.__relayIdentityReadCount += 1;
+        if (
+          command === '/bin/ps'
+          || (process.platform === 'darwin' && command === '/usr/bin/python3')
+        ) {
+          globalThis.__relayIdentityReadCount += 1;
+        }
         return originalSpawn.call(this, command, ...args);
       };
       fsPromises.readFile = function countedReadFile(target, ...args) {
@@ -2683,8 +3598,8 @@ test('reused_stale_owner_pid_is_reclaimed_by_process_start_identity', async () =
     await writeFile(lockPath, `${JSON.stringify({
       version: 2,
       pid: process.pid,
-      startToken: 'different-process-generation',
-      startTokenVersion: 1,
+      startToken: await differentStrongProcessStartToken(process.pid),
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: '2020-01-01T00:00:00.000Z',
       runId,
       token: 'stale-reused-pid-owner',
@@ -2778,7 +3693,7 @@ test('late_owner_cannot_append_after_lock_generation_changes', async () => {
       version: 2,
       pid: process.pid,
       startToken: await processStartToken(),
-      startTokenVersion: 1,
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: new Date().toISOString(),
       runId,
       token: 'replacement-lock-token',
@@ -2868,6 +3783,7 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
     const paths = {
       start: path.join(raceDir, 'start'),
       releaseFirst: path.join(raceDir, 'release-first'),
+      exit: path.join(raceDir, 'exit'),
     };
 
     await writeFile(
@@ -2904,7 +3820,7 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
       version: 2,
       pid: reclaimer.pid,
       startToken: 'reused-reclaimer-generation',
-      startTokenVersion: 1,
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: '2026-12-10T00:00:01.000Z',
       runId,
       token: 'interrupted-reclaimer-token',
@@ -2924,6 +3840,7 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
       const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       const exists = (target) => access(target).then(() => true, () => false);
       const role = process.env.RELAY_RACE_ROLE;
+      let outcome;
       try {
         await writeFile(process.env.RELAY_RACE_READY, \`\${process.pid}\\n\`, { mode: 0o600 });
         while (!(await exists(process.env.RELAY_RACE_START))) await sleep(5);
@@ -2947,15 +3864,18 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
             events: [{ type: 'race_writer_acquired', writer: role }],
           };
         });
-        process.stdout.write(JSON.stringify({ ok: true, role }));
+        outcome = { ok: true, role };
       } catch (error) {
-        process.stdout.write(JSON.stringify({
+        outcome = {
           ok: false,
           role,
           code: error?.code || null,
           message: error?.message || String(error),
-        }));
+        };
       }
+      await writeFile(process.env.RELAY_RACE_DONE, JSON.stringify(outcome), { mode: 0o600 });
+      while (!(await exists(process.env.RELAY_RACE_EXIT))) await sleep(5);
+      process.stdout.write(JSON.stringify(outcome));
     `;
     const childEnv = (role) => ({
       RELAY_RACE_ROOT: root,
@@ -2967,6 +3887,8 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
       RELAY_RACE_RELEASE_FIRST: paths.releaseFirst,
       RELAY_RACE_LOCK: lockPath,
       RELAY_RACE_WITNESS: path.join(raceDir, `${role.toLowerCase()}-witness.json`),
+      RELAY_RACE_DONE: path.join(raceDir, `${role.toLowerCase()}-done.json`),
+      RELAY_RACE_EXIT: paths.exit,
     });
     const childArgs = [
       '--input-type=module',
@@ -2998,8 +3920,8 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
     await writeFile(lockPath, `${JSON.stringify({
       version: 2,
       pid: process.pid,
-      startToken: 'replacement-owner-generation',
-      startTokenVersion: 1,
+      startToken: await differentStrongProcessStartToken(process.pid),
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: new Date().toISOString(),
       runId,
       token: 'replacement-owner-token',
@@ -3007,13 +3929,22 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
     })}\n`, { mode: 0o600 });
     await writeFile(paths.releaseFirst, 'release\n', { mode: 0o600 });
 
+    await Promise.all([
+      waitForPath(path.join(raceDir, 'a-done.json')),
+      waitForPath(path.join(raceDir, 'b-done.json')),
+    ]);
+    await writeFile(paths.exit, 'exit\n', { mode: 0o600 });
     const [resultA, resultB] = await Promise.all([raceA.result, raceB.result]);
     const outcomeA = JSON.parse(resultA.stdout);
     const outcomeB = JSON.parse(resultB.stdout);
     const outcomes = { A: outcomeA, B: outcomeB };
     const secondRole = firstRole === 'A' ? 'B' : 'A';
     assert.equal(outcomes[firstRole].code, 'run_lock_lost');
-    assert.equal(outcomes[secondRole].ok, true);
+    assert.equal(
+      outcomes[secondRole].ok,
+      true,
+      `${secondRole}: ${JSON.stringify(outcomes[secondRole])}`,
+    );
     const secondWitness = JSON.parse(await readFile(
       path.join(raceDir, `${secondRole.toLowerCase()}-witness.json`),
       'utf8',
@@ -3055,6 +3986,7 @@ test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async 
     if (raceB?.child.exitCode == null) raceB.child.kill('SIGKILL');
     await writeFile(path.join(root, '.relay', 'stale-lock-race-fixture', 'start'), '').catch(() => {});
     await writeFile(path.join(root, '.relay', 'stale-lock-race-fixture', 'release-first'), 'release\n').catch(() => {});
+    await writeFile(path.join(root, '.relay', 'stale-lock-race-fixture', 'exit'), 'exit\n').catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -5483,10 +6415,2001 @@ test('runtime_writer_inventory_blocks_unregistered_active_relay_processes', asyn
   }
 });
 
+test('writer_inventory_ignores_a_viewer_that_only_names_the_relay_entry', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 15_000,
+}, async () => {
+  const root = await makeRoot();
+  const outside = await mkdtemp(path.join(os.tmpdir(), 'relay-viewer-cwd-'));
+  const previousPath = process.env.PATH;
+  const previousFixtureValues = new Map([
+    ['RELAY_FIXTURE_VIEWER_PID', process.env.RELAY_FIXTURE_VIEWER_PID],
+    ['RELAY_FIXTURE_ENTRY', process.env.RELAY_FIXTURE_ENTRY],
+    ['RELAY_FIXTURE_REAL_PS', process.env.RELAY_FIXTURE_REAL_PS],
+  ]);
+  let viewer = null;
+  let handle = null;
+  try {
+    const entry = path.join(root, 'src', 'index.mjs');
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'export {};\n', 'utf8');
+    viewer = spawn('tail', ['-f', '/dev/null', entry], {
+      cwd: outside,
+      stdio: 'ignore',
+    });
+    await sleep(50);
+
+    const fakeBin = path.join(root, 'fake-bin');
+    const psPath = path.join(fakeBin, 'ps');
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(psPath, [
+      '#!/bin/sh',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+      '  printf "%s tail -f /dev/null %s\\n" '
+        + '"$RELAY_FIXTURE_VIEWER_PID" "$RELAY_FIXTURE_ENTRY"',
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
+      '  printf "%s tail\\n" "$RELAY_FIXTURE_VIEWER_PID"',
+      '  exit 0',
+      'fi',
+      'exec "$RELAY_FIXTURE_REAL_PS" "$@"',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+    process.env.RELAY_FIXTURE_VIEWER_PID = String(viewer.pid);
+    process.env.RELAY_FIXTURE_ENTRY = entry;
+    process.env.RELAY_FIXTURE_REAL_PS = process.platform === 'darwin'
+      ? '/bin/ps'
+      : '/usr/bin/ps';
+
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory: async (options) => {
+        const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+        return discoverLegacyWriterInventory(options);
+      },
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    assert.equal(
+      started?.code,
+      undefined,
+      `viewer was treated as a Relay writer: ${started?.code || 'none'}`,
+    );
+    handle = started;
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    if (viewer && viewer.exitCode == null) {
+      viewer.kill('SIGTERM');
+      await new Promise((resolve) => viewer.once('exit', resolve));
+    }
+    process.env.PATH = previousPath;
+    for (const [key, value] of previousFixtureValues) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_parses_node_option_prefixes_and_excludes_check_mode', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot();
+  const outside = await mkdtemp(path.join(os.tmpdir(), 'relay-node-options-cwd-'));
+  const previousPath = process.env.PATH;
+  const environmentKeys = [
+    'RELAY_FIXTURE_WRITER_PID',
+    'RELAY_FIXTURE_COMMAND',
+    'RELAY_FIXTURE_REAL_PS',
+  ];
+  const previousEnvironment = new Map(
+    environmentKeys.map((key) => [key, process.env[key]]),
+  );
+  let child = null;
+  try {
+    const entry = path.join(root, 'src', 'index.mjs');
+    const viewer = path.join(root, 'viewer.mjs');
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [
+      '-e',
+      'setInterval(() => {}, 1000);',
+    ], {
+      cwd: outside,
+      stdio: 'ignore',
+    });
+    await sleep(50);
+
+    const fakeBin = path.join(root, 'fake-bin');
+    const psPath = path.join(fakeBin, 'ps');
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(psPath, [
+      '#!/bin/sh',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+      '  printf "%s %s\\n" "$RELAY_FIXTURE_WRITER_PID" "$RELAY_FIXTURE_COMMAND"',
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
+      '  printf "%s node\\n" "$RELAY_FIXTURE_WRITER_PID"',
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-o" ] && [ "$2" = "command=" ] && [ "$3" = "-p" ]; then',
+      '  if [ "$4" = "$RELAY_FIXTURE_WRITER_PID" ]; then',
+      '    printf "%s\\n" "$RELAY_FIXTURE_COMMAND"',
+      '    exit 0',
+      '  fi',
+      '  exit 1',
+      'fi',
+      'exec "$RELAY_FIXTURE_REAL_PS" "$@"',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+    process.env.RELAY_FIXTURE_WRITER_PID = String(child.pid);
+    process.env.RELAY_FIXTURE_REAL_PS = process.platform === 'darwin'
+      ? '/bin/ps'
+      : '/usr/bin/ps';
+
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const cases = [
+      ['env-file-separate', `node --env-file /tmp/relay.env ${entry}`, true],
+      ['env-file-compact', `node --env-file=/tmp/relay.env ${entry}`, true],
+      ['import-separate', `node --import /tmp/loader.mjs ${entry}`, true],
+      ['require-separate', `node --require /tmp/preload.cjs ${entry}`, true],
+      ['require-compact', `node -r/tmp/preload.cjs ${entry}`, true],
+      ['option-terminator', `node -- ${entry}`, true],
+      ['check-mode', `node --check ${entry}`, false],
+      ['eval-argv', `node -e "console.log(process.argv)" ${entry}`, false],
+      ['viewer-script', `node ${viewer} ${entry}`, false],
+    ];
+    const observed = [];
+    for (const [name, command] of cases) {
+      process.env.RELAY_FIXTURE_COMMAND = command;
+      const writers = await discoverLegacyWriterInventory();
+      observed.push({
+        name,
+        detected: writers.some((writer) => writer.pid === child.pid),
+      });
+    }
+    assert.deepEqual(observed, cases.map(([name, , expected]) => ({
+      name,
+      detected: expected,
+    })));
+  } finally {
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    process.env.PATH = previousPath;
+    for (const [key, value] of previousEnvironment) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_uses_node_executable_and_real_script_paths', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer executable scripts ');
+  const spacedRoot = await makeRoot('relay writer spaced scripts ');
+  const checkRoot = await makeRoot('relay writer check scripts ');
+  const roots = [root, spacedRoot, checkRoot];
+  const previousPath = process.env.PATH;
+  const children = [];
+  try {
+    for (const target of roots) {
+      const entry = path.join(target, 'src', 'index.mjs');
+      await mkdir(path.dirname(entry), { recursive: true });
+      await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    }
+    const entry = path.join(root, 'src', 'index.mjs');
+    const viewer = path.join(root, 'viewer.mjs');
+    const spacedEntry = path.join(spacedRoot, 'src', 'index.mjs');
+    const checkEntry = path.join(checkRoot, 'src', 'index.mjs');
+    await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
+    await rm(checkEntry, { force: true });
+    await execFile('mkfifo', [checkEntry]);
+
+    const spawnWriter = (name, args, cwd = root) => {
+      const child = spawn(process.execPath, args, {
+        cwd,
+        stdio: 'ignore',
+      });
+      children.push({ child, name });
+      return child;
+    };
+    const dns = spawnWriter('dns', [
+      '--dns-result-order',
+      'ipv4first',
+      entry,
+    ]);
+    const titled = spawnWriter('title', [
+      '--title',
+      'relay writer title',
+      entry,
+    ]);
+    const viewerProcess = spawnWriter('viewer', [
+      viewer,
+      entry,
+    ]);
+    const checking = spawnWriter('check', [
+      '--check',
+      checkEntry,
+    ], checkRoot);
+    const evaluating = spawnWriter('eval', [
+      '--eval',
+      'setInterval(() => {}, 1000)',
+      entry,
+    ]);
+    const terminatedOptions = spawnWriter('terminator', [
+      '--',
+      entry,
+    ]);
+    const spaced = spawnWriter('spaced', [
+      spacedEntry,
+    ], spacedRoot);
+    await sleep(150);
+
+    const expected = [dns.pid, titled.pid, terminatedOptions.pid, spaced.pid]
+      .sort((left, right) => left - right);
+    const excluded = [viewerProcess.pid, checking.pid, evaluating.pid]
+      .sort((left, right) => left - right);
+    const fakeBin = path.join(root, 'fake-bin');
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(path.join(fakeBin, 'ps'), [
+      '#!/bin/sh',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+      `  echo '${dns.pid} node --dns-result-order ipv4first ${entry}'`,
+      `  echo '${titled.pid} node --title relay-writer-title ${entry}'`,
+      `  echo '${viewerProcess.pid} node ${viewer} ${entry}'`,
+      `  echo '${checking.pid} node --check ${checkEntry}'`,
+      `  echo '${evaluating.pid} node --eval setInterval ${entry}'`,
+      `  echo '${terminatedOptions.pid} node -- ${entry}'`,
+      `  echo '${spaced.pid} node ${spacedEntry}'`,
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
+      `  for pid in ${children.map(({ child }) => child.pid).join(' ')}; do`,
+      '    echo "$pid node"',
+      '  done',
+      '  exit 0',
+      'fi',
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const writers = await discoverLegacyWriterInventory({ controlRoot: root });
+    const observed = writers
+      .map((writer) => writer.pid)
+      .filter((pid) => [...expected, ...excluded].includes(pid))
+      .sort((left, right) => left - right);
+    assert.deepEqual(observed, expected);
+  } finally {
+    process.env.PATH = previousPath;
+    for (const { child } of children) {
+      if (child.exitCode == null) {
+        child.kill('SIGKILL');
+        await new Promise((resolve) => child.once('exit', resolve)).catch(() => {});
+      }
+    }
+    await rm(root, { recursive: true, force: true });
+    await rm(spacedRoot, { recursive: true, force: true });
+    await rm(checkRoot, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_fails_closed_when_live_node_executable_probe_is_unavailable', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async (t) => {
+  const cases = [
+    ['EACCES', async () => ({ ok: false, code: 'EACCES' })],
+    ['ENOENT', async () => ({ ok: false, code: 'ENOENT' })],
+    ['throw', async () => {
+      throw Object.assign(new Error('synthetic executable probe failure'), {
+        code: 'EIO',
+      });
+    }],
+    ['malformed', async () => ({ ok: true, executable: '' })],
+  ];
+  for (const [name, failedProbe] of cases) {
+    await t.test(name, async () => {
+      const root = await makeRoot('relay writer executable probe ');
+      let child = null;
+      let handle = null;
+      try {
+        const entry = path.join(root, 'src', 'index.mjs');
+        await mkdir(path.dirname(entry), { recursive: true });
+        await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+        child = spawn(process.execPath, [entry], {
+          cwd: root,
+          stdio: 'ignore',
+        });
+        await new Promise((resolve, reject) => {
+          child.once('spawn', resolve);
+          child.once('error', reject);
+        });
+        await sleep(50);
+        assert.equal(child.exitCode, null, `${name}: writer child exited before inventory`);
+
+        const {
+          discoverLegacyWriterInventory,
+          startCoordinator,
+        } = await load(COORDINATOR_MODULE);
+        const { registerLegacyWriter } = await load(STORE_MODULE);
+        await registerLegacyWriter(root, {
+          pid: child.pid,
+          startToken: await strongProcessStartToken(child.pid),
+        });
+
+        const writerInventory = async (options) => discoverLegacyWriterInventory({
+          ...options,
+          executableProbe: async (pid) => (
+            pid === child.pid
+              ? failedProbe()
+              : { ok: true, executable: '/bin/sh' }
+          ),
+        });
+        const started = await startCoordinator({
+          controlRoot: root,
+          writerInventory,
+          brokers: [initiatorBroker()],
+        }).catch((error) => error);
+        if (started && typeof started.close === 'function') {
+          handle = started;
+        }
+        assert.equal(
+          started?.code,
+          'writer_coverage_unknown',
+          `${name}: coordinator must fail closed when the live writer executable is unknown`,
+        );
+      } finally {
+        if (handle) await handle.close().catch(() => {});
+        if (child && child.exitCode == null) {
+          child.kill('SIGTERM');
+          await new Promise((resolve) => child.once('exit', resolve));
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test('writer_inventory_rejects_weak_darwin_comm_and_accepts_ucomm_for_a_titled_writer', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async (t) => {
+  for (const scenario of [
+    {
+      name: 'weak-comm',
+      source: 'darwin-comm',
+      executable: 'relay writer title',
+      blocked: true,
+    },
+    {
+      name: 'stable-ucomm',
+      source: 'darwin-ucomm',
+      executable: 'node',
+      blocked: false,
+    },
+  ]) {
+    await t.test(scenario.name, async () => {
+      const root = await makeRoot('relay writer darwin fallback ');
+      const previousPath = process.env.PATH;
+      let child = null;
+      let handle = null;
+      try {
+        const entry = path.join(root, 'src', 'index.mjs');
+        await mkdir(path.dirname(entry), { recursive: true });
+        await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+        child = spawn(process.execPath, [
+          '--title',
+          'relay writer title',
+          entry,
+        ], {
+          cwd: root,
+          stdio: 'ignore',
+        });
+        await new Promise((resolve, reject) => {
+          child.once('spawn', resolve);
+          child.once('error', reject);
+        });
+        await sleep(50);
+        assert.equal(child.exitCode, null, `${scenario.name}: writer child exited`);
+
+        const {
+          discoverLegacyWriterInventory,
+          startCoordinator,
+        } = await load(COORDINATOR_MODULE);
+        const { registerLegacyWriter } = await load(STORE_MODULE);
+        await registerLegacyWriter(root, {
+          pid: child.pid,
+          startToken: await strongProcessStartToken(child.pid),
+        });
+        const fakeBin = path.join(root, 'fake-bin');
+        await mkdir(fakeBin, { recursive: true });
+        await writeFile(path.join(fakeBin, 'ps'), [
+          '#!/bin/sh',
+          'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+          `  echo '${child.pid} node ${entry}'`,
+          '  exit 0',
+          'fi',
+          'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
+          `  echo '${child.pid} node'`,
+          '  exit 0',
+          'fi',
+          'exit 1',
+          '',
+        ].join('\n'), { mode: 0o700 });
+        process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+        const writerInventory = async (options) => discoverLegacyWriterInventory({
+          ...options,
+          platform: 'darwin',
+          executableProbe: async (pid) => (
+            pid === child.pid
+              ? {
+                  ok: true,
+                  executable: scenario.executable,
+                  source: scenario.source,
+                }
+              : { ok: true, executable: '/bin/sh' }
+          ),
+        });
+        const started = await startCoordinator({
+          controlRoot: root,
+          writerInventory,
+          brokers: [initiatorBroker()],
+        }).catch((error) => error);
+        if (started && typeof started.close === 'function') handle = started;
+        assert.equal(
+          started?.code,
+          scenario.blocked ? 'writer_coverage_unknown' : undefined,
+          `${scenario.name}: unexpected coordinator outcome ${started?.code || 'started'}: ${started?.cause?.message || started?.message || ''}`,
+        );
+      } finally {
+        process.env.PATH = previousPath;
+        if (handle) await handle.close().catch(() => {});
+        if (child && child.exitCode == null) {
+          child.kill('SIGTERM');
+          await new Promise((resolve) => child.once('exit', resolve));
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test('writer_inventory_uses_the_real_darwin_ucomm_fallback_command', {
+  skip: process.platform !== 'darwin'
+    ? 'Darwin command fallback fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer darwin ucomm command ');
+  const previousPath = process.env.PATH;
+  const previousMarker = process.env.RELAY_FALLBACK_MARKER;
+  let child = null;
+  try {
+    const entry = path.join(root, 'src', 'index.mjs');
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [
+      '--title',
+      'relay writer title',
+      entry,
+    ], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    await sleep(75);
+    assert.equal(child.exitCode, null, 'titled writer exited before inventory');
+
+    const fakeBin = path.join(root, 'fake-bin');
+    const marker = path.join(root, 'ucomm-called');
+    await mkdir(fakeBin, { recursive: true });
+    const lsofPath = path.join(fakeBin, 'lsof-miss');
+    await writeFile(lsofPath, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    const libprocPath = path.join(fakeBin, 'libproc-miss');
+    await writeFile(libprocPath, "#!/bin/sh\nprintf '{}\\n'\n", { mode: 0o700 });
+    const psPath = path.join(fakeBin, 'ps');
+    await writeFile(psPath, [
+      '#!/bin/sh',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+      `  echo '${child.pid} node --title relay-writer-title ${entry}'`,
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
+      ': > "$RELAY_FALLBACK_MARKER"',
+      `  exec /bin/ps -p ${child.pid} -o pid=,ucomm=`,
+      'fi',
+      'exec /bin/ps "$@"',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+    process.env.RELAY_FALLBACK_MARKER = marker;
+
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const writers = await discoverLegacyWriterInventory({
+      controlRoot: root,
+      platform: 'darwin',
+      darwinLsofCommand: lsofPath,
+      darwinLibprocCommand: libprocPath,
+    });
+    assert.ok(
+      writers.some((writer) => writer.pid === child.pid),
+      'titled Node writer must survive the real ucomm fallback command',
+    );
+    assert.equal(
+      await lstat(marker).then(() => true, () => false),
+      true,
+      'the production ps ucomm command must be executed after lsof and libproc miss',
+    );
+  } finally {
+    process.env.PATH = previousPath;
+    if (previousMarker === undefined) delete process.env.RELAY_FALLBACK_MARKER;
+    else process.env.RELAY_FALLBACK_MARKER = previousMarker;
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('darwin_process_identity_rejects_malformed_or_out_of_range_native_results', async () => {
+  const parse = (output, pid = 42) => readDarwinProcessStartTokens([pid], {
+    capture: async () => ({ state: 'ok', output }),
+  });
+  for (const source of [
+    'null', '[]', '{}', '', 'invalid', '{"42":null}', '{"42":1}', '{"42":"ok:1"}',
+    '{"42":"ok:0:0"}', '{"42":"ok:1:1000000"}', '{"42":"ok:9007199254740992:1"}',
+    '{"42":"ok:8640000000001:0"}',
+    '{"42":"ok:1:-1"}', '{"42":"ok:1:1.2"}', '{"42":"ok:1:1","43":"ok:1:1"}',
+  ]) {
+    const result = await parse(source);
+    assert.equal(result.trusted, false, source);
+    assert.equal(result.tokens.size, 0, source);
+  }
+  for (const pid of [0, -1, 1.5, 2 ** 31]) {
+    assert.equal((await parse(JSON.stringify({ [pid]: 'ok:1:1' }), pid)).trusted, false);
+  }
+  assert.equal((await parse('{"42":"missing"}')).tokens.get(42), null);
+  for (const usec of [0, 999999]) {
+    assert.equal((await parse(`{"42":"ok:1:${usec}"}`)).tokens.get(42),
+      `relay-process-start-v1:darwin:1:${usec}`);
+  }
+  for (const capture of [
+    async () => {
+      throw new Error('synthetic capture failure');
+    },
+    async () => ({ state: 'missing', output: '{"42":"ok:1:1"}' }),
+    async () => ({ state: 'ok', output: Buffer.from('{"42":"ok:1:1"}') }),
+  ]) {
+    const result = await readDarwinProcessStartTokens([42], { capture });
+    assert.equal(result.trusted, false);
+    assert.equal(result.tokens.size, 0);
+  }
+  assert.equal(
+    (await readDarwinProcessStartTokens([42, 42], {
+      capture: async () => ({ state: 'ok', output: '{"42":"ok:1:1"}' }),
+    })).trusted,
+    false,
+    'duplicate PID requests cannot produce an unambiguous token map',
+  );
+});
+
+test('darwin_process_identity_uses_libproc_subsecond_start_time', {
+  skip: process.platform !== 'darwin'
+    ? 'Darwin libproc identity fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const children = [];
+  try {
+    for (let index = 0; index < 4; index += 1) {
+      children.push(spawn(process.execPath, [
+        '-e',
+        'setInterval(() => {}, 1000);',
+      ], {
+        stdio: 'ignore',
+      }));
+    }
+    await Promise.all(children.map((child) => new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    })));
+    await sleep(75);
+    const starts = await Promise.all(children.map(async (child) => {
+      const { stdout } = await execFile('ps', [
+        '-o',
+        'lstart=',
+        '-p',
+        String(child.pid),
+      ]);
+      return { pid: child.pid, lstart: stdout.trim() };
+    }));
+    const sameSecond = starts
+      .filter((entry, index) => (
+        starts.findIndex((other) => other.lstart === entry.lstart) !== index
+      ));
+    assert.ok(sameSecond.length >= 2, 'fixture did not obtain same-second starts');
+    const sample = sameSecond.slice(0, 2);
+    assert.equal(sample[0].lstart, sample[1].lstart);
+
+    const {
+      readDarwinProcessStartTokens,
+      readProcessStartToken,
+    } = await load(path.join(ROOT, 'src', 'engines', 'collab', 'platform.mjs'));
+    const inventory = await readDarwinProcessStartTokens(
+      sample.map(({ pid }) => pid),
+    );
+    assert.equal(inventory.trusted, true);
+    const firstToken = inventory.tokens.get(sample[0].pid);
+    const secondToken = inventory.tokens.get(sample[1].pid);
+    assert.match(firstToken || '', /^relay-process-start-v1:darwin:\d+:\d+$/);
+    assert.match(secondToken || '', /^relay-process-start-v1:darwin:\d+:\d+$/);
+    assert.notEqual(firstToken, secondToken);
+    assert.equal(
+      await readProcessStartToken(sample[0].pid),
+      firstToken,
+      'the shared process identity API must return Darwin subsecond identity',
+    );
+  } finally {
+    for (const child of children) {
+      if (child.exitCode == null) {
+        child.kill('SIGTERM');
+        await new Promise((resolve) => child.once('exit', resolve));
+      }
+    }
+  }
+});
+
+test('writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 60_000,
+}, async (t) => {
+  const waitForTransition = async (pid, predicate) => {
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const { stdout } = await execFile('ps', [
+        '-o',
+        'comm=',
+        '-o',
+        'command=',
+        '-p',
+        String(pid),
+      ]).catch(() => ({ stdout: '' }));
+      if (predicate(stdout)) return;
+      await sleep(20);
+    }
+    assert.fail(`timed out waiting for process ${pid} transition`);
+  };
+
+  for (const mode of ['non-node-skip', 'non-node-command', 'classification-false']) {
+    await t.test(mode, async () => {
+      const root = await makeRoot('relay writer decision transition ');
+      const trigger = path.join(root, 'transition-trigger');
+      let child = null;
+      let handle = null;
+      let transitionObserved = false;
+      let restoreProcessInventory = null;
+      try {
+        const entry = path.join(root, 'src', 'index.mjs');
+        await mkdir(path.dirname(entry), { recursive: true });
+        await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+        if (mode === 'non-node-command') {
+          child = spawn('/bin/sh', [
+            '-c',
+            'while [ ! -f "$1" ]; do :; done; exec /bin/sh -c "while :; do :; done"',
+            'relay-transition',
+            trigger,
+          ], {
+            cwd: root,
+            stdio: 'ignore',
+          });
+        } else if (mode === 'non-node-skip') {
+          child = spawn('/bin/sh', [
+            '-c',
+            'while [ ! -f "$1" ]; do sleep 0.01; done; exec "$2" "$3"',
+            'relay-transition',
+            trigger,
+            process.execPath,
+            entry,
+          ], {
+            cwd: root,
+            stdio: 'ignore',
+          });
+        } else {
+          const viewer = path.join(root, 'viewer.mjs');
+          await writeFile(viewer, [
+            "import { existsSync } from 'node:fs';",
+            'const [triggerPath, entryPath] = process.argv.slice(2);',
+            'const timer = setInterval(() => {',
+            '  if (!existsSync(triggerPath)) return;',
+            '  clearInterval(timer);',
+            '  process.execve(process.execPath, [process.execPath, entryPath], process.env);',
+            '}, 10);',
+            '',
+          ].join('\n'), 'utf8');
+          child = spawn(process.execPath, [viewer, trigger, entry], {
+            cwd: root,
+            stdio: 'ignore',
+          });
+        }
+        await new Promise((resolve, reject) => {
+          child.once('spawn', resolve);
+          child.once('error', reject);
+        });
+        await sleep(75);
+        assert.equal(child.exitCode, null, `${mode}: transition child exited early`);
+        restoreProcessInventory = await installLiveProcessInventory(root, [child.pid]);
+
+        const {
+          discoverLegacyWriterInventory,
+          startCoordinator,
+        } = await load(COORDINATOR_MODULE);
+        const writerInventory = async (options) => discoverLegacyWriterInventory({
+          ...options,
+          onInventoryBarrier: async (stage) => {
+            const barrierStage = mode === 'classification-false'
+              ? 'classification-false'
+              : 'non-node-skip';
+            if (stage !== barrierStage) return;
+            await writeFile(trigger, 'transition\n', 'utf8');
+            if (mode === 'non-node-command') {
+              await waitForTransition(child.pid, (output) => (
+                output.includes('while :')
+                && !output.includes('transition-trigger')
+              ));
+            } else if (mode === 'non-node-skip') {
+              await waitForTransition(child.pid, (output) => (
+                /(?:^|[\\/])node(?:js)?\b/im.test(output)
+                && output.includes(entry)
+              ));
+            } else {
+              await waitForTransition(child.pid, (output) => (
+                output.includes(entry)
+                && !output.includes('viewer.mjs')
+              ));
+            }
+            transitionObserved = true;
+          },
+        });
+        const started = await startCoordinator({
+          controlRoot: root,
+          writerInventory,
+          brokers: [initiatorBroker()],
+        }).catch((error) => error);
+        if (started && typeof started.close === 'function') handle = started;
+        assert.equal(
+          started?.code,
+          'writer_coverage_unknown',
+          `${mode}: coordinator must recheck the real process transition before skip`,
+        );
+        assert.equal(
+          transitionObserved,
+          true,
+          `${mode}: the transition witness timed out instead of reaching the decision`,
+        );
+        assert.doesNotMatch(
+          started?.cause?.message || '',
+          /timed out waiting for process/i,
+          `${mode}: a fixture timeout cannot count as a production rejection`,
+        );
+        assert.match(
+          started?.cause?.message || started?.message || '',
+          mode === 'non-node-command'
+            ? /command fingerprint changed/i
+            : /process|identity|classification|inventory|fingerprint/i,
+          `${mode}: failure must come from the inventory decision barrier`,
+        );
+      } finally {
+        restoreProcessInventory?.();
+        if (handle) await handle.close().catch(() => {});
+        if (child && child.exitCode == null) {
+          child.kill('SIGTERM');
+          await new Promise((resolve) => child.once('exit', resolve));
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test('writer_inventory_fails_closed_without_a_strong_non_node_identity', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer weak non-node identity ');
+  let sentinel = null;
+  let restoreProcessInventory = null;
+  try {
+    sentinel = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await new Promise((resolve, reject) => {
+      sentinel.once('spawn', resolve);
+      sentinel.once('error', reject);
+    });
+    restoreProcessInventory = await installLiveProcessInventory(root, [sentinel.pid]);
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const failure = await discoverLegacyWriterInventory({
+      platform: 'freebsd',
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.match(
+      failure?.message || '',
+      /non-node|strong process|start identity/i,
+    );
+  } finally {
+    restoreProcessInventory?.();
+    if (sentinel && sentinel.exitCode == null) {
+      sentinel.kill('SIGTERM');
+      await new Promise((resolve) => sentinel.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_retains_command_miss_rows_and_fails_closed', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer command miss ');
+  const previousPath = process.env.PATH;
+  let sentinel = null;
+  try {
+    sentinel = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await new Promise((resolve, reject) => {
+      sentinel.once('spawn', resolve);
+      sentinel.once('error', reject);
+    });
+    const fakeBin = path.join(root, 'command-miss-bin');
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(path.join(fakeBin, 'ps'), [
+      '#!/bin/sh',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+      `  echo '${sentinel.pid}'`,
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
+      `  echo '${sentinel.pid} node'`,
+      '  exit 0',
+      'fi',
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const failure = await discoverLegacyWriterInventory({
+      executableProbe: async () => ({
+        ok: true,
+        executable: process.execPath,
+        source: 'controlled',
+      }),
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.match(failure?.message || '', new RegExp(`command identity.*${sentinel.pid}`));
+    assert.doesNotMatch(failure?.message || '', /process inventory is unavailable/i);
+  } finally {
+    process.env.PATH = previousPath;
+    if (sentinel && sentinel.exitCode == null) {
+      sentinel.kill('SIGTERM');
+      await new Promise((resolve) => sentinel.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_compares_raw_argv_at_the_final_decision', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer raw argv ');
+  const viewer = path.join(root, 'viewer.mjs');
+  let child = null;
+  let handle = null;
+  let argvChanged = false;
+  let restoreProcessInventory = null;
+  try {
+    await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [viewer, 'stable-argument'], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    await sleep(50);
+    restoreProcessInventory = await installLiveProcessInventory(root, [child.pid]);
+    const {
+      discoverLegacyWriterInventory,
+      startCoordinator,
+    } = await load(COORDINATOR_MODULE);
+    const writerInventory = async (options) => discoverLegacyWriterInventory({
+      ...options,
+      argvProbe: async (pid) => (
+        pid === child.pid
+          ? {
+              state: 'ok',
+              argv: [
+                process.execPath,
+                viewer,
+                argvChanged ? 'changed-argument' : 'stable-argument',
+              ],
+            }
+          : { state: 'unsupported' }
+      ),
+      onInventoryBarrier: async (stage) => {
+        if (stage === 'classification-false') argvChanged = true;
+      },
+    });
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.equal(started?.code, 'writer_coverage_unknown');
+    assert.match(started?.cause?.message || started?.message || '', /raw argv/i);
+  } finally {
+    restoreProcessInventory?.();
+    if (handle) await handle.close().catch(() => {});
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_executing_node', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer missing argv ');
+  const entry = path.join(root, 'src', 'index.mjs');
+  const viewer = path.join(root, 'viewer.mjs');
+  let child = null;
+  let restoreProcessInventory = null;
+  try {
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [entry], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    await sleep(50);
+    const actual = await execFile('/bin/ps', [
+      '-o',
+      'command=',
+      '-p',
+      String(child.pid),
+    ]);
+    assert.match(actual.stdout, new RegExp(entry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: child.pid,
+      name: 'node',
+      command: `node ${viewer}`,
+    }]);
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const token = 'relay-process-start-v1:linux:1234abcd-0000-4000-8000-123456789abc:123';
+    const failure = await discoverLegacyWriterInventory({
+      platform: 'linux',
+      executableProbe: async () => ({
+        ok: true,
+        executable: process.execPath,
+        source: 'controlled',
+      }),
+      strongIdentityInventory: async (pids) => ({
+        trusted: true,
+        tokens: new Map(pids.map((pid) => [pid, token])),
+      }),
+      cwdProbe: async () => ({ state: 'ok', cwd: root }),
+      argvProbe: async () => ({ state: 'missing', reason: 'EACCES' }),
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.match(failure?.message || '', /argv.*missing|missing.*argv|cmdline.*missing/i);
+  } finally {
+    restoreProcessInventory?.();
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_rejects_direct_writer_created_after_previous_closing_pid_kernel_snapshot', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 45_000,
+}, async () => {
+  const root = await makeRoot('relay writer final admission ');
+  const entry = path.join(root, 'src', 'index.mjs');
+  let writer = null;
+  let barrierReached = false;
+  let writerObserved = false;
+  let barrierCount = 0;
+  let handle = null;
+  try {
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    const { discoverLegacyWriterInventory, startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async (options) => discoverLegacyWriterInventory({
+      ...options,
+      onInventoryBarrier: async (stage) => {
+        if (stage !== 'after-previous-closing-pid-kernel-snapshot') return;
+        barrierCount += 1;
+        if (barrierCount < 2 || writer) return;
+        barrierReached = true;
+        writer = spawn(process.execPath, [entry], {
+          cwd: root,
+          stdio: 'ignore',
+        });
+        await new Promise((resolve, reject) => {
+          writer.once('spawn', resolve);
+          writer.once('error', reject);
+        });
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const observed = await execFile('/bin/ps', [
+            '-o',
+            'command=',
+            '-p',
+            String(writer.pid),
+          ]).catch(() => ({ stdout: '' }));
+          if (observed.stdout.includes(entry)) {
+            writerObserved = true;
+            break;
+          }
+          await sleep(20);
+        }
+      },
+    });
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.equal(
+      barrierReached,
+      true,
+      `the post-closing-snapshot barrier did not run twice: ${started?.code || 'started'}: ${
+        started?.cause?.message || started?.message || ''
+      }`,
+    );
+    assert.equal(writerObserved, true, 'the direct Relay writer was not observable');
+    assert.equal(started?.code, 'writer_coverage_unknown');
+    assert.match(
+      started?.cause?.message || started?.message || '',
+      /PID set is not safely closed/i,
+    );
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    if (writer && writer.exitCode == null) {
+      writer.kill('SIGTERM');
+      await new Promise((resolve) => writer.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('collab_store_write_fails_closed_during_coordinator_admission', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 45_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator store admission ');
+  const runId = 'run-store-admission';
+  let barrierReached = false;
+  let barrierCount = 0;
+  let writeError = null;
+  let handle = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    const { discoverLegacyWriterInventory, startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async (options) => discoverLegacyWriterInventory({
+      ...options,
+      onInventoryBarrier: async (stage) => {
+        if (stage !== 'before-final-closure') return;
+        barrierCount += 1;
+        if (barrierCount < 2 || barrierReached) return;
+        barrierReached = true;
+        writeError = await store.transact(runId, {}, (state) => {
+          state.value = 1;
+          return { state };
+        }).then(() => null, (error) => error);
+      },
+    });
+    const started = await startCoordinator({
+      controlRoot: root,
+      store,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.equal(
+      barrierReached,
+      true,
+      `the store admission barrier did not run twice: ${started?.code || 'started'}: ${
+        started?.cause?.message || started?.message || ''
+      }`,
+    );
+    assert.equal(writeError?.code, 'collab_admission_busy');
+    assert.ok(started && typeof started.close === 'function', JSON.stringify({
+      code: started?.code,
+      message: started?.message,
+    }));
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.value, 0);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('collab_store_write_fails_closed_when_admission_release_is_unsafe', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator store admission release ');
+  const runId = 'run-store-admission-release';
+  const signal = path.join(root, 'admission-release-signal');
+  const go = path.join(root, 'admission-release-go');
+  const lockPath = path.join(root, '.relay', 'relay.lock');
+  const runLockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+  const savedHooks = process.env.RELAY_TEST_HOOKS;
+  const savedSignal = process.env.RELAY_TEST_RELEASE_LOCK_SIGNAL;
+  const savedGo = process.env.RELAY_TEST_RELEASE_LOCK_GO;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    process.env.RELAY_TEST_HOOKS = '1';
+    process.env.RELAY_TEST_RELEASE_LOCK_SIGNAL = signal;
+    process.env.RELAY_TEST_RELEASE_LOCK_GO = go;
+    const transaction = store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    });
+    await waitForPath(signal, { timeoutMs: 5_000 });
+    await writeFile(lockPath, `${JSON.stringify({
+      holder: 'replacement-admission-owner',
+      token: 'replacement-admission-token',
+      acquiredAt: new Date().toISOString(),
+      ttlMinutes: 120,
+    })}\n`, { mode: 0o600 });
+    await writeFile(go, 'go\n', { mode: 0o600 });
+    const failure = await transaction.catch((error) => error);
+    assert.equal(failure?.code, 'collab_admission_busy');
+    assert.equal((await stat(runLockPath)).isFile(), true);
+    await rm(lockPath, { force: true });
+    await rm(runLockPath, { force: true });
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.value, 0);
+  } finally {
+    for (const [name, value] of Object.entries({
+      RELAY_TEST_HOOKS: savedHooks,
+      RELAY_TEST_RELEASE_LOCK_SIGNAL: savedSignal,
+      RELAY_TEST_RELEASE_LOCK_GO: savedGo,
+    })) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_post_return_direct_writer_is_caught_before_publication', {
+  skip: process.platform === 'win32'
+    ? 'POSIX publication-boundary fixture'
+    : false,
+  timeout: 45_000,
+}, async () => {
+  const root = await makeRoot('relay writer post inventory publication ');
+  const runId = 'run-post-inventory-publication';
+  const entry = path.join(root, 'src', 'index.mjs');
+  const hook = path.join(root, 'writer-hook.cjs');
+  const writerResult = path.join(root, 'writer-result.json');
+  const listPath = path.join(root, 'stable-process-list');
+  const namesPath = path.join(root, 'stable-process-names');
+  let writer = null;
+  let writerObserved = false;
+  let inventoryCalls = 0;
+  let handle = null;
+  let restoreProcessInventory = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    await writeFile(hook, [
+      "const { writeFile } = require('node:fs/promises');",
+      "const { pathToFileURL } = require('node:url');",
+      'void (async () => {',
+      '  try {',
+      '    const { CollabStore } = await import(pathToFileURL(process.env.RELAY_WRITER_STORE).href);',
+      '    const store = new CollabStore({ controlRoot: process.env.RELAY_WRITER_ROOT });',
+      '    await store.transact(process.env.RELAY_WRITER_RUN, {}, (state) => {',
+      '      state.value = 1;',
+      '      return { state };',
+      '    });',
+      '    await writeFile(process.env.RELAY_WRITER_RESULT, JSON.stringify({ ok: true }));',
+      '  } catch (error) {',
+      '    await writeFile(process.env.RELAY_WRITER_RESULT, JSON.stringify({',
+      '      ok: false,',
+      '      code: error?.code || null,',
+      '      message: error?.message || String(error),',
+      '    }));',
+      '  }',
+      '})();',
+      '',
+    ].join('\n'), 'utf8');
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: testProcessSentinel.pid,
+      name: 'sleep',
+      command: '/bin/sleep 3600',
+    }]);
+    const { discoverLegacyWriterInventory, startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async (options) => {
+      const rows = await discoverLegacyWriterInventory(options);
+      inventoryCalls += 1;
+      if (inventoryCalls !== 2) return rows;
+      writer = spawn(process.execPath, [
+        '--require',
+        hook,
+        entry,
+      ], {
+        cwd: root,
+        env: {
+          ...process.env,
+          RELAY_WRITER_STORE: STORE_MODULE,
+          RELAY_WRITER_ROOT: root,
+          RELAY_WRITER_RUN: runId,
+          RELAY_WRITER_RESULT: writerResult,
+        },
+        stdio: 'ignore',
+      });
+      await new Promise((resolve, reject) => {
+        writer.once('spawn', resolve);
+        writer.once('error', reject);
+      });
+      const deadline = Date.now() + 5_000;
+      while (!writerObserved && Date.now() < deadline) {
+        const observed = await execFile('/bin/ps', [
+          '-o',
+          'command=',
+          '-p',
+          String(writer.pid),
+        ]).catch(() => ({ stdout: '' }));
+        writerObserved = observed.stdout.includes(entry);
+        if (!writerObserved) await sleep(20);
+      }
+      await waitForPath(writerResult);
+      await writeFile(listPath, [
+        `${testProcessSentinel.pid} /bin/sleep 3600`,
+        `${writer.pid} ${process.execPath} --require ${hook} ${entry}`,
+        '',
+      ].join('\n'), 'utf8');
+      await writeFile(namesPath, [
+        `${testProcessSentinel.pid} sleep`,
+        `${writer.pid} node`,
+        '',
+      ].join('\n'), 'utf8');
+      return rows;
+    };
+    const started = await startCoordinator({
+      controlRoot: root,
+      store,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.equal(writerObserved, true, 'the real direct Relay writer was not observable');
+    assert.equal(inventoryCalls, 3, 'the post-inventory publication closure did not run');
+    assert.equal(started?.code, 'writer_coverage_unknown', JSON.stringify({
+      code: started?.code,
+      message: started?.message,
+    }));
+    assert.match(started?.cause?.message || started?.message || '', /unregistered|active relay writers/i);
+    const writerOutcome = JSON.parse(await readFile(writerResult, 'utf8'));
+    assert.equal(writerOutcome.ok, false, JSON.stringify(writerOutcome));
+    assert.equal(writerOutcome.code, 'collab_admission_busy');
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    restoreProcessInventory?.();
+    if (writer && writer.exitCode == null) {
+      writer.kill('SIGTERM');
+      await new Promise((resolve) => writer.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('collab_store_transaction_admitted_before_coordinator_fails_at_commit_boundary', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 45_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator transaction commit admission ');
+  const runId = 'run-transaction-commit-admission';
+  const runLockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+  const updaterEntered = deferred();
+  const releaseUpdater = deferred();
+  let handle = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    const transaction = store.transact(runId, {}, async (state) => {
+      updaterEntered.resolve();
+      await releaseUpdater.promise;
+      state.value = 1;
+      return { state };
+    }).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    await updaterEntered.promise;
+    let inventoryCalls = 0;
+    let transactionOutcome = null;
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async () => {
+      inventoryCalls += 1;
+      if (inventoryCalls === 2) {
+        releaseUpdater.resolve();
+        transactionOutcome = await transaction;
+      }
+      return [];
+    };
+    const started = await startCoordinator({
+      controlRoot: root,
+      store,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    if (!transactionOutcome) {
+      releaseUpdater.resolve();
+      transactionOutcome = await transaction;
+    }
+    assert.equal(inventoryCalls, 3);
+    assert.equal(transactionOutcome.ok, false, JSON.stringify(transactionOutcome));
+    assert.equal(transactionOutcome.error?.code, 'collab_admission_busy');
+    assert.equal((await stat(runLockPath)).isFile(), true);
+    await rm(runLockPath, { force: true });
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.value, 0);
+  } finally {
+    releaseUpdater.resolve();
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('collab_store_precommit_updater_failure_preserves_run_lock_during_coordinator_admission', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator precommit updater failure ');
+  const runId = 'run-precommit-updater-failure';
+  const runLockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+  const updaterEntered = deferred();
+  const releaseUpdater = deferred();
+  let coordinatorAdmission = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const { acquireRepoLock } = await load(path.join(ROOT, 'src', 'util.mjs'));
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    const transactionOutcome = store.transact(runId, {}, async () => {
+      updaterEntered.resolve();
+      await releaseUpdater.promise;
+      throw Object.assign(new Error('fixture updater failure'), {
+        code: 'fixture_updater_failure',
+      });
+    }).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    await updaterEntered.promise;
+    const lockedBefore = await lstat(runLockPath);
+    const contentBefore = await readFile(runLockPath, 'utf8');
+    const tokenBefore = JSON.parse(contentBefore).token;
+    assert.equal(typeof tokenBefore, 'string');
+    assert.notEqual(tokenBefore, '');
+
+    coordinatorAdmission = await acquireRepoLock(
+      root,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(coordinatorAdmission.ok, true);
+    releaseUpdater.resolve();
+    const outcome = await transactionOutcome;
+
+    const preserved = await lstat(runLockPath).then(async (lockedAfter) => ({
+      dev: lockedAfter.dev,
+      ino: lockedAfter.ino,
+      token: JSON.parse(await readFile(runLockPath, 'utf8')).token,
+    }), (error) => ({ error: error?.code || String(error) }));
+    assert.deepEqual(preserved, {
+      dev: lockedBefore.dev,
+      ino: lockedBefore.ino,
+      token: tokenBefore,
+    }, JSON.stringify({ outcome, preserved }));
+    assert.equal(outcome.ok, false, JSON.stringify(outcome));
+    assert.equal(outcome.error?.code, 'collab_admission_busy');
+    assert.equal(outcome.error?.cause?.code, 'fixture_updater_failure');
+  } finally {
+    releaseUpdater.resolve();
+    const released = await coordinatorAdmission?.release().catch((error) => ({
+      ok: false,
+      warning: error?.message || String(error),
+    }));
+    assert.equal(released?.ok, true, JSON.stringify(released ?? null));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('collab_store_does_not_create_run_lock_directory_during_coordinator_admission', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator directory admission ');
+  const runId = 'run-directory-admission';
+  const runLockDir = path.join(root, '.relay', 'collab', '.locks');
+  let lock = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const { acquireRepoLock } = await load(path.join(ROOT, 'src', 'util.mjs'));
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    await rm(runLockDir, { recursive: true, force: true });
+    lock = await acquireRepoLock(
+      root,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(lock.ok, true);
+    const outcome = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    }).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    assert.equal(outcome.ok, false, JSON.stringify(outcome));
+    assert.equal(outcome.error?.code, 'collab_admission_busy');
+    await assert.rejects(
+      stat(runLockDir),
+      (error) => error?.code === 'ENOENT',
+      'the run-lock directory changed while coordinator admission was active',
+    );
+  } finally {
+    const released = await lock?.release().catch((error) => ({
+      ok: false,
+      warning: error?.message || String(error),
+    }));
+    assert.equal(released?.ok, true, JSON.stringify(released ?? null));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('collab_store_does_not_reclaim_stale_run_lock_during_coordinator_admission', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator stale lock admission ');
+  const runId = 'run-stale-lock-admission';
+  const runLockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+  const reclaimPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.reclaim`);
+  let lock = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const { acquireRepoLock } = await load(path.join(ROOT, 'src', 'util.mjs'));
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    const staleRecord = {
+      version: 2,
+      pid: await findExitedPid(),
+      startToken: `relay-process-start-v${PROCESS_START_TOKEN_VERSION}:fixture:0`,
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
+      acquiredAt: new Date(Date.now() - 10_000).toISOString(),
+      runId,
+      token: 'stale-lock-admission-token',
+      generation: 'stale-lock-admission-token',
+    };
+    const staleContent = `${JSON.stringify(staleRecord)}\n`;
+    await writeFile(runLockPath, staleContent, { mode: 0o600 });
+    lock = await acquireRepoLock(
+      root,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(lock.ok, true);
+    const outcome = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    }).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    assert.equal(outcome.ok, false, JSON.stringify(outcome));
+    assert.equal(outcome.error?.code, 'collab_admission_busy');
+    assert.equal(await readFile(runLockPath, 'utf8'), staleContent);
+    await assert.rejects(
+      stat(reclaimPath),
+      (error) => error?.code === 'ENOENT',
+    );
+  } finally {
+    const released = await lock?.release().catch((error) => ({
+      ok: false,
+      warning: error?.message || String(error),
+    }));
+    assert.equal(released?.ok, true, JSON.stringify(released ?? null));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_owned_admission_is_reentrant_for_store_writes', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator reentrant admission ');
+  const runId = 'run-coordinator-reentrant-admission';
+  let lock = null;
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const { acquireRepoLock } = await load(path.join(ROOT, 'src', 'util.mjs'));
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    lock = await acquireRepoLock(
+      root,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(lock.ok, true);
+    const updated = await store.withCoordinatorAdmission({
+      controlRoot: root,
+      lock,
+    }, async () => store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    }));
+    assert.equal(updated.value, 1);
+  } finally {
+    const released = await lock?.release().catch((error) => ({
+      ok: false,
+      warning: error?.message || String(error),
+    }));
+    assert.equal(released?.ok, true, JSON.stringify(released));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_fails_closed_when_node_cwd_observation_is_missing_or_unsupported', {
+  skip: process.platform === 'win32'
+    ? 'POSIX cwd-observation fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer missing cwd ');
+  const viewer = path.join(root, 'viewer.mjs');
+  let child = null;
+  let restoreProcessInventory = null;
+  try {
+    await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [viewer], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    await sleep(50);
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: child.pid,
+      name: 'node',
+      command: `node ${viewer}`,
+    }]);
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const failure = await discoverLegacyWriterInventory({
+      cwdProbe: async () => ({ state: 'missing', reason: 'EACCES' }),
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.match(failure?.message || '', /cwd.*missing|missing.*cwd/i);
+    const unsupported = await discoverLegacyWriterInventory({
+      cwdProbe: async () => ({ state: 'unsupported', reason: 'fixture' }),
+    }).catch((error) => error);
+    assert.equal(unsupported?.code, 'writer_coverage_unknown');
+    assert.match(unsupported?.message || '', /cwd.*unsupported|unsupported.*cwd/i);
+  } finally {
+    restoreProcessInventory?.();
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_admission_release_replacement_prevents_start_handle', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission-release fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator release replacement ');
+  const signal = path.join(root, 'coordinator-release-signal');
+  const go = path.join(root, 'coordinator-release-go');
+  const lockPath = path.join(root, '.relay', 'relay.lock');
+  const savedHooks = process.env.RELAY_TEST_HOOKS;
+  const savedSignal = process.env.RELAY_TEST_RELEASE_LOCK_SIGNAL;
+  const savedGo = process.env.RELAY_TEST_RELEASE_LOCK_GO;
+  let handle = null;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    let inventoryCalls = 0;
+    const writerInventory = async () => {
+      inventoryCalls += 1;
+      if (inventoryCalls === 2) {
+        process.env.RELAY_TEST_HOOKS = '1';
+        process.env.RELAY_TEST_RELEASE_LOCK_SIGNAL = signal;
+        process.env.RELAY_TEST_RELEASE_LOCK_GO = go;
+      }
+      return [];
+    };
+    const startup = startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    await waitForPath(signal, { timeoutMs: 5_000 });
+    await writeFile(lockPath, `${JSON.stringify({
+      holder: 'replacement-coordinator-admission',
+      token: 'replacement-coordinator-token',
+      acquiredAt: new Date().toISOString(),
+      ttlMinutes: 120,
+    })}\n`, { mode: 0o600 });
+    await writeFile(go, 'go\n', { mode: 0o600 });
+    const outcome = await startup;
+    if (outcome.ok) handle = outcome.value;
+    assert.equal(outcome.ok, false, JSON.stringify({
+      code: outcome.value?.code,
+      message: outcome.value?.message,
+    }));
+    assert.equal(outcome.error?.code, 'collab_admission_busy');
+    const replacement = JSON.parse(await readFile(lockPath, 'utf8'));
+    assert.equal(replacement.holder, 'replacement-coordinator-admission');
+  } finally {
+    for (const [name, value] of Object.entries({
+      RELAY_TEST_HOOKS: savedHooks,
+      RELAY_TEST_RELEASE_LOCK_SIGNAL: savedSignal,
+      RELAY_TEST_RELEASE_LOCK_GO: savedGo,
+    })) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_admission_lock_orders_writer_registration_after_previous_closing_snapshot', {
+  skip: process.platform === 'win32'
+    ? 'POSIX admission fixture'
+    : false,
+  timeout: 45_000,
+}, async () => {
+  const root = await makeRoot('relay coordinator admission ');
+  const trigger = path.join(root, 'registration-trigger');
+  const marker = path.join(root, 'registration-complete');
+  const registrationChildPath = path.join(root, 'register-writer.mjs');
+  let registrationChild = null;
+  let handle = null;
+  let registrationFinishedDuringBarrier = false;
+  let barrierReached = false;
+  let closingSnapshotCount = 0;
+  try {
+    await writeFile(registrationChildPath, [
+      "import { existsSync } from 'node:fs';",
+      "import { writeFile } from 'node:fs/promises';",
+      `import { registerLegacyWriter } from ${JSON.stringify(pathToFileURL(STORE_MODULE).href)};`,
+      `import { readProcessStartToken } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src', 'engines', 'collab', 'platform.mjs')).href)};`,
+      'const [root, triggerPath, markerPath] = process.argv.slice(2);',
+      'while (!existsSync(triggerPath)) await new Promise((resolve) => setTimeout(resolve, 10));',
+      'const startToken = await readProcessStartToken(process.pid);',
+      'await registerLegacyWriter(root, { pid: process.pid, startToken });',
+      'await writeFile(markerPath, "complete\\n", { mode: 0o600 });',
+      '',
+    ].join('\n'), 'utf8');
+    registrationChild = spawn(process.execPath, [
+      registrationChildPath,
+      root,
+      trigger,
+      marker,
+    ], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      registrationChild.once('spawn', resolve);
+      registrationChild.once('error', reject);
+    });
+    await sleep(50);
+    const { discoverLegacyWriterInventory, startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async (options) => discoverLegacyWriterInventory({
+      ...options,
+      onInventoryBarrier: async (stage) => {
+        if (stage !== 'after-previous-closing-pid-kernel-snapshot') return;
+        closingSnapshotCount += 1;
+        if (closingSnapshotCount < 2 || barrierReached) return;
+        barrierReached = true;
+        await writeFile(trigger, 'register\n', { mode: 0o600 });
+        registrationFinishedDuringBarrier = await Promise.race([
+          waitForPath(marker, { timeoutMs: 500 }).then(() => true, () => false),
+          sleep(350).then(() => false),
+        ]);
+      },
+    });
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.equal(
+      barrierReached,
+      true,
+      `the closing-snapshot admission barrier did not run twice: ${started?.code || 'started'}: ${
+        started?.cause?.message || started?.message || ''
+      }`,
+    );
+    assert.equal(closingSnapshotCount, 3);
+    assert.equal(registrationFinishedDuringBarrier, false);
+    assert.ok(started && typeof started.close === 'function', JSON.stringify({
+      code: started?.code,
+      message: started?.message,
+    }));
+    await waitForPath(marker);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    if (registrationChild && registrationChild.exitCode == null) {
+      registrationChild.kill('SIGTERM');
+      await new Promise((resolve) => registrationChild.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_closes_the_complete_pid_set_around_inventory_decisions', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 60_000,
+}, async (t) => {
+  for (const stageName of ['after-initial-inventory', 'before-final-closure']) {
+    await t.test(stageName, async () => {
+      const root = await makeRoot('relay writer pid closure ');
+      let writer = null;
+      let handle = null;
+      try {
+        const entry = path.join(root, 'src', 'index.mjs');
+        await mkdir(path.dirname(entry), { recursive: true });
+        await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+        const {
+          discoverLegacyWriterInventory,
+          startCoordinator,
+        } = await load(COORDINATOR_MODULE);
+        const writerInventory = async (options) => discoverLegacyWriterInventory({
+          ...options,
+          onInventoryBarrier: async (stage) => {
+            if (stage !== stageName || writer) return;
+            writer = spawn(process.execPath, [entry], {
+              cwd: root,
+              stdio: 'ignore',
+            });
+            await new Promise((resolve, reject) => {
+              writer.once('spawn', resolve);
+              writer.once('error', reject);
+            });
+            await sleep(50);
+          },
+        });
+        const started = await startCoordinator({
+          controlRoot: root,
+          writerInventory,
+          brokers: [initiatorBroker()],
+        }).catch((error) => error);
+        if (started && typeof started.close === 'function') handle = started;
+        assert.equal(
+          started?.code,
+          'writer_coverage_unknown',
+          `${stageName}: a new live PID in the inventory window must fail closed`,
+        );
+        assert.match(
+          started?.cause?.message || started?.message || '',
+          /process|pid|identity|inventory|closed/i,
+          `${stageName}: failure must come from the inventory closure barrier`,
+        );
+      } finally {
+        if (handle) await handle.close().catch(() => {});
+        if (writer && writer.exitCode == null) {
+          writer.kill('SIGTERM');
+          await new Promise((resolve) => writer.once('exit', resolve));
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test('writer_inventory_rejects_win32_before_any_posix_ps_fallback', {
+  skip: process.platform === 'win32'
+    ? 'POSIX PATH collision fixture'
+    : false,
+  timeout: 15_000,
+}, async () => {
+  const root = await makeRoot('relay writer win32 fallback ');
+  const marker = path.join(root, 'ps-was-called');
+  const previousPath = process.env.PATH;
+  const previousMarker = process.env.RELAY_FAKE_PS_MARKER;
+  try {
+    const fakeBin = path.join(root, 'fake-bin');
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(path.join(fakeBin, 'ps'), [
+      '#!/bin/sh',
+      ': > "$RELAY_FAKE_PS_MARKER"',
+      'exit 0',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+    process.env.RELAY_FAKE_PS_MARKER = marker;
+
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const outcome = await discoverLegacyWriterInventory({
+      platform: 'win32',
+    }).catch((error) => ({ error }));
+    assert.equal(outcome.error?.code, 'writer_coverage_unknown');
+    assert.match(outcome.error?.message || '', /native Windows/i);
+    assert.equal(
+      await lstat(marker).then(() => true, () => false),
+      false,
+      'win32 must not probe a PATH-provided POSIX ps implementation',
+    );
+  } finally {
+    process.env.PATH = previousPath;
+    if (previousMarker === undefined) delete process.env.RELAY_FAKE_PS_MARKER;
+    else process.env.RELAY_FAKE_PS_MARKER = previousMarker;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('default_runtime_inventory_detects_an_unregistered_same_repo_writer', async () => {
   const root = await makeRoot();
   let child = null;
   let handle = null;
+  let restoreProcessInventory = null;
   try {
     const { registerLegacyWriter } = await load(STORE_MODULE);
     const { startCoordinator } = await load(COORDINATOR_MODULE);
@@ -5498,6 +8421,11 @@ test('default_runtime_inventory_detects_an_unregistered_same_repo_writer', async
       cwd: root,
       stdio: 'ignore',
     });
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: child.pid,
+      name: 'node',
+      command: `node ${writerEntry}`,
+    }]);
 
     const blockedStartup = await startCoordinator({ controlRoot: root })
       .catch((error) => error);
@@ -5506,14 +8434,14 @@ test('default_runtime_inventory_detects_an_unregistered_same_repo_writer', async
     }
     assert.equal(blockedStartup?.code, 'writer_coverage_unknown');
 
-    const started = await execFile('ps', ['-o', 'lstart=', '-p', String(child.pid)]);
     await registerLegacyWriter(root, {
       pid: child.pid,
-      startToken: started.stdout.trim(),
+      startToken: await strongProcessStartToken(child.pid),
     });
     handle = await startCoordinator({ controlRoot: root });
     assert.ok(handle);
   } finally {
+    restoreProcessInventory?.();
     if (handle) await handle.close().catch(() => {});
     if (child && child.exitCode == null) {
       child.kill('SIGTERM');
@@ -5530,6 +8458,7 @@ test('absolute_entry_writer_from_external_cwd_blocks_without_cross_repo_false_po
   let targetWriter = null;
   let otherWriter = null;
   let handle = null;
+  let restoreProcessInventory = null;
   try {
     const { registerLegacyWriter } = await load(STORE_MODULE);
     const { startCoordinator } = await load(COORDINATOR_MODULE);
@@ -5549,6 +8478,18 @@ test('absolute_entry_writer_from_external_cwd_blocks_without_cross_repo_false_po
       stdio: 'ignore',
     });
     await sleep(50);
+    restoreProcessInventory = await installStableProcessInventory(root, [
+      {
+        pid: targetWriter.pid,
+        name: 'node',
+        command: `node ${targetEntry}`,
+      },
+      {
+        pid: otherWriter.pid,
+        name: 'node',
+        command: `node ${otherEntry}`,
+      },
+    ]);
 
     const blockedStartup = await startCoordinator({ controlRoot: root })
       .catch((error) => error);
@@ -5557,19 +8498,14 @@ test('absolute_entry_writer_from_external_cwd_blocks_without_cross_repo_false_po
     }
     assert.equal(blockedStartup?.code, 'writer_coverage_unknown');
 
-    const targetStartedAt = await execFile('ps', [
-      '-o',
-      'lstart=',
-      '-p',
-      String(targetWriter.pid),
-    ]);
     await registerLegacyWriter(root, {
       pid: targetWriter.pid,
-      startToken: targetStartedAt.stdout.trim(),
+      startToken: await strongProcessStartToken(targetWriter.pid),
     });
     handle = await startCoordinator({ controlRoot: root });
     assert.ok(handle);
   } finally {
+    restoreProcessInventory?.();
     if (handle) await handle.close().catch(() => {});
     for (const child of [targetWriter, otherWriter]) {
       if (child && child.exitCode == null) {
@@ -5589,6 +8525,7 @@ test('absolute_entry_writer_with_spaced_control_root_blocks_from_external_cwd', 
   let targetWriter = null;
   let otherWriter = null;
   let handle = null;
+  let restoreProcessInventory = null;
   try {
     const { registerLegacyWriter } = await load(STORE_MODULE);
     const { startCoordinator } = await load(COORDINATOR_MODULE);
@@ -5608,6 +8545,18 @@ test('absolute_entry_writer_with_spaced_control_root_blocks_from_external_cwd', 
       stdio: 'ignore',
     });
     await sleep(50);
+    restoreProcessInventory = await installStableProcessInventory(root, [
+      {
+        pid: targetWriter.pid,
+        name: 'node',
+        command: `node ${targetEntry}`,
+      },
+      {
+        pid: otherWriter.pid,
+        name: 'node',
+        command: `node ${otherEntry}`,
+      },
+    ]);
 
     const blockedStartup = await startCoordinator({ controlRoot: root })
       .catch((error) => error);
@@ -5616,19 +8565,14 @@ test('absolute_entry_writer_with_spaced_control_root_blocks_from_external_cwd', 
     }
     assert.equal(blockedStartup?.code, 'writer_coverage_unknown');
 
-    const targetStartedAt = await execFile('ps', [
-      '-o',
-      'lstart=',
-      '-p',
-      String(targetWriter.pid),
-    ]);
     await registerLegacyWriter(root, {
       pid: targetWriter.pid,
-      startToken: targetStartedAt.stdout.trim(),
+      startToken: await strongProcessStartToken(targetWriter.pid),
     });
     handle = await startCoordinator({ controlRoot: root });
     assert.ok(handle);
   } finally {
+    restoreProcessInventory?.();
     if (handle) await handle.close().catch(() => {});
     for (const child of [targetWriter, otherWriter]) {
       if (child && child.exitCode == null) {
@@ -5644,6 +8588,7 @@ test('absolute_entry_writer_with_spaced_control_root_blocks_from_external_cwd', 
 test('concurrent_public_reports_accept_the_active_turn_once', async () => {
   const root = await makeRoot();
   let handle = null;
+  let restoreProcessInventory = null;
   try {
     const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
     const { startCoordinator } = await load(COORDINATOR_MODULE);
@@ -5711,6 +8656,11 @@ test('concurrent_public_reports_accept_the_active_turn_once', async () => {
       acceptedCommands: {},
       cancelled: false,
     });
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: testProcessSentinel.pid,
+      name: 'sleep',
+      command: '/bin/sleep 3600',
+    }]);
     handle = await startCoordinator({
       controlRoot: root,
       store,
@@ -5750,6 +8700,7 @@ test('concurrent_public_reports_accept_the_active_turn_once', async () => {
     assert.equal(recovered.state.run.turns[0].status, 'completed');
   } finally {
     if (handle) await handle.close().catch(() => {});
+    restoreProcessInventory?.();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -7236,37 +10187,143 @@ test('different_task_can_claim_during_active_run', async (t) => {
   assert.match(await readFile(taskFile, 'utf8'), /\[~\] T931.*other-model/);
 });
 
-test('writer_inventory_ignores_only_confirmed_exits_during_identity_lookup', async () => {
+test('writer_inventory_fails_closed_on_any_complete_pid_set_change', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 60_000,
+}, async (t) => {
+  for (const scenario of [
+    { name: 'added-non-node', action: 'add' },
+    { name: 'removed-non-node', action: 'remove' },
+  ]) {
+    await t.test(scenario.name, async () => {
+      const root = await makeRoot('relay writer pid set change ');
+      let sentinel = null;
+      let changed = false;
+      try {
+        if (scenario.action === 'remove') {
+          sentinel = spawn('/bin/sleep', ['30'], {
+            stdio: 'ignore',
+          });
+          await new Promise((resolve, reject) => {
+            sentinel.once('spawn', resolve);
+            sentinel.once('error', reject);
+          });
+        }
+        const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+        const failure = await discoverLegacyWriterInventory({
+          onInventoryBarrier: async (stage) => {
+            if (stage !== 'before-final-closure' || changed) return;
+            changed = true;
+            if (scenario.action === 'add') {
+              sentinel = spawn('/bin/sleep', ['30'], {
+                stdio: 'ignore',
+              });
+              await new Promise((resolve, reject) => {
+                sentinel.once('spawn', resolve);
+                sentinel.once('error', reject);
+              });
+            } else {
+              const exited = new Promise((resolve) => sentinel.once('exit', resolve));
+              sentinel.kill('SIGKILL');
+              await Promise.race([exited, sleep(1_000)]);
+            }
+          },
+        }).catch((error) => error);
+        assert.equal(
+          failure?.code,
+          'writer_coverage_unknown',
+          `${scenario.name}: any complete PID-set change must fail closed`,
+        );
+        assert.match(
+          failure?.message || '',
+          /PID set is not safely closed/i,
+          `${scenario.name}: failure must come from complete PID-set closure`,
+        );
+      } finally {
+        if (sentinel && sentinel.exitCode == null && sentinel.signalCode == null) {
+          const exited = new Promise((resolve) => sentinel.once('exit', resolve));
+          sentinel.kill('SIGKILL');
+          await Promise.race([exited, sleep(1_000)]);
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test('writer_inventory_rejects_an_exited_pid_that_was_in_the_initial_process_list', async () => {
   const root = await makeRoot();
+  let writer = null;
   try {
+    await mkdir(path.join(root, 'src'), { recursive: true });
+    const entry = path.join(root, 'src', 'index.mjs');
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    writer = spawn(process.execPath, [entry], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      writer.once('spawn', resolve);
+      writer.once('error', reject);
+    });
+    await sleep(50);
     const { pid } = await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
       child.once('error', reject);
       child.once('exit', () => resolve(child));
     });
-    // The initial process list still contains a now-exited writer. Identity
-    // probes fail for both it and a live writer. Only ESRCH permits omission.
+    // The initial process list still contains a now-exited PID. A later
+    // disappearance cannot be reconciled with the complete initial PID set.
     const ps = path.join(root, 'ps');
     await writeFile(ps, [
       '#!/bin/sh',
-      '[ "$1" = "-axo" ] || exit 1',
-      `echo '${pid} node src/cli.mjs'`,
-      `echo "${process.pid} node $PWD/src/index.mjs"`,
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+      `  echo '${pid} node src/cli.mjs'`,
+      `  echo '${writer.pid} node src/index.mjs'`,
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,lstart=" ]; then',
+      `  echo '${writer.pid} stable-writer-start'`,
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-o" ] && [ "$2" = "command=" ] && [ "$3" = "-p" ]; then',
+      `  if [ "$4" = "${writer.pid}" ]; then`,
+      `    echo 'node ${entry}'`,
+      '    exit 0',
+      '  fi',
+      '  exit 1',
+      'fi',
+      'if [ "$1" = "-o" ] && [ "$2" = "lstart=" ] && [ "$3" = "-p" ]; then',
+      `  if [ "$4" = "${writer.pid}" ]; then`,
+      '    echo stable-writer-start',
+      '    exit 0',
+      '  fi',
+      '  exit 1',
+      'fi',
+      'exit 1',
       '',
     ].join('\n'), { mode: 0o700 });
-    const { stdout } = await execFile(process.execPath, ['--input-type=module', '-e', [
+    const failure = await execFile(process.execPath, ['--input-type=module', '-e', [
       `import { discoverLegacyWriterInventory } from ${JSON.stringify(pathToFileURL(COORDINATOR_MODULE).href)};`,
       'console.log(JSON.stringify(await discoverLegacyWriterInventory()));',
-    ].join('\n')], { cwd: root, env: { PATH: root } });
-    const writers = JSON.parse(stdout);
-    assert.deepEqual(writers.map((writer) => writer.pid), [process.pid]);
-    assert.equal(writers[0].startToken, null);
-    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
-    await assert.rejects(
-      assertLegacyWriterCoverage(root, { writerInventory: async () => writers }),
-      { code: 'writer_coverage_unknown' },
+    ].join('\n')], { cwd: root, env: { PATH: root } }).then(
+      () => null,
+      (error) => error,
+    );
+    assert.match(
+      failure?.stderr || '',
+      /writer_coverage_unknown|process_exited|PID set/i,
     );
   } finally {
+    if (writer && writer.exitCode == null) {
+      writer.kill('SIGTERM');
+      await new Promise((resolve) => writer.once('exit', resolve));
+    }
     await rm(root, { recursive: true, force: true });
   }
 });

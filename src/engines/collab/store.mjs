@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { constants as fsConstants } from 'node:fs';
 import {
   chmod,
@@ -26,6 +27,7 @@ import {
 import { createCollabTurnCaptureAuthority } from './worktrees.mjs';
 import {
   PROCESS_START_TOKEN_VERSION,
+  compareProcessStartToken,
   processStartTokenFor,
   readProcessStartToken,
 } from './platform.mjs';
@@ -190,6 +192,123 @@ const canonicalRoot = async (controlRoot) => {
   } catch (error) {
     if (error instanceof CollabStoreError) throw error;
     fail('invalid_control_root', `cannot resolve controlRoot: ${error?.message || String(error)}`);
+  }
+};
+
+const collabAdmissionContext = new AsyncLocalStorage();
+
+const acquireCollabWriteAdmission = async (root, holder) => {
+  const inherited = collabAdmissionContext.getStore();
+  if (inherited?.root === root && inherited.lock) {
+    let current;
+    try {
+      current = await inherited.lock.check();
+    } catch (error) {
+      fail(
+        'collab_admission_busy',
+        `coordinator write admission cannot be verified: ${error?.message || String(error)}`,
+        { retryable: true, cause: error },
+      );
+    }
+    if (!current?.ok || !current?.held) {
+      fail(
+        'collab_admission_busy',
+        `coordinator write admission was lost before the store write: ${
+          current?.warning || 'lock ownership is unavailable'
+        }`,
+        { retryable: true, holder: current?.holder || null },
+      );
+    }
+    return {
+      root,
+      holder: inherited.lock.holder,
+      reentrant: true,
+      check: () => inherited.lock.check(),
+      release: async () => {},
+    };
+  }
+  let lock;
+  try {
+    lock = await acquireRepoLock(root, holder, { waitMs: 0 });
+  } catch (error) {
+    fail(
+      'collab_admission_busy',
+      `collaboration write admission is unavailable: ${error?.message || String(error)}`,
+      { retryable: true, cause: error },
+    );
+  }
+  if (!lock.ok) {
+    if (!String(lock.holder || '').startsWith('collab-coordinator-admission:')) {
+      lock = await acquireRepoLock(root, holder, { waitMs: 5_000 });
+    }
+  }
+  if (!lock.ok) {
+    fail(
+      'collab_admission_busy',
+      `collaboration write admission is held by ${lock.holder || 'another writer'}`,
+      { retryable: true, holder: lock.holder || null },
+    );
+  }
+  let released = false;
+  return {
+    root,
+    holder: lock.holder,
+    reentrant: false,
+    check: () => {
+      if (released) {
+        return Promise.resolve({
+          ok: false,
+          held: false,
+          warning: 'collaboration write admission has already been released',
+        });
+      }
+      return lock.check();
+    },
+    release: async () => {
+      if (released) return;
+      released = true;
+      let release;
+      try {
+        release = await lock.release();
+      } catch (error) {
+        fail(
+          'collab_admission_busy',
+          `collaboration write admission could not be released: ${error?.message || String(error)}`,
+          { retryable: true, cause: error },
+        );
+      }
+      if (release?.ok) return;
+      fail(
+        'collab_admission_busy',
+        `collaboration write admission could not be released safely: ${
+          release?.warning || 'lock ownership changed during release'
+        }`,
+        { retryable: true, holder: release?.holder || null },
+      );
+    },
+  };
+};
+
+const withCollabWriteAdmission = async (root, holder, callback) => {
+  const admission = await acquireCollabWriteAdmission(root, holder);
+  let callbackFailure = null;
+  try {
+    return await collabAdmissionContext.run({
+      root,
+      lock: admission,
+    }, () => callback(admission));
+  } catch (error) {
+    callbackFailure = error;
+    throw error;
+  } finally {
+    try {
+      await admission.release();
+    } catch (releaseError) {
+      if (!callbackFailure) throw releaseError;
+      if (callbackFailure && typeof callbackFailure === 'object') {
+        callbackFailure.admissionReleaseError = releaseError;
+      }
+    }
   }
 };
 
@@ -517,8 +636,15 @@ const runLockOwnerState = async (record) => {
   const currentStartToken = await processStartTokenFor(pid);
   if (currentStartToken === undefined) return 'unknown';
   if (currentStartToken === null) return signalState === 'dead' ? 'dead' : 'unknown';
-  if (record.startTokenVersion !== PROCESS_START_TOKEN_VERSION) return 'unverifiable';
-  return currentStartToken === startToken ? 'alive' : 'reused';
+  const comparison = compareProcessStartToken({
+    recordedToken: startToken,
+    currentToken: currentStartToken,
+    recordedVersion: record.startTokenVersion,
+    createdAt: record.acquiredAt,
+    platform: process.platform,
+  });
+  if (comparison.strength !== 'strong') return 'unverifiable';
+  return comparison.compatible ? 'alive' : 'reused';
 };
 
 const isAgedUnverifiableLock = (identity, ownerState) => (
@@ -626,9 +752,45 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
   const lockDir = path.join(collabDir, '.locks');
   const lockPath = path.join(lockDir, `${runId}.lock`);
   const reclaimPath = path.join(lockDir, `${runId}.reclaim`);
+  const runLockLifecycle = lifecycle || {
+    admission: null,
+    acquireAdmission: () => acquireCollabWriteAdmission(
+      root,
+      `collab-store-run-lock:${runId}:${process.pid}`,
+    ),
+  };
+  const withMutationAdmission = async (label, operation) => {
+    const admission = await acquireCollabWriteAdmission(
+      root,
+      `collab-store-${label}:${runId}:${process.pid}`,
+    );
+    try {
+      return await operation();
+    } finally {
+      await admission.release();
+    }
+  };
   await assertNoSymlinkComponents(root, COLLAB_REL, '协作记录目录');
-  await ensurePrivateDirectory(collabDir, 'collaboration record directory');
-  await ensurePrivateDirectory(lockDir, 'collaboration lock directory');
+  const inspectDirectory = async (dir, label) => {
+    const info = await lstat(dir).catch((error) => {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!info) return false;
+    await assertPrivateDirectory(dir, label);
+    return true;
+  };
+  const [collabDirExists, lockDirExists] = await Promise.all([
+    inspectDirectory(collabDir, 'collaboration record directory'),
+    inspectDirectory(lockDir, 'collaboration lock directory'),
+  ]);
+  if (!collabDirExists || !lockDirExists) {
+    await withMutationAdmission('run-lock-directory', async () => {
+      await assertNoSymlinkComponents(root, COLLAB_REL, '协作记录目录');
+      await ensurePrivateDirectory(collabDir, 'collaboration record directory');
+      await ensurePrivateDirectory(lockDir, 'collaboration lock directory');
+    });
+  }
   const processStartToken = await processStartTokenFor(process.pid);
   if (!processStartToken) {
     fail(
@@ -648,11 +810,17 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
     if (observedReclaim) {
       const reclaimerState = await assertReclaimerProgress(observedReclaim, runId, reclaimPath);
       if (reclaimerState === 'dead' || reclaimerState === 'reused') {
-        const recovered = await recoverInterruptedReclaimer({
-          reclaimPath,
-          identity: observedReclaim,
-          runId,
-          startToken: processStartToken,
+        const recovered = await withMutationAdmission('run-reclaimer-recovery', async () => {
+          const current = await readRunLockIdentity(reclaimPath);
+          if (!sameRunLockIdentity(observedReclaim, current)) return false;
+          const currentState = await assertReclaimerProgress(current, runId, reclaimPath);
+          if (currentState !== 'dead' && currentState !== 'reused') return false;
+          return recoverInterruptedReclaimer({
+            reclaimPath,
+            identity: current,
+            runId,
+            startToken: processStartToken,
+          });
         });
         if (recovered) {
           reclaimPending = false;
@@ -667,6 +835,9 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
 
     const observed = await readRunLockIdentity(lockPath);
     if (!observed) {
+      if (!runLockLifecycle.admission) {
+        runLockLifecycle.admission = await runLockLifecycle.acquireAdmission();
+      }
       const generation = randomUUID();
       const published = await publishPrivateExclusiveRecord({
         directory: lockDir,
@@ -691,6 +862,10 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
         }
         ownedIdentity = publishedIdentity;
         acquired = true;
+      } else if (runLockLifecycle.admission) {
+        const admission = runLockLifecycle.admission;
+        runLockLifecycle.admission = null;
+        await admission.release();
       }
       continue;
     }
@@ -707,15 +882,16 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
       );
     }
     if (ownerState === 'dead' || ownerState === 'reused') {
-      const reclaimToken = await acquireStaleReclaimer(reclaimPath, runId, processStartToken);
-      if (!reclaimToken) {
-        reclaimPending = true;
-        continue;
-      }
-      let reclaimed = false;
-      try {
+      const reclaimed = await withMutationAdmission('run-lock-reclaim', async () => {
         const current = await readRunLockIdentity(lockPath);
-        if (sameRunLockIdentity(observed, current)) {
+        if (!sameRunLockIdentity(observed, current)) return null;
+        const currentOwnerState = await runLockOwnerState(parseRunLockRecord(current));
+        if (currentOwnerState !== 'dead' && currentOwnerState !== 'reused') return null;
+        const reclaimToken = await acquireStaleReclaimer(reclaimPath, runId, processStartToken);
+        if (!reclaimToken) return false;
+        try {
+          const final = await readRunLockIdentity(lockPath);
+          if (!sameRunLockIdentity(current, final)) return false;
           await unlink(lockPath).catch((error) => {
             if (error?.code !== 'ENOENT') {
               fail(
@@ -724,10 +900,13 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
               );
             }
           });
-          reclaimed = true;
+          return true;
+        } finally {
+          await releaseStaleReclaimer(reclaimPath, reclaimToken);
         }
-      } finally {
-        await releaseStaleReclaimer(reclaimPath, reclaimToken);
+      });
+      if (reclaimed === false) {
+        reclaimPending = true;
       }
       if (reclaimed) continue;
     }
@@ -742,7 +921,11 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
     }
     fail('run_busy', `collaboration run ${runId} is busy`);
   }
+  let callbackFailure = null;
   try {
+    if (!runLockLifecycle.skipRelease && !runLockLifecycle.admission) {
+      runLockLifecycle.admission = await runLockLifecycle.acquireAdmission();
+    }
     const assertOwned = async () => {
       const current = await readRunLockIdentity(lockPath);
       if (!sameRunLockIdentity(ownedIdentity, current)) {
@@ -753,10 +936,21 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
       }
     };
     return await callback({ assertOwned });
+  } catch (error) {
+    callbackFailure = error;
+    throw error;
   } finally {
+    let cleanupAdmissionFailure = null;
     // Release only the owner record managed by this callback.
     try {
-      if (!lifecycle?.skipRelease) {
+      if (!runLockLifecycle.skipRelease && !runLockLifecycle.admission) {
+        try {
+          runLockLifecycle.admission = await runLockLifecycle.acquireAdmission();
+        } catch (error) {
+          cleanupAdmissionFailure = error;
+        }
+      }
+      if (!runLockLifecycle.skipRelease && !cleanupAdmissionFailure) {
         const current = await readRunLockIdentity(lockPath);
         if (sameRunLockIdentity(ownedIdentity, current)) {
           await unlink(lockPath).catch(() => {});
@@ -765,6 +959,24 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
     } catch {
       // A later lock scan can recover an unreadable release without replacing
       // the callback's already committed result.
+    } finally {
+      if (runLockLifecycle.admission) {
+        const admission = runLockLifecycle.admission;
+        runLockLifecycle.admission = null;
+        await admission.release();
+      }
+    }
+    if (cleanupAdmissionFailure) {
+      if (
+        callbackFailure
+        && typeof callbackFailure === 'object'
+        && cleanupAdmissionFailure
+        && typeof cleanupAdmissionFailure === 'object'
+        && cleanupAdmissionFailure.cause == null
+      ) {
+        cleanupAdmissionFailure.cause = callbackFailure;
+      }
+      throw cleanupAdmissionFailure;
     }
   }
 };
@@ -2251,6 +2463,39 @@ export class CollabStore {
     return path.join(root, COLLAB_REL, ensureRunId(runId));
   }
 
+  async withCoordinatorAdmission({
+    controlRoot = this.controlRoot,
+    lock,
+  } = {}, callback) {
+    if (typeof callback !== 'function') {
+      fail('invalid_transaction', 'coordinator admission callback must be a function');
+    }
+    if (!lock || typeof lock.check !== 'function') {
+      fail('collab_admission_busy', 'coordinator admission lock handle is unavailable');
+    }
+    const root = await canonicalRoot(controlRoot);
+    let current;
+    try {
+      current = await lock.check();
+    } catch (error) {
+      fail(
+        'collab_admission_busy',
+        `coordinator admission cannot be verified: ${error?.message || String(error)}`,
+        { retryable: true, cause: error },
+      );
+    }
+    if (!current?.ok || !current?.held) {
+      fail(
+        'collab_admission_busy',
+        `coordinator admission was lost before publication: ${
+          current?.warning || 'lock ownership is unavailable'
+        }`,
+        { retryable: true, holder: current?.holder || null },
+      );
+    }
+    return collabAdmissionContext.run({ root, lock }, callback);
+  }
+
   async initializeRun(runId, state) {
     const id = ensureRunId(runId);
     const root = await canonicalRoot(this.controlRoot);
@@ -2264,316 +2509,374 @@ export class CollabStore {
     ) {
       persistedState.run.rootIdentity = await readRootIdentity(root);
     }
-    await assertNoSymlinkComponents(
+    return withCollabWriteAdmission(
       root,
-      COLLAB_REL,
-      'collaboration record directory',
-    );
-    await ensurePrivateDirectory(path.join(root, COLLAB_REL), 'collaboration record directory');
-    await ensurePrivateDirectory(dir, `collaboration run ${id}`);
+      `collab-store-initialize:${id}:${process.pid}`,
+      async () => {
+        await assertNoSymlinkComponents(
+          root,
+          COLLAB_REL,
+          'collaboration record directory',
+        );
+        await ensurePrivateDirectory(path.join(root, COLLAB_REL), 'collaboration record directory');
+        await ensurePrivateDirectory(dir, `collaboration run ${id}`);
 
-    return withRunLock(root, id, async ({ assertOwned }) => {
-      const ledger = path.join(dir, 'ledger.log');
-      const boundary = path.join(dir, 'boundary.json');
-      let ledgerInfo = null;
-      try {
-        ledgerInfo = await lstat(ledger);
-      } catch (error) {
-        if (error?.code !== 'ENOENT') {
-          fail('committed_history_corrupt', `cannot inspect collaboration ledger: ${error?.message || String(error)}`);
-        }
-      }
-      if (ledgerInfo && (!ledgerInfo.isFile() || ledgerInfo.nlink !== 1)) {
-        fail('committed_history_corrupt', 'collaboration ledger must be a regular file with exactly one link');
-      }
-      const boundaryExists = await lstat(boundary).then(
-        () => true,
-        (error) => {
-          if (error?.code === 'ENOENT') return false;
-          fail('committed_history_corrupt', `cannot inspect committed boundary: ${error?.message || String(error)}`);
-        },
-      );
-      if (ledgerInfo?.size > 0 && !boundaryExists) {
-        let handle;
-        try {
-          handle = await open(ledger, RUN_LOCK_READ_FLAGS);
-          const [allBytes, openedInfo] = await Promise.all([
-            handle.readFile(),
-            handle.stat(),
-          ]);
-          if (!openedInfo.isFile() || allBytes.length > MAX_REPLAY_BYTES) {
-            fail('committed_history_corrupt', 'collaboration ledger is not a bounded regular file');
-          }
-          const lines = allBytes.toString('utf8').split('\n');
-          if (lines.length !== 2 || lines[1] !== '') {
-            fail(
-              'committed_history_corrupt',
-              'a ledger without its boundary must contain exactly one complete initialization record',
-            );
-          }
-          let record;
+        return withRunLock(root, id, async ({ assertOwned }) => {
+          const ledger = path.join(dir, 'ledger.log');
+          const boundary = path.join(dir, 'boundary.json');
+          let ledgerInfo = null;
           try {
-            record = JSON.parse(lines[0]);
+            ledgerInfo = await lstat(ledger);
           } catch (error) {
-            fail('committed_history_corrupt', `initialization record is invalid JSON: ${error?.message || String(error)}`);
+            if (error?.code !== 'ENOENT') {
+              fail('committed_history_corrupt', `cannot inspect collaboration ledger: ${error?.message || String(error)}`);
+            }
           }
-          if (
-            !record
-            || record.version !== RECORD_VERSION
-            || record.runId !== id
-            || record.seq !== 1
-            || record.kind !== 'run_initialized'
-            || record.prevDigest !== ''
-            || recordDigest(record) !== record.digest
-          ) {
-            fail('committed_history_corrupt', 'initialization record failed its identity or digest check');
+          if (ledgerInfo && (!ledgerInfo.isFile() || ledgerInfo.nlink !== 1)) {
+            fail('committed_history_corrupt', 'collaboration ledger must be a regular file with exactly one link');
+          }
+          const boundaryExists = await lstat(boundary).then(
+            () => true,
+            (error) => {
+              if (error?.code === 'ENOENT') return false;
+              fail('committed_history_corrupt', `cannot inspect committed boundary: ${error?.message || String(error)}`);
+            },
+          );
+          if (ledgerInfo?.size > 0 && !boundaryExists) {
+            let handle;
+            try {
+              handle = await open(ledger, RUN_LOCK_READ_FLAGS);
+              const [allBytes, openedInfo] = await Promise.all([
+                handle.readFile(),
+                handle.stat(),
+              ]);
+              if (!openedInfo.isFile() || allBytes.length > MAX_REPLAY_BYTES) {
+                fail('committed_history_corrupt', 'collaboration ledger is not a bounded regular file');
+              }
+              const lines = allBytes.toString('utf8').split('\n');
+              if (lines.length !== 2 || lines[1] !== '') {
+                fail(
+                  'committed_history_corrupt',
+                  'a ledger without its boundary must contain exactly one complete initialization record',
+                );
+              }
+              let record;
+              try {
+                record = JSON.parse(lines[0]);
+              } catch (error) {
+                fail('committed_history_corrupt', `initialization record is invalid JSON: ${error?.message || String(error)}`);
+              }
+              if (
+                !record
+                || record.version !== RECORD_VERSION
+                || record.runId !== id
+                || record.seq !== 1
+                || record.kind !== 'run_initialized'
+                || record.prevDigest !== ''
+                || recordDigest(record) !== record.digest
+              ) {
+                fail('committed_history_corrupt', 'initialization record failed its identity or digest check');
+              }
+              await assertOwned();
+              await writeBoundary(boundary, makeBoundary({
+                runId: id,
+                seq: 1,
+                offset: allBytes.length,
+                headDigest: record.digest,
+              }));
+            } catch (error) {
+              if (error?.code === 'ELOOP') {
+                fail('committed_history_corrupt', 'collaboration ledger must not be a symbolic link');
+              }
+              throw error;
+            } finally {
+              await handle?.close().catch(() => {});
+            }
+          }
+          if (ledgerInfo?.size > 0) {
+            try {
+              return await this.#recoverUnlocked(id, { truncateUncommitted: false });
+            } catch (error) {
+              if (boundaryExists && error?.code !== 'committed_history_corrupt') {
+                fail(
+                  'committed_history_corrupt',
+                  `committed boundary exists but ledger recovery failed: ${error?.message || String(error)}`,
+                );
+              }
+              throw error;
+            }
+          }
+          if (ledgerInfo?.size === 0 && boundaryExists) {
+            fail('committed_history_corrupt', 'committed boundary exists but the ledger is empty');
+          }
+          if (!ledgerInfo && boundaryExists) {
+            fail('committed_history_corrupt', 'committed boundary exists but the ledger is missing');
+          }
+
+          const record = {
+            version: RECORD_VERSION,
+            runId: id,
+            seq: 1,
+            at: nowIso(),
+            kind: 'run_initialized',
+            data: {
+              state: clone(persistedState),
+              event: { type: 'run_initialized' },
+            },
+            prevDigest: '',
+          };
+          record.digest = recordDigest(record);
+          const payload = `${JSON.stringify(record)}\n`;
+          await assertOwned();
+          const handle = await open(
+            ledger,
+            ledgerInfo ? fsConstants.O_WRONLY | SAFE_OPEN_FLAGS : 'wx',
+            PRIVATE_FILE_MODE,
+          );
+          try {
+            const opened = await handle.stat();
+            const current = await lstat(ledger);
+            if (
+              !current.isFile()
+              || !opened.isFile()
+              || opened.nlink !== 1
+              || opened.size !== 0
+              || opened.dev !== current.dev
+              || opened.ino !== current.ino
+              || (ledgerInfo && (opened.dev !== ledgerInfo.dev || opened.ino !== ledgerInfo.ino))
+            ) {
+              fail('committed_history_corrupt', 'collaboration ledger changed during initialization');
+            }
+            await handle.chmod(PRIVATE_FILE_MODE);
+            await handle.writeFile(payload, 'utf8');
+            await handle.sync();
+          } finally {
+            await handle.close();
           }
           await assertOwned();
+          await syncDirectory(dir);
           await writeBoundary(boundary, makeBoundary({
             runId: id,
             seq: 1,
-            offset: allBytes.length,
+            offset: Buffer.byteLength(payload),
             headDigest: record.digest,
           }));
-        } catch (error) {
-          if (error?.code === 'ELOOP') {
-            fail('committed_history_corrupt', 'collaboration ledger must not be a symbolic link');
-          }
-          throw error;
-        } finally {
-          await handle?.close().catch(() => {});
-        }
-      }
-      if (ledgerInfo?.size > 0) {
-        try {
-          return await this.#recoverUnlocked(id, { truncateUncommitted: false });
-        } catch (error) {
-          if (boundaryExists && error?.code !== 'committed_history_corrupt') {
-            fail(
-              'committed_history_corrupt',
-              `committed boundary exists but ledger recovery failed: ${error?.message || String(error)}`,
-            );
-          }
-          throw error;
-        }
-      }
-      if (ledgerInfo?.size === 0 && boundaryExists) {
-        fail('committed_history_corrupt', 'committed boundary exists but the ledger is empty');
-      }
-      if (!ledgerInfo && boundaryExists) {
-        fail('committed_history_corrupt', 'committed boundary exists but the ledger is missing');
-      }
-
-      const record = {
-        version: RECORD_VERSION,
-        runId: id,
-        seq: 1,
-        at: nowIso(),
-        kind: 'run_initialized',
-        data: {
-          state: clone(persistedState),
-          event: { type: 'run_initialized' },
-        },
-        prevDigest: '',
-      };
-      record.digest = recordDigest(record);
-      const payload = `${JSON.stringify(record)}\n`;
-      await assertOwned();
-      const handle = await open(
-        ledger,
-        ledgerInfo ? fsConstants.O_WRONLY | SAFE_OPEN_FLAGS : 'wx',
-        PRIVATE_FILE_MODE,
-      );
-      try {
-        const opened = await handle.stat();
-        const current = await lstat(ledger);
-        if (
-          !current.isFile()
-          || !opened.isFile()
-          || opened.nlink !== 1
-          || opened.size !== 0
-          || opened.dev !== current.dev
-          || opened.ino !== current.ino
-          || (ledgerInfo && (opened.dev !== ledgerInfo.dev || opened.ino !== ledgerInfo.ino))
-        ) {
-          fail('committed_history_corrupt', 'collaboration ledger changed during initialization');
-        }
-        await handle.chmod(PRIVATE_FILE_MODE);
-        await handle.writeFile(payload, 'utf8');
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      await assertOwned();
-      await syncDirectory(dir);
-      await writeBoundary(boundary, makeBoundary({
-        runId: id,
-        seq: 1,
-        offset: Buffer.byteLength(payload),
-        headDigest: record.digest,
-      }));
-      return {
-        state: clone(persistedState),
-        boundary: await parseBoundary(boundary, id),
-        events: [{ seq: 1, at: record.at, type: 'run_initialized' }],
-        uncommittedTailBytes: 0,
-      };
-    });
+          return {
+            state: clone(persistedState),
+            boundary: await parseBoundary(boundary, id),
+            events: [{ seq: 1, at: record.at, type: 'run_initialized' }],
+            uncommittedTailBytes: 0,
+          };
+        });
+      },
+    );
   }
 
   async transact(runId, options, updater) {
     const id = ensureRunId(runId);
     const root = await canonicalRoot(this.controlRoot);
-    const lockLifecycle = { skipRelease: false };
+    const lockLifecycle = {
+      skipRelease: false,
+      admission: null,
+      acquireAdmission: () => acquireCollabWriteAdmission(
+        root,
+        `collab-store-transact:${id}:${process.pid}`,
+      ),
+    };
     if (this.halted.has(id)) {
       fail('store_halted', `collaboration store for ${id} is halted after an ambiguous history error`);
     }
-    return withRunLock(root, id, async ({ assertOwned }) => {
-      if (this.halted.has(id)) {
-        fail('store_halted', `collaboration store for ${id} is halted after an ambiguous history error`);
-      }
-      let recovered;
-      try {
-        recovered = await this.#recoverUnlocked(id, { truncateUncommitted: true });
-      } catch (error) {
-        this.halted.set(id, error);
-        throw error;
-      }
-      const { idempotencyKey = null, requestDigest = null, faultAt = null } = options || {};
-      if (idempotencyKey) {
-        const existing = recovered.receipts.get(idempotencyKey);
-        if (existing) {
-          if (existing.requestDigest !== requestDigest) {
-            fail('idempotency_conflict', `idempotency key ${idempotencyKey} was reused with a different request`);
+    try {
+      return await withRunLock(root, id, async ({ assertOwned }) => {
+        if (this.halted.has(id)) {
+          fail('store_halted', `collaboration store for ${id} is halted after an ambiguous history error`);
+        }
+        let recovered;
+        try {
+          recovered = await this.#recoverUnlocked(id, { truncateUncommitted: true });
+        } catch (error) {
+          this.halted.set(id, error);
+          throw error;
+        }
+        const { idempotencyKey = null, requestDigest = null, faultAt = null } = options || {};
+        if (idempotencyKey) {
+          const existing = recovered.receipts.get(idempotencyKey);
+          if (existing) {
+            if (existing.requestDigest !== requestDigest) {
+              fail('idempotency_conflict', `idempotency key ${idempotencyKey} was reused with a different request`);
+            }
+            return clone(existing.receipt);
           }
-          return clone(existing.receipt);
         }
-      }
 
-      const nextState = clone(recovered.state);
-      let mutation;
-      try {
-        mutation = await updater(nextState);
-      } catch (error) {
-        throw error;
-      }
-      if (!mutation || typeof mutation !== 'object' || mutation.state == null) {
-        fail('invalid_transaction', 'transaction updater must return {state, events?, receipt?}');
-      }
-      await assertOwned();
+        const nextState = clone(recovered.state);
+        const initialAdmission = lockLifecycle.admission;
+        if (!initialAdmission) {
+          fail('run_lock_publish_failed', `run lock admission is unavailable for ${id}`);
+        }
+        try {
+          await initialAdmission.release();
+        } catch (error) {
+          lockLifecycle.skipRelease = true;
+          throw error;
+        }
+        lockLifecycle.admission = null;
+        let mutation;
+        try {
+          mutation = await updater(nextState);
+        } catch (error) {
+          throw error;
+        }
+        if (!mutation || typeof mutation !== 'object' || mutation.state == null) {
+          fail('invalid_transaction', 'transaction updater must return {state, events?, receipt?}');
+        }
+        await assertOwned();
 
-      const records = [];
-      let seq = recovered.boundary.seq;
-      let prevDigest = recovered.boundary.headDigest;
-      const addRecord = (kind, data) => {
-        const record = {
-          version: RECORD_VERSION,
-          runId: id,
-          seq: seq + 1,
-          at: nowIso(),
-          kind,
-          data: clone(data),
-          prevDigest,
+        const records = [];
+        let seq = recovered.boundary.seq;
+        let prevDigest = recovered.boundary.headDigest;
+        const addRecord = (kind, data) => {
+          const record = {
+            version: RECORD_VERSION,
+            runId: id,
+            seq: seq + 1,
+            at: nowIso(),
+            kind,
+            data: clone(data),
+            prevDigest,
+          };
+          record.digest = recordDigest(record);
+          seq = record.seq;
+          prevDigest = record.digest;
+          records.push(record);
         };
-        record.digest = recordDigest(record);
-        seq = record.seq;
-        prevDigest = record.digest;
-        records.push(record);
-      };
-      for (const event of mutation.events || []) addRecord('event', event);
-      if (mutation.receipt) {
-        if (!idempotencyKey) {
-          fail('invalid_transaction', 'a persisted receipt requires an idempotencyKey');
+        for (const event of mutation.events || []) addRecord('event', event);
+        if (mutation.receipt) {
+          if (!idempotencyKey) {
+            fail('invalid_transaction', 'a persisted receipt requires an idempotencyKey');
+          }
+          addRecord('receipt', {
+            idempotencyKey,
+            requestDigest,
+            receipt: mutation.receipt,
+          });
         }
-        addRecord('receipt', {
-          idempotencyKey,
-          requestDigest,
-          receipt: mutation.receipt,
-        });
-      }
-      addRecord('state_snapshot', { state: mutation.state });
+        addRecord('state_snapshot', { state: mutation.state });
 
-      const ledger = path.join(await this.runDir(id), 'ledger.log');
-      const boundaryPath = path.join(await this.runDir(id), 'boundary.json');
-      const payload = records.map((record) => `${JSON.stringify(record)}\n`).join('');
-      const newOffset = recovered.boundary.offset + Buffer.byteLength(payload);
-      const effectiveFault = faultAt || this.faults?.nextFault?.() || null;
+        const ledger = path.join(await this.runDir(id), 'ledger.log');
+        const boundaryPath = path.join(await this.runDir(id), 'boundary.json');
+        const payload = records.map((record) => `${JSON.stringify(record)}\n`).join('');
+        const newOffset = recovered.boundary.offset + Buffer.byteLength(payload);
+        const effectiveFault = faultAt || this.faults?.nextFault?.() || null;
+        let commitAdmission;
+        try {
+          commitAdmission = await acquireCollabWriteAdmission(
+            root,
+            `collab-store-commit:${id}:${process.pid}`,
+          );
+        } catch (error) {
+          if (error?.code === 'collab_admission_busy') {
+            lockLifecycle.skipRelease = true;
+          }
+          throw error;
+        }
+        lockLifecycle.admission = commitAdmission;
 
-      if (effectiveFault === 'beforeLedgerWrite') {
-        fail('ledger_write_failed', 'fault injection stopped the ledger before the append', {
-          boundaryCommitted: false,
-        });
-      }
-      const handle = await open(ledger, 'a', PRIVATE_FILE_MODE);
-      try {
-        await handle.writeFile(payload, 'utf8');
-      } catch (error) {
-        this.halted.set(id, error);
-        await handle.close().catch(() => {});
-        fail('ledger_write_failed', `ledger append failed: ${error?.message || String(error)}`, {
-          boundaryCommitted: false,
-        });
-      }
+        if (effectiveFault === 'beforeLedgerWrite') {
+          fail('ledger_write_failed', 'fault injection stopped the ledger before the append', {
+            boundaryCommitted: false,
+          });
+        }
+        const handle = await open(ledger, 'a', PRIVATE_FILE_MODE);
+        try {
+          await handle.writeFile(payload, 'utf8');
+        } catch (error) {
+          this.halted.set(id, error);
+          await handle.close().catch(() => {});
+          fail('ledger_write_failed', `ledger append failed: ${error?.message || String(error)}`, {
+            boundaryCommitted: false,
+          });
+        }
 
-      if (effectiveFault === 'afterAppendBeforeSync') {
-        await handle.close().catch(() => {});
-        fail('ledger_sync_failed', 'fault injection stopped the transaction before ledger fsync', {
-          boundaryCommitted: false,
-        });
-      }
-      try {
-        await handle.sync();
-      } catch (error) {
-        await handle.close().catch(() => {});
-        this.halted.set(id, error);
-        fail('ledger_sync_failed', `ledger fsync failed: ${error?.message || String(error)}`, {
-          boundaryCommitted: false,
-        });
-      } finally {
-        await handle.close().catch(() => {});
-      }
-      await assertOwned();
+        if (effectiveFault === 'afterAppendBeforeSync') {
+          await handle.close().catch(() => {});
+          fail('ledger_sync_failed', 'fault injection stopped the transaction before ledger fsync', {
+            boundaryCommitted: false,
+          });
+        }
+        try {
+          await handle.sync();
+        } catch (error) {
+          await handle.close().catch(() => {});
+          this.halted.set(id, error);
+          fail('ledger_sync_failed', `ledger fsync failed: ${error?.message || String(error)}`, {
+            boundaryCommitted: false,
+          });
+        } finally {
+          await handle.close().catch(() => {});
+        }
+        await assertOwned();
 
-      if (effectiveFault === 'afterLedgerSync') {
-        fail('boundary_publish_failed', 'fault injection stopped the transaction before boundary publication', {
-          boundaryCommitted: false,
-        });
-      }
+        if (effectiveFault === 'afterLedgerSync') {
+          fail('boundary_publish_failed', 'fault injection stopped the transaction before boundary publication', {
+            boundaryCommitted: false,
+          });
+        }
 
-      const boundary = makeBoundary({
-        runId: id,
-        seq,
-        offset: newOffset,
-        headDigest: prevDigest,
-      });
-      try {
-        await writeBoundary(boundaryPath, boundary);
-      } catch (error) {
-        this.halted.set(id, error);
-        fail('boundary_publish_failed', `committed boundary publication failed: ${error?.message || String(error)}`, {
-          boundaryCommitted: false,
-        });
-      }
-      if (effectiveFault === 'beforeLockRelease') {
-        lockLifecycle.skipRelease = true;
-      }
-
-      if (effectiveFault === 'afterBoundaryBeforeAck') {
-        fail('ack_delivery_failed', 'fault injection dropped the acknowledgement after boundary publication', {
-          boundaryCommitted: true,
+        const boundary = makeBoundary({
+          runId: id,
           seq,
+          offset: newOffset,
+          headDigest: prevDigest,
         });
-      }
-      if (mutation.receipt != null) return clone(mutation.receipt);
-      if (mutation.result !== undefined) return clone(mutation.result);
-      return clone(mutation.state);
-    }, lockLifecycle);
+        try {
+          await writeBoundary(boundaryPath, boundary);
+        } catch (error) {
+          this.halted.set(id, error);
+          fail('boundary_publish_failed', `committed boundary publication failed: ${error?.message || String(error)}`, {
+            boundaryCommitted: false,
+          });
+        }
+        if (effectiveFault === 'beforeLockRelease') {
+          lockLifecycle.skipRelease = true;
+        }
+
+        if (effectiveFault === 'afterBoundaryBeforeAck') {
+          fail('ack_delivery_failed', 'fault injection dropped the acknowledgement after boundary publication', {
+            boundaryCommitted: true,
+            seq,
+          });
+        }
+        if (mutation.receipt != null) return clone(mutation.receipt);
+        if (mutation.result !== undefined) return clone(mutation.result);
+        return clone(mutation.state);
+      }, lockLifecycle);
+    } finally {
+      const admission = lockLifecycle.admission;
+      lockLifecycle.admission = null;
+      if (admission) await admission.release();
+    }
   }
 
   async recover(runId, options = {}) {
     const id = ensureRunId(runId);
     const root = await canonicalRoot(this.controlRoot);
-    return withRunLock(root, id, async ({ assertOwned }) => {
+    if (options?.truncateUncommitted !== true) {
+      try {
+        return await this.#recoverUnlocked(id, { truncateUncommitted: false });
+      } catch (error) {
+        this.halted.set(id, error);
+        throw error;
+      }
+    }
+    const lockLifecycle = {
+      admission: null,
+      acquireAdmission: () => acquireCollabWriteAdmission(
+        root,
+        `collab-store-recover:${id}:${process.pid}`,
+      ),
+    };
+    return await withRunLock(root, id, async ({ assertOwned }) => {
       await assertOwned();
       try {
         return await this.#recoverUnlocked(id, options);
@@ -2581,7 +2884,7 @@ export class CollabStore {
         this.halted.set(id, error);
         throw error;
       }
-    });
+    }, lockLifecycle);
   }
 
   async withRunEffect(runId, effect) {
@@ -2634,34 +2937,40 @@ export class CollabStore {
     const bytes = Buffer.isBuffer(data) ? data : Buffer.from(String(data ?? ''), 'utf8');
     const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
     const dir = path.join(await this.runDir(id), 'artifacts');
-    await ensurePrivateDirectory(dir, `collaboration artifacts ${id}`);
-    const target = path.join(dir, digest.slice('sha256:'.length));
-    const temp = path.join(dir, `.${digest.slice(7)}.${process.pid}.${randomUUID()}.tmp`);
-    const handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
-    try {
-      await handle.writeFile(bytes);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    try {
-      await rename(temp, target);
-      await chmod(target, PRIVATE_FILE_MODE);
-      await syncDirectory(dir);
-    } finally {
-      await unlink(temp).catch(() => {});
-    }
-    const persisted = await readFile(target);
-    const verified = `sha256:${createHash('sha256').update(persisted).digest('hex')}`;
-    if (verified !== digest) {
-      fail('artifact_corrupt', `persisted artifact digest mismatch for ${artifactRef}`);
-    }
-    return {
-      artifactRef,
-      digest,
-      path: target,
-      bytes: bytes.length,
-    };
+    return withCollabWriteAdmission(
+      await canonicalRoot(this.controlRoot),
+      `collab-store-artifact:${id}:${process.pid}`,
+      async () => {
+        await ensurePrivateDirectory(dir, `collaboration artifacts ${id}`);
+        const target = path.join(dir, digest.slice('sha256:'.length));
+        const temp = path.join(dir, `.${digest.slice(7)}.${process.pid}.${randomUUID()}.tmp`);
+        const handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
+        try {
+          await handle.writeFile(bytes);
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        try {
+          await rename(temp, target);
+          await chmod(target, PRIVATE_FILE_MODE);
+          await syncDirectory(dir);
+        } finally {
+          await unlink(temp).catch(() => {});
+        }
+        const persisted = await readFile(target);
+        const verified = `sha256:${createHash('sha256').update(persisted).digest('hex')}`;
+        if (verified !== digest) {
+          fail('artifact_corrupt', `persisted artifact digest mismatch for ${artifactRef}`);
+        }
+        return {
+          artifactRef,
+          digest,
+          path: target,
+          bytes: bytes.length,
+        };
+      },
+    );
   }
 
   async #recoverUnlocked(runId, { truncateUncommitted = false } = {}) {
