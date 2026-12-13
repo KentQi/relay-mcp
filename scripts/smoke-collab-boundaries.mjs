@@ -312,6 +312,20 @@ test('windows_structural_records_use_native_canonical_roots', async () => {
     });
     const recovered = await store.recover(runId);
     assert.equal(recovered.state.run.executionRoot, record.executionRoot);
+    const lockPath = path.join(repo.root, '.relay', 'collab', '.locks', `${runId}.lock`);
+    const identities = [];
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await store.transact(runId, {}, (state) => {
+        const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+        assert.equal(lock.pid, process.pid);
+        assert.ok(lock.startToken.startsWith(`relay-process-start-v1:${process.platform}:`));
+        if (process.platform === 'win32') assert.match(lock.startToken, /:win32:[1-9]\d{16,18}$/);
+        identities.push(lock);
+        return { state };
+      });
+    }
+    assert.equal(identities[0].startToken, identities[1].startToken);
+    assert.notEqual(identities[0].generation, identities[1].generation);
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }

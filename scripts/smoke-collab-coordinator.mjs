@@ -5652,7 +5652,7 @@ test('writer_inventory_ignores_only_confirmed_exits_during_identity_lookup', asy
       '#!/bin/sh',
       '[ "$1" = "-axo" ] || exit 1',
       `echo '${pid} node src/cli.mjs'`,
-      `echo '${process.pid} node src/index.mjs'`,
+      `echo "${process.pid} node $PWD/src/index.mjs"`,
       '',
     ].join('\n'), { mode: 0o700 });
     const { stdout } = await execFile(process.execPath, ['--input-type=module', '-e', [

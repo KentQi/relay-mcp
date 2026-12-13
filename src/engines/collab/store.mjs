@@ -469,7 +469,7 @@ const parseRunLockRecord = (identity) => {
   }
 };
 
-const readPsStartToken = async (pid) => new Promise((resolve) => {
+const readSystemStartToken = async (binary, args, missingExit) => new Promise((resolve) => {
   let child;
   let timer = null;
   let output = '';
@@ -481,7 +481,8 @@ const readPsStartToken = async (pid) => new Promise((resolve) => {
     resolve(value);
   };
   try {
-    child = spawn('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+    child = spawn(binary, args, {
+      windowsHide: true,
       env: {
         ...process.env,
         LANG: 'C',
@@ -504,7 +505,7 @@ const readPsStartToken = async (pid) => new Promise((resolve) => {
   child.once('error', () => finish(undefined));
   child.once('close', (code) => {
     if (code === 0) finish(output.trim() || undefined);
-    else if (code === 1) finish(null);
+    else if (code === missingExit) finish(null);
     else finish(undefined);
   });
 });
@@ -529,9 +530,26 @@ const readLinuxProcessStartToken = async (pid) => {
 };
 
 const readProcessStartToken = async (pid) => {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
   if (process.platform === 'linux') return readLinuxProcessStartToken(pid);
+  if (process.platform === 'win32') {
+    const root = process.env.SystemRoot;
+    if (!root || !path.isAbsolute(root)) return undefined;
+    const powershell = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    // UTC ticks preserve the Windows creation time without locale or timezone loss.
+    // A missing PID is distinct from a disabled probe or access denial.
+    const ticks = await readSystemStartToken(powershell, [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+      `try { $p = [System.Diagnostics.Process]::GetProcessById(${pid}); `
+        + '[Console]::WriteLine($p.StartTime.ToUniversalTime().Ticks) } '
+        + 'catch [System.ArgumentException] { exit 3 } catch { exit 2 }',
+    ], 3);
+    if (ticks === null) return null;
+    if (!/^[1-9]\d{16,18}$/.test(ticks || '')) return undefined;
+    return `${PROCESS_START_TOKEN_PREFIX}win32:${ticks}`;
+  }
   if (process.platform !== 'darwin') return undefined;
-  const token = await readPsStartToken(pid);
+  const token = await readSystemStartToken('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], 1);
   return token ? `${PROCESS_START_TOKEN_PREFIX}darwin:${token}` : token;
 };
 
