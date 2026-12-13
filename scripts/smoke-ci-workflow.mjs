@@ -39,6 +39,7 @@ const LOCAL_TAGS = Object.freeze([
   '!foo@bar',
   '!foo%2Fbar',
   '!foo:bar',
+  '!=foo',
 ]);
 const ORIGINAL_TEST_COMMANDS = [
   'node scripts/smoke.mjs',
@@ -885,6 +886,15 @@ test('CI contract preserves quoted and commented tag-like text', () => {
   );
   const result = evaluateWorkflowJob(quoted, 'collab-fence');
   assert.equal(result.ok, true, result.message);
+});
+
+test('CI contract preserves scalar not-equal expressions', () => {
+  const workflow = read(CI_PATH);
+  assert.match(workflow, /if: runner\.os != 'Windows'/);
+  for (const jobName of ['core', 'collab-fence']) {
+    const result = evaluateWorkflowJob(workflow, jobName);
+    assert.equal(result.ok, true, `${jobName}: ${result.message}`);
+  }
 });
 
 test('CI contract rejects verbatim-tagged merge keys on jobs and steps', () => {

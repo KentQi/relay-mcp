@@ -967,6 +967,24 @@ const maskYamlQuotedSegments = (value) => {
   return masked;
 };
 
+const hasUnquotedYamlTag = (value) => {
+  const mappingColon = value.indexOf(':');
+  const keyContext = mappingColon === -1 ? value : value.slice(0, mappingColon);
+  if (keyContext.includes('!')) return true;
+  if (mappingColon === -1) return false;
+
+  const scalarContext = value.slice(mappingColon + 1);
+  for (let index = 0; index < scalarContext.length; index += 1) {
+    if (scalarContext[index] !== '!') continue;
+    if (scalarContext[index + 1] !== '=') return true;
+    const expressionPrefix = scalarContext.slice(0, index).trimEnd();
+    if (expressionPrefix === '' || /[({[,:?+-]$/.test(expressionPrefix)) {
+      return true;
+    }
+  }
+  return false;
+};
+
 const scanWorkflowYamlPreflight = (workflow) => {
   const lines = workflow.replace(/^\uFEFF/, '').split(/\r?\n/);
   for (const [index, line] of lines.entries()) {
@@ -989,12 +1007,9 @@ const scanWorkflowYamlPreflight = (workflow) => {
     if (splitYamlMapping(sequenceAdjusted)?.key === '<<') {
       return `workflow line ${index + 1} uses an unsupported YAML merge key`;
     }
-    const hasUnquotedYamlTag = [...unmasked].some((character, characterIndex) => (
-      character === '!' && unmasked[characterIndex + 1] !== '='
-    ));
     if (
       /(?:^|[\s[{,:])(?:&[A-Za-z0-9_-]+|\*[A-Za-z0-9_-]+)/.test(unmasked)
-      || hasUnquotedYamlTag
+      || hasUnquotedYamlTag(unmasked)
     ) {
       return `workflow line ${index + 1} uses an unsupported YAML anchor, alias, or tag`;
     }
