@@ -296,9 +296,6 @@ export const validateCollabExecutionFenceObservation = async (
 const sbplString = (value) =>
   `"${String(value).replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
 
-const sbplRegex = (value) =>
-  `#"${String(value).replaceAll('"', '""')}"`;
-
 const regexLiteral = (value) =>
   String(value).replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
 
@@ -384,7 +381,7 @@ const allowRule = (workspaceRoot, scope) => {
     return `(allow file-write* (subpath ${sbplString(prefix)}))`;
   }
   if (scope.includes('*')) {
-    return `(allow file-write* (regex ${sbplRegex(scopePathPattern(workspaceRoot, scope))}))`;
+    return `(allow file-write* (regex ${sbplString(scopePathPattern(workspaceRoot, scope))}))`;
   }
   const absolute = path.resolve(workspaceRoot, ...scope.split('/'));
   return `(allow file-write* (literal ${sbplString(absolute)}))`;

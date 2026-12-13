@@ -129,21 +129,58 @@ const assertExecutionFenceQuotedRootIsLiteral = async () => {
   const root = realpathSync.native(
     mkdtempSync(path.join(tmpdir(), 'relay-fence-root-quote-')),
   );
-  const workspace = path.join(root, 'ws"quote');
-  mkdirSync(path.join(workspace, 'src'), { recursive: true });
-  mkdirSync(path.join(workspace, '.tmp'), { recursive: true });
+  const observations = [];
   try {
-    const created = await createCollabExecutionFence({
-      workspaceRoot: workspace,
-      writeScope: ['src/*.mjs'],
-      tempRoot: path.join(workspace, '.tmp'),
-    });
-    assert.equal(created.ok, true, created.message);
+    const rootNames = ['ws"', 'ws""double', 'ws"quote', 'ws"quote#hash', 'workspace'];
+    for (const [index, rootName] of rootNames.entries()) {
+      const workspace = path.join(root, rootName);
+      const sibling = path.join(root, `sibling-${index}`);
+      mkdirSync(path.join(workspace, 'src'), { recursive: true });
+      mkdirSync(path.join(workspace, '.tmp'), { recursive: true });
+      mkdirSync(path.join(sibling, 'src'), { recursive: true });
+      const writeScope = ['src/*.mjs'];
+      for (const [relativePath, expectedAllowed] of [
+        ['src/entry.mjs', true],
+        ['src/entry.tmp', false],
+        ['other.txt', false],
+      ]) {
+        assert.equal(
+          collabWriteScopeAllows(writeScope, relativePath),
+          expectedAllowed,
+          `${rootName}: ${relativePath}`,
+        );
+      }
+      const created = await createCollabExecutionFence({
+        workspaceRoot: workspace,
+        writeScope,
+        tempRoot: path.join(workspace, '.tmp'),
+      });
+      assert.equal(created.ok, true, `${rootName}: ${created.message}`);
 
-    const allowedTarget = path.join(created.fence.workspaceRoot, 'src', 'entry.mjs');
-    const allowed = runFencedWrite(created.fence, allowedTarget, 'allowed\n');
-    assert.equal(allowed.status, 0, allowed.stderr || allowed.stdout);
-    assert.equal(readFileSync(allowedTarget, 'utf8'), 'allowed\n');
+      for (const [kind, target, expectedAllowed] of [
+        ['allowed', path.join(workspace, 'src', 'entry.mjs'), true],
+        ['wrong-extension', path.join(workspace, 'src', 'entry.tmp'), false],
+        ['outside-scope', path.join(workspace, 'other.txt'), false],
+        ['outside-root', path.join(sibling, 'src', 'entry.mjs'), false],
+      ]) {
+        const result = runFencedWrite(created.fence, target, `${kind}\n`);
+        observations.push({
+          rootName,
+          kind,
+          expectedAllowed,
+          status: result.status,
+          exists: existsSync(target),
+          content: existsSync(target) ? readFileSync(target, 'utf8') : null,
+          stderr: result.stderr?.split('\n')[0] || null,
+        });
+      }
+    }
+    const failures = observations.filter((item) => (
+      item.expectedAllowed
+        ? item.status !== 0 || !item.exists || item.content !== 'allowed\n'
+        : item.status === 0 || item.exists
+    ));
+    assert.deepEqual(failures, []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
