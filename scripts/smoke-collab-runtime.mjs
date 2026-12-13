@@ -7252,6 +7252,65 @@ test('recovery_rejects_allow_result_envelope_for_foreign_adapter_alias', async (
   }
 });
 
+test('recovery_rejects_foreign_alias_on_text_result_wrapper', async () => {
+  const adapter = createCodexAppServerAdapter();
+  for (const [label, binding] of [
+    ['turn', { turn_id: 'turn-from-another-session' }],
+    ['adapter', { adapter_id: 'adapter-from-another-session' }],
+  ]) {
+    const fixture = await createPermissionRecoveryFixture({
+      adapter,
+      sessionId: `session-codex-result-wrapper-${label}`,
+      siblingId: `official-codex-result-wrapper-${label}-sibling`,
+      consumedId: `official-codex-result-wrapper-${label}-consumed`,
+      includeSibling: false,
+      includeTermination: false,
+    });
+    fixture.approval.decision = 'allow';
+    fixture.turn.events.find(
+      (event) => event.type === 'authorization_ack',
+    ).data.decision = 'allow';
+    fixture.turn.events.push(
+      {
+        seq: 11,
+        turnId: fixture.turn.turnId,
+        type: 'result',
+        data: {
+          text: JSON.stringify({
+            outcome: 'propose',
+            body: { acceptedDespiteWrapper: label },
+          }),
+          ...binding,
+        },
+      },
+      {
+        seq: 12,
+        turnId: fixture.turn.turnId,
+        type: 'termination',
+        data: { completed: true },
+      },
+    );
+
+    const recovered = await fixture.runtime.reconcilePermissionDecision({
+      run: fixture.run,
+      pendingApproval: fixture.approval,
+      adapter,
+      session: fixture.session,
+      cursor: fixture.approval.providerEventSeq,
+    });
+    assert.equal(recovered.ok, false, `${label}: ${JSON.stringify(recovered)}`);
+    assert.equal(recovered.status, 'effect_unknown', `${label}: ${JSON.stringify(recovered)}`);
+    assert.equal(recovered.code, 'effect_unknown', `${label}: ${JSON.stringify(recovered)}`);
+    for (const field of ['result', 'capture', 'outcome', 'body', 'waitingOn']) {
+      assert.equal(
+        Object.hasOwn(recovered, field),
+        false,
+        `${label}: foreign wrapper alias must not expose ${field}: ${JSON.stringify(recovered)}`,
+      );
+    }
+  }
+});
+
 test('recovery_rejects_allow_result_after_cursor_excluded_termination', async () => {
   const adapter = createCodexAppServerAdapter();
   const fixture = await createPermissionRecoveryFixture({
@@ -7302,6 +7361,66 @@ test('recovery_rejects_allow_result_after_cursor_excluded_termination', async ()
       Object.hasOwn(recovered, field),
       false,
       `cursor-excluded termination must not expose ${field}: ${JSON.stringify(recovered)}`,
+    );
+  }
+});
+
+test('recovery_uses_earliest_post_ack_termination_boundary', async () => {
+  const adapter = createCodexAppServerAdapter();
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-codex-earliest-termination-boundary',
+    siblingId: 'official-codex-earliest-termination-boundary-sibling',
+    consumedId: 'official-codex-earliest-termination-boundary-consumed',
+    includeSibling: false,
+    includeTermination: false,
+  });
+  fixture.approval.decision = 'allow';
+  fixture.turn.events.find(
+    (event) => event.type === 'authorization_ack',
+  ).data.decision = 'allow';
+  fixture.turn.events.push(
+    {
+      seq: 11,
+      turnId: fixture.turn.turnId,
+      type: 'termination',
+      data: { completed: true, reason: 'first termination' },
+    },
+    {
+      seq: 12,
+      turnId: fixture.turn.turnId,
+      type: 'result',
+      data: {
+        text: JSON.stringify({
+          outcome: 'propose',
+          body: { afterTermination: true },
+        }),
+      },
+    },
+    {
+      seq: 13,
+      turnId: fixture.turn.turnId,
+      type: 'termination',
+      data: { completed: true, reason: 'later termination' },
+    },
+  );
+  fixture.turn.continuationTermination = { completed: true };
+
+  const recovered = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter,
+    session: fixture.session,
+    cursor: 11,
+  });
+  assert.equal(recovered.ok, false, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'effect_unknown', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'effect_unknown', JSON.stringify(recovered));
+  for (const field of ['result', 'capture', 'outcome', 'body', 'waitingOn']) {
+    assert.equal(
+      Object.hasOwn(recovered, field),
+      false,
+      `earlier termination must not expose ${field}: ${JSON.stringify(recovered)}`,
     );
   }
 });

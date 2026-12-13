@@ -337,8 +337,20 @@ const permissionResultBindingMismatch = (result, { turnId, adapterId }) => {
   return null;
 };
 
+const permissionResultContent = (value) => (
+  value
+  && typeof value === 'object'
+  && !Array.isArray(value)
+  && !explicitReplyEnvelope(value)
+  && own(value, 'result')
+    ? value.result
+    : value
+);
+
 const normalizePermissionResult = (value, { turnId, adapterId }) => {
-  const payload = parseStructuredResult(value, { adapterId });
+  const payload = parseStructuredResult(permissionResultContent(value), {
+    adapterId,
+  });
   return {
     payload,
     bindingMismatch: (
@@ -346,6 +358,43 @@ const normalizePermissionResult = (value, { turnId, adapterId }) => {
       || permissionResultBindingMismatch(payload, { turnId, adapterId })
     ),
   };
+};
+
+const earliestTerminationAfterAcknowledgement = (
+  events,
+  acknowledgement,
+) => {
+  const acknowledgementSeq = acknowledgement?.seq;
+  const acknowledgementIndex = events.findLastIndex((event) => (
+    event === acknowledgement
+    || (
+      Number.isSafeInteger(acknowledgementSeq)
+      && event?.seq === acknowledgementSeq
+      && (
+        event?.type === 'authorization_ack'
+        || event?.type === 'authorization.ack'
+      )
+    )
+  ));
+  return events.reduce((earliest, event, index) => {
+    if (event?.type !== 'termination') return earliest;
+    const followsAcknowledgement = (
+      Number.isSafeInteger(acknowledgementSeq)
+      && Number.isSafeInteger(event.seq)
+        ? event.seq > acknowledgementSeq
+        : acknowledgementIndex >= 0 && index > acknowledgementIndex
+    );
+    if (!followsAcknowledgement) return earliest;
+    if (!earliest) return { event, index };
+    if (
+      Number.isSafeInteger(event.seq)
+      && Number.isSafeInteger(earliest.event.seq)
+      && event.seq < earliest.event.seq
+    ) {
+      return { event, index };
+    }
+    return earliest;
+  }, null);
 };
 
 const permissionContinuationEvidence = (receipt, {
@@ -2845,6 +2894,9 @@ export class CollabRuntime {
       : (Array.isArray(read.result?.events)
           ? sanitize(read.result.events)
           : (Array.isArray(read.data?.events) ? sanitize(read.data.events) : []));
+    const persistedEvents = Array.isArray(officialTurn.events)
+      ? officialTurn.events
+      : [];
     const foreignTurn = events.find((event) => (
       event?.turnId !== undefined
       && event.turnId !== pendingApproval.turnId
@@ -2904,32 +2956,47 @@ export class CollabRuntime {
           : 'official events do not prove that the decision was delivered',
       );
     }
-
-    const resultIndex = events.findLastIndex((event) => event?.type === 'result');
-    const windowTerminationIndex = events.findLastIndex(
-      (event) => event?.type === 'termination',
+    const acknowledgementOrderingSequence = Math.min(
+      ...completeAcknowledgements
+        .filter(acknowledgementMatches)
+        .map((event) => event.seq),
+      ...persistedEvents
+        .filter((event) => (
+          (
+            event?.type === 'authorization_ack'
+            || event?.type === 'authorization.ack'
+          )
+          && completeRecoveryAcknowledgement(event)
+          && acknowledgementMatches(event)
+        ))
+        .map((event) => event.seq),
     );
+    const resultIndex = events.findLastIndex((event) => event?.type === 'result');
     const resultEntry = resultIndex >= 0 ? events[resultIndex] : null;
-    const windowTerminationEntry = windowTerminationIndex >= 0
-      ? events[windowTerminationIndex]
-      : null;
-    const persistedEvents = Array.isArray(officialTurn.events)
-      ? officialTurn.events
-      : [];
-    const persistedTerminationIndex = persistedEvents.findLastIndex((event) => (
-      event?.type === 'termination'
+    const acknowledgementBoundary = {
+      seq: acknowledgementOrderingSequence,
+    };
+    const windowTermination = earliestTerminationAfterAcknowledgement(
+      events,
+      acknowledgementBoundary,
+    );
+    const persistedTermination = earliestTerminationAfterAcknowledgement(
+      persistedEvents,
+      acknowledgementBoundary,
+    );
+    const terminationBoundary = (
+      persistedTermination
       && (
-        !Number.isSafeInteger(exactAcknowledgement.seq)
-        || !Number.isSafeInteger(event.seq)
-        || event.seq > exactAcknowledgement.seq
+        !windowTermination
+        || (
+          Number.isSafeInteger(persistedTermination.event.seq)
+          && Number.isSafeInteger(windowTermination.event.seq)
+          && persistedTermination.event.seq <= windowTermination.event.seq
+        )
       )
-    ));
-    const persistedTerminationEntry = persistedTerminationIndex >= 0
-      ? persistedEvents[persistedTerminationIndex]
-      : null;
-    const terminationEntry = windowTerminationEntry || persistedTerminationEntry;
-    const termination = windowTerminationEntry?.data
-      ?? persistedTerminationEntry?.data
+    ) ? persistedTermination : windowTermination;
+    const terminationEntry = terminationBoundary?.event || null;
+    const termination = terminationEntry?.data
       ?? terminationEvidenceOf({ turn: officialTurn });
     if (!Number.isSafeInteger(pendingApproval.providerEventSeq)) {
       return failure(
@@ -3093,12 +3160,14 @@ export class CollabRuntime {
           && resultEntry.seq > terminationEntry.seq
         )
         || (
-          windowTerminationEntry
-          && resultIndex > windowTerminationIndex
+          windowTermination
+          && terminationBoundary === windowTermination
+          && resultIndex > windowTermination.index
         )
         || (
-          !windowTerminationEntry
-          && persistedEvents.indexOf(resultEntry) > persistedTerminationIndex
+          persistedTermination
+          && terminationBoundary === persistedTermination
+          && persistedEvents.indexOf(resultEntry) > persistedTermination.index
         )
       )
     ) {
@@ -3108,9 +3177,7 @@ export class CollabRuntime {
         'permission result was observed after turn termination',
       );
     }
-    const result = resultEntry.data?.result
-      ?? resultEntry.data?.text
-      ?? resultEntry.data
+    const result = resultEntry.data
       ?? resultEntry.result
       ?? resultEntry.text;
     const {
