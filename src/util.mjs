@@ -163,11 +163,14 @@ export const LITERAL_GIT_ENV = Object.freeze({
   GIT_NO_REPLACE_OBJECTS: '1',
   GIT_OPTIONAL_LOCKS: '0',
 });
-export const NO_HOOKS_PATH = process.platform === 'win32' ? 'NUL' : '/dev/null';
-export const NULL_CONFIG_PATH = process.platform === 'win32' ? 'NUL' : '/dev/null';
+export const gitNullDevicePath = (platform = process.platform) =>
+  platform === 'win32' ? 'NUL' : '/dev/null';
+export const NO_HOOKS_PATH = gitNullDevicePath();
+export const NULL_CONFIG_PATH = gitNullDevicePath();
 
 const TRUSTED_PROCESS_ENV_KEYS = new Set([
-  'PATH', 'HOME', 'HOMEDRIVE', 'HOMEPATH', 'TMPDIR', 'TMP', 'TEMP',
+  'PATH', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'XDG_CONFIG_HOME',
+  'TMPDIR', 'TMP', 'TEMP',
   'SHELL', 'COMSPEC', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR',
   'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TZ',
   'USER', 'LOGNAME', 'USERNAME',
@@ -190,12 +193,11 @@ export const trustedGitEnvironment = (
   ...(literalLast ? extra : LITERAL_GIT_ENV),
   ...(literalLast ? LITERAL_GIT_ENV : extra),
   GIT_CONFIG_NOSYSTEM: '1',
-  GIT_CONFIG_GLOBAL: NULL_CONFIG_PATH,
 });
 
 // execFile('git', ['-C', root, ...args]) 包装:8 秒超时,永不抛错
 // 返回 {ok, stdout, stderr};ok = exit 0
-// env 只用于给单条 git 命令追加环境(如抢救快照的临时 GIT_INDEX_FILE),不读也不改全局配置。
+// env 只用于给单条 git 命令追加环境(如抢救快照的临时 GIT_INDEX_FILE);默认全局配置保留只读语义。
 const rawGitRun = async (root, ...rest) => {
   const last = rest[rest.length - 1];
   const opts = last && typeof last === 'object' && !Array.isArray(last) && last.__gitOpts === true ? last : null;
@@ -252,9 +254,23 @@ export const disabledFilterArgs = async (root) => {
     const commonDir = commonDirPointer
       ? path.resolve(adminDir, commonDirPointer.trim())
       : adminDir;
+    const homes = new Set([
+      process.env.HOME,
+      process.env.USERPROFILE,
+      process.env.HOMEDRIVE && process.env.HOMEPATH
+        ? `${process.env.HOMEDRIVE}${process.env.HOMEPATH}`
+        : '',
+    ].filter(Boolean));
+    const globalConfigs = [];
+    for (const home of homes) {
+      globalConfigs.push(path.join(home, '.gitconfig'));
+      const xdgRoot = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
+      globalConfigs.push(path.join(xdgRoot, 'git', 'config'));
+    }
     const configs = await Promise.all([
       readOptional(path.join(commonDir, 'config')),
       readOptional(path.join(adminDir, 'config.worktree')),
+      ...globalConfigs.map(readOptional),
     ]);
     return configs.some((text) => (
       typeof text === 'string'
@@ -265,7 +281,7 @@ export const disabledFilterArgs = async (root) => {
   const configured = await rawGitRun(
     root,
     'config',
-    '--local',
+    '--includes',
     '--name-only',
     '--get-regexp',
     '^filter\\..*\\.(clean|smudge|process)$',
@@ -333,7 +349,6 @@ export const gitRun = async (root, ...input) => {
       ...(options.env || {}),
       ...LITERAL_GIT_ENV,
       GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: NULL_CONFIG_PATH,
     },
   });
   const { exitCode, message, ...publicResult } = result;
