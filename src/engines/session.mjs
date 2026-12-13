@@ -2169,10 +2169,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
     doneTask || null,
     cfg,
     gateExecutionRoot,
-    {
-      ...acceptanceOptions,
-      runProjectTest: !collabResultOnly,
-    },
+    acceptanceOptions,
   );
   // done_tasks[]:每个额外任务也要各自通过它自己的「验收:」行——不能借主任务的测试蒙混。
   for (const t of extraTasks) {
@@ -2243,6 +2240,10 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
         candidateId: collabFinalize.candidateId,
         treeSha: collabFinalize.treeSha || null,
         acceptanceRoot: gateExecutionRoot,
+        sourceRoot: collabFinalize.sourceRoot,
+        sourceHead: collabFinalize.sourceHead,
+        sourceTree: collabFinalize.sourceTree,
+        executed: acc.executed,
         acceptanceDigest: sha256Hex(JSON.stringify({
           acceptance: {
             executed: acc.executed,
@@ -2264,7 +2265,15 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
       out.push('## 协作验收落账失败 — 未提交', '',
         `候选验收通过,但持久化验收证据失败:${flattenText(error?.message || String(error)).slice(0, 500)}`, '',
         '本次未更新 TASKS/LOG、未提交、未释放认领。修复存储后重跑同一 finalizeId。');
-      return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+      return {
+        content: [{ type: 'text', text: out.join('\n') }],
+        isError: true,
+        details: {
+          collabFinalizeErrorCode: error?.code === 'candidate_changed'
+            ? 'candidate_changed'
+            : null,
+        },
+      };
     }
   }
   // {{evidence}} 的数据源:此刻 verify 与验收均已通过(否则已提前返回),它们就是提交信息的证据
