@@ -531,6 +531,60 @@ const runProcessCleanupSelfTest = async () => {
   }
 };
 
+const offlineEvidenceHeader = (gateNonce) => ({
+  schemaVersion: 2,
+  contract: 'relay-collab-offline-gate-v2',
+  gateRunId: randomUUID(),
+  gateNonce,
+});
+
+const realGateArguments = (acceptanceRoot, reportPath, profiles) => [
+  'scripts/e2e-collab.mjs',
+  '--real',
+  '--acceptance-root',
+  acceptanceRoot,
+  '--report',
+  reportPath,
+  '--profiles',
+  profiles,
+];
+
+const checkOfflineDelegation = async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-delegation-'));
+  try {
+    const { env } = await createOfflineExecutionEnvironment(root);
+    const [target, ...args] = realGateArguments(root, path.join(root, 'report.json'), 'fixture');
+    const inspect = (flag) => JSON.parse(execFileSync(process.execPath, [target, flag], {
+      cwd: ROOT, env, encoding: 'utf8', timeout: 30000,
+    }));
+    const plan = inspect('--plan');
+    const checks = inspect('--self-test');
+    const nonce = randomBytes(32).toString('hex');
+    const header = offlineEvidenceHeader(nonce);
+    const nonceMismatch = checks.offlineGateControls?.nonceMismatch?.code;
+    const gateNonceBinding = header.gateNonce === nonce
+      && plan.offlineEvidenceBinding?.gateNonce === true
+      && nonceMismatch === 'offline_gate_binding_invalid';
+    const realDelegatesToE2e = plan.mode === 'plan'
+      && plan.providerRunsStarted === false && checks.providerRunsStarted === false
+      && checks.status === 'passed' && plan.offlineEvidenceContract === header.contract
+      && args[0] === plan.realRequiresFlag && args[5] === plan.realRequiresProfiles;
+    if (!gateNonceBinding || !realDelegatesToE2e) {
+      throw new Error('offline gate and e2e evidence contracts disagree');
+    }
+    return {
+      offlineEvidenceContract: header.contract,
+      gateNonceBinding,
+      realDelegatesToE2e,
+      delegationControl: {
+        target, mode: plan.mode, providerRunsStarted: checks.providerRunsStarted, nonceMismatch,
+      },
+    };
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+};
+
 const runGateSelfTest = async () => {
   const fixtureRoot = realpathSync(ROOT);
   const processCleanup = await runProcessCleanupSelfTest();
@@ -708,11 +762,9 @@ const runGateSelfTest = async () => {
     businessProcessesStarted: false,
     missingSuiteFailureClosed: missingFixture.ok === false,
     duplicateSuiteFailureClosed: duplicateFixture.ok === false,
-    offlineEvidenceContract: 'relay-collab-offline-gate-v2',
+    ...await checkOfflineDelegation(),
     processCleanup,
     runnerIntegrity,
-    gateNonceBinding: true,
-    realDelegatesToE2e: true,
     fixtureProcessesStarted: Object.keys(controlEvidence).length
       + (processCleanup.timeout.status === 'passed' ? 1 : 0),
     controls: {
@@ -1111,10 +1163,7 @@ const buildOfflineEvidence = async (
   const strictBlocking = strictBlockingCapabilities(capabilityStatuses);
   const gateStatus = offlineGateStatus({ strict, strictReady, strictBlocking });
   return {
-    schemaVersion: 2,
-    contract: 'relay-collab-offline-gate-v2',
-    gateRunId: randomUUID(),
-    gateNonce,
+    ...offlineEvidenceHeader(gateNonce),
     gateStartedAt,
     generatedAt,
     sourceRoot,
@@ -1389,16 +1438,7 @@ const executeRealGate = async (offline) => {
   const result = await runChild(
     'P8 real acceptance',
     process.execPath,
-    [
-      'scripts/e2e-collab.mjs',
-      '--real',
-      '--acceptance-root',
-      acceptanceRoot,
-      '--report',
-      reportPath,
-      '--profiles',
-      profilesPath,
-    ],
+    realGateArguments(acceptanceRoot, reportPath, profilesPath),
     { timeoutMs: realTimeoutMs },
   );
   if (!result.ok) {

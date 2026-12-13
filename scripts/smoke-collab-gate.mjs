@@ -712,6 +712,12 @@ test('gate_self_test_rejects_missing_or_duplicate_suites_with_fixture_only_child
   assert.equal(summary.offlineEvidenceContract, 'relay-collab-offline-gate-v2');
   assert.equal(summary.gateNonceBinding, true);
   assert.equal(summary.realDelegatesToE2e, true);
+  assert.deepEqual(summary.delegationControl, {
+    target: 'scripts/e2e-collab.mjs',
+    mode: 'plan',
+    providerRunsStarted: false,
+    nonceMismatch: 'offline_gate_binding_invalid',
+  });
   assert.equal(summary.sourceBindingControls.clean.status, 'allowed');
   assert.equal(
     summary.sourceBindingControls.dirty.code,
