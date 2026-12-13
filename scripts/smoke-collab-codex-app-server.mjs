@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // Offline contract for the official Codex app-server stdio adapter.
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
+import { createJsonlRpc } from '../src/engines/collab/adapters/jsonl-rpc.mjs';
 import {
   chmodSync,
   existsSync,
@@ -727,6 +730,42 @@ rl.on('line', (line) => {
   });
   const stubbornEvidence = await stubborn.close();
   assert.deepEqual(stubbornEvidence.signals, ['SIGTERM', 'SIGKILL']);
+});
+
+test('jsonl_rpc_stalled_permission_write_is_bounded_and_late_success_is_ignored', async () => {
+  for (const reason of ['timeout', 'close', 'exit', 'stdin']) {
+    let finishWrite;
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new Writable({ write(chunk, encoding, done) { finishWrite = done; } }),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill(signal) { this.emit('close', null, signal); },
+    });
+    const rpc = createJsonlRpc({
+      child,
+      requestTimeoutMs: reason === 'timeout' ? 40 : 5000,
+      closeTimeoutMs: 10,
+    });
+    const response = rpc.respond('approval', { decision: 'allow' });
+    assert.equal(typeof finishWrite, 'function');
+    let guard;
+    const bounded = Promise.race([response, new Promise((resolve) => {
+      guard = setTimeout(() => resolve('delivery did not settle'), 1000);
+    })]);
+    try {
+      if (reason === 'close') void rpc.close({ force: true });
+      if (reason === 'exit') child.emit('close', 0, null);
+      if (reason === 'stdin') child.stdin.destroy();
+      const code = { timeout: 'write_timeout', close: 'rpc_closed', exit: 'process_exited', stdin: 'write_failed' }[reason];
+      await assert.rejects(bounded, { code });
+      finishWrite();
+      await assert.rejects(response, { code });
+      if (reason === 'timeout') assert.equal(rpc.getEvidence().exited, true);
+    } finally {
+      clearTimeout(guard);
+      await rpc.close({ force: true });
+    }
+  }
 });
 
 test('jsonl_rpc_rejects_untrusted_execution_fence_before_spawn', async (t) => {

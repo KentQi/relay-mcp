@@ -119,6 +119,8 @@ export const createJsonlRpc = (options = {}) => {
   );
 
   const pending = new Map();
+  // Reverse requests (including permission decisions) have no request timer.
+  const writes = new Set();
   const signals = [];
   const decoder = new StringDecoder('utf8');
   let stdoutBuffer = '';
@@ -139,6 +141,7 @@ export const createJsonlRpc = (options = {}) => {
 
   const rejectPending = (code, message, details = null) => {
     const error = new JsonlRpcError(code, message, details);
+    for (const finish of writes) finish(error);
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(error);
@@ -148,15 +151,30 @@ export const createJsonlRpc = (options = {}) => {
   };
 
   const sendMessage = async (message) => {
-    if (closed || !child.stdin.writable) {
+    if (closed || closing || !child.stdin.writable) {
       throw new JsonlRpcError('rpc_closed', 'JSONL RPC process is closed');
     }
     const payload = `${JSON.stringify(message)}\n`;
     await new Promise((resolve, reject) => {
-      child.stdin.write(payload, (error) => {
-        if (error) reject(new JsonlRpcError('write_failed', error.message));
+      const finish = (error) => {
+        if (!writes.delete(finish)) return;
+        clearTimeout(timer);
+        if (error) reject(error);
         else resolve();
-      });
+      };
+      const timer = setTimeout(() => {
+        finish(new JsonlRpcError('write_timeout', 'JSONL RPC stdin write timed out'));
+        // Delivery is indeterminate. Do not reuse a blocked transport.
+        void close({ force: true });
+      }, defaultRequestTimeoutMs);
+      writes.add(finish);
+      try {
+        child.stdin.write(payload, (error) => {
+          finish(error && new JsonlRpcError('write_failed', error.message));
+        });
+      } catch (error) {
+        finish(new JsonlRpcError('write_failed', error.message));
+      }
     });
   };
 
@@ -259,7 +277,7 @@ export const createJsonlRpc = (options = {}) => {
       throw new JsonlRpcError('invalid_message', 'JSONL RPC message must be an object');
     }
     if (typeof message.method === 'string' && Object.hasOwn(message, 'id')) {
-      void handleServerRequest(message);
+      void handleServerRequest(message).catch((error) => options.onError?.(asError(error)));
       return;
     }
     if (Object.hasOwn(message, 'id')) {
@@ -377,6 +395,9 @@ export const createJsonlRpc = (options = {}) => {
     if (!closing && !closed) {
       rejectPending('write_failed', error.message);
     }
+  });
+  child.stdin.on('close', () => {
+    if (writes.size) rejectPending('write_failed', 'JSONL RPC stdin closed during write');
   });
   child.on('error', (error) => {
     options.onError?.(asError(error));
