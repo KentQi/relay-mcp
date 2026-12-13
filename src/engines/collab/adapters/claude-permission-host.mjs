@@ -26,6 +26,8 @@ export const CLAUDE_PERMISSION_HOST_SERVER_NAME = 'relay_permission';
 export const CLAUDE_PERMISSION_HOST_TOOL_NAME = 'decide';
 export const CLAUDE_PERMISSION_HOST_STDOUT_LIMIT_BYTES = 4 * 1024 * 1024;
 export const CLAUDE_PERMISSION_HOST_STDERR_LIMIT_BYTES = 1024 * 1024;
+export const CLAUDE_PERMISSION_HOST_DEFAULT_RESPONSE_DELIVERY_TIMEOUT_MS = 1000;
+export const CLAUDE_PERMISSION_HOST_MAX_RESPONSE_DELIVERY_TIMEOUT_MS = 5000;
 
 const MODULE_PATH = fileURLToPath(import.meta.url);
 const SESSION_UUID_RE =
@@ -379,6 +381,7 @@ export const defaultRunCommand = async ({
       }
     };
     const consumeStdoutLines = (chunk) => {
+      if (typeof onStdoutLine !== 'function') return;
       stdoutLineBuffer += chunk;
       let newline = stdoutLineBuffer.indexOf('\n');
       while (newline >= 0) {
@@ -544,6 +547,8 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     command: CLAUDE_PERMISSION_HOST_DEFAULT_BINARY,
   });
   const runCommand = options.runCommand || options.runTransport || defaultRunCommand;
+  const permissionBrokerFactory =
+    options.permissionBrokerFactory || createPermissionBroker;
   const mcpServerName = String(options.mcpServerName || CLAUDE_PERMISSION_HOST_SERVER_NAME);
   const permissionToolName = String(
     options.permissionToolName || CLAUDE_PERMISSION_HOST_TOOL_NAME,
@@ -559,6 +564,15 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
   const permissionTtlMs = Number.isFinite(options.permissionTtlMs)
     ? Math.max(1000, Math.min(options.permissionTtlMs, 3_600_000))
     : 300_000;
+  const responseDeliveryTimeoutMs = Number.isFinite(options.responseDeliveryTimeoutMs)
+    ? Math.max(
+        25,
+        Math.min(
+          options.responseDeliveryTimeoutMs,
+          CLAUDE_PERMISSION_HOST_MAX_RESPONSE_DELIVERY_TIMEOUT_MS,
+        ),
+      )
+    : CLAUDE_PERMISSION_HOST_DEFAULT_RESPONSE_DELIVERY_TIMEOUT_MS;
   const terminationGraceMs = Number.isFinite(options.terminationGraceMs)
     ? Math.max(25, Math.min(options.terminationGraceMs, 10_000))
     : 1000;
@@ -705,8 +719,11 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     return ack;
   };
 
-  const resolvePendingForTurn = (turn, status, message) => {
+  const resolvePendingForTurn = (turn, status, message, deliveryError) => {
     for (const pending of pendingPermissions.values()) {
+      if (pending.turn === turn) {
+        pending.failResponseDelivery(deliveryError);
+      }
       if (
         pending.turn === turn
         && pending.request.status === 'pending'
@@ -821,6 +838,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         turn.status === 'cancelled'
           ? 'Denied because the Relay turn was cancelled'
           : 'Denied because the Relay turn terminated',
+        turn.status === 'cancelled' ? 'turn_cancelled' : 'turn_finished',
       );
       await runtime?.broker?.close().catch(() => {});
       turn.mcpClosed = true;
@@ -967,9 +985,14 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       ? raw.tool_use_id
       : null;
     let responseDeliverySettled = false;
+    let responseDeliveryTimer = null;
     const reportResponseDelivery = (evidence) => {
-      if (responseDeliverySettled) return;
+      if (responseDeliverySettled) return false;
       responseDeliverySettled = true;
+      if (responseDeliveryTimer) {
+        clearTimeout(responseDeliveryTimer);
+        responseDeliveryTimer = null;
+      }
       const associationMatches =
         expectedToolUseId === null
         || (
@@ -984,6 +1007,20 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         officialRequestId: evidence?.officialRequestId || null,
         error: evidence?.error || null,
       });
+      return true;
+    };
+    const failResponseDelivery = (error) => reportResponseDelivery({
+      written: false,
+      toolUseId: expectedToolUseId,
+      officialRequestId: expectedToolUseId,
+      error,
+    });
+    const armResponseDelivery = () => {
+      if (responseDeliverySettled || responseDeliveryTimer) return;
+      responseDeliveryTimer = setTimeout(() => {
+        failResponseDelivery('response_delivery_timeout');
+      }, responseDeliveryTimeoutMs);
+      responseDeliveryTimer.unref?.();
     };
     if (typeof observeResponseWrite === 'function') {
       observeResponseWrite(reportResponseDelivery);
@@ -999,6 +1036,8 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       request,
       responseResolve: deferred.resolve,
       responseDelivered,
+      armResponseDelivery,
+      failResponseDelivery,
       session,
       turn,
       consumedAt: null,
@@ -1459,7 +1498,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         turnId,
         allowedTools: [...profile.allowedTools],
       };
-      const broker = await createPermissionBroker({
+      const broker = await permissionBrokerFactory({
         identity: permissionIdentity,
         token: brokerToken,
         connectionTimeoutMs: permissionTtlMs + 5000,
@@ -1731,6 +1770,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           { session: pending.session, turn: pending.turn },
         );
       }
+      pending.armResponseDelivery();
       const delivery = await pending.responseDelivered;
       if (!delivery.ok) {
         return failure(
@@ -1864,6 +1904,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         turn,
         'denied',
         'Denied because the Relay turn was cancelled',
+        'turn_cancelled',
       );
       notifyTurn(turn);
       runtime.processControl.terminate('cancelled');

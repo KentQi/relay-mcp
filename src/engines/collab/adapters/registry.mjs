@@ -164,6 +164,7 @@ export const defaultCommandRunner = async ({
       }
     };
     const consumeStdoutLines = (chunk) => {
+      if (typeof onStdoutLine !== 'function') return;
       stdoutLineBuffer += chunk;
       let newline = stdoutLineBuffer.indexOf('\n');
       while (newline >= 0) {

@@ -146,6 +146,21 @@ const waitFor = async (
   assert.fail(message);
 };
 
+const within = async (value, timeoutMs, message) =>
+  new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    Promise.resolve(value).then(
+      (result) => {
+        clearTimeout(timer);
+        resolve(result);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+
 const mcpServerFromAudit = (turn) => {
   const argv = turn?.audit?.argv;
   assert.equal(Array.isArray(argv), true);
@@ -246,6 +261,47 @@ const beginClaudeBrokerPermission = async ({
   const pending = await turnPromise;
   assert.equal(pending.status, 'permission_required', JSON.stringify(pending));
   return { pending, provider };
+};
+
+const createDeferredPermissionBroker = ({
+  request,
+  closeDelayMs = 0,
+}) => {
+  let permissionHandler = null;
+  let responseWriteObserver = null;
+  let resolveCreated;
+  const created = new Promise((resolve) => {
+    resolveCreated = resolve;
+  });
+  const brokerFactory = async ({ onPermission }) => {
+    permissionHandler = onPermission;
+    resolveCreated();
+    return {
+      socketPath: path.join(os.tmpdir(), 'relay-deferred-permission.sock'),
+      statePath: null,
+      directory: null,
+      close: async () => {
+        if (closeDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, closeDelayMs));
+        }
+      },
+    };
+  };
+  const issuePermission = async () => {
+    await created;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(typeof permissionHandler, 'function');
+    return permissionHandler(request, (observer) => {
+      responseWriteObserver = observer;
+    });
+  };
+  return {
+    brokerFactory,
+    issuePermission,
+    reportResponseWrite(evidence) {
+      responseWriteObserver?.(evidence);
+    },
+  };
 };
 
 test('claude_host_builds_locked_down_argv_and_reuses_native_session', async (t) => {
@@ -687,6 +743,258 @@ test('claude_host_disconnect_before_authorization_records_no_ack', async (t) => 
     ack,
     undefined,
     'a closed provider connection must not produce an authorization ACK',
+  );
+});
+
+test('claude_permission_delivery_is_bounded_when_broker_never_reports', async (t) => {
+  const { createClaudePermissionHostAdapter } = await loadHostAdapter();
+  const fake = await createFakeClaude(t, 'unused');
+  const invocations = [];
+  const turnId = 'turn-delivery-timeout';
+  const toolUseId = 'toolu-delivery-timeout';
+  const deferredBroker = createDeferredPermissionBroker({
+    request: {
+      tool_name: 'Read',
+      input: { file_path: path.join(ROOT, 'delivery-timeout.txt') },
+      tool_use_id: toolUseId,
+    },
+  });
+  let settleRun;
+  let runSettled = false;
+  const runResult = new Promise((resolve) => {
+    settleRun = resolve;
+  });
+  const finishRun = () => {
+    if (runSettled) return;
+    runSettled = true;
+    settleRun({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([{
+        type: 'system',
+        subtype: 'init',
+        session_id: HOST_SESSION_ID,
+      }]),
+      stderr: '',
+    });
+  };
+  t.after(finishRun);
+  const adapter = createClaudePermissionHostAdapter({
+    binary: fake.binary,
+    profile: trustedProfile(),
+    runCommand: async (invocation) => {
+      invocations.push(invocation);
+      return runResult;
+    },
+    permissionBrokerFactory: deferredBroker.brokerFactory,
+    responseDeliveryTimeoutMs: 80,
+    permissionTtlMs: 5000,
+    terminationGraceMs: 250,
+  });
+  await measureAdapter(adapter);
+  const opened = await adapter.openSession({
+    runId: 'run-1',
+    participantId: 'claude-audit',
+    role: 'audit',
+    cwd: ROOT,
+    model: 'fixture-model',
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 7,
+    executionFence: executionFence((invocation) => invocations.push(invocation)),
+    sessionId: HOST_SESSION_ID,
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+
+  const startTurn = adapter.startTurn(opened.session, {
+    runId: 'run-1',
+    nodeId: 'node-delivery-timeout',
+    turnId,
+    messages: [{ messageId: 'msg-delivery-timeout', body: 'wait for a bounded delivery' }],
+    inputRefs: [],
+  });
+  const permissionResponse = deferredBroker.issuePermission();
+  permissionResponse.catch(() => {});
+  const pending = await within(
+    startTurn,
+    1000,
+    'deferred permission broker was not invoked',
+  );
+  assert.equal(pending.status, 'permission_required', JSON.stringify(pending));
+  const permission = pending.turn.permissionRequests[0];
+
+  const startedAt = Date.now();
+  const authorization = adapter.respondPermission(
+    permission,
+    trustedDecision(permission, { decision: 'allow' }),
+  );
+  const failed = await within(
+    authorization,
+    600,
+    'permission response delivery was not bounded by its independent timeout',
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.result.code, 'permission_response_not_written');
+  assert.equal(failed.result.details.error, 'response_delivery_timeout');
+  assert.ok(elapsedMs >= 50, `delivery settled too early: ${elapsedMs}ms`);
+  assert.ok(elapsedMs < 500, `delivery exceeded its bounded window: ${elapsedMs}ms`);
+  assert.equal(
+    failed.turn.events.some((event) => event.type === 'authorization_ack'),
+    false,
+    'a timed-out delivery must not produce an authorization ACK',
+  );
+
+  deferredBroker.reportResponseWrite({
+    written: true,
+    toolUseId,
+    officialRequestId: toolUseId,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(
+    failed.turn.events.some((event) => event.type === 'authorization_ack'),
+    false,
+    'a late delivery result must not overwrite the timeout',
+  );
+
+  finishRun();
+  await waitFor(() => opened.session.activeTurn === null);
+});
+
+test('claude_permission_delivery_fails_closed_when_broker_terminates', async (t) => {
+  const { createClaudePermissionHostAdapter } = await loadHostAdapter();
+  const fake = await createFakeClaude(t, 'unused');
+  const invocations = [];
+  const turnId = 'turn-delivery-cancelled';
+  const toolUseId = 'toolu-delivery-cancelled';
+  const closeDelayMs = 500;
+  const deferredBroker = createDeferredPermissionBroker({
+    request: {
+      tool_name: 'Read',
+      input: { file_path: path.join(ROOT, 'delivery-cancelled.txt') },
+      tool_use_id: toolUseId,
+    },
+    closeDelayMs,
+  });
+  let settleRun;
+  let runSettled = false;
+  const runResult = new Promise((resolve) => {
+    settleRun = resolve;
+  });
+  const finishRun = () => {
+    if (runSettled) return;
+    runSettled = true;
+    settleRun({
+      exitCode: null,
+      signal: 'SIGTERM',
+      stdout: jsonl([{
+        type: 'system',
+        subtype: 'init',
+        session_id: HOST_SESSION_ID,
+      }]),
+      stderr: '',
+    });
+  };
+  t.after(finishRun);
+  const adapter = createClaudePermissionHostAdapter({
+    binary: fake.binary,
+    profile: trustedProfile(),
+    runCommand: async (invocation) => {
+      invocations.push(invocation);
+      invocation.onSpawn?.({
+        pid: 424242,
+        terminate: () => finishRun(),
+        evidence: () => ({
+          pid: 424242,
+          exited: runSettled,
+          exitCode: null,
+          signal: 'SIGTERM',
+        }),
+      });
+      return runResult;
+    },
+    permissionBrokerFactory: deferredBroker.brokerFactory,
+    responseDeliveryTimeoutMs: 3000,
+    permissionTtlMs: 5000,
+    terminationGraceMs: 250,
+  });
+  await measureAdapter(adapter);
+  const opened = await adapter.openSession({
+    runId: 'run-1',
+    participantId: 'claude-audit',
+    role: 'audit',
+    cwd: ROOT,
+    model: 'fixture-model',
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 7,
+    executionFence: executionFence((invocation) => invocations.push(invocation)),
+    sessionId: HOST_SESSION_ID,
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+
+  const startTurn = adapter.startTurn(opened.session, {
+    runId: 'run-1',
+    nodeId: 'node-delivery-cancelled',
+    turnId,
+    messages: [{ messageId: 'msg-delivery-cancelled', body: 'cancel during delivery' }],
+    inputRefs: [],
+  });
+  const permissionResponse = deferredBroker.issuePermission();
+  permissionResponse.catch(() => {});
+  const pending = await within(
+    startTurn,
+    1000,
+    'deferred permission broker was not invoked',
+  );
+  assert.equal(pending.status, 'permission_required', JSON.stringify(pending));
+  const permission = pending.turn.permissionRequests[0];
+
+  const startedAt = Date.now();
+  let authorizationSettledAt = null;
+  const authorization = adapter.respondPermission(
+    permission,
+    trustedDecision(permission, { decision: 'allow' }),
+  ).then((value) => {
+    authorizationSettledAt = Date.now();
+    return value;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const cancelled = await within(
+    adapter.cancelTurn(pending.turn),
+    1500,
+    'cancellation did not terminate the managed turn',
+  );
+  assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+  const failed = await within(
+    authorization,
+    400,
+    'turn termination did not immediately settle the pending response delivery',
+  );
+  const elapsedMs = authorizationSettledAt - startedAt;
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.result.code, 'permission_response_not_written');
+  assert.equal(failed.result.details.error, 'turn_cancelled');
+  assert.ok(
+    elapsedMs < closeDelayMs,
+    `delivery settlement waited for broker close: ${elapsedMs}ms`,
+  );
+  assert.equal(
+    failed.turn.events.some((event) => event.type === 'authorization_ack'),
+    false,
+    'terminated delivery must not produce an authorization ACK',
+  );
+
+  deferredBroker.reportResponseWrite({
+    written: true,
+    toolUseId,
+    officialRequestId: toolUseId,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(
+    failed.turn.events.some((event) => event.type === 'authorization_ack'),
+    false,
+    'a delivery reported after cancellation must not produce an ACK',
   );
 });
 
@@ -1273,11 +1581,21 @@ test('claude_permission_broker_reports_disconnected_socket_as_unwritten', async 
   const writeEvidence = new Promise((resolve) => {
     resolveWriteEvidence = resolve;
   });
+  let permissionStarted;
+  const permissionStartedPromise = new Promise((resolve) => {
+    permissionStarted = resolve;
+  });
+  let allowObserverRegistration;
+  const observerRegistration = new Promise((resolve) => {
+    allowObserverRegistration = resolve;
+  });
   let writeObserverRegistered = false;
   const broker = await createPermissionBroker({
     identity,
     token: 'broker-write-token',
     onPermission: async (_request, observeResponseWrite) => {
+      permissionStarted();
+      await observerRegistration;
       observeResponseWrite?.((evidence) => {
         resolveWriteEvidence(evidence);
       });
@@ -1313,11 +1631,14 @@ test('claude_permission_broker_reports_disconnected_socket_as_unwritten', async 
     },
   });
   response.catch(() => {});
-  await waitFor(() => typeof releasePermission === 'function');
-  assert.equal(writeObserverRegistered, true);
+  await permissionStartedPromise;
   const socketClosed = new Promise((resolve) => socket.once('close', resolve));
   socket.destroy();
   await socketClosed;
+  await broker.close();
+  allowObserverRegistration();
+  await waitFor(() => typeof releasePermission === 'function');
+  assert.equal(writeObserverRegistered, true);
   releasePermission({
     content: [{ type: 'text', text: JSON.stringify({ behavior: 'allow' }) }],
     isError: false,
@@ -1330,6 +1651,7 @@ test('claude_permission_broker_reports_disconnected_socket_as_unwritten', async 
   assert.equal(evidence.written, false);
   assert.equal(evidence.toolUseId, 'toolu-broker-write');
   assert.equal(evidence.officialRequestId, 'toolu-broker-write');
+  assert.equal(evidence.error, 'socket_closed_before_write');
 });
 
 test('claude_permission_broker_closes_idle_socket_clients', async (t) => {
