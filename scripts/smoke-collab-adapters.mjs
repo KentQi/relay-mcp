@@ -2,7 +2,16 @@
 // P4 offline contract: official CLI adapters, normalized events, resume, permissions,
 // cancellation, and the synthetic fourth-adapter registration path.
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -16,6 +25,9 @@ import {
   defaultCommandRunner,
 } from '../src/engines/collab/adapters/registry.mjs';
 import { createCodexAdapter } from '../src/engines/collab/adapters/codex.mjs';
+import { createCodexAppServerAdapter } from '../src/engines/collab/adapters/codex-app-server.mjs';
+import { createJsonlRpc } from '../src/engines/collab/adapters/jsonl-rpc.mjs';
+import { createKimiAcpAdapter } from '../src/engines/collab/adapters/kimi-acp.mjs';
 import { createKimiAdapter } from '../src/engines/collab/adapters/kimi.mjs';
 import { createClaudeAdapter } from '../src/engines/collab/adapters/claude.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
@@ -1574,6 +1586,815 @@ test('command_runner_without_line_observer_keeps_baseline_stdout_semantics', asy
   assert.equal(result.exitCode, 0);
   assert.equal(result.stdout, 'first\ntwo\nthird');
   assert.equal(result.stderr, '');
+});
+
+test('default_command_runner_distinguishes_exit_causes_and_preserves_process_status', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-process-exit-classification-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const common = {
+    binary: process.execPath,
+    cwd: root,
+    env: { PATH: process.env.PATH },
+    input: '',
+    terminationGraceMs: 1_000,
+  };
+
+  const natural = await defaultCommandRunner({
+    ...common,
+    args: ['-e', 'process.exit(7);'],
+    signal: null,
+  });
+  assert.equal(natural.exitCode, 7, JSON.stringify(natural));
+  assert.equal(natural.signal, null, JSON.stringify(natural));
+  assert.equal(natural.aborted, false, JSON.stringify(natural));
+  assert.equal(natural.inputError, null, JSON.stringify(natural));
+  assert.equal(natural.termination.terminationReason, null, JSON.stringify(natural.termination));
+
+  const readyPath = path.join(root, 'ready');
+  const controller = new AbortController();
+  const externalPromise = defaultCommandRunner({
+    ...common,
+    args: ['-e', [
+      "const fs = require('node:fs');",
+      `fs.writeFileSync(${JSON.stringify(readyPath)}, 'ready');`,
+      "process.on('SIGTERM', () => process.exit(9));",
+      'setInterval(() => {}, 1000);',
+    ].join('\n')],
+    signal: controller.signal,
+  });
+  const readyDeadline = Date.now() + 2_000;
+  while (!existsSync(readyPath) && Date.now() < readyDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(existsSync(readyPath), true, 'external-abort fixture did not become ready');
+  controller.abort();
+  const external = await externalPromise;
+  assert.equal(external.exitCode, 9, JSON.stringify(external));
+  assert.equal(external.signal, null, JSON.stringify(external));
+  assert.equal(external.aborted, true, JSON.stringify(external));
+  assert.equal(external.inputError, null, JSON.stringify(external));
+  assert.equal(
+    external.termination.terminationReason,
+    'external_abort',
+    JSON.stringify(external.termination),
+  );
+
+  if (process.platform !== 'win32') {
+    const signalled = await defaultCommandRunner({
+      ...common,
+      args: ['-e', "process.kill(process.pid, 'SIGTERM'); setInterval(() => {}, 1000);"],
+      signal: null,
+    });
+    assert.equal(signalled.exitCode, null, JSON.stringify(signalled));
+    assert.equal(signalled.signal, 'SIGTERM', JSON.stringify(signalled));
+    assert.equal(signalled.aborted, false, JSON.stringify(signalled));
+    assert.equal(signalled.inputError, null, JSON.stringify(signalled));
+    assert.equal(signalled.termination.terminationReason, null, JSON.stringify(signalled.termination));
+  }
+});
+
+test('kimi_prompt_timeout_cancels_and_retires_the_stale_transport_generation', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-kimi-timeout-'));
+  const logPath = path.join(root, 'acp-method-log.jsonl');
+  const children = [];
+  t.after(() => {
+    for (const child of children) {
+      try { child.kill('SIGKILL'); } catch {}
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+  const peerScript = String.raw`
+    const { appendFileSync } = require('node:fs');
+    const readline = require('node:readline');
+    const logPath = process.argv[1];
+    let loaded = false;
+    let promptCount = 0;
+    let firstPromptId = null;
+    let sessionId = 'official-kimi-timeout';
+    const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
+    const update = (kind, text) => send({
+      method: 'session/update',
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: kind,
+          content: { type: 'text', text },
+        },
+      },
+    });
+    const input = readline.createInterface({ input: process.stdin });
+    input.on('line', (line) => {
+      const message = JSON.parse(line);
+      appendFileSync(logPath, JSON.stringify(message) + '\n');
+      if (message.method === 'initialize') {
+        send({
+          id: message.id,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: 'Kimi Code CLI', version: '2.9.1' },
+            agentCapabilities: {
+              loadSession: true,
+              sessionCapabilities: { close: {} },
+            },
+          },
+        });
+        return;
+      }
+      if (message.method === 'session/new') {
+        sessionId = 'official-kimi-timeout';
+        send({
+          id: message.id,
+          result: {
+            sessionId,
+            configOptions: [{
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'kimi-k2',
+              options: [{ value: 'kimi-k2', name: 'Kimi K2' }],
+            }],
+          },
+        });
+        return;
+      }
+      if (message.method === 'session/load') {
+        loaded = true;
+        send({
+          id: message.id,
+          result: {
+            configOptions: [{
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'kimi-k2',
+              options: [{ value: 'kimi-k2', name: 'Kimi K2' }],
+            }],
+          },
+        });
+        return;
+      }
+      if (message.method === 'session/prompt') {
+        promptCount += 1;
+        if (!loaded && promptCount === 1) {
+          firstPromptId = message.id;
+          setTimeout(() => update('stale-turn-1', 'STALE_TURN1_TEXT '), 650);
+          return;
+        }
+        setTimeout(() => {
+          update('fresh-turn-2', 'FRESH_TURN2_TEXT');
+          setTimeout(() => send({
+            id: message.id,
+            result: { stopReason: 'end_turn' },
+          }), 20);
+        }, 350);
+      }
+      if (message.method === 'session/cancel') {
+        appendFileSync(logPath, JSON.stringify({ event: 'cancel_received' }) + '\n');
+        setTimeout(() => {
+          appendFileSync(logPath, JSON.stringify({ event: 'cancel_processed' }) + '\n');
+          send({ id: firstPromptId, result: { stopReason: 'cancelled' } });
+        }, 300);
+      }
+    });
+    process.stdin.on('end', () => process.exit(0));
+    setInterval(() => {}, 1000);
+  `;
+  const adapter = createKimiAcpAdapter({
+    promptTimeoutMs: 500,
+    controlTimeoutMs: 1_000,
+    transportFactory: async (handlers) => {
+      const child = spawn(process.execPath, ['-e', peerScript, logPath], {
+        cwd: root,
+        env: { ...process.env },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        shell: false,
+      });
+      children.push(child);
+      return createJsonlRpc({
+        child,
+        command: process.execPath,
+        args: ['-e', peerScript, logPath],
+        orderedNotifications: true,
+        requestTimeoutMs: 500,
+        closeTimeoutMs: 100,
+        onRequest: handlers.onRequest,
+        onNotification: handlers.onNotification,
+        onProtocolError: handlers.onProtocolError,
+        onError: handlers.onError,
+      });
+    },
+    toolIsolation: {
+      verify: async () => ({ ok: true, evidenceRef: 'fixture://kimi-timeout-isolation' }),
+    },
+    profile: {
+      version: '2.9.1',
+      verified: true,
+      evidenceRef: 'fixture://kimi-timeout-profile',
+      transport: 'kimi-acp-jsonl',
+      authentication: {
+        status: 'authenticated',
+        evidenceRef: 'fixture://kimi-timeout-auth',
+      },
+      models: ['kimi-k2'],
+      defaultModel: 'kimi-k2',
+      supportsEffort: false,
+    },
+  });
+  const opened = await adapter.openSession({
+    cwd: root,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'kimi-k2',
+  });
+  assert.equal(opened.ok, true, opened.message);
+  try {
+    const timedOutPromise = adapter.startTurn(opened.session, inputFor('turn-timeout-1'));
+    const cancelDeadline = Date.now() + 2_000;
+    while (Date.now() < cancelDeadline) {
+      if (
+        existsSync(logPath)
+        && readFileSync(logPath, 'utf8').includes('"event":"cancel_received"')
+      ) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(
+      readFileSync(logPath, 'utf8').includes('"event":"cancel_received"'),
+      true,
+      'the first prompt never observed session/cancel',
+    );
+
+    const resumed = await adapter.resumeSession(opened.session, { cwd: root });
+    assert.equal(resumed.ok, true, JSON.stringify(resumed));
+    const statusAfterResume = opened.session.status;
+    const freshPromise = adapter.startTurn(opened.session, inputFor('turn-fresh-2'));
+    const timedOut = await timedOutPromise;
+    assert.equal(timedOut.ok, false, JSON.stringify(timedOut));
+    assert.equal(timedOut.code, 'turn_timeout', JSON.stringify(timedOut));
+    assert.equal(timedOut.turn.timeoutIsolation?.cancelConfirmed, true, JSON.stringify(timedOut));
+    assert.equal(timedOut.turn.timeoutIsolation?.termination.exited, true, JSON.stringify(timedOut));
+    assert.equal(
+      opened.session.activeTurn?.turnId,
+      'turn-fresh-2',
+      'the retired turn cleared the active turn that replaced it',
+    );
+    const fresh = await freshPromise;
+    assert.equal(fresh.ok, true, JSON.stringify(fresh));
+    assert.equal(fresh.status, 'completed', JSON.stringify(fresh));
+    assert.equal(fresh.result.text, 'FRESH_TURN2_TEXT');
+
+    const peerLog = readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    const methods = peerLog
+      .map((entry) => entry.method)
+      .filter(Boolean);
+    assert.equal(methods.includes('session/cancel'), true, methods.join(','));
+    assert.equal(methods.includes('$/cancelRequest'), false, methods.join(','));
+    assert.equal(
+      peerLog.some((entry) => entry.event === 'cancel_processed'),
+      true,
+      JSON.stringify(peerLog),
+    );
+    assert.equal(statusAfterResume, 'ready');
+    assert.equal(opened.session.status, 'ready');
+  } finally {
+    await adapter.closeSession(opened.session).catch(() => {});
+  }
+});
+
+test('codex_cancel_timeout_retires_active_turn_and_transport_for_recovery', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-codex-cancel-timeout-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let transportSequence = 0;
+  let cancelTransportClosed = false;
+  const transportFactory = (options) => {
+    const transportId = ++transportSequence;
+    const isProbe = transportId === 1;
+    const isCancelTarget = transportId === 2;
+    const threadId = `thread-${transportId}`;
+    return {
+      command: '/fixture/codex',
+      args: ['app-server'],
+      async request(method, params) {
+        if (method === 'initialize') return {};
+        if (method === 'permissionProfile/list') {
+          return { data: [{ id: 'relay_p0', allowed: true }] };
+        }
+        if (method === 'thread/start' || method === 'thread/resume') {
+          return {
+            thread: { id: threadId },
+            cwd: options.cwd,
+            model: 'fixture-model',
+            reasoningEffort: null,
+            activePermissionProfile: { id: 'relay_p0' },
+          };
+        }
+        if (method === 'turn/start') {
+          const turnId = `turn-${transportId}`;
+          queueMicrotask(() => {
+            if (isCancelTarget) {
+              void options.onRequest({
+                id: `permission-${transportId}`,
+                method: 'item/commandExecution/requestApproval',
+                params: {
+                  threadId,
+                  command: 'node --version',
+                  cwd: root,
+                },
+              });
+              return;
+            }
+            if (!isProbe) {
+              options.onNotification({
+                method: 'item/completed',
+                params: {
+                  threadId,
+                  turnId,
+                  item: { type: 'agentMessage', text: 'recovered after cancel timeout' },
+                },
+              });
+              options.onNotification({
+                method: 'turn/completed',
+                params: {
+                  threadId,
+                  turn: { id: turnId, status: 'completed' },
+                },
+              });
+            }
+          });
+          return { turn: { id: turnId } };
+        }
+        if (method === 'turn/interrupt') return {};
+        throw new Error(`unexpected Codex request ${method} ${JSON.stringify(params || {})}`);
+      },
+      async sendNotification() {},
+      async respond() {},
+      async close() {
+        if (isCancelTarget) cancelTransportClosed = true;
+        return { exited: true, stdinClosed: true, signals: [] };
+      },
+    };
+  };
+  const adapter = createCodexAppServerAdapter({
+    binary: '/fixture/codex',
+    workspaceRoot: root,
+    transportFactory,
+    requestTimeoutMs: 100,
+    turnTimeoutMs: 1_000,
+    continuationTimeoutMs: 40,
+    closeTimeoutMs: 100,
+    versionProbe: async () => ({
+      exitCode: 0,
+      timedOut: false,
+      stdout: 'codex-cli 0.176.0\n',
+      stderr: '',
+    }),
+    profile: {
+      status: 'ready',
+      verified: true,
+      version: '0.176.0',
+      transport: 'app-server',
+      permissionProfile: 'relay_p0',
+      authentication: {
+        status: 'authenticated',
+        evidenceRef: 'fixture://codex-cancel-timeout-auth',
+      },
+      models: ['fixture-model'],
+      defaultModel: 'fixture-model',
+      supportsEffort: false,
+      effectiveConfigurations: [{
+        model: 'fixture-model',
+        effort: null,
+        evidenceRef: 'fixture://codex-cancel-timeout-config',
+      }],
+      evidenceRef: 'fixture://codex-cancel-timeout-profile',
+    },
+  });
+  const probed = await adapter.probe({
+    runVerification: true,
+    workspaceRoot: root,
+  });
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  const opened = await adapter.openSession({
+    cwd: root,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'fixture-model',
+    effort: null,
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const pending = await adapter.startTurn(opened.session, inputFor('turn-cancel-timeout'));
+  assert.equal(pending.status, 'permission_required', JSON.stringify(pending));
+  const cancelled = await adapter.cancelTurn(opened.session.activeTurn);
+  assert.equal(cancelled.ok, false, JSON.stringify(cancelled));
+  assert.equal(cancelled.code, 'effect_unknown', JSON.stringify(cancelled));
+  assert.equal(opened.session.activeTurn, null);
+  assert.equal(opened.session.closed, true);
+  assert.equal(cancelTransportClosed, true);
+
+  const reopened = await adapter.openSession({
+    cwd: root,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'fixture-model',
+    effort: null,
+  });
+  assert.equal(reopened.ok, true, JSON.stringify(reopened));
+  const recovered = await adapter.startTurn(reopened.session, inputFor('turn-recovered'));
+  assert.equal(recovered.status, 'completed', JSON.stringify(recovered));
+  assert.equal(recovered.result.text, 'recovered after cancel timeout');
+});
+
+test('registry_epipe_does_not_fake_child_exit_before_close', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-epipe-'));
+  const pidFile = path.join(root, 'child.pid');
+  let childPid = null;
+  t.after(() => {
+    if (Number.isSafeInteger(childPid)) {
+      try { process.kill(childPid, 'SIGKILL'); } catch {}
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+  const result = await defaultCommandRunner({
+    binary: process.execPath,
+    args: ['-e', [
+      "const fs = require('node:fs');",
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+      'fs.closeSync(0);',
+      "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 150));",
+      'setInterval(() => {}, 1000);',
+    ].join('\n')],
+    cwd: root,
+    env: { PATH: process.env.PATH },
+    input: 'x'.repeat(4 * 1024 * 1024),
+    signal: null,
+    terminationGraceMs: 1_000,
+  });
+  childPid = Number(readFileSync(pidFile, 'utf8'));
+  assert.equal(result.exitCode, 0, JSON.stringify(result));
+  assert.equal(result.termination.exited, true, JSON.stringify(result.termination));
+  assert.throws(() => process.kill(childPid, 0), (error) => error.code === 'ESRCH');
+});
+
+test('cli_adapter_stdin_failure_preserves_exit_code_instead_of_cancelling', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-epipe-exit-code-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const childScript = [
+    "const fs = require('node:fs');",
+    'fs.closeSync(0);',
+    "process.on('SIGTERM', () => process.exit(7));",
+    'setInterval(() => {}, 1000);',
+  ].join('\n');
+  const adapter = createCliAdapter({
+    adapterId: 'synthetic',
+    binary: process.execPath,
+    version: 'fixture-1',
+    evidenceRef: 'fixture://epipe-exit-code',
+    profile: profile(),
+    runCommand: defaultCommandRunner,
+    promptViaStdin: true,
+    terminationGraceMs: 100,
+    buildStartArgs: () => ['-e', childScript],
+    buildResumeArgs: () => ['-e', childScript],
+  });
+  const { session } = await openFixtureSession(adapter, 'epipe-exit-code');
+  const result = await adapter.startTurn(
+    session,
+    inputFor('turn-epipe-exit-code', 'x'.repeat(4 * 1024 * 1024)),
+  );
+
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.status, 'error', JSON.stringify(result));
+  assert.equal(result.code, 'turn_failed', JSON.stringify(result));
+  assert.equal(result.turn.processEvidence.exitCode, 7, JSON.stringify(result.turn.processEvidence));
+  assert.equal(result.turn.processEvidence.exited, true, JSON.stringify(result.turn.processEvidence));
+});
+
+test('cli_adapter_stdin_failure_exit_zero_cannot_complete_valid_result_on_start_or_resume', async (t) => {
+  const childScript = [
+    "const fs = require('node:fs');",
+    'fs.closeSync(0);',
+    "process.on('SIGTERM', () => {",
+    "  fs.writeSync(1, JSON.stringify({",
+    "    type: 'thread.started',",
+    "    thread_id: 'stdin-failure-valid-result-session',",
+    '  }) + "\\n");',
+    "  fs.writeSync(1, JSON.stringify({",
+    "    type: 'result',",
+    "    subtype: 'success',",
+    "    result: 'VALID_RESULT_AFTER_STDIN_FAILURE',",
+    '  }) + "\\n");',
+    '  process.exit(0);',
+    '});',
+    'setInterval(() => {}, 1000);',
+  ].join('\n');
+  const invocations = [];
+  const nestedOnlyRunner = async (invocation) => {
+    const response = await defaultCommandRunner(invocation);
+    if (!response?.termination?.inputError) return response;
+    const {
+      inputError: _inputError,
+      terminationReason: _terminationReason,
+      termination,
+      ...rest
+    } = response;
+    const {
+      terminationReason: _nestedTerminationReason,
+      ...nestedEvidence
+    } = termination;
+    return {
+      ...rest,
+      termination: nestedEvidence,
+    };
+  };
+  const adapter = createCliAdapter({
+    adapterId: 'synthetic',
+    binary: process.execPath,
+    version: 'fixture-1',
+    evidenceRef: 'fixture://stdin-failure-valid-result',
+    profile: profile(),
+    runCommand: nestedOnlyRunner,
+    promptViaStdin: true,
+    terminationGraceMs: 100,
+    buildStartArgs: () => {
+      invocations.push('start');
+      return ['-e', childScript];
+    },
+    buildResumeArgs: ({ officialRef }) => {
+      invocations.push('resume');
+      return ['-e', childScript, officialRef];
+    },
+  });
+  const assertStdinFailure = (result, expectedMode) => {
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.status, 'error', JSON.stringify(result));
+    assert.equal(result.code, 'turn_failed', JSON.stringify(result));
+    assert.equal(result.turn.status, 'error', JSON.stringify(result.turn));
+    assert.equal(
+      result.turn.result?.text,
+      'VALID_RESULT_AFTER_STDIN_FAILURE',
+      JSON.stringify(result.turn),
+    );
+    assert.equal(
+      result.events.some(
+        (event) =>
+          event.type === 'result'
+          && event.data?.text === 'VALID_RESULT_AFTER_STDIN_FAILURE',
+      ),
+      true,
+      JSON.stringify(result.events),
+    );
+    assert.equal(
+      result.turn.processEvidence.exitCode,
+      0,
+      JSON.stringify(result.turn.processEvidence),
+    );
+    assert.equal(
+      result.turn.processEvidence.effect,
+      'exited',
+      JSON.stringify(result.turn.processEvidence),
+    );
+    assert.equal(
+      result.turn.processEvidence.terminationReason,
+      'stdin_write_failed',
+      JSON.stringify(result.turn.processEvidence),
+    );
+    assert.match(
+      result.turn.processEvidence.inputError || '',
+      /EPIPE|ECONNRESET/i,
+      JSON.stringify(result.turn.processEvidence),
+    );
+    assert.equal(invocations.at(-1), expectedMode);
+  };
+
+  const started = await openFixtureSession(adapter, 'stdin-failure-start');
+  const startResult = await adapter.startTurn(
+    started.session,
+    inputFor('turn-stdin-failure-start', 'x'.repeat(4 * 1024 * 1024)),
+  );
+  assertStdinFailure(startResult, 'start');
+  assert.equal(started.session.activeTurn, null, JSON.stringify(started.session));
+  assert.equal(started.session.turns.includes(startResult.turn), true);
+
+  const resumable = await openFixtureSession(adapter, 'stdin-failure-resume', {
+    officialRef: 'stdin-failure-valid-result-session',
+  });
+  const prepared = await adapter.resumeSession(resumable.session, { cwd: resumable.cwd });
+  assert.equal(prepared.ok, true, JSON.stringify(prepared));
+  const resumeResult = await adapter.startTurn(
+    resumable.session,
+    inputFor('turn-stdin-failure-resume', 'x'.repeat(4 * 1024 * 1024)),
+  );
+  assertStdinFailure(resumeResult, 'resume');
+  assert.equal(resumable.session.activeTurn, null, JSON.stringify(resumable.session));
+  assert.equal(resumable.session.turns.includes(resumeResult.turn), true);
+});
+
+test('cli_adapter_probe_rejects_stdin_failure_with_valid_version_output', async () => {
+  const makeAdapter = (failure) => createCliAdapter({
+    adapterId: 'synthetic',
+    binary: '/fixture/synthetic',
+    version: 'fixture-1',
+    evidenceRef: 'fixture://probe-stdin-failure',
+    profile: profile(),
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: 'fixture-1\n',
+      stderr: 'stdin transport failed',
+      ...failure,
+    }),
+  });
+
+  const inputFailure = await makeAdapter({
+    inputError: 'write EPIPE',
+  }).probe({});
+  assert.equal(inputFailure.ok, false, JSON.stringify(inputFailure));
+  assert.equal(inputFailure.status, 'capability_unavailable', JSON.stringify(inputFailure));
+  assert.equal(inputFailure.audit.inputError, 'write EPIPE', JSON.stringify(inputFailure.audit));
+  assert.equal(
+    inputFailure.audit.inputEvidenceSources.inputError,
+    'response.inputError',
+    JSON.stringify(inputFailure.audit),
+  );
+
+  const terminationFailure = await makeAdapter({
+    termination: {
+      exited: true,
+      effect: 'exited',
+      exitCode: 0,
+      signal: null,
+      terminationReason: 'stdin_write_failed',
+    },
+  }).probe({});
+  assert.equal(terminationFailure.ok, false, JSON.stringify(terminationFailure));
+  assert.equal(
+    terminationFailure.status,
+    'capability_unavailable',
+    JSON.stringify(terminationFailure),
+  );
+  assert.equal(
+    terminationFailure.audit.terminationReason,
+    'stdin_write_failed',
+    JSON.stringify(terminationFailure.audit),
+  );
+
+  const nestedInputFailure = await makeAdapter({
+    termination: {
+      exited: true,
+      effect: 'exited',
+      exitCode: 0,
+      signal: null,
+      inputError: 'write EPIPE',
+    },
+  }).probe({});
+  assert.equal(nestedInputFailure.ok, false, JSON.stringify(nestedInputFailure));
+  assert.equal(
+    nestedInputFailure.status,
+    'capability_unavailable',
+    JSON.stringify(nestedInputFailure),
+  );
+  assert.equal(
+    nestedInputFailure.audit.inputError,
+    'write EPIPE',
+    JSON.stringify(nestedInputFailure.audit),
+  );
+  assert.equal(
+    nestedInputFailure.audit.terminationReason,
+    'stdin_write_failed',
+    JSON.stringify(nestedInputFailure.audit),
+  );
+  assert.equal(
+    nestedInputFailure.audit.inputEvidenceSources.inputError,
+    'response.termination.inputError',
+    JSON.stringify(nestedInputFailure.audit),
+  );
+
+  const topLevelTerminationFailure = await makeAdapter({
+    terminationReason: 'stdin_write_failed',
+  }).probe({});
+  assert.equal(
+    topLevelTerminationFailure.ok,
+    false,
+    JSON.stringify(topLevelTerminationFailure),
+  );
+  assert.equal(
+    topLevelTerminationFailure.status,
+    'capability_unavailable',
+    JSON.stringify(topLevelTerminationFailure),
+  );
+  assert.equal(
+    topLevelTerminationFailure.audit.terminationReason,
+    'stdin_write_failed',
+    JSON.stringify(topLevelTerminationFailure.audit),
+  );
+  assert.equal(
+    topLevelTerminationFailure.audit.inputEvidenceSources.terminationReason,
+    'response.terminationReason',
+    JSON.stringify(topLevelTerminationFailure.audit),
+  );
+});
+
+test('cli_adapter_spawn_failure_is_deterministic_not_effect_unknown', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-spawn-failure-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const adapter = createCliAdapter({
+    adapterId: 'synthetic',
+    binary: '/definitely/not/a/relay-test-binary',
+    version: 'fixture-1',
+    evidenceRef: 'fixture://spawn-failure',
+    profile: profile(),
+    runCommand: defaultCommandRunner,
+    buildStartArgs: () => [],
+    buildResumeArgs: () => [],
+  });
+  const { session } = await openFixtureSession(adapter, 'spawn-failure');
+  const result = await adapter.startTurn(session, inputFor('turn-spawn-failure'));
+
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.status, 'error', JSON.stringify(result));
+  assert.equal(result.code, 'turn_failed', JSON.stringify(result));
+  assert.equal(result.turn.processEvidence.exited, false, JSON.stringify(result.turn.processEvidence));
+  assert.equal(result.turn.processEvidence.effect, 'spawn_failed', JSON.stringify(result.turn.processEvidence));
+  assert.match(result.turn.processEvidence.spawnError || result.details?.stderr || '', /ENOENT/);
+});
+
+test('windows_normal_close_observation_is_consumed_by_process_tree_completion', async (t) => {
+  const platform = await import('../src/engines/collab/platform.mjs');
+  assert.equal(typeof platform.observeProcessTreeExit, 'function');
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-windows-close-'));
+  chmodSync(root, 0o700);
+  const recordPath = path.join(root, 'process-tree.json');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let observedRecord = null;
+  const envKeys = [
+    'RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR',
+    'RELAY_COLLAB_PROCESS_TREE_ROOT',
+    'RELAY_COLLAB_PROCESS_TREE_CONTROLLER_GENERATION',
+  ];
+  const previous = new Map(envKeys.map((key) => [key, process.env[key]]));
+  process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR = root;
+  process.env.RELAY_COLLAB_PROCESS_TREE_ROOT = root;
+  process.env.RELAY_COLLAB_PROCESS_TREE_CONTROLLER_GENERATION = 'fixture-controller-generation';
+  let result;
+  try {
+    result = await defaultCommandRunner({
+      binary: process.execPath,
+      args: ['-e', 'process.exit(0);'],
+      cwd: root,
+      env: { PATH: process.env.PATH },
+      input: '',
+      signal: null,
+      registerTree: async (child) => {
+        const record = {
+          version: 1,
+          protocol: 'relay-process-tree-v1',
+          product: 'relay-mcp',
+          principal: 'uid:fixture',
+          platform: 'win32',
+          rootIdentity: root,
+          controllerPid: process.pid,
+          controllerStartToken: 'fixture-controller-token',
+          controllerGeneration: 'fixture-controller-generation',
+          launchGeneration: 'fixture-launch-generation',
+          leaderPid: child.pid,
+          leaderStartToken: 'fixture-leader-token',
+          processGroupId: child.pid,
+          transport: 'stdio',
+          createdAt: new Date().toISOString(),
+        };
+        writeFileSync(recordPath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+        return { record, recordPath };
+      },
+      observeTreeExit: platform.observeProcessTreeExit,
+      completeTree: async (registeredTree) => {
+        observedRecord = JSON.parse(readFileSync(recordPath, 'utf8'));
+        return platform.completeProcessTree(registeredTree, {
+          platform: 'win32',
+          readWindowsStartToken: async () => null,
+        });
+      },
+    });
+  } finally {
+    for (const key of envKeys) {
+      const value = previous.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  assert.ok(observedRecord?.exitObservedAt, JSON.stringify(observedRecord));
+  assert.equal(observedRecord.exitCode, 0, JSON.stringify(observedRecord));
+  assert.equal(result.termination.exited, true, JSON.stringify(result.termination));
+  assert.equal(result.termination.processTreeState, 'dead', JSON.stringify(result.termination));
+  assert.equal(result.termination.processTreeReason, 'exit_observed', JSON.stringify(result.termination));
+  assert.equal(existsSync(recordPath), false);
 });
 
 test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group', async (t) => {

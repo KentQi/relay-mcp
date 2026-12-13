@@ -600,19 +600,65 @@ export const registerProcessTree = async (child, {
   return Object.freeze({ record, recordPath });
 };
 
-export const completeProcessTree = async (registeredTree) => {
+const readRegisteredProcessTree = async (registeredTree) => {
+  if (!registeredTree?.recordPath) return registeredTree?.record || null;
+  try {
+    return JSON.parse(await readFile(registeredTree.recordPath, 'utf8'));
+  } catch (error) {
+    if (error?.code === 'ENOENT') return registeredTree.record || null;
+    return null;
+  }
+};
+
+export const observeProcessTreeExit = async (registeredTree, {
+  exitCode = null,
+  signal = null,
+  observedAt = new Date().toISOString(),
+} = {}) => {
+  if (!registeredTree?.recordPath || !registeredTree?.record) {
+    platformFailure(
+      'invalid_process_tree',
+      'exit observation requires a registered process tree and ledger path',
+    );
+  }
+  const current = (await readRegisteredProcessTree(registeredTree))
+    || registeredTree.record;
+  const observed = Object.freeze({
+    ...current,
+    exitObservedAt: current.exitObservedAt || String(observedAt),
+    exitCode: Number.isInteger(exitCode) ? exitCode : null,
+    exitSignal: typeof signal === 'string' ? signal : null,
+  });
+  await writeJsonPrivate(registeredTree.recordPath, observed);
+  return Object.freeze({
+    ...registeredTree,
+    record: observed,
+  });
+};
+
+export const completeProcessTree = async (registeredTree, {
+  platform = process.platform,
+  readWindowsStartToken = readWindowsProcessStartToken,
+} = {}) => {
   if (!registeredTree?.recordPath) {
     return { state: 'unconfirmable', reason: 'not_registered' };
   }
-  const observed = await inspectProcessTree(registeredTree.record);
+  const record = await readRegisteredProcessTree(registeredTree);
+  const observed = await inspectProcessTree(record, {
+    platform,
+    readWindowsStartToken,
+  });
   if (observed.state === 'dead' || observed.state === 'reused') {
     await unlink(registeredTree.recordPath).catch(() => {});
   }
   return observed;
 };
 
-const windowsTreeProbe = async (record) => {
-  const token = await readWindowsProcessStartToken(record.leaderPid);
+const windowsTreeProbe = async (
+  record,
+  readWindowsStartToken = readWindowsProcessStartToken,
+) => {
+  const token = await readWindowsStartToken(record.leaderPid);
   if (token === null) {
     return record.exitObservedAt
       ? { state: 'dead', reason: 'exit_observed' }
@@ -628,7 +674,10 @@ const windowsTreeProbe = async (record) => {
   return { state: 'alive', reason: 'start_identity_matches' };
 };
 
-export const inspectProcessTree = async (record) => {
+export const inspectProcessTree = async (record, {
+  platform = process.platform,
+  readWindowsStartToken = readWindowsProcessStartToken,
+} = {}) => {
   if (
     !record
     || record.version !== PROCESS_TREE_LEDGER_VERSION
@@ -636,7 +685,9 @@ export const inspectProcessTree = async (record) => {
   ) {
     return { state: 'unconfirmable', reason: 'record_invalid' };
   }
-  if (process.platform === 'win32') return windowsTreeProbe(record);
+  if (platform === 'win32') {
+    return windowsTreeProbe(record, readWindowsStartToken);
+  }
   const leaderState = processProbe(record.leaderPid);
   const currentStartToken = await readProcessStartToken(record.leaderPid);
   if (leaderState === 'alive') {

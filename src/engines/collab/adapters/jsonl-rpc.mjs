@@ -144,6 +144,7 @@ export const createJsonlRpc = (options = {}) => {
     for (const finish of writes) finish(error);
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
+      clearTimeout(entry.graceTimer);
       entry.reject(error);
     }
     pending.clear();
@@ -285,6 +286,7 @@ export const createJsonlRpc = (options = {}) => {
       if (!entry) return;
       pending.delete(idKey(message.id));
       clearTimeout(entry.timer);
+      clearTimeout(entry.graceTimer);
       if (message.error !== undefined) {
         entry.reject(
           new JsonlRpcError(
@@ -457,20 +459,40 @@ export const createJsonlRpc = (options = {}) => {
       defaultRequestTimeoutMs,
       1,
     );
-    const result = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(idKey(id));
-        reject(new JsonlRpcError('rpc_timeout', `JSONL RPC ${method} timed out after ${timeoutMs}ms`));
-        void sendMessage({
+    const timeoutNotification = requestOptions.timeoutNotification === undefined
+      ? {
           method: '$/cancelRequest',
           params: { id, reason: 'timeout' },
-        }).catch(() => {});
+        }
+      : requestOptions.timeoutNotification;
+    const timeoutGraceMs = Number.isSafeInteger(requestOptions.timeoutGraceMs)
+      && requestOptions.timeoutGraceMs >= 0
+      ? requestOptions.timeoutGraceMs
+      : 0;
+    const result = new Promise((resolve, reject) => {
+      const expire = () => {
+        if (!pending.delete(idKey(id))) return;
+        reject(new JsonlRpcError('rpc_timeout', `JSONL RPC ${method} timed out after ${timeoutMs}ms`));
+      };
+      const timer = setTimeout(() => {
+        if (!pending.has(idKey(id))) return;
+        requestOptions.onTimeout?.();
+        if (timeoutNotification !== false) {
+          void sendMessage(timeoutNotification).catch(() => {});
+        }
+        if (timeoutGraceMs > 0) {
+          const entry = pending.get(idKey(id));
+          if (entry) entry.graceTimer = setTimeout(expire, timeoutGraceMs);
+          return;
+        }
+        expire();
       }, timeoutMs);
       pending.set(idKey(id), {
         method,
         resolve,
         reject,
         timer,
+        graceTimer: null,
       });
     });
     void result.catch(() => {});
@@ -483,6 +505,7 @@ export const createJsonlRpc = (options = {}) => {
       if (entry) {
         pending.delete(idKey(id));
         clearTimeout(entry.timer);
+        clearTimeout(entry.graceTimer);
         entry.reject(asError(error));
       }
     }

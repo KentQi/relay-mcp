@@ -1182,6 +1182,30 @@ export const createCodexAppServerAdapter = (options = {}) => {
     return receipt;
   };
 
+  const retireTimedOutCancellation = async (session, turn, runtime, error) => {
+    const closeEvidence = await runtime.rpc.close().catch((closeError) => ({
+      exited: false,
+      error: safeMessage(closeError),
+    }));
+    session.closed = true;
+    session.status = 'effect_unknown';
+    session.activeTurn = null;
+    runtime.currentTurn = null;
+    turn.status = 'effect_unknown';
+    turn.audit = {
+      ...(turn.audit || {}),
+      termination: {
+        operation: 'cancelTurn',
+        error: safeMessage(error),
+        close: closeEvidence,
+      },
+    };
+    runtimeMap.delete(session);
+    const sessionIndex = (state.openSessions || []).indexOf(session);
+    if (sessionIndex >= 0) state.openSessions.splice(sessionIndex, 1);
+    return closeEvidence;
+  };
+
   const waitForTurn = (turn, timeoutMs) =>
     withTimeout(
       Promise.race([
@@ -2208,6 +2232,9 @@ export const createCodexAppServerAdapter = (options = {}) => {
           { timeoutMs: requestTimeoutMs },
         );
       } catch (error) {
+        if (error?.code === 'rpc_timeout') {
+          await retireTimedOutCancellation(session, turn, runtime, error);
+        }
         return failure(
           'effect_unknown',
           'cancel_unknown',
@@ -2224,12 +2251,16 @@ export const createCodexAppServerAdapter = (options = {}) => {
           `turn/interrupt did not produce a terminal event within ${continuationTimeoutMs}ms`,
         );
       } catch (error) {
-        turn.status = 'effect_unknown';
+        await retireTimedOutCancellation(session, turn, runtime, error);
         return failure(
           'effect_unknown',
           'effect_unknown',
           safeMessage(error),
-          { session, turn },
+          {
+            session,
+            turn,
+            audit: turn.audit?.termination || null,
+          },
         );
       }
       const resultWasCompleted = terminal.status === 'completed';

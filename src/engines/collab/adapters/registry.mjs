@@ -11,6 +11,7 @@ import {
 import { validateCollabExecutionFenceHandle } from '../execution-fence.mjs';
 import {
   completeProcessTree,
+  observeProcessTreeExit,
   registerProcessTree,
 } from '../platform.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
@@ -134,6 +135,8 @@ export const defaultCommandRunner = async ({
   onStdoutLine = null,
   terminationGraceMs = 1000,
   registerTree = registerProcessTree,
+  completeTree = completeProcessTree,
+  observeTreeExit = observeProcessTreeExit,
 }) =>
   new Promise((resolve) => {
     const child = spawn(binary, args, {
@@ -147,10 +150,13 @@ export const defaultCommandRunner = async ({
     let stdoutLineBuffer = '';
     let stderr = '';
     let aborted = false;
+    let terminationReason = null;
+    let inputError = null;
     let settled = false;
     let killTimer = null;
     let registration = null;
     let registeredTree = null;
+    let completedTree = null;
     let registrationError = null;
     const sentSignals = [];
     const emitStdoutLine = (line) => {
@@ -181,14 +187,21 @@ export const defaultCommandRunner = async ({
       emitStdoutLine(line);
     };
 
-    const finish = (value) => {
+    const finish = (value, { exitObserved = false, spawnFailed = false } = {}) => {
       if (settled) return;
       flushStdoutLine();
       settled = true;
       if (killTimer) clearTimeout(killTimer);
       Promise.resolve(registration)
         .then(async () => {
-          if (!registration) return { state: 'dead', reason: 'not_registered' };
+          if (spawnFailed) {
+            return { state: 'spawn_failed', reason: 'spawn_failed' };
+          }
+          if (!registration) {
+            return exitObserved
+              ? { state: 'dead', reason: 'not_registered' }
+              : { state: 'unconfirmable', reason: 'child_exit_unobserved' };
+          }
           if (registrationError) {
             return {
               state: 'unconfirmable',
@@ -210,7 +223,21 @@ export const defaultCommandRunner = async ({
               reason: 'ownership_not_established',
             };
           }
-          return completeProcessTree(registeredTree);
+          completedTree = registeredTree;
+          if (exitObserved) {
+            try {
+              completedTree = await observeTreeExit(registeredTree, {
+                exitCode: value.exitCode ?? null,
+                signal: value.signal ?? null,
+              });
+            } catch (error) {
+              return {
+                state: 'unconfirmable',
+                reason: error?.code || 'process_exit_observation_failed',
+              };
+            }
+          }
+          return completeTree(completedTree);
         })
         .catch((error) => ({
           state: 'unconfirmable',
@@ -218,9 +245,10 @@ export const defaultCommandRunner = async ({
         }))
         .then((completion) => {
           const exited = completion.state === 'dead' || completion.state === 'reused';
+          const spawnFailed = completion.state === 'spawn_failed';
           resolve({
             ...value,
-            ...(!exited ? {
+            ...(!exited && !spawnFailed ? {
               status: 'effect_unknown',
               code: 'effect_unknown',
               effect: 'effect_unknown',
@@ -228,10 +256,13 @@ export const defaultCommandRunner = async ({
             termination: {
               signals: [...sentSignals],
               exited,
-              effect: exited ? 'exited' : 'effect_unknown',
+              effect: spawnFailed ? 'spawn_failed' : exited ? 'exited' : 'effect_unknown',
               exitCode: value.exitCode ?? null,
               signal: value.signal ?? null,
-              processTree: registeredTree?.record || null,
+              spawnError: spawnFailed ? value.spawnError || stderr : null,
+              inputError: value.inputError || null,
+              terminationReason: value.terminationReason || null,
+              processTree: completedTree?.record || registeredTree?.record || null,
               processTreeState: completion.state,
               processTreeReason: completion.reason,
               ownershipError: registrationError?.code || null,
@@ -254,9 +285,10 @@ export const defaultCommandRunner = async ({
         }
       }
     };
-    const terminate = () => {
-      if (aborted || settled) return;
-      aborted = true;
+    const terminate = (reason) => {
+      if (terminationReason || settled) return;
+      terminationReason = reason;
+      if (reason === 'external_abort') aborted = true;
       signalGroup('SIGTERM');
       const grace = Number.isFinite(terminationGraceMs)
         ? Math.max(25, Math.min(terminationGraceMs, 10_000))
@@ -275,12 +307,16 @@ export const defaultCommandRunner = async ({
       stderr += chunk.toString('utf8');
     });
     child.on('error', (error) => {
-      finish({
-        exitCode: null,
-        signal: null,
-        stdout,
-        stderr: `${stderr}${safeMessage(error)}`,
-      });
+      stderr += safeMessage(error);
+      if (!Number.isSafeInteger(child.pid)) {
+        finish({
+          exitCode: null,
+          signal: null,
+          stdout,
+          stderr,
+          spawnError: safeMessage(error),
+        }, { spawnFailed: true });
+      }
     });
     child.on('close', (exitCode, childSignal) => {
       finish({
@@ -290,21 +326,22 @@ export const defaultCommandRunner = async ({
         stderr: registrationError
           ? `${stderr}${safeMessage(registrationError)}`
           : stderr,
-        aborted: aborted || Boolean(registrationError),
-      });
+        aborted,
+        inputError,
+        terminationReason,
+      }, { exitObserved: true });
     });
 
     if (signal) {
-      if (signal.aborted) terminate();
-      else signal.addEventListener('abort', terminate, { once: true });
+      if (signal.aborted) terminate('external_abort');
+      else signal.addEventListener('abort', () => terminate('external_abort'), { once: true });
     }
     child.stdin.on('error', (error) => {
-      finish({
-        exitCode: null,
-        signal: null,
-        stdout,
-        stderr: `${stderr}${safeMessage(error)}`,
-      });
+      inputError = safeMessage(error);
+      stderr += safeMessage(error);
+      // A closed stdin pipe only proves that the transport is unavailable.
+      // Terminate the child, but wait for its close event before recording exit.
+      terminate('stdin_write_failed');
     });
     const ledgerDir = process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR;
     const rootIdentity = process.env.RELAY_COLLAB_PROCESS_TREE_ROOT;
@@ -322,8 +359,8 @@ export const defaultCommandRunner = async ({
         return value;
       }).catch((error) => {
         registrationError = error;
-        if (!aborted && !settled) {
-          aborted = true;
+        if (!terminationReason && !settled) {
+          terminationReason = 'registration_failed';
           signalGroup('SIGTERM');
           killTimer = setTimeout(() => {
             if (!settled) signalGroup('SIGKILL');
@@ -669,6 +706,50 @@ const adapterFailureFromProcess = (adapterId, invocation, response) => {
   );
 };
 
+const selectCommandEvidence = (candidates) => {
+  const selected = candidates.find(
+    ([, value]) => value !== undefined && value !== null,
+  );
+  return selected
+    ? { source: selected[0], value: selected[1] }
+    : { source: null, value: null };
+};
+
+const commandInputEvidence = (response = {}) => {
+  const termination =
+    response.termination && typeof response.termination === 'object'
+      ? response.termination
+      : {};
+  const inputError = selectCommandEvidence([
+    ['response.inputError', response.inputError],
+    ['response.termination.inputError', termination.inputError],
+  ]);
+  const terminationReason = selectCommandEvidence([
+    ['response.termination.terminationReason', termination.terminationReason],
+    ['response.terminationReason', response.terminationReason],
+  ]);
+  const normalizedInputError = inputError.value === null
+    ? null
+    : safeMessage(inputError.value) || 'stdin_error';
+  const normalizedTerminationReason = terminationReason.value === null
+    ? null
+    : safeMessage(terminationReason.value) || 'unknown_termination_reason';
+  const failed =
+    normalizedInputError !== null
+    || normalizedTerminationReason === 'stdin_write_failed';
+  return {
+    failed,
+    inputError: normalizedInputError,
+    terminationReason:
+      normalizedTerminationReason
+      || (failed ? 'stdin_write_failed' : null),
+    sources: {
+      inputError: inputError.source,
+      terminationReason: terminationReason.source,
+    },
+  };
+};
+
 export const createCliAdapter = (spec) => {
   if (!spec || typeof spec !== 'object') throw new TypeError('adapter spec is required');
   const adapterId = String(spec.adapterId || '');
@@ -902,6 +983,7 @@ export const createCliAdapter = (spec) => {
           };
         }
       }
+      const inputEvidence = commandInputEvidence(response);
       const audit = {
         argv,
         cwd,
@@ -911,6 +993,9 @@ export const createCliAdapter = (spec) => {
         signal: response.signal,
         stdout: String(response.stdout || '').trim().slice(0, 500),
         stderr: String(response.stderr || '').trim().slice(0, 500),
+        inputError: inputEvidence.inputError,
+        terminationReason: inputEvidence.terminationReason,
+        inputEvidenceSources: inputEvidence.sources,
       };
       if (runVerification) {
         if (typeof spec.probeVerifier !== 'function') {
@@ -922,7 +1007,11 @@ export const createCliAdapter = (spec) => {
             audit,
           };
         }
-        if (response.exitCode !== 0 || !String(response.stdout || '').trim()) {
+        if (
+          response.exitCode !== 0
+          || inputEvidence.failed
+          || !String(response.stdout || '').trim()
+        ) {
           const reason = 'version verification did not produce successful evidence';
           revokeCapability(reason);
           return {
@@ -1033,7 +1122,7 @@ export const createCliAdapter = (spec) => {
           audit,
         };
       }
-      if (response.exitCode !== 0) {
+      if (response.exitCode !== 0 || inputEvidence.failed) {
         const reason = `version probe failed: ${response.stderr || response.stdout}`;
         revokeCapability(reason);
         return {
@@ -1461,7 +1550,8 @@ export const createCliAdapter = (spec) => {
           stderr: safeMessage(error),
         };
       }
-      turn.processEvidence = response.termination || {
+      const inputEvidence = commandInputEvidence(response);
+      const processEvidence = response.termination || {
         signals: controller.signal.aborted ? ['SIGTERM'] : [],
         exited:
           response.exitCode !== undefined
@@ -1470,6 +1560,17 @@ export const createCliAdapter = (spec) => {
         exitCode: response.exitCode ?? null,
         signal: response.signal ?? null,
       };
+      turn.processEvidence = {
+        ...processEvidence,
+        inputError: inputEvidence.inputError,
+        terminationReason:
+          inputEvidence.terminationReason
+          || processEvidence.terminationReason
+          || null,
+      };
+      audit.inputError = turn.processEvidence.inputError;
+      audit.terminationReason = turn.processEvidence.terminationReason;
+      audit.inputEvidenceSources = inputEvidence.sources;
       resolveProcessDone(turn.processEvidence);
       if (turn.processEvidence.effect === 'effect_unknown') {
         turn.status = 'effect_unknown';
@@ -1502,6 +1603,36 @@ export const createCliAdapter = (spec) => {
       turn.events = normalized.events;
       turn.result = normalized.result;
       turn.permissionRequests = normalized.permissionRequests;
+      if (inputEvidence.failed && !controller.signal.aborted && response.aborted !== true) {
+        const message = `${adapterId} stdin transport failed; refusing turn result`;
+        turn.status = 'error';
+        turn.error = {
+          code: 'turn_failed',
+          message,
+        };
+        session.activeTurn = null;
+        session.turns.push(turn);
+        return {
+          ...failure(
+            'error',
+            'turn_failed',
+            message,
+            {
+              exitCode: response.exitCode ?? null,
+              signal: response.signal ?? null,
+              inputError: inputEvidence.inputError,
+              terminationReason: inputEvidence.terminationReason,
+              stderr: String(response.stderr || '').slice(0, 2000),
+              processEvidence: turn.processEvidence,
+              audit,
+            },
+          ),
+          turn,
+          events: turn.events,
+          result: turn.result,
+          audit,
+        };
+      }
       const matchingContinuation = resumed
         ? normalized.events.find(
             (event) =>
