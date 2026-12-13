@@ -514,7 +514,8 @@
         "native_claude_serialized_session_recovers_exact_authorization",
         "native_kimi_serialized_session_recovers_exact_authorization",
         "session_turn_lock_uses_only_runtime_session_identity",
-        "sessionless_turn_locks_are_scoped_by_run_and_participant"
+        "sessionless_turn_locks_are_scoped_by_run_and_participant",
+        "native_kimi_scheduler_drains_prequeued_permissions_once"
       ]
     },
     {
@@ -569,7 +570,10 @@
         "jsonl_rpc_stalled_permission_write_is_bounded_and_late_success_is_ignored",
         "codex_app_server_terminal_before_authorization_records_no_ack",
         "codex_app_server_terminal_during_permission_write_records_no_ack",
-        "codex_preserves_second_request_during_permission_write"
+        "codex_preserves_second_request_during_permission_write",
+        "codex_failed_after_allow_cannot_retry_as_pre_dispatch",
+        "codex_preserves_already_queued_permission",
+        "runtime_codex_drains_prequeued_permissions_once"
       ]
     },
     {
@@ -611,7 +615,8 @@
         "claude_permission_broker_reports_disconnected_socket_as_unwritten",
         "claude_permission_delivery_is_bounded_when_broker_never_reports",
         "claude_permission_delivery_fails_closed_when_broker_terminates",
-        "claude_preserves_second_request_during_permission_write"
+        "claude_preserves_second_request_during_permission_write",
+        "claude_host_post_decision_terminal_failure_is_effect_unknown"
       ]
     },
     {
@@ -641,7 +646,9 @@
         "kimi_acp_precompleted_provider_records_no_ack",
         "kimi_acp_terminal_during_permission_write_records_no_ack",
         "kimi_acp_permission_response_write_failure_records_no_ack",
-        "kimi_preserves_second_request_during_permission_write"
+        "kimi_preserves_second_request_during_permission_write",
+        "kimi_preserves_already_queued_permission",
+        "kimi_failed_after_allow_cannot_retry_as_pre_dispatch"
       ]
     },
     {
