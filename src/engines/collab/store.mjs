@@ -50,6 +50,15 @@ const COORDINATOR_CONTROL_RUN_ID = 'coordinator-control';
 const RUN_LOCK_STALE_MS = 120_000;
 const RUN_RECLAIMER_VERSION = 2;
 const RUN_LOCK_VERSION = 2;
+const HARD_LINK_CAPABILITY_ERROR_CODES = new Set([
+  'EACCES',
+  'EMLINK',
+  'ENOSYS',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+  'EPERM',
+  'EXDEV',
+]);
 const SAFE_OPEN_FLAGS = process.platform === 'win32'
   ? 0
   : (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
@@ -442,14 +451,32 @@ const publishPrivateExclusiveRecord = async ({
     await handle.sync();
     await handle.close();
     handle = null;
+    let linkFailure = null;
     try {
       await link(temp, target);
       return true;
     } catch (error) {
       if (error?.code === 'EEXIST') return false;
-      throw error;
+      linkFailure = error;
     }
+    if (HARD_LINK_CAPABILITY_ERROR_CODES.has(linkFailure?.code)) {
+      fail(
+        'run_lock_publish_capability_unavailable',
+        `${label} cannot use atomic hard-link publication: ${linkFailure.code}; collaboration locking is blocked`,
+        {
+          capability: 'same_directory_hard_link',
+          requirement: 'atomicFilesystemPublication',
+          operation: failureCode,
+          syscall: linkFailure.syscall || 'link',
+          errorCode: linkFailure.code,
+          atomic: true,
+          blocked: true,
+        },
+      );
+    }
+    throw linkFailure;
   } catch (error) {
+    if (error instanceof CollabStoreError) throw error;
     fail(failureCode, `${label} publication failed: ${error?.message || String(error)}`);
   } finally {
     await handle?.close().catch(() => {});

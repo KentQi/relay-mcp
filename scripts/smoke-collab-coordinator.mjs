@@ -2015,6 +2015,111 @@ test('lock_owner_publication_is_complete_and_rejects_nonregular_inputs', async (
   }
 });
 
+test('run_lock_hardlink_capability_failure_blocks_before_transaction_effect', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-hardlink-capability-fault';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        planRevision: 0,
+      },
+      value: 0,
+    });
+
+    const canonicalRoot = await realpath(root);
+    const runDir = await store.runDir(runId);
+    const lockDir = path.join(canonicalRoot, '.relay', 'collab', '.locks');
+    const lockPath = path.join(lockDir, `${runId}.lock`);
+    const ledgerPath = path.join(runDir, 'ledger.log');
+    const boundaryPath = path.join(runDir, 'boundary.json');
+    const ledgerBefore = await readFile(ledgerPath, 'utf8');
+    const boundaryBefore = await readFile(boundaryPath, 'utf8');
+
+    const preloadPath = path.join(root, 'inject-hardlink-capability-failure.cjs');
+    await writeFile(preloadPath, `
+      const fsPromises = require('node:fs/promises');
+      const { syncBuiltinESMExports } = require('node:module');
+      const originalLink = fsPromises.link.bind(fsPromises);
+      fsPromises.link = async function injectedLinkFailure(source, target) {
+        if (String(target).endsWith(\`${'${process.env.RELAY_HARDLINK_RUN_ID}'}.lock\`)) {
+          const error = new Error('synthetic filesystem rejects hard links');
+          error.code = 'ENOTSUP';
+          error.syscall = 'link';
+          throw error;
+        }
+        return originalLink(source, target);
+      };
+      syncBuiltinESMExports();
+    `, 'utf8');
+
+    const child = await runChild(process.execPath, [
+      '--require',
+      preloadPath,
+      '--input-type=module',
+      '-e',
+      `
+        const { CollabStore } = await import(process.env.RELAY_HARDLINK_STORE_URL);
+        const store = new CollabStore({ controlRoot: process.env.RELAY_HARDLINK_ROOT });
+        const outcome = { ok: false, updaterEntered: false };
+        try {
+          await store.transact(process.env.RELAY_HARDLINK_RUN_ID, {}, (state) => {
+            outcome.updaterEntered = true;
+            state.value = 1;
+            return { state };
+          });
+          outcome.ok = true;
+        } catch (error) {
+          outcome.error = {
+            name: error?.name || null,
+            code: error?.code || null,
+            message: error?.message || String(error),
+            capability: error?.capability || null,
+            directory: error?.directory || null,
+            target: error?.target || null,
+            errorCode: error?.errorCode || null,
+          };
+        }
+        process.stdout.write(JSON.stringify(outcome));
+      `,
+    ], {
+      env: {
+        RELAY_HARDLINK_ROOT: root,
+        RELAY_HARDLINK_RUN_ID: runId,
+        RELAY_HARDLINK_STORE_URL: pathToFileURL(STORE_MODULE).href,
+      },
+    });
+
+    assert.equal(child.code, 0, child.stderr);
+    const outcome = JSON.parse(child.stdout);
+    assert.equal(outcome.ok, false, JSON.stringify(outcome));
+    assert.equal(outcome.updaterEntered, false);
+    assert.equal(outcome.error?.name, 'CollabStoreError');
+    assert.equal(outcome.error?.code, 'run_lock_publish_capability_unavailable');
+    assert.equal(outcome.error?.capability, 'same_directory_hard_link');
+    assert.equal(outcome.error?.errorCode, 'ENOTSUP');
+    assert.match(outcome.error?.message || '', /atomic hard-link publication/i);
+    assert.match(outcome.error?.message || '', /ENOTSUP/);
+    assert.doesNotMatch(
+      JSON.stringify(outcome.error),
+      new RegExp(canonicalRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    );
+
+    await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
+    assert.deepEqual(
+      (await readdir(lockDir)).filter((name) => name.endsWith('.tmp')),
+      [],
+    );
+    assert.equal(await readFile(ledgerPath, 'utf8'), ledgerBefore);
+    assert.equal(await readFile(boundaryPath, 'utf8'), boundaryBefore);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('unverifiable_reclaimer_identity_is_preserved_and_fails_closed', async () => {
   const root = await makeRoot();
   try {
