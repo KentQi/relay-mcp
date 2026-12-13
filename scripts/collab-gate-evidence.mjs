@@ -227,6 +227,7 @@ export const capabilityStatusesForPlatform = (inventory, {
         : !executableSupported
           ? `missing ${capability.executable}`
           : null,
+      platforms: capability.platforms,
       positiveCases: capability.positiveCases,
       negativeCases: capability.negativeCases,
     }];
