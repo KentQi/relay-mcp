@@ -9,6 +9,7 @@ import {
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
   rmdir,
   stat,
@@ -1895,6 +1896,7 @@ const resultWorkspaceReleasePlan = async ({
   absolute,
   artifacts,
 }) => {
+  const identity = await workspaceDirectoryIdentity(absolute);
   const fileArtifacts = new Map(
     artifacts
       .filter((artifact) => artifact.nodeId === nodeId && artifact.ref?.kind === 'file')
@@ -1989,6 +1991,7 @@ const resultWorkspaceReleasePlan = async ({
     );
   }
   return success('ready', {
+    identity,
     allowedFiles: allowedFiles.sort(),
     allowedDirectories: [...allowedDirectories].sort(
       (left, right) => right.split('/').length - left.split('/').length
@@ -1997,6 +2000,32 @@ const resultWorkspaceReleasePlan = async ({
     preserved,
   });
 };
+
+const workspaceDirectoryIdentity = async (target) => {
+  const info = await lstat(target, { bigint: true });
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw Object.assign(
+      new Error(`workspace is not a real directory: ${target}`),
+      { code: 'workspace_identity_mismatch' },
+    );
+  }
+  const actual = await realpath(target);
+  return {
+    actual,
+    dev: info.dev,
+    ino: info.ino,
+  };
+};
+
+const sameWorkspaceIdentity = (left, right) => (
+  left.actual === right.actual
+  && left.dev === right.dev
+  && left.ino === right.ino
+);
+
+const sameWorkspaceInode = (left, right) => (
+  left.dev === right.dev && left.ino === right.ino
+);
 
 const validateRegisteredGitInputs = async (root, record) => {
   const objectFormat = await readGitObjectFormat(root);
@@ -2667,10 +2696,15 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
       if (!materialized.ok) return materialized;
       const materializedInputs = materialized.materializedInputs;
       let tempRoot = null;
+      let createdTargetIdentity = null;
+      let createdTempIdentity = null;
       try {
-        await ensureDir(target);
+        await ensureDir(path.dirname(target));
+        await mkdir(target, { mode: 0o700 });
+        createdTargetIdentity = await workspaceDirectoryIdentity(target);
         tempRoot = path.join(target, '.tmp');
-        await ensureDir(tempRoot);
+        await mkdir(tempRoot, { mode: 0o700 });
+        createdTempIdentity = await workspaceDirectoryIdentity(tempRoot);
         const actual = await realpath(target);
         const runBase = await realpath(path.join(root, ...COLLAB_ROOT.split('/'), runId));
         if (!contained(runBase, actual)) throw new Error('result workspace realpath escaped its run directory');
@@ -2719,8 +2753,18 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
           reused: false,
         });
       } catch (error) {
-        if (tempRoot) await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
-        await rm(target, { recursive: true, force: true }).catch(() => {});
+        if (createdTargetIdentity) {
+          const currentTarget = await workspaceDirectoryIdentity(target).catch(() => null);
+          if (currentTarget && sameWorkspaceIdentity(createdTargetIdentity, currentTarget)) {
+            if (createdTempIdentity) {
+              const currentTemp = await workspaceDirectoryIdentity(tempRoot).catch(() => null);
+              if (currentTemp && sameWorkspaceIdentity(createdTempIdentity, currentTemp)) {
+                await rmdir(tempRoot).catch(() => {});
+              }
+            }
+            await rmdir(target).catch(() => {});
+          }
+        }
         if (materialized.created === true) {
           await rm(materializedInputs.root, { recursive: true, force: true }).catch(() => {});
         }
@@ -3419,7 +3463,11 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
     });
   };
 
-  const releaseWriterWorktree = async ({ runId, nodeId } = {}) => {
+  const releaseWriterWorktree = async ({
+    runId,
+    nodeId,
+    beforeResultWorkspaceDelete = null,
+  } = {}) => {
     if (!safeId(runId) || !safeId(nodeId)) {
       return failure('invalid_request', 'invalid_request', 'runId and nodeId are required');
     }
@@ -3581,24 +3629,119 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
               !== JSON.stringify(releasePlan.allowedFiles)
             || JSON.stringify(confirmedPlan.allowedDirectories)
               !== JSON.stringify(releasePlan.allowedDirectories)
+            || !sameWorkspaceIdentity(confirmedPlan.identity, releasePlan.identity)
           ) {
             return restoreActive(
               'result workspace changed while release intent was persisted',
               'workspace_not_clean',
             );
           }
+          if (beforeResultWorkspaceDelete !== null) {
+            if (typeof beforeResultWorkspaceDelete !== 'function') {
+              return restoreActive(
+                'beforeResultWorkspaceDelete must be a function',
+                'invalid_request',
+              );
+            }
+            try {
+              await beforeResultWorkspaceDelete({
+                path: workspace.absolute,
+                plan: structuredClone(confirmedPlan),
+              });
+            } catch (error) {
+              return restoreActive(
+                error?.message || String(error),
+                'workspace_identity_mismatch',
+              );
+            }
+          }
+          let quarantineParent = null;
+          let quarantineWorkspace = null;
+          let moved = false;
+          const rollbackQuarantine = async () => {
+            if (moved) {
+              const original = await lstat(workspace.absolute).catch(() => null);
+              if (!original) {
+                await rename(quarantineWorkspace, workspace.absolute).catch(() => {});
+              }
+            }
+            if (quarantineParent) await rmdir(quarantineParent).catch(() => {});
+          };
           try {
+            const beforeMove = await workspaceDirectoryIdentity(workspace.absolute);
+            if (!sameWorkspaceIdentity(beforeMove, confirmedPlan.identity)) {
+              throw Object.assign(
+                new Error('result workspace identity changed before quarantine'),
+                { code: 'workspace_identity_mismatch' },
+              );
+            }
+            quarantineParent = await mkdtemp(path.join(
+              path.dirname(workspace.absolute),
+              '.release-',
+            ));
+            quarantineWorkspace = path.join(quarantineParent, 'workspace');
+            await rename(workspace.absolute, quarantineWorkspace);
+            moved = true;
+            const movedIdentity = await workspaceDirectoryIdentity(quarantineWorkspace);
+            if (!sameWorkspaceInode(movedIdentity, confirmedPlan.identity)) {
+              throw Object.assign(
+                new Error('quarantined result workspace has a different identity'),
+                { code: 'workspace_identity_mismatch' },
+              );
+            }
+            const quarantinedPlan = await resultWorkspaceReleasePlan({
+              root,
+              nodeId,
+              absolute: quarantineWorkspace,
+              artifacts: readArtifacts.state.artifacts,
+            });
+            if (!quarantinedPlan.ok) {
+              throw Object.assign(
+                new Error(quarantinedPlan.message),
+                {
+                  code: quarantinedPlan.code,
+                  details: quarantinedPlan.details,
+                },
+              );
+            }
+            if (
+              JSON.stringify(quarantinedPlan.allowedFiles)
+                !== JSON.stringify(confirmedPlan.allowedFiles)
+              || JSON.stringify(quarantinedPlan.allowedDirectories)
+                !== JSON.stringify(confirmedPlan.allowedDirectories)
+            ) {
+              throw Object.assign(
+                new Error('result workspace topology changed during quarantine'),
+                { code: 'workspace_identity_mismatch' },
+              );
+            }
             for (const relative of confirmedPlan.allowedFiles) {
-              await rm(path.join(workspace.absolute, ...relative.split('/')));
+              const beforeDelete = await workspaceDirectoryIdentity(quarantineWorkspace);
+              if (!sameWorkspaceIdentity(beforeDelete, movedIdentity)) {
+                throw Object.assign(
+                  new Error('quarantined result workspace changed before file deletion'),
+                  { code: 'workspace_identity_mismatch' },
+                );
+              }
+              await rm(path.join(quarantineWorkspace, ...relative.split('/')));
             }
             for (const relative of confirmedPlan.allowedDirectories) {
-              await rmdir(path.join(workspace.absolute, ...relative.split('/')));
+              await rmdir(path.join(quarantineWorkspace, ...relative.split('/')));
             }
-            await rmdir(workspace.absolute);
+            await rmdir(quarantineWorkspace);
+            await rmdir(quarantineParent);
+            quarantineParent = null;
           } catch (error) {
+            await rollbackQuarantine();
             return restoreActive(
               error?.message || String(error),
-              'workspace_remove_failed',
+              error?.code || 'workspace_remove_failed',
+              error?.details || {
+                preserved: [{
+                  path: workspace.absolute,
+                  reason: 'workspace_identity_mismatch',
+                }],
+              },
             );
           }
           releasePlan = {

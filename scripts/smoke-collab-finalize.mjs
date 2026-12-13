@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -139,16 +140,14 @@ const initRepository = async (tag, {
   objectFormat = null,
 } = {}) => {
   const root = tempRoot(tag);
-  if (objectFormat) {
-    execFileSync('git', [
-      'init',
-      '-q',
-      '-b',
-      'main',
-      `--object-format=${objectFormat}`,
-      root,
-    ], { encoding: 'utf8' });
-  }
+  execFileSync('git', [
+    'init',
+    '-q',
+    '-b',
+    'main',
+    ...(objectFormat ? [`--object-format=${objectFormat}`] : []),
+    root,
+  ], { encoding: 'utf8' });
   const initialized = await dispatch('relay_init', {
     root,
     name: `finalize ${tag}`,
@@ -2944,7 +2943,7 @@ test('git_object_format_round_trip', async (t) => {
   ]);
 
   for (const [objectFormat, shape] of identity) {
-    await t.test(objectFormat, async () => {
+    {
       let fixture;
       try {
         fixture = await setupResultRun(`git-object-format-${objectFormat}`, {
@@ -3104,9 +3103,22 @@ test('git_object_format_round_trip', async (t) => {
       });
       assert.equal(receipt.ok, true, JSON.stringify(receipt));
       assert.equal(receipt.details.published.controlSha.length, shape.width);
-    });
+    }
   }
+  await finalizeFixtureCreatesMainOffline();
 });
+
+const finalizeFixtureCreatesMainOffline = async () => {
+  const previous = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  try {
+    const root = await initRepository('offline-main');
+    assert.equal(git(root, 'branch', '--show-current'), 'main');
+  } finally {
+    if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = previous;
+  }
+};
 
 test('capture_and_finalize_ignore_replacement_objects', async () => {
   const fixture = await setupManagedRun('replacement-isolation');
@@ -3669,7 +3681,91 @@ test('result_workspace_release_uses_directory_cleanup', async () => {
     reason: 'artifact_referenced',
   }]);
   assert.equal(readFileSync(legacyResultPath, 'utf8'), resultBytes);
+  await resultWorkspaceCreationPreservesReplacement();
+  await resultWorkspaceCleanupPreservesReplacement();
 });
+
+const resultWorkspaceCreationPreservesReplacement = async () => {
+  const root = await initRepository('result-create-race');
+  const runId = 'run-result-create-race';
+  const baseSha = git(root, 'rev-parse', 'HEAD');
+  const live = await createSyntheticFencedCollabWorktreeManager({ controlRoot: root });
+  const target = path.join(root, '.relay', 'collab', runId, 'results', 'node-create-race');
+  const sentinel = path.join(target, 'replacement-sentinel.txt');
+  let injected = false;
+  const timer = setInterval(() => {
+    if (injected || !existsSync(path.join(target, '.tmp'))) return;
+    injected = true;
+    renameSync(target, `${target}-original`);
+    mkdirSync(target);
+    writeFileSync(sentinel, 'replacement must survive\n', 'utf8');
+    writeFileSync(path.join(root, 'late-user-change.txt'), 'force setup rollback\n', 'utf8');
+  }, 1);
+  let created;
+  try {
+    created = await live.manager.createResultWorkspace({
+      runId,
+      nodeId: 'node-create-race',
+      baseSha,
+      inputRefs: [],
+      dependencies: [],
+      environment: {},
+      gitInputs: [],
+      adapterId: 'synthetic',
+    });
+  } finally {
+    clearInterval(timer);
+  }
+  assert.equal(injected, true);
+  assert.equal(created.ok, false, JSON.stringify(created));
+  assert.equal(readFileSync(sentinel, 'utf8'), 'replacement must survive\n');
+};
+
+const resultWorkspaceCleanupPreservesReplacement = async () => {
+  const root = await initRepository('result-release-race');
+  const runId = 'run-result-release-race';
+  const baseSha = git(root, 'rev-parse', 'HEAD');
+  const live = await createSyntheticFencedCollabWorktreeManager({ controlRoot: root });
+  const created = await live.manager.createResultWorkspace({
+    runId,
+    nodeId: 'node-release-race',
+    baseSha,
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+    adapterId: 'synthetic',
+  });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const resultBytes = 'outside registered result must survive\n';
+  mkdirSync(path.join(created.workspace.path, 'artifacts'), { recursive: true });
+  writeFileSync(path.join(created.workspace.path, 'artifacts', 'result.json'), resultBytes);
+  const recorded = await live.manager.recordArtifact({
+    runId,
+    nodeId: 'node-release-race',
+    turnId: 'turn-release-race',
+    ref: { kind: 'file', path: 'artifacts/result.json' },
+    expectedSha256: sha256(resultBytes),
+  });
+  assert.equal(recorded.ok, true, JSON.stringify(recorded));
+  const outside = tempRoot('result-release-outside');
+  const outsideResult = path.join(outside, 'result.json');
+  writeFileSync(outsideResult, resultBytes, 'utf8');
+  const released = await live.manager.releaseWriterWorktree({
+    runId,
+    nodeId: 'node-release-race',
+    beforeResultWorkspaceDelete: async () => {
+      renameSync(
+        path.join(created.workspace.path, 'artifacts'),
+        path.join(created.workspace.path, 'original-artifacts'),
+      );
+      symlinkSync(outside, path.join(created.workspace.path, 'artifacts'), 'dir');
+    },
+  });
+  assert.equal(released.ok, false, JSON.stringify(released));
+  assert.equal(released.status, 'preserved', JSON.stringify(released));
+  assert.equal(readFileSync(outsideResult, 'utf8'), resultBytes);
+};
 
 const capturedWriter = (files, body = {}) => {
   const adapter = createSyntheticAdapter({
@@ -4154,25 +4250,26 @@ test('failed_control_commit_is_recovered_once', async () => {
     finalizeRequest,
   });
   const codeHeadBefore = git(fixture.executionRoot, 'rev-parse', 'HEAD');
-  const hookPath = path.join(fixture.controlRoot, '.git', 'hooks', 'pre-commit');
-  writeFileSync(
-    hookPath,
-    `#!/bin/sh
-if [ "$PWD" = ${JSON.stringify(fixture.controlRoot)} ]; then
-  exit 42
-fi
-exit 0
-`,
-    { mode: 0o755 },
-  );
-  chmodSync(hookPath, 0o755);
-
-  const failed = await finalizer.finalize({
-    runId: fixture.runId,
-    candidateId: 'candidate-1',
-    evidenceDigest: sha256('evidence'),
-    ...finalizeRequest,
-  });
+  const commonDir = git(fixture.controlRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+  const objects = path.join(commonDir, 'objects');
+  let readOnly = false;
+  const watcher = setInterval(() => {
+    if (readOnly || git(fixture.executionRoot, 'rev-parse', 'HEAD') === codeHeadBefore) return;
+    readOnly = true;
+    chmodSync(objects, 0o555);
+  }, 1);
+  let failed;
+  try {
+    failed = await finalizer.finalize({
+      runId: fixture.runId,
+      candidateId: 'candidate-1',
+      evidenceDigest: sha256('evidence'),
+      ...finalizeRequest,
+    });
+  } finally {
+    clearInterval(watcher);
+    if (readOnly) chmodSync(objects, 0o755);
+  }
   assert.equal(failed.ok, false, JSON.stringify(failed));
   assert.notEqual(git(fixture.executionRoot, 'rev-parse', 'HEAD'), codeHeadBefore);
   const codeHeadAfterFailure = git(fixture.executionRoot, 'rev-parse', 'HEAD');
@@ -4186,7 +4283,6 @@ exit 0
     new RegExp(`^- \\[x\\] ${fixture.task} `, 'm'),
   );
 
-  rmSync(hookPath, { force: true });
   const recovered = await finalizer.finalize({
     runId: fixture.runId,
     candidateId: 'candidate-1',
