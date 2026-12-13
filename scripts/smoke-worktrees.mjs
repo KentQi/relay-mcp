@@ -298,12 +298,14 @@ try {
     const executionRoot = path.join(root, '.relay', 'worktrees', 'T003');
     mkdirSync(path.join(executionRoot, 'src'), { recursive: true });
     writeFileSync(path.join(executionRoot, 'src', 'index.js'), 'export const ok = true;\n');
-    const hookRoot = mkTmp('reject-commit-hook');
-    const hook = path.join(hookRoot, 'pre-commit');
-    writeFileSync(hook, '#!/bin/sh\nexit 1\n');
-    execFileSync('chmod', ['+x', hook]);
-    git(executionRoot, 'config', 'core.hooksPath', hookRoot);
-    const ended = await dispatch('relay_session_end', { root: executionRoot, model: 'model-A', summary: '提交必须失败', done_task: 'T003' });
+    const objects = path.join(root, '.git', 'objects');
+    chmodSync(objects, 0o555);
+    let ended;
+    try {
+      ended = await dispatch('relay_session_end', { root: executionRoot, model: 'model-A', summary: '提交必须失败', done_task: 'T003' });
+    } finally {
+      chmodSync(objects, 0o755);
+    }
     const noCompletion = !/\[x\] T003/.test(readFileSync(path.join(root, 'TASKS.md'), 'utf8'))
       && !/\[x\] T003/.test(readFileSync(path.join(executionRoot, 'TASKS.md'), 'utf8'));
     ok(ended.isError && /git commit 失败|提交失败/.test(resultText(ended)) && noCompletion, 'L4: 代码提交失败时两个根都不得标任务完成', resultText(ended));
@@ -1153,7 +1155,8 @@ try {
     }
     const calls = readFileSync(tracePath, 'utf8').split('\n').filter(Boolean);
     ok(counted.length === 2 && counted.includes('relay/T101') && counted.includes('relay/T102'), '单次查询保留全部未合并 relay 分支', counted.join(','));
-    ok(calls.length === 1 && /branch --no-merged HEAD(?: |$)/.test(calls[0]), 'listUnmergedTaskBranches 只调用一次 git branch', calls.join(' | '));
+    const branchCalls = calls.filter((line) => / branch --no-merged HEAD(?: |$)/.test(line));
+    ok(branchCalls.length === 1, 'listUnmergedTaskBranches 只调用一次 git branch(过滤器发现调用不计入)', calls.join(' | '));
     ok(git(root, 'branch', '--no-merged', 'HEAD').split('\n').some((l) => /^\+ relay\/T101$/.test(l)), 'linked worktree 分支保留原生 + 标记');
     git(root, 'merge', '--ff-only', 'relay/T101');
     const afterMerge = await listUnmergedTaskBranches(root);
@@ -1249,6 +1252,115 @@ try {
         }
       }
     }
+  }
+  {
+    console.log('\n== L11: core claim/session/R10 trusted Git isolation ==');
+    const root = await freshRepo('core-trusted-git');
+    const other = await freshRepo('core-trusted-git-other');
+    const trace = mkTmp('core-trusted-git-programs');
+    const marker = path.join(trace, 'executed.txt');
+    const hookRoot = path.join(trace, 'hooks');
+    mkdirSync(hookRoot, { recursive: true });
+    const filter = path.join(trace, 'filter.mjs');
+    writeFileSync(filter, [
+      "import { appendFileSync } from 'node:fs';",
+      `appendFileSync(${JSON.stringify(marker)}, 'filter\\n');`,
+      'process.stdin.pipe(process.stdout);',
+      '',
+    ].join('\n'));
+    const monitor = path.join(trace, 'monitor.mjs');
+    writeFileSync(monitor, [
+      "import { appendFileSync } from 'node:fs';",
+      `appendFileSync(${JSON.stringify(marker)}, 'fsmonitor\\n');`,
+      '',
+    ].join('\n'));
+    for (const hook of ['post-checkout', 'pre-commit']) {
+      const target = path.join(hookRoot, hook);
+      writeFileSync(target, `#!/bin/sh\nprintf '${hook}\\n' >> ${JSON.stringify(marker)}\n`);
+      chmodSync(target, 0o755);
+    }
+    writeFileSync(path.join(root, '.gitattributes'), '*.txt filter=evil\n');
+    writeFileSync(path.join(root, 'base.txt'), 'original base content\n');
+    const coreManifestPath = path.join(root, '.relay', 'manifest.json');
+    const coreManifest = JSON.parse(readFileSync(coreManifestPath, 'utf8'));
+    coreManifest.allowedTopLevel = [...new Set([
+      ...(coreManifest.allowedTopLevel || []),
+      '.gitattributes',
+      'base.txt',
+    ])];
+    writeFileSync(coreManifestPath, `${JSON.stringify(coreManifest, null, 2)}\n`);
+    git(root, 'add', '.gitattributes', 'base.txt', '.relay/manifest.json');
+    git(root, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'base with filter');
+    const baseSha = git(root, 'rev-parse', 'HEAD');
+    const initialBranch = git(root, 'branch', '--show-current');
+    git(root, 'checkout', '-qb', 'alternate');
+    writeFileSync(path.join(root, 'base.txt'), 'replacement content\n');
+    git(root, 'add', 'base.txt');
+    git(root, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'replacement object');
+    const replacement = git(root, 'rev-parse', 'HEAD');
+    git(root, 'checkout', '-q', initialBranch);
+    git(root, 'replace', baseSha, replacement);
+    git(root, 'config', 'core.hooksPath', hookRoot);
+    git(root, 'config', 'core.fsmonitor', `${process.execPath} ${monitor}`);
+    git(root, 'config', 'filter.evil.clean', `${process.execPath} ${filter}`);
+    git(root, 'config', 'filter.evil.smudge', `${process.execPath} ${filter}`);
+    git(root, 'config', 'filter.evil.required', 'true');
+    rmSync(marker, { force: true });
+
+    const otherHead = git(other, 'rev-parse', 'HEAD');
+    const saved = { ...process.env };
+    let claimed;
+    let ended;
+    let verified;
+    try {
+      Object.assign(process.env, {
+        GIT_DIR: path.join(other, '.git'),
+        GIT_WORK_TREE: other,
+        GIT_INDEX_FILE: path.join(other, 'foreign-index'),
+        GIT_OBJECT_DIRECTORY: path.join(other, '.git', 'objects'),
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(other, '.git', 'objects'),
+        GIT_COMMON_DIR: path.join(other, '.git'),
+        GIT_NAMESPACE: 'foreign',
+        GIT_PREFIX: 'src',
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'core.hooksPath',
+        GIT_CONFIG_VALUE_0: hookRoot,
+        GIT_CONFIG_PARAMETERS: "'core.fsmonitor=true'",
+      });
+      claimed = await dispatch('relay_claim', {
+        root,
+        task: 'T003',
+        model: 'core-trusted-fixture',
+        worktree: true,
+      });
+      ok(!claimed.isError, 'core claim ignores repository redirection, hooks, filters, fsmonitor and replace refs', resultText(claimed));
+      if (!claimed.isError) {
+        const executionRoot = realpathSync(path.join(root, '.relay', 'worktrees', 'T003'));
+        mkdirSync(path.join(executionRoot, 'src'), { recursive: true });
+        writeFileSync(path.join(executionRoot, 'src', 'trusted.txt'), 'trusted core output\n');
+        ended = await dispatch('relay_session_end', {
+          root: executionRoot,
+          done_task: 'T003',
+          model: 'core-trusted-fixture',
+          summary: 'trusted core session completion',
+        });
+        ok(!ended.isError, 'core session add/commit/read-tree is isolated', resultText(ended));
+        verified = await dispatch('relay_verify', { root, full: true });
+        ok(!verified.isError && /\| R10 \| PASS \|/.test(resultText(verified)),
+          'core R10 ignores replacement refs and host config', resultText(verified));
+      }
+    } finally {
+      for (const key of Object.keys(process.env)) {
+        if (!Object.hasOwn(saved, key)) delete process.env[key];
+      }
+      Object.assign(process.env, saved);
+    }
+    ok(existsSync(marker) === false, `core local hook/filter/fsmonitor stayed inert${existsSync(marker) ? `: ${readFileSync(marker, 'utf8')}` : ''}`);
+    ok(git(other, 'rev-parse', 'HEAD') === otherHead, 'foreign GIT_DIR/GIT_WORK_TREE repository was not advanced');
+    ok(existsSync(path.join(other, 'foreign-index')) === false, 'foreign GIT_INDEX_FILE was not used');
+    const registry = JSON.parse(readFileSync(path.join(root, '.relay', 'worktrees.json'), 'utf8'));
+    ok(registry.worktrees.find((item) => item.task === 'T003')?.baseSha === baseSha,
+      'claim registry retains the original object rather than its replacement');
   }
 
 } catch (e) {

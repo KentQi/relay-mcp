@@ -159,10 +159,44 @@ export const isGitRepoAsync = async (root) => {
   return (await real(r.stdout.trim())) === (await real(root));
 };
 
+export const LITERAL_GIT_ENV = Object.freeze({
+  GIT_NO_REPLACE_OBJECTS: '1',
+  GIT_OPTIONAL_LOCKS: '0',
+});
+export const NO_HOOKS_PATH = process.platform === 'win32' ? 'NUL' : '/dev/null';
+export const NULL_CONFIG_PATH = process.platform === 'win32' ? 'NUL' : '/dev/null';
+
+const TRUSTED_PROCESS_ENV_KEYS = new Set([
+  'PATH', 'HOME', 'HOMEDRIVE', 'HOMEPATH', 'TMPDIR', 'TMP', 'TEMP',
+  'SHELL', 'COMSPEC', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR',
+  'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TZ',
+  'USER', 'LOGNAME', 'USERNAME',
+  'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE',
+  'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_COMMITTER_DATE',
+  'GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF',
+  'GIT_TRACE2_BRIEF',
+  'RELAY_GIT_TRACE',
+].map((key) => key.toUpperCase()));
+
+const trustedProcessEnvironment = () => Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => TRUSTED_PROCESS_ENV_KEYS.has(key.toUpperCase())),
+);
+
+export const trustedGitEnvironment = (
+  extra = {},
+  { literalLast = false } = {},
+) => ({
+  ...trustedProcessEnvironment(),
+  ...(literalLast ? extra : LITERAL_GIT_ENV),
+  ...(literalLast ? LITERAL_GIT_ENV : extra),
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: NULL_CONFIG_PATH,
+});
+
 // execFile('git', ['-C', root, ...args]) 包装:8 秒超时,永不抛错
 // 返回 {ok, stdout, stderr};ok = exit 0
 // env 只用于给单条 git 命令追加环境(如抢救快照的临时 GIT_INDEX_FILE),不读也不改全局配置。
-export const gitRun = async (root, ...rest) => {
+const rawGitRun = async (root, ...rest) => {
   const last = rest[rest.length - 1];
   const opts = last && typeof last === 'object' && !Array.isArray(last) && last.__gitOpts === true ? last : null;
   const args = opts ? rest.slice(0, -1) : rest;
@@ -176,7 +210,7 @@ export const gitRun = async (root, ...rest) => {
         // 调用方可以按内容预算放宽采集上限(抢救快照的完整 diff 可远大于默认 10MB,审计 I-7)。
         maxBuffer: (opts && Number.isFinite(opts.maxBuffer) && opts.maxBuffer > 0) ? opts.maxBuffer : 10 * 1024 * 1024,
         encoding: 'utf8',
-        ...(opts && opts.env ? { env: { ...process.env, ...opts.env } } : {}),
+        ...(opts && opts.env ? { env: opts.env } : {}),
       },
     );
     return { ok: true, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
@@ -184,9 +218,91 @@ export const gitRun = async (root, ...rest) => {
     return {
       ok: false,
       stdout: String(e?.stdout ?? ''),
-      stderr: String(e?.stderr ?? '') || String(e?.message ?? 'git failed'),
+      stderr: String(e?.stderr ?? ''),
+      message: String(e?.message ?? 'git failed'),
+      exitCode: e?.code ?? null,
     };
   }
+};
+
+export const disabledFilterArgs = async (root) => {
+  const configured = await rawGitRun(
+    root,
+    'config',
+    '--local',
+    '--name-only',
+    '--get-regexp',
+    '^filter\\..*\\.(clean|smudge|process)$',
+    { __gitOpts: true, env: trustedGitEnvironment() },
+  );
+  // `git config --get-regexp` exits 1 without output when no driver is configured.
+  if (!configured.ok && configured.exitCode === 1 && !configured.stdout && !configured.stderr) return [];
+  if (!configured.ok) {
+    throw Object.assign(
+      new Error(`Git filter discovery failed closed: ${configured.stderr || configured.stdout}`),
+      { code: 'git_filter_discovery_failed' },
+    );
+  }
+  const drivers = new Set();
+  for (const key of configured.stdout.split('\n').map((line) => line.trim()).filter(Boolean)) {
+    const match = key.match(/^filter\.(.+)\.(?:clean|smudge|process)$/);
+    if (match) drivers.add(match[1]);
+  }
+  return [...drivers].flatMap((driver) => [
+    '-c', `filter.${driver}.clean=`,
+    '-c', `filter.${driver}.smudge=`,
+    '-c', `filter.${driver}.process=`,
+    '-c', `filter.${driver}.required=false`,
+  ]);
+};
+
+export const trustedGitArgs = async (root, { discoverFilters = true } = {}) => [
+  '-c', `core.hooksPath=${NO_HOOKS_PATH}`,
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.untrackedCache=false',
+  '-c', `core.attributesFile=${NULL_CONFIG_PATH}`,
+  '-c', 'submodule.recurse=false',
+  ...(discoverFilters ? await disabledFilterArgs(root) : []),
+];
+
+export const gitRun = async (root, ...input) => {
+  const args = [...input];
+  const options = args.at(-1)?.__gitOpts === true ? args.pop() : {};
+  let safetyArgs;
+  try {
+    safetyArgs = await trustedGitArgs(root, {
+      discoverFilters: !['init', 'clone', '--version', '--help'].includes(args[0]),
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      stdout: '',
+      stderr: error?.message || String(error),
+    };
+  }
+  const commandArgs = [...args];
+  if (
+    ['diff', 'diff-tree', 'diff-index', 'log', 'show'].includes(commandArgs[0])
+    && !commandArgs.includes('--no-ext-diff')
+  ) {
+    const separator = commandArgs.indexOf('--');
+    const insertAt = separator < 0 ? commandArgs.length : separator;
+    commandArgs.splice(insertAt, 0, '--no-ext-diff');
+  }
+  const result = await rawGitRun(root, ...safetyArgs, ...commandArgs, {
+    ...options,
+    __gitOpts: true,
+    env: {
+      ...trustedProcessEnvironment(),
+      ...(options.env || {}),
+      ...LITERAL_GIT_ENV,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: NULL_CONFIG_PATH,
+    },
+  });
+  const { exitCode, message, ...publicResult } = result;
+  if (!publicResult.ok && !publicResult.stderr) publicResult.stderr = message;
+  return publicResult;
 };
 
 // NUL 分隔保留文件名原样;关闭 rename 推断使重命名的两端各自成为独立记录。

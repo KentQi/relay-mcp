@@ -36,6 +36,11 @@ import {
 } from '../src/engines/collab/execution-fence.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
 import {
+  disabledFilterArgs,
+  trustedGitEnvironment,
+  trustedGitRun,
+} from '../src/engines/collab/git.mjs';
+import {
   normalizeWindowsPrivateDirectory,
 } from './fixtures/collab/windows-private-mode-fs-promises.mjs';
 import * as windowsStructuralFixture from './fixtures/collab/windows-private-mode-fs-promises.mjs';
@@ -92,7 +97,7 @@ const readGitTraceCommands = (tracePath) =>
     .filter((event) => event.event === 'start' && Array.isArray(event.argv))
     .map((event) => event.argv.join(' '));
 
-test('git_fixture_pins_path_quoting_and_line_ending_behavior', () => {
+test('git_fixture_pins_path_quoting_and_line_ending_behavior', async () => {
   const repo = createRepository();
   try {
     assert.equal(git(repo.root, 'config', '--bool', 'core.quotepath'), 'false');
@@ -102,6 +107,8 @@ test('git_fixture_pins_path_quoting_and_line_ending_behavior', () => {
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }
+  await assertTrustedGitEnvironment();
+  await assertTrustedFilterDiscovery();
 });
 
 test('writer_geometry_uses_an_explicit_synthetic_execution_fence', async () => {
@@ -3776,3 +3783,74 @@ test('concrete_write_requires_both_participant_and_node_scope', async () => {
     rmSync(repo.root, { recursive: true, force: true });
   }
 });
+
+const assertTrustedGitEnvironment = async () => {
+  const left = createRepository();
+  const right = createRepository();
+  const saved = { ...process.env };
+  try {
+    const indexPath = path.join(mkdtempSync(path.join(tmpdir(), 'relay-trusted-index-')), 'index');
+    const objectDirectory = mkdtempSync(path.join(tmpdir(), 'relay-trusted-objects-'));
+    Object.assign(process.env, {
+      GIT_DIR: path.join(right.root, '.git'),
+      GIT_WORK_TREE: right.root,
+      GIT_INDEX_FILE: indexPath,
+      GIT_OBJECT_DIRECTORY: objectDirectory,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(right.root, '.git', 'objects'),
+      GIT_COMMON_DIR: path.join(right.root, '.git'),
+      GIT_NAMESPACE: 'right',
+      GIT_PREFIX: 'src',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: path.join(right.root, 'hooks'),
+      GIT_CONFIG_PARAMETERS: "'core.fsmonitor=true'",
+    });
+    const environment = trustedGitEnvironment();
+    for (const key of [
+      'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+      'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE',
+      'GIT_PREFIX', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0',
+      'GIT_CONFIG_PARAMETERS',
+    ]) {
+      assert.equal(Object.hasOwn(environment, key), false, key);
+    }
+    const selected = await trustedGitRun(left.root, 'rev-parse', 'HEAD');
+    assert.equal(selected.ok, true, selected.stderr);
+    assert.equal(selected.stdout.trim(), left.baseSha);
+    const internal = trustedGitEnvironment({
+      GIT_INDEX_FILE: indexPath,
+      GIT_OBJECT_DIRECTORY: objectDirectory,
+    });
+    assert.equal(internal.GIT_INDEX_FILE, indexPath);
+    assert.equal(internal.GIT_OBJECT_DIRECTORY, objectDirectory);
+
+    const rightAfter = await trustedGitRun(right.root, 'status', '--porcelain');
+    assert.equal(rightAfter.ok, true, rightAfter.stderr);
+    assert.equal(rightAfter.stdout.trim(), '');
+    assert.equal(existsSync(indexPath), false);
+  } finally {
+    for (const key of Object.keys(process.env)) {
+      if (!Object.hasOwn(saved, key)) delete process.env[key];
+    }
+    Object.assign(process.env, saved);
+    rmSync(left.root, { recursive: true, force: true });
+    rmSync(right.root, { recursive: true, force: true });
+  }
+};
+
+const assertTrustedFilterDiscovery = async () => {
+  const repo = createRepository();
+  try {
+    const configPath = path.join(repo.root, '.git', 'config');
+    writeFileSync(configPath, `${readFileSync(configPath, 'utf8')}\n[include]\npath = ${path.join(repo.root, '.git', 'config')}\n`);
+    await assert.rejects(
+      () => disabledFilterArgs(repo.root),
+      /config|filter|include|recurs/i,
+    );
+    const result = await trustedGitRun(repo.root, 'rev-parse', 'HEAD');
+    assert.equal(result.ok, false);
+    assert.match(`${result.stderr}\n${result.stdout}`, /config|filter|include|recurs/i);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+};
