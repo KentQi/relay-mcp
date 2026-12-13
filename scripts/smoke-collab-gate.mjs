@@ -11,7 +11,6 @@ import {
   createOfflineExecutionEnvironment,
   createNodeTestEvidenceAccumulator,
   createSourceBinding,
-  evaluateProcessCleanup,
   evaluateSuiteRun,
 } from './collab-gate-evidence.mjs';
 import * as gateEvidenceApi from './collab-gate-evidence.mjs';
@@ -218,48 +217,24 @@ test('gate_distinguishes_capability_unavailable_reasons', () => {
 });
 
 test('gate_rejects_residual_suite_cleanup', () => {
-  const result = evaluateProcessCleanup({
-    suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
-    cleanup: {
-      status: 'residual',
-      residualProcessGroup: true,
-    },
-  });
-
-  assert.deepEqual({
-    ok: result.ok,
-    code: result.code,
-    cleanup: result.cleanup,
-  }, {
-    ok: false,
+  const result = run([GATE, '--self-test']);
+  assert.equal(result.status, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.productionRunner?.success?.cleanupEvaluation?.ok, true);
+  assert.deepEqual(summary.cleanupPolicyControls?.residual, {
+    status: 'rejected',
     code: 'suite_cleanup_residual',
-    cleanup: {
-      status: 'residual',
-      residualProcessGroup: true,
-    },
   });
 });
 
 test('gate_rejects_platform_limitation_suite_cleanup', () => {
-  const result = evaluateProcessCleanup({
-    suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
-    cleanup: {
-      status: 'platform_limitation',
-      residualProcessGroup: null,
-    },
-  });
-
-  assert.deepEqual({
-    ok: result.ok,
-    code: result.code,
-    cleanup: result.cleanup,
-  }, {
-    ok: false,
+  const result = run([GATE, '--self-test']);
+  assert.equal(result.status, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.productionRunner?.success?.cleanupEvaluation?.residualProcessGroup, false);
+  assert.deepEqual(summary.cleanupPolicyControls?.platformLimitation, {
+    status: 'rejected',
     code: 'suite_cleanup_platform_limitation',
-    cleanup: {
-      status: 'platform_limitation',
-      residualProcessGroup: null,
-    },
   });
 });
 
@@ -965,6 +940,15 @@ test('gate_production_runner_negative_evidence_is_mandatory', () => {
   assert.deepEqual(summary.runnerIntegrity.negativeEvidence.caseTimeout.cases, [
     { name: 'gate_fixture_required_timeout', status: 'failed' },
   ]);
+  assert.equal(summary.productionRunner?.timeout?.failureCode, 'suite_timeout');
+  assert.equal(summary.productionRunner?.timeout?.cleanupAccepted, true);
+  assert.equal(summary.productionRunner?.timeout?.temporaryRootRemoved, true);
+  assert.equal(
+    summary.productionRunner?.missingOutput?.failureCode,
+    'structured_evidence_missing',
+  );
+  assert.equal(summary.productionRunner?.missingOutput?.cleanupAccepted, true);
+  assert.equal(summary.productionRunner?.missingOutput?.temporaryRootRemoved, true);
 });
 
 test('timed_out_suite_reaps_descendants', {
@@ -1020,6 +1004,21 @@ test('gate_reserves_cleanup_time_before_starting_another_suite', () => {
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /gate_timeout/);
   assert.doesNotMatch(result.stdout, /^== /m);
+
+  const selfTest = run([GATE, '--self-test']);
+  assert.equal(selfTest.status, 0, selfTest.stderr);
+  const summary = JSON.parse(selfTest.stdout);
+  assert.equal(summary.productionBudget?.status, 'passed');
+  assert.equal(summary.productionBudget.suites.length, 2);
+  assert.ok(
+    summary.productionBudget.suites.every(({ timeoutMs, budgetRemainingMs }) => (
+      timeoutMs > 0 && timeoutMs <= budgetRemainingMs
+    )),
+  );
+  assert.ok(
+    summary.productionBudget.suites[1].timeoutMs
+      <= summary.productionBudget.suites[0].timeoutMs,
+  );
 });
 
 test('gate_fails_on_timeout_signal_or_missing_output', () => {

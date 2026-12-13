@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +18,8 @@ const RUNNER_ASSERTION_PATH = path.join(WORKFLOW_DIR, 'assert-runner.mjs');
 const PACKAGE_PATH = path.join(ROOT, 'package.json');
 
 const COLLAB_GATE = 'node scripts/smoke-collab.mjs';
+const CHECKOUT_ACTION = 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262';
+const SETUP_NODE_ACTION = 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020';
 const ORIGINAL_TEST_COMMANDS = [
   'node scripts/smoke.mjs',
   'node scripts/smoke-patches.mjs',
@@ -61,6 +65,123 @@ const ORIGINAL_TEST_COMMANDS = [
   'node scripts/smoke-rescue-audit-fixes.mjs',
 ];
 
+const REQUIRED_WORKFLOW_JOBS = Object.freeze({
+  'workflow-hygiene': Object.freeze([
+    Object.freeze({ uses: CHECKOUT_ACTION }),
+    Object.freeze({ uses: SETUP_NODE_ACTION }),
+    Object.freeze({ name: 'Check whitespace and conflict markers' }),
+  ]),
+  core: Object.freeze([
+    Object.freeze({ uses: CHECKOUT_ACTION }),
+    Object.freeze({ uses: SETUP_NODE_ACTION }),
+    Object.freeze({
+      name: 'Assert actual runner platform, architecture, and Node version',
+      run: 'node .github/workflows/assert-runner.mjs',
+    }),
+    Object.freeze({
+      name: 'Relay verify',
+      if: "runner.os != 'Windows'",
+      run: 'node src/cli.mjs relay_verify --root .',
+    }),
+    Object.freeze({
+      name: 'Core regression suite',
+      if: "runner.os != 'Windows'",
+      run: 'npm run test:core',
+    }),
+    Object.freeze({
+      name: 'Windows native core feasibility',
+      if: "runner.os == 'Windows'",
+      run: 'node --test scripts/smoke-windows-core-feasibility.mjs',
+    }),
+  ]),
+  'sqlite-boundary': Object.freeze([
+    Object.freeze({ uses: CHECKOUT_ACTION }),
+    Object.freeze({ uses: SETUP_NODE_ACTION }),
+    Object.freeze({
+      name: 'Exercise the expected SQLite capability',
+      run: 'node scripts/smoke-rescue-zcode-db.mjs',
+    }),
+  ]),
+  'collab-protocol': Object.freeze([
+    Object.freeze({ uses: CHECKOUT_ACTION }),
+    Object.freeze({ uses: SETUP_NODE_ACTION }),
+    Object.freeze({
+      name: 'Assert actual runner platform, architecture, and Node version',
+      run: 'node .github/workflows/assert-runner.mjs',
+    }),
+    Object.freeze({
+      name: 'Portable collaboration protocol contract',
+      run: 'node --test scripts/smoke-collab-contract.mjs',
+    }),
+  ]),
+  'collab-fence': Object.freeze([
+    Object.freeze({ uses: CHECKOUT_ACTION }),
+    Object.freeze({ uses: SETUP_NODE_ACTION }),
+    Object.freeze({
+      name: 'Assert actual runner platform, architecture, and Node version',
+      run: 'node .github/workflows/assert-runner.mjs',
+    }),
+    Object.freeze({
+      name: 'Check macOS fence availability',
+      if: "runner.os == 'macOS'",
+      run: 'test -x /usr/bin/sandbox-exec',
+    }),
+    Object.freeze({
+      name: 'Collaboration boundary fences',
+      run: 'node --test scripts/smoke-collab-boundaries.mjs',
+    }),
+    Object.freeze({
+      name: 'Collaboration coordinator suite on Windows',
+      if: "runner.os == 'Windows'",
+      run: 'node --test scripts/smoke-collab-coordinator.mjs',
+    }),
+    Object.freeze({
+      name: 'Collaboration adapter suite on Windows',
+      if: "runner.os == 'Windows'",
+      run: 'node --test scripts/smoke-collab-adapters.mjs',
+    }),
+    Object.freeze({
+      name: 'Assert Windows process-tree policy is blocked',
+      if: "runner.os == 'Windows'",
+      run: 'node --test --test-name-pattern=gate_plan_binds_static_case_inventory_and_platform_policy scripts/smoke-collab-gate.mjs',
+    }),
+    Object.freeze({
+      name: 'Windows provider tripwire',
+      if: "runner.os == 'Windows'",
+      run: 'node --test --test-name-pattern=gate_provider_tripwire_uses_argv_and_observes_every_provider scripts/smoke-collab-gate.mjs',
+    }),
+    Object.freeze({
+      name: 'Full collaboration gate with native macOS fence',
+      if: "runner.os == 'macOS'",
+      run: 'node scripts/smoke-collab.mjs',
+    }),
+  ]),
+  'collab-gate-self-test': Object.freeze([
+    Object.freeze({ uses: CHECKOUT_ACTION }),
+    Object.freeze({ uses: SETUP_NODE_ACTION }),
+    Object.freeze({
+      name: 'Assert actual runner platform, architecture, and Node version',
+      run: 'node .github/workflows/assert-runner.mjs',
+    }),
+    Object.freeze({
+      name: 'CI workflow contract',
+      run: 'node --test scripts/smoke-ci-workflow.mjs',
+    }),
+    Object.freeze({
+      name: 'Collaboration gate self-test',
+      run: 'node --test scripts/smoke-collab-gate.mjs',
+    }),
+    Object.freeze({
+      name: 'End-to-end acceptance startup self-test',
+      run: 'node scripts/e2e-collab.mjs --self-test',
+    }),
+    Object.freeze({
+      name: 'Full collaboration gate',
+      run: 'node --test scripts/smoke-collab.mjs',
+    }),
+  ]),
+});
+
 const read = (file) => readFileSync(file, 'utf8');
 
 const jobBlock = (workflow, name) => {
@@ -72,6 +193,72 @@ const jobBlock = (workflow, name) => {
   ));
   return lines.slice(start, next === -1 ? undefined : next).join('\n');
 };
+
+const workflowJobRange = (lines, name) => {
+  const start = lines.findIndex((line) => line === `  ${name}:`);
+  assert.notEqual(start, -1, `missing workflow job: ${name}`);
+  const next = lines.findIndex((line, index) => (
+    index > start && /^  [A-Za-z0-9_-]+:$/.test(line)
+  ));
+  return {
+    start,
+    end: next === -1 ? lines.length : next,
+  };
+};
+
+const workflowStepRanges = (lines, jobName) => {
+  const job = workflowJobRange(lines, jobName);
+  const starts = [];
+  for (let index = job.start + 1; index < job.end; index += 1) {
+    if (/^ {6}- /.test(lines[index])) starts.push(index);
+  }
+  return starts.map((start, index) => ({
+    start,
+    end: starts[index + 1] ?? job.end,
+  }));
+};
+
+const quotedYamlKey = (key, quote) => `${quote}${key}${quote}`;
+
+const setQuotedWorkflowProperty = (
+  workflow,
+  {
+    jobName,
+    stepIndex = null,
+    indent,
+    key,
+    value,
+    quote,
+  },
+) => {
+  const lines = workflow.split(/\r?\n/);
+  let start;
+  let end;
+  if (stepIndex === null) {
+    ({ start, end } = workflowJobRange(lines, jobName));
+  } else {
+    ({ start, end } = workflowStepRanges(lines, jobName)[stepIndex]);
+  }
+  const prefix = ' '.repeat(indent);
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const existing = new RegExp(
+    `^${prefix}(?:${escapedKey}|'${escapedKey}'|"${escapedKey}")\\s*:`,
+  );
+  const replacement = `${prefix}${quotedYamlKey(key, quote)}: ${value}`;
+  const existingIndex = lines.findIndex((line, index) => (
+    index >= start && index < end && existing.test(line)
+  ));
+  if (existingIndex === -1) lines.splice(start + 1, 0, replacement);
+  else lines[existingIndex] = replacement;
+  return lines.join('\n');
+};
+
+const evaluateWorkflowJob = (workflow, jobName) => (
+  evaluateRequiredWorkflowJob(workflow, {
+    jobName,
+    requiredSteps: REQUIRED_WORKFLOW_JOBS[jobName],
+  })
+);
 
 const hasLinuxFullGateStep = (gate) => evaluateRequiredWorkflowJob(gate, {
   jobName: 'collab-gate-self-test',
@@ -232,6 +419,112 @@ test('CI exposes independent gate, protocol, and fence checks', () => {
   );
 });
 
+test('CI contract enumerates every required job and workflow step', () => {
+  const workflow = read(CI_PATH);
+
+  for (const jobName of Object.keys(REQUIRED_WORKFLOW_JOBS)) {
+    const result = evaluateWorkflowJob(workflow, jobName);
+    assert.equal(result.ok, true, `${jobName}: ${result.message}`);
+  }
+});
+
+test('CI contract rejects quoted job and step disablement for every required entry', () => {
+  const workflow = read(CI_PATH);
+  const quotes = ["'", '"'];
+
+  for (const [jobIndex, jobName] of Object.keys(REQUIRED_WORKFLOW_JOBS).entries()) {
+    const quote = quotes[jobIndex % quotes.length];
+    const disabledJob = setQuotedWorkflowProperty(workflow, {
+      jobName,
+      indent: 4,
+      key: 'if',
+      value: 'false',
+      quote,
+    });
+    const jobResult = evaluateWorkflowJob(disabledJob, jobName);
+    assert.equal(jobResult.ok, false, `${jobName} accepted a quoted job if`);
+
+    const optionalJob = setQuotedWorkflowProperty(workflow, {
+      jobName,
+      indent: 4,
+      key: 'continue-on-error',
+      value: 'true',
+      quote,
+    });
+    const optionalJobResult = evaluateWorkflowJob(optionalJob, jobName);
+    assert.equal(
+      optionalJobResult.ok,
+      false,
+      `${jobName} accepted quoted job continue-on-error`,
+    );
+
+    const steps = REQUIRED_WORKFLOW_JOBS[jobName];
+    for (const [stepIndex] of steps.entries()) {
+      const stepQuote = quotes[(jobIndex + stepIndex) % quotes.length];
+      const disabledStep = setQuotedWorkflowProperty(workflow, {
+        jobName,
+        stepIndex,
+        indent: 8,
+        key: 'if',
+        value: 'false',
+        quote: stepQuote,
+      });
+      const stepResult = evaluateWorkflowJob(disabledStep, jobName);
+      assert.equal(
+        stepResult.ok,
+        false,
+        `${jobName} step ${stepIndex} accepted a quoted if`,
+      );
+
+      const optionalStep = setQuotedWorkflowProperty(workflow, {
+        jobName,
+        stepIndex,
+        indent: 8,
+        key: 'continue-on-error',
+        value: 'true',
+        quote: stepQuote,
+      });
+      const optionalStepResult = evaluateWorkflowJob(optionalStep, jobName);
+      assert.equal(
+        optionalStepResult.ok,
+        false,
+        `${jobName} step ${stepIndex} accepted quoted continue-on-error`,
+      );
+    }
+  }
+});
+
+test('CI contract treats quoted and unquoted workflow control keys equally', () => {
+  const workflow = read(CI_PATH);
+  const quotedKeys = workflow.split(/\r?\n/).map((line, lineIndex) => {
+    const match = /^( {4}| {8})(if|continue-on-error)(\s*:.*)$/.exec(line);
+    if (!match) return line;
+    const quote = lineIndex % 2 === 0 ? "'" : '"';
+    return `${match[1]}${quotedYamlKey(match[2], quote)}${match[3]}`;
+  }).join('\n');
+
+  for (const jobName of Object.keys(REQUIRED_WORKFLOW_JOBS)) {
+    const result = evaluateWorkflowJob(quotedKeys, jobName);
+    assert.equal(result.ok, true, `${jobName}: ${result.message}`);
+  }
+});
+
+test('Windows collaboration suites run without platform or token probes', () => {
+  const lines = read(CI_PATH).split(/\r?\n/);
+  const ranges = workflowStepRanges(lines, 'collab-fence');
+  for (const name of [
+    'Collaboration coordinator suite on Windows',
+    'Collaboration adapter suite on Windows',
+  ]) {
+    const stepIndex = REQUIRED_WORKFLOW_JOBS['collab-fence']
+      .findIndex((step) => step.name === name);
+    assert.notEqual(stepIndex, -1);
+    const step = lines.slice(ranges[stepIndex].start, ranges[stepIndex].end).join('\n');
+    assert.doesNotMatch(step, /^ {8}(?:env|'env'|"env")\s*:/m);
+    assert.doesNotMatch(step, /RELAY_(?:COLLAB_)?(?:PLATFORM|TOKEN|PROBE)/i);
+  }
+});
+
 test('Linux full gate check rejects commented and disabled workflow steps', () => {
   const gate = jobBlock(read(CI_PATH), 'collab-gate-self-test');
   const command = '        run: node --test scripts/smoke-collab.mjs';
@@ -312,4 +605,79 @@ test('workflow YAML parses with an independent YAML parser', (t) => {
     { cwd: ROOT, encoding: 'utf8' },
   );
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+});
+
+test('node-test mode runs the complete collaboration gate and all planned cases', {
+  timeout: 35 * 60_000,
+}, async () => {
+  const probeRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-node-test-gate-'));
+  const evidencePath = path.join(probeRoot, 'offline-evidence.json');
+  const cleanEnv = { ...process.env };
+  for (const name of [
+    'NODE_TEST_CONTEXT',
+    'RELAY_COLLAB_OFFLINE_NONCE',
+  ]) {
+    delete cleanEnv[name];
+  }
+  const env = {
+    ...cleanEnv,
+    RELAY_COLLAB_GATE_TIMEOUT_MS: '1800000',
+    RELAY_COLLAB_SUITE_TIMEOUT_MS: '900000',
+    RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT: evidencePath,
+  };
+  try {
+    const planRun = spawnSync(process.execPath, ['scripts/smoke-collab.mjs', '--plan'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      env,
+      timeout: 60_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    assert.equal(planRun.status, 0, `${planRun.stdout}\n${planRun.stderr}`);
+    const plan = JSON.parse(planRun.stdout);
+
+    const gateRun = spawnSync(
+      process.execPath,
+      ['--test', 'scripts/smoke-collab.mjs'],
+      {
+        cwd: ROOT,
+        encoding: 'utf8',
+        env,
+        timeout: 30 * 60_000,
+        maxBuffer: 128 * 1024 * 1024,
+      },
+    );
+    const gateOutput = `${gateRun.stdout}\n${gateRun.stderr}`;
+    assert.equal(gateRun.status, 0, gateOutput.slice(-20_000));
+    assert.match(gateOutput, /collaboration_gate_runs_all_required_cases/);
+
+    const diagnostic = (label) => {
+      const matches = [...gateOutput.matchAll(new RegExp(`\\b${label}\\s+(\\d+)\\s*$`, 'gm'))];
+      return Number(matches.at(-1)?.[1]);
+    };
+    assert.equal(diagnostic('tests'), 1);
+    assert.equal(diagnostic('pass'), 1);
+    assert.equal(diagnostic('fail'), 0);
+
+    const evidence = JSON.parse(await readFile(evidencePath, 'utf8'));
+    assert.equal(evidence.contract, 'relay-collab-offline-gate-v2');
+    assert.equal(evidence.summary.suites, plan.caseInventory.suiteCount);
+    assert.equal(evidence.summary.failed, 0);
+    const evidenceSuites = new Map(evidence.suites.map((suite) => [suite.path, suite]));
+    for (const plannedSuite of plan.requiredSuites) {
+      const observedSuite = evidenceSuites.get(plannedSuite.path);
+      assert.ok(observedSuite, `missing suite evidence: ${plannedSuite.path}`);
+      assert.equal(observedSuite.status, 'passed');
+      assert.equal(observedSuite.caseEvidence.expectedCases.length, plannedSuite.cases);
+    }
+    assert.equal(evidence.summary.expectedCases, plan.caseInventory.caseCount);
+    assert.equal(
+      evidence.summary.observedCases + evidence.summary.notRunCases,
+      plan.caseInventory.caseCount,
+    );
+    assert.ok(evidence.summary.observedCases > 0);
+    assert.equal(evidence.providerRunsStarted, false);
+  } finally {
+    await rm(probeRoot, { recursive: true, force: true });
+  }
 });

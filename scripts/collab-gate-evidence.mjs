@@ -829,25 +829,265 @@ export const evaluateSuiteRun = ({
   };
 };
 
-const workflowJobBlock = (workflow, jobName) => {
-  const lines = workflow.split(/\r?\n/);
-  const start = lines.indexOf(`  ${jobName}:`);
-  if (start === -1) return null;
-  const next = lines.findIndex((line, index) => (
-    index > start && /^  [A-Za-z0-9_-]+:$/.test(line)
-  ));
-  return lines.slice(start, next === -1 ? undefined : next).join('\n');
-};
-
 const isLiteralFalse = (value) => (
   /^false(?:\s+#.*)?$/i.test(value.trim())
 );
+
+// This restricted parser handles only workflow mappings and step sequences while
+// preserving YAML key and scalar quoting semantics needed by the contract guard.
+const stripYamlComment = (value) => {
+  let quote = null;
+  for (let index = 0; index < value.length; index += 1) {
+    const character = value[index];
+    if (quote === "'") {
+      if (character === "'" && value[index + 1] === "'") {
+        index += 1;
+      } else if (character === "'") {
+        quote = null;
+      }
+    } else if (quote === '"') {
+      if (character === '\\') {
+        index += 1;
+      } else if (character === '"') {
+        quote = null;
+      }
+    } else if (character === "'" || character === '"') {
+      quote = character;
+    } else if (character === '#' && (index === 0 || /\s/.test(value[index - 1]))) {
+      return value.slice(0, index);
+    }
+  }
+  return value;
+};
+
+const parseYamlQuotedString = (value) => {
+  if (value.startsWith('"')) {
+    try {
+      const decoded = JSON.parse(value);
+      return typeof decoded === 'string' ? decoded : null;
+    } catch {
+      return null;
+    }
+  }
+  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
+    return value.slice(1, -1).replaceAll("''", "'");
+  }
+  return null;
+};
+
+const parseYamlScalar = (raw) => {
+  const value = stripYamlComment(raw).trim();
+  if (value.startsWith('"') || value.startsWith("'")) {
+    return {
+      raw: value,
+      value: parseYamlQuotedString(value),
+      quoted: true,
+    };
+  }
+  if (/^false$/i.test(value)) return { raw: value, value: false, quoted: false };
+  if (/^true$/i.test(value)) return { raw: value, value: true, quoted: false };
+  if (/^(?:null|~)$/i.test(value) || value === '') {
+    return { raw: value, value: null, quoted: false };
+  }
+  return { raw: value, value, quoted: false };
+};
+
+const splitYamlMapping = (content) => {
+  const trimmed = content.trimEnd();
+  if (trimmed === '') return null;
+  let keyEnd = -1;
+  let key = null;
+  if (trimmed.startsWith('"')) {
+    let escaped = false;
+    for (let index = 1; index < trimmed.length; index += 1) {
+      const character = trimmed[index];
+      if (escaped) {
+        escaped = false;
+      } else if (character === '\\') {
+        escaped = true;
+      } else if (character === '"') {
+        keyEnd = index + 1;
+        break;
+      }
+    }
+    if (keyEnd !== -1) key = parseYamlQuotedString(trimmed.slice(0, keyEnd));
+  } else if (trimmed.startsWith("'")) {
+    for (let index = 1; index < trimmed.length; index += 1) {
+      if (trimmed[index] !== "'") continue;
+      if (trimmed[index + 1] === "'") {
+        index += 1;
+      } else {
+        keyEnd = index + 1;
+        break;
+      }
+    }
+    if (keyEnd !== -1) key = parseYamlQuotedString(trimmed.slice(0, keyEnd));
+  } else {
+    keyEnd = trimmed.indexOf(':');
+    if (keyEnd !== -1) key = trimmed.slice(0, keyEnd).trim();
+  }
+  if (keyEnd === -1 || typeof key !== 'string' || key === '') return null;
+  const remainder = trimmed.slice(keyEnd);
+  const colon = remainder.indexOf(':');
+  if (colon === -1 || remainder.slice(0, colon).trim() !== '') return null;
+  return {
+    key,
+    value: parseYamlScalar(remainder.slice(colon + 1)),
+  };
+};
+
+const parseWorkflowStructure = (workflow) => {
+  const lines = workflow.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const entries = lines.map((line, index) => {
+    const indentMatch = /^( *)/.exec(line);
+    const indent = indentMatch?.[1].length ?? 0;
+    if (line.slice(indent).startsWith('\t')) {
+      return { index, indent, content: '', invalid: true };
+    }
+    const content = stripYamlComment(line.slice(indent)).trimEnd();
+    return {
+      index,
+      indent,
+      content,
+      invalid: false,
+    };
+  }).filter((entry) => entry.invalid || entry.content.trim() !== '');
+  const invalidEntry = entries.find((entry) => entry.invalid);
+  if (invalidEntry) {
+    return {
+      error: `workflow line ${invalidEntry.index + 1} uses unsupported tab indentation`,
+      jobs: null,
+    };
+  }
+  const jobsHeader = entries.find((entry) => (
+    entry.indent === 0 && splitYamlMapping(entry.content)?.key === 'jobs'
+  ));
+  let jobsEntries = entries;
+  if (jobsHeader) {
+    const jobsStart = entries.findIndex((entry) => entry.index === jobsHeader.index);
+    const documentEnd = entries.findIndex((entry, index) => (
+      index > jobsStart && entry.indent === 0
+    ));
+    jobsEntries = entries.slice(
+      jobsStart + 1,
+      documentEnd === -1 ? undefined : documentEnd,
+    );
+  } else if (entries.some((entry) => entry.indent === 0)) {
+    return { error: 'workflow jobs mapping is missing', jobs: null };
+  }
+  const jobHeaders = jobsEntries
+    .map((entry, entryIndex) => ({ entry, entryIndex }))
+    .filter(({ entry }) => entry.indent === 2);
+  const jobs = {};
+  for (const [jobIndex, { entry, entryIndex }] of jobHeaders.entries()) {
+    const parsedHeader = entry.invalid ? null : splitYamlMapping(entry.content);
+    if (!parsedHeader) return { error: `job header ${entry.index + 1} is invalid`, jobs: null };
+    if (Object.hasOwn(jobs, parsedHeader.key)) {
+      return { error: `duplicate job: ${parsedHeader.key}`, jobs: null };
+    }
+    const nextHeader = jobHeaders[jobIndex + 1]?.entryIndex ?? jobsEntries.length;
+    const jobLines = jobsEntries.slice(entryIndex + 1, nextHeader);
+    const job = {
+      if: undefined,
+      continueOnError: undefined,
+      steps: [],
+      stepCount: 0,
+      invalid: null,
+    };
+    for (const property of jobLines.filter((item) => item.indent === 4)) {
+      const parsed = property.invalid ? null : splitYamlMapping(property.content);
+      if (!parsed) {
+        job.invalid = `job ${parsedHeader.key} property ${property.index + 1} is invalid`;
+        break;
+      }
+      if (parsed.key === 'if') {
+        if (job.if !== undefined) {
+          job.invalid = `job ${parsedHeader.key} has duplicate if keys`;
+          break;
+        }
+        job.if = parsed.value;
+      } else if (parsed.key === 'continue-on-error') {
+        if (job.continueOnError !== undefined) {
+          job.invalid = `job ${parsedHeader.key} has duplicate continue-on-error keys`;
+          break;
+        }
+        job.continueOnError = parsed.value;
+      }
+    }
+    if (job.invalid) return { error: job.invalid, jobs: null };
+    const stepHeaders = jobLines
+      .map((line, lineIndex) => ({ line, lineIndex }))
+      .filter(({ line }) => line.indent === 6 && /^- (?:\S|$)/.test(line.content));
+    for (const [stepIndex, { line: stepHeader, lineIndex }] of stepHeaders.entries()) {
+      const nextStep = stepHeaders[stepIndex + 1]?.lineIndex ?? jobLines.length;
+      const step = {
+        name: undefined,
+        uses: undefined,
+        run: undefined,
+        if: undefined,
+        continueOnError: undefined,
+      };
+      const mappingLines = [{
+        ...stepHeader,
+        indent: 8,
+        content: stepHeader.content.slice(2),
+      }];
+      for (const line of jobLines.slice(lineIndex + 1, nextStep)) {
+        if (line.indent === 8) mappingLines.push(line);
+      }
+      for (const mappingLine of mappingLines) {
+        if (mappingLine.content.trim() === '') continue;
+        const parsed = mappingLine.invalid ? null : splitYamlMapping(mappingLine.content);
+        if (!parsed) {
+          return {
+            error: `job ${parsedHeader.key} step ${stepIndex} has an invalid property`,
+            jobs: null,
+          };
+        }
+        const field = {
+          name: 'name',
+          uses: 'uses',
+          run: 'run',
+          if: 'if',
+          'continue-on-error': 'continueOnError',
+        }[parsed.key];
+        if (!field) continue;
+        if (step[field] !== undefined) {
+          return {
+            error: `job ${parsedHeader.key} step ${stepIndex} has duplicate ${parsed.key} keys`,
+            jobs: null,
+          };
+        }
+        step[field] = parsed.value;
+      }
+      job.steps.push(step);
+    }
+    job.stepCount = job.steps.length;
+    jobs[parsedHeader.key] = job;
+  }
+  return { error: null, jobs };
+};
+
+const workflowStepLabel = (step, index) => (
+  step.name?.value
+  || step.uses?.value
+  || step.run?.value
+  || `step ${index}`
+);
+
+const requiredStepMatches = (actual, required) => {
+  if (required.name !== undefined && actual.name?.value !== required.name) return false;
+  if (required.uses !== undefined && actual.uses?.value !== required.uses) return false;
+  if (required.run !== undefined && actual.run?.value !== required.run) return false;
+  return true;
+};
 
 export const evaluateRequiredWorkflowJob = (
   workflow,
   {
     jobName,
     requiredRun,
+    requiredSteps = null,
   } = {},
 ) => {
   const failure = (code, message) => ({
@@ -860,52 +1100,97 @@ export const evaluateRequiredWorkflowJob = (
     typeof workflow !== 'string'
     || typeof jobName !== 'string'
     || jobName.trim() === ''
-    || typeof requiredRun !== 'string'
-    || requiredRun.trim() === ''
+    || (
+      (typeof requiredRun !== 'string' || requiredRun.trim() === '')
+      && (!Array.isArray(requiredSteps) || requiredSteps.length === 0)
+    )
   ) {
     return failure(
       'required_job_contract_invalid',
-      'required workflow job contract needs workflow text, jobName, and requiredRun',
+      'required workflow job contract needs workflow text, jobName, and required steps',
     );
   }
-  const job = workflowJobBlock(workflow, jobName);
+  const parsedWorkflow = parseWorkflowStructure(workflow);
+  if (parsedWorkflow.error) {
+    return failure('required_workflow_yaml_invalid', parsedWorkflow.error);
+  }
+  const job = parsedWorkflow.jobs[jobName];
   if (!job) {
     return failure('required_job_missing', `required workflow job is missing: ${jobName}`);
   }
-  if (/^ {4}if\s*:/m.test(job)) {
+  if (job.if !== undefined) {
     return failure(
       'required_job_conditional',
       `required workflow job is conditional: ${jobName}`,
     );
   }
-  const jobContinueOnError = /^ {4}continue-on-error\s*:\s*(.*?)\s*$/m.exec(job);
-  if (jobContinueOnError && !isLiteralFalse(jobContinueOnError[1])) {
+  if (job.continueOnError && !isLiteralFalse(job.continueOnError.raw)) {
     return failure(
       'required_job_continue_on_error',
       `required workflow job is allowed to continue on error: ${jobName}`,
     );
   }
 
-  const steps = job.split(/^ {6}- /m).slice(1);
+  if (Array.isArray(requiredSteps)) {
+    if (job.steps.length !== requiredSteps.length) {
+      return failure(
+        'required_step_count_mismatch',
+        `${jobName} has ${job.steps.length} steps; expected ${requiredSteps.length}`,
+      );
+    }
+    for (const [index, required] of requiredSteps.entries()) {
+      const step = job.steps[index];
+      const label = workflowStepLabel(step, index);
+      if (!requiredStepMatches(step, required)) {
+        return failure(
+          'required_step_missing',
+          `required workflow step is missing or changed: ${jobName} step ${index}`,
+        );
+      }
+      if (step.continueOnError && !isLiteralFalse(step.continueOnError.raw)) {
+        return failure(
+          'required_step_continue_on_error',
+          `required workflow step is allowed to continue on error: ${label}`,
+        );
+      }
+      if (required.if === undefined) {
+        if (step.if !== undefined) {
+          return failure(
+            'required_step_conditional',
+            `required workflow step is conditional: ${label}`,
+          );
+        }
+      } else if (step.if?.value !== required.if) {
+        return failure(
+          'required_step_conditional',
+          `required workflow step condition changed: ${label}`,
+        );
+      }
+    }
+    return {
+      ok: true,
+      code: null,
+      message: null,
+      stepCount: job.stepCount,
+    };
+  }
+
   let foundRequiredRun = false;
-  for (const step of steps) {
-    const firstLine = step.split(/\r?\n/, 1)[0].trim();
-    const label = firstLine || 'unnamed step';
-    if (/^ {8}if\s*:/m.test(step)) {
+  for (const [index, step] of job.steps.entries()) {
+    const label = workflowStepLabel(step, index);
+    if (step.if !== undefined) {
       return failure(
         'required_step_conditional',
         `required workflow step is conditional: ${label}`,
       );
     }
-    const continueOnError = /^ {8}continue-on-error\s*:\s*(.*?)\s*$/m.exec(step);
-    if (continueOnError && !isLiteralFalse(continueOnError[1])) {
+    if (step.continueOnError && !isLiteralFalse(step.continueOnError.raw)) {
       return failure(
         'required_step_continue_on_error',
         `required workflow step is allowed to continue on error: ${label}`,
       );
     }
-    const run = /^ {8}run\s*:\s*(.*?)\s*$/m.exec(step);
-    if (run?.[1] === requiredRun) foundRequiredRun = true;
+    if (step.run?.value === requiredRun) foundRequiredRun = true;
   }
   if (!foundRequiredRun) {
     return failure(
@@ -917,6 +1202,6 @@ export const evaluateRequiredWorkflowJob = (
     ok: true,
     code: null,
     message: null,
-    stepCount: steps.length,
+    stepCount: job.stepCount,
   };
 };
