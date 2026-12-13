@@ -79,6 +79,7 @@ const setupRun = async ({
   limits = {},
   dependencies = [],
   faults = null,
+  authorizeDispatch = null,
 }) => {
   const root = await makeRoot();
   const { CollabStore } = await load(STORE_MODULE);
@@ -112,6 +113,7 @@ const setupRun = async ({
   const scheduler = new CollabScheduler({
     store,
     adapters,
+    authorizeDispatch,
     limits: {
       maxConcurrent: 4,
       maxTurns: 20,
@@ -4170,3 +4172,130 @@ test('failed_node_resume_does_not_waive_the_turn_budget', async () => {
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+const commitCancellationAtDispatchBoundary = async (fixture) => (
+  fixture.store.transact(fixture.runId, {}, (state) => {
+    state.cancelled = true;
+    state.cancelling = false;
+    state.run.status = 'cancelled';
+    state.run.blocked = null;
+    state.run.scheduler.executionSlots = {};
+    state.run.scheduler.blocked = null;
+    for (const turn of state.run.turns) {
+      turn.status = 'cancelled';
+      turn.permissionStatus = 'cancelled';
+      turn.terminationEvidence = {
+        status: 'terminated',
+        callRef: turn.callRef,
+        termination: { exited: true, reason: 'fixture cancellation committed' },
+      };
+    }
+    for (const item of state.run.nodes) item.status = 'cancelled';
+    return {
+      state,
+      events: [{ type: 'cancel_committed' }],
+    };
+  })
+);
+
+test('pre_start_guard_authorize_public_cancel_effect_unknown', async () => {
+  const authorizeStarted = deferred();
+  const releaseAuthorize = deferred();
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  const fixture = await setupRun({
+    runId: 'run-authorize-public-cancel',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+    authorizeDispatch: async () => {
+      authorizeStarted.resolve();
+      await releaseAuthorize.promise;
+      return true;
+    },
+  });
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await authorizeStarted.promise;
+    const cancelled = await fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-during-authorize',
+    });
+    assert.equal(cancelled.status, 'blocked', JSON.stringify(cancelled));
+    assert.equal(cancelled.blocked.code, 'effect_unknown', JSON.stringify(cancelled));
+
+    releaseAuthorize.resolve();
+    await running;
+    assert.equal(adapter.calls, 0);
+    assert.equal(adapter.openCount, 0);
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.cancelling, true);
+    assert.equal(recovered.state.run.turns[0].status, 'effect_unknown');
+  } finally {
+    releaseAuthorize.resolve();
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+for (const boundary of ['authorize', 'workspace', 'session']) {
+  test(`pre_start_guard_committed_cancel_${boundary}`, async () => {
+    const boundaryStarted = deferred();
+    const releaseBoundary = deferred();
+    const adapter = createSyntheticAdapter({ adapterId: 'a' });
+    const fixture = await setupRun({
+      runId: `run-committed-cancel-${boundary}`,
+      participants: [participant('a')],
+      nodes: [node('n1', 'a')],
+      adapters: { a: adapter },
+      authorizeDispatch: boundary === 'authorize'
+        ? async () => {
+            boundaryStarted.resolve();
+            await releaseBoundary.promise;
+            return true;
+          }
+        : null,
+    });
+    if (boundary === 'workspace') {
+      const prepareWorkspace = fixture.scheduler.runtime.prepareWorkspace.bind(
+        fixture.scheduler.runtime,
+      );
+      fixture.scheduler.runtime.prepareWorkspace = async (input) => {
+        boundaryStarted.resolve();
+        await releaseBoundary.promise;
+        return prepareWorkspace(input);
+      };
+    }
+    if (boundary === 'session') {
+      const openSession = adapter.openSession.bind(adapter);
+      adapter.openSession = async (context) => {
+        boundaryStarted.resolve();
+        await releaseBoundary.promise;
+        return openSession(context);
+      };
+    }
+
+    let running = null;
+    try {
+      running = fixture.scheduler.run(fixture.runId);
+      await boundaryStarted.promise;
+      const cancellation = await commitCancellationAtDispatchBoundary(fixture);
+      assert.equal(cancellation.run.status, 'cancelled');
+
+      releaseBoundary.resolve();
+      await running;
+      assert.equal(adapter.calls, 0);
+      assert.equal(adapter.openCount, boundary === 'session' ? 1 : 0);
+      const recovered = await fixture.store.recover(fixture.runId);
+      assert.equal(recovered.state.cancelled, true);
+      assert.equal(recovered.state.cancelling, false);
+      assert.equal(recovered.state.run.status, 'cancelled');
+      assert.equal(recovered.state.run.turns[0].status, 'cancelled');
+      assert.equal(recovered.state.run.nodes[0].status, 'cancelled');
+      assert.equal(recovered.state.run.scheduler.executionSlots.a, undefined);
+    } finally {
+      releaseBoundary.resolve();
+      await running?.catch(() => {});
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+}

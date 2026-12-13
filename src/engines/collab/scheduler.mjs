@@ -5030,6 +5030,35 @@ export class CollabScheduler {
     };
   }
 
+  async #dispatchStillCurrent(runId, prepared) {
+    const recovered = await this.store.recover(runId);
+    const state = recovered.state;
+    const run = state.run;
+    const scheduler = ensureSchedulerState(run);
+    const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
+    const node = nodeOf(run, prepared.node.nodeId);
+    const participant = participantOf(run, prepared.participant.participantId);
+    return run.runId === runId
+      && run.controlRoot === prepared.controlRoot
+      && run.status === 'active'
+      && !cancellationCommitted(state, turn, node)
+      && !cancellationRequested(state, turn, node)
+      && turn?.status === 'active'
+      && turn.dispatchId === prepared.turn.dispatchId
+      && turn.nodeId === prepared.turn.nodeId
+      && turn.nodeRevision === prepared.turn.nodeRevision
+      && turn.participantId === prepared.turn.participantId
+      && turn.attempt === prepared.turn.attempt
+      && turn.sessionKey === prepared.turn.sessionKey
+      && node?.status === 'running'
+      && node.nodeRevision === prepared.node.nodeRevision
+      && node.participantId === prepared.node.participantId
+      && node.attempt === prepared.turn.attempt
+      && participant?.participantId === prepared.participant.participantId
+      && participant.adapterId === prepared.participant.adapterId
+      && scheduler.executionSlots[turn.sessionKey] === turn.turnId;
+  }
+
   async #guardDispatch(runId, prepared) {
     const recovered = await this.store.recover(runId);
     const run = recovered.state.run;
@@ -5070,6 +5099,7 @@ export class CollabScheduler {
         throw error;
       }
     }
+    if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
     if (rootBinding) {
       const bound = await this.store.transact(runId, {}, (state) => {
         state.run.baseSha = rootBinding.baseSha;
@@ -5288,6 +5318,7 @@ export class CollabScheduler {
     let guardedRun = null;
     try {
       const guarded = await this.#guardDispatch(runId, prepared);
+      if (!guarded) return null;
       guardedRun = guarded.run;
       adapterSelection = guarded.adapterSelection;
       this.runtime.captureTrustedState(guarded.state);
@@ -5295,6 +5326,7 @@ export class CollabScheduler {
       await this.#markBindingGuardFailure(runId, prepared, error);
       return null;
     }
+    if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
     const adapter = adapterSelection.adapter;
     if (!adapter || typeof adapter.startTurn !== 'function') {
       await this.#markEffectUnknown(
@@ -5308,6 +5340,7 @@ export class CollabScheduler {
       run: guardedRun,
       adapterId: prepared.participant.adapterId,
     });
+    if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
 
     const dependencyVersions = Array.isArray(prepared.inputSnapshot?.dependencyVersions)
       ? prepared.inputSnapshot.dependencyVersions
@@ -5345,6 +5378,7 @@ export class CollabScheduler {
       await this.#persistAdapterFailure(runId, prepared, workspaceReceipt);
       return null;
     }
+    if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
     if (workspaceReceipt.workspace) {
       try {
         await this.#persistWorkspace(
@@ -5358,6 +5392,7 @@ export class CollabScheduler {
         return null;
       }
     }
+    if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
 
     let session = null;
     let sessionMode = prepared.existingSession ? 'resume' : 'open';
@@ -5381,6 +5416,7 @@ export class CollabScheduler {
         await this.#persistAdapterFailure(runId, prepared, resumed);
         return null;
       }
+      if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
       if (resumed.status === 'rebuild') {
         sessionMode = 'rebuild';
         historyMode = 'authorized-current';
@@ -5401,6 +5437,7 @@ export class CollabScheduler {
         await this.#persistAdapterFailure(runId, prepared, opened);
         return null;
       }
+      if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
       session = opened.session;
       sessionMode = prepared.existingSession ? 'rebuild' : 'open';
       historyMode = session?.historyMode || 'authorized-current';
@@ -5432,6 +5469,7 @@ export class CollabScheduler {
         return null;
       }
     }
+    if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
 
     const adapterResult = await this.runtime.startTurn(adapter, session, {
       runId,
