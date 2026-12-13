@@ -2,7 +2,7 @@
 // P4 offline contract: official CLI adapters, normalized events, resume, permissions,
 // cancellation, and the synthetic fourth-adapter registration path.
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -1576,7 +1576,7 @@ test('command_runner_without_line_observer_keeps_baseline_stdout_semantics', asy
   assert.equal(result.stderr, '');
 });
 
-test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group', async () => {
+test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group', async (t) => {
   const signalFixture = new URL('./fixtures/collab/signal-ignore.mjs', import.meta.url).pathname;
   const makeAdapter = () => createCliAdapter({
     runCommand: defaultCommandRunner,
@@ -1590,8 +1590,7 @@ test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group',
     requiresExecutionFence: true,
     terminationGraceMs: 100,
     buildStartArgs({ session }) {
-      const sentinel = path.join(session.cwd, 'signal-survived.txt');
-      return [signalFixture, sentinel];
+      return [signalFixture, path.join(session.cwd, 'descendant.pid')];
     },
     buildResumeArgs({ officialRef }) {
       return [signalFixture, officialRef];
@@ -1601,6 +1600,7 @@ test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group',
   for (const operation of ['cancel', 'close']) {
     const adapter = makeAdapter();
     const cwd = mkdtempSync(path.join(tmpdir(), `relay-signal-${operation}-`));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
     const opened = await adapter.openSession({
       cwd,
       participantId: 'participant-1',
@@ -1612,20 +1612,33 @@ test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group',
     });
     assert.equal(opened.ok, true, opened.message);
     const running = adapter.startTurn(opened.session, inputFor(`turn-${operation}`));
-    for (let i = 0; i < 50 && !opened.session.activeTurn; i += 1) {
+    const ready = path.join(cwd, 'descendant.pid');
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(ready) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    const descendant = existsSync(ready) ? Number(readFileSync(ready, 'utf8')) : null;
     const result = operation === 'cancel'
       ? await adapter.cancelTurn(opened.session.activeTurn)
       : await adapter.closeSession(opened.session);
     const settled = await running;
+    assert.ok(Number.isSafeInteger(descendant) && descendant > 0, 'descendant did not signal readiness');
     assert.equal(result.ok, true, result.message);
     assert.equal(settled.status, 'cancelled');
     assert.deepEqual(result.termination.signals, ['SIGTERM', 'SIGKILL']);
     assert.equal(result.termination.exited, true);
-    await new Promise((resolve) => setTimeout(resolve, 1100));
-    assert.equal(existsSync(path.join(cwd, 'signal-survived.txt')), false);
+    const isAlive = () => {
+      try { process.kill(descendant, 0); return true; }
+      catch (error) {
+        if (error.code === 'ESRCH') return false;
+        throw error;
+      }
+    };
+    const exitDeadline = Date.now() + 5_000;
+    while (isAlive() && Date.now() < exitDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(isAlive(), false, 'descendant survived process-group termination');
   }
 });
 
