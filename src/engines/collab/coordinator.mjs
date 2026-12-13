@@ -347,6 +347,27 @@ const processStartToken = async (pid) => {
   return result.ok ? result.output.trim() || null : null;
 };
 
+const processStartTokenInventory = async (pids) => {
+  const tokens = new Map();
+  if (pids.length === 0) return { tokens, trusted: true };
+  const result = await spawnCapture('ps', ['-axo', 'pid=,lstart=']);
+  if (!result.ok) return { tokens, trusted: false };
+  const requested = new Set(pids);
+  for (const line of result.output.split('\n')) {
+    const match = line.match(/^\s*(\d+)\s+(.+)$/);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const token = match[2].trim();
+    if (requested.has(pid) && token) tokens.set(pid, token);
+  }
+  return { tokens, trusted: true };
+};
+
+const processCommand = async (pid) => {
+  const result = await spawnCapture('ps', ['-o', 'command=', '-p', String(pid)]);
+  return result.ok ? result.output.trim() || null : null;
+};
+
 const processArgv = async (pid) => {
   if (process.platform !== 'linux') return null;
   const source = await readFile(`/proc/${pid}/cmdline`).catch(() => null);
@@ -517,6 +538,13 @@ const isNodeExecutablePath = (candidate) => {
   return /^node(?:js)?(?:[-_.]?\d+(?:\.\d+)*)?(?:\.exe)?$/i.test(name);
 };
 
+const DARWIN_LSOF = '/usr/sbin/lsof';
+const WEAK_EXECUTABLE_EVIDENCE = new Set([
+  'comm',
+  'ps-comm',
+  'darwin-comm',
+]);
+
 const lsofPathMap = (output) => {
   const paths = new Map();
   let pid = null;
@@ -562,7 +590,7 @@ const macExecutableMap = async (pids) => {
 const psExecutableMap = async (pids) => {
   const executables = new Map();
   if (pids.length === 0) return { executables, trusted: true };
-  const result = await spawnCapture('ps', ['-axo', 'pid=,comm=']);
+  const result = await spawnCapture('ps', ['-axo', 'pid=,ucomm=']);
   if (!result.ok) return { executables, trusted: false };
   const requested = new Set(pids);
   for (const line of result.output.split('\n')) {
@@ -576,20 +604,39 @@ const psExecutableMap = async (pids) => {
 
 const controlledExecutableInventory = async (pids, executableProbe) => {
   const executables = new Map();
+  const observations = new Map();
   const misses = new Map();
   await Promise.all(pids.map(async (pid) => {
     try {
       const observed = await executableProbe(pid);
       if (typeof observed === 'string' && observed.trim()) {
         executables.set(pid, observed.trim());
+        observations.set(pid, { source: 'controlled' });
       } else if (
         observed?.ok === true
         && typeof observed.executable === 'string'
         && observed.executable.trim()
       ) {
-        executables.set(pid, observed.executable.trim());
+        const source = observed.source || 'controlled';
+        if (WEAK_EXECUTABLE_EVIDENCE.has(source)) {
+          misses.set(pid, 'weak_executable_evidence');
+        } else {
+          executables.set(pid, observed.executable.trim());
+          observations.set(pid, {
+            source,
+            ...(typeof observed.startToken === 'string' && observed.startToken
+              ? { startToken: observed.startToken }
+              : {}),
+          });
+        }
       } else {
-        misses.set(pid, observed?.code || 'executable_probe_miss');
+        misses.set(
+          pid,
+          observed?.code
+            || (observed && typeof observed === 'object'
+              ? 'executable_probe_malformed'
+              : 'executable_probe_miss'),
+        );
       }
     } catch (error) {
       misses.set(pid, error?.code || 'executable_probe_error');
@@ -597,31 +644,42 @@ const controlledExecutableInventory = async (pids, executableProbe) => {
   }));
   return {
     executables,
+    observations,
     misses,
     trusted: typeof executableProbe === 'function',
   };
 };
 
-const processExecutableInventory = async (pids, { executableProbe = null } = {}) => {
+const processExecutableInventory = async (pids, {
+  executableProbe = null,
+  platform = process.platform,
+} = {}) => {
   if (executableProbe) return controlledExecutableInventory(pids, executableProbe);
   const executables = new Map();
+  const observations = new Map();
   const misses = new Map();
-  if (process.platform === 'linux') {
+  if (platform === 'win32') {
+    return { executables, observations, misses, trusted: false };
+  }
+  if (platform === 'linux') {
     await Promise.all(pids.map(async (pid) => {
       try {
         const executable = await readlink(`/proc/${pid}/exe`);
-        if (executable) executables.set(pid, executable);
+        if (executable) {
+          executables.set(pid, executable);
+          observations.set(pid, { source: 'proc-exe' });
+        }
         else misses.set(pid, 'proc_exe_empty');
       } catch (error) {
         misses.set(pid, error?.code || 'proc_exe_unreadable');
       }
     }));
-    return { executables, misses, trusted: true };
+    return { executables, observations, misses, trusted: true };
   }
-  if (process.platform === 'darwin') {
+  if (platform === 'darwin') {
     for (let offset = 0; offset < pids.length; offset += 128) {
       const chunk = pids.slice(offset, offset + 128);
-      const result = await spawnCapture('/usr/bin/lsof', [
+      const result = await spawnCapture(DARWIN_LSOF, [
         '-a',
         '-d',
         'txt',
@@ -632,6 +690,7 @@ const processExecutableInventory = async (pids, { executableProbe = null } = {})
       if (result.output) {
         for (const [pid, executable] of lsofPathMap(result.output)) {
           executables.set(pid, executable);
+          observations.set(pid, { source: 'lsof' });
         }
       }
     }
@@ -639,17 +698,20 @@ const processExecutableInventory = async (pids, { executableProbe = null } = {})
     const fallback = await macExecutableMap(missing);
     for (const [pid, executable] of fallback.executables) {
       executables.set(pid, executable);
+      observations.set(pid, { source: 'libproc' });
     }
     const stillMissing = pids.filter((pid) => !executables.has(pid));
     const psFallback = await psExecutableMap(stillMissing);
     for (const [pid, executable] of psFallback.executables) {
       executables.set(pid, executable);
+      observations.set(pid, { source: 'darwin-ucomm' });
     }
     for (const pid of pids) {
       if (!executables.has(pid)) misses.set(pid, 'proc_pidpath_miss');
     }
     return {
       executables,
+      observations,
       misses,
       trusted: fallback.trusted && psFallback.trusted,
     };
@@ -657,11 +719,12 @@ const processExecutableInventory = async (pids, { executableProbe = null } = {})
   const psInventory = await psExecutableMap(pids);
   for (const [pid, executable] of psInventory.executables) {
     executables.set(pid, executable);
+    observations.set(pid, { source: 'ps-ucomm' });
   }
   for (const pid of pids) {
-    if (!executables.has(pid)) misses.set(pid, 'ps_comm_miss');
+    if (!executables.has(pid)) misses.set(pid, 'ps_ucomm_miss');
   }
-  return { executables, misses, trusted: psInventory.trusted };
+  return { executables, observations, misses, trusted: psInventory.trusted };
 };
 
 const processCwdInventory = async (pids) => {
@@ -676,14 +739,17 @@ const processCwdInventory = async (pids) => {
   }
   for (let offset = 0; offset < pids.length; offset += 128) {
     const chunk = pids.slice(offset, offset + 128);
-    const result = await spawnCapture('lsof', [
-      '-a',
-      '-d',
-      'cwd',
-      '-p',
-      chunk.join(','),
-      '-Fn',
-    ]);
+    const result = await spawnCapture(
+      process.platform === 'darwin' ? DARWIN_LSOF : 'lsof',
+      [
+        '-a',
+        '-d',
+        'cwd',
+        '-p',
+        chunk.join(','),
+        '-Fn',
+      ],
+    );
     if (!result.output) continue;
     for (const [pid, cwd] of lsofPathMap(result.output)) {
       directories.set(pid, cwd);
@@ -823,7 +889,15 @@ const isDirectRelayEntryExecution = async (command, {
 export const discoverLegacyWriterInventory = async ({
   controlRoot = null,
   executableProbe = null,
+  platform = process.platform,
 } = {}) => {
+  if (platform === 'win32') {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      'native Windows process executable inventory is unverified',
+      { retryable: false },
+    );
+  }
   const result = await spawnCapture('ps', ['-axo', 'pid=,command=']);
   if (!result.ok) {
     coordinatorFailure(
@@ -841,8 +915,17 @@ export const discoverLegacyWriterInventory = async ({
   const inventoriedPids = processes
     .filter(({ pid }) => pid !== process.pid)
     .map(({ pid }) => pid);
+  const initialIdentity = await processStartTokenInventory(inventoriedPids);
+  if (!initialIdentity.trusted) {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      'initial process start identities are unavailable; active Relay writers cannot be excluded',
+      { retryable: false },
+    );
+  }
   const executableInventory = await processExecutableInventory(inventoriedPids, {
     executableProbe,
+    platform,
   });
   if (!executableInventory.trusted) {
     coordinatorFailure(
@@ -851,13 +934,48 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false },
     );
   }
+  const probedIdentity = await processStartTokenInventory(inventoriedPids);
+  if (!probedIdentity.trusted) {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      'post-probe process start identities are unavailable; active Relay writers cannot be excluded',
+      { retryable: false },
+    );
+  }
   const unresolved = [];
+  const verifiedExecutables = new Map();
   for (const pid of inventoriedPids) {
-    if (executableInventory.executables.has(pid)) continue;
-    if (!processAlive(pid)) continue;
-    unresolved.push({
-      pid,
-      reason: executableInventory.misses.get(pid) || 'executable_identity_unknown',
+    const executable = executableInventory.executables.get(pid);
+    if (!executable) {
+      if (processAlive(pid)) {
+        unresolved.push({
+          pid,
+          reason: executableInventory.misses.get(pid) || 'executable_identity_unknown',
+        });
+      }
+      continue;
+    }
+    const beforeToken = initialIdentity.tokens.get(pid);
+    const afterToken = probedIdentity.tokens.get(pid);
+    const observation = executableInventory.observations.get(pid);
+    let reason = null;
+    if (!beforeToken || !afterToken) {
+      reason = 'process_identity_unavailable';
+    } else if (beforeToken !== afterToken) {
+      reason = 'process_identity_changed';
+    } else if (
+      observation?.startToken
+      && observation.startToken !== beforeToken
+    ) {
+      reason = 'stale_executable_snapshot';
+    }
+    if (reason) {
+      if (processAlive(pid)) unresolved.push({ pid, reason });
+      continue;
+    }
+    verifiedExecutables.set(pid, {
+      executable,
+      startToken: beforeToken,
     });
   }
   if (unresolved.length > 0) {
@@ -871,43 +989,168 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false, unresolved },
     );
   }
-  if (executableInventory.executables.size === 0) {
+  if (verifiedExecutables.size === 0) {
     coordinatorFailure(
       'writer_coverage_unknown',
       'process executable inventory is empty; active Relay writers cannot be excluded',
       { retryable: false },
     );
   }
+
+  const verifiedPids = [...verifiedExecutables.keys()];
+  const finalIdentity = await processStartTokenInventory(verifiedPids);
+  if (!finalIdentity.trusted) {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      'final process start identities are unavailable; active Relay writers cannot be excluded',
+      { retryable: false },
+    );
+  }
+  for (const pid of verifiedPids) {
+    const record = verifiedExecutables.get(pid);
+    const token = finalIdentity.tokens.get(pid);
+    if (token === record.startToken) continue;
+    if (processAlive(pid)) {
+      unresolved.push({
+        pid,
+        reason: token ? 'process_identity_changed' : 'process_identity_unavailable',
+      });
+    } else {
+      verifiedExecutables.delete(pid);
+    }
+  }
+  if (unresolved.length > 0) {
+    const detail = unresolved
+      .slice(0, 20)
+      .map(({ pid, reason }) => `${pid}:${reason}`)
+      .join(', ');
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      `process lifecycle changed before writer classification: ${detail}`,
+      { retryable: false, unresolved },
+    );
+  }
+
+  const nonNodePids = [...verifiedExecutables.entries()]
+    .filter(([, record]) => !isNodeExecutablePath(record.executable))
+    .map(([pid]) => pid);
+  if (nonNodePids.length > 0) {
+    const recheckInventory = await processExecutableInventory(nonNodePids, {
+      executableProbe,
+      platform,
+    });
+    const recheckIdentity = await processStartTokenInventory(nonNodePids);
+    if (!recheckInventory.trusted || !recheckIdentity.trusted) {
+      coordinatorFailure(
+        'writer_coverage_unknown',
+        'non-Node executable identity could not be rechecked',
+        { retryable: false },
+      );
+    }
+    for (const pid of nonNodePids) {
+      const record = verifiedExecutables.get(pid);
+      const executable = recheckInventory.executables.get(pid);
+      const token = recheckIdentity.tokens.get(pid);
+      const observation = recheckInventory.observations.get(pid);
+      let reason = null;
+      if (!executable) {
+        reason = recheckInventory.misses.get(pid) || 'executable_identity_unknown';
+      } else if (executable !== record.executable) {
+        reason = 'executable_changed';
+      } else if (!token) {
+        reason = 'process_identity_unavailable';
+      } else if (token !== record.startToken) {
+        reason = 'process_identity_changed';
+      } else if (
+        observation?.startToken
+        && observation.startToken !== token
+      ) {
+        reason = 'stale_executable_snapshot';
+      }
+      if (!reason) continue;
+      if (processAlive(pid)) {
+        unresolved.push({ pid, reason });
+      } else {
+        verifiedExecutables.delete(pid);
+      }
+    }
+  }
+  if (unresolved.length > 0) {
+    const detail = unresolved
+      .slice(0, 20)
+      .map(({ pid, reason }) => `${pid}:${reason}`)
+      .join(', ');
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      `non-Node executable identity is not bound to a stable live process: ${detail}`,
+      { retryable: false, unresolved },
+    );
+  }
+
   const writers = [];
   const nodeProcesses = processes.filter(({ pid }) => (
     pid !== process.pid
-    && isNodeExecutablePath(executableInventory.executables.get(pid))
+    && isNodeExecutablePath(verifiedExecutables.get(pid)?.executable)
   ));
   const directories = await processCwdInventory(nodeProcesses.map(({ pid }) => pid));
-  for (const { pid, command } of processes) {
+  for (const { pid } of processes) {
     if (pid === process.pid) continue;
-    const executable = executableInventory.executables.get(pid);
-    if (!isNodeExecutablePath(executable)) continue;
+    const record = verifiedExecutables.get(pid);
+    if (!isNodeExecutablePath(record?.executable)) continue;
+    const command = await processCommand(pid);
+    const commandToken = await processStartToken(pid);
+    if (
+      !command
+      || !commandToken
+      || commandToken !== record.startToken
+    ) {
+      if (processAlive(pid)) {
+        unresolved.push({
+          pid,
+          reason: !command
+            ? 'command_identity_unavailable'
+            : 'process_identity_changed',
+        });
+      } else {
+        verifiedExecutables.delete(pid);
+      }
+      continue;
+    }
     const cwd = directories.get(pid) || null;
     const argv = await processArgv(pid);
     const classification = await isDirectRelayEntryExecution(command, {
       argv,
       cwd,
-      executable,
+      executable: record.executable,
     });
     if (!classification.writer) continue;
-    const startToken = await processStartToken(pid);
     // A short-lived CLI can exit between ps and either identity probe.
     // Only a confirmed exit removes the entry. Unknown identities still block.
     if (!processAlive(pid)) continue;
+    const finalToken = await processStartToken(pid);
+    if (!finalToken || finalToken !== record.startToken) {
+      unresolved.push({ pid, reason: 'process_identity_changed' });
+      continue;
+    }
     writers.push({
       pid,
-      startToken,
+      startToken: record.startToken,
       cwd,
       command,
       ambiguous: classification.ambiguous,
       ...(classification.ambiguous && controlRoot ? { controlRoot } : {}),
     });
+  }
+  if (unresolved.length > 0) {
+    const detail = unresolved
+      .slice(0, 20)
+      .map(({ pid, reason }) => `${pid}:${reason}`)
+      .join(', ');
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      `writer classification is not bound to a stable live process: ${detail}`,
+      { retryable: false, unresolved },
+    );
   }
   return writers;
 };

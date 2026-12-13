@@ -5875,6 +5875,13 @@ test('writer_inventory_parses_node_option_prefixes_and_excludes_check_mode', {
       '  printf "%s %s\\n" "$RELAY_FIXTURE_WRITER_PID" "$RELAY_FIXTURE_COMMAND"',
       '  exit 0',
       'fi',
+      'if [ "$1" = "-o" ] && [ "$2" = "command=" ] && [ "$3" = "-p" ]; then',
+      '  if [ "$4" = "$RELAY_FIXTURE_WRITER_PID" ]; then',
+      '    printf "%s\\n" "$RELAY_FIXTURE_COMMAND"',
+      '    exit 0',
+      '  fi',
+      '  exit 1',
+      'fi',
       'exec "$RELAY_FIXTURE_REAL_PS" "$@"',
       '',
     ].join('\n'), { mode: 0o700 });
@@ -6019,8 +6026,18 @@ test('writer_inventory_fails_closed_when_live_node_executable_probe_is_unavailab
     : false,
   timeout: 30_000,
 }, async (t) => {
-  for (const probeCode of ['EACCES', 'ENOENT']) {
-    await t.test(probeCode, async () => {
+  const cases = [
+    ['EACCES', async () => ({ ok: false, code: 'EACCES' })],
+    ['ENOENT', async () => ({ ok: false, code: 'ENOENT' })],
+    ['throw', async () => {
+      throw Object.assign(new Error('synthetic executable probe failure'), {
+        code: 'EIO',
+      });
+    }],
+    ['malformed', async () => ({ ok: true, executable: '' })],
+  ];
+  for (const [name, failedProbe] of cases) {
+    await t.test(name, async () => {
       const root = await makeRoot('relay writer executable probe ');
       let child = null;
       let handle = null;
@@ -6037,7 +6054,7 @@ test('writer_inventory_fails_closed_when_live_node_executable_probe_is_unavailab
           child.once('error', reject);
         });
         await sleep(50);
-        assert.equal(child.exitCode, null, `${probeCode}: writer child exited before inventory`);
+        assert.equal(child.exitCode, null, `${name}: writer child exited before inventory`);
 
         const startedAt = await execFile('ps', [
           '-o',
@@ -6059,7 +6076,7 @@ test('writer_inventory_fails_closed_when_live_node_executable_probe_is_unavailab
           ...options,
           executableProbe: async (pid) => (
             pid === child.pid
-              ? { ok: false, code: probeCode }
+              ? failedProbe()
               : { ok: true, executable: '/bin/sh' }
           ),
         });
@@ -6074,7 +6091,7 @@ test('writer_inventory_fails_closed_when_live_node_executable_probe_is_unavailab
         assert.equal(
           started?.code,
           'writer_coverage_unknown',
-          `${probeCode}: coordinator must fail closed when the live writer executable is unknown`,
+          `${name}: coordinator must fail closed when the live writer executable is unknown`,
         );
       } finally {
         if (handle) await handle.close().catch(() => {});
@@ -6085,6 +6102,213 @@ test('writer_inventory_fails_closed_when_live_node_executable_probe_is_unavailab
         await rm(root, { recursive: true, force: true });
       }
     });
+  }
+});
+
+test('writer_inventory_rejects_weak_darwin_comm_and_accepts_ucomm_for_a_titled_writer', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async (t) => {
+  for (const scenario of [
+    {
+      name: 'weak-comm',
+      source: 'darwin-comm',
+      executable: 'relay writer title',
+      blocked: true,
+    },
+    {
+      name: 'stable-ucomm',
+      source: 'darwin-ucomm',
+      executable: 'node',
+      blocked: false,
+    },
+  ]) {
+    await t.test(scenario.name, async () => {
+      const root = await makeRoot('relay writer darwin fallback ');
+      let child = null;
+      let handle = null;
+      try {
+        const entry = path.join(root, 'src', 'index.mjs');
+        await mkdir(path.dirname(entry), { recursive: true });
+        await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+        child = spawn(process.execPath, [
+          '--title',
+          'relay writer title',
+          entry,
+        ], {
+          cwd: root,
+          stdio: 'ignore',
+        });
+        await new Promise((resolve, reject) => {
+          child.once('spawn', resolve);
+          child.once('error', reject);
+        });
+        await sleep(50);
+        assert.equal(child.exitCode, null, `${scenario.name}: writer child exited`);
+
+        const startedAt = await execFile('ps', [
+          '-o',
+          'lstart=',
+          '-p',
+          String(child.pid),
+        ]);
+        const {
+          discoverLegacyWriterInventory,
+          startCoordinator,
+        } = await load(COORDINATOR_MODULE);
+        const { registerLegacyWriter } = await load(STORE_MODULE);
+        await registerLegacyWriter(root, {
+          pid: child.pid,
+          startToken: startedAt.stdout.trim(),
+        });
+        const writerInventory = async (options) => discoverLegacyWriterInventory({
+          ...options,
+          platform: 'darwin',
+          executableProbe: async (pid) => (
+            pid === child.pid
+              ? {
+                  ok: true,
+                  executable: scenario.executable,
+                  source: scenario.source,
+                }
+              : { ok: true, executable: '/bin/sh' }
+          ),
+        });
+        const started = await startCoordinator({
+          controlRoot: root,
+          writerInventory,
+          brokers: [initiatorBroker()],
+        }).catch((error) => error);
+        if (started && typeof started.close === 'function') handle = started;
+        assert.equal(
+          started?.code,
+          scenario.blocked ? 'writer_coverage_unknown' : undefined,
+          `${scenario.name}: unexpected coordinator outcome ${started?.code || 'started'}`,
+        );
+      } finally {
+        if (handle) await handle.close().catch(() => {});
+        if (child && child.exitCode == null) {
+          child.kill('SIGTERM');
+          await new Promise((resolve) => child.once('exit', resolve));
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test('writer_inventory_rejects_a_stale_non_node_snapshot_for_a_live_relay_writer', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer stale lifecycle ');
+  let child = null;
+  let handle = null;
+  try {
+    const entry = path.join(root, 'src', 'index.mjs');
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [entry], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    await sleep(50);
+    assert.equal(child.exitCode, null, 'writer child exited before inventory');
+
+    const startedAt = await execFile('ps', [
+      '-o',
+      'lstart=',
+      '-p',
+      String(child.pid),
+    ]);
+    const {
+      discoverLegacyWriterInventory,
+      startCoordinator,
+    } = await load(COORDINATOR_MODULE);
+    const { registerLegacyWriter } = await load(STORE_MODULE);
+    await registerLegacyWriter(root, {
+      pid: child.pid,
+      startToken: startedAt.stdout.trim(),
+    });
+    const writerInventory = async (options) => discoverLegacyWriterInventory({
+      ...options,
+      executableProbe: async (pid) => (
+        pid === child.pid
+          ? {
+              ok: true,
+              executable: '/bin/sh',
+              startToken: 'stale-non-node-pid-lifecycle',
+            }
+          : { ok: true, executable: '/bin/sh' }
+      ),
+    });
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.equal(
+      started?.code,
+      'writer_coverage_unknown',
+      'a stale non-Node executable snapshot must not hide a reused live writer PID',
+    );
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_rejects_win32_before_any_posix_ps_fallback', {
+  skip: process.platform === 'win32'
+    ? 'POSIX PATH collision fixture'
+    : false,
+  timeout: 15_000,
+}, async () => {
+  const root = await makeRoot('relay writer win32 fallback ');
+  const marker = path.join(root, 'ps-was-called');
+  const previousPath = process.env.PATH;
+  const previousMarker = process.env.RELAY_FAKE_PS_MARKER;
+  try {
+    const fakeBin = path.join(root, 'fake-bin');
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(path.join(fakeBin, 'ps'), [
+      '#!/bin/sh',
+      ': > "$RELAY_FAKE_PS_MARKER"',
+      'exit 0',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+    process.env.RELAY_FAKE_PS_MARKER = marker;
+
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const outcome = await discoverLegacyWriterInventory({
+      platform: 'win32',
+    }).catch((error) => ({ error }));
+    assert.equal(outcome.error?.code, 'writer_coverage_unknown');
+    assert.match(outcome.error?.message || '', /native Windows/i);
+    assert.equal(
+      await lstat(marker).then(() => true, () => false),
+      false,
+      'win32 must not probe a PATH-provided POSIX ps implementation',
+    );
+  } finally {
+    process.env.PATH = previousPath;
+    if (previousMarker === undefined) delete process.env.RELAY_FAKE_PS_MARKER;
+    else process.env.RELAY_FAKE_PS_MARKER = previousMarker;
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -7843,13 +8067,20 @@ test('different_task_can_claim_during_active_run', async (t) => {
 
 test('writer_inventory_ignores_only_confirmed_exits_during_identity_lookup', async () => {
   const root = await makeRoot();
+  let writer = null;
   try {
     await mkdir(path.join(root, 'src'), { recursive: true });
-    await writeFile(
-      path.join(root, 'src', 'index.mjs'),
-      'setInterval(() => {}, 1000);\n',
-      'utf8',
-    );
+    const entry = path.join(root, 'src', 'index.mjs');
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    writer = spawn(process.execPath, [entry], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      writer.once('spawn', resolve);
+      writer.once('error', reject);
+    });
+    await sleep(50);
     const { pid } = await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
       child.once('error', reject);
@@ -7860,9 +8091,33 @@ test('writer_inventory_ignores_only_confirmed_exits_during_identity_lookup', asy
     const ps = path.join(root, 'ps');
     await writeFile(ps, [
       '#!/bin/sh',
-      '[ "$1" = "-axo" ] || exit 1',
-      `echo '${pid} node src/cli.mjs'`,
-      `echo "${process.pid} node $PWD/src/index.mjs"`,
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+      `  echo '${pid} node src/cli.mjs'`,
+      `  echo '${writer.pid} node src/index.mjs'`,
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,lstart=" ]; then',
+      `  echo '${writer.pid} stable-writer-start'`,
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
+      '  exit 0',
+      'fi',
+      'if [ "$1" = "-o" ] && [ "$2" = "command=" ] && [ "$3" = "-p" ]; then',
+      `  if [ "$4" = "${writer.pid}" ]; then`,
+      `    echo 'node ${entry}'`,
+      '    exit 0',
+      '  fi',
+      '  exit 1',
+      'fi',
+      'if [ "$1" = "-o" ] && [ "$2" = "lstart=" ] && [ "$3" = "-p" ]; then',
+      `  if [ "$4" = "${writer.pid}" ]; then`,
+      '    echo stable-writer-start',
+      '    exit 0',
+      '  fi',
+      '  exit 1',
+      'fi',
+      'exit 1',
       '',
     ].join('\n'), { mode: 0o700 });
     const { stdout } = await execFile(process.execPath, ['--input-type=module', '-e', [
@@ -7870,14 +8125,18 @@ test('writer_inventory_ignores_only_confirmed_exits_during_identity_lookup', asy
       'console.log(JSON.stringify(await discoverLegacyWriterInventory()));',
     ].join('\n')], { cwd: root, env: { PATH: root } });
     const writers = JSON.parse(stdout);
-    assert.deepEqual(writers.map((writer) => writer.pid), [process.pid]);
-    assert.equal(writers[0].startToken, null);
+    assert.deepEqual(writers.map((record) => record.pid), [writer.pid]);
+    assert.equal(writers[0].startToken, 'stable-writer-start');
     const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
     await assert.rejects(
       assertLegacyWriterCoverage(root, { writerInventory: async () => writers }),
       { code: 'writer_coverage_unknown' },
     );
   } finally {
+    if (writer && writer.exitCode == null) {
+      writer.kill('SIGTERM');
+      await new Promise((resolve) => writer.once('exit', resolve));
+    }
     await rm(root, { recursive: true, force: true });
   }
 });
