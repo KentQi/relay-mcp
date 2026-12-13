@@ -4194,6 +4194,7 @@ export class CollabScheduler {
         || cancellationCommitted(state)
         || cancellationRequested(state)
         || ['completed', 'preparing'].includes(run.status)
+        || scheduler.blocked?.code === 'close_in_progress'
       ) {
         return { state, events: [], result: null };
       }

@@ -4551,6 +4551,154 @@ test('close_pause_rolls_back_sibling_between_session_open_and_start', async () =
   }
 });
 
+test('close_pause_blocks_sibling_before_dispatch_reservation', async () => {
+  const adapterA = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async () => ({
+      outcome: 'propose',
+      body: { participant: 'a' },
+    }),
+  });
+  const adapterB = createSyntheticAdapter({
+    adapterId: 'b',
+    script: async () => ({
+      outcome: 'propose',
+      body: { participant: 'b' },
+    }),
+  });
+  const fixture = await setupRun({
+    runId: 'run-close-pause-before-reservation',
+    participants: [participant('a'), participant('b')],
+    nodes: [node('n1', 'a'), node('n2', 'b')],
+    adapters: { a: adapterA, b: adapterB },
+    limits: { maxTurns: 2 },
+  });
+  const closeStarted = deferred();
+  const releaseClose = deferred();
+  const siblingSelectionStarted = deferred();
+  const releaseSiblingSelection = deferred();
+  let closeSettled = false;
+  let closePromise = null;
+  let pauseSessionA = true;
+  let bCapabilityCalls = 0;
+  const getCapabilityB = adapterB.getCapability.bind(adapterB);
+  adapterB.getCapability = async (...args) => {
+    bCapabilityCalls += 1;
+    if (bCapabilityCalls === 2) {
+      siblingSelectionStarted.resolve();
+      await releaseSiblingSelection.promise;
+    }
+    return getCapabilityB(...args);
+  };
+  const startTurn = fixture.scheduler.runtime.startTurn.bind(
+    fixture.scheduler.runtime,
+  );
+  fixture.scheduler.runtime.startTurn = async (adapter, session, input, options) => {
+    if (input.participantId !== 'a' || !pauseSessionA) {
+      return startTurn(adapter, session, input, options);
+    }
+    pauseSessionA = false;
+    if (!closePromise) {
+      closePromise = (async () => {
+        closeStarted.resolve();
+        await releaseClose.promise;
+        closeSettled = true;
+        return { ok: true, status: 'closed' };
+      })();
+    }
+    await closeStarted.promise;
+    return {
+      kind: 'failure',
+      ok: false,
+      status: 'paused',
+      code: 'close_in_progress',
+      message: 'the managed session cannot start a turn while close is in progress',
+      details: null,
+    };
+  };
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await Promise.all([closeStarted.promise, siblingSelectionStarted.promise]);
+
+    let deferredState = null;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      deferredState = await fixture.store.recover(fixture.runId);
+      if (deferredState.state.run.scheduler.blocked?.code === 'close_in_progress') {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(
+      deferredState.state.run.scheduler.blocked?.code,
+      'close_in_progress',
+      JSON.stringify(deferredState.state.run.scheduler.blocked),
+    );
+
+    releaseSiblingSelection.resolve();
+    const paused = await running;
+    assert.equal(paused.status, 'blocked', JSON.stringify(paused));
+    assert.equal(paused.blocked.code, 'close_in_progress', JSON.stringify(paused));
+    assert.equal(adapterA.calls, 0);
+    assert.equal(adapterB.calls, 0);
+    assert.equal(closeSettled, false);
+
+    deferredState = await fixture.store.recover(fixture.runId);
+    const deferredRun = deferredState.state.run;
+    assert.equal(deferredState.state.run.scheduler.blocked?.code, 'close_in_progress');
+    assert.deepEqual(
+      deferredRun.nodes.map((item) => [item.nodeId, item.status, item.attempt]),
+      [
+        ['n1', 'pending', 0],
+        ['n2', 'pending', 0],
+      ],
+      JSON.stringify(deferredRun.nodes),
+    );
+    assert.equal(
+      deferredRun.turns.some((turn) => turn.nodeId === 'n2'),
+      false,
+      JSON.stringify(deferredRun.turns),
+    );
+    assert.equal(
+      deferredRun.scheduler.dispatchIntents.some((intent) => intent.nodeId === 'n2'),
+      false,
+      JSON.stringify(deferredRun.scheduler.dispatchIntents),
+    );
+    assert.equal(deferredRun.scheduler.executionSlots.a, undefined);
+    assert.equal(deferredRun.scheduler.executionSlots.b, undefined);
+    assert.equal(deferredRun.scheduler.turnCounter, 0);
+    assert.equal(deferredRun.scheduler.abandonedDispatches?.length || 0, 0);
+    assert.equal(deferredRun.results.length, 0);
+
+    releaseClose.resolve();
+    assert.deepEqual(await closePromise, { ok: true, status: 'closed' });
+    const resumed = await fixture.scheduler.resume(fixture.runId, {
+      requestId: 'resume-after-pre-reservation-close-pause',
+    });
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
+    assert.equal(adapterA.calls, 1);
+    assert.equal(adapterB.calls, 1);
+
+    const completed = await fixture.store.recover(fixture.runId);
+    assert.equal(completed.state.run.status, 'completed');
+    assert.deepEqual(
+      completed.state.run.nodes.map((item) => [item.nodeId, item.status]),
+      [
+        ['n1', 'completed'],
+        ['n2', 'completed'],
+      ],
+    );
+    assert.equal(completed.state.run.scheduler.turnCounter, 2);
+    assert.equal(completed.state.run.results.length, 2);
+  } finally {
+    releaseSiblingSelection.resolve();
+    releaseClose.resolve();
+    await running?.catch(() => {});
+    await closePromise?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 const commitCancellationAtDispatchBoundary = async (fixture) => (
   fixture.store.transact(fixture.runId, {}, (state) => {
     state.cancelled = true;
