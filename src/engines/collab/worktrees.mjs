@@ -13,6 +13,7 @@ import {
   rm,
   rmdir,
   stat,
+  unlink,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1897,6 +1898,10 @@ const resultWorkspaceReleasePlan = async ({
   artifacts,
 }) => {
   const identity = await workspaceDirectoryIdentity(absolute);
+  const rootInfo = await lstat(absolute, { bigint: true });
+  const entryIdentities = [
+    workspaceEntryIdentity('', rootInfo, 'directory'),
+  ];
   const fileArtifacts = new Map(
     artifacts
       .filter((artifact) => artifact.nodeId === nodeId && artifact.ref?.kind === 'file')
@@ -1911,7 +1916,7 @@ const resultWorkspaceReleasePlan = async ({
         ? `${relativeDirectory}/${entry.name}`
         : entry.name;
       const current = path.join(directory, entry.name);
-      const info = await lstat(current);
+      const info = await lstat(current, { bigint: true });
       if (info.isSymbolicLink()) {
         return failure(
           'paused',
@@ -1928,11 +1933,12 @@ const resultWorkspaceReleasePlan = async ({
           continue;
         }
         allowedDirectories.add(relative);
+        entryIdentities.push(workspaceEntryIdentity(relative, info, 'directory'));
         const nested = await walk(current, relative);
         if (!nested.ok) return nested;
         continue;
       }
-      if (!info.isFile() || info.nlink !== 1) {
+      if (!info.isFile() || info.nlink !== 1n) {
         return failure(
           'paused',
           'workspace_not_clean',
@@ -1941,12 +1947,13 @@ const resultWorkspaceReleasePlan = async ({
       }
       if (
         relative === '.tmp/termination-evidence.json'
-        && (process.getuid == null || info.uid === process.getuid())
+        && (process.getuid == null || info.uid === BigInt(process.getuid()))
       ) {
         try {
           const evidence = JSON.parse(await readFile(current, 'utf8'));
           if (evidence?.status === 'terminated') {
             allowedFiles.push(relative);
+            entryIdentities.push(workspaceEntryIdentity(relative, info, 'file'));
             continue;
           }
         } catch {
@@ -1972,6 +1979,7 @@ const resultWorkspaceReleasePlan = async ({
         continue;
       }
       allowedFiles.push(relative);
+      entryIdentities.push(workspaceEntryIdentity(relative, info, 'file'));
     }
     return success('ready');
   };
@@ -1997,16 +2005,60 @@ const resultWorkspaceReleasePlan = async ({
       (left, right) => right.split('/').length - left.split('/').length
         || right.localeCompare(left),
     ),
+    entryIdentities: entryIdentities.sort(
+      (left, right) => left.path.localeCompare(right.path),
+    ),
     preserved,
   });
 };
 
+const workspaceIdentityMismatch = (message) => Object.assign(
+  new Error(message),
+  { code: 'workspace_identity_mismatch' },
+);
+
+const workspaceBirthtimeIdentity = (info) => (
+  typeof info.birthtimeNs === 'bigint'
+    ? info.birthtimeNs.toString()
+    : String(info.birthtimeMs)
+);
+
+const workspaceEntryIdentity = (relative, info, kind) => {
+  const expectedType = kind === 'directory' ? info.isDirectory() : info.isFile();
+  if (info.isSymbolicLink() || !expectedType) {
+    throw workspaceIdentityMismatch(
+      `workspace ${kind} is a symbolic link or has the wrong type: ${relative || '.'}`,
+    );
+  }
+  if (kind === 'file' && info.nlink !== 1n) {
+    throw workspaceIdentityMismatch(
+      `workspace file is linked outside its release tree: ${relative}`,
+    );
+  }
+  return {
+    path: relative,
+    kind,
+    dev: String(info.dev),
+    ino: String(info.ino),
+    birthtimeNs: workspaceBirthtimeIdentity(info),
+    nlink: kind === 'file' ? String(info.nlink) : null,
+  };
+};
+
+const sameWorkspaceEntryIdentity = (left, right) =>
+  Boolean(left && right)
+  && left.path === right.path
+  && left.kind === right.kind
+  && left.dev === right.dev
+  && left.ino === right.ino
+  && left.birthtimeNs === right.birthtimeNs
+  && left.nlink === right.nlink;
+
 const workspaceDirectoryIdentity = async (target) => {
   const info = await lstat(target, { bigint: true });
   if (info.isSymbolicLink() || !info.isDirectory()) {
-    throw Object.assign(
-      new Error(`workspace is not a real directory: ${target}`),
-      { code: 'workspace_identity_mismatch' },
+    throw workspaceIdentityMismatch(
+      `workspace is not a real directory: ${target}`,
     );
   }
   const actual = await realpath(target);
@@ -2014,6 +2066,7 @@ const workspaceDirectoryIdentity = async (target) => {
     actual,
     dev: info.dev,
     ino: info.ino,
+    birthtimeNs: info.birthtimeNs,
   };
 };
 
@@ -2021,11 +2074,118 @@ const sameWorkspaceIdentity = (left, right) => (
   left.actual === right.actual
   && left.dev === right.dev
   && left.ino === right.ino
+  && left.birthtimeNs === right.birthtimeNs
 );
 
 const sameWorkspaceInode = (left, right) => (
-  left.dev === right.dev && left.ino === right.ino
+  left.dev === right.dev
+  && left.ino === right.ino
+  && left.birthtimeNs === right.birthtimeNs
 );
+
+const workspaceDirectoryChain = async (root, target) => {
+  const actualRoot = await realpath(root);
+  const resolvedTarget = path.resolve(target);
+  if (!contained(actualRoot, resolvedTarget, true)) {
+    throw workspaceIdentityMismatch('workspace release path escapes the control root');
+  }
+  const relative = path.relative(actualRoot, resolvedTarget);
+  const segments = relative === '' ? [] : relative.split(path.sep).filter(Boolean);
+  const chain = [];
+  let current = actualRoot;
+  for (let index = 0; index <= segments.length; index += 1) {
+    if (index > 0) current = path.join(current, segments[index - 1]);
+    const info = await lstat(current, { bigint: true });
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw workspaceIdentityMismatch(
+        `workspace release ancestor is not a real directory: ${current}`,
+      );
+    }
+    chain.push({
+      path: current,
+      identity: workspaceEntryIdentity(
+        index === segments.length ? '' : segments.slice(0, index).join('/'),
+        info,
+        'directory',
+      ),
+    });
+  }
+  return chain;
+};
+
+const assertWorkspaceDirectoryChain = async (chain) => {
+  for (const entry of chain) {
+    const info = await lstat(entry.path, { bigint: true }).catch(() => null);
+    if (
+      !info
+      || !sameWorkspaceEntryIdentity(
+        entry.identity,
+        workspaceEntryIdentity(entry.identity.path, info, 'directory'),
+      )
+    ) {
+      throw workspaceIdentityMismatch(
+        `workspace release ancestor identity changed: ${entry.path}`,
+      );
+    }
+  }
+};
+
+const assertWorkspaceEntry = async ({
+  workspace,
+  relative,
+  expected,
+}) => {
+  const absolute = path.join(workspace, ...relative.split('/'));
+  const info = await lstat(absolute, { bigint: true }).catch(() => null);
+  if (
+    !info
+    || !sameWorkspaceEntryIdentity(
+      expected,
+      workspaceEntryIdentity(relative, info, expected.kind),
+    )
+  ) {
+    throw workspaceIdentityMismatch(
+      `workspace release entry identity changed: ${relative}`,
+    );
+  }
+};
+
+const assertWorkspaceReleaseEntryAndAncestors = async ({
+  workspace,
+  relative,
+  entryIdentities,
+}) => {
+  const expected = entryIdentities.get(relative);
+  if (!expected) {
+    throw workspaceIdentityMismatch(`workspace release entry was not registered: ${relative}`);
+  }
+  const segments = relative.split('/');
+  for (let index = 1; index < segments.length; index += 1) {
+    const ancestor = segments.slice(0, index).join('/');
+    const expectedAncestor = entryIdentities.get(ancestor);
+    if (!expectedAncestor || expectedAncestor.kind !== 'directory') {
+      throw workspaceIdentityMismatch(
+        `workspace release ancestor was not registered: ${ancestor}`,
+      );
+    }
+    await assertWorkspaceEntry({
+      workspace,
+      relative: ancestor,
+      expected: expectedAncestor,
+    });
+  }
+  await assertWorkspaceEntry({
+    workspace,
+    relative,
+    expected,
+  });
+};
+
+const sameWorkspaceReleaseTopology = (left, right) =>
+  Boolean(left && right)
+  && JSON.stringify(left.allowedFiles) === JSON.stringify(right.allowedFiles)
+  && JSON.stringify(left.allowedDirectories) === JSON.stringify(right.allowedDirectories)
+  && JSON.stringify(left.entryIdentities) === JSON.stringify(right.entryIdentities);
 
 const validateRegisteredGitInputs = async (root, record) => {
   const objectFormat = await readGitObjectFormat(root);
@@ -3467,6 +3627,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
     runId,
     nodeId,
     beforeResultWorkspaceDelete = null,
+    afterResultWorkspaceFileDelete = null,
   } = {}) => {
     if (!safeId(runId) || !safeId(nodeId)) {
       return failure('invalid_request', 'invalid_request', 'runId and nodeId are required');
@@ -3625,10 +3786,7 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
             );
           }
           if (
-            JSON.stringify(confirmedPlan.allowedFiles)
-              !== JSON.stringify(releasePlan.allowedFiles)
-            || JSON.stringify(confirmedPlan.allowedDirectories)
-              !== JSON.stringify(releasePlan.allowedDirectories)
+            !sameWorkspaceReleaseTopology(confirmedPlan, releasePlan)
             || !sameWorkspaceIdentity(confirmedPlan.identity, releasePlan.identity)
           ) {
             return restoreActive(
@@ -3643,6 +3801,16 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
                 'invalid_request',
               );
             }
+          }
+          if (afterResultWorkspaceFileDelete !== null) {
+            if (typeof afterResultWorkspaceFileDelete !== 'function') {
+              return restoreActive(
+                'afterResultWorkspaceFileDelete must be a function',
+                'invalid_request',
+              );
+            }
+          }
+          if (beforeResultWorkspaceDelete !== null) {
             try {
               await beforeResultWorkspaceDelete({
                 path: workspace.absolute,
@@ -3689,6 +3857,11 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
                 { code: 'workspace_identity_mismatch' },
               );
             }
+            const quarantineParentChain = await workspaceDirectoryChain(root, quarantineParent);
+            const quarantineWorkspaceChain = await workspaceDirectoryChain(
+              root,
+              quarantineWorkspace,
+            );
             const quarantinedPlan = await resultWorkspaceReleasePlan({
               root,
               nodeId,
@@ -3704,18 +3877,17 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
                 },
               );
             }
-            if (
-              JSON.stringify(quarantinedPlan.allowedFiles)
-                !== JSON.stringify(confirmedPlan.allowedFiles)
-              || JSON.stringify(quarantinedPlan.allowedDirectories)
-                !== JSON.stringify(confirmedPlan.allowedDirectories)
-            ) {
+            if (!sameWorkspaceReleaseTopology(quarantinedPlan, confirmedPlan)) {
               throw Object.assign(
                 new Error('result workspace topology changed during quarantine'),
                 { code: 'workspace_identity_mismatch' },
               );
             }
-            for (const relative of confirmedPlan.allowedFiles) {
+            const entryIdentities = new Map(
+              quarantinedPlan.entryIdentities.map((entry) => [entry.path, entry]),
+            );
+            for (const relative of quarantinedPlan.allowedFiles) {
+              await assertWorkspaceDirectoryChain(quarantineWorkspaceChain);
               const beforeDelete = await workspaceDirectoryIdentity(quarantineWorkspace);
               if (!sameWorkspaceIdentity(beforeDelete, movedIdentity)) {
                 throw Object.assign(
@@ -3723,12 +3895,36 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
                   { code: 'workspace_identity_mismatch' },
                 );
               }
-              await rm(path.join(quarantineWorkspace, ...relative.split('/')));
+              await assertWorkspaceReleaseEntryAndAncestors({
+                workspace: quarantineWorkspace,
+                relative,
+                entryIdentities,
+              });
+              await unlink(path.join(quarantineWorkspace, ...relative.split('/')));
+              if (afterResultWorkspaceFileDelete !== null) {
+                await afterResultWorkspaceFileDelete({
+                  path: quarantineWorkspace,
+                  relative,
+                });
+              }
             }
-            for (const relative of confirmedPlan.allowedDirectories) {
+            for (const relative of quarantinedPlan.allowedDirectories) {
+              await assertWorkspaceDirectoryChain(quarantineWorkspaceChain);
+              await assertWorkspaceReleaseEntryAndAncestors({
+                workspace: quarantineWorkspace,
+                relative,
+                entryIdentities,
+              });
               await rmdir(path.join(quarantineWorkspace, ...relative.split('/')));
             }
+            await assertWorkspaceDirectoryChain(quarantineWorkspaceChain);
+            await assertWorkspaceEntry({
+              workspace: quarantineWorkspace,
+              relative: '',
+              expected: entryIdentities.get(''),
+            });
             await rmdir(quarantineWorkspace);
+            await assertWorkspaceDirectoryChain(quarantineParentChain);
             await rmdir(quarantineParent);
             quarantineParent = null;
           } catch (error) {

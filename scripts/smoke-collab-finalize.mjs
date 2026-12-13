@@ -3767,6 +3767,111 @@ const resultWorkspaceCleanupPreservesReplacement = async () => {
   assert.equal(readFileSync(outsideResult, 'utf8'), resultBytes);
 };
 
+test('result_workspace_release_rejects_ancestor_swap_after_quarantine_rescan', async () => {
+  const root = await initRepository('result-release-post-rescan');
+  const runId = 'run-result-release-post-rescan';
+  const nodeId = 'node-release-post-rescan';
+  const baseSha = git(root, 'rev-parse', 'HEAD');
+  const live = await createSyntheticFencedCollabWorktreeManager({ controlRoot: root });
+  const created = await live.manager.createResultWorkspace({
+    runId,
+    nodeId,
+    baseSha,
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+    adapterId: 'synthetic',
+  });
+  assert.equal(created.ok, true, JSON.stringify(created));
+
+  const runRoot = path.join(root, '.relay', 'collab', runId);
+  const artifactBytesRoot = path.join(runRoot, 'artifact-bytes');
+  mkdirSync(artifactBytesRoot, { recursive: true });
+  const artifacts = [];
+  const artifactContents = new Map();
+  for (let index = 0; index < 500; index += 1) {
+    const suffix = String(index).padStart(3, '0');
+    const artifactId = `artifact-${suffix}`;
+    const relative = `artifacts/${artifactId}/result.txt`;
+    const bytes = Buffer.from(`artifact ${suffix} must be cleaned only while owned\n`, 'utf8');
+    const digest = sha256(bytes);
+    const directory = path.dirname(path.join(
+      created.workspace.path,
+      ...relative.split('/'),
+    ));
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(path.join(created.workspace.path, ...relative.split('/')), bytes);
+    const durablePath = `.relay/collab/${runId}/artifact-bytes/${artifactId}.blob`;
+    writeFileSync(path.join(root, ...durablePath.split('/')), bytes);
+    artifactContents.set(artifactId, bytes.toString('utf8'));
+    artifacts.push({
+      runId,
+      nodeId,
+      turnId: `turn-${suffix}`,
+      artifactId,
+      ref: { kind: 'file', path: relative },
+      sha256: digest,
+      bytes: bytes.length,
+      durableBytes: {
+        version: 1,
+        path: durablePath,
+        bytes: bytes.length,
+        sha256: digest,
+      },
+    });
+  }
+  writeFileSync(
+    path.join(runRoot, 'artifacts.json'),
+    `${JSON.stringify({ version: 1, runId, artifacts }, null, 2)}\n`,
+    'utf8',
+  );
+
+  const targetId = 'artifact-400';
+  const laterId = 'artifact-499';
+  const outside = tempRoot('result-release-post-rescan-outside');
+  const outsideVictim = path.join(outside, 'result.txt');
+  const outsideBytes = 'outside victim must survive the post-rescan swap\n';
+  writeFileSync(outsideVictim, outsideBytes, 'utf8');
+  let injected = false;
+  const released = await live.manager.releaseWriterWorktree({
+    runId,
+    nodeId,
+    afterResultWorkspaceFileDelete: async ({ path: quarantinedPath, relative }) => {
+      if (relative !== 'artifacts/artifact-000/result.txt') return;
+      const target = path.join(quarantinedPath, 'artifacts', targetId);
+      renameSync(target, `${target}-original`);
+      symlinkSync(outside, target, process.platform === 'win32' ? 'junction' : 'dir');
+      injected = true;
+    },
+  });
+
+  assert.equal(injected, true, 'post-quarantine replacement window was not reached');
+  assert.equal(released.ok, false, JSON.stringify(released));
+  assert.equal(released.status, 'preserved', JSON.stringify(released));
+  assert.equal(readFileSync(outsideVictim, 'utf8'), outsideBytes);
+  assert.equal(released.code, 'workspace_identity_mismatch', JSON.stringify(released));
+  assert.equal(
+    readFileSync(
+      path.join(created.workspace.path, 'artifacts', `${targetId}-original`, 'result.txt'),
+      'utf8',
+    ),
+    artifactContents.get(targetId),
+  );
+  assert.equal(
+    readFileSync(
+      path.join(created.workspace.path, 'artifacts', laterId, 'result.txt'),
+      'utf8',
+    ),
+    artifactContents.get(laterId),
+  );
+  const runtimeState = JSON.parse(readFileSync(path.join(runRoot, 'worktrees.json'), 'utf8'));
+  assert.equal(
+    runtimeState.worktrees.find((entry) => entry.nodeId === nodeId).status,
+    'active',
+  );
+});
+
 const capturedWriter = (files, body = {}) => {
   const adapter = createSyntheticAdapter({
     adapterId: 'synthetic',
