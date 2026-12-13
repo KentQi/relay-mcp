@@ -674,9 +674,11 @@ const gitWithFreshEmptyHooks = async (finalizeRoot, root, ...args) => {
   try {
     return await gitRun(
       root,
-      '-c',
-      `core.hooksPath=${hooksRoot}`,
       ...args,
+      {
+        __gitOpts: true,
+        gitHooksPath: hooksRoot,
+      },
     );
   } finally {
     // A cleanup failure must not replace the real Git receipt with an unrelated

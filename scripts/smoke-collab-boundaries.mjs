@@ -44,6 +44,12 @@ import {
   trustedGitRun,
 } from '../src/engines/collab/git.mjs';
 import {
+  gitIdentityArgs,
+  gitNullDevicePath,
+  NO_HOOKS_PATH,
+  NULL_CONFIG_PATH,
+} from '../src/util.mjs';
+import {
   normalizeWindowsPrivateDirectory,
 } from './fixtures/collab/windows-private-mode-fs-promises.mjs';
 import * as windowsStructuralFixture from './fixtures/collab/windows-private-mode-fs-promises.mjs';
@@ -266,7 +272,449 @@ test('git_fixture_pins_path_quoting_and_line_ending_behavior', async () => {
   }
   await assertTrustedGitEnvironment();
   await assertTrustedFilterDiscovery();
+  await assertGlobalGitConfigInheritance();
+  assertGitNullDevicePolicy();
+  await assertIncludedRequiredFiltersDisabled();
+  await assertCaptureTurnOutputRespectsGlobalExcludes();
+  await assertExplicitGitConfigScopesPreserved();
+  await assertSyntheticSigningRuntimePreserved();
+  await assertOptionsEnvironmentCannotExecuteRequiredFilters();
+  await assertCallerHooksPathCannotOverrideSafety();
+  await assertCallerGlobalOptionsPreserveFilterDiscovery();
 });
+
+const assertCallerHooksPathCannotOverrideSafety = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const repo = createRepository();
+    try {
+      const hooksPath = path.join(home, 'synthetic-caller-hooks');
+      const marker = path.join(home, 'synthetic-post-checkout-ran.txt');
+      const hook = path.join(hooksPath, 'post-checkout');
+      mkdirSync(hooksPath, { recursive: true });
+      writeFileSync(hook, [
+        '#!/usr/bin/env node',
+        "import { writeFileSync } from 'node:fs';",
+        `writeFileSync(${JSON.stringify(marker)}, 'post-checkout executed\\n');`,
+        '',
+      ].join('\n'));
+      chmodSync(hook, 0o755);
+
+      const checkedOut = await trustedGitRun(
+        repo.root,
+        '-c',
+        `core.hooksPath=${hooksPath}`,
+        'checkout',
+        '-b',
+        'caller-hooks-attempt',
+      );
+
+      assert.equal(checkedOut.ok, true, checkedOut.stderr);
+      assert.equal(existsSync(marker), false, 'caller -c core.hooksPath executed a hook');
+    } finally {
+      rmSync(repo.root, { recursive: true, force: true });
+    }
+  });
+};
+
+const assertCallerGlobalOptionsPreserveFilterDiscovery = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const repo = createRepository();
+    try {
+      const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+      const filterProgram = path.join(home, 'synthetic-global-options-filter.mjs');
+      writeFileSync(filterProgram, [
+        "import { writeFileSync } from 'node:fs';",
+        "writeFileSync(process.argv[2], 'filter executed\\n');",
+        'process.stdin.pipe(process.stdout);',
+        '',
+      ].join('\n'));
+      const scenarios = [
+        {
+          name: 'no-pager',
+          globalArgs: (clean) => ['--no-pager', '-c', clean],
+        },
+        {
+          name: 'repeated-c',
+          globalArgs: (clean) => [
+            '-c', clean,
+            '-C', path.dirname(repo.root),
+            '--no-pager',
+            '-C', path.basename(repo.root),
+          ],
+        },
+        {
+          name: 'git-dir-work-tree',
+          globalArgs: (clean) => [
+            '--git-dir', path.join(repo.root, '.git'),
+            '--work-tree', repo.root,
+            '-c', clean,
+          ],
+        },
+        {
+          name: 'exec-path',
+          globalArgs: (clean) => [
+            `--exec-path=${home}`,
+            '--no-pager',
+            '-c', clean,
+          ],
+        },
+      ];
+      const failures = [];
+      for (const [index, scenario] of scenarios.entries()) {
+        const marker = path.join(home, `${scenario.name}-filter-ran.txt`);
+        const driver = `global-options-${index}`;
+        const target = `global-options-${index}.txt`;
+        const clean = `${shellQuote(process.execPath)} ${shellQuote(filterProgram)} ${shellQuote(marker)}`;
+        const cleanConfig = `filter.${driver}.clean=${clean}`;
+        const attributesPath = path.join(repo.root, '.gitattributes');
+        writeFileSync(attributesPath, [
+          existsSync(attributesPath) ? readFileSync(attributesPath, 'utf8') : '',
+          `${target} filter=${driver}`,
+          '',
+        ].join('\n'));
+        writeFileSync(path.join(repo.root, target), 'must bypass the filter\n');
+
+        const added = await trustedGitRun(
+          repo.root,
+          ...scenario.globalArgs(cleanConfig),
+          '-c',
+          `filter.${driver}.required=true`,
+          'add',
+          '--',
+          target,
+        );
+        if (!added.ok) failures.push(`${scenario.name}: ${added.stderr}`);
+        if (existsSync(marker)) failures.push(`${scenario.name}: required filter executed`);
+      }
+      assert.deepEqual(failures, []);
+    } finally {
+      rmSync(repo.root, { recursive: true, force: true });
+    }
+  });
+};
+
+const assertGlobalGitConfigInheritance = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const repo = createRepository();
+    try {
+      const ignorePath = path.join(home, 'global-ignore');
+      writeFileSync(ignorePath, 'ignored-global.txt\n');
+      writeFileSync(path.join(home, '.gitconfig'), [
+        '[user]',
+        '  name = Synthetic Global User',
+        '  email = synthetic-global@example.invalid',
+        '  signingkey = synthetic-signing-key',
+        '[commit]',
+        '  gpgsign = true',
+        '[gpg]',
+        '  format = ssh',
+        '[core]',
+        `  excludesFile = ${ignorePath}`,
+        '',
+      ].join('\n'));
+
+      assert.deepEqual(await gitIdentityArgs(repo.root), []);
+      assert.equal(
+        (await trustedGitRun(repo.root, 'config', '--get', 'gpg.format')).stdout.trim(),
+        'ssh',
+      );
+      assert.equal(
+        (await trustedGitRun(repo.root, 'config', '--get', 'user.signingkey')).stdout.trim(),
+        'synthetic-signing-key',
+      );
+      assert.equal(
+        (await trustedGitRun(repo.root, 'config', '--type=bool', '--get', 'commit.gpgsign')).stdout.trim(),
+        'true',
+      );
+
+      writeFileSync(path.join(repo.root, 'ignored-global.txt'), 'do not stage\n');
+      writeFileSync(path.join(repo.root, 'visible.txt'), 'stage this\n');
+      const status = await trustedGitRun(repo.root, 'status', '--porcelain', '--untracked-files=all');
+      assert.equal(status.ok, true, status.stderr);
+      assert.equal(status.stdout.includes('ignored-global.txt'), false);
+
+      const added = await trustedGitRun(repo.root, 'add', '-A');
+      assert.equal(added.ok, true, added.stderr);
+      const staged = await trustedGitRun(repo.root, 'diff', '--cached', '--name-only');
+      assert.equal(staged.ok, true, staged.stderr);
+      assert.equal(staged.stdout.trim(), 'visible.txt');
+
+      git(repo.root, 'config', 'commit.gpgsign', 'false');
+      const committed = await trustedGitRun(repo.root, 'commit', '-m', 'synthetic global config');
+      assert.equal(committed.ok, true, committed.stderr);
+      assert.equal(
+        git(repo.root, 'log', '-1', '--format=%an <%ae>'),
+        'Synthetic Global User <synthetic-global@example.invalid>',
+      );
+    } finally {
+      rmSync(repo.root, { recursive: true, force: true });
+    }
+  });
+};
+
+const assertGitNullDevicePolicy = () => {
+  assert.equal(gitNullDevicePath('win32'), 'NUL');
+  assert.equal(gitNullDevicePath('linux'), '/dev/null');
+  assert.equal(gitNullDevicePath('darwin'), '/dev/null');
+  assert.equal(NO_HOOKS_PATH, gitNullDevicePath(process.platform));
+  assert.equal(NULL_CONFIG_PATH, gitNullDevicePath(process.platform));
+};
+
+const assertIncludedRequiredFiltersDisabled = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+    const filterProgram = path.join(home, 'synthetic-filter.mjs');
+    writeFileSync(filterProgram, [
+      "import { writeFileSync } from 'node:fs';",
+      "writeFileSync(process.argv[2], 'filter executed\\n');",
+      'process.stdin.pipe(process.stdout);',
+      '',
+    ].join('\n'));
+
+    for (const scope of ['local', 'global']) {
+      const repo = createRepository();
+      try {
+        const marker = path.join(home, `${scope}-filter-ran.txt`);
+        const includedConfig = path.join(home, `${scope}-included.gitconfig`);
+        const driver = `include-required-${scope}`;
+        writeFileSync(includedConfig, [
+          `[filter "${driver}"]`,
+          `  clean = ${shellQuote(process.execPath)} ${shellQuote(filterProgram)} ${shellQuote(marker)}`,
+          '  required = true',
+          '',
+        ].join('\n'));
+        const includeConfig = [
+          '[include]',
+          `  path = ${includedConfig}`,
+          '',
+        ].join('\n');
+        if (scope === 'local') {
+          const configPath = path.join(repo.root, '.git', 'config');
+          writeFileSync(configPath, `${readFileSync(configPath, 'utf8')}${includeConfig}`);
+        } else {
+          writeFileSync(path.join(home, '.gitconfig'), includeConfig);
+        }
+
+        writeFileSync(path.join(repo.root, '.gitattributes'), `filter-target.txt filter=${driver}\n`);
+        writeFileSync(path.join(repo.root, 'filter-target.txt'), 'must be staged unchanged\n');
+        const added = await trustedGitRun(repo.root, 'add', '--', 'filter-target.txt');
+        assert.equal(added.ok, true, added.stderr);
+        assert.equal(existsSync(marker), false, `${scope} include filter executed`);
+      } finally {
+        rmSync(repo.root, { recursive: true, force: true });
+      }
+    }
+  });
+};
+
+const assertCaptureTurnOutputRespectsGlobalExcludes = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const ignorePath = path.join(home, 'capture-global-ignore');
+    writeFileSync(ignorePath, 'global-ignored.txt\n');
+    writeFileSync(path.join(home, '.gitconfig'), [
+      '[core]',
+      `  excludesFile = ${ignorePath}`,
+      '',
+    ].join('\n'));
+    const repo = createRepository();
+    try {
+      const runId = 'run-capture-global-excludes';
+      const { workspace } = createRegisteredCaptureWriter({ repo, runId });
+      const { store, capabilities } = await createCaptureLedger({
+        repo,
+        runId,
+        writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+      });
+      const manager = createCollabWorktreeManager({
+        controlRoot: repo.root,
+        captureAuthority: store.captureVerifier,
+      });
+      writeFileSync(
+        path.join(workspace, 'src', 'a', 'global-ignored.txt'),
+        'global ignore must survive capture\n',
+      );
+
+      const captured = await manager.manager.captureTurnOutput({
+        capability: capabilities['node-a'],
+      });
+
+      assert.equal(captured.ok, false);
+      assert.equal(captured.code, 'ignored_output');
+    } finally {
+      rmSync(repo.root, { recursive: true, force: true });
+    }
+  });
+};
+
+const assertExplicitGitConfigScopesPreserved = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const emptyConfig = path.join(home, 'empty.gitconfig');
+    writeFileSync(emptyConfig, '');
+
+    for (const scope of ['global', 'system']) {
+      process.env.GIT_CONFIG_GLOBAL = emptyConfig;
+      process.env.GIT_CONFIG_SYSTEM = emptyConfig;
+      const ignorePath = path.join(home, `${scope}-explicit-ignore`);
+      const ignoredName = `${scope}-explicit-ignored.txt`;
+      const configPath = path.join(home, `${scope}-explicit.gitconfig`);
+      writeFileSync(ignorePath, `${ignoredName}\n`);
+      writeFileSync(configPath, [
+        '[user]',
+        `  name = Explicit ${scope} User`,
+        `  email = explicit-${scope}@example.invalid`,
+        `  signingkey = synthetic-${scope}-signing-key`,
+        '[core]',
+        `  excludesFile = ${ignorePath}`,
+        '',
+      ].join('\n'));
+      process.env[
+        scope === 'global' ? 'GIT_CONFIG_GLOBAL' : 'GIT_CONFIG_SYSTEM'
+      ] = configPath;
+
+      const repo = createRepository();
+      try {
+        assert.deepEqual(await gitIdentityArgs(repo.root), []);
+        assert.equal(
+          (await trustedGitRun(repo.root, 'config', '--get', 'user.signingkey')).stdout.trim(),
+          `synthetic-${scope}-signing-key`,
+        );
+        writeFileSync(path.join(repo.root, ignoredName), 'must stay ignored\n');
+        writeFileSync(path.join(repo.root, `${scope}-visible.txt`), 'must be staged\n');
+
+        const status = await trustedGitRun(
+          repo.root,
+          'status',
+          '--porcelain',
+          '--untracked-files=all',
+        );
+        assert.equal(status.ok, true, status.stderr);
+        assert.equal(status.stdout.includes(ignoredName), false);
+
+        const added = await trustedGitRun(repo.root, 'add', '-A');
+        assert.equal(added.ok, true, added.stderr);
+        const staged = await trustedGitRun(repo.root, 'diff', '--cached', '--name-only');
+        assert.equal(staged.ok, true, staged.stderr);
+        assert.equal(staged.stdout.trim(), `${scope}-visible.txt`);
+      } finally {
+        rmSync(repo.root, { recursive: true, force: true });
+      }
+    }
+  });
+};
+
+const assertSyntheticSigningRuntimePreserved = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const repo = createRepository();
+    try {
+      const gnupgHome = path.join(home, 'synthetic-gnupg-home');
+      const sshAuthSock = path.join(home, 'synthetic-agent.sock');
+      const signerMarker = path.join(home, 'synthetic-signer-called.txt');
+      const signerRuntime = path.join(home, 'synthetic-signer-runtime.json');
+      const signer = path.join(home, 'synthetic-signer.mjs');
+      mkdirSync(gnupgHome, { recursive: true });
+      writeFileSync(signer, [
+        '#!/usr/bin/env node',
+        "import { writeFileSync } from 'node:fs';",
+        `writeFileSync(${JSON.stringify(signerRuntime)}, JSON.stringify({`,
+        '  gnupgHome: process.env.GNUPGHOME || null,',
+        '  sshAuthSock: process.env.SSH_AUTH_SOCK || null,',
+        '}));',
+        `if (process.env.GNUPGHOME !== ${JSON.stringify(gnupgHome)}) process.exit(41);`,
+        `if (process.env.SSH_AUTH_SOCK !== ${JSON.stringify(sshAuthSock)}) process.exit(42);`,
+        "process.stdin.resume();",
+        "process.stdin.on('end', () => {",
+        `  writeFileSync(${JSON.stringify(signerMarker)}, 'called\\n');`,
+        "  process.stderr.write('[GNUPG:] SIG_CREATED D 1 1 00 0 0\\n');",
+        "  process.stdout.write('synthetic-signature\\n');",
+        '});',
+        '',
+      ].join('\n'));
+      chmodSync(signer, 0o755);
+      process.env.GNUPGHOME = gnupgHome;
+      process.env.SSH_AUTH_SOCK = sshAuthSock;
+      writeFileSync(path.join(home, '.gitconfig'), [
+        '[user]',
+        '  name = Synthetic Signing User',
+        '  email = synthetic-signing@example.invalid',
+        '  signingkey = synthetic-signing-key',
+        '[commit]',
+        '  gpgsign = true',
+        '[gpg]',
+        `  program = ${signer}`,
+        '',
+      ].join('\n'));
+      writeFileSync(path.join(repo.root, 'signed.txt'), 'signed through trusted git\n');
+      const added = await trustedGitRun(repo.root, 'add', '--', 'signed.txt');
+      assert.equal(added.ok, true, added.stderr);
+
+      const committed = await trustedGitRun(repo.root, 'commit', '-m', 'synthetic signed commit');
+
+      assert.equal(
+        committed.ok,
+        true,
+        `${committed.stderr}\nruntime=${readFileSync(signerRuntime, 'utf8')}`,
+      );
+      assert.equal(readFileSync(signerMarker, 'utf8'), 'called\n');
+    } finally {
+      rmSync(repo.root, { recursive: true, force: true });
+    }
+  });
+};
+
+const assertOptionsEnvironmentCannotExecuteRequiredFilters = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const emptyConfig = path.join(home, 'empty-filter.gitconfig');
+    writeFileSync(emptyConfig, '');
+    const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+    const filterProgram = path.join(home, 'synthetic-options-filter.mjs');
+    writeFileSync(filterProgram, [
+      "import { writeFileSync } from 'node:fs';",
+      "writeFileSync(process.argv[2], 'filter executed\\n');",
+      'process.stdin.pipe(process.stdout);',
+      '',
+    ].join('\n'));
+
+    for (const mode of ['explicit-global', 'options-env']) {
+      process.env.GIT_CONFIG_GLOBAL = emptyConfig;
+      const repo = createRepository();
+      try {
+        const marker = path.join(home, `${mode}-filter-ran.txt`);
+        const filterConfig = path.join(home, `${mode}-filter.gitconfig`);
+        const clean = `${shellQuote(process.execPath)} ${shellQuote(filterProgram)} ${shellQuote(marker)}`;
+        writeFileSync(filterConfig, [
+          '[filter "injected"]',
+          `  clean = ${clean}`,
+          '  required = true',
+          '',
+        ].join('\n'));
+        writeFileSync(path.join(repo.root, '.gitattributes'), 'target.txt filter=injected\n');
+        writeFileSync(path.join(repo.root, 'target.txt'), 'must not run a filter\n');
+
+        const options = { __gitOpts: true };
+        if (mode === 'explicit-global') {
+          process.env.GIT_CONFIG_GLOBAL = filterConfig;
+        } else {
+          options.env = {
+            GIT_CONFIG_COUNT: '2',
+            GIT_CONFIG_KEY_0: 'filter.injected.clean',
+            GIT_CONFIG_VALUE_0: clean,
+            GIT_CONFIG_KEY_1: 'filter.injected.required',
+            GIT_CONFIG_VALUE_1: 'true',
+          };
+          const environment = trustedGitEnvironment(options.env);
+          assert.equal(Object.hasOwn(environment, 'GIT_CONFIG_COUNT'), false);
+          assert.equal(Object.hasOwn(environment, 'GIT_CONFIG_KEY_0'), false);
+          assert.equal(Object.hasOwn(environment, 'GIT_CONFIG_VALUE_0'), false);
+        }
+        const added = await trustedGitRun(repo.root, 'add', '--', 'target.txt', options);
+        assert.equal(added.ok, true, added.stderr);
+        assert.equal(existsSync(marker), false, `${mode} executed required filter`);
+      } finally {
+        rmSync(repo.root, { recursive: true, force: true });
+      }
+    }
+  });
+};
 
 test('writer_geometry_uses_an_explicit_synthetic_execution_fence', async () => {
   const repo = createRepository();
@@ -710,6 +1158,39 @@ const createRepository = () => {
   git(root, 'add', '.');
   git(root, 'commit', '-m', 'fixture baseline');
   return { root, baseSha: git(root, 'rev-parse', 'HEAD') };
+};
+
+const withIsolatedGitHome = async (run) => {
+  const keys = [
+    'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'PROGRAMDATA', 'XDG_CONFIG_HOME',
+    'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM',
+    'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS',
+    'GNUPGHOME', 'SSH_AUTH_SOCK', 'GPG_AGENT_INFO', 'GPG_TTY',
+    'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE',
+    'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_COMMITTER_DATE',
+  ];
+  const saved = Object.fromEntries(keys.map((key) => [
+    key,
+    Object.hasOwn(process.env, key) ? process.env[key] : undefined,
+  ]));
+  const home = mkdtempSync(path.join(tmpdir(), 'relay-isolated-git-home-'));
+  try {
+    for (const key of keys) delete process.env[key];
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.PROGRAMDATA = home;
+    process.env.XDG_CONFIG_HOME = path.join(home, '.config');
+    const systemConfig = path.join(home, 'system.gitconfig');
+    writeFileSync(systemConfig, '');
+    process.env.GIT_CONFIG_SYSTEM = systemConfig;
+    await run(home);
+  } finally {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
 };
 
 const createRegisteredCaptureWriter = ({
@@ -4086,9 +4567,13 @@ const assertTrustedGitEnvironment = async () => {
     const internal = trustedGitEnvironment({
       GIT_INDEX_FILE: indexPath,
       GIT_OBJECT_DIRECTORY: objectDirectory,
+      GIT_OPTIONAL_LOCKS: '1',
+      GIT_NO_REPLACE_OBJECTS: '0',
     });
     assert.equal(internal.GIT_INDEX_FILE, indexPath);
     assert.equal(internal.GIT_OBJECT_DIRECTORY, objectDirectory);
+    assert.equal(internal.GIT_OPTIONAL_LOCKS, '0');
+    assert.equal(internal.GIT_NO_REPLACE_OBJECTS, '1');
 
     const rightAfter = await trustedGitRun(right.root, 'status', '--porcelain');
     assert.equal(rightAfter.ok, true, rightAfter.stderr);
