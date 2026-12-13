@@ -169,6 +169,46 @@ const nonEmptyString = (value) => (
   typeof value === 'string' && value.trim() !== ''
 );
 
+const CLEANUP_CAPABILITY_FIELDS = Object.freeze([
+  'adapterId',
+  'version',
+  'evidenceRef',
+  'configurationEvidenceRef',
+  'transport',
+  'model',
+  'effort',
+  'configurationDigest',
+]);
+
+const CLEANUP_CONFIGURATION_FIELDS = Object.freeze([
+  'model',
+  'effort',
+  'modelSource',
+  'effortSource',
+  'evidenceRef',
+  'configurationEvidenceRef',
+]);
+
+const CLEANUP_EXECUTION_FENCE_BINDING_FIELDS = Object.freeze([
+  'digest',
+  'writeScopeDigest',
+  'backend',
+  'workspaceRoot',
+  'userId',
+  'grantVersion',
+]);
+
+const cleanupResumeRecord = (value, fields) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = {};
+  for (const field of fields) {
+    if (!own(value, field)) continue;
+    const normalized = sanitize(value[field]);
+    if (normalized !== undefined) record[field] = normalized;
+  }
+  return record;
+};
+
 const sessionRecoveryRequired = (message, evidence = null) => ({
   kind: 'failure',
   ok: false,
@@ -440,6 +480,7 @@ export class CollabRuntime {
     this.startTurnLocks = new Map();
     this.liveSessions = new Map();
     this.liveSessionFenceBindings = new Map();
+    this.cleanupResumeGenerations = new Map();
     this.liveTurns = new Map();
     this.sessionIdentities = new WeakMap();
     this.nextSessionIdentity = 0;
@@ -684,7 +725,7 @@ export class CollabRuntime {
     return key ? this.liveSessions.get(key) || null : null;
   }
 
-  sessionCleanupRef(runId, participantId, session) {
+  sessionCleanupRef(runId, participantId, session, binding = null) {
     if (!session || typeof session !== 'object') return null;
     const officialRef = nonEmptyString(session.officialRef) ? session.officialRef : null;
     const officialSessionId = nonEmptyString(session.officialSessionId)
@@ -695,18 +736,68 @@ export class CollabRuntime {
       : null;
     return {
       liveKey: this.liveSessionKey(runId, participantId),
+      runId: session.runId || binding?.runId || runId || null,
+      nodeId: session.nodeId || binding?.nodeId || null,
+      turnId: session.turnId || binding?.turnId || null,
       handle:
         (nonEmptyString(session.handle) && session.handle)
-        || officialRef
-        || officialSessionId
-        || relaySessionId
         || null,
       adapterId: session.adapterId || null,
       participantId: session.participantId || participantId,
       officialRef,
       officialSessionId,
       relaySessionId,
+      role: nonEmptyString(session.role) ? session.role : null,
+      cwd: nonEmptyString(session.cwd) ? session.cwd : null,
+      model: nonEmptyString(session.model) ? session.model : null,
+      effort: nonEmptyString(session.effort) ? session.effort : null,
+      permissionProfile: nonEmptyString(session.permissionProfile)
+        ? session.permissionProfile
+        : null,
+      capabilityBinding: cleanupResumeRecord(
+        session.capabilityBinding,
+        CLEANUP_CAPABILITY_FIELDS,
+      ),
+      configurationSource: cleanupResumeRecord(
+        session.configurationSource,
+        CLEANUP_CONFIGURATION_FIELDS,
+      ),
+      executionFenceBinding: cleanupResumeRecord(
+        session.executionFenceBinding,
+        CLEANUP_EXECUTION_FENCE_BINDING_FIELDS,
+      ),
+      writeScope: Array.isArray(session.writeScope)
+        ? session.writeScope.filter((item) => typeof item === 'string')
+        : [],
+      userId: nonEmptyString(session.userId) ? session.userId : null,
+      grantVersion: Number.isInteger(session.grantVersion) ? session.grantVersion : null,
     };
+  }
+
+  invalidateCleanupResume(runId, participantId, generation) {
+    const key = this.liveSessionKey(runId, participantId);
+    if (!key || !nonEmptyString(generation)) return false;
+    if (this.cleanupResumeGenerations.get(key) !== generation) return false;
+    this.cleanupResumeGenerations.delete(key);
+    return true;
+  }
+
+  #cleanupResumeIsCurrent(runId, participantId, generation) {
+    if (!nonEmptyString(generation)) return true;
+    const key = this.liveSessionKey(runId, participantId);
+    return Boolean(key) && this.cleanupResumeGenerations.get(key) === generation;
+  }
+
+  cleanupSessionIdentityMismatch(cleanupRef, session) {
+    for (const field of ['handle', 'officialRef', 'officialSessionId', 'relaySessionId']) {
+      const expected = nonEmptyString(cleanupRef?.[field]) ? cleanupRef[field] : null;
+      if (!expected) continue;
+      const actual = nonEmptyString(session?.[field]) ? session[field] : null;
+      if (actual !== expected) {
+        return { field, expected, actual };
+      }
+    }
+    return null;
   }
 
   async resumeSessionForCleanup(adapter, cleanupRef, context = {}) {
@@ -735,32 +826,87 @@ export class CollabRuntime {
       );
     }
     const session = {
+      runId: cleanupRef.runId || context.runId || null,
+      nodeId: cleanupRef.nodeId || context.nodeId || null,
+      turnId: cleanupRef.turnId || context.turnId || null,
       adapterId: cleanupRef.adapterId || adapter.adapterId || null,
       participantId: cleanupRef.participantId || context.participantId || null,
       handle,
       officialRef,
       officialSessionId,
       relaySessionId,
-      role: context.role || null,
-      cwd: context.cwd || null,
-      model: context.model || null,
-      effort: context.effort || null,
-      writeScope: Array.isArray(context.writeScope) ? [...context.writeScope] : [],
-      userId: context.userId || null,
-      grantVersion: context.grantVersion ?? null,
+      role: context.role || cleanupRef.role || null,
+      cwd: context.cwd || cleanupRef.cwd || null,
+      model: context.model || cleanupRef.model || null,
+      effort: context.effort || cleanupRef.effort || null,
+      permissionProfile:
+        cleanupRef.permissionProfile
+        || context.permissionProfile
+        || null,
+      capabilityBinding: cleanupResumeRecord(
+        cleanupRef.capabilityBinding || context.capabilityBinding,
+        CLEANUP_CAPABILITY_FIELDS,
+      ),
+      configurationSource: cleanupResumeRecord(
+        cleanupRef.configurationSource || context.configurationSource,
+        CLEANUP_CONFIGURATION_FIELDS,
+      ),
+      executionFenceBinding: cleanupResumeRecord(
+        cleanupRef.executionFenceBinding || context.executionFenceBinding,
+        CLEANUP_EXECUTION_FENCE_BINDING_FIELDS,
+      ) || (context.executionFence ? {
+        digest: collabConstraintsDigest(context.executionFence),
+        writeScopeDigest: collabConstraintsDigest(
+          context.executionFence.writeScope || [],
+        ),
+        backend: context.executionFence.backend || null,
+        workspaceRoot: context.executionFence.workspaceRoot || null,
+        userId: context.executionFence.userId ?? context.userId ?? null,
+        grantVersion:
+          context.executionFence.grantVersion
+          ?? context.grantVersion
+          ?? null,
+      } : null),
+      writeScope: Array.isArray(context.writeScope)
+        ? [...context.writeScope]
+        : [...(cleanupRef.writeScope || [])],
+      userId: context.userId ?? cleanupRef.userId ?? null,
+      grantVersion: context.grantVersion ?? cleanupRef.grantVersion ?? null,
+      executionFence: context.executionFence || null,
       closed: false,
     };
+    const resumeGeneration = nonEmptyString(context.resumeGeneration)
+      ? context.resumeGeneration
+      : null;
+    if (resumeGeneration) {
+      this.cleanupResumeGenerations.set(
+        this.liveSessionKey(context.runId, context.participantId),
+        resumeGeneration,
+      );
+    }
     try {
       const resumed = await adapter.resumeSession(session, {
+        runId: context.runId,
+        nodeId: context.nodeId,
+        turnId: context.turnId,
         participantId: context.participantId,
         role: context.role,
         cwd: context.cwd,
         model: context.model ?? undefined,
         effort: context.effort ?? undefined,
+        capabilityBinding: session.capabilityBinding,
+        permissionProfile: session.permissionProfile,
+        executionFenceBinding: session.executionFenceBinding,
         writeScope: context.writeScope,
         userId: context.userId,
         grantVersion: context.grantVersion,
+        executionFence: context.executionFence,
       });
+      const resumeCurrent = this.#cleanupResumeIsCurrent(
+        context.runId,
+        context.participantId,
+        resumeGeneration,
+      );
       const liveSession = receiptLike(resumed)
         ? (
             resumed.ok === true
@@ -771,11 +917,19 @@ export class CollabRuntime {
           )
         : resumed;
       if (!liveSession || typeof liveSession !== 'object') {
+        if (resumeGeneration && resumeCurrent) {
+          this.invalidateCleanupResume(
+            context.runId,
+            context.participantId,
+            resumeGeneration,
+          );
+        }
         return sessionRecoveryRequired(
           'the persisted cleanup session could not be rehydrated',
           {
             adapterId: adapter.adapterId || cleanupRef.adapterId || null,
             receipt: sanitize(resumed),
+            ...(!resumeCurrent ? { resumeGeneration, late: true } : {}),
           },
         );
       }
@@ -784,9 +938,24 @@ export class CollabRuntime {
         && session.adapterId
         && liveSession.adapterId !== session.adapterId
       ) {
+        if (resumeGeneration && resumeCurrent) {
+          this.invalidateCleanupResume(
+            context.runId,
+            context.participantId,
+            resumeGeneration,
+          );
+        }
         return sessionRecoveryRequired(
           'the rehydrated cleanup session belongs to another adapter',
-          { expectedAdapterId: session.adapterId, actualAdapterId: liveSession.adapterId },
+          {
+            expectedAdapterId: session.adapterId,
+            actualAdapterId: liveSession.adapterId,
+            ...(!resumeCurrent ? {
+              resumeGeneration,
+              late: true,
+              closeStatus: 'skipped_identity_mismatch',
+            } : {}),
+          },
         );
       }
       if (
@@ -794,17 +963,95 @@ export class CollabRuntime {
         && session.participantId
         && liveSession.participantId !== session.participantId
       ) {
+        if (resumeGeneration && resumeCurrent) {
+          this.invalidateCleanupResume(
+            context.runId,
+            context.participantId,
+            resumeGeneration,
+          );
+        }
         return sessionRecoveryRequired(
           'the rehydrated cleanup session belongs to another participant',
           {
             expectedParticipantId: session.participantId,
             actualParticipantId: liveSession.participantId,
+            ...(!resumeCurrent ? {
+              resumeGeneration,
+              late: true,
+              closeStatus: 'skipped_identity_mismatch',
+            } : {}),
           },
         );
       }
       if (liveSession.closed === true) {
+        if (resumeGeneration && resumeCurrent) {
+          this.invalidateCleanupResume(
+            context.runId,
+            context.participantId,
+            resumeGeneration,
+          );
+        }
         return sessionRecoveryRequired(
           'the persisted cleanup session is already closed before provider rehydration',
+          !resumeCurrent
+            ? { resumeGeneration, late: true, closeStatus: 'already_closed' }
+            : null,
+        );
+      }
+      const identityMismatch = this.cleanupSessionIdentityMismatch(cleanupRef, liveSession);
+      if (identityMismatch) {
+        if (resumeGeneration && resumeCurrent) {
+          this.invalidateCleanupResume(
+            context.runId,
+            context.participantId,
+            resumeGeneration,
+          );
+        }
+        return sessionRecoveryRequired(
+          `the rehydrated cleanup session does not match persisted ${identityMismatch.field}`,
+          {
+            mismatchedField: identityMismatch.field,
+            expected: identityMismatch.expected,
+            actual: identityMismatch.actual,
+            ...(!resumeCurrent ? {
+              resumeGeneration,
+              late: true,
+              closeStatus: 'skipped_identity_mismatch',
+            } : {}),
+          },
+        );
+      }
+      if (!resumeCurrent) {
+        const close = await this.closeSession(adapter, liveSession, {
+          runId: context.runId,
+          participantId: context.participantId,
+          timeoutMs: context.cleanupTimeoutMs,
+        });
+        return {
+          ...sessionRecoveryRequired(
+            'the cleanup resume completed after its attempt was fenced',
+            {
+              resumeGeneration,
+              late: true,
+              closeStatus: close?.ok === true
+                ? (close.status || 'closed')
+                : (close?.code || 'failed'),
+            },
+          ),
+          lateResume: {
+            session: sanitize(liveSession),
+            attemptId: context.attemptId || null,
+            fence: context.fence || null,
+            resumeGeneration,
+            close: sanitize(close),
+          },
+        };
+      }
+      if (resumeGeneration) {
+        this.invalidateCleanupResume(
+          context.runId,
+          context.participantId,
+          resumeGeneration,
         );
       }
       this.rememberLiveSession(
@@ -818,11 +1065,24 @@ export class CollabRuntime {
         mode: 'cleanup-rehydrate',
       });
     } catch (error) {
+      const resumeCurrent = this.#cleanupResumeIsCurrent(
+        context.runId,
+        context.participantId,
+        resumeGeneration,
+      );
+      if (resumeGeneration && resumeCurrent) {
+        this.invalidateCleanupResume(
+          context.runId,
+          context.participantId,
+          resumeGeneration,
+        );
+      }
       return sessionRecoveryRequired(
         error?.message || 'the persisted cleanup session could not be rehydrated',
         {
           adapterId: adapter.adapterId || cleanupRef.adapterId || null,
           code: error?.code || null,
+          ...(!resumeCurrent ? { resumeGeneration, late: true } : {}),
         },
       );
     }

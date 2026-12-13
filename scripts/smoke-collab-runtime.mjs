@@ -6184,22 +6184,93 @@ test('session_cleanup_ref_keeps_resumable_identity_without_process_identity_fall
   const resumable = {
     adapterId: 'codex',
     participantId: 'a',
+    runId: 'run-cleanup-ref',
+    nodeId: 'n1',
+    turnId: 'turn-n1-r1-a1',
     handle: 'provider-handle-a',
     officialRef: 'thread-official-a',
     officialSessionId: 'official-session-a',
     relaySessionId: 'relay-session-a',
+    role: 'worker',
+    cwd: '/tmp/relay-cleanup-ref',
+    model: 'fixture-model',
+    effort: 'low',
+    permissionProfile: 'relay-read-only',
+    capabilityBinding: {
+      adapterId: 'codex',
+      version: 'fixture-1',
+      evidenceRef: 'fixture://capability',
+      configurationEvidenceRef: 'fixture://configuration',
+      transport: 'app-server',
+      model: 'fixture-model',
+      effort: 'low',
+      configurationDigest: 'fixture-digest',
+      privateProviderState: 'nested-private-must-not-persist',
+    },
+    configurationSource: {
+      model: 'fixture-model',
+      effort: 'low',
+      evidenceRef: 'fixture://configuration',
+      privateProviderState: 'nested-private-must-not-persist',
+    },
+    executionFenceBinding: {
+      digest: 'fixture-fence-digest',
+      writeScopeDigest: 'fixture-write-scope-digest',
+      backend: 'fixture-sandbox',
+      workspaceRoot: '/tmp/relay-cleanup-ref',
+      userId: 'user-1',
+      grantVersion: 1,
+      privateProviderState: 'nested-private-must-not-persist',
+    },
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
     privateProviderState: 'must-not-be-persisted',
     transportGeneration: 7,
   };
   const ref = runtime.sessionCleanupRef('run-cleanup-ref', 'a', resumable);
   assert.deepEqual(ref, {
     liveKey: 'run-cleanup-ref\0a',
+    runId: 'run-cleanup-ref',
+    nodeId: 'n1',
+    turnId: 'turn-n1-r1-a1',
     handle: 'provider-handle-a',
     adapterId: 'codex',
     participantId: 'a',
     officialRef: 'thread-official-a',
     officialSessionId: 'official-session-a',
     relaySessionId: 'relay-session-a',
+    role: 'worker',
+    cwd: '/tmp/relay-cleanup-ref',
+    model: 'fixture-model',
+    effort: 'low',
+    permissionProfile: 'relay-read-only',
+    capabilityBinding: {
+      adapterId: 'codex',
+      version: 'fixture-1',
+      evidenceRef: 'fixture://capability',
+      configurationEvidenceRef: 'fixture://configuration',
+      transport: 'app-server',
+      model: 'fixture-model',
+      effort: 'low',
+      configurationDigest: 'fixture-digest',
+    },
+    configurationSource: {
+      model: 'fixture-model',
+      effort: 'low',
+      evidenceRef: 'fixture://configuration',
+    },
+    executionFenceBinding: {
+      digest: 'fixture-fence-digest',
+      writeScopeDigest: 'fixture-write-scope-digest',
+      backend: 'fixture-sandbox',
+      workspaceRoot: '/tmp/relay-cleanup-ref',
+      userId: 'user-1',
+      grantVersion: 1,
+    },
+    writeScope: ['src/**'],
+    userId: 'user-1',
+    grantVersion: 1,
   });
   assert.equal(Object.hasOwn(ref, 'privateProviderState'), false);
   assert.equal(Object.hasOwn(ref, 'transportGeneration'), false);
@@ -6212,4 +6283,13 @@ test('session_cleanup_ref_keeps_resumable_identity_without_process_identity_fall
   const missing = runtime.sessionCleanupRef('run-cleanup-ref', 'b', processOnly);
   assert.equal(missing.handle, null);
   assert.notEqual(missing.handle, processIdentity);
+
+  const officialOnly = {
+    adapterId: 'codex',
+    participantId: 'c',
+    officialRef: 'thread-official-only',
+  };
+  const officialRef = runtime.sessionCleanupRef('run-cleanup-ref', 'c', officialOnly);
+  assert.equal(officialRef.handle, null);
+  assert.equal(officialRef.officialRef, 'thread-official-only');
 });

@@ -5118,6 +5118,11 @@ export class CollabScheduler {
           runId,
           prepared.participant.participantId,
           session,
+          {
+            runId,
+            nodeId: prepared.node.nodeId,
+            turnId: prepared.turn.turnId,
+          },
         ),
         workspace: this.runtime.workspaceRecord(workspaceReceipt?.workspace || null),
         cleanup: {
@@ -5256,6 +5261,58 @@ export class CollabScheduler {
     });
   }
 
+  async #recordLateCleanupResume(runId, record, {
+    resumeGeneration,
+    settlement,
+  }) {
+    const late = settlement?.lateResume || null;
+    const lateEvidence = settlement?.evidence?.late === true
+      ? settlement.evidence
+      : null;
+    if (!late && !lateEvidence) return null;
+    const close = late?.close || null;
+    const closeStatus = close?.ok === true
+      ? (close.status || 'closed')
+      : (
+          lateEvidence?.closeStatus
+          || close?.code
+          || 'late_resume_settlement_failed'
+        );
+    const diagnostic = {
+      type: 'late_resume_settled',
+      cleanupId: record.cleanupId,
+      attemptId: record.claim?.attemptId || null,
+      fence: record.claim?.fence || null,
+      resumeGeneration,
+      closeStatus,
+      message: settlement?.message || null,
+      code: settlement?.code || lateEvidence?.code || null,
+      settledAt: new Date(this.now()).toISOString(),
+    };
+    return this.store.transact(runId, {}, (state) => {
+      const scheduler = ensureSchedulerState(state.run);
+      const current = (scheduler.abandonedDispatches || []).find(
+        (item) => item.cleanupId === record.cleanupId,
+      );
+      if (!current) return { state, events: [] };
+      current.lateResumeDiagnostics = Array.isArray(current.lateResumeDiagnostics)
+        ? current.lateResumeDiagnostics
+        : [];
+      current.lateResumeDiagnostics.push(clone(diagnostic));
+      return {
+        state,
+        events: [{
+          type: 'dispatch_cleanup_late_resume_settled',
+          cleanupId: record.cleanupId,
+          attemptId: diagnostic.attemptId,
+          fence: diagnostic.fence,
+          resumeGeneration,
+          closeStatus,
+        }],
+      };
+    });
+  }
+
   async #boundedCleanup(promise, code, message) {
     let timer;
     try {
@@ -5294,6 +5351,8 @@ export class CollabScheduler {
           evidence: { causeCode: 'session_adapter_unavailable' },
         };
       } else {
+        let resumeTask = null;
+        let resumeGeneration = null;
         try {
           const liveSession = this.runtime.liveSession(runId, record.participantId);
           if (!liveSession) {
@@ -5301,13 +5360,41 @@ export class CollabScheduler {
             const scheduler = ensureSchedulerState(currentRun);
             const participant = participantOf(currentRun, record.participantId);
             const node = nodeOf(currentRun, record.nodeId);
+            const turn = (currentRun.turns || []).find(
+              (item) => item.turnId === record.turnId,
+            ) || null;
+            const workspaceHandle = scheduler.workspaceHandles?.[record.nodeId] || null;
+            const durableSession = scheduler.sessionHandles?.[
+              turn?.sessionHandleKey || turn?.sessionKey
+            ] || null;
             const workspace = record.workspace
               || node?.workspace
-              || scheduler.workspaceHandles?.[record.nodeId]?.workspace
+              || workspaceHandle?.workspace
+              || turn?.workspace
+              || null;
+            const executionFence = workspaceHandle?.executionFence
+              || record.workspace?.executionFence
+              || turn?.executionFence
+              || null;
+            const capabilityBinding = record.session?.capabilityBinding
+              || durableSession?.capabilityBinding
+              || null;
+            const permissionProfile = record.session?.permissionProfile
+              || durableSession?.permissionProfile
+              || null;
+            const configurationSource = record.session?.configurationSource
+              || durableSession?.configurationSource
+              || null;
+            const executionFenceBinding = record.session?.executionFenceBinding
+              || durableSession?.executionFenceBinding
               || null;
             const context = {
               controlRoot: currentRun.controlRoot,
               runId,
+              nodeId: record.nodeId,
+              turnId: record.turnId,
+              attemptId: record.claim?.attemptId || null,
+              fence: record.claim?.fence || null,
               participantId: record.participantId,
               participant: clone(participant || {
                 participantId: record.participantId,
@@ -5319,22 +5406,48 @@ export class CollabScheduler {
                 participantId: record.participantId,
                 role: null,
               }),
-              role: node?.role || participant?.role || null,
+              role: node?.role
+                || participant?.role
+                || record.session?.role
+                || durableSession?.role
+                || null,
               cwd: workspace?.path || null,
-              model: node?.model || participant?.model || null,
-              effort: node?.effort || participant?.effort || null,
+              model: node?.model
+                || participant?.model
+                || record.session?.model
+                || durableSession?.model
+                || null,
+              effort: node?.effort
+                || participant?.effort
+                || record.session?.effort
+                || durableSession?.effort
+                || null,
+              permissionProfile,
+              capabilityBinding: clone(capabilityBinding),
+              configurationSource: clone(configurationSource),
               writeScope: Array.isArray(node?.writeScope)
                 ? [...node.writeScope]
                 : (Array.isArray(participant?.writeScope) ? [...participant.writeScope] : []),
               userId: currentRun.userId || null,
               grantVersion: node?.grantVersion || currentRun.grantVersion || 1,
+              executionFence,
+              executionFenceBinding: clone(executionFenceBinding),
+              cleanupTimeoutMs: this.cleanupTimeoutMs,
             };
+            resumeGeneration = [
+              record.claim?.attemptId || 'legacy',
+              record.claim?.fence || 'legacy',
+            ].join(':');
+            resumeTask = this.runtime.resumeSessionForCleanup(
+              adapter,
+              record.session,
+              {
+                ...context,
+                resumeGeneration,
+              },
+            );
             const resumed = await this.#boundedCleanup(
-              this.runtime.resumeSessionForCleanup(
-                adapter,
-                record.session,
-                context,
-              ),
+              resumeTask,
               'session_recovery_timeout',
               `session recovery for ${record.participantId} timed out`,
             );
@@ -5359,17 +5472,64 @@ export class CollabScheduler {
               );
             }
           } else {
-            cleanup.session = await this.runtime.closeSession(
-              adapter,
+            const identityMismatch = this.runtime.cleanupSessionIdentityMismatch(
+              record.session,
               liveSession,
-              {
-                runId,
-                participantId: record.participantId,
-                timeoutMs: this.cleanupTimeoutMs,
-              },
             );
+            cleanup.session = identityMismatch
+              ? {
+                  ok: false,
+                  code: 'session_recovery_required',
+                  message:
+                    `the live cleanup session does not match persisted ${identityMismatch.field}`,
+                  retryable: false,
+                  recoveryRequired: true,
+                  evidence: {
+                    mismatchedField: identityMismatch.field,
+                    expected: identityMismatch.expected,
+                    actual: identityMismatch.actual,
+                  },
+                }
+              : await this.runtime.closeSession(
+                  adapter,
+                  liveSession,
+                  {
+                    runId,
+                    participantId: record.participantId,
+                    timeoutMs: this.cleanupTimeoutMs,
+                  },
+                );
           }
         } catch (error) {
+          if (
+            error?.code === 'session_recovery_timeout'
+            && resumeTask
+            && resumeGeneration
+          ) {
+            this.runtime.invalidateCleanupResume(
+              runId,
+              record.participantId,
+              resumeGeneration,
+            );
+            resumeTask.then(
+              (settlement) => this.#recordLateCleanupResume(runId, record, {
+                resumeGeneration,
+                settlement,
+              }),
+              (lateError) => this.#recordLateCleanupResume(runId, record, {
+                resumeGeneration,
+                settlement: {
+                  status: 'recovery_required',
+                  code: lateError?.code || 'late_resume_failed',
+                  message: lateError?.message || String(lateError),
+                  evidence: {
+                    late: true,
+                    closeStatus: 'unavailable',
+                  },
+                },
+              }),
+            ).catch(() => {});
+          }
           cleanup.session = {
             ok: false,
             code: error?.code === 'session_recovery_timeout'
