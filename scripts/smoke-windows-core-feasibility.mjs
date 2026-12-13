@@ -23,6 +23,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { release as osRelease, tmpdir } from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -38,6 +39,7 @@ const NATIVE_TARGET = WINDOWS && process.arch === 'x64';
 const REQUIRE_NATIVE = process.env.RELAY_WINDOWS_FEASIBILITY_REQUIRE_NATIVE === '1';
 const NATIVE_REQUIREMENT = `native Windows x64 required; current platform=${process.platform}/${process.arch}`;
 const PREFIX_CASE = 'windows_core_feasibility_platform_independent_prefix';
+const CLEAN_CHECKOUT_CASE = 'native_core_from_clean_checkout';
 const WINDOWS_CASE = 'windows_native_core_claim_exit_cleanup_rescue';
 const REPORT_TAG = 'WINDOWS_CORE_FEASIBILITY';
 
@@ -496,6 +498,184 @@ test(PREFIX_CASE, { timeout: 120_000 }, async (t) => {
   }
 });
 
+test(CLEAN_CHECKOUT_CASE, { timeout: 240_000 }, async (t) => {
+  const report = baseReport(CLEAN_CHECKOUT_CASE);
+  let root;
+  let mcp;
+  let failure;
+  try {
+    setStage(report, 'child-environment', 'fixture');
+    root = tempRoot('native clean checkout');
+    const env = fixtureEnvironment(root);
+    assertChildEnvironment(root, env);
+    setStage(report, 'runtime-prerequisites', 'core');
+    assertRuntime(report, env);
+
+    setStage(report, 'mcp-stdio', 'core');
+    mcp = openMcp(root, env, report.mcpActions, t.signal);
+    report.outcomes.server = await initializeMcp(mcp);
+    report.outcomes.tools = await toolDiscovery(mcp);
+
+    const project = path.join(root, 'clean checkout 中文 with spaces');
+    mkdirSync(project);
+    writeFileSync(path.join(project, 'README.md'), '# Clean checkout\r\n');
+    mkdirSync(path.join(project, 'tests'));
+    mkdirSync(path.join(project, 'src'));
+    mkdirSync(path.join(project, 'docs', 'archive'), { recursive: true });
+    writeFileSync(path.join(project, 'docs', 'archive', '.gitkeep'), '');
+    writeFileSync(path.join(project, 'src', 'clean-checkout.js'), 'export const value = 1;\n');
+    writeFileSync(
+      path.join(project, 'tests', 'clean-checkout.test.mjs'),
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\n"
+        + "test('clean checkout acceptance', () => assert.equal(1 + 1, 2));\n",
+    );
+    git(env, project, 'init', '-q');
+    git(env, project, 'config', 'user.name', 'Relay Clean Checkout');
+    git(env, project, 'config', 'user.email', 'relay@example.invalid');
+    git(env, project, 'add', '.');
+    git(env, project, 'commit', '-qm', 'clean checkout baseline');
+    const cli = (tool, args) => execFileSync(process.execPath, [
+      path.join(RELAY, 'src', 'cli.mjs'),
+      tool,
+      '--json',
+      JSON.stringify(args),
+    ], {
+      cwd: project,
+      env,
+      encoding: 'utf8',
+      timeout: 120_000,
+      killSignal: 'SIGKILL',
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    setStage(report, 'cli-onboard', 'core');
+    const onboarded = cli('relay_onboard', { root: project });
+    assert.match(onboarded, /relay:onboard/);
+    assert.equal(existsSync(path.join(project, 'AGENTS.md')), true);
+
+    setStage(report, 'cli-and-mcp-sync', 'core');
+    const syncedCli = cli('relay_sync', { root: project });
+    const syncedMcp = await mcp.toolOk('relay_sync', { root: project }, 120_000);
+    assert.match(`${syncedCli}\n${syncedMcp}`, /AGENTS\.md/);
+    assert.match(read(path.join(project, 'AGENTS.md')), /relay:generated v1/);
+    const tasksPath = path.join(project, 'TASKS.md');
+    writeFileSync(
+      tasksPath,
+      `${read(tasksPath).trimEnd()}\n\n- [ ] T012 clean checkout regression  \n  验收: test:tests/clean-checkout.test.mjs\n`,
+    );
+
+    setStage(report, 'claim-reuse', 'core');
+    const firstClaim = await mcp.toolOk('relay_claim', {
+      root: project,
+      task: 'T012',
+      model: 'native-clean-checkout-model',
+      worktree: false,
+    }, 180_000);
+    const secondClaim = await mcp.toolOk('relay_claim', {
+      root: project,
+      task: 'T012',
+      model: 'native-clean-checkout-model',
+      worktree: false,
+    }, 180_000);
+    assertReceiptRoot(firstClaim, 'controlRoot', project);
+    assertReceiptRoot(secondClaim, 'executionRoot', project);
+    assert.match(secondClaim, /复用|已持有/);
+
+    setStage(report, 'fast-verify', 'core');
+    const verified = await mcp.toolOk('relay_verify', {
+      root: project,
+      full: false,
+    }, 180_000);
+    assert.match(verified, /\|\s*R1\s*\|\s*PASS\s*\|/);
+
+    setStage(report, 'single-root-delivery', 'core');
+    writeFileSync(path.join(project, 'src', 'clean-checkout.js'), 'export const value = 2;\n');
+    const singleExit = await mcp.toolOk('relay_session_end', {
+      root: project,
+      model: 'native-clean-checkout-model',
+      summary: 'Complete the clean-checkout single-root delivery.',
+      done_task: 'T012',
+    }, 300_000);
+    assert.match(singleExit, /T012/);
+    const singleVerify = await mcp.toolOk('relay_verify', {
+      root: project,
+      full: true,
+    }, 300_000);
+    assert.match(singleVerify, /\|\s*R10\s*\|\s*PASS\s*\|/);
+
+    setStage(report, 'double-root-delivery', 'core');
+    writeFileSync(
+      tasksPath,
+      `${read(tasksPath).trimEnd()}\n\n- [ ] T013 clean checkout managed delivery  \n  验收: test:tests/clean-checkout.test.mjs\n`,
+    );
+    const managedClaim = await mcp.toolOk('relay_claim', {
+      root: project,
+      task: 'T013',
+      model: 'native-clean-checkout-managed-model',
+      worktree: true,
+    }, 180_000);
+    const registry = readJson(path.join(project, '.relay', 'worktrees.json'));
+    const managed = registry.worktrees.find((record) => record.task === 'T013');
+    assert.ok(managed, managedClaim);
+    const executionRoot = path.resolve(project, managed.path);
+    assertReceiptRoot(managedClaim, 'executionRoot', executionRoot);
+    writeFileSync(path.join(executionRoot, 'src', 'clean-checkout.js'), 'export const value = 3;\n');
+    const managedExit = await mcp.toolOk('relay_session_end', {
+      root: executionRoot,
+      model: 'native-clean-checkout-managed-model',
+      summary: 'Complete the clean-checkout managed delivery.',
+      done_task: 'T013',
+    }, 300_000);
+    assert.match(managedExit, /T013/);
+    const managedVerify = await mcp.toolOk('relay_verify', {
+      root: executionRoot,
+      full: true,
+    }, 300_000);
+    assert.match(managedVerify, /\|\s*R10\s*\|\s*PASS\s*\|/);
+    const cleanup = await mcp.toolOk('relay_worktree_cleanup', {
+      root: project,
+      ttl_hours: 0,
+      confirm: true,
+    }, 120_000);
+    assert.match(cleanup, /T013/);
+    assert.equal(existsSync(executionRoot), false);
+
+    setStage(report, 'plugin-load', 'core');
+    const validation = execFileSync(process.execPath, [
+      path.join(RELAY, 'scripts', 'validate-plugin.mjs'),
+    ], {
+      cwd: RELAY,
+      env,
+      encoding: 'utf8',
+      timeout: 120_000,
+      killSignal: 'SIGKILL',
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    assert.match(validation, /valid|PASS|通过/i);
+    report.outcomes.cleanCheckout = {
+      ordinaryFixtureEnvironment: true,
+      mcpStdio: true,
+      cliOnboard: true,
+      cliAndMcpSync: true,
+      claimReuse: true,
+      singleRootDelivery: true,
+      doubleRootDelivery: true,
+      r10: true,
+      cleanup: true,
+      pluginValidation: true,
+    };
+  } catch (error) {
+    failure = error;
+    recordFailure(report, error);
+  } finally {
+    await finishFixture(t, report, { root, mcp }, failure, 'clean-checkout-prefix-passed');
+  }
+});
+
 test(WINDOWS_CASE, {
   skip: NATIVE_TARGET || REQUIRE_NATIVE ? false : NATIVE_REQUIREMENT,
   timeout: 360_000,
@@ -515,6 +695,96 @@ test(WINDOWS_CASE, {
     assertChildEnvironment(root, env);
     setStage(report, 'runtime-prerequisites', 'core');
     assertRuntime(report, env);
+    setStage(report, 'windows-private-ipc', 'os');
+    const pipeAddress = `\\\\.\\pipe\\relay-feasibility-${process.pid}-${Date.now()}`;
+    const pipeServer = net.createServer((socket) => socket.end('local-pipe\r\n'));
+    await new Promise((resolve, reject) => {
+      pipeServer.once('error', reject);
+      pipeServer.listen(pipeAddress, () => {
+        pipeServer.off('error', reject);
+        resolve();
+      });
+    });
+    const pipeResponse = await new Promise((resolve, reject) => {
+      const socket = net.createConnection(pipeAddress);
+      let response = '';
+      socket.setEncoding('utf8');
+      socket.on('connect', () => socket.write('ping\r\n'));
+      socket.on('data', (chunk) => { response += chunk; });
+      socket.on('error', reject);
+      socket.on('close', () => resolve(response));
+    });
+    await new Promise((resolve) => pipeServer.close(() => resolve()));
+    assert.equal(pipeResponse.trim(), 'local-pipe');
+
+    const sidOutput = execFileSync(
+      path.join(realpathSync.native(systemRoot), 'System32', 'whoami.exe'),
+      ['/user', '/fo', 'csv', '/nh'],
+      {
+        env,
+        encoding: 'utf8',
+        timeout: 15_000,
+        killSignal: 'SIGKILL',
+        windowsHide: true,
+        shell: false,
+      },
+    );
+    const sidMatch = /"(S-\d(?:-\d+){2,})"/.exec(sidOutput);
+    assert.ok(sidMatch, `whoami did not return a SID: ${clip(sidOutput)}`);
+    const principalSid = sidMatch[1];
+    const aclDirectory = path.join(root, 'private acl 中文');
+    mkdirSync(aclDirectory);
+    const icacls = path.join(realpathSync.native(systemRoot), 'System32', 'icacls.exe');
+    execFileSync(icacls, [
+      aclDirectory,
+      '/inheritance:r',
+      '/grant:r',
+      `${principalSid}:(OI)(CI)F`,
+    ], {
+      env,
+      encoding: 'utf8',
+      timeout: 15_000,
+      killSignal: 'SIGKILL',
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const powershell = path.join(
+      realpathSync.native(systemRoot),
+      'System32',
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe',
+    );
+    const aclOutput = execFileSync(powershell, [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      '$a = Get-Acl -LiteralPath $env:RELAY_ACL_PATH; '
+        + '[Console]::WriteLine((@($a.Access) | ForEach-Object { '
+        + '$_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value '
+        + '+ ":" + $_.FileSystemRights }) -join "|")',
+    ], {
+      env: {
+        ...env,
+        RELAY_ACL_PATH: aclDirectory,
+      },
+      encoding: 'utf8',
+      timeout: 15_000,
+      killSignal: 'SIGKILL',
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    assert.match(aclOutput, new RegExp(principalSid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    report.windowsProbes.privateIpc = {
+      localNamedPipe: true,
+      principalSid,
+      inheritanceRemoved: true,
+      principalAclObserved: true,
+      pipeAclEvidence: 'libuv-default-not-claimed',
+    };
     setStage(report, 'mcp-handshake', 'core');
     mcp = openMcp(root, env, report.mcpActions, t.signal);
     report.outcomes.server = await initializeMcp(mcp);

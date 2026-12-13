@@ -1,10 +1,10 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { chmod, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { collabConstraintsDigest } from '../contract.mjs';
+import { preparePrivateEndpoint } from '../platform.mjs';
 
 export const RELAY_PERMISSION_MCP_PROTOCOL_VERSION = '2025-06-18';
 export const RELAY_PERMISSION_MCP_SERVER_VERSION = '1.0.0';
@@ -336,6 +336,9 @@ export const createPermissionBroker = async ({
   token,
   onPermission,
   connectionTimeoutMs = 600_000,
+  endpointRoot = null,
+  endpointTtlMs = null,
+  runtimeBaseDir = null,
 } = {}) => {
   if (
     !identity
@@ -345,10 +348,6 @@ export const createPermissionBroker = async ({
   ) {
     throw new TypeError('permission broker requires identity, token, and onPermission');
   }
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-claude-'));
-  await chmod(directory, 0o700);
-  const socketPath = path.join(directory, 's.sock');
-  const statePath = path.join(directory, 'state.json');
   const normalizedIdentity = {
     serverName: String(identity.serverName),
     toolName: String(identity.toolName),
@@ -358,6 +357,23 @@ export const createPermissionBroker = async ({
     turnId: String(identity.turnId),
     allowedTools: [...(identity.allowedTools || [])],
   };
+  const boundedConnectionTimeoutMs = Number.isFinite(connectionTimeoutMs)
+    ? Math.max(25, Math.min(connectionTimeoutMs, 3_600_000))
+    : 600_000;
+  const boundedEndpointTtlMs = Number.isFinite(endpointTtlMs)
+    ? Math.max(25, Math.min(endpointTtlMs, 3_600_000))
+    : Math.min(3_600_000, boundedConnectionTimeoutMs + 60_000);
+  const endpoint = await preparePrivateEndpoint({
+    namespace: 'relay-claude-permission',
+    rootSource: endpointRoot || JSON.stringify(normalizedIdentity),
+    generation: randomUUID(),
+    runtimeBaseDir,
+    perGeneration: true,
+    expiresAt: new Date(Date.now() + boundedEndpointTtlMs),
+  });
+  const directory = endpoint.runtimeDir;
+  const socketPath = endpoint.socketPath;
+  const statePath = path.join(directory, 'state.json');
   await writeFile(
     statePath,
     `${JSON.stringify({
@@ -365,6 +381,7 @@ export const createPermissionBroker = async ({
       socketPath,
       tokenDigest: tokenDigest(token).toString('hex'),
       identity: normalizedIdentity,
+      endpointIdentity: endpoint.endpointIdentity,
       pid: process.pid,
       createdAt: new Date().toISOString(),
     })}\n`,
@@ -373,20 +390,20 @@ export const createPermissionBroker = async ({
   await chmod(statePath, 0o600);
   const sockets = new Set();
   let closing = null;
-  const boundedConnectionTimeoutMs = Number.isFinite(connectionTimeoutMs)
-    ? Math.max(25, Math.min(connectionTimeoutMs, 3_600_000))
-    : 600_000;
   const server = net.createServer((socket) => {
     sockets.add(socket);
     socket.setTimeout(boundedConnectionTimeoutMs, () => socket.destroy());
     socket.on('close', () => sockets.delete(socket));
     let handled = false;
-    const respondError = () => {
+    const respondError = (
+      code = 'denied',
+      message = 'Relay permission broker denied the request',
+    ) => {
       if (!socket.destroyed) {
         socket.end(`${JSON.stringify({
           error: {
-            code: 'denied',
-            message: 'Relay permission broker denied the request',
+            code,
+            message,
           },
         })}\n`);
       }
@@ -401,6 +418,13 @@ export const createPermissionBroker = async ({
       async (payload) => {
         if (handled) return;
         handled = true;
+        if (
+          Date.now() >= Date.parse(endpoint.endpointIdentity.expiresAt)
+          || !endpoint.endpointIdentity.localOnly
+        ) {
+          respondError('endpoint_expired', 'Relay permission broker endpoint has expired');
+          return;
+        }
         if (
           !tokensMatch(token, payload?.token)
           || !expectedIdentityMatches(payload, normalizedIdentity)
@@ -432,7 +456,7 @@ export const createPermissionBroker = async ({
         resolve();
       });
     });
-    await chmod(socketPath, 0o600);
+    if (process.platform !== 'win32') await chmod(socketPath, 0o600);
   } catch (error) {
     for (const socket of sockets) socket.destroy();
     if (server.listening) {
@@ -445,6 +469,7 @@ export const createPermissionBroker = async ({
     socketPath,
     statePath,
     directory,
+    endpointIdentity: endpoint.endpointIdentity,
     identity: normalizedIdentity,
     close() {
       if (closing) return closing;

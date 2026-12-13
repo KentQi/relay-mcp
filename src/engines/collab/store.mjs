@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import {
   chmod,
@@ -25,6 +24,11 @@ import {
   nowIso,
 } from '../../util.mjs';
 import { createCollabTurnCaptureAuthority } from './worktrees.mjs';
+import {
+  PROCESS_START_TOKEN_VERSION,
+  processStartTokenFor,
+  readProcessStartToken,
+} from './platform.mjs';
 
 export const COLLAB_REL = '.relay/collab';
 export const COLLAB_BINDING_REL = path.join(COLLAB_REL, 'bindings.json');
@@ -46,8 +50,6 @@ const COORDINATOR_CONTROL_RUN_ID = 'coordinator-control';
 const RUN_LOCK_STALE_MS = 120_000;
 const RUN_RECLAIMER_VERSION = 2;
 const RUN_LOCK_VERSION = 2;
-const PROCESS_START_TOKEN_PREFIX = 'relay-process-start-v1:';
-const PROCESS_START_TOKEN_VERSION = 1;
 const SAFE_OPEN_FLAGS = process.platform === 'win32'
   ? 0
   : (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
@@ -467,97 +469,6 @@ const parseRunLockRecord = (identity) => {
   } catch {
     return null;
   }
-};
-
-const readSystemStartToken = async (binary, args, missingExit) => new Promise((resolve) => {
-  let child;
-  let timer = null;
-  let output = '';
-  let settled = false;
-  const finish = (value) => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    resolve(value);
-  };
-  try {
-    child = spawn(binary, args, {
-      windowsHide: true,
-      env: {
-        ...process.env,
-        LANG: 'C',
-        LC_ALL: 'C',
-        LC_TIME: 'C',
-        TZ: 'UTC',
-      },
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-  } catch {
-    finish(undefined);
-    return;
-  }
-  timer = setTimeout(() => {
-    child.kill('SIGKILL');
-    finish(undefined);
-  }, 5_000);
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => { output += chunk; });
-  child.once('error', () => finish(undefined));
-  child.once('close', (code) => {
-    if (code === 0) finish(output.trim() || undefined);
-    else if (code === missingExit) finish(null);
-    else finish(undefined);
-  });
-});
-
-const readLinuxProcessStartToken = async (pid) => {
-  try {
-    const [bootIdSource, statSource] = await Promise.all([
-      readFile('/proc/sys/kernel/random/boot_id', 'utf8'),
-      readFile(`/proc/${pid}/stat`, 'utf8'),
-    ]);
-    const bootId = bootIdSource.trim();
-    const closeParen = statSource.lastIndexOf(')');
-    if (!bootId || closeParen < 0) return undefined;
-    const fields = statSource.slice(closeParen + 1).trim().split(/\s+/);
-    const startTicks = fields[19];
-    if (!/^\d+$/.test(startTicks || '')) return undefined;
-    return `${PROCESS_START_TOKEN_PREFIX}linux:${bootId}:${startTicks}`;
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    return undefined;
-  }
-};
-
-const readProcessStartToken = async (pid) => {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
-  if (process.platform === 'linux') return readLinuxProcessStartToken(pid);
-  if (process.platform === 'win32') {
-    const root = process.env.SystemRoot;
-    if (!root || !path.isAbsolute(root)) return undefined;
-    const powershell = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    // UTC ticks preserve the Windows creation time without locale or timezone loss.
-    // A missing PID is distinct from a disabled probe or access denial.
-    const ticks = await readSystemStartToken(powershell, [
-      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-      `try { $p = [System.Diagnostics.Process]::GetProcessById(${pid}); `
-        + '[Console]::WriteLine($p.StartTime.ToUniversalTime().Ticks) } '
-        + 'catch [System.ArgumentException] { exit 3 } catch { exit 2 }',
-    ], 3);
-    if (ticks === null) return null;
-    if (!/^[1-9]\d{16,18}$/.test(ticks || '')) return undefined;
-    return `${PROCESS_START_TOKEN_PREFIX}win32:${ticks}`;
-  }
-  if (process.platform !== 'darwin') return undefined;
-  const token = await readSystemStartToken('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], 1);
-  return token ? `${PROCESS_START_TOKEN_PREFIX}darwin:${token}` : token;
-};
-
-let ownProcessStartTokenPromise = null;
-const processStartTokenFor = (pid) => {
-  if (pid !== process.pid) return readProcessStartToken(pid);
-  ownProcessStartTokenPromise ??= readProcessStartToken(pid);
-  return ownProcessStartTokenPromise;
 };
 
 const runLockOwnerState = async (record) => {

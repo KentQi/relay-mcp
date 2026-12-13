@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import {
   chmod,
@@ -12,6 +12,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gitRun } from '../../util.mjs';
@@ -27,6 +28,17 @@ import {
 } from './contract.mjs';
 import { CollabFinalizer } from './finalize.mjs';
 import { createManagedInitiator } from './managed-initiator.mjs';
+import {
+  assertPrivateEndpointAddress,
+  createEndpointIdentity,
+  currentPrincipal,
+  endpointIdentityMatches,
+  endpointIsExpired,
+  endpointRootId,
+  preparePrivateEndpoint,
+  recoverOwnedProcessTrees as recoverOwnedProcessTreesFromLedger,
+  registerProcessTree as registerProcessTreeInLedger,
+} from './platform.mjs';
 import { CollabScheduler } from './scheduler.mjs';
 import { createCollabWorktreeManager } from './worktrees.mjs';
 import {
@@ -48,8 +60,12 @@ const MODULE_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_WAIT_MS = 5_000;
 const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 const COORDINATOR_CONTROL_RUN = 'coordinator-control';
+const DEFAULT_ENDPOINT_TTL_MS = 24 * 60 * 60 * 1000;
 // Start approval is one-shot; node permission approvals use the longer run-scoped bound.
 const COLLAB_RUN_GRANT_TTL_MS = 24 * 60 * 60 * 1000;
+
+export const registerProcessTree = registerProcessTreeInLedger;
+export const recoverOwnedProcessTrees = recoverOwnedProcessTreesFromLedger;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -81,24 +97,78 @@ const canonicalControlRoot = async (controlRoot) => {
   }
 };
 
-const rootKey = (controlRoot) =>
-  createHash('sha256').update(controlRoot).digest('hex').slice(0, 24);
-
-const defaultRuntimeBase = () =>
-  path.join('/tmp', `relay-collab-coordinator-${currentUid()}`);
-
 const endpointPaths = async (controlRoot, runtimeBaseDir = null) => {
   const root = await canonicalControlRoot(controlRoot);
-  const base = path.resolve(runtimeBaseDir || defaultRuntimeBase());
-  const runtimeRoot = path.join(base, rootKey(root).slice(0, 12));
+  const layout = await preparePrivateEndpoint({
+    namespace: 'relay-collab-coordinator',
+    rootSource: root,
+    generation: 'path-layout',
+    runtimeBaseDir,
+    perGeneration: false,
+    ownerStartToken: null,
+    expiresAt: new Date(Date.now() + DEFAULT_ENDPOINT_TTL_MS),
+  });
   return {
     controlRoot: root,
-    runtimeBaseDir: base,
-    runtimeDir: runtimeRoot,
-    socketPath: path.join(runtimeRoot, 'c.sock'),
-    credentialPath: path.join(runtimeRoot, 'cred.json'),
-    infoPath: path.join(runtimeRoot, 'endpoint'),
-    lockPath: path.join(runtimeRoot, 'owner'),
+    endpointIdentity: layout.endpointIdentity,
+    principal: layout.principal,
+    runtimeBaseDir: layout.runtimeBaseDir,
+    runtimeDir: layout.runtimeDir,
+    socketPath: layout.socketPath,
+    processLedgerDir: path.join(layout.runtimeDir, 'processes'),
+    credentialPath: path.join(layout.runtimeDir, 'cred.json'),
+    infoPath: path.join(layout.runtimeDir, 'endpoint'),
+    lockPath: path.join(layout.runtimeDir, 'owner'),
+  };
+};
+
+const legacyEndpointPaths = async (controlRoot) => {
+  const root = await canonicalControlRoot(controlRoot);
+  const runtimeBaseDir = path.join(
+    path.parse(os.tmpdir()).root,
+    'tmp',
+    `relay-collab-coordinator-${currentUid()}`,
+  );
+  const runtimeDir = path.join(
+    runtimeBaseDir,
+    endpointRootId(root).slice(0, 12),
+  );
+  return {
+    controlRoot: root,
+    runtimeBaseDir,
+    runtimeDir,
+    socketPath: path.join(runtimeDir, 'c.sock'),
+    credentialPath: path.join(runtimeDir, 'cred.json'),
+    infoPath: path.join(runtimeDir, 'endpoint'),
+    lockPath: path.join(runtimeDir, 'owner'),
+  };
+};
+
+const PROCESS_TREE_ENVIRONMENT = Object.freeze({
+  ledgerDir: 'RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR',
+  rootIdentity: 'RELAY_COLLAB_PROCESS_TREE_ROOT',
+  controllerGeneration: 'RELAY_COLLAB_PROCESS_TREE_CONTROLLER_GENERATION',
+});
+
+const installProcessTreeEnvironment = ({
+  ledgerDir,
+  rootIdentity,
+  controllerGeneration,
+}) => {
+  const previous = new Map();
+  for (const [name, value] of Object.entries({
+    [PROCESS_TREE_ENVIRONMENT.ledgerDir]: ledgerDir,
+    [PROCESS_TREE_ENVIRONMENT.rootIdentity]: rootIdentity,
+    [PROCESS_TREE_ENVIRONMENT.controllerGeneration]: controllerGeneration,
+  })) {
+    previous.set(name, process.env[name]);
+    process.env[name] = value;
+  }
+  return () => {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
   };
 };
 
@@ -261,6 +331,31 @@ const processIdentityMatches = async (pid, startedAt) => {
   return await processStartToken(pid) === startedAt;
 };
 
+const readLiveCoordinatorOwner = async (paths) => {
+  const info = await lstat(paths.lockPath).catch(() => null);
+  if (
+    !info?.isFile()
+    || info.isSymbolicLink()
+    || (typeof process.getuid === 'function' && info.uid !== process.getuid())
+    || (info.mode & 0o777) !== PRIVATE_FILE_MODE
+  ) {
+    return null;
+  }
+  let ownership;
+  try {
+    ownership = JSON.parse(await readFile(paths.lockPath, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (
+    ownership.ownerPid !== process.pid
+    && await processIdentityMatches(ownership.ownerPid, ownership.ownerStartToken)
+  ) {
+    return ownership;
+  }
+  return null;
+};
+
 const safeTokenEqual = (left, right) => {
   const a = Buffer.from(String(left || ''), 'utf8');
   const b = Buffer.from(String(right || ''), 'utf8');
@@ -273,27 +368,73 @@ const validateEndpoint = async (paths) => {
   const info = await readJsonPrivate(paths.infoPath, 'coordinator_unavailable');
   const credential = await readJsonPrivate(paths.credentialPath, 'coordinator_unavailable');
   const ownership = await readJsonPrivate(paths.lockPath, 'coordinator_unavailable');
+  if (info.endpointIdentity && endpointIsExpired(info.endpointIdentity)) {
+    coordinatorFailure('endpoint_expired', 'coordinator endpoint generation has expired', {
+      retryable: false,
+    });
+  }
+  const principalIdentity = currentPrincipal();
+  const expectedRootId = endpointRootId(paths.controlRoot);
+  const expectedIdentity = info.endpointIdentity || createEndpointIdentity({
+    principal: principalIdentity,
+    rootSource: paths.controlRoot,
+    ownerPid: info.ownerPid,
+    ownerStartToken: info.ownerStartToken,
+    generation: info.generation,
+    expiresAt: info.expiresAt || new Date(Date.now() + DEFAULT_ENDPOINT_TTL_MS),
+  });
   if (
     info.version !== PROTOCOL_VERSION
     || info.protocol !== PROTOCOL
     || info.controlRoot !== paths.controlRoot
     || info.ownerUid !== currentUid()
+    || principalIdentity.id !== expectedIdentity.ownerPrincipal
+    || expectedIdentity.rootId !== expectedRootId
+    || expectedIdentity.ownerPid !== info.ownerPid
+    || expectedIdentity.ownerStartToken !== info.ownerStartToken
+    || expectedIdentity.generation !== info.generation
+    || (info.endpointIdentity && expectedIdentity.expiresAt !== info.expiresAt)
+    || expectedIdentity.localOnly !== true
+    || (info.endpointIdentity && info.ownerPrincipal !== expectedIdentity.ownerPrincipal)
+    || (info.endpointIdentity && info.rootId !== expectedIdentity.rootId)
     || info.socketPath !== paths.socketPath
     || credential.version !== PROTOCOL_VERSION
     || credential.controlRoot !== paths.controlRoot
     || credential.ownerUid !== currentUid()
+    || (info.endpointIdentity
+      && credential.ownerPrincipal !== expectedIdentity.ownerPrincipal)
+    || (info.endpointIdentity && credential.rootId !== expectedIdentity.rootId)
     || credential.generation !== info.generation
+    || (info.endpointIdentity
+      && credential.ownerStartToken !== expectedIdentity.ownerStartToken)
+    || (info.endpointIdentity && credential.expiresAt !== expectedIdentity.expiresAt)
+    || (credential.endpointIdentity?.ownerPrincipal !== undefined
+      && credential.endpointIdentity.ownerPrincipal !== expectedIdentity.ownerPrincipal)
     || ownership.controlRoot !== paths.controlRoot
     || ownership.ownerUid !== currentUid()
     || ownership.ownerPid !== info.ownerPid
     || ownership.ownerStartToken !== info.ownerStartToken
     || ownership.generation !== info.generation
+    || (ownership.ownerPrincipal && ownership.ownerPrincipal !== expectedIdentity.ownerPrincipal)
+    || (info.endpointIdentity && ownership.rootId !== expectedIdentity.rootId)
+    || (info.endpointIdentity && ownership.expiresAt !== expectedIdentity.expiresAt)
+    || (credential.endpointIdentity
+      && !endpointIdentityMatches(credential.endpointIdentity, expectedIdentity))
+    || (ownership.endpointIdentity
+      && !endpointIdentityMatches(ownership.endpointIdentity, expectedIdentity))
   ) {
     coordinatorFailure('endpoint_identity_mismatch', 'coordinator endpoint identity does not match this root and uid');
+  }
+  assertPrivateEndpointAddress(paths.socketPath);
+  if (path.dirname(path.resolve(paths.socketPath)) !== path.resolve(paths.runtimeDir)) {
+    coordinatorFailure('endpoint_identity_mismatch', 'coordinator endpoint address escaped its private root');
   }
   const socketInfo = await lstat(paths.socketPath).catch(() => null);
   if (!socketInfo?.isSocket()) {
     coordinatorFailure('coordinator_unavailable', 'coordinator socket is missing');
+  }
+  if (typeof process.getuid === 'function' && socketInfo.uid !== process.getuid()) {
+    coordinatorFailure('endpoint_unsafe', 'coordinator socket is owned by another uid');
   }
   if ((socketInfo.mode & 0o777) !== PRIVATE_FILE_MODE) {
     coordinatorFailure('endpoint_unsafe', 'coordinator socket must have mode 0600');
@@ -301,6 +442,7 @@ const validateEndpoint = async (paths) => {
   return {
     ...paths,
     ...info,
+    endpointIdentity: expectedIdentity,
     token: credential.token,
   };
 };
@@ -309,7 +451,14 @@ export const readCoordinatorEndpoint = async (controlRoot, {
   runtimeBaseDir = null,
 } = {}) => {
   const paths = await endpointPaths(controlRoot, runtimeBaseDir);
-  return validateEndpoint(paths);
+  try {
+    return await validateEndpoint(paths);
+  } catch (error) {
+    if (runtimeBaseDir || error?.code !== 'coordinator_unavailable') throw error;
+    const legacyPaths = await legacyEndpointPaths(controlRoot);
+    if (!await lstat(legacyPaths.infoPath).then(() => true, () => false)) throw error;
+    return validateEndpoint(legacyPaths);
+  }
 };
 
 const unixRequest = async ({
@@ -1396,7 +1545,11 @@ const dispatchRequest = async ({
   return { ok: false, code: 'unknown_control_request', message: `unknown coordinator request: ${request.kind}` };
 };
 
-const acquireOwnership = async (paths, generation) => {
+const acquireOwnership = async (paths, generation, {
+  expiresAt,
+  ownerPrincipal,
+  rootId,
+}) => {
   await ensurePrivateDirectory(path.dirname(paths.runtimeDir));
   await ensurePrivateDirectory(paths.runtimeDir);
   const ownerStartToken = (await processStartToken(process.pid)) || 'unknown';
@@ -1411,7 +1564,10 @@ const acquireOwnership = async (paths, generation) => {
         ownerPid: process.pid,
         ownerStartToken,
         ownerUid: currentUid(),
+        ownerPrincipal,
+        rootId,
         generation,
+        expiresAt,
         startedAt: new Date().toISOString(),
       }, null, 2)}\n`, 'utf8');
       await handle.sync();
@@ -1466,6 +1622,7 @@ const removeEndpointFiles = async (paths) => {
 export const startCoordinator = async ({
   controlRoot,
   runtimeBaseDir = null,
+  endpointTtlMs = DEFAULT_ENDPOINT_TTL_MS,
   hostConfigGeneration = null,
   store = null,
   testMode = false,
@@ -1479,21 +1636,76 @@ export const startCoordinator = async ({
 } = {}) => {
   const paths = await endpointPaths(controlRoot, runtimeBaseDir);
   const generation = randomUUID();
+  const boundedEndpointTtlMs = Number.isFinite(endpointTtlMs)
+    ? Math.max(1_000, Math.min(endpointTtlMs, 7 * 24 * 60 * 60 * 1000))
+    : DEFAULT_ENDPOINT_TTL_MS;
+  const expiresAt = new Date(Date.now() + boundedEndpointTtlMs).toISOString();
+  const principalIdentity = currentPrincipal();
+  const rootId = endpointRootId(paths.controlRoot);
+  const legacyOwner = await readLiveCoordinatorOwner(
+    await legacyEndpointPaths(paths.controlRoot),
+  );
+  if (legacyOwner) {
+    coordinatorFailure(
+      'coordinator_owned',
+      `root ${paths.controlRoot} is still owned by legacy coordinator pid ${legacyOwner.ownerPid}`,
+      { retryable: true, ownerPid: legacyOwner.ownerPid },
+    );
+  }
   await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
   await ensureBindingLedger(paths.controlRoot);
-  const ownerStartToken = await acquireOwnership(paths, generation);
+  const ownerStartToken = await acquireOwnership(paths, generation, {
+    expiresAt,
+    ownerPrincipal: principalIdentity.id,
+    rootId,
+  });
+  let processTreeRecovery;
+  try {
+    processTreeRecovery = await recoverOwnedProcessTreesFromLedger({
+      ledgerDir: paths.processLedgerDir,
+      rootIdentity: paths.controlRoot,
+      controllerGeneration: generation,
+      terminationGraceMs: 500,
+    });
+    if (processTreeRecovery.preserved.length > 0) {
+      coordinatorFailure(
+        'process_tree_recovery_incomplete',
+        'a previous collaboration process tree cannot be verified safely',
+        {
+          preserved: processTreeRecovery.preserved,
+          results: processTreeRecovery.results,
+        },
+      );
+    }
+  } catch (error) {
+    await unlink(paths.lockPath).catch(() => {});
+    throw error;
+  }
   await Promise.all([
     unlink(paths.socketPath).catch(() => {}),
     unlink(paths.infoPath).catch(() => {}),
     unlink(paths.credentialPath).catch(() => {}),
   ]);
   const token = randomBytes(32).toString('hex');
+  const endpointIdentity = createEndpointIdentity({
+    principal: principalIdentity,
+    rootSource: paths.controlRoot,
+    ownerStartToken,
+    generation,
+    expiresAt,
+  });
   await atomicPrivateWrite(paths.credentialPath, {
     version: PROTOCOL_VERSION,
     controlRoot: paths.controlRoot,
     ownerStartToken,
     ownerUid: currentUid(),
+    ownerPrincipal: endpointIdentity.ownerPrincipal,
+    rootId: endpointIdentity.rootId,
     generation,
+    expiresAt,
+    endpointIdentity,
+    processLedgerDir: paths.processLedgerDir,
+    processTreeRecovery,
     token,
   });
   const collabStore = store || new CollabStore({ controlRoot: paths.controlRoot });
@@ -1644,20 +1856,32 @@ export const startCoordinator = async ({
     ownerPid: process.pid,
     ownerStartToken,
     ownerUid: currentUid(),
+    ownerPrincipal: endpointIdentity.ownerPrincipal,
     generation,
+    expiresAt,
+    endpointIdentity,
     token,
   };
+  let restoreProcessTreeEnvironment = () => {};
 
   const close = async (reason) => {
     if (closing) return closed;
     closing = true;
-    await new Promise((resolve) => server.close(() => resolve()));
-    await onClose?.(reason);
-    while (pendingWork.size > 0) {
-      await Promise.all([...pendingWork]);
+    let failure = null;
+    try {
+      await new Promise((resolve) => server.close(() => resolve()));
+      await onClose?.(reason);
+      while (pendingWork.size > 0) {
+        await Promise.all([...pendingWork]);
+      }
+    } catch (error) {
+      failure = error;
+    } finally {
+      restoreProcessTreeEnvironment();
+      await removeEndpointFiles(paths);
+      closeResolve();
     }
-    await removeEndpointFiles(paths);
-    closeResolve();
+    if (failure) throw failure;
     return closed;
   };
   const server = net.createServer((socket) => {
@@ -1732,9 +1956,18 @@ export const startCoordinator = async ({
     ownerPid: process.pid,
     ownerStartToken,
     ownerUid: currentUid(),
+    ownerPrincipal: endpointIdentity.ownerPrincipal,
+    rootId: endpointIdentity.rootId,
     generation,
+    expiresAt,
+    endpointIdentity,
     socketPath: paths.socketPath,
     startedAt: new Date().toISOString(),
+  });
+  restoreProcessTreeEnvironment = installProcessTreeEnvironment({
+    ledgerDir: paths.processLedgerDir,
+    rootIdentity: paths.controlRoot,
+    controllerGeneration: generation,
   });
 
   return {
@@ -1743,6 +1976,7 @@ export const startCoordinator = async ({
     scheduler,
     finalizer: collabFinalizer,
     brokerTokens,
+    processTreeRecovery,
     createBrokerClient: (brokerId) => {
       const brokerToken = brokerTokens[brokerId];
       if (!brokerToken) throw new Error(`unknown broker id: ${brokerId}`);
@@ -1802,7 +2036,10 @@ export const ensureCoordinator = async (controlRoot, {
 
   const ownership = await readFile(paths.lockPath, 'utf8')
     .then(JSON.parse)
-    .catch(() => null);
+    .catch(() => null)
+    || await readLiveCoordinatorOwner(
+      await legacyEndpointPaths(paths.controlRoot),
+    );
   const existingOwner = ownership
     && ownership.ownerPid !== process.pid
     && await processIdentityMatches(ownership.ownerPid, ownership.ownerStartToken);

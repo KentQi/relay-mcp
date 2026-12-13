@@ -9,6 +9,10 @@ import {
   normalizeAdapterCapability,
 } from '../contract.mjs';
 import { validateCollabExecutionFenceHandle } from '../execution-fence.mjs';
+import {
+  completeProcessTree,
+  registerProcessTree,
+} from '../platform.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 
 const ENV_KEYS = Object.freeze([
@@ -142,22 +146,32 @@ export const defaultCommandRunner = async ({
     let aborted = false;
     let settled = false;
     let killTimer = null;
+    let registration = null;
+    let registeredTree = null;
+    let registrationError = null;
     const sentSignals = [];
 
     const finish = (value) => {
       if (settled) return;
       settled = true;
       if (killTimer) clearTimeout(killTimer);
-      resolve({
-        ...value,
-        termination: {
-          signals: [...sentSignals],
-          exited: true,
-          exitCode: value.exitCode ?? null,
-          signal: value.signal ?? null,
-          closedAt: new Date().toISOString(),
-        },
-      });
+      Promise.resolve(registration)
+        .then(() => completeProcessTree(registeredTree))
+        .catch(() => {})
+        .finally(() => {
+          resolve({
+            ...value,
+            termination: {
+              signals: [...sentSignals],
+              exited: true,
+              exitCode: value.exitCode ?? null,
+              signal: value.signal ?? null,
+              processTree: registeredTree?.record || null,
+              ownershipError: registrationError?.code || null,
+              closedAt: new Date().toISOString(),
+            },
+          });
+        });
     };
     const signalGroup = (name) => {
       try {
@@ -201,11 +215,13 @@ export const defaultCommandRunner = async ({
     });
     child.on('close', (exitCode, childSignal) => {
       finish({
-        exitCode,
+        exitCode: registrationError ? null : exitCode,
         signal: childSignal,
         stdout,
-        stderr,
-        aborted,
+        stderr: registrationError
+          ? `${stderr}${safeMessage(registrationError)}`
+          : stderr,
+        aborted: aborted || Boolean(registrationError),
       });
     });
 
@@ -221,6 +237,32 @@ export const defaultCommandRunner = async ({
         stderr: `${stderr}${safeMessage(error)}`,
       });
     });
+    const ledgerDir = process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR;
+    const rootIdentity = process.env.RELAY_COLLAB_PROCESS_TREE_ROOT;
+    const controllerGeneration =
+      process.env.RELAY_COLLAB_PROCESS_TREE_CONTROLLER_GENERATION;
+    if (ledgerDir && rootIdentity && controllerGeneration && child.pid) {
+      registration = registerProcessTree(child, {
+        ledgerDir,
+        rootIdentity,
+        controllerGeneration,
+        launchGeneration: randomUUID(),
+        transport: 'stdio',
+      }).then((value) => {
+        registeredTree = value;
+        return value;
+      }).catch((error) => {
+        registrationError = error;
+        if (!aborted && !settled) {
+          aborted = true;
+          signalGroup('SIGTERM');
+          killTimer = setTimeout(() => {
+            if (!settled) signalGroup('SIGKILL');
+          }, 250);
+        }
+        return null;
+      });
+    }
     if (typeof input === 'string' && input.length > 0) child.stdin.end(input);
     else child.stdin.end();
   });
