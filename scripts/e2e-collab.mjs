@@ -453,7 +453,8 @@ const inspectGitSourceBinding = async (repoRoot) => {
       'status',
       '--porcelain=v1',
       '-z',
-      '--untracked-files=no',
+      '--untracked-files=all',
+      '--ignored=matching',
       '--ignore-submodules=none',
     ],
     {
@@ -639,6 +640,10 @@ const auditLaunchAccounting = (value) => {
     || accounting.temporaryHome !== true
     || accounting.sensitiveEnvironmentInherited !== false
     || accounting.suiteRunnerLaunches !== OFFLINE_REQUIRED_SUITES.length
+    || accounting.canaries?.sensitiveControlDetected !== true
+    || !['path', 'absolute'].every((mode) => (
+      JSON.stringify(accounting.canaries[mode]) === JSON.stringify(['codex', 'claude', 'kimi'])
+    ))
     || accounting.providerCommandsIntercepted !== 3
     || accounting.providerLaunchAttempts !== 0
     || accounting.arbitraryExternalExecution !== 'not-enforced'
@@ -818,7 +823,7 @@ const validateOfflineGateEvidence = async (value, {
     ) {
       fail(
         'offline_gate_source_dirty',
-        'tracked collaboration sources must be clean before and after the current gate',
+        'use a clean checkout without extra files before and after the current gate',
       );
     } else if (
       sourceStart.head !== sourceEnd.head
@@ -1233,7 +1238,7 @@ const runFreshOfflineGate = async ({
     return {
       status: 'blocked',
       code: 'offline_gate_source_dirty',
-      message: 'tracked collaboration sources must be clean before the current offline gate',
+      message: 'use a clean checkout without extra files before the current offline gate',
     };
   }
 
@@ -5593,6 +5598,11 @@ const buildOfflineGateFixtureForSelfTest = async (
       temporaryHome: true,
       sensitiveEnvironmentInherited: false,
       suiteRunnerLaunches: suites.length,
+      canaries: {
+        sensitiveControlDetected: true,
+        path: ['codex', 'claude', 'kimi'],
+        absolute: ['codex', 'claude', 'kimi'],
+      },
       providerCommandsIntercepted: 3,
       providerLaunchAttempts: 0,
       arbitraryExternalExecution: 'not-enforced',
@@ -5634,6 +5644,7 @@ const selfTestPreflight = async (parsed) => {
     await git(repoRoot, ['config', 'user.name', 'Relay Offline Fixture']);
     await git(repoRoot, ['config', 'user.email', 'offline@example.invalid']);
     await writeFile(trackedSourcePath, 'clean\n');
+    await writeFile(path.join(repoRoot, '.gitignore'), 'node_modules/\n');
     await git(repoRoot, ['add', '.']);
     await git(repoRoot, ['commit', '-qm', 'offline evidence fixture']);
 
@@ -5692,6 +5703,29 @@ const selfTestPreflight = async (parsed) => {
     assert.equal(dirtyBefore.code, 'offline_gate_source_dirty');
     await writeFile(trackedSourcePath, 'clean\n');
 
+    for (const extra of ['scripts/extra.mjs', 'node_modules/extra/index.js']) {
+      const absolute = path.join(repoRoot, extra);
+      await mkdir(path.dirname(absolute), { recursive: true });
+      await writeFile(absolute, 'export default 1;');
+      const untracked = await runFreshOfflineGate({
+        repoRoot, sourceRoots: [repoRoot], env: {},
+        runner: async () => assert.fail('untracked source must block execution'),
+      });
+      assert.equal(untracked.code, 'offline_gate_source_dirty');
+      await rm(absolute);
+    }
+    await rm(path.join(repoRoot, 'node_modules'), { recursive: true });
+    const extraAfter = path.join(repoRoot, 'scripts', 'injected.mjs');
+    const untrackedAfter = await runFreshOfflineGate({
+      repoRoot, sourceRoots: [repoRoot], env: {},
+      runner: async () => {
+        await writeFile(extraAfter, 'export default 1;');
+        return { code: 0, signal: null, timedOut: false };
+      },
+    });
+    assert.equal(untrackedAfter.code, 'offline_gate_source_dirty_after');
+    await rm(extraAfter);
+
     let dirtyAfterCalls = 0;
     const dirtyAfter = await runFreshOfflineGate({
       repoRoot,
@@ -5734,6 +5768,66 @@ const selfTestPreflight = async (parsed) => {
     });
     assert.equal(changedAfterCalls, 1);
     assert.equal(changedAfter.code, 'offline_gate_source_changed');
+
+    let manualGateRunnerCalls = 0;
+    const invalidEvidence = await realAcceptance({
+      ...args,
+      real: true,
+    }, reportPath, {
+      repoRoot,
+      offlineGateEnv: {
+        RELAY_COLLAB_OFFLINE_EVIDENCE: manualV2Path,
+        RELAY_COLLAB_OFFLINE_NONCE: 'f'.repeat(64),
+      },
+      offlineGateRunner: async () => {
+        manualGateRunnerCalls += 1;
+        throw new Error('manual evidence must not reach the runner');
+      },
+    });
+    assert.equal(invalidEvidence.status, 'blocked');
+    assert.equal(manualGateRunnerCalls, 0);
+    assert.ok(invalidEvidence.blockers.some(({ code }) => (
+      code === 'offline_gate_external_evidence_forbidden'
+    )));
+    assert.ok(!invalidEvidence.blockers.some(({ code }) => code === 'provider_profiles_required'));
+    await assert.rejects(access(acceptanceRoot), { code: 'ENOENT' });
+
+    const noModules = await realAcceptance({
+      ...args,
+      real: true,
+      preflight: true,
+    }, reportPath, { repoRoot });
+    assert.equal(noModules.status, 'blocked');
+    assert.equal(noModules.readiness.stages.managedInitiator.status, 'blocked');
+    assert.equal(noModules.readiness.stages.managedFinalize.status, 'blocked');
+    assert.ok(noModules.blockers.some(({ code }) => code === 'managed_initiator_dependency_missing'));
+    assert.ok(noModules.blockers.some(({ code }) => code === 'managed_finalize_dependency_missing'));
+
+    // Inventory stubs only. The loader and strict gate below are repository code.
+    for (const [filename, exports] of [
+      ['managed-initiator.mjs', ['createManagedInitiator', 'managedInitiatorInput', 'normalizeInitiatorReply']],
+      ['finalize.mjs', ['CollabFinalizer', 'collabFinalizeId']],
+      ['runtime.mjs', ['CollabRuntime']],
+    ]) {
+      const directory = path.join(repoRoot, 'src', 'engines', 'collab');
+      await mkdir(directory, { recursive: true });
+      await writeFile(path.join(directory, filename), exports.map((name) => (
+        `export function ${name}() { throw new Error('inventory fixture cannot execute'); }\n`
+      )).join(''));
+    }
+    for (const relative of REQUIRED_SOURCE_FILES.filter((item) => (
+      item.endsWith('/host.mjs') || item.includes('/adapters/') || item === 'scripts/smoke-collab.mjs'
+    ))) {
+      const target = path.join(repoRoot, relative);
+      await mkdir(path.dirname(target), { recursive: true });
+      if (relative === 'scripts/smoke-collab.mjs') {
+        await writeFile(target, await readFile(path.join(ROOT, relative)));
+      } else {
+        await symlink(path.join(ROOT, relative), target);
+      }
+    }
+    await git(repoRoot, ['add', 'src', 'scripts']);
+    await git(repoRoot, ['commit', '-qm', 'bind fixture modules before running the gate']);
 
     let freshReportGateCalls = 0;
     const freshReportPreflight = await runFreshOfflineGate({
@@ -5802,63 +5896,6 @@ const selfTestPreflight = async (parsed) => {
     assert.equal(offlineEvidenceRecord.sourceBinding.start.trackedClean, true);
     assert.equal(offlineEvidenceRecord.sourceBinding.end.trackedClean, true);
 
-    let manualGateRunnerCalls = 0;
-    const invalidEvidence = await realAcceptance({
-      ...args,
-      real: true,
-    }, reportPath, {
-      repoRoot,
-      offlineGateEnv: {
-        RELAY_COLLAB_OFFLINE_EVIDENCE: manualV2Path,
-        RELAY_COLLAB_OFFLINE_NONCE: 'f'.repeat(64),
-      },
-      offlineGateRunner: async () => {
-        manualGateRunnerCalls += 1;
-        throw new Error('manual evidence must not reach the runner');
-      },
-    });
-    assert.equal(invalidEvidence.status, 'blocked');
-    assert.equal(manualGateRunnerCalls, 0);
-    assert.ok(invalidEvidence.blockers.some(({ code }) => (
-      code === 'offline_gate_external_evidence_forbidden'
-    )));
-    assert.ok(!invalidEvidence.blockers.some(({ code }) => code === 'provider_profiles_required'));
-    await assert.rejects(access(acceptanceRoot), { code: 'ENOENT' });
-
-    const noModules = await realAcceptance({
-      ...args,
-      real: true,
-      preflight: true,
-    }, reportPath, { repoRoot });
-    assert.equal(noModules.status, 'blocked');
-    assert.equal(noModules.readiness.stages.managedInitiator.status, 'blocked');
-    assert.equal(noModules.readiness.stages.managedFinalize.status, 'blocked');
-    assert.ok(noModules.blockers.some(({ code }) => code === 'managed_initiator_dependency_missing'));
-    assert.ok(noModules.blockers.some(({ code }) => code === 'managed_finalize_dependency_missing'));
-
-    // Inventory stubs only. The loader and strict gate below are repository code.
-    for (const [filename, exports] of [
-      ['managed-initiator.mjs', ['createManagedInitiator', 'managedInitiatorInput', 'normalizeInitiatorReply']],
-      ['finalize.mjs', ['CollabFinalizer', 'collabFinalizeId']],
-      ['runtime.mjs', ['CollabRuntime']],
-    ]) {
-      const directory = path.join(repoRoot, 'src', 'engines', 'collab');
-      await mkdir(directory, { recursive: true });
-      await writeFile(path.join(directory, filename), exports.map((name) => (
-        `export function ${name}() { throw new Error('inventory fixture cannot execute'); }\n`
-      )).join(''));
-    }
-    for (const relative of REQUIRED_SOURCE_FILES.filter((item) => (
-      item.endsWith('/host.mjs') || item.includes('/adapters/') || item === 'scripts/smoke-collab.mjs'
-    ))) {
-      const target = path.join(repoRoot, relative);
-      await mkdir(path.dirname(target), { recursive: true });
-      if (relative === 'scripts/smoke-collab.mjs') {
-        await writeFile(target, await readFile(path.join(ROOT, relative)));
-      } else {
-        await symlink(path.join(ROOT, relative), target);
-      }
-    }
     const noProfiles = await realAcceptance({
       ...args,
       real: true,
@@ -6310,6 +6347,15 @@ const selfTest = async () => {
   for (const mode of [undefined, 'diagnostic']) {
     const insecure = await validateOfflineGateEvidence({ ...boundEvidence, mode }, bindingContext);
     assert.equal(insecure.code, 'offline_gate_mode_invalid');
+  }
+  for (const [patch, code] of [
+    [{ caseManifestDigest: '0'.repeat(64) }, 'offline_gate_case_set_invalid'],
+    [{ runtime: { ...boundEvidence.runtime, platform: 'other' } }, 'offline_gate_runtime_invalid'],
+    [{ launchAccounting: { ...boundEvidence.launchAccounting, canaries: null } },
+      'offline_gate_launch_accounting_invalid'],
+  ]) {
+    const invalid = await validateOfflineGateEvidence({ ...boundEvidence, ...patch }, bindingContext);
+    assert.equal(invalid.code, code);
   }
   const silentSuiteEvidence = await validateOfflineGateEvidence({
     ...boundEvidence,

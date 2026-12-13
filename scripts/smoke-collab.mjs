@@ -1036,7 +1036,8 @@ const readSourceBinding = () => {
       'status',
       '--porcelain=v1',
       '-z',
-      '--untracked-files=no',
+      '--untracked-files=all',
+      '--ignored=matching',
       '--ignore-submodules=none',
     ],
     {
@@ -1332,7 +1333,7 @@ function inspectRealSourceEligibility(offline) {
   ) {
     return {
       code: 'offline_gate_source_dirty',
-      message: 'tracked source changes are only available for offline diagnosis',
+      message: 'modified or extra files are only allowed for offline diagnosis',
     };
   }
   if (
