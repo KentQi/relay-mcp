@@ -31,6 +31,8 @@ const WINDOWS_REQUIRED_ENV_ALLOWLIST = Object.freeze([
   'RELAY_COLLAB_REQUIRED_SUITE',
   'RELAY_COLLAB_REQUIRED_CASE',
 ]);
+const VERBATIM_STRING_TAG = '!<tag:yaml.org,2002:str>';
+const VERBATIM_MERGE_TAG = '!<tag:yaml.org,2002:merge>';
 const ORIGINAL_TEST_COMMANDS = [
   'node scripts/smoke.mjs',
   'node scripts/smoke-patches.mjs',
@@ -339,6 +341,46 @@ const insertWorkflowAnchorFixtures = (workflow) => (
   ].join('\n'))
 );
 
+const setTaggedWorkflowProperty = (
+  workflow,
+  {
+    jobName,
+    stepIndex = null,
+    indent,
+    key,
+    value = '',
+    tag = VERBATIM_STRING_TAG,
+  },
+) => {
+  const lines = workflow.split(/\r?\n/);
+  let start;
+  let end;
+  if (stepIndex === null) {
+    ({ start, end } = workflowJobRange(lines, jobName));
+  } else {
+    ({ start, end } = workflowStepRanges(lines, jobName)[stepIndex]);
+  }
+  const prefix = ' '.repeat(indent);
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const existing = new RegExp(
+    `^${prefix}(?:${escapedKey}|'${escapedKey}'|"${escapedKey}")\\s*:`,
+  );
+  const replacement = `${prefix}${tag} ${key}:${value}`;
+  const existingIndex = lines.findIndex((line, index) => (
+    index >= start && index < end && existing.test(line)
+  ));
+  if (existingIndex === -1) lines.splice(start + 1, 0, replacement);
+  else lines[existingIndex] = replacement;
+  return lines.join('\n');
+};
+
+const insertTaggedWorkflowEnvironment = (workflow, key, value) => (
+  workflow.replace(
+    /^jobs:\r?$/m,
+    `${VERBATIM_STRING_TAG} env:\n  ${key}: ${value}\njobs:`,
+  )
+);
+
 const evaluateWorkflowJob = (workflow, jobName) => (
   evaluateRequiredWorkflowJob(workflow, {
     jobName,
@@ -384,9 +426,16 @@ const findYamlParser = () => {
         '-e',
         [
           'require "yaml"',
+          'def reject_explicit_tags(node)',
+          '  abort("explicit YAML tags are unsupported") if node.respond_to?(:tag) && node.tag',
+          '  node.children.each { |child| reject_explicit_tags(child) } if node.respond_to?(:children) && node.children',
+          'end',
           'ARGV.each do |filename|',
           '  documents = YAML.parse_stream(File.read(filename))',
           '  abort("expected exactly one YAML document: #{filename}") unless documents.children.length == 1',
+          '  document = documents.children.first',
+          '  abort("explicit YAML document markers are unsupported: #{filename}") unless document.implicit && document.implicit_end',
+          '  reject_explicit_tags(document)',
           'end',
         ].join('\n'),
       ],
@@ -640,6 +689,131 @@ test('CI contract rejects YAML merge aliases for every required job and step', (
   }
 });
 
+test('CI contract rejects verbatim tags on required job and step controls', () => {
+  const workflow = read(CI_PATH);
+  for (const [jobName, steps] of Object.entries(REQUIRED_WORKFLOW_JOBS)) {
+    for (const [key, value] of [
+      ['if', 'false'],
+      ['continue-on-error', 'true'],
+    ]) {
+      const taggedJob = setTaggedWorkflowProperty(workflow, {
+        jobName,
+        indent: 4,
+        key,
+        value: ` ${value}`,
+      });
+      assert.equal(
+        evaluateWorkflowJob(taggedJob, jobName).ok,
+        false,
+        `${jobName} accepted verbatim-tagged job ${key}`,
+      );
+
+      for (const [stepIndex] of steps.entries()) {
+        const taggedStep = setTaggedWorkflowProperty(workflow, {
+          jobName,
+          stepIndex,
+          indent: 8,
+          key,
+          value: ` ${value}`,
+        });
+        assert.equal(
+          evaluateWorkflowJob(taggedStep, jobName).ok,
+          false,
+          `${jobName} step ${stepIndex} accepted verbatim-tagged ${key}`,
+        );
+      }
+    }
+  }
+});
+
+test('CI contract rejects bare and shorthand YAML tag tokens', () => {
+  const workflow = read(CI_PATH);
+  for (const tag of ['!', '!custom', '!!str']) {
+    const tagged = setTaggedWorkflowProperty(workflow, {
+      jobName: 'collab-fence',
+      indent: 4,
+      key: 'if',
+      value: ' false',
+      tag,
+    });
+    assert.equal(
+      evaluateWorkflowJob(tagged, 'collab-fence').ok,
+      false,
+      `accepted YAML tag token ${tag}`,
+    );
+  }
+});
+
+test('CI contract rejects verbatim tags on workflow, job, and step env', () => {
+  const workflow = read(CI_PATH);
+  const jobName = 'collab-fence';
+  const adapterStep = REQUIRED_WORKFLOW_JOBS[jobName]
+    .findIndex((step) => step.name === 'Collaboration adapter suite on Windows');
+  assert.notEqual(adapterStep, -1);
+
+  const cases = [
+    ['workflow env', insertTaggedWorkflowEnvironment(
+      workflow,
+      'RELAY_PLATFORM_URL',
+      'file:///tmp/injected-platform.mjs',
+    )],
+    ['job env', setTaggedWorkflowProperty(workflow, {
+      jobName,
+      indent: 4,
+      key: 'env',
+    })],
+    ['step env', setTaggedWorkflowProperty(workflow, {
+      jobName,
+      stepIndex: adapterStep,
+      indent: 8,
+      key: 'env',
+      value: '\n          RELAY_PLATFORM_URL: file:///tmp/injected-platform.mjs',
+    })],
+  ];
+  for (const [label, taggedWorkflow] of cases) {
+    assert.equal(
+      evaluateWorkflowJob(taggedWorkflow, jobName).ok,
+      false,
+      `accepted verbatim-tagged ${label}`,
+    );
+  }
+});
+
+test('CI contract rejects verbatim-tagged merge keys on jobs and steps', () => {
+  const workflow = read(CI_PATH);
+  const jobName = 'collab-fence';
+  const adapterStep = REQUIRED_WORKFLOW_JOBS[jobName]
+    .findIndex((step) => step.name === 'Collaboration adapter suite on Windows');
+  assert.notEqual(adapterStep, -1);
+
+  const taggedJobMerge = setTaggedWorkflowProperty(workflow, {
+    jobName,
+    indent: 4,
+    tag: VERBATIM_MERGE_TAG,
+    key: "'<<'",
+    value: ' {if: false}',
+  });
+  assert.equal(
+    evaluateWorkflowJob(taggedJobMerge, jobName).ok,
+    false,
+    'accepted verbatim-tagged job merge key',
+  );
+
+  const taggedStepMerge = setTaggedWorkflowProperty(workflow, {
+    jobName,
+    stepIndex: adapterStep,
+    indent: 8,
+    tag: VERBATIM_MERGE_TAG,
+    key: "'<<'",
+    value: ' {continue-on-error: true}',
+  });
+  assert.equal(
+    evaluateWorkflowJob(taggedStepMerge, jobName).ok,
+    false,
+    'accepted verbatim-tagged step merge key',
+  );
+});
+
 test('CI contract rejects trailing YAML documents', () => {
   const workflow = `${read(CI_PATH)}
 ---
@@ -649,6 +823,29 @@ jobs: {}
   for (const jobName of Object.keys(REQUIRED_WORKFLOW_JOBS)) {
     const result = evaluateWorkflowJob(workflow, jobName);
     assert.equal(result.ok, false, `${jobName} accepted a second YAML document`);
+  }
+});
+
+test('CI contract rejects consecutive empty or repeated document starts', () => {
+  const workflow = read(CI_PATH);
+  const emptyFirstDocument = `---
+# first document intentionally empty
+---
+${workflow}`;
+  const repeatedStarts = `---
+---
+${workflow}`;
+  for (const [label, candidate] of [
+    ['empty first document', emptyFirstDocument],
+    ['repeated document starts', repeatedStarts],
+  ]) {
+    for (const jobName of Object.keys(REQUIRED_WORKFLOW_JOBS)) {
+      assert.equal(
+        evaluateWorkflowJob(candidate, jobName).ok,
+        false,
+        `${jobName} accepted ${label}`,
+      );
+    }
   }
 });
 
@@ -824,7 +1021,7 @@ test('workflow YAML parses with an independent YAML parser', (t) => {
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 });
 
-test('Ruby YAML fallback rejects multiple documents', async (t) => {
+test('Ruby YAML fallback enforces one marker-free untagged document', async (t) => {
   if (process.platform === 'win32') {
     t.skip('Ruby fallback probe requires a POSIX shell');
     return;
@@ -844,6 +1041,8 @@ test('Ruby YAML fallback rejects multiple documents', async (t) => {
   const fakePython = path.join(fakeBin, 'python3');
   const singlePath = path.join(probeRoot, 'single.yml');
   const multiplePath = path.join(probeRoot, 'multiple.yml');
+  const emptyFirstPath = path.join(probeRoot, 'empty-first.yml');
+  const taggedPath = path.join(probeRoot, 'tagged.yml');
   const originalPath = process.env.PATH;
   try {
     await mkdir(fakeBin);
@@ -855,6 +1054,21 @@ test('Ruby YAML fallback rejects multiple documents', async (t) => {
       'jobs: {}',
       '---',
       'name: second',
+      'jobs: {}',
+      '',
+    ].join('\n'));
+    await writeFile(emptyFirstPath, [
+      '---',
+      '# first document intentionally empty',
+      '---',
+      'name: second',
+      'jobs: {}',
+      '',
+    ].join('\n'));
+    await writeFile(taggedPath, [
+      'name: tagged',
+      `${VERBATIM_STRING_TAG} env:`,
+      '  RELAY_PLATFORM_URL: file:///tmp/injected-platform.mjs',
       'jobs: {}',
       '',
     ].join('\n'));
@@ -876,6 +1090,26 @@ test('Ruby YAML fallback rejects multiple documents', async (t) => {
       multiple.status,
       0,
       'Ruby fallback accepted a workflow with multiple YAML documents',
+    );
+    const emptyFirst = spawnSync(
+      parser.command,
+      [...parser.args, emptyFirstPath],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(
+      emptyFirst.status,
+      0,
+      'Ruby fallback accepted an empty first YAML document',
+    );
+    const tagged = spawnSync(
+      parser.command,
+      [...parser.args, taggedPath],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(
+      tagged.status,
+      0,
+      'Ruby fallback accepted an explicit YAML tag',
     );
   } finally {
     if (originalPath === undefined) delete process.env.PATH;

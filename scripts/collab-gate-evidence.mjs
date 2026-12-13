@@ -969,7 +969,6 @@ const maskYamlQuotedSegments = (value) => {
 
 const scanWorkflowYamlPreflight = (workflow) => {
   const lines = workflow.replace(/^\uFEFF/, '').split(/\r?\n/);
-  let contentSeen = false;
   for (const [index, line] of lines.entries()) {
     const indentMatch = /^( *)/.exec(line);
     const indent = indentMatch?.[1].length ?? 0;
@@ -979,25 +978,26 @@ const scanWorkflowYamlPreflight = (workflow) => {
     const content = stripYamlComment(line.slice(indent)).trimEnd();
     const trimmed = content.trim();
     if (trimmed === '') continue;
-    if (trimmed === '---') {
-      if (contentSeen) {
-        return `workflow line ${index + 1} starts a second YAML document`;
-      }
-      continue;
-    }
-    if (/^(?:---|\.\.\.)(?:\s|$)/.test(trimmed)) {
+    if (indent === 0 && /^(?:---|\.\.\.)(?:\s|$)/.test(trimmed)) {
       return `workflow line ${index + 1} uses an unsupported YAML document marker`;
     }
     if (indent === 0 && trimmed.startsWith('%')) {
       return `workflow line ${index + 1} uses an unsupported YAML directive`;
     }
-    contentSeen = true;
     const unmasked = maskYamlQuotedSegments(content);
     const sequenceAdjusted = content.trim().replace(/^-\s*/, '');
     if (splitYamlMapping(sequenceAdjusted)?.key === '<<') {
       return `workflow line ${index + 1} uses an unsupported YAML merge key`;
     }
-    if (/(?:^|[\s[{,:])(?:&[A-Za-z0-9_-]+|\*[A-Za-z0-9_-]+|!(?:![A-Za-z0-9_-]+|[A-Za-z0-9_-]+))/.test(unmasked)) {
+    const hasUnquotedYamlTag = (
+      /!<[^>\r\n]+>/.test(unmasked)
+      || /(?:^|[\s[{,:])!(?=$|[\s,[\]{}:])/.test(unmasked)
+      || /(?:^|[\s[{,:])!(?:![A-Za-z0-9_-]+|[A-Za-z0-9_-]+)(?=$|[\s,[\]{}:])/.test(unmasked)
+    );
+    if (
+      /(?:^|[\s[{,:])(?:&[A-Za-z0-9_-]+|\*[A-Za-z0-9_-]+)/.test(unmasked)
+      || hasUnquotedYamlTag
+    ) {
       return `workflow line ${index + 1} uses an unsupported YAML anchor, alias, or tag`;
     }
   }
