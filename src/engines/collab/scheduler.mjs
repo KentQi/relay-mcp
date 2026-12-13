@@ -4474,7 +4474,6 @@ export class CollabScheduler {
       try {
         await this.store.transact(runId, {}, (state) => {
           const run = state.run;
-          const scheduler = ensureSchedulerState(run);
           const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
           const node = nodeOf(run, prepared.node.nodeId);
           const identity = managedInitiatorFailureIdentity(run, turn);
@@ -4527,13 +4526,7 @@ export class CollabScheduler {
               { code: COLLAB_ERROR_CODES.STALE_TURN },
             );
           }
-          const executedMessageIds = new Set(turn.inputSnapshot?.messageIds || []);
-          for (const message of run.messages || []) {
-            if (executedMessageIds.has(message.messageId) && !message.processedByTurn) {
-              message.processedByTurn = turn.turnId;
-              message.processedAt = new Date(this.now()).toISOString();
-            }
-          }
+          // A failed delivery never acknowledges the offered inbox messages.
           releaseTurnSlot(run, turn);
           turn.status = 'failed';
           turn.finishedAt = new Date(this.now()).toISOString();
@@ -4546,7 +4539,7 @@ export class CollabScheduler {
           node.wait = null;
           node.failure = clone(failure);
           node.failureRecordedBy = clone(recordedBy);
-          const blocked = setBlocked(
+          setBlocked(
             run,
             'node_failed',
             `node ${node.nodeId} failed: ${failure?.message || failure?.code || 'adapter failure'}`,
@@ -4556,7 +4549,6 @@ export class CollabScheduler {
               now: this.now(),
             },
           );
-          scheduler.blocked = clone(blocked);
           return {
             state,
             events: [{

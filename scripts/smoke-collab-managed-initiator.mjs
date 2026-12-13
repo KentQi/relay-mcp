@@ -551,3 +551,22 @@ test('revise stays available while review nodes are pending', async (t) => {
   assert.equal(state.run.blocked, null);
   assert.equal(state.run.results.find((result) => result.nodeId === 'review')?.status, 'accepted');
 });
+
+test('failed_managed_delivery_keeps_unacknowledged_worker_result_pending', async (t) => {
+  const fixture = await setup(t, async () => ({
+    body: { action: plan, processedMessageIds: [] },
+  }));
+  const startTurn = fixture.initiator.startTurn.bind(fixture.initiator);
+  fixture.initiator.startTurn = async (session, input) => (
+    input.inputSnapshot.messageIds.length === 0
+      ? startTurn(session, input)
+      : { ok: false, status: 'failed', code: 'delivery_failed', sideEffect: 'none' }
+  );
+  await fixture.scheduler.run(fixture.runId);
+  const { run } = (await fixture.store.recover(fixture.runId)).state;
+  const message = run.messages.find((item) => item.resultId === run.results[0].resultId);
+  const delivery = run.turns.find((turn) => turn.inputSnapshot.messageIds.includes(message.messageId));
+  assert.equal(delivery.status, 'failed');
+  assert.equal(message.processedByTurn ?? null, null);
+  assert.equal(message.processedAt ?? null, null);
+});

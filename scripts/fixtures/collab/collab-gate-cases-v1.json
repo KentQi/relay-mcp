@@ -191,7 +191,10 @@
         "a recovered integration result is frozen and confirmed by the managed initiator",
         "official worker replies wake peers and are committed with their turn outcomes",
         "an early accept waits until every planned node has an accepted result",
-        "revise stays available while review nodes are pending"
+        "revise stays available while review nodes are pending",
+        "managed_failure_is_not_unknown_effect",
+        "managed_effect_unknown_remains_blocked",
+        "failed_managed_delivery_keeps_unacknowledged_worker_result_pending"
       ]
     },
     {
