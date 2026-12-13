@@ -17,11 +17,13 @@ import {
   capabilityStatusesForPlatform,
   createOfflineExecutionEnvironment,
   createSourceBinding,
+  evaluateProcessCleanup,
   evaluateSuiteRun,
   isFullGitObjectId,
   loadCaseInventory,
   offlineGateStatus,
   observeOfflineCanaries,
+  processCleanupEvidence,
   strictBlockingCapabilities,
 } from './collab-gate-evidence.mjs';
 
@@ -45,10 +47,11 @@ if (argv.includes('--help') || argv.includes('-h')) {
     '  node scripts/smoke-collab.mjs --real --profiles <file> [--strict]',
     '',
     'Runs the mandatory P1-P7 collaboration suites sequentially.',
-    'A missing suite, failed suite, timeout, signal, or nonzero exit fails the gate.',
+    'A missing suite, failed suite, timeout, signal, nonzero exit, or unclean process cleanup fails the gate.',
     '--plan prints the strict suite manifest without starting child processes.',
     '--self-test checks the gate contract using local test fixtures.',
     '--strict fails when any required collaboration case does not run.',
+    'Process-tree reaping is supported on macOS and Linux; Windows is explicitly blocked.',
     'Real acceptance is currently unavailable pending verified execution and network containment.',
     '--real and --profiles are reserved for the gated P8 workflow.',
     '',
@@ -203,6 +206,15 @@ const reapManagedProcessGroup = async (pid, reason) => {
     reason,
     pid: Number.isSafeInteger(pid) ? pid : null,
   };
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return {
+      ...base,
+      supported: true,
+      status: 'already_clean',
+      residualProcessGroup: false,
+      signals: [],
+    };
+  }
   if (process.platform === 'win32') {
     return {
       ...base,
@@ -406,6 +418,17 @@ const runFixtureSuite = async (
 const runProcessCleanupSelfTest = async () => {
   const probeRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-gate-cleanup-'));
   try {
+    const processTreeStatus = capabilityStatusesForPlatform(caseInventory)['posix-process-tree'];
+    if (!processTreeStatus) {
+      throw new Error('posix-process-tree capability is not registered');
+    }
+    const capabilityEvidence = {
+      name: 'posix-process-tree',
+      status: processTreeStatus.status,
+      reasonCode: processTreeStatus.reasonCode,
+      platforms: [...processTreeStatus.platforms],
+      positiveCases: [...processTreeStatus.positiveCases],
+    };
     const spawnFailure = await runFixtureSuite(
       'spawn-failure',
       [],
@@ -427,11 +450,17 @@ const runProcessCleanupSelfTest = async () => {
       return {
         contract: PROCESS_CLEANUP_CONTRACT,
         platform: process.platform,
-        descendantReaping: 'platform_limitation',
-        limitation: 'native Windows process-tree termination is deferred to the task 12 process host',
+        capability: capabilityEvidence,
+        descendantReaping: 'blocked',
+        policy: {
+          status: 'blocked',
+          reasonCode: 'unsupported_platform',
+          limitation: 'native Windows process-tree reaping is not implemented by this runner',
+        },
         timeout: {
           caseName: 'timed_out_suite_reaps_descendants',
-          status: 'platform_limitation',
+          status: 'blocked',
+          reasonCode: 'unsupported_platform',
           evidencePresent: false,
           endpointReusable: null,
           residualProcessGroup: null,
@@ -522,6 +551,7 @@ const runProcessCleanupSelfTest = async () => {
     return {
       contract: PROCESS_CLEANUP_CONTRACT,
       platform: process.platform,
+      capability: capabilityEvidence,
       descendantReaping: 'process_group',
       timeout: timeoutControl,
       spawnFailure: spawnFailureControl,
@@ -709,6 +739,38 @@ const runGateSelfTest = async () => {
       },
     ])),
   };
+  const cleanupPolicyResult = (cleanup) => {
+    const evaluation = evaluateProcessCleanup({
+      suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
+      cleanup,
+    });
+    return {
+      status: evaluation.ok ? 'accepted' : 'rejected',
+      code: evaluation.code,
+    };
+  };
+  const cleanupPolicyControls = {
+    reaped: cleanupPolicyResult({
+      status: 'reaped',
+      residualProcessGroup: false,
+    }),
+    alreadyClean: cleanupPolicyResult({
+      status: 'already_clean',
+      residualProcessGroup: false,
+    }),
+    residual: cleanupPolicyResult({
+      status: 'residual',
+      residualProcessGroup: true,
+    }),
+    platformLimitation: cleanupPolicyResult({
+      status: 'platform_limitation',
+      residualProcessGroup: null,
+    }),
+    unknown: cleanupPolicyResult({
+      status: 'future_status',
+      residualProcessGroup: false,
+    }),
+  };
   if (
     !kimiStdioRequired
     || missingFixture.ok !== false
@@ -727,13 +789,30 @@ const runGateSelfTest = async () => {
     || sourceEligibility.dirty?.code !== 'offline_gate_source_dirty'
     || sourceEligibility.changed?.code !== 'offline_gate_source_changed'
     || sourceEligibility.invalid?.code !== 'offline_gate_source_binding_invalid'
+    || cleanupPolicyControls.reaped.status !== 'accepted'
+    || cleanupPolicyControls.alreadyClean.status !== 'accepted'
+    || cleanupPolicyControls.residual.code !== 'suite_cleanup_residual'
+    || cleanupPolicyControls.platformLimitation.code !== 'suite_cleanup_platform_limitation'
+    || cleanupPolicyControls.unknown.code !== 'suite_cleanup_unverified'
     || Object.values(controlEvidence).some(({ providerLaunchAttempts }) => (
       providerLaunchAttempts > 0
     ))
     || processCleanup.spawnFailure.status !== 'passed'
+    || processCleanup.capability?.name !== 'posix-process-tree'
     || (
-      process.platform !== 'win32'
-      && processCleanup.timeout.status !== 'passed'
+      process.platform === 'win32'
+        ? (
+          processCleanup.capability.status !== 'blocked'
+          || processCleanup.capability.reasonCode !== 'unsupported_platform'
+          || processCleanup.descendantReaping !== 'blocked'
+          || processCleanup.timeout.status !== 'blocked'
+        )
+        : (
+          processCleanup.capability.status !== 'ready'
+          || processCleanup.capability.reasonCode !== null
+          || processCleanup.descendantReaping !== 'process_group'
+          || processCleanup.timeout.status !== 'passed'
+        )
     )
     || productionNegativeEvidence.some((name) => (
       controlEvidence[name].runnerPath !== NODE_TEST_RUNNER_RELATIVE_PATH
@@ -750,6 +829,7 @@ const runGateSelfTest = async () => {
               providerLaunchAttempts: result.providerLaunchAttempts,
             },
           ])),
+          cleanupPolicyControls,
           processCleanup,
         },
       )}`,
@@ -764,6 +844,17 @@ const runGateSelfTest = async () => {
     duplicateSuiteFailureClosed: duplicateFixture.ok === false,
     ...await checkOfflineDelegation(),
     processCleanup,
+    cleanupPolicyControls,
+    offlineCleanupEvidence: {
+      reaped: processCleanupEvidence({
+        status: 'reaped',
+        residualProcessGroup: false,
+      }),
+      platformLimitation: processCleanupEvidence({
+        status: 'platform_limitation',
+        residualProcessGroup: null,
+      }),
+    },
     runnerIntegrity,
     fixtureProcessesStarted: Object.keys(controlEvidence).length
       + (processCleanup.timeout.status === 'passed' ? 1 : 0),
@@ -1015,9 +1106,16 @@ const runNodeTest = async (label, relativePath, offlineEnvironment) => {
     },
     evidence,
   });
-  if (!evaluation.ok) {
-    console.error(`${relativePath}: FAILED (${evaluation.code}: ${evaluation.message})`);
-    for (const item of evaluation.evidence?.cases || []) {
+  const cleanupEvaluation = evaluateProcessCleanup({
+    suitePath: relativePath,
+    cleanup: result.cleanup,
+  });
+  const finalEvaluation = evaluation.ok && !cleanupEvaluation.ok
+    ? cleanupEvaluation
+    : evaluation;
+  if (!finalEvaluation.ok) {
+    console.error(`${relativePath}: FAILED (${finalEvaluation.code}: ${finalEvaluation.message})`);
+    for (const item of evidence?.cases || []) {
       if (item.status === 'failed') {
         console.error(`  ✖ ${item.caseId}: ${item.failureMessage || 'test failed'}`);
       }
@@ -1030,8 +1128,8 @@ const runNodeTest = async (label, relativePath, offlineEnvironment) => {
       status: 'failed',
       startedAt,
       finishedAt: new Date().toISOString(),
-      failure: evaluation.message,
-      failureCode: evaluation.code,
+      failure: finalEvaluation.message,
+      failureCode: finalEvaluation.code,
       evidence,
       caseEvidence: {
         expectedCases: [...cases],
@@ -1130,6 +1228,7 @@ const buildOfflineEvidence = async (
         signal: result.signal,
         timedOut: result.timedOut,
       },
+      cleanup: processCleanupEvidence(result.cleanup),
       startedAt: result.startedAt,
       finishedAt: result.finishedAt,
       durationMs: Math.max(

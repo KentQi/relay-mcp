@@ -12,6 +12,7 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 export const COLLAB_GATE_SUITES = Object.freeze([
   Object.freeze({ label: 'P1 contract', path: 'scripts/smoke-collab-contract.mjs' }),
@@ -37,6 +38,12 @@ const CASE_MANIFEST_RELATIVE_PATH = path.join(
   'collab',
   'collab-gate-cases-v1.json',
 );
+const CAPABILITY_SUPPLEMENT_RELATIVE_PATH = path.join(
+  'scripts',
+  'fixtures',
+  'collab',
+  'process-tree-capability-v1.json',
+);
 
 const sha256Value = (value) => createHash('sha256')
   .update(String(value))
@@ -45,10 +52,54 @@ const sha256Value = (value) => createHash('sha256')
 export const SOURCE_BINDING_CONTRACT = 'relay-collab-source-binding-v1';
 export const NODE_TEST_RUNNER_CONTRACT = 'relay-collab-node-test-runner-v1';
 export const NODE_TEST_RUNNER_RELATIVE_PATH = 'scripts/collab-gate-node-test-runner.mjs';
+export const ACCEPTED_PROCESS_CLEANUP_STATUSES = Object.freeze([
+  'already_clean',
+  'reaped',
+]);
 const FULL_GIT_OBJECT_ID_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 export const isFullGitObjectId = (value) => (
   typeof value === 'string' && FULL_GIT_OBJECT_ID_RE.test(value)
 );
+
+export const processCleanupEvidence = (cleanup) => ({
+  status: typeof cleanup?.status === 'string' && cleanup.status.trim() !== ''
+    ? cleanup.status
+    : null,
+  residualProcessGroup: typeof cleanup?.residualProcessGroup === 'boolean'
+    ? cleanup.residualProcessGroup
+    : null,
+});
+
+export const evaluateProcessCleanup = ({
+  suitePath,
+  cleanup,
+} = {}) => {
+  const evidence = processCleanupEvidence(cleanup);
+  let code = null;
+  if (evidence.status === 'residual') {
+    code = 'suite_cleanup_residual';
+  } else if (evidence.status === 'platform_limitation') {
+    code = 'suite_cleanup_platform_limitation';
+  } else if (!ACCEPTED_PROCESS_CLEANUP_STATUSES.includes(evidence.status)) {
+    code = 'suite_cleanup_unverified';
+  } else if (evidence.residualProcessGroup !== false) {
+    code = 'suite_cleanup_unverified';
+  }
+  const subject = typeof suitePath === 'string' && suitePath.trim() !== ''
+    ? suitePath
+    : 'collaboration suite';
+  return {
+    ok: code === null,
+    code,
+    message: code === null
+      ? null
+      : `${subject} cleanup is not clean: ${evidence.status || 'missing'}`
+        + `${evidence.residualProcessGroup === null
+          ? ''
+          : ` (residualProcessGroup=${evidence.residualProcessGroup})`}`,
+    cleanup: evidence,
+  };
+};
 
 export const createSourceBinding = ({
   root,
@@ -99,17 +150,40 @@ export const loadCaseInventory = ({
   statFile = statSync,
 } = {}) => {
   const manifestPath = path.join(root, CASE_MANIFEST_RELATIVE_PATH);
+  const capabilitySupplementPath = path.join(root, CAPABILITY_SUPPLEMENT_RELATIVE_PATH);
   if (!fileExists(manifestPath) || !statFile(manifestPath).isFile()) {
     throw new Error(`collaboration case inventory is missing: ${CASE_MANIFEST_RELATIVE_PATH}`);
   }
+  if (!fileExists(capabilitySupplementPath) || !statFile(capabilitySupplementPath).isFile()) {
+    throw new Error(
+      `collaboration capability supplement is missing: ${CAPABILITY_SUPPLEMENT_RELATIVE_PATH}`,
+    );
+  }
   let manifest;
+  let capabilitySupplement;
   try {
     manifest = JSON.parse(readFile(manifestPath, 'utf8'));
   } catch (error) {
     throw new Error(`collaboration case inventory is invalid JSON: ${error?.message || error}`);
   }
+  try {
+    capabilitySupplement = JSON.parse(readFile(capabilitySupplementPath, 'utf8'));
+  } catch (error) {
+    throw new Error(
+      `collaboration capability supplement is invalid JSON: ${error?.message || error}`,
+    );
+  }
   if (manifest?.schemaVersion !== 1 || manifest?.contract !== 'relay-collab-case-inventory-v1') {
     throw new Error('collaboration case inventory has an unsupported contract');
+  }
+  if (
+    capabilitySupplement?.schemaVersion !== 1
+    || capabilitySupplement?.contract !== 'relay-collab-capability-supplement-v1'
+    || !capabilitySupplement?.capabilities
+    || typeof capabilitySupplement.capabilities !== 'object'
+    || Array.isArray(capabilitySupplement.capabilities)
+  ) {
+    throw new Error('collaboration capability supplement has an unsupported contract');
   }
   if (!Array.isArray(manifest.suites) || manifest.suites.length !== COLLAB_GATE_SUITES.length) {
     throw new Error('collaboration case inventory must declare exactly 15 suites');
@@ -135,7 +209,19 @@ export const loadCaseInventory = ({
     allCases.push(...suite.cases);
   }
   const knownCases = new Set(allCases);
-  for (const [name, capability] of Object.entries(manifest.capabilities || {})) {
+  const capabilities = {
+    ...(manifest.capabilities || {}),
+  };
+  for (const [name, capability] of Object.entries(capabilitySupplement.capabilities)) {
+    if (
+      capabilities[name] !== undefined
+      && !isDeepStrictEqual(capabilities[name], capability)
+    ) {
+      throw new Error(`collaboration capability supplement conflicts with inventory: ${name}`);
+    }
+    capabilities[name] = capability;
+  }
+  for (const [name, capability] of Object.entries(capabilities)) {
     if (
       !Array.isArray(capability?.platforms)
       || !Array.isArray(capability?.positiveCases)
@@ -151,7 +237,10 @@ export const loadCaseInventory = ({
       }
     }
   }
-  const canonical = canonicalManifest(manifest);
+  const canonical = canonicalManifest({
+    ...manifest,
+    capabilities,
+  });
   return {
     ...canonical,
     manifestPath,
@@ -183,6 +272,7 @@ export const capabilityStatusesForPlatform = (inventory, {
         : !executableSupported
           ? `missing ${capability.executable}`
           : null,
+      platforms: capability.platforms,
       positiveCases: capability.positiveCases,
       negativeCases: capability.negativeCases,
     }];
