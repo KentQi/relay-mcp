@@ -297,7 +297,30 @@ const sbplString = (value) =>
   `"${String(value).replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
 
 const sbplRegex = (value) =>
-  `#"^${String(value).replace(/[\\"]/g, '\\$&')}$"`;
+  `#"${String(value).replaceAll('"', '\\"')}"`;
+
+const regexLiteral = (value) =>
+  String(value).replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+
+const scopeSegmentPattern = (segment) =>
+  segment
+    .split('*')
+    .map(regexLiteral)
+    .join('[^/]*');
+
+const scopePathPattern = (workspaceRoot, scope) => {
+  const segments = scope.split('/');
+  const recursive = segments.at(-1) === '**';
+  const pathSegments = recursive ? segments.slice(0, -1) : segments;
+  const scopePattern = pathSegments.map(scopeSegmentPattern).join('/');
+  const root = workspaceRoot.length > 1 && workspaceRoot.endsWith(path.sep)
+    ? workspaceRoot.slice(0, -1)
+    : workspaceRoot;
+  const absolute = scopePattern
+    ? `${regexLiteral(root)}${root === path.sep ? '' : path.sep}${scopePattern}`
+    : regexLiteral(root);
+  return `^${absolute}${recursive ? '(/.*)?' : ''}$`;
+};
 
 const normalizeScopes = (workspaceRoot, writeScope) => {
   const normalized = normalizeCollabRequest({
@@ -348,19 +371,22 @@ const protectedScope = (scope) => {
 };
 
 const allowRule = (workspaceRoot, scope) => {
-  const absolute = path.resolve(workspaceRoot, ...scope.split('/'));
-  if (scope.endsWith('/**')) {
-    const prefix = absolute.slice(0, -3);
+  const recursivePrefix = scope === '**'
+    ? ''
+    : scope.endsWith('/**')
+      ? scope.slice(0, -3)
+      : null;
+  if (recursivePrefix !== null && !recursivePrefix.includes('*')) {
+    const prefix = path.resolve(
+      workspaceRoot,
+      ...recursivePrefix.split('/').filter(Boolean),
+    );
     return `(allow file-write* (subpath ${sbplString(prefix)}))`;
   }
-  if (scope.includes('*') || scope.includes('?')) {
-    const regex = absolute
-      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-      .replaceAll('**', '.*')
-      .replaceAll('*', '[^/]*')
-      .replaceAll('?', '[^/]');
-    return `(allow file-write* (regex ${sbplRegex(regex)}))`;
+  if (scope.includes('*')) {
+    return `(allow file-write* (regex ${sbplRegex(scopePathPattern(workspaceRoot, scope))}))`;
   }
+  const absolute = path.resolve(workspaceRoot, ...scope.split('/'));
   return `(allow file-write* (literal ${sbplString(absolute)}))`;
 };
 

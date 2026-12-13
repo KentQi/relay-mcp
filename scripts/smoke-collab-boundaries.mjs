@@ -24,7 +24,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import * as moduleHooks from 'node:module';
 import test from 'node:test';
-import { collabConstraintsDigest } from '../src/engines/collab/contract.mjs';
+import {
+  collabConstraintsDigest,
+  collabWriteScopeAllows,
+} from '../src/engines/collab/contract.mjs';
 import {
   createApprovalStore,
   executionPolicyForProfile,
@@ -73,6 +76,99 @@ const sha256 = (value) =>
   `sha256:${createHash('sha256').update(value).digest('hex')}`;
 
 const hasSandbox = process.platform === 'darwin' && existsSync('/usr/bin/sandbox-exec');
+
+const runFencedWrite = (fence, target, content) => {
+  const wrapped = fence.wrapInvocation({
+    binary: process.execPath,
+    args: [
+      '-e',
+      "require('node:fs').writeFileSync(process.argv[1], process.argv[2]);",
+      target,
+      content,
+    ],
+  });
+  return spawnSync(wrapped.binary, wrapped.args, {
+    cwd: fence.workspaceRoot,
+    env: fence.env,
+    encoding: 'utf8',
+  });
+};
+
+const assertExecutionFenceRootIsLiteral = async () => {
+  const parent = realpathSync.native(
+    mkdtempSync(path.join(tmpdir(), 'relay-fence-root-metachar-')),
+  );
+  const workspace = path.join(parent, 'ws*star');
+  const sibling = path.join(parent, 'wsEVILstar');
+  mkdirSync(path.join(workspace, 'src'), { recursive: true });
+  mkdirSync(path.join(sibling, 'src'), { recursive: true });
+  mkdirSync(path.join(workspace, '.tmp'), { recursive: true });
+  try {
+    const created = await createCollabExecutionFence({
+      workspaceRoot: workspace,
+      writeScope: ['src/*'],
+      tempRoot: path.join(workspace, '.tmp'),
+    });
+    assert.equal(created.ok, true, created.message);
+
+    const allowedTarget = path.join(created.fence.workspaceRoot, 'src', 'allowed.txt');
+    const allowed = runFencedWrite(created.fence, allowedTarget, 'allowed\n');
+    assert.equal(allowed.status, 0, allowed.stderr || allowed.stdout);
+    assert.equal(readFileSync(allowedTarget, 'utf8'), 'allowed\n');
+
+    const escapedTarget = path.join(sibling, 'src', 'escaped.txt');
+    const escaped = runFencedWrite(created.fence, escapedTarget, 'escaped\n');
+    assert.notEqual(escaped.status, 0);
+    assert.equal(existsSync(escapedTarget), false);
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+};
+
+const assertExecutionFenceGlobScopeSemantics = async () => {
+  const root = realpathSync.native(
+    mkdtempSync(path.join(tmpdir(), 'relay-fence-scope-glob-')),
+  );
+  mkdirSync(path.join(root, 'src', 'one', 'nested'), { recursive: true });
+  mkdirSync(path.join(root, 'other'), { recursive: true });
+  mkdirSync(path.join(root, '.tmp'), { recursive: true });
+  try {
+    const cases = [
+      {
+        writeScope: ['src/*.mjs'],
+        allowedPath: 'src/entry.mjs',
+        deniedPath: 'src/entry.tmp',
+      },
+      {
+        writeScope: ['src/*/**'],
+        allowedPath: 'src/one/nested/output.txt',
+        deniedPath: 'other/output.txt',
+      },
+    ];
+    for (const item of cases) {
+      assert.equal(collabWriteScopeAllows(item.writeScope, item.allowedPath), true);
+      assert.equal(collabWriteScopeAllows(item.writeScope, item.deniedPath), false);
+      const created = await createCollabExecutionFence({
+        workspaceRoot: root,
+        writeScope: item.writeScope,
+        tempRoot: path.join(root, '.tmp'),
+      });
+      assert.equal(created.ok, true, created.message);
+
+      const allowedTarget = path.join(root, ...item.allowedPath.split('/'));
+      const allowed = runFencedWrite(created.fence, allowedTarget, 'allowed\n');
+      assert.equal(allowed.status, 0, allowed.stderr || allowed.stdout);
+      assert.equal(readFileSync(allowedTarget, 'utf8'), 'allowed\n');
+
+      const deniedTarget = path.join(root, ...item.deniedPath.split('/'));
+      const denied = runFencedWrite(created.fence, deniedTarget, 'denied\n');
+      assert.notEqual(denied.status, 0);
+      assert.equal(existsSync(deniedTarget), false);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+};
 
 const git = (cwd, ...args) => {
   const result = spawnSync('git', ['-C', cwd, ...args], {
@@ -165,6 +261,8 @@ test('native_execution_backend_observation_is_explicit', async () => {
       assert.throws(() => { observed.fence.wrapInvocation = (invocation) => invocation; }, TypeError);
       assert.throws(() => observed.fence.writeScope.push('**'), TypeError);
       assert.throws(() => { observed.fence.env.TMPDIR = repo.root; }, TypeError);
+      await assertExecutionFenceRootIsLiteral();
+      await assertExecutionFenceGlobScopeSemantics();
       const linkedWorkspace = path.join(repo.root, 'fence-linked-temp');
       mkdirSync(linkedWorkspace, { recursive: true });
       symlinkSync(tmpdir(), path.join(linkedWorkspace, '.tmp'), 'dir');
