@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import {
+  constants as fsConstants,
   existsSync,
   chmodSync,
   linkSync,
@@ -80,6 +81,12 @@ const { CollabStore } = await import('../src/engines/collab/store.mjs');
 
 const sha256 = (value) =>
   `sha256:${createHash('sha256').update(value).digest('hex')}`;
+const hasDescriptorBoundFileArtifactReads =
+  typeof process.getuid === 'function'
+  && Number.isInteger(fsConstants.O_DIRECTORY)
+  && fsConstants.O_DIRECTORY !== 0
+  && Number.isInteger(fsConstants.O_NOFOLLOW)
+  && fsConstants.O_NOFOLLOW !== 0;
 
 const hasSandbox = process.platform === 'darwin' && existsSync('/usr/bin/sandbox-exec');
 
@@ -3673,8 +3680,13 @@ test('result_mode_uses_isolated_workspace_and_can_register_git_input_hash', asyn
       ref: { kind: 'file', path: 'report.json' },
       expectedSha256: sha256('{"status":"ok"}\n'),
     });
-    assert.equal(artifact.ok, true, artifact.message);
-    assert.equal(artifact.artifact.sha256, sha256('{"status":"ok"}\n'));
+    if (hasDescriptorBoundFileArtifactReads) {
+      assert.equal(artifact.ok, true, artifact.message);
+      assert.equal(artifact.artifact.sha256, sha256('{"status":"ok"}\n'));
+    } else {
+      assert.equal(artifact.ok, false);
+      assert.equal(artifact.code, 'artifact_read_capability_unavailable');
+    }
 
     const gitInput = await manager.manager.recordArtifact({
       runId: 'run-result',
@@ -4193,6 +4205,422 @@ test('_actual_fence_blocks_profile_reads_and_network_or_reports_absent_backend',
   }
 });
 
+test('_file_artifact_read_cannot_switch_to_an_external_parent_after_realpath', async () => {
+  const repo = createRepository();
+  const outside = mkdtempSync(path.join(tmpdir(), 'relay-collab-artifact-swap-'));
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const runId = 'run-artifact-parent-swap';
+  const created = await manager.manager.createWriterWorktree({
+    runId,
+    nodeId: 'node-a',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/a/**'],
+  });
+  assert.equal(created.ok, true, created.message);
+
+  const artifactParent = path.join(created.worktree.path, 'src', 'a');
+  const artifactTarget = path.join(artifactParent, 'artifact.txt');
+  const savedParent = path.join(created.worktree.path, 'src', 'a-before-swap');
+  const safeBytes = 'contained artifact\n';
+  const outsideBytes = 'outside secret bytes\n';
+  writeFileSync(artifactTarget, safeBytes);
+  writeFileSync(path.join(outside, 'artifact.txt'), outsideBytes);
+
+  const preloadPath = path.join(outside, 'inject-artifact-parent-swap.cjs');
+  writeFileSync(preloadPath, `
+    const fs = require('node:fs');
+    const fsPromises = require('node:fs/promises');
+    const path = require('node:path');
+    const { syncBuiltinESMExports } = require('node:module');
+    const originalRealpath = fsPromises.realpath.bind(fsPromises);
+    let swapped = false;
+    fsPromises.realpath = async function injectedArtifactParentSwap(target, options) {
+      const resolved = await originalRealpath(target, options);
+      if (!swapped && path.resolve(String(target)) === process.env.RELAY_ARTIFACT_TARGET) {
+        swapped = true;
+        fs.renameSync(
+          process.env.RELAY_ARTIFACT_PARENT,
+          process.env.RELAY_ARTIFACT_SAVED_PARENT,
+        );
+        fs.symlinkSync(
+          process.env.RELAY_ARTIFACT_OUTSIDE,
+          process.env.RELAY_ARTIFACT_PARENT,
+          process.platform === 'win32' ? 'junction' : 'dir',
+        );
+      }
+      return resolved;
+    };
+    syncBuiltinESMExports();
+  `, 'utf8');
+
+  const child = spawnSync(process.execPath, [
+    '--require',
+    preloadPath,
+    '--input-type=module',
+    '-e',
+    `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      const { createCollabWorktreeManager } = await import(
+        process.env.RELAY_WORKTREES_URL
+      );
+      const manager = createCollabWorktreeManager({
+        controlRoot: process.env.RELAY_ARTIFACT_CONTROL_ROOT,
+      });
+      const result = await manager.manager.recordArtifact({
+        runId: process.env.RELAY_ARTIFACT_RUN_ID,
+        nodeId: 'node-a',
+        turnId: 'turn-artifact-parent-swap',
+        ref: { kind: 'file', path: 'src/a/artifact.txt' },
+      });
+      const statePath = path.join(
+        process.env.RELAY_ARTIFACT_CONTROL_ROOT,
+        '.relay',
+        'collab',
+        process.env.RELAY_ARTIFACT_RUN_ID,
+        'artifacts.json',
+      );
+      let state = null;
+      try {
+        state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      } catch {}
+      let durableText = null;
+      const durablePath = result.ok && result.artifact.durableBytes
+        ? path.join(
+            process.env.RELAY_ARTIFACT_CONTROL_ROOT,
+            ...result.artifact.durableBytes.path.split('/'),
+          )
+        : null;
+      if (durablePath) {
+        try {
+          durableText = fs.readFileSync(durablePath, 'utf8');
+        } catch {}
+      }
+      process.stdout.write(JSON.stringify({
+        result: {
+          ok: result.ok,
+          status: result.status,
+          code: result.code,
+          message: result.message,
+        },
+        state,
+        durableText,
+      }));
+    `,
+  ], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      RELAY_ARTIFACT_CONTROL_ROOT: repo.root,
+      RELAY_ARTIFACT_OUTSIDE: outside,
+      RELAY_ARTIFACT_PARENT: artifactParent,
+      RELAY_ARTIFACT_RUN_ID: runId,
+      RELAY_ARTIFACT_SAVED_PARENT: savedParent,
+      RELAY_ARTIFACT_TARGET: artifactTarget,
+      RELAY_WORKTREES_URL: WORKTREES_URL,
+    },
+  });
+
+  try {
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+    const observed = JSON.parse(child.stdout);
+    assert.doesNotMatch(JSON.stringify(observed), /outside secret bytes/);
+    assert.notEqual(
+      observed.state?.artifacts?.some(
+        (artifact) => artifact.sha256 === sha256(outsideBytes),
+      ),
+      true,
+    );
+    if (observed.result.ok) {
+      assert.equal(observed.durableText, safeBytes);
+      assert.equal(observed.state.artifacts.length, 1);
+      assert.equal(observed.state.artifacts[0].sha256, sha256(safeBytes));
+    } else {
+      assert.ok(
+        [
+          'artifact_identity_changed',
+          'artifact_read_capability_unavailable',
+          'path_escape',
+          'symlink_escape',
+        ].includes(observed.result.code),
+        JSON.stringify(observed.result),
+      );
+      assert.equal(observed.state, null);
+    }
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('_durable_artifact_verification_never_falls_back_to_the_replaced_path', async () => {
+  const repo = createRepository();
+  const outside = mkdtempSync(path.join(tmpdir(), 'relay-durable-artifact-swap-'));
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const runId = 'run-durable-parent-swap';
+  const created = await manager.manager.createWriterWorktree({
+    runId,
+    nodeId: 'node-a',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/a/**'],
+  });
+  assert.equal(created.ok, true, created.message);
+  const safeBytes = 'durable safe bytes\n';
+  writeFileSync(path.join(created.worktree.path, 'src', 'a', 'artifact.txt'), safeBytes);
+  const recorded = await manager.manager.recordArtifact({
+    runId,
+    nodeId: 'node-a',
+    turnId: 'turn-durable-parent-swap',
+    ref: { kind: 'file', path: 'src/a/artifact.txt' },
+  });
+  if (!hasDescriptorBoundFileArtifactReads) {
+    assert.equal(recorded.ok, false);
+    assert.equal(recorded.code, 'artifact_read_capability_unavailable');
+    assert.equal(
+      existsSync(path.join(repo.root, '.relay', 'collab', runId, 'artifact-bytes')),
+      false,
+    );
+    rmSync(repo.root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+    return;
+  }
+  assert.equal(recorded.ok, true, recorded.message);
+
+  const durablePath = path.join(
+    repo.root,
+    ...recorded.artifact.durableBytes.path.split('/'),
+  );
+  const durableParent = path.dirname(durablePath);
+  const savedParent = `${durableParent}-before-swap`;
+  writeFileSync(path.join(outside, path.basename(durablePath)), 'outside durable secret\n');
+  const readMarker = path.join(outside, 'path-read-marker');
+  const preloadPath = path.join(outside, 'inject-durable-parent-swap.cjs');
+  writeFileSync(preloadPath, `
+    const fs = require('node:fs');
+    const fsPromises = require('node:fs/promises');
+    const path = require('node:path');
+    const { syncBuiltinESMExports } = require('node:module');
+    const originalLstat = fsPromises.lstat.bind(fsPromises);
+    const originalReadFile = fsPromises.readFile.bind(fsPromises);
+    let swapped = false;
+    fsPromises.lstat = async function injectedDurableParentSwap(target, options) {
+      const info = await originalLstat(target, options);
+      if (!swapped && path.resolve(String(target)) === process.env.RELAY_DURABLE_PATH) {
+        swapped = true;
+        fs.renameSync(
+          process.env.RELAY_DURABLE_PARENT,
+          process.env.RELAY_DURABLE_SAVED_PARENT,
+        );
+        fs.symlinkSync(
+          process.env.RELAY_DURABLE_OUTSIDE,
+          process.env.RELAY_DURABLE_PARENT,
+          process.platform === 'win32' ? 'junction' : 'dir',
+        );
+      }
+      return info;
+    };
+    fsPromises.readFile = async function observedDurableRead(target, options) {
+      if (path.resolve(String(target)) === process.env.RELAY_DURABLE_PATH) {
+        fs.writeFileSync(process.env.RELAY_DURABLE_MARKER, 'path-read');
+      }
+      return originalReadFile(target, options);
+    };
+    syncBuiltinESMExports();
+  `, 'utf8');
+
+  const child = spawnSync(process.execPath, [
+    '--require',
+    preloadPath,
+    '--input-type=module',
+    '-e',
+    `
+      import fs from 'node:fs';
+      const { createCollabWorktreeManager } = await import(
+        process.env.RELAY_WORKTREES_URL
+      );
+      const manager = createCollabWorktreeManager({
+        controlRoot: process.env.RELAY_DURABLE_CONTROL_ROOT,
+      });
+      const result = await manager.manager.verifyArtifact({
+        runId: process.env.RELAY_DURABLE_RUN_ID,
+        artifactId: process.env.RELAY_DURABLE_ARTIFACT_ID,
+      });
+      let outsidePathRead = false;
+      try {
+        outsidePathRead = fs.readFileSync(
+          process.env.RELAY_DURABLE_MARKER,
+          'utf8',
+        ).trim() === 'path-read';
+      } catch {}
+      process.stdout.write(JSON.stringify({
+        result: {
+          ok: result.ok,
+          status: result.status,
+          code: result.code,
+          message: result.message,
+        },
+        outsidePathRead,
+      }));
+    `,
+  ], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      RELAY_DURABLE_ARTIFACT_ID: recorded.artifact.artifactId,
+      RELAY_DURABLE_CONTROL_ROOT: repo.root,
+      RELAY_DURABLE_MARKER: readMarker,
+      RELAY_DURABLE_OUTSIDE: outside,
+      RELAY_DURABLE_PARENT: durableParent,
+      RELAY_DURABLE_PATH: durablePath,
+      RELAY_DURABLE_RUN_ID: runId,
+      RELAY_DURABLE_SAVED_PARENT: savedParent,
+      RELAY_WORKTREES_URL: WORKTREES_URL,
+    },
+  });
+
+  try {
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+    const observed = JSON.parse(child.stdout);
+    assert.equal(observed.outsidePathRead, false);
+    assert.equal(observed.result.ok, true, JSON.stringify(observed.result));
+    assert.equal(observed.result.code, undefined);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('_metadata_only_file_artifact_verification_remains_compatible', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const runId = 'run-metadata-only-artifact';
+  const created = await manager.manager.createWriterWorktree({
+    runId,
+    nodeId: 'node-a',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/a/**'],
+  });
+  assert.equal(created.ok, true, created.message);
+  try {
+    const bytes = 'metadata-only compatible\n';
+    writeFileSync(path.join(created.worktree.path, 'src', 'a', 'artifact.txt'), bytes);
+    const recorded = await manager.manager.recordArtifact({
+      runId,
+      nodeId: 'node-a',
+      turnId: 'turn-metadata-only',
+      ref: { kind: 'file', path: 'src/a/artifact.txt' },
+      expectedSha256: sha256(bytes),
+    });
+  if (!hasDescriptorBoundFileArtifactReads) {
+    assert.equal(recorded.ok, false);
+    assert.equal(recorded.code, 'artifact_read_capability_unavailable');
+    return;
+  }
+    assert.equal(recorded.ok, true, recorded.message);
+    const statePath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      runId,
+      'artifacts.json',
+    );
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    delete state.artifacts[0].durableBytes;
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+
+    const verified = await manager.manager.verifyArtifact({
+      runId,
+      artifactId: recorded.artifact.artifactId,
+    });
+    assert.equal(verified.ok, true, verified.message);
+    assert.equal(verified.actual, sha256(bytes));
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('_file_artifact_read_without_owner_identity_capability_fails_before_persistence', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const runId = 'run-artifact-capability';
+  const created = await manager.manager.createWriterWorktree({
+    runId,
+    nodeId: 'node-a',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/a/**'],
+  });
+  assert.equal(created.ok, true, created.message);
+  writeFileSync(path.join(created.worktree.path, 'src', 'a', 'artifact.txt'), 'capability\n');
+  try {
+    const child = spawnSync(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `
+        import fs from 'node:fs';
+        import path from 'node:path';
+        process.getuid = undefined;
+        const { createCollabWorktreeManager } = await import(
+          process.env.RELAY_CAPABILITY_WORKTREES_URL
+        );
+        const manager = createCollabWorktreeManager({
+          controlRoot: process.env.RELAY_CAPABILITY_CONTROL_ROOT,
+        });
+        const result = await manager.manager.recordArtifact({
+          runId: process.env.RELAY_CAPABILITY_RUN_ID,
+          nodeId: 'node-a',
+          turnId: 'turn-artifact-capability',
+          ref: { kind: 'file', path: 'src/a/artifact.txt' },
+        });
+        const statePath = path.join(
+          process.env.RELAY_CAPABILITY_CONTROL_ROOT,
+          '.relay',
+          'collab',
+          process.env.RELAY_CAPABILITY_RUN_ID,
+          'artifacts.json',
+        );
+        process.stdout.write(JSON.stringify({
+          result: {
+            ok: result.ok,
+            status: result.status,
+            code: result.code,
+            details: result.details,
+          },
+          stateExists: fs.existsSync(statePath),
+        }));
+      `,
+    ], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        RELAY_CAPABILITY_CONTROL_ROOT: repo.root,
+        RELAY_CAPABILITY_RUN_ID: runId,
+        RELAY_CAPABILITY_WORKTREES_URL: WORKTREES_URL,
+      },
+    });
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+    const observed = JSON.parse(child.stdout);
+    assert.equal(observed.result.ok, false);
+    assert.equal(observed.result.status, 'capability_unavailable');
+    assert.equal(observed.result.code, 'artifact_read_capability_unavailable');
+    assert.equal(observed.result.details.capability, 'descriptor_bound_file_identity');
+    assert.ok(observed.result.details.unavailableFields.includes('uid'));
+    assert.equal(observed.stateExists, false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
 test('_artifact_runtime_state_rejects_parent_symlink', async () => {
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
@@ -4225,7 +4653,7 @@ test('_artifact_runtime_state_rejects_parent_symlink', async () => {
   }
 });
 
-test('_artifact_runtime_state_corruption_fails_closed', async () => {
+test('_artifact_runtime_state_corruption_fails_closed', async (t) => {
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });
   const created = await manager.manager.createWriterWorktree({
@@ -4237,6 +4665,11 @@ test('_artifact_runtime_state_corruption_fails_closed', async () => {
     writeScope: ['src/a/**'],
   });
   assert.equal(created.ok, true, created.message);
+  if (!hasDescriptorBoundFileArtifactReads) {
+    t.skip('descriptor-bound file artifact reads are unavailable on this platform');
+    rmSync(repo.root, { recursive: true, force: true });
+    return;
+  }
   try {
     writeFileSync(path.join(created.worktree.path, 'artifact.txt'), 'content\n');
     writeFileSync(
@@ -4427,11 +4860,16 @@ test('two_writers_get_distinct_worktrees_and_artifact_hash_is_recomputable', asy
       ref: { kind: 'file', path: 'dist/out.txt' },
       expectedSha256: expected,
     });
-    assert.equal(recorded.ok, true, recorded.message);
-    assert.equal(recorded.artifact.runId, 'run-1');
-    assert.equal(recorded.artifact.turnId, 'turn-artifact');
-    assert.deepEqual(recorded.artifact.ref, { kind: 'file', path: 'dist/out.txt' });
-    assert.equal(recorded.artifact.sha256, expected);
+    if (hasDescriptorBoundFileArtifactReads) {
+      assert.equal(recorded.ok, true, recorded.message);
+      assert.equal(recorded.artifact.runId, 'run-1');
+      assert.equal(recorded.artifact.turnId, 'turn-artifact');
+      assert.deepEqual(recorded.artifact.ref, { kind: 'file', path: 'dist/out.txt' });
+      assert.equal(recorded.artifact.sha256, expected);
+    } else {
+      assert.equal(recorded.ok, false);
+      assert.equal(recorded.code, 'artifact_read_capability_unavailable');
+    }
 
     const gitArtifact = await manager.manager.recordArtifact({
       runId: 'run-1',
@@ -4451,22 +4889,24 @@ test('two_writers_get_distinct_worktrees_and_artifact_hash_is_recomputable', asy
     assert.equal(crossNode.ok, false);
     assert.equal(crossNode.code, 'invalid_request');
 
-    writeFileSync(path.join(first.worktree.path, 'dist', 'out.txt'), 'tampered\n');
-    const verified = await manager.manager.verifyArtifact({
-      runId: 'run-1',
-      artifactId: recorded.artifact.artifactId,
-    });
-    assert.equal(verified.ok, true, JSON.stringify(verified));
-    assert.equal(verified.actual, expected);
-    const durablePath = path.join(repo.root, ...verified.artifact.durableBytes.path.split('/'));
-    chmodSync(durablePath, 0o600);
-    writeFileSync(durablePath, 'durable tampered\n');
-    const durableTampered = await manager.manager.verifyArtifact({
-      runId: 'run-1',
-      artifactId: recorded.artifact.artifactId,
-    });
-    assert.equal(durableTampered.ok, false);
-    assert.equal(durableTampered.code, 'artifact_bytes_mismatch');
+    if (hasDescriptorBoundFileArtifactReads) {
+      writeFileSync(path.join(first.worktree.path, 'dist', 'out.txt'), 'tampered\n');
+      const verified = await manager.manager.verifyArtifact({
+        runId: 'run-1',
+        artifactId: recorded.artifact.artifactId,
+      });
+      assert.equal(verified.ok, true, JSON.stringify(verified));
+      assert.equal(verified.actual, expected);
+      const durablePath = path.join(repo.root, ...verified.artifact.durableBytes.path.split('/'));
+      chmodSync(durablePath, 0o600);
+      writeFileSync(durablePath, 'durable tampered\n');
+      const durableTampered = await manager.manager.verifyArtifact({
+        runId: 'run-1',
+        artifactId: recorded.artifact.artifactId,
+      });
+      assert.equal(durableTampered.ok, false);
+      assert.equal(durableTampered.code, 'artifact_bytes_mismatch');
+    }
 
     writeFileSync(path.join(second.worktree.path, '.env'), 'TOKEN=local-only\n');
     const preserved = await manager.manager.releaseWriterWorktree({
@@ -4478,30 +4918,32 @@ test('two_writers_get_distinct_worktrees_and_artifact_hash_is_recomputable', asy
     assert.match(preserved.message, /untracked|ignored|dirty|local/i);
     assert.equal(existsSync(second.worktree.path), true);
 
-    const outside = mkdtempSync(path.join(tmpdir(), 'relay-collab-artifact-outside-'));
-    writeFileSync(path.join(outside, 'secret.txt'), 'outside\n');
-    symlinkSync(path.join(outside, 'secret.txt'), path.join(first.worktree.path, 'linked-secret.txt'));
-    const linked = await manager.manager.recordArtifact({
-      runId: 'run-1',
-      nodeId: 'node-a',
-      turnId: 'turn-link',
-      ref: { kind: 'file', path: 'linked-secret.txt' },
-    });
-    assert.equal(linked.ok, false);
-    assert.match(linked.message, /symbolic|symlink|符号链接/i);
+    if (hasDescriptorBoundFileArtifactReads) {
+      const outside = mkdtempSync(path.join(tmpdir(), 'relay-collab-artifact-outside-'));
+      writeFileSync(path.join(outside, 'secret.txt'), 'outside\n');
+      symlinkSync(path.join(outside, 'secret.txt'), path.join(first.worktree.path, 'linked-secret.txt'));
+      const linked = await manager.manager.recordArtifact({
+        runId: 'run-1',
+        nodeId: 'node-a',
+        turnId: 'turn-link',
+        ref: { kind: 'file', path: 'linked-secret.txt' },
+      });
+      assert.equal(linked.ok, false);
+      assert.match(linked.message, /symbolic|symlink|符号链接/i);
 
-    const hardTarget = path.join(outside, 'hard-target.txt');
-    writeFileSync(hardTarget, 'outside\n');
-    linkSync(hardTarget, path.join(first.worktree.path, 'hard-linked.txt'));
-    const hardArtifact = await manager.manager.recordArtifact({
-      runId: 'run-1',
-      nodeId: 'node-a',
-      turnId: 'turn-hardlink',
-      ref: { kind: 'file', path: 'hard-linked.txt' },
-    });
-    assert.equal(hardArtifact.ok, false);
-    assert.equal(hardArtifact.code, 'hardlink_target');
-    rmSync(outside, { recursive: true, force: true });
+      const hardTarget = path.join(outside, 'hard-target.txt');
+      writeFileSync(hardTarget, 'outside\n');
+      linkSync(hardTarget, path.join(first.worktree.path, 'hard-linked.txt'));
+      const hardArtifact = await manager.manager.recordArtifact({
+        runId: 'run-1',
+        nodeId: 'node-a',
+        turnId: 'turn-hardlink',
+        ref: { kind: 'file', path: 'hard-linked.txt' },
+      });
+      assert.equal(hardArtifact.ok, false);
+      assert.equal(hardArtifact.code, 'hardlink_target');
+      rmSync(outside, { recursive: true, force: true });
+    }
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }

@@ -25,7 +25,7 @@ created: 2026-12-13
 | PARTIAL | 42 | 25 | 6 | 11 | 0 |
 | REMAINING | 15 | 15 | 0 | 0 | 0 |
 | REFUTED（缺陷仍在） | 5 | 5 | 0 | 0 | 0 |
-| 排除维持 / 排除前提失效 | 1 / 1 | 0 | 0 | 0 | 2 |
+| 排除维持 / 重开修复 | 1 / 1 | 0 | 0 | 0 | 2 |
 
 原“已复核”的 50 条中有 6 条降为 PARTIAL：F-16、F-27、F-55、N-10、N-20、N-22。
 
@@ -184,10 +184,12 @@ CI 事实已核：push run `49112118485` 与 PR run `49112124051` 均为 15/15 s
 - 后果：本地 DoS / 路径替换；credential 有 assertPrivateFile/ownerUid 兜底，未证跨用户冒充。
 
 ### V5-25 R-02 排除前提失效：artifact 内容已被物化，且存在 realpath→readFile TOCTOU
-- 文件：`src/engines/collab/worktrees.mjs:193-305, 3011-3015, 3439-3463`
+- 文件：`src/engines/collab/worktrees.mjs` 的 artifact descriptor reader、durable artifact reader、`recordArtifact`/`verifyArtifact`
 - 事实：v5 新增 artifact-bytes 内容物化（写 `.relay/collab/<run>/artifact-bytes/<id>.blob`，0400），原排除依据“只存摘要与长度、生产不物化内容”不再成立；`recordArtifact`/`verifyArtifact` 在 realpath 校验后按路径 readFile，节点可在窗口内替换 symlink，以宿主权限读取同 UID 任意文件并把内容写入 artifact store。
 - 现有边界用例只测静态 symlink/hardlink，无竞态。
-- 处理：R-02 需要重新纳入威胁模型并由用户裁决，不再维持“不可达”排除。
+- Task 9A 裁决：R-02 重新纳入威胁模型并关闭，不再维持“不可达”或“生产不物化敏感内容”的排除。
+- 修复：文件 artifact 与 durable bytes 均先打开 descriptor，再以同一 descriptor 校验 kind、owner、nlink、size、device/inode/birthtime，并复核完整父目录链；读取只调用该 descriptor 的 `readFile`，不再从已校验路径二次读取。确定性父目录替换见证覆盖注册与 durable 验证。
+- 能力边界：所需 `O_DIRECTORY`、`O_NOFOLLOW`、bigint 身份字段或当前 UID 不可用时，file artifact 以 `artifact_read_capability_unavailable` fail closed，且不会进入 durable 写入。Git artifact 与不持久字节的旧 metadata-only 文件记录保持兼容。
 
 ### V5-26 Codex 序列化恢复在默认配置必然失败
 - 文件：`src/engines/collab/adapters/codex-app-server.mjs:1457, 1728, 2077`；`runtime.mjs:812, 1963-1967, 1986`
@@ -332,7 +334,7 @@ CI 事实已核：push run `49112118485` 与 PR run `49112124051` 均为 15/15 s
 | 案号 | 终审 | 说明 |
 |---|---|---|
 | R-01 | 排除维持 | 未新增跨身份 token 通道；同 UID 主动伪造仍在威胁模型外 |
-| R-02 | 排除前提失效，重开 | v5 已物化 artifact 内容，且 realpath→readFile 存在 TOCTOU（V5-25） |
+| R-02 | 重开并修复 | v5 已物化 artifact 内容；V5-25 改由 descriptor-bound 身份校验与读取处理，不再排除为不可达 |
 
 ## 6. FIXED 清单（139）
 
@@ -379,7 +381,7 @@ CI 事实已核：push run `49112118485` 与 PR run `49112124051` 均为 15/15 s
 
 1. **先修 9 项阻断**：V5-01（围栏根元字符/转义）、V5-02（取消终态守卫）、V5-03（result finalize 验收路径）、V5-04（Kimi 超时隔离）、V5-05（恢复保留 sibling）、V5-06（rebuild code 归一）、V5-07（Windows exit 观测）、V5-08（settle 缺证据恢复）、V5-09（failed 节点 resume）。
 2. 再修中危中的“永久锁死/错误终态”类：V5-14、V5-15、V5-16、V5-20、V5-21、V5-22、V5-23、V5-26、V5-27。
-3. 安全与验证面：V5-25（R-02 重开裁决）、V5-17/V5-18（fail-closed 与 scope 一致性）、V5-10/V5-11（CI 自测语义化 + YAML 解析）、V5-12/V5-13（Git 隔离取舍）。
+3. 安全与验证面：V5-25（R-02 已重开并修复）、V5-17/V5-18（fail-closed 与 scope 一致性）、V5-10/V5-11（CI 自测语义化 + YAML 解析）、V5-12/V5-13（Git 隔离取舍）。
 4. 覆盖缺口：V5-29、V5-30、V5-31、V5-32 及 §7 的具名化补强。
 5. 修完后按同一分片再做一轮独立复核；P8 三端验收另行授权。
 
