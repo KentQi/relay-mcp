@@ -13,6 +13,7 @@ import {
   rename,
   stat,
   truncate,
+  unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
 import { DEFAULT_LEGACY_WRITER_GUARD_VERSION, readManifestConfig } from '../../config.mjs';
@@ -34,6 +35,10 @@ export const COLLAB_REL = '.relay/collab';
 export const COLLAB_BINDING_REL = path.join(COLLAB_REL, 'bindings.json');
 export const COLLAB_WRITERS_REL = path.join(COLLAB_REL, 'writers.json');
 export const COLLAB_SETTLEMENT_INDEX_REL = path.join(COLLAB_REL, 'settlements.json');
+const COLLAB_CLAIM_REFRESH_JOURNAL_REL = path.join(
+  COLLAB_REL,
+  '.claim-refresh-journal',
+);
 export const COLLAB_BINDING_VERSION = 1;
 export const LEGACY_WRITER_GUARD_VERSION = DEFAULT_LEGACY_WRITER_GUARD_VERSION;
 export const COLLAB_WRITER_REGISTRY_VERSION = 1;
@@ -59,12 +64,14 @@ const MAX_REPLAY_BYTES = 64 * 1024 * 1024;
 const MAX_REPLAY_RECORDS = 100_000;
 const MAX_BOUNDARY_BYTES = 1024 * 1024;
 const MAX_AUTHORITY_CACHE_BYTES = 4 * 1024 * 1024;
+const MAX_CLAIM_REFRESH_JOURNAL_BYTES = MAX_BINDING_LEDGER_BYTES * 2;
 const RECOVERY_DIAGNOSTIC_VERSION = 1;
 const COORDINATOR_CONTROL_RUN_ID = 'coordinator-control';
 const RUN_LOCK_STALE_MS = 120_000;
 const RUN_RECLAIMER_VERSION = 2;
 const RUN_LOCK_VERSION = 2;
 const BINDING_HISTORY_VERSION = 2;
+const CLAIM_REFRESH_JOURNAL_VERSION = 1;
 const BASE_BINDING_MIGRATION_VERSION = 1;
 const BASE_BINDING_MIGRATION_KIND = 'base-era-binding-v1';
 const REPOSITORY_IDENTITY_MIGRATION_VERSION = 1;
@@ -1481,6 +1488,7 @@ const bindingAuthorityViolation = ({
   runState,
   controlRoot,
   expectedStatus,
+  checkPublishedDigest = true,
 }) => {
   const run = runState?.run;
   const intent = runState?.rootBindingIntent;
@@ -1550,10 +1558,13 @@ const bindingAuthorityViolation = ({
     settleReason: null,
   };
   if (
-    !published
-    || published.bindingId !== binding.bindingId
-    || published.generation !== binding.generation
-    || published.recordDigest !== digestOf(publicationRecord)
+    checkPublishedDigest
+    && (
+      !published
+      || published.bindingId !== binding.bindingId
+      || published.generation !== binding.generation
+      || published.recordDigest !== digestOf(publicationRecord)
+    )
   ) {
     return 'active binding record does not match its published digest';
   }
@@ -3045,6 +3056,272 @@ const writeBindings = async (controlRoot, bindings) => {
     version: COLLAB_BINDING_VERSION,
     bindings,
     byteLength,
+  };
+};
+
+const claimRefreshJournalPath = (root, runId) => path.join(
+  root,
+  COLLAB_CLAIM_REFRESH_JOURNAL_REL,
+  `${ensureRunId(runId)}.json`,
+);
+
+const claimRefreshBindingCore = (binding) => {
+  const core = clone(binding);
+  delete core.claimGeneration;
+  delete core.claimRefreshedAt;
+  return core;
+};
+
+const validClaimRefreshJournal = (journal, runId) => (
+  journal
+  && typeof journal === 'object'
+  && !Array.isArray(journal)
+  && journal.version === CLAIM_REFRESH_JOURNAL_VERSION
+  && journal.runId === runId
+  && validateBindingRecord(journal.priorRecord)
+  && validateBindingRecord(journal.refreshedRecord)
+  && journal.priorRecord.status === 'active'
+  && journal.refreshedRecord.status === 'active'
+  && journal.priorRecord.runId === runId
+  && journal.refreshedRecord.runId === runId
+  && journal.priorRecord.bindingId === journal.refreshedRecord.bindingId
+  && journal.priorRecord.generation === journal.refreshedRecord.generation
+  && /^claim:[a-f0-9]{64}$/.test(String(journal.priorRecord.claimGeneration || ''))
+  && /^claim:[a-f0-9]{64}$/.test(String(journal.refreshedRecord.claimGeneration || ''))
+  && journal.priorRecord.claimGeneration !== journal.refreshedRecord.claimGeneration
+  && (
+    journal.priorRecord.claimRefreshedAt == null
+    || validTimestamp(journal.priorRecord.claimRefreshedAt)
+  )
+  && validTimestamp(journal.refreshedRecord.claimRefreshedAt)
+  && canonicalJson(claimRefreshBindingCore(journal.priorRecord))
+    === canonicalJson(claimRefreshBindingCore(journal.refreshedRecord))
+  && journal.priorRecordDigest === digestOf(journal.priorRecord)
+  && journal.refreshedRecordDigest === digestOf(journal.refreshedRecord)
+);
+
+const readClaimRefreshJournal = async (root, runId) => {
+  const directoryRel = COLLAB_CLAIM_REFRESH_JOURNAL_REL;
+  const target = claimRefreshJournalPath(root, runId);
+  await assertNoSymlinkComponents(
+    root,
+    directoryRel,
+    'collaboration claim refresh journal directory',
+  );
+  let info;
+  try {
+    info = await lstat(target, { bigint: true });
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    fail(
+      'binding_history_corrupt',
+      `cannot inspect claim refresh journal for ${runId}: ${error?.message || String(error)}`,
+    );
+  }
+  if (
+    info.isSymbolicLink()
+    || !info.isFile()
+    || info.nlink !== 1n
+    || info.size > BigInt(MAX_CLAIM_REFRESH_JOURNAL_BYTES)
+  ) {
+    fail(
+      'binding_history_corrupt',
+      `claim refresh journal for ${runId} is not a bounded, single-link regular file`,
+    );
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile(target, 'utf8'));
+  } catch (error) {
+    fail(
+      'binding_history_corrupt',
+      `claim refresh journal for ${runId} is invalid: ${error?.message || String(error)}`,
+    );
+  }
+  if (!validClaimRefreshJournal(parsed, runId)) {
+    fail('binding_history_corrupt', `claim refresh journal for ${runId} has an invalid shape`);
+  }
+  return parsed;
+};
+
+const writeClaimRefreshJournal = async (root, journal) => {
+  const target = claimRefreshJournalPath(root, journal.runId);
+  const directory = path.dirname(target);
+  const content = `${JSON.stringify(journal, null, 2)}\n`;
+  if (Buffer.byteLength(content) > MAX_CLAIM_REFRESH_JOURNAL_BYTES) {
+    fail(
+      'binding_store_overflow',
+      `claim refresh journal for ${journal.runId} exceeds ${MAX_CLAIM_REFRESH_JOURNAL_BYTES} bytes`,
+    );
+  }
+  await assertNoSymlinkComponents(
+    root,
+    COLLAB_CLAIM_REFRESH_JOURNAL_REL,
+    'collaboration claim refresh journal directory',
+  );
+  await ensurePrivateDirectory(
+    path.join(root, COLLAB_REL),
+    'collaboration record directory',
+  );
+  await ensurePrivateDirectory(
+    directory,
+    'collaboration claim refresh journal directory',
+  );
+  await writePrivateFileAtomic(
+    target,
+    content,
+    `collaboration claim refresh journal for ${journal.runId}`,
+  );
+};
+
+const clearClaimRefreshJournal = async (root, runId) => {
+  const journal = await readClaimRefreshJournal(root, runId);
+  if (!journal) return;
+  const target = claimRefreshJournalPath(root, runId);
+  await unlink(target);
+  await syncDirectory(path.dirname(target));
+};
+
+const latestPublishedRootBindingHistory = (state) => (
+  rootBindingHistoryFor(state).findLast((entry) => (
+    ['published', 'refreshed'].includes(entry.status)
+  ))
+);
+
+const commitClaimRefreshHistory = async ({
+  root,
+  runId,
+  store,
+  journal,
+}) => store.transact(runId, {}, (state) => {
+  const history = latestPublishedRootBindingHistory(state);
+  if (
+    history?.bindingId !== journal.refreshedRecord.bindingId
+    || history?.generation !== journal.refreshedRecord.generation
+  ) {
+    fail(
+      'binding_history_corrupt',
+      `claim refresh journal for ${runId} lost its durable binding identity`,
+    );
+  }
+  if (history.recordDigest === journal.refreshedRecordDigest) {
+    return { state };
+  }
+  if (history.recordDigest !== journal.priorRecordDigest) {
+    fail(
+      'binding_history_corrupt',
+      `claim refresh journal for ${runId} does not match the prior binding history head`,
+    );
+  }
+  const authorityViolation = bindingAuthorityViolation({
+    binding: journal.refreshedRecord,
+    runState: state,
+    controlRoot: root,
+    expectedStatus: 'active',
+    checkPublishedDigest: false,
+  });
+  if (authorityViolation) {
+    fail(
+      'binding_history_corrupt',
+      `claim refresh journal for ${runId} changed non-refresh binding evidence: ${authorityViolation}`,
+    );
+  }
+  const currentIntent = state.rootBindingIntent;
+  if (
+    currentIntent?.bindingId !== journal.refreshedRecord.bindingId
+    || currentIntent?.generation !== journal.refreshedRecord.generation
+    || currentIntent?.status !== history.status
+  ) {
+    fail(
+      'binding_history_corrupt',
+      `claim refresh journal for ${runId} lost its durable binding intent`,
+    );
+  }
+  currentIntent.status = 'refreshed';
+  currentIntent.refreshedAt = journal.refreshedRecord.claimRefreshedAt;
+  appendRootBindingHistory(state, {
+    bindingId: journal.refreshedRecord.bindingId,
+    generation: journal.refreshedRecord.generation,
+    status: 'refreshed',
+    recordDigest: journal.refreshedRecordDigest,
+    at: journal.refreshedRecord.claimRefreshedAt,
+  });
+  return {
+    state,
+    events: [{
+      type: 'root_binding_claim_refreshed',
+      bindingId: journal.refreshedRecord.bindingId,
+      generation: journal.refreshedRecord.generation,
+    }],
+  };
+});
+
+const reconcileRootBindingClaimRefresh = async ({
+  root,
+  runId,
+  current,
+  index,
+  binding,
+  runState,
+  store,
+}) => {
+  const journal = await readClaimRefreshJournal(root, runId);
+  let reconciledBinding = binding;
+  let reconciledState = runState;
+  if (journal) {
+    const priorMatches = canonicalJson(binding) === canonicalJson(journal.priorRecord);
+    const refreshedMatches = canonicalJson(binding) === canonicalJson(journal.refreshedRecord);
+    if (!priorMatches && !refreshedMatches) {
+      fail(
+        'binding_history_corrupt',
+        `active binding for ${runId} does not match its claim refresh journal`,
+      );
+    }
+    const history = latestPublishedRootBindingHistory(reconciledState);
+    if (history?.recordDigest === journal.refreshedRecordDigest) {
+      if (!refreshedMatches) {
+        fail(
+          'binding_history_corrupt',
+          `claim refresh history for ${runId} advanced before its binding ledger`,
+        );
+      }
+      await clearClaimRefreshJournal(root, runId);
+    } else {
+      if (history?.recordDigest !== journal.priorRecordDigest) {
+        fail(
+          'binding_history_corrupt',
+          `claim refresh journal for ${runId} has no matching prior history head`,
+        );
+      }
+      if (priorMatches) {
+        current.bindings[index] = clone(journal.refreshedRecord);
+        await writeBindings(root, current.bindings);
+      }
+      reconciledBinding = clone(journal.refreshedRecord);
+      reconciledState = await commitClaimRefreshHistory({
+        root,
+        runId,
+        store,
+        journal,
+      });
+      await clearClaimRefreshJournal(root, runId);
+    }
+  }
+  const authorityViolation = bindingAuthorityViolation({
+    binding: reconciledBinding,
+    runState: reconciledState,
+    controlRoot: root,
+    expectedStatus: 'active',
+  });
+  if (authorityViolation) {
+    fail(
+      'binding_history_corrupt',
+      `active binding for ${runId} cannot reconcile its durable history: ${authorityViolation}`,
+    );
+  }
+  return {
+    binding: reconciledBinding,
+    state: reconciledState,
   };
 };
 
@@ -4562,61 +4839,48 @@ export const refreshRootBindingClaim = async ({
       && (!task || record.task === task)
     ));
     if (index < 0) fail('binding_not_found', `active collaboration binding not found for ${runId}`);
-    const binding = current.bindings[index];
+    let binding = current.bindings[index];
     if (binding.mode !== 'worktree') {
       fail('invalid_binding', 'only a worktree binding has a claim generation');
     }
     const claimGeneration = await readClaimGeneration(root, binding.task);
-    if (binding.claimGeneration === claimGeneration) return clone(binding);
     const store = new CollabStore({ controlRoot: root });
     const recovered = await store.recover(runId);
-    const authorityViolation = bindingAuthorityViolation({
+    const reconciled = await reconcileRootBindingClaimRefresh({
+      root,
+      runId,
+      current,
+      index,
       binding,
       runState: recovered.state,
-      controlRoot: root,
-      expectedStatus: 'active',
+      store,
     });
-    if (authorityViolation) {
-      fail(
-        'binding_history_corrupt',
-        `active binding for ${runId} cannot refresh claim authority: ${authorityViolation}`,
-      );
-    }
+    binding = reconciled.binding;
+    if (binding.claimGeneration === claimGeneration) return clone(binding);
     const refreshedAt = nowIso();
     const refreshed = {
       ...binding,
       claimGeneration,
       claimRefreshedAt: refreshedAt,
     };
+    const journal = {
+      version: CLAIM_REFRESH_JOURNAL_VERSION,
+      runId,
+      priorRecord: clone(binding),
+      refreshedRecord: clone(refreshed),
+      priorRecordDigest: digestOf(binding),
+      refreshedRecordDigest: digestOf(refreshed),
+    };
+    await writeClaimRefreshJournal(root, journal);
     current.bindings[index] = refreshed;
     await writeBindings(root, current.bindings);
-    await store.transact(runId, {}, (state) => {
-      const currentIntent = state.rootBindingIntent;
-      if (
-        currentIntent?.bindingId !== binding.bindingId
-        || currentIntent?.generation !== binding.generation
-        || !['published', 'refreshed'].includes(currentIntent?.status)
-      ) {
-        fail('binding_history_corrupt', 'claim refresh lost its durable binding intent');
-      }
-      currentIntent.status = 'refreshed';
-      currentIntent.refreshedAt = refreshedAt;
-      appendRootBindingHistory(state, {
-        bindingId: refreshed.bindingId,
-        generation: refreshed.generation,
-        status: 'refreshed',
-        recordDigest: digestOf(refreshed),
-        at: refreshedAt,
-      });
-      return {
-        state,
-        events: [{
-          type: 'root_binding_claim_refreshed',
-          bindingId: refreshed.bindingId,
-          generation: refreshed.generation,
-        }],
-      };
+    await commitClaimRefreshHistory({
+      root,
+      runId,
+      store,
+      journal,
     });
+    await clearClaimRefreshJournal(root, runId);
     return clone(refreshed);
   } finally {
     await lock.release();

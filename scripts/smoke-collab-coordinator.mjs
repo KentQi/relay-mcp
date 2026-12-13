@@ -6188,6 +6188,168 @@ test('binding_settlement_rejects_an_active_record_that_diverged_from_its_publica
   }
 });
 
+test('claim_refresh_crash_gap_replays_one_refreshed_transition_before_settlement', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T995' });
+  const storeModule = await load(STORE_MODULE);
+  const {
+    CollabStore,
+    COLLAB_BINDING_REL,
+    ensureBindingLedger,
+    publishRootBinding,
+    readClaimGeneration,
+    refreshRootBindingClaim,
+    settleRootBinding,
+    collabStoreInternals,
+  } = storeModule;
+  const originalTransact = CollabStore.prototype.transact;
+  let injectedCrash = false;
+  try {
+    await ensureBindingLedger(root);
+    const runId = 'run-claim-refresh-crash-gap';
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T995',
+        initiatorId: 'initiator-1',
+        status: 'active',
+        planRevision: 0,
+        constraints: { version: 1, participants: [] },
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    await publishRootBinding({
+      controlRoot: root,
+      runId,
+      mode: 'worktree',
+      task: 'T995',
+      initiatorId: 'initiator-1',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T995',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T995'),
+    });
+
+    const claimPath = path.join(root, '.relay', 'claims', 'T995.lock');
+    const claim = JSON.parse(await readFile(claimPath, 'utf8'));
+    await writeFile(
+      claimPath,
+      `${JSON.stringify({ ...claim, token: 'T995-refreshed-claim-token' })}\n`,
+      'utf8',
+    );
+
+    CollabStore.prototype.transact = async function transactWithRefreshCrash(
+      targetRunId,
+      options,
+      updater,
+    ) {
+      if (!injectedCrash && targetRunId === runId) {
+        injectedCrash = true;
+        const error = new Error('simulated crash after claim binding write');
+        error.code = 'simulated_refresh_crash';
+        throw error;
+      }
+      return originalTransact.call(this, targetRunId, options, updater);
+    };
+    const crashed = await refreshRootBindingClaim({
+      controlRoot: root,
+      runId,
+      task: 'T995',
+    }).then(() => null, (error) => error);
+    assert.equal(crashed?.code, 'simulated_refresh_crash');
+    assert.equal(injectedCrash, true);
+    CollabStore.prototype.transact = originalTransact;
+
+    const bindingPath = path.join(root, COLLAB_BINDING_REL);
+    const bindingBytesAfterCrash = await readFile(bindingPath, 'utf8');
+    const afterCrashBinding = JSON.parse(bindingBytesAfterCrash)
+      .bindings.find((entry) => entry.runId === runId);
+    const afterCrash = await store.recover(runId);
+    assert.equal(
+      afterCrashBinding.claimGeneration,
+      await readClaimGeneration(root, 'T995'),
+    );
+    assert.equal(afterCrash.state.rootBindingIntent.status, 'published');
+    assert.deepEqual(
+      afterCrash.state.rootBindingHistory.map((entry) => entry.status),
+      ['armed', 'published'],
+    );
+
+    const tampered = JSON.parse(bindingBytesAfterCrash);
+    tampered.bindings.find((entry) => entry.runId === runId).createdAt =
+      '2000-01-01T00:00:00.000Z';
+    await writeFile(bindingPath, `${JSON.stringify(tampered, null, 2)}\n`, 'utf8');
+    const rejected = await refreshRootBindingClaim({
+      controlRoot: root,
+      runId,
+      task: 'T995',
+    }).then(() => null, (error) => error);
+    assert.equal(
+      rejected?.code,
+      'binding_history_corrupt',
+      String(rejected?.stack || ''),
+    );
+    await writeFile(bindingPath, bindingBytesAfterCrash, 'utf8');
+
+    const refreshed = await refreshRootBindingClaim({
+      controlRoot: root,
+      runId,
+      task: 'T995',
+    });
+    assert.equal(refreshed.claimGeneration, afterCrashBinding.claimGeneration);
+    const afterRetry = await store.recover(runId);
+    assert.equal(afterRetry.state.rootBindingIntent.status, 'refreshed');
+    assert.deepEqual(
+      afterRetry.state.rootBindingHistory.map((entry) => entry.status),
+      ['armed', 'published', 'refreshed'],
+    );
+    assert.equal(
+      afterRetry.state.rootBindingHistory.at(-1).recordDigest,
+      collabStoreInternals.digestOf(afterCrashBinding),
+    );
+
+    await refreshRootBindingClaim({
+      controlRoot: root,
+      runId,
+      task: 'T995',
+    });
+    const afterRefreshReplay = await store.recover(runId);
+    assert.equal(
+      afterRefreshReplay.state.rootBindingHistory
+        .filter((entry) => entry.status === 'refreshed')
+        .length,
+      1,
+    );
+
+    const settled = await settleRootBinding({
+      controlRoot: root,
+      runId,
+      task: 'T995',
+      reason: 'claim refresh crash gap repaired',
+      requireCurrentGeneration: true,
+    });
+    assert.equal(settled.status, 'settled');
+    const afterSettlement = await store.recover(runId);
+    assert.deepEqual(
+      afterSettlement.state.rootBindingHistory.map((entry) => entry.status),
+      ['armed', 'published', 'refreshed', 'settled'],
+    );
+  } finally {
+    CollabStore.prototype.transact = originalTransact;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('binding_absence_requires_never_armed_intent_and_replays_idempotently', async () => {
   const root = await makeRoot();
   try {
