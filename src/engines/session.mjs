@@ -461,6 +461,7 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
     if (result.timedOut) {
       return `\`${cmd}\` ${result.out}。核对实际耗时;确需延长时,由仓库属主调整 manifest.acceptance.timeoutMs。${codeTag}`;
     }
+    if (!commandRunner) return `\`${cmd}\` 失败(${context}):\n${tailOf(result.out)}`;
     return `\`${cmd}\` 失败(${context}${code}): ${flattenText(tailOf(result.out))}${codeTag}`;
   };
   const recordCommandEvidence = (result) => {
@@ -505,7 +506,7 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
       recordCommandEvidence(r);
       if (r.ok === null && !commandRunner) {
         notes.push(`验收 test:${testPath} 命中白名单,但无法执行(${r.out})——人工确认`);
-      } else if (!r.ok || r.ok === null) fails.push(failure(verdict.cmd, '验收 test: 不绿', r));
+      } else if (!r.ok) fails.push(failure(verdict.cmd, '验收 test: 不绿', r));
       else lines.push(`- 验收 \`test:\`:\`${verdict.cmd}\`(manifest.acceptance.commands 白名单)通过`);
     } else if (verdict.bad) {
       fails.push(`验收 test: 安检未通过——${verdict.bad}(裁判只执行真正的测试文件)`);
@@ -558,7 +559,7 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
     recordCommandEvidence(r);
     if (r.ok === null && !commandRunner) {
       notes.push(`发现 scripts.test 但无法执行(${r.out})——人工跑测试后手动提交`);
-    } else if (!r.ok || r.ok === null) fails.push(failure('npm test', '项目测试入口不绿', r));
+    } else if (!r.ok) fails.push(failure('npm test', '项目测试入口不绿', r));
     else lines.push('- 项目测试入口:`npm test` 通过');
   }
   if (runProjectTest && !executed) notes.push('未发现可执行验收(无 test: 路径、无 package.json scripts.test)——本次绿闸仅做结构检查,代码事实由人工验收兜底');
