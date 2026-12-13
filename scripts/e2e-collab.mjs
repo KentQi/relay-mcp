@@ -172,6 +172,44 @@ const PARTICIPANTS = Object.freeze({
   },
 });
 
+const E1_SCHEDULE_NODES = Object.freeze({
+  plan: Object.freeze({
+    nodeId: 'e1-claude-plan',
+    participantId: PARTICIPANTS.claude.participantId,
+    dependsOn: Object.freeze([]),
+  }),
+  backend: Object.freeze({
+    nodeId: 'e1-codex-backend',
+    participantId: PARTICIPANTS.codex.participantId,
+    dependsOn: Object.freeze(['e1-claude-plan']),
+  }),
+  frontend: Object.freeze({
+    nodeId: 'e1-kimi-frontend',
+    participantId: PARTICIPANTS.kimi.participantId,
+    dependsOn: Object.freeze(['e1-claude-plan']),
+  }),
+  audit: Object.freeze({
+    nodeId: 'e1-claude-audit',
+    participantId: PARTICIPANTS.claude.participantId,
+    dependsOn: Object.freeze(['e1-claude-plan']),
+  }),
+  integrate: Object.freeze({
+    nodeId: 'e1-codex-integrate',
+    participantId: PARTICIPANTS.codex.participantId,
+    dependsOn: Object.freeze([
+      'e1-claude-plan',
+      'e1-codex-backend',
+      'e1-kimi-frontend',
+      'e1-claude-audit',
+    ]),
+  }),
+  review: Object.freeze({
+    nodeId: 'e1-claude-verify-review',
+    participantId: PARTICIPANTS.claude.participantId,
+    dependsOn: Object.freeze(['e1-codex-integrate']),
+  }),
+});
+
 const CONTROLLER_DEPENDENCIES = Object.freeze({
   managedInitiator: Object.freeze({
     status: 'required',
@@ -1527,14 +1565,14 @@ const buildRunSpecs = (models) => {
         participants: e1Participants,
         allowedModes: ['worktree'],
         returnTo: 'managed',
-        acceptance: 'E1 requires three overlapping turns, two writer trees, an integrated candidate, and Claude review.',
+        acceptance: 'E1 requires Claude to plan first, then three overlapping work turns, two writer trees, an integrated candidate, and Claude review of the frozen tree.',
       },
       nodes: [
         node({
-          nodeId: 'e1-claude-plan-audit',
+          nodeId: 'e1-claude-plan',
           harness: 'claude',
           role: 'plan-audit-verify-review',
-          title: 'Produce the compatibility plan and audit contract',
+          title: 'Publish the compatibility plan and audit contract',
           acceptance: 'Return a concise plan, audit constraints, and review checklist.',
           writeScope: [],
           models,
@@ -1545,6 +1583,7 @@ const buildRunSpecs = (models) => {
           role: 'dynamic-dispatch-and-backend',
           title: 'Implement backend acceptance output and dynamic dispatch contract',
           acceptance: 'Create a deterministic file under backend/, commit it, and return a structured result.',
+          dependsOn: ['e1-claude-plan'],
           writeScope: ['backend/**'],
           models,
         }),
@@ -1554,16 +1593,32 @@ const buildRunSpecs = (models) => {
           role: 'frontend',
           title: 'Implement frontend acceptance output',
           acceptance: 'Create a deterministic file under frontend/, commit it, and return a structured result.',
+          dependsOn: ['e1-claude-plan'],
           writeScope: ['frontend/**'],
+          models,
+        }),
+        node({
+          nodeId: 'e1-claude-audit',
+          harness: 'claude',
+          role: 'plan-audit-verify-review',
+          title: 'Audit the implementation contract after planning',
+          acceptance: 'Return audit findings against the published plan without changing repository files.',
+          dependsOn: ['e1-claude-plan'],
+          writeScope: [],
           models,
         }),
         node({
           nodeId: 'e1-codex-integrate',
           harness: 'codex',
           role: 'dynamic-dispatch-and-backend',
-          title: 'Integrate accepted backend and frontend artifacts',
-          acceptance: 'Create the integration artifact, reference accepted artifacts, and include a finalizeRequest.',
-          dependsOn: ['e1-claude-plan-audit', 'e1-codex-backend', 'e1-kimi-frontend'],
+          title: 'Integrate accepted backend, frontend, and audit outputs',
+          acceptance: 'Create the integration artifact, reference accepted worker and audit outputs, and include a finalizeRequest.',
+          dependsOn: [
+            'e1-claude-plan',
+            'e1-codex-backend',
+            'e1-kimi-frontend',
+            'e1-claude-audit',
+          ],
           writeScope: ['integration/**'],
           models,
         }),
@@ -4927,6 +4982,193 @@ const maximumOverlap = (intervals) => {
   return maximum;
 };
 
+const auditE1Schedule = (snapshot) => {
+  const expectedNodes = Object.values(E1_SCHEDULE_NODES);
+  const expectedById = new Map(expectedNodes.map((item) => [item.nodeId, item]));
+  const nodes = Array.isArray(snapshot?.nodes) ? snapshot.nodes : [];
+  const turns = Array.isArray(snapshot?.turns) ? snapshot.turns : [];
+  const nodeIds = nodes.map((item) => item?.nodeId).filter(Boolean);
+  const duplicateNodeIds = [...new Set(
+    nodeIds.filter((nodeId, index) => nodeIds.indexOf(nodeId) !== index),
+  )];
+  const actualById = new Map(
+    nodes
+      .filter((item) => typeof item?.nodeId === 'string')
+      .map((item) => [item.nodeId, item]),
+  );
+  const missingNodeIds = expectedNodes
+    .filter((item) => !actualById.has(item.nodeId))
+    .map((item) => item.nodeId);
+  const unexpectedNodeIds = nodeIds.filter((nodeId) => !expectedById.has(nodeId));
+  const actualRoots = nodes
+    .filter((item) => Array.isArray(item?.dependsOn) && item.dependsOn.length === 0)
+    .map((item) => item.nodeId);
+  const graphProblems = [];
+  if (duplicateNodeIds.length > 0) {
+    graphProblems.push(`duplicate nodes: ${duplicateNodeIds.join(', ')}`);
+  }
+  if (missingNodeIds.length > 0) {
+    graphProblems.push(`missing nodes: ${missingNodeIds.join(', ')}`);
+  }
+  if (unexpectedNodeIds.length > 0) {
+    graphProblems.push(`unexpected nodes: ${unexpectedNodeIds.join(', ')}`);
+  }
+  if (actualRoots.length !== 1 || actualRoots[0] !== E1_SCHEDULE_NODES.plan.nodeId) {
+    graphProblems.push(
+      `roots must be exactly ${E1_SCHEDULE_NODES.plan.nodeId}, observed ${actualRoots.join(', ') || 'none'}`,
+    );
+  }
+  for (const expected of expectedNodes) {
+    const actual = actualById.get(expected.nodeId);
+    if (!actual) continue;
+    const actualDependencies = Array.isArray(actual.dependsOn)
+      ? [...actual.dependsOn].sort()
+      : null;
+    const expectedDependencies = [...expected.dependsOn].sort();
+    if (
+      actual.participantId !== expected.participantId
+      || !actualDependencies
+      || actualDependencies.length !== expectedDependencies.length
+      || actualDependencies.some((item, index) => item !== expectedDependencies[index])
+    ) {
+      graphProblems.push(`${expected.nodeId} has an invalid participant or dependency set`);
+    }
+  }
+  if (graphProblems.length > 0) {
+    return {
+      status: 'blocked',
+      code: 'e1_schedule_graph_invalid',
+      graphVerified: false,
+      timingVerified: false,
+      overlapVerified: false,
+      roots: actualRoots,
+      parallelNodeIds: [
+        E1_SCHEDULE_NODES.backend.nodeId,
+        E1_SCHEDULE_NODES.frontend.nodeId,
+        E1_SCHEDULE_NODES.audit.nodeId,
+      ],
+      intervals: [],
+      observedMaximum: 0,
+      problems: graphProblems,
+    };
+  }
+
+  const attemptStarts = new Map(expectedNodes.map((item) => [item.nodeId, []]));
+  const completedTurns = new Map(expectedNodes.map((item) => [item.nodeId, []]));
+  const evidenceProblems = [];
+  for (const turn of turns) {
+    if (!expectedById.has(turn?.nodeId)) continue;
+    const startedMs = Date.parse(turn?.startedAt);
+    if (Number.isFinite(startedMs)) {
+      attemptStarts.get(turn.nodeId).push(startedMs);
+    } else {
+      evidenceProblems.push(`${turn.nodeId} has an invalid startedAt`);
+    }
+    if (
+      turn?.status !== 'completed'
+      || !(turn.officialTurnRef || turn.providerTurnId || turn.callRef)
+      || !isObject(turn.activeOutput)
+    ) {
+      continue;
+    }
+    const finishedMs = Date.parse(turn.finishedAt);
+    if (!Number.isFinite(startedMs) || !Number.isFinite(finishedMs) || finishedMs < startedMs) {
+      evidenceProblems.push(`${turn.nodeId} has invalid completion timing`);
+      continue;
+    }
+    completedTurns.get(turn.nodeId).push({
+      turnId: turn.turnId || null,
+      nodeId: turn.nodeId,
+      participantId: turn.participantId || null,
+      startedAt: turn.startedAt,
+      finishedAt: turn.finishedAt,
+    });
+  }
+  const intervals = [];
+  for (const expected of expectedNodes) {
+    if (attemptStarts.get(expected.nodeId).length === 0) {
+      evidenceProblems.push(`${expected.nodeId} has no observable turn start`);
+    }
+    const completed = completedTurns.get(expected.nodeId)
+      .sort((left, right) => (
+        Date.parse(left.startedAt) - Date.parse(right.startedAt)
+      ));
+    if (completed.length === 0) {
+      evidenceProblems.push(`${expected.nodeId} has no authoritative completed turn`);
+      continue;
+    }
+    intervals.push(completed[0]);
+  }
+  if (evidenceProblems.length > 0 || intervals.length !== expectedNodes.length) {
+    return {
+      status: 'blocked',
+      code: 'e1_schedule_evidence_missing',
+      graphVerified: true,
+      timingVerified: false,
+      overlapVerified: false,
+      roots: actualRoots,
+      parallelNodeIds: [
+        E1_SCHEDULE_NODES.backend.nodeId,
+        E1_SCHEDULE_NODES.frontend.nodeId,
+        E1_SCHEDULE_NODES.audit.nodeId,
+      ],
+      intervals: [],
+      observedMaximum: 0,
+      problems: evidenceProblems,
+    };
+  }
+
+  const completedByNode = new Map(intervals.map((item) => [item.nodeId, item]));
+  const orderProblems = [];
+  for (const expected of expectedNodes) {
+    const startedMs = Math.min(...attemptStarts.get(expected.nodeId));
+    for (const dependencyId of expected.dependsOn) {
+      const dependency = completedByNode.get(dependencyId);
+      const dependencyFinishedMs = Date.parse(dependency?.finishedAt);
+      if (!Number.isFinite(dependencyFinishedMs) || startedMs < dependencyFinishedMs) {
+        orderProblems.push(
+          `${expected.nodeId} starts before dependency ${dependencyId} completes`,
+        );
+      }
+    }
+  }
+  const parallelIntervals = [
+    E1_SCHEDULE_NODES.backend.nodeId,
+    E1_SCHEDULE_NODES.frontend.nodeId,
+    E1_SCHEDULE_NODES.audit.nodeId,
+  ].map((nodeId) => completedByNode.get(nodeId));
+  const observedMaximum = maximumOverlap(parallelIntervals);
+  const overlapVerified = observedMaximum === parallelIntervals.length;
+  if (orderProblems.length > 0) {
+    return {
+      status: 'blocked',
+      code: 'e1_schedule_order_invalid',
+      graphVerified: true,
+      timingVerified: false,
+      overlapVerified,
+      roots: actualRoots,
+      parallelNodeIds: parallelIntervals.map((item) => item.nodeId),
+      intervals: parallelIntervals,
+      observedMaximum,
+      problems: orderProblems,
+    };
+  }
+  return {
+    status: overlapVerified ? 'verified' : 'blocked',
+    code: overlapVerified ? null : 'e1_schedule_overlap_missing',
+    graphVerified: true,
+    timingVerified: true,
+    overlapVerified,
+    roots: actualRoots,
+    parallelNodeIds: parallelIntervals.map((item) => item.nodeId),
+    intervals: parallelIntervals,
+    observedMaximum,
+    problems: overlapVerified
+      ? []
+      : ['backend, frontend, and audit do not share a single three-way interval'],
+  };
+};
+
 const auditReportEvidence = async (report) => {
   const criteria = report.acceptance?.required || {};
   const missingCriterionEvidence = Object.entries(criteria)
@@ -5078,25 +5320,20 @@ const finalizeAcceptance = async (report) => {
     report.dialogueDirections.flatMap((direction) => direction.evidence),
   );
 
-  const e1Intervals = (report.runs.E1.latestSnapshot?.turns || [])
-    .filter((turn) => (
-      turn.startedAt
-      && turn.finishedAt
-      && turn.status === 'completed'
-      && (turn.officialTurnRef || turn.providerTurnId || turn.callRef)
-      && isObject(turn.activeOutput)
-    ))
-    .map((turn) => ({
-      turnId: turn.turnId,
-      participantId: turn.participantId,
-      startedAt: turn.startedAt,
-      finishedAt: turn.finishedAt,
-    }));
-  report.parallelism.intervals = e1Intervals;
-  report.parallelism.observedMaximum = maximumOverlap(e1Intervals);
-  report.parallelism.status = report.parallelism.observedMaximum >= 3
-    ? 'verified'
-    : 'blocked';
+  const e1ScheduleAudit = auditE1Schedule(report.runs.E1.latestSnapshot);
+  report.e1ScheduleAudit = e1ScheduleAudit;
+  report.parallelism.dependencyAudit = {
+    status: e1ScheduleAudit.graphVerified && e1ScheduleAudit.timingVerified
+      ? 'verified'
+      : 'blocked',
+    code: e1ScheduleAudit.code,
+    roots: e1ScheduleAudit.roots,
+    parallelNodeIds: e1ScheduleAudit.parallelNodeIds,
+    problems: e1ScheduleAudit.problems,
+  };
+  report.parallelism.intervals = e1ScheduleAudit.intervals;
+  report.parallelism.observedMaximum = e1ScheduleAudit.observedMaximum;
+  report.parallelism.status = e1ScheduleAudit.status;
   setCriterion(
     report,
     'parallelism',
@@ -6239,7 +6476,212 @@ const selfTest = async () => {
   assert.equal(base.dispatchEdges.length, 6);
   assert.equal(base.dialogueDirections.length, 6);
   assert.equal(new Set(base.dialogueDirections.map((item) => `${item.from}->${item.to}`)).size, 6);
-  assert.equal(specs.E1.nodes.filter((item) => item.dependsOn.length === 0).length, 3);
+  assert.deepEqual(
+    Object.fromEntries(specs.E1.nodes.map((item) => [item.nodeId, item.dependsOn])),
+    {
+      'e1-claude-plan': [],
+      'e1-codex-backend': ['e1-claude-plan'],
+      'e1-kimi-frontend': ['e1-claude-plan'],
+      'e1-claude-audit': ['e1-claude-plan'],
+      'e1-codex-integrate': [
+        'e1-claude-plan',
+        'e1-codex-backend',
+        'e1-kimi-frontend',
+        'e1-claude-audit',
+      ],
+      'e1-claude-verify-review': ['e1-codex-integrate'],
+    },
+  );
+  assert.deepEqual(
+    specs.E1.nodes
+      .filter((item) => item.dependsOn.length === 0)
+      .map((item) => item.nodeId),
+    ['e1-claude-plan'],
+  );
+
+  const makeE1ScheduleReport = (timings) => {
+    const dependencies = {
+      'e1-claude-plan': [],
+      'e1-codex-backend': ['e1-claude-plan'],
+      'e1-kimi-frontend': ['e1-claude-plan'],
+      'e1-claude-audit': ['e1-claude-plan'],
+      'e1-codex-integrate': [
+        'e1-claude-plan',
+        'e1-codex-backend',
+        'e1-kimi-frontend',
+        'e1-claude-audit',
+      ],
+      'e1-claude-verify-review': ['e1-codex-integrate'],
+    };
+    const participants = {
+      'e1-claude-plan': PARTICIPANTS.claude.participantId,
+      'e1-codex-backend': PARTICIPANTS.codex.participantId,
+      'e1-kimi-frontend': PARTICIPANTS.kimi.participantId,
+      'e1-claude-audit': PARTICIPANTS.claude.participantId,
+      'e1-codex-integrate': PARTICIPANTS.codex.participantId,
+      'e1-claude-verify-review': PARTICIPANTS.claude.participantId,
+    };
+    const report = createReport({
+      models: parsed.models,
+      offlineAccepted: false,
+    });
+    report.runs.E1.latestSnapshot = {
+      nodes: Object.entries(dependencies).map(([nodeId, dependsOn]) => ({
+        nodeId,
+        participantId: participants[nodeId],
+        dependsOn,
+        inputRefs: dependsOn,
+      })),
+      turns: Object.entries(timings).map(([nodeId, timing]) => ({
+        turnId: `turn-${nodeId}`,
+        nodeId,
+        participantId: participants[nodeId],
+        status: 'completed',
+        startedAt: timing.startedAt,
+        finishedAt: timing.finishedAt,
+        officialTurnRef: `official-${nodeId}`,
+        activeOutput: {
+          evidenceRef: `output-${nodeId}`,
+        },
+      })),
+    };
+    return report;
+  };
+  const scheduleTime = (seconds) =>
+    new Date(Date.UTC(2026, 0, 1, 0, 0, seconds)).toISOString();
+  const parallelSchedule = makeE1ScheduleReport({
+    'e1-claude-plan': {
+      startedAt: scheduleTime(0),
+      finishedAt: scheduleTime(10),
+    },
+    'e1-codex-backend': {
+      startedAt: scheduleTime(10),
+      finishedAt: scheduleTime(40),
+    },
+    'e1-kimi-frontend': {
+      startedAt: scheduleTime(10),
+      finishedAt: scheduleTime(40),
+    },
+    'e1-claude-audit': {
+      startedAt: scheduleTime(10),
+      finishedAt: scheduleTime(40),
+    },
+    'e1-codex-integrate': {
+      startedAt: scheduleTime(40),
+      finishedAt: scheduleTime(50),
+    },
+    'e1-claude-verify-review': {
+      startedAt: scheduleTime(50),
+      finishedAt: scheduleTime(60),
+    },
+  });
+  await finalizeAcceptance(parallelSchedule);
+  assert.equal(parallelSchedule.e1ScheduleAudit?.status, 'verified');
+  assert.equal(parallelSchedule.parallelism.status, 'verified');
+  assert.equal(parallelSchedule.parallelism.observedMaximum, 3);
+
+  const serialSchedule = makeE1ScheduleReport({
+    'e1-claude-plan': {
+      startedAt: scheduleTime(0),
+      finishedAt: scheduleTime(10),
+    },
+    'e1-codex-backend': {
+      startedAt: scheduleTime(10),
+      finishedAt: scheduleTime(20),
+    },
+    'e1-kimi-frontend': {
+      startedAt: scheduleTime(20),
+      finishedAt: scheduleTime(30),
+    },
+    'e1-claude-audit': {
+      startedAt: scheduleTime(30),
+      finishedAt: scheduleTime(40),
+    },
+    'e1-codex-integrate': {
+      startedAt: scheduleTime(40),
+      finishedAt: scheduleTime(50),
+    },
+    'e1-claude-verify-review': {
+      startedAt: scheduleTime(50),
+      finishedAt: scheduleTime(60),
+    },
+  });
+  await finalizeAcceptance(serialSchedule);
+  assert.equal(serialSchedule.e1ScheduleAudit?.status, 'blocked');
+  assert.equal(serialSchedule.e1ScheduleAudit.code, 'e1_schedule_overlap_missing');
+  assert.equal(serialSchedule.parallelism.status, 'blocked');
+  assert.equal(serialSchedule.parallelism.observedMaximum, 1);
+
+  const prematureFakeOverlap = makeE1ScheduleReport({
+    'e1-claude-plan': {
+      startedAt: scheduleTime(0),
+      finishedAt: scheduleTime(20),
+    },
+    'e1-codex-backend': {
+      startedAt: scheduleTime(20),
+      finishedAt: scheduleTime(22),
+    },
+    'e1-kimi-frontend': {
+      startedAt: scheduleTime(22),
+      finishedAt: scheduleTime(24),
+    },
+    'e1-claude-audit': {
+      startedAt: scheduleTime(24),
+      finishedAt: scheduleTime(26),
+    },
+    'e1-codex-integrate': {
+      startedAt: scheduleTime(10),
+      finishedAt: scheduleTime(30),
+    },
+    'e1-claude-verify-review': {
+      startedAt: scheduleTime(10),
+      finishedAt: scheduleTime(30),
+    },
+  });
+  await finalizeAcceptance(prematureFakeOverlap);
+  assert.equal(prematureFakeOverlap.e1ScheduleAudit?.status, 'blocked');
+  assert.equal(
+    prematureFakeOverlap.e1ScheduleAudit.code,
+    'e1_schedule_order_invalid',
+  );
+  assert.equal(prematureFakeOverlap.parallelism.status, 'blocked');
+  assert.equal(prematureFakeOverlap.parallelism.observedMaximum, 1);
+
+  const threeRootsSnapshot = jsonClone(parallelSchedule.runs.E1.latestSnapshot);
+  const planNode = threeRootsSnapshot.nodes.find((item) => (
+    item.nodeId === 'e1-claude-plan'
+  ));
+  planNode.dependsOn = ['e1-codex-backend'];
+  for (const nodeId of ['e1-codex-backend', 'e1-kimi-frontend', 'e1-claude-audit']) {
+    threeRootsSnapshot.nodes.find((item) => item.nodeId === nodeId).dependsOn = [];
+  }
+  const threeRootsAudit = auditE1Schedule(threeRootsSnapshot);
+  assert.equal(threeRootsAudit.status, 'blocked');
+  assert.equal(threeRootsAudit.code, 'e1_schedule_graph_invalid');
+  assert.deepEqual(
+    threeRootsAudit.roots,
+    [
+      'e1-codex-backend',
+      'e1-kimi-frontend',
+      'e1-claude-audit',
+    ],
+  );
+
+  const missingDialogue = createReport({
+    models: parsed.models,
+    offlineAccepted: false,
+  });
+  prepareDialogueDirections(missingDialogue, specs);
+  missingDialogue.dialogueDirections.pop();
+  await finalizeAcceptance(missingDialogue);
+  assert.equal(
+    missingDialogue.acceptance.required.dialogueDirections.status,
+    'blocked',
+  );
+  assert.equal(
+    missingDialogue.dialogueAudit.code,
+    'expected_six_dialogue_directions',
+  );
   assert.equal(runnerActionAllowed('start'), true);
   assert.equal(runnerActionAllowed('status'), true);
   assert.equal(runnerActionAllowed('inbox'), true);
@@ -6899,6 +7341,14 @@ const selfTest = async () => {
   assert.equal(plan.externalOfflineEvidenceAccepted, false);
   assert.equal(plan.smokeRealDelegatesToE2e, true);
   assert.deepEqual(Object.keys(plan.runs), ['E1', 'E2', 'E3', 'P1', 'C1']);
+  assert.deepEqual(plan.runs.E1.nodes, [
+    'e1-claude-plan',
+    'e1-codex-backend',
+    'e1-kimi-frontend',
+    'e1-claude-audit',
+    'e1-codex-integrate',
+    'e1-claude-verify-review',
+  ]);
   assert.deepEqual(plan.requiredReportKeys, [...REQUIRED_REPORT_KEYS]);
   assert.equal(plan.safety.importsAdapterModules, false);
   assert.equal(plan.safety.hostLoaderPreflightUsesInjectedProbes, true);
@@ -7042,6 +7492,31 @@ const selfTest = async () => {
     externalLaunchControls,
     preProviderControls,
     sourceControls,
+    e1ScheduleControls: {
+      verified: {
+        status: parallelSchedule.e1ScheduleAudit.status,
+        observedMaximum: parallelSchedule.parallelism.observedMaximum,
+      },
+      serial: {
+        status: serialSchedule.e1ScheduleAudit.status,
+        code: serialSchedule.e1ScheduleAudit.code,
+        observedMaximum: serialSchedule.parallelism.observedMaximum,
+      },
+      prematureFakeOverlap: {
+        status: prematureFakeOverlap.e1ScheduleAudit.status,
+        code: prematureFakeOverlap.e1ScheduleAudit.code,
+        observedMaximum: prematureFakeOverlap.parallelism.observedMaximum,
+      },
+      threeRoots: {
+        status: threeRootsAudit.status,
+        code: threeRootsAudit.code,
+        roots: threeRootsAudit.roots,
+      },
+      missingDialogue: {
+        status: missingDialogue.acceptance.required.dialogueDirections.status,
+        code: missingDialogue.dialogueAudit.code,
+      },
+    },
     reportKeys: REQUIRED_REPORT_KEYS.length,
     planRuns: Object.keys(plan.runs),
     missingFileFailClosed: missing.length,
