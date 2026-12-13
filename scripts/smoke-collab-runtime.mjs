@@ -6178,3 +6178,38 @@ const exerciseNativeKimi = async (queued) => {
 
 test('native_kimi_serialized_session_recovers_exact_authorization', () => exerciseNativeKimi(false));
 test('native_kimi_scheduler_drains_prequeued_permissions_once', { timeout: 10000 }, () => exerciseNativeKimi(true));
+
+test('session_cleanup_ref_keeps_resumable_identity_without_process_identity_fallback', () => {
+  const runtime = new CollabRuntime();
+  const resumable = {
+    adapterId: 'codex',
+    participantId: 'a',
+    handle: 'provider-handle-a',
+    officialRef: 'thread-official-a',
+    officialSessionId: 'official-session-a',
+    relaySessionId: 'relay-session-a',
+    privateProviderState: 'must-not-be-persisted',
+    transportGeneration: 7,
+  };
+  const ref = runtime.sessionCleanupRef('run-cleanup-ref', 'a', resumable);
+  assert.deepEqual(ref, {
+    liveKey: 'run-cleanup-ref\0a',
+    handle: 'provider-handle-a',
+    adapterId: 'codex',
+    participantId: 'a',
+    officialRef: 'thread-official-a',
+    officialSessionId: 'official-session-a',
+    relaySessionId: 'relay-session-a',
+  });
+  assert.equal(Object.hasOwn(ref, 'privateProviderState'), false);
+  assert.equal(Object.hasOwn(ref, 'transportGeneration'), false);
+
+  const processOnly = {
+    adapterId: 'portable-fixture',
+    participantId: 'b',
+  };
+  const processIdentity = runtime.sessionIdentityFor(processOnly);
+  const missing = runtime.sessionCleanupRef('run-cleanup-ref', 'b', processOnly);
+  assert.equal(missing.handle, null);
+  assert.notEqual(missing.handle, processIdentity);
+});

@@ -5092,10 +5092,10 @@ export class CollabScheduler {
     workspaceReceipt,
     reason,
   }) {
-    const cleanupId = randomUUID();
-    const claim = this.#newCleanupClaim();
-    const createdAt = claim.claimedAt;
-    await this.store.transact(runId, {}, (state) => {
+    return this.store.transact(runId, {}, (state) => {
+      const cleanupId = randomUUID();
+      const claim = this.#newCleanupClaim(this.now());
+      const createdAt = claim.claimedAt;
       const scheduler = ensureSchedulerState(state.run);
       scheduler.abandonedDispatches = Array.isArray(scheduler.abandonedDispatches)
         ? scheduler.abandonedDispatches
@@ -5143,13 +5143,13 @@ export class CollabScheduler {
           nodeId: prepared.node.nodeId,
           reason,
         }],
+        result: {
+          cleanupId,
+          attemptId: claim.attemptId,
+          fence: claim.fence,
+        },
       };
     });
-    return {
-      cleanupId,
-      attemptId: claim.attemptId,
-      fence: claim.fence,
-    };
   }
 
   async #updateAbandonmentJournal(runId, {
@@ -5223,6 +5223,11 @@ export class CollabScheduler {
               releasedAt: updatedAt,
             };
       }
+      const eventType = cleanup.status === 'completed'
+        ? 'dispatch_cleanup_completed'
+        : cleanup.status === 'recovery_required'
+          ? 'dispatch_cleanup_recovery_required'
+          : 'dispatch_cleanup_retryable';
       return {
         state,
         result: {
@@ -5231,9 +5236,7 @@ export class CollabScheduler {
           record: clone(record),
         },
         events: [{
-          type: cleanup.status === 'completed'
-            ? 'dispatch_cleanup_completed'
-            : 'dispatch_cleanup_retryable',
+          type: eventType,
           cleanupId,
           attemptId,
           fence,
@@ -5269,7 +5272,7 @@ export class CollabScheduler {
     }
   }
 
-  async #performAbandonedCleanup(runId, record, adapter) {
+  async #performAbandonedCleanup(runId, record, adapter, run = null) {
     const cleanup = {
       status: 'pending',
       attemptId: record.claim?.attemptId || null,
@@ -5284,18 +5287,77 @@ export class CollabScheduler {
       if (!adapter) {
         cleanup.session = {
           ok: false,
-          code: 'session_adapter_unavailable',
-          message: 'the original session adapter is unavailable for cleanup retry',
+          code: 'session_recovery_required',
+          message: 'the original session adapter is unavailable for cleanup recovery',
+          retryable: false,
+          recoveryRequired: true,
+          evidence: { causeCode: 'session_adapter_unavailable' },
         };
       } else {
         try {
           const liveSession = this.runtime.liveSession(runId, record.participantId);
           if (!liveSession) {
-            cleanup.session = {
-              ok: false,
-              code: 'session_live_handle_missing',
-              message: `the original live session ${record.session.liveKey || ''} is unavailable`,
+            const currentRun = run || (await this.store.recover(runId)).state.run;
+            const scheduler = ensureSchedulerState(currentRun);
+            const participant = participantOf(currentRun, record.participantId);
+            const node = nodeOf(currentRun, record.nodeId);
+            const workspace = record.workspace
+              || node?.workspace
+              || scheduler.workspaceHandles?.[record.nodeId]?.workspace
+              || null;
+            const context = {
+              controlRoot: currentRun.controlRoot,
+              runId,
+              participantId: record.participantId,
+              participant: clone(participant || {
+                participantId: record.participantId,
+                adapterId: record.adapterId,
+                role: node?.role || null,
+              }),
+              node: clone(node || {
+                nodeId: record.nodeId,
+                participantId: record.participantId,
+                role: null,
+              }),
+              role: node?.role || participant?.role || null,
+              cwd: workspace?.path || null,
+              model: node?.model || participant?.model || null,
+              effort: node?.effort || participant?.effort || null,
+              writeScope: Array.isArray(node?.writeScope)
+                ? [...node.writeScope]
+                : (Array.isArray(participant?.writeScope) ? [...participant.writeScope] : []),
+              userId: currentRun.userId || null,
+              grantVersion: node?.grantVersion || currentRun.grantVersion || 1,
             };
+            const resumed = await this.#boundedCleanup(
+              this.runtime.resumeSessionForCleanup(
+                adapter,
+                record.session,
+                context,
+              ),
+              'session_recovery_timeout',
+              `session recovery for ${record.participantId} timed out`,
+            );
+            if (!resumed.ok) {
+              cleanup.session = {
+                ok: false,
+                code: 'session_recovery_required',
+                message: resumed.message || 'the persisted session could not be rehydrated',
+                retryable: false,
+                recoveryRequired: true,
+                evidence: clone(resumed.evidence || null),
+              };
+            } else {
+              cleanup.session = await this.runtime.closeSession(
+                adapter,
+                resumed.session,
+                {
+                  runId,
+                  participantId: record.participantId,
+                  timeoutMs: this.cleanupTimeoutMs,
+                },
+              );
+            }
           } else {
             cleanup.session = await this.runtime.closeSession(
               adapter,
@@ -5310,8 +5372,15 @@ export class CollabScheduler {
         } catch (error) {
           cleanup.session = {
             ok: false,
-            code: error?.code || 'session_cleanup_failed',
+            code: error?.code === 'session_recovery_timeout'
+              ? 'session_recovery_required'
+              : (error?.code || 'session_recovery_required'),
             message: error?.message || String(error),
+            retryable: false,
+            recoveryRequired: true,
+            evidence: {
+              causeCode: error?.code || 'session_recovery_failed',
+            },
           };
         }
       }
@@ -5345,8 +5414,18 @@ export class CollabScheduler {
     }
     const receipts = [cleanup.session, cleanup.workspace].filter(Boolean);
     const completed = receipts.every((receipt) => receipt.ok === true);
-    cleanup.status = completed ? 'completed' : 'retryable';
-    cleanup.completedAt = completed ? new Date(this.now()).toISOString() : null;
+    const recoveryRequired = !completed
+      && receipts.some((receipt) => receipt.recoveryRequired === true || receipt.retryable === false);
+    cleanup.status = completed
+      ? 'completed'
+      : recoveryRequired
+        ? 'recovery_required'
+        : 'retryable';
+    cleanup.retryable = cleanup.status === 'retryable';
+    cleanup.recoveryRequired = cleanup.status === 'recovery_required';
+    cleanup.completedAt = completed || recoveryRequired
+      ? new Date(this.now()).toISOString()
+      : null;
     const failed = receipts.find((receipt) => receipt.ok !== true);
     cleanup.error = failed
       ? {
@@ -5376,7 +5455,12 @@ export class CollabScheduler {
     const record = recovered.state.run.scheduler.abandonedDispatches.find(
       (item) => item.cleanupId === journal.cleanupId,
     );
-    const cleanup = await this.#performAbandonedCleanup(runId, record, adapter);
+    const cleanup = await this.#performAbandonedCleanup(
+      runId,
+      record,
+      adapter,
+      recovered.state.run,
+    );
     const updated = await this.#updateAbandonmentJournal(runId, {
       ...journal,
       cleanup,
@@ -5385,9 +5469,9 @@ export class CollabScheduler {
   }
 
   async retryAbandonedDispatch(runId, cleanupId) {
-    const now = this.now();
-    const claim = this.#newCleanupClaim(now);
     const claimed = await this.store.transact(runId, {}, (state) => {
+      const now = this.now();
+      const claim = this.#newCleanupClaim(now);
       const scheduler = ensureSchedulerState(state.run);
       const record = scheduler.abandonedDispatches.find(
         (item) => item.cleanupId === cleanupId,
@@ -5398,7 +5482,7 @@ export class CollabScheduler {
           result: { status: 'missing', record: null },
         };
       }
-      if (record.cleanup?.status === 'completed') {
+      if (['completed', 'recovery_required'].includes(record.cleanup?.status)) {
         return {
           state,
           result: { status: 'terminal', record: clone(record) },
@@ -5465,20 +5549,23 @@ export class CollabScheduler {
         { leaseUntil: claimed.leaseUntil },
       );
     }
-    const participant = participantOf(
-      (await this.store.recover(runId)).state.run,
-      claimed.record.participantId,
-    ) || {
+    const currentRun = (await this.store.recover(runId)).state.run;
+    const participant = participantOf(currentRun, claimed.record.participantId) || {
       participantId: claimed.record.participantId,
       adapterId: claimed.record.adapterId,
     };
     const adapter = this.#adapter(participant);
     const record = claimed.record;
-    const cleanup = await this.#performAbandonedCleanup(runId, record, adapter);
+    const cleanup = await this.#performAbandonedCleanup(
+      runId,
+      record,
+      adapter,
+      currentRun,
+    );
     const updated = await this.#updateAbandonmentJournal(runId, {
       cleanupId,
-      attemptId: claim.attemptId,
-      fence: claim.fence,
+      attemptId: record.claim.attemptId,
+      fence: record.claim.fence,
       cleanup,
     });
     if (!updated.accepted) {
@@ -5486,7 +5573,7 @@ export class CollabScheduler {
         'retry_cleanup',
         updated.code,
         updated.code === 'cleanup_attempt_stale'
-          ? `cleanup attempt ${claim.attemptId} is no longer current`
+          ? `cleanup attempt ${record.claim.attemptId} is no longer current`
           : `cleanup ${cleanupId} already reached a terminal result`,
         { currentAttemptId: updated.record.claim?.attemptId || null },
       );

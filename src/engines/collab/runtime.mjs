@@ -169,6 +169,17 @@ const nonEmptyString = (value) => (
   typeof value === 'string' && value.trim() !== ''
 );
 
+const sessionRecoveryRequired = (message, evidence = null) => ({
+  kind: 'failure',
+  ok: false,
+  status: 'recovery_required',
+  code: 'session_recovery_required',
+  message,
+  retryable: false,
+  recoveryRequired: true,
+  evidence: sanitize(evidence),
+});
+
 const callRefOf = (value) => (
   (nonEmptyString(value?.callRef) && value.callRef)
   || (nonEmptyString(value?.turn?.callRef) && value.turn.callRef)
@@ -675,16 +686,146 @@ export class CollabRuntime {
 
   sessionCleanupRef(runId, participantId, session) {
     if (!session || typeof session !== 'object') return null;
+    const officialRef = nonEmptyString(session.officialRef) ? session.officialRef : null;
+    const officialSessionId = nonEmptyString(session.officialSessionId)
+      ? session.officialSessionId
+      : null;
+    const relaySessionId = nonEmptyString(session.relaySessionId)
+      ? session.relaySessionId
+      : null;
     return {
       liveKey: this.liveSessionKey(runId, participantId),
       handle:
-        (typeof session.handle === 'string' && session.handle)
-        || (typeof session.relaySessionId === 'string' && session.relaySessionId)
-        || (typeof session.officialSessionId === 'string' && session.officialSessionId)
-        || this.sessionIdentityFor(session),
+        (nonEmptyString(session.handle) && session.handle)
+        || officialRef
+        || officialSessionId
+        || relaySessionId
+        || null,
       adapterId: session.adapterId || null,
       participantId: session.participantId || participantId,
+      officialRef,
+      officialSessionId,
+      relaySessionId,
     };
+  }
+
+  async resumeSessionForCleanup(adapter, cleanupRef, context = {}) {
+    if (!cleanupRef || typeof cleanupRef !== 'object') {
+      return sessionRecoveryRequired('the persisted cleanup session reference is missing');
+    }
+    const officialRef = nonEmptyString(cleanupRef.officialRef)
+      ? cleanupRef.officialRef
+      : null;
+    const officialSessionId = nonEmptyString(cleanupRef.officialSessionId)
+      ? cleanupRef.officialSessionId
+      : null;
+    const relaySessionId = nonEmptyString(cleanupRef.relaySessionId)
+      ? cleanupRef.relaySessionId
+      : null;
+    const handle = nonEmptyString(cleanupRef.handle) ? cleanupRef.handle : null;
+    if (!officialRef && !officialSessionId && !relaySessionId && !handle) {
+      return sessionRecoveryRequired(
+        'the persisted cleanup session has no adapter-resumable identity',
+      );
+    }
+    if (typeof adapter?.resumeSession !== 'function') {
+      return sessionRecoveryRequired(
+        'the persisted cleanup session adapter cannot resume provider state',
+        { adapterId: adapter?.adapterId || cleanupRef.adapterId || null },
+      );
+    }
+    const session = {
+      adapterId: cleanupRef.adapterId || adapter.adapterId || null,
+      participantId: cleanupRef.participantId || context.participantId || null,
+      handle,
+      officialRef,
+      officialSessionId,
+      relaySessionId,
+      role: context.role || null,
+      cwd: context.cwd || null,
+      model: context.model || null,
+      effort: context.effort || null,
+      writeScope: Array.isArray(context.writeScope) ? [...context.writeScope] : [],
+      userId: context.userId || null,
+      grantVersion: context.grantVersion ?? null,
+      closed: false,
+    };
+    try {
+      const resumed = await adapter.resumeSession(session, {
+        participantId: context.participantId,
+        role: context.role,
+        cwd: context.cwd,
+        model: context.model ?? undefined,
+        effort: context.effort ?? undefined,
+        writeScope: context.writeScope,
+        userId: context.userId,
+        grantVersion: context.grantVersion,
+      });
+      const liveSession = receiptLike(resumed)
+        ? (
+            resumed.ok === true
+            && resumed.status !== 'rebuild_required'
+            && resumed.mode !== 'rebuild'
+              ? resumed.session || null
+              : null
+          )
+        : resumed;
+      if (!liveSession || typeof liveSession !== 'object') {
+        return sessionRecoveryRequired(
+          'the persisted cleanup session could not be rehydrated',
+          {
+            adapterId: adapter.adapterId || cleanupRef.adapterId || null,
+            receipt: sanitize(resumed),
+          },
+        );
+      }
+      if (
+        liveSession.adapterId
+        && session.adapterId
+        && liveSession.adapterId !== session.adapterId
+      ) {
+        return sessionRecoveryRequired(
+          'the rehydrated cleanup session belongs to another adapter',
+          { expectedAdapterId: session.adapterId, actualAdapterId: liveSession.adapterId },
+        );
+      }
+      if (
+        liveSession.participantId
+        && session.participantId
+        && liveSession.participantId !== session.participantId
+      ) {
+        return sessionRecoveryRequired(
+          'the rehydrated cleanup session belongs to another participant',
+          {
+            expectedParticipantId: session.participantId,
+            actualParticipantId: liveSession.participantId,
+          },
+        );
+      }
+      if (liveSession.closed === true) {
+        return sessionRecoveryRequired(
+          'the persisted cleanup session is already closed before provider rehydration',
+        );
+      }
+      this.rememberLiveSession(
+        context.runId,
+        context.participantId,
+        liveSession,
+        null,
+      );
+      return success('resumed', {
+        session: liveSession,
+        mode: 'cleanup-rehydrate',
+      });
+    } catch (error) {
+      return sessionRecoveryRequired(
+        error?.message || 'the persisted cleanup session could not be rehydrated',
+        {
+          adapterId: adapter.adapterId || cleanupRef.adapterId || null,
+          code: error?.code || null,
+        },
+      );
+    }
   }
 
   rememberLiveSession(runId, participantId, session, context = null) {
