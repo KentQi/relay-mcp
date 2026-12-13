@@ -80,6 +80,7 @@ const setupRun = async ({
   dependencies = [],
   faults = null,
   authorizeDispatch = null,
+  worktreeManager = null,
 }) => {
   const root = await makeRoot();
   const { CollabStore } = await load(STORE_MODULE);
@@ -114,6 +115,7 @@ const setupRun = async ({
     store,
     adapters,
     authorizeDispatch,
+    worktreeManager,
     limits: {
       maxConcurrent: 4,
       maxTurns: 20,
@@ -4241,12 +4243,27 @@ for (const boundary of ['authorize', 'workspace', 'session']) {
   test(`pre_start_guard_committed_cancel_${boundary}`, async () => {
     const boundaryStarted = deferred();
     const releaseBoundary = deferred();
+    let closeCount = 0;
+    let releaseCount = 0;
     const adapter = createSyntheticAdapter({ adapterId: 'a' });
+    adapter.closeSession = async () => {
+      closeCount += 1;
+      return { ok: true };
+    };
+    const worktreeManager = boundary === 'workspace'
+      ? {
+          async releaseWriterWorktree() {
+            releaseCount += 1;
+            return { ok: true, status: 'released' };
+          },
+        }
+      : null;
     const fixture = await setupRun({
       runId: `run-committed-cancel-${boundary}`,
       participants: [participant('a')],
       nodes: [node('n1', 'a')],
       adapters: { a: adapter },
+      worktreeManager,
       authorizeDispatch: boundary === 'authorize'
         ? async () => {
             boundaryStarted.resolve();
@@ -4256,13 +4273,19 @@ for (const boundary of ['authorize', 'workspace', 'session']) {
         : null,
     });
     if (boundary === 'workspace') {
-      const prepareWorkspace = fixture.scheduler.runtime.prepareWorkspace.bind(
-        fixture.scheduler.runtime,
-      );
-      fixture.scheduler.runtime.prepareWorkspace = async (input) => {
+      fixture.scheduler.runtime.prepareWorkspace = async () => {
         boundaryStarted.resolve();
         await releaseBoundary.promise;
-        return prepareWorkspace(input);
+        return {
+          ok: true,
+          status: 'ready',
+          workspace: {
+            path: fixture.root,
+            writeScope: [],
+            executionFence: {},
+          },
+          executionFence: {},
+        };
       };
     }
     if (boundary === 'session') {
@@ -4285,6 +4308,9 @@ for (const boundary of ['authorize', 'workspace', 'session']) {
       await running;
       assert.equal(adapter.calls, 0);
       assert.equal(adapter.openCount, boundary === 'session' ? 1 : 0);
+      assert.equal(releaseCount, boundary === 'workspace' ? 1 : 0);
+      assert.equal(closeCount, boundary === 'session' ? 1 : 0);
+      assert.equal(fixture.scheduler.runtime.liveSessions.size, 0);
       const recovered = await fixture.store.recover(fixture.runId);
       assert.equal(recovered.state.cancelled, true);
       assert.equal(recovered.state.cancelling, false);
@@ -4292,6 +4318,17 @@ for (const boundary of ['authorize', 'workspace', 'session']) {
       assert.equal(recovered.state.run.turns[0].status, 'cancelled');
       assert.equal(recovered.state.run.nodes[0].status, 'cancelled');
       assert.equal(recovered.state.run.scheduler.executionSlots.a, undefined);
+      if (boundary !== 'authorize') {
+        assert.equal(recovered.state.run.scheduler.abandonedDispatches.length, 1);
+        assert.equal(
+          recovered.events.some((event) => (
+            event.type === 'dispatch_abandoned'
+            && event.cleanup?.[boundary === 'workspace' ? 'workspace' : 'session']?.ok === true
+          )),
+          true,
+          JSON.stringify(recovered.events),
+        );
+      }
     } finally {
       releaseBoundary.resolve();
       await running?.catch(() => {});
@@ -4299,3 +4336,185 @@ for (const boundary of ['authorize', 'workspace', 'session']) {
     }
   });
 }
+
+test('pre_start_guard_committed_cancel_resume_closes_reopened_session', async () => {
+  const resumeStarted = deferred();
+  const releaseResume = deferred();
+  let closeCount = 0;
+  let resumeCount = 0;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.resumeSession = async (handle, expected) => {
+    resumeCount += 1;
+    resumeStarted.resolve();
+    await releaseResume.promise;
+    return {
+      ...handle,
+      expected,
+      native: true,
+    };
+  };
+  adapter.closeSession = async () => {
+    closeCount += 1;
+    return { ok: true };
+  };
+  const fixture = await setupRun({
+    runId: 'run-committed-cancel-resume',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  await fixture.store.transact(fixture.runId, {}, (state) => {
+    state.run.scheduler.sessionHandles.a = {
+      handle: 'seed-session-a',
+      participantId: 'a',
+      adapterId: 'a',
+      expectedRoot: fixture.controlRoot,
+      cwd: fixture.controlRoot,
+    };
+    return { state };
+  });
+  let running = null;
+  try {
+    running = fixture.scheduler.run(fixture.runId);
+    await resumeStarted.promise;
+    await commitCancellationAtDispatchBoundary(fixture);
+
+    releaseResume.resolve();
+    await running;
+    assert.equal(resumeCount, 1);
+    assert.equal(adapter.calls, 0);
+    assert.equal(closeCount, 1);
+    assert.equal(fixture.scheduler.runtime.liveSessions.size, 0);
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.run.status, 'cancelled');
+    assert.equal(recovered.state.run.turns[0].status, 'cancelled');
+    assert.equal(recovered.state.run.scheduler.abandonedDispatches.length, 1);
+    assert.equal(
+      recovered.state.run.scheduler.abandonedDispatches[0].cleanup.session.ok,
+      true,
+    );
+  } finally {
+    releaseResume.resolve();
+    await running?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('dispatch_admission_blocks_cancel_until_startTurn_entry', async () => {
+  const preludeStarted = deferred();
+  const releasePrelude = deferred();
+  const adapterEffectStarted = deferred();
+  const releaseAdapterEffect = deferred();
+  const adapter = createSyntheticAdapter({
+    adapterId: 'a',
+    script: async ({ attempt }) => {
+      if (attempt === 1) {
+        return {
+          outcome: 'fail',
+          body: {
+            error: {
+              code: 'retryable_fixture_failure',
+              message: 'resume after the first failure',
+            },
+          },
+        };
+      }
+      adapterEffectStarted.resolve();
+      await releaseAdapterEffect.promise;
+      return { outcome: 'propose', body: { attempt } };
+    },
+  });
+  const fixture = await setupRun({
+    runId: 'run-dispatch-admission-cancel',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  let resumePromise = null;
+  let cancelPromise = null;
+  try {
+    const failed = await fixture.scheduler.run(fixture.runId);
+    assert.equal(failed.status, 'blocked', JSON.stringify(failed));
+    assert.equal(failed.blocked.code, 'node_failed', JSON.stringify(failed));
+    assert.equal(adapter.calls, 1);
+
+    const startTurn = fixture.scheduler.runtime.startTurn.bind(fixture.scheduler.runtime);
+    fixture.scheduler.runtime.startTurn = async (...args) => {
+      preludeStarted.resolve();
+      await releasePrelude.promise;
+      return startTurn(...args);
+    };
+
+    resumePromise = fixture.scheduler.resume(fixture.runId, {
+      nodeId: 'n1',
+      requestId: 'resume-before-dispatch-admission-cancel',
+    });
+    await preludeStarted.promise;
+    cancelPromise = fixture.scheduler.cancel(fixture.runId, {
+      requestId: 'cancel-before-adapter-entry',
+    });
+    const cancellationOrder = await Promise.race([
+      cancelPromise.then(() => 'settled', () => 'settled'),
+      new Promise((resolve) => setTimeout(() => resolve('waiting'), 75)),
+    ]);
+    assert.equal(cancellationOrder, 'waiting');
+
+    releasePrelude.resolve();
+    await adapterEffectStarted.promise;
+    const cancelled = await cancelPromise;
+    assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
+    assert.equal(cancelled.details.cancelled, true);
+    releaseAdapterEffect.resolve();
+    const resumed = await resumePromise;
+    assert.equal(resumed.status, 'cancelled', JSON.stringify(resumed));
+    assert.equal(adapter.calls, 2);
+    assert.equal(
+      adapter.events.filter((event) => event.type === 'startTurn').length,
+      2,
+    );
+  } finally {
+    releasePrelude.resolve();
+    releaseAdapterEffect.resolve();
+    await Promise.allSettled([resumePromise, cancelPromise].filter(Boolean));
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('store_with_run_effect_serializes_transactions_until_effect_entry', async () => {
+  const effectStarted = deferred();
+  const releaseEffect = deferred();
+  const fixture = await setupRun({
+    runId: 'run-store-effect-lock',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: createSyntheticAdapter({ adapterId: 'a' }) },
+  });
+  let transactionEntered = false;
+  try {
+    const effect = fixture.store.withRunEffect(fixture.runId, async ({
+      state,
+      assertOwned,
+    }) => {
+      assert.equal(state.run.runId, fixture.runId);
+      effectStarted.resolve();
+      await releaseEffect.promise;
+      await assertOwned();
+      return { entered: true };
+    });
+    await effectStarted.promise;
+    const transaction = fixture.store.transact(fixture.runId, {}, (state) => {
+      transactionEntered = true;
+      return { state };
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(transactionEntered, false);
+
+    releaseEffect.resolve();
+    assert.deepEqual(await effect, { entered: true });
+    await transaction;
+    assert.equal(transactionEntered, true);
+  } finally {
+    releaseEffect.resolve();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});

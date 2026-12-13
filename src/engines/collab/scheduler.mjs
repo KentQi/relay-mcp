@@ -5030,9 +5030,7 @@ export class CollabScheduler {
     };
   }
 
-  async #dispatchStillCurrent(runId, prepared) {
-    const recovered = await this.store.recover(runId);
-    const state = recovered.state;
+  #dispatchStillCurrentState(state, runId, prepared) {
     const run = state.run;
     const scheduler = ensureSchedulerState(run);
     const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
@@ -5057,6 +5055,129 @@ export class CollabScheduler {
       && participant?.participantId === prepared.participant.participantId
       && participant.adapterId === prepared.participant.adapterId
       && scheduler.executionSlots[turn.sessionKey] === turn.turnId;
+  }
+
+  async #dispatchStillCurrent(runId, prepared) {
+    const recovered = await this.store.recover(runId);
+    return this.#dispatchStillCurrentState(recovered.state, runId, prepared);
+  }
+
+  async #abandonDispatch({
+    runId,
+    prepared,
+    adapter = null,
+    session = null,
+    workspaceReceipt = null,
+    reason,
+  }) {
+    const cleanup = {
+      session: null,
+      workspace: null,
+    };
+    if (session && adapter) {
+      try {
+        cleanup.session = await this.runtime.closeSession(adapter, session, {
+          runId,
+          participantId: prepared.participant.participantId,
+        });
+      } catch (error) {
+        cleanup.session = {
+          ok: false,
+          code: error?.code || 'session_cleanup_failed',
+          message: error?.message || String(error),
+        };
+      }
+    }
+    if (workspaceReceipt?.workspace) {
+      const release = this.worktreeManager?.releaseWriterWorktree;
+      if (typeof release === 'function') {
+        try {
+          cleanup.workspace = await release.call(this.worktreeManager, {
+            runId,
+            nodeId: prepared.node.nodeId,
+          });
+        } catch (error) {
+          cleanup.workspace = {
+            ok: false,
+            code: error?.code || 'workspace_release_failed',
+            message: error?.message || String(error),
+          };
+        }
+      } else {
+        cleanup.workspace = {
+          ok: false,
+          code: 'workspace_release_unavailable',
+          message: 'the workspace manager cannot release the abandoned dispatch workspace',
+        };
+      }
+    }
+    await this.store.transact(runId, {}, (state) => {
+      const scheduler = ensureSchedulerState(state.run);
+      scheduler.abandonedDispatches = Array.isArray(scheduler.abandonedDispatches)
+        ? scheduler.abandonedDispatches
+        : [];
+      scheduler.abandonedDispatches.push({
+        turnId: prepared.turn.turnId,
+        nodeId: prepared.node.nodeId,
+        participantId: prepared.participant.participantId,
+        reason,
+        abandonedAt: new Date(this.now()).toISOString(),
+        session: this.runtime.sessionRecord(session),
+        workspace: this.runtime.workspaceRecord(workspaceReceipt?.workspace || null),
+        cleanup: clone(cleanup),
+      });
+      return {
+        state,
+        events: [{
+          type: 'dispatch_abandoned',
+          turnId: prepared.turn.turnId,
+          nodeId: prepared.node.nodeId,
+          reason,
+          cleanup: clone(cleanup),
+        }],
+      };
+    });
+    return cleanup;
+  }
+
+  async #startTurnInRunLock({
+    runId,
+    prepared,
+    adapter,
+    session,
+    input,
+    artifactInput,
+  }) {
+    let resolveEffectStarted;
+    let resolveEffectSettled;
+    const effectStarted = new Promise((resolve) => {
+      resolveEffectStarted = resolve;
+    });
+    const effectSettled = new Promise((resolve) => {
+      resolveEffectSettled = resolve;
+    });
+    const trackedAdapter = Object.create(adapter);
+    Object.defineProperty(trackedAdapter, 'startTurn', {
+      configurable: true,
+      value: (...args) => {
+        resolveEffectStarted();
+        return Reflect.apply(adapter.startTurn, adapter, args);
+      },
+    });
+    let effectResult = null;
+    const admitted = await this.store.withRunEffect(runId, async ({ state, assertOwned }) => {
+      if (!this.#dispatchStillCurrentState(state, runId, prepared)) return false;
+      await assertOwned();
+      if (!this.#dispatchStillCurrentState(state, runId, prepared)) return false;
+      effectResult = this.runtime.startTurn(trackedAdapter, session, input, {
+        artifactInput,
+      });
+      effectResult.then(resolveEffectSettled, resolveEffectSettled);
+      await Promise.race([effectStarted, effectSettled]);
+      return true;
+    });
+    if (!admitted || !effectResult) return { admitted: false, result: null };
+    return { admitted: true, result: await effectResult };
   }
 
   async #guardDispatch(runId, prepared) {
@@ -5378,7 +5499,16 @@ export class CollabScheduler {
       await this.#persistAdapterFailure(runId, prepared, workspaceReceipt);
       return null;
     }
-    if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
+    if (!await this.#dispatchStillCurrent(runId, prepared)) {
+      await this.#abandonDispatch({
+        runId,
+        prepared,
+        adapter,
+        workspaceReceipt,
+        reason: 'workspace_prepared_after_dispatch_became_stale',
+      });
+      return null;
+    }
     if (workspaceReceipt.workspace) {
       try {
         await this.#persistWorkspace(
@@ -5392,7 +5522,16 @@ export class CollabScheduler {
         return null;
       }
     }
-    if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
+    if (!await this.#dispatchStillCurrent(runId, prepared)) {
+      await this.#abandonDispatch({
+        runId,
+        prepared,
+        adapter,
+        workspaceReceipt,
+        reason: 'workspace_persisted_after_dispatch_became_stale',
+      });
+      return null;
+    }
 
     let session = null;
     let sessionMode = prepared.existingSession ? 'resume' : 'open';
@@ -5416,7 +5555,6 @@ export class CollabScheduler {
         await this.#persistAdapterFailure(runId, prepared, resumed);
         return null;
       }
-      if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
       if (resumed.status === 'rebuild') {
         sessionMode = 'rebuild';
         historyMode = 'authorized-current';
@@ -5430,6 +5568,17 @@ export class CollabScheduler {
         historyOwner = session?.historyOwner || historyOwner;
         sessionEvidence = session?.evidenceRef || session?.evidence || resumed.evidence || null;
       }
+      if (!await this.#dispatchStillCurrent(runId, prepared)) {
+        await this.#abandonDispatch({
+          runId,
+          prepared,
+          adapter,
+          session,
+          workspaceReceipt,
+          reason: 'session_resumed_after_dispatch_became_stale',
+        });
+        return null;
+      }
     }
     if (!session) {
       const opened = await this.runtime.openSession(adapter, sessionContext);
@@ -5437,12 +5586,22 @@ export class CollabScheduler {
         await this.#persistAdapterFailure(runId, prepared, opened);
         return null;
       }
-      if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
       session = opened.session;
       sessionMode = prepared.existingSession ? 'rebuild' : 'open';
       historyMode = session?.historyMode || 'authorized-current';
       historyOwner = session?.historyOwner || historyOwner;
       sessionEvidence = session?.evidenceRef || session?.evidence || null;
+      if (!await this.#dispatchStillCurrent(runId, prepared)) {
+        await this.#abandonDispatch({
+          runId,
+          prepared,
+          adapter,
+          session,
+          workspaceReceipt,
+          reason: 'session_opened_after_dispatch_became_stale',
+        });
+        return null;
+      }
     }
     if (session) {
       try {
@@ -5469,27 +5628,56 @@ export class CollabScheduler {
         return null;
       }
     }
-    if (!await this.#dispatchStillCurrent(runId, prepared)) return null;
+    if (!await this.#dispatchStillCurrent(runId, prepared)) {
+      await this.#abandonDispatch({
+        runId,
+        prepared,
+        adapter,
+        session,
+        workspaceReceipt,
+        reason: 'session_persisted_after_dispatch_became_stale',
+      });
+      return null;
+    }
 
-    const adapterResult = await this.runtime.startTurn(adapter, session, {
+    const admission = await this.#startTurnInRunLock({
       runId,
-      controlRoot: prepared.controlRoot,
-      participant: prepared.participant,
-      node: prepared.node,
-      role: prepared.node.role || prepared.participant.role,
-      participantId: prepared.participant.participantId,
-      turnId: prepared.turn.turnId,
-      turn: {
+      prepared,
+      adapter,
+      session,
+      input: {
+        runId,
+        controlRoot: prepared.controlRoot,
+        participant: prepared.participant,
+        node: prepared.node,
+        role: prepared.node.role || prepared.participant.role,
+        participantId: prepared.participant.participantId,
         turnId: prepared.turn.turnId,
-        attempt: prepared.turn.attempt,
+        turn: {
+          turnId: prepared.turn.turnId,
+          attempt: prepared.turn.attempt,
+        },
+        inputSnapshot: prepared.inputSnapshot,
+        authorizedInputs: prepared.authorizedInputs,
+        messages: prepared.messages,
+        inputRefs: prepared.node.inputRefs || [],
+        sessionMode,
+        managedInitiator: prepared.managed,
       },
-      inputSnapshot: prepared.inputSnapshot,
-      authorizedInputs: prepared.authorizedInputs,
-      messages: prepared.messages,
-      inputRefs: prepared.node.inputRefs || [],
-      sessionMode,
-      managedInitiator: prepared.managed,
-    }, { artifactInput: workspaceReceipt.artifactInput || null });
+      artifactInput: workspaceReceipt.artifactInput || null,
+    });
+    if (!admission.admitted) {
+      await this.#abandonDispatch({
+        runId,
+        prepared,
+        adapter,
+        session,
+        workspaceReceipt,
+        reason: 'dispatch_admission_rejected',
+      });
+      return null;
+    }
+    const adapterResult = admission.result;
     const afterAdapter = await this.store.recover(runId);
     const afterAdapterTurn = afterAdapter.state.run.turns.find(
       (turn) => turn.turnId === prepared.turn.turnId,
