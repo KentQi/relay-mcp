@@ -524,6 +524,7 @@ export class CollabRuntime {
     this.pendingPermissions = new Map();
     this.approvalBindings = new Map();
     this.startTurnLocks = new Map();
+    this.closeSessionLocks = new Map();
     this.liveSessions = new Map();
     this.liveSessionFenceBindings = new Map();
     this.cleanupResumeGenerations = new Map();
@@ -1366,7 +1367,7 @@ export class CollabRuntime {
         );
       }
       if (!resumeCurrent) {
-        const close = await this.closeSession(adapter, liveSession, {
+        const close = await this.#closeOrphanSession(adapter, liveSession, {
           runId: context.runId,
           participantId: context.participantId,
           timeoutMs: context.cleanupTimeoutMs,
@@ -1444,24 +1445,25 @@ export class CollabRuntime {
     adapter = null,
     expectedAuthority = null,
   ) {
-    if (runId && participantId && session) {
-      this.sessionIdentityFor(session);
-      const key = `${runId}\0${participantId}`;
+    if (runId && participantId && session && adapter) {
+      const sessionIdentity = this.sessionIdentityFor(session);
+      const key = this.liveSessionKey(runId, participantId);
       const authority = expectedAdapterAuthority(
         this.#adapterAuthority(adapter),
       );
       const expected = expectedAdapterAuthority(expectedAuthority);
-      if (authority && expected && authorityMatches(authority, expected)) {
-        this.liveSessionAuthorities.set(session, Object.freeze({
-          runId,
-          participantId,
-          adapter,
-          authority,
-          expectedAuthority: expected,
-        }));
-      } else {
-        this.liveSessionAuthorities.delete(session);
-      }
+      this.liveSessionAuthorities.set(session, Object.freeze({
+        runId,
+        participantId,
+        liveKey: key,
+        sessionIdentity,
+        adapter,
+        authority:
+          authority && expected && !authorityMatches(authority, expected)
+            ? null
+            : authority,
+        expectedAuthority: expected,
+      }));
       this.liveSessions.set(key, session);
       if (context?.executionFence) {
         this.liveSessionFenceBindings.set(key, Object.freeze({
@@ -1579,17 +1581,44 @@ export class CollabRuntime {
     return removed;
   }
 
-  async closeSession(adapter, session, {
-    runId = session?.runId || null,
-    participantId = session?.participantId || null,
-    timeoutMs = null,
-  } = {}) {
-    const key = runId && participantId
-      ? this.liveSessionKey(runId, participantId)
-      : null;
+  #closeSessionLockKey(session) {
+    const sessionIdentity = this.sessionIdentityFor(session);
+    return {
+      sessionIdentity,
+      lockKey: sessionIdentity ? `session\0${sessionIdentity}` : null,
+    };
+  }
+
+  #currentLiveCloseBinding(adapter, session, {
+    runId,
+    participantId,
+  }) {
+    const key = this.liveSessionKey(runId, participantId);
+    const { sessionIdentity } = this.#closeSessionLockKey(session);
+    const sessionAuthority = this.liveSessionAuthorities.get(session);
     const liveEntries = [...this.liveSessions.entries()]
       .filter(([, value]) => value === session);
-    const sessionAuthority = this.liveSessionAuthorities.get(session);
+    const exactLiveBinding = (
+      key
+      && sessionIdentity
+      && liveEntries.length === 1
+      && liveEntries[0][0] === key
+      && this.liveSessions.get(key) === session
+      && sessionAuthority
+      && sessionAuthority.runId === runId
+      && sessionAuthority.participantId === participantId
+      && sessionAuthority.liveKey === key
+      && sessionAuthority.sessionIdentity === sessionIdentity
+      && sessionAuthority.adapter === adapter
+    );
+    if (!exactLiveBinding) {
+      return failure(
+        'invalid_request',
+        'session_fence_mismatch',
+        'closeSession requires the exact live session and opening adapter',
+        { requirement: 'exactLiveSession' },
+      );
+    }
     const executionFence = session?.runtimeExecutionFence
       ?? session?.executionFence
       ?? null;
@@ -1598,67 +1627,190 @@ export class CollabRuntime {
       || this.factoryFenceIdentities.has(executionFence)
       || typeof executionFence.wrapInvocation === 'function'
     );
-    const custody = Boolean(sessionAuthority || liveFence);
+    const authority = expectedAdapterAuthority(this.#adapterAuthority(adapter));
+    const requiresAuthority = Boolean(
+      sessionAuthority.authority
+      || sessionAuthority.expectedAuthority
+      || liveFence,
+    );
     const closeSession = adapterOwnOperation(adapter, 'closeSession');
-    if (custody) {
-      const authority = expectedAdapterAuthority(this.#adapterAuthority(adapter));
-      const exactLiveBinding = (
-        liveEntries.length === 1
-        && liveEntries[0][0] === key
-        && sessionAuthority
-        && sessionAuthority.runId === runId
-        && sessionAuthority.participantId === participantId
-        && sessionAuthority.adapter === adapter
-        && authorityMatches(sessionAuthority.authority, authority)
-        && authorityMatches(sessionAuthority.expectedAuthority, authority)
-        && closeSession
-        && authority?.operations.includes('closeSession')
-      );
-      const factoryIdentity = liveFence
-        ? this.factoryFenceIdentities.get(executionFence)
-        : null;
-      const exactRecoveryFence = (
-        !sessionAuthority
-        && liveEntries.length === 0
-        && !this.liveSessions.has(key)
-        && liveFence
-        && closeSession
-        && authority?.operations.includes('closeSession')
+    if (
+      (
+        requiresAuthority
         && (
-          factoryIdentity !== undefined
-          || isTrustedCollabExecutionFence(executionFence)
+          !authority
+          || !authority.operations.includes('closeSession')
+          || (
+            sessionAuthority.authority
+            && !authorityMatches(sessionAuthority.authority, authority)
+          )
+          || (
+            sessionAuthority.expectedAuthority
+            && !authorityMatches(sessionAuthority.expectedAuthority, authority)
+          )
         )
+      )
+      || (requiresAuthority && !closeSession)
+    ) {
+      return failure(
+        'invalid_request',
+        'session_fence_mismatch',
+        'trusted closeSession requires the exact live adapter authority',
+        { requirement: 'executionFence' },
       );
-      if (!exactLiveBinding && !exactRecoveryFence) {
-        return failure(
-          'invalid_request',
-          'session_fence_mismatch',
-          'closeSession requires the exact live session and adapter authority',
-          { requirement: 'executionFence' },
+    }
+    const factoryIdentity = liveFence
+      ? this.factoryFenceIdentities.get(executionFence)
+      : null;
+    if (
+      liveFence
+      && factoryIdentity === undefined
+      && !isTrustedCollabExecutionFence(executionFence)
+    ) {
+      return failure(
+        'invalid_request',
+        'session_fence_mismatch',
+        'closeSession requires the exact factory execution fence',
+        { requirement: 'executionFence' },
+      );
+    }
+    return success('bound', {
+      key,
+      authority,
+      closeSession,
+      executionFence,
+      factoryIdentity,
+      liveFence,
+    });
+  }
+
+  #orphanCloseBinding(adapter, session, {
+    runId,
+    participantId,
+  }) {
+    const key = this.liveSessionKey(runId, participantId);
+    const liveEntries = [...this.liveSessions.entries()]
+      .filter(([, value]) => value === session);
+    const authority = expectedAdapterAuthority(this.#adapterAuthority(adapter));
+    const closeSession = adapterOwnOperation(adapter, 'closeSession');
+    if (
+      !key
+      || liveEntries.length !== 0
+      || !session
+      || typeof session !== 'object'
+      || (
+        nonEmptyString(session.adapterId)
+        && session.adapterId !== adapter?.adapterId
+      )
+      || !authority
+      || !authority.operations.includes('closeSession')
+      || !closeSession
+    ) {
+      return failure(
+        'invalid_request',
+        'session_fence_mismatch',
+        'orphan close requires a non-live session and exact adapter authority',
+        { requirement: 'executionFence' },
+      );
+    }
+    const executionFence = session?.runtimeExecutionFence
+      ?? session?.executionFence
+      ?? null;
+    const liveFence = executionFence && (
+      isTrustedCollabExecutionFence(executionFence)
+      || this.factoryFenceIdentities.has(executionFence)
+      || typeof executionFence.wrapInvocation === 'function'
+    );
+    const factoryIdentity = liveFence
+      ? this.factoryFenceIdentities.get(executionFence)
+      : null;
+    if (
+      liveFence
+      && factoryIdentity === undefined
+      && !isTrustedCollabExecutionFence(executionFence)
+    ) {
+      return failure(
+        'invalid_request',
+        'session_fence_mismatch',
+        'orphan close requires the exact factory execution fence',
+        { requirement: 'executionFence' },
+      );
+    }
+    return success('bound', {
+      key,
+      authority,
+      closeSession,
+      executionFence,
+      factoryIdentity,
+      liveFence,
+    });
+  }
+
+  #releaseClosedLiveSession(session, key, runId, participantId) {
+    const sessionKey = this.sessionIdentityFor(session);
+    for (const [approvalId, binding] of this.approvalBindings) {
+      if (
+        binding?.runId === runId
+        && binding?.participantId === participantId
+        && binding?.sessionKey === sessionKey
+      ) {
+        this.pendingPermissions.delete(
+          livePermissionKey(binding.runId, binding.officialRequestId),
         );
+        this.approvalBindings.delete(approvalId);
       }
-      if (liveFence) {
-        const fenceCheck = await validateCollabExecutionFenceHandle(
-          executionFence,
-          {
-            workspaceRoot: session.cwd || executionFence.workspaceRoot,
-            writeScope: session.writeScope || executionFence.writeScope,
-            userId: session.userId,
-            grantVersion: session.grantVersion,
-            factoryVerified: factoryIdentity !== undefined,
-            trustedIdentity: factoryIdentity,
-          },
-        );
-        if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'closeSession');
+    }
+    for (const [pendingKey, pending] of this.pendingPermissions) {
+      if (
+        pending?.runId === runId
+        && pending?.participantId === participantId
+        && pending?.sessionKey === sessionKey
+      ) {
+        this.pendingPermissions.delete(pendingKey);
       }
+    }
+    this.liveSessionAuthorities.delete(session);
+    if (this.liveSessions.get(key) === session) {
+      this.liveSessions.delete(key);
+      this.liveSessionFenceBindings.delete(key);
+      this.liveTurns.delete(key);
+    }
+  }
+
+  async #closeSessionOperation(adapter, session, {
+    runId,
+    participantId,
+    timeoutMs,
+  }, orphan) {
+    const bound = orphan
+      ? this.#orphanCloseBinding(adapter, session, { runId, participantId })
+      : this.#currentLiveCloseBinding(adapter, session, { runId, participantId });
+    if (!bound.ok) return bound;
+    if (bound.liveFence) {
+      const fenceCheck = await validateCollabExecutionFenceHandle(
+        bound.executionFence,
+        {
+          workspaceRoot: session.cwd || bound.executionFence.workspaceRoot,
+          writeScope: session.writeScope || bound.executionFence.writeScope,
+          userId: session.userId,
+          grantVersion: session.grantVersion,
+          factoryVerified: bound.factoryIdentity !== undefined,
+          trustedIdentity: bound.factoryIdentity,
+        },
+      );
+      if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'closeSession');
     }
     let receipt;
     try {
-      if (closeSession) {
-        const closed = await withTimeout(closeSession.call(adapter, session), timeoutMs, {
-          code: 'session_close_timeout',
-          message: `session close for ${participantId || 'unknown participant'} timed out`,
-        });
+      if (bound.closeSession) {
+        const closed = await withTimeout(
+          bound.closeSession.call(adapter, session),
+          timeoutMs,
+          {
+            code: 'session_close_timeout',
+            message: `session close for ${participantId || 'unknown participant'} timed out`,
+          },
+        );
         receipt = receiptLike(closed)
           ? (closed.ok === true
               ? closed
@@ -1676,8 +1828,77 @@ export class CollabRuntime {
     }
     if (!receipt.ok) return receipt;
     if (session && typeof session === 'object') session.closed = true;
-    this.releaseSessionBindings({ runId, participantId });
+    if (orphan) {
+      this.liveSessionAuthorities.delete(session);
+    } else {
+      this.#releaseClosedLiveSession(session, bound.key, runId, participantId);
+    }
     return receipt;
+  }
+
+  #coordinateCloseSession(adapter, session, {
+    runId = session?.runId || null,
+    participantId = session?.participantId || null,
+    timeoutMs = null,
+  } = {}, orphan = false) {
+    const { lockKey } = this.#closeSessionLockKey(session);
+    if (!lockKey || !runId || !participantId) {
+      return Promise.resolve(failure(
+        'invalid_request',
+        'session_fence_mismatch',
+        'closeSession requires the exact managed session identity',
+      ));
+    }
+    if (!orphan) {
+      const binding = this.#currentLiveCloseBinding(adapter, session, {
+        runId,
+        participantId,
+      });
+      if (!binding.ok) return Promise.resolve(binding);
+    }
+    const current = this.closeSessionLocks.get(lockKey);
+    if (current) {
+      if (current.adapter !== adapter || current.session !== session) {
+        return Promise.resolve(failure(
+          'invalid_request',
+          'session_fence_mismatch',
+          'closeSession cannot substitute an adapter or session during close',
+        ));
+      }
+      return current.promise;
+    }
+    if (this.startTurnLocks.has(lockKey)) {
+      return Promise.resolve(failure(
+        'paused',
+        'turn_in_progress',
+        'the managed session cannot close while a turn is active',
+      ));
+    }
+    const entry = {
+      adapter,
+      orphan,
+      promise: null,
+      session,
+    };
+    this.closeSessionLocks.set(lockKey, entry);
+    entry.promise = this.#closeSessionOperation(adapter, session, {
+      participantId,
+      runId,
+      timeoutMs,
+    }, orphan).finally(() => {
+      if (this.closeSessionLocks.get(lockKey) === entry) {
+        this.closeSessionLocks.delete(lockKey);
+      }
+    });
+    return entry.promise;
+  }
+
+  closeSession(adapter, session, options = {}) {
+    return this.#coordinateCloseSession(adapter, session, options, false);
+  }
+
+  #closeOrphanSession(adapter, session, options = {}) {
+    return this.#coordinateCloseSession(adapter, session, options, true);
   }
 
   sessionContext({

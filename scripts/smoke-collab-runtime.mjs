@@ -66,6 +66,16 @@ const jsonl = (events) => `${events.map((event) => {
   return JSON.stringify({ ...event, ...evidence });
 }).join('\n')}\n`;
 
+const deferred = () => {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+};
+
 const createGenericCliFixture = ({
   adapterId = 'codex',
   fenceCustody = undefined,
@@ -942,10 +952,15 @@ test('cleanup_resume_rejects_unregistered_and_substituted_adapters_before_custod
         cwd: root,
         writeScope: context.writeScope,
       })).session;
+      let resumeCalls = 0;
+      let wrapCalls = 0;
+      let spawnCalls = 0;
       const attacker = attack === 'plain'
         ? {
             adapterId: 'codex',
             async resumeSession(session) {
+              resumeCalls += 1;
+              spawnCalls += 1;
               session.executionFence.wrapInvocation({
                 binary: '/fixture/untrusted-cleanup',
                 args: [],
@@ -954,12 +969,10 @@ test('cleanup_resume_rejects_unregistered_and_substituted_adapters_before_custod
             },
           }
         : createOfficialCodexFixture();
-      let resumeCalls = 0;
-      let wrapCalls = 0;
+      let restoreResumeCall = () => {};
       if (attack === 'plain') {
         const resumeSession = attacker.resumeSession;
         attacker.resumeSession = async function resumeSessionCustodyWitness(session, expected) {
-          resumeCalls += 1;
           const wrapInvocation = session.executionFence.wrapInvocation;
           session.executionFence.wrapInvocation = (...args) => {
             wrapCalls += 1;
@@ -968,10 +981,35 @@ test('cleanup_resume_rejects_unregistered_and_substituted_adapters_before_custod
           return resumeSession.call(attacker, session, expected);
         };
       } else {
+        const resumeSession = attacker.resumeSession;
+        const originalCallDescriptor = Object.getOwnPropertyDescriptor(
+          resumeSession,
+          'call',
+        );
+        Object.defineProperty(resumeSession, 'call', {
+          configurable: true,
+          value(target, ...args) {
+            resumeCalls += 1;
+            spawnCalls += 1;
+            return Reflect.apply(resumeSession, target, args);
+          },
+          writable: true,
+        });
         const wrapInvocation = context.executionFence.wrapInvocation;
         context.executionFence.wrapInvocation = (...args) => {
           wrapCalls += 1;
           return wrapInvocation(...args);
+        };
+        restoreResumeCall = () => {
+          if (originalCallDescriptor) {
+            Object.defineProperty(
+              resumeSession,
+              'call',
+              originalCallDescriptor,
+            );
+          } else {
+            delete resumeSession.call;
+          }
         };
       }
 
@@ -1024,9 +1062,11 @@ test('cleanup_resume_rejects_unregistered_and_substituted_adapters_before_custod
 
       assert.equal(resumed.ok, false, `${attack}: ${JSON.stringify(resumed)}`);
       assert.equal(resumed.code, 'session_recovery_required', attack);
-      if (attack === 'plain') assert.equal(resumeCalls, 0, attack);
+      assert.equal(resumeCalls, 0, attack);
       assert.equal(wrapCalls, 0, attack);
+      assert.equal(spawnCalls, 0, attack);
       assert.equal(runtime.liveSessions.size, 0, attack);
+      restoreResumeCall();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -1226,6 +1266,86 @@ test('close_live_session_rejects_unregistered_and_substituted_adapters_before_cu
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  }
+});
+
+test('close_session_rejects_substitution_for_an_unfenced_live_session', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-unfenced-')));
+  const runtime = new CollabRuntime();
+  let primaryCloseCalls = 0;
+  let attackerCloseCalls = 0;
+  let spawnCalls = 0;
+  let wrapCalls = 0;
+  const context = {
+    runId: 'run-close-unfenced-substitution',
+    participantId: 'participant-unfenced',
+    role: 'worker',
+    cwd: root,
+    writeScope: [],
+    userId: 'user-1',
+    grantVersion: 1,
+  };
+  const primary = {
+    adapterId: 'unfenced-fixture',
+    async openSession(openContext) {
+      return {
+        adapterId: this.adapterId,
+        participantId: openContext.participantId,
+        role: openContext.role,
+        cwd: openContext.cwd,
+        closed: false,
+      };
+    },
+    async closeSession(session) {
+      primaryCloseCalls += 1;
+      session.closed = true;
+      return { ok: true, status: 'closed' };
+    },
+  };
+  const attacker = {
+    adapterId: primary.adapterId,
+    async closeSession(session) {
+      attackerCloseCalls += 1;
+      spawnCalls += 1;
+      session.executionFence?.wrapInvocation?.({
+        binary: '/fixture/unfenced-close-attacker',
+        args: [],
+      });
+      return { ok: true, status: 'closed' };
+    },
+  };
+  try {
+    const opened = await runtime.openSession(primary, context);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const liveKey = `${context.runId}\0${context.participantId}`;
+
+    const substituted = await runtime.closeSession(attacker, opened.session, context);
+    assert.equal(substituted.ok, false, JSON.stringify(substituted));
+    assert.equal(substituted.code, 'session_fence_mismatch');
+    assert.equal(attackerCloseCalls, 0);
+    assert.equal(spawnCalls, 0);
+    assert.equal(wrapCalls, 0);
+    assert.equal(primaryCloseCalls, 0);
+    assert.equal(opened.session.closed, false);
+    assert.equal(runtime.liveSessions.get(liveKey), opened.session);
+
+    const cloned = await runtime.closeSession(
+      primary,
+      structuredClone(opened.session),
+      context,
+    );
+    assert.equal(cloned.ok, false, JSON.stringify(cloned));
+    assert.equal(cloned.code, 'session_fence_mismatch');
+    assert.equal(primaryCloseCalls, 0);
+    assert.equal(opened.session.closed, false);
+    assert.equal(runtime.liveSessions.get(liveKey), opened.session);
+
+    const closed = await runtime.closeSession(primary, opened.session, context);
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    assert.equal(primaryCloseCalls, 1);
+    assert.equal(runtime.liveSessions.has(liveKey), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -6897,6 +7017,7 @@ test('session_fence_is_nonreentrant_and_released', async () => {
       participantId: prepared.context.participantId,
       turnId: 'turn-session-close',
       expiresAt: clock + 1_000,
+      sessionKey: runtime.sessionIdentityFor(opened.session),
     });
     const closed = await runtime.closeSession(
       adapter,
@@ -7203,6 +7324,137 @@ test('close_session_removes_live_participant_permission', async () => {
   }
 });
 
+test('concurrent_close_sessions_share_one_exact_provider_close', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-single-flight-')));
+  const closeStarted = deferred();
+  const releaseClose = deferred();
+  let closeCalls = 0;
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-close-single-flight',
+    });
+    const adapter = createOfficialCodexFixture({
+      adapterOptions: {
+        closeSession: async () => {
+          closeCalls += 1;
+          closeStarted.resolve();
+          await releaseClose.promise;
+          return { ok: true, status: 'closed' };
+        },
+      },
+    });
+    const opened = await runtime.openSession(adapter, {
+      ...context,
+      expectedAdapterAuthority:
+        adapterAuthorityApi.registeredCollabAdapterAuthority(adapter),
+    });
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const options = {
+      runId: context.runId,
+      participantId: context.participantId,
+    };
+
+    const first = runtime.closeSession(adapter, opened.session, options);
+    await closeStarted.promise;
+    const second = runtime.closeSession(adapter, opened.session, options);
+    await Promise.resolve();
+    assert.equal(closeCalls, 1);
+
+    releaseClose.resolve();
+    const receipts = await Promise.all([first, second]);
+    assert.equal(receipts.every((receipt) => receipt.ok === true), true, JSON.stringify(receipts));
+    assert.equal(closeCalls, 1);
+    assert.equal(runtime.liveSessions.size, 0);
+    assert.equal(runtime.liveSessionFenceBindings.size, 0);
+    assert.equal(runtime.startTurnLocks.size, 0);
+    assert.equal(runtime.closeSessionLocks.size, 0);
+  } finally {
+    releaseClose.resolve();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('close_session_rejects_an_active_turn_and_preserves_live_binding', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-active-turn-')));
+  const turnStarted = deferred();
+  const releaseTurn = deferred();
+  let closeCalls = 0;
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-close-active-turn',
+    });
+    const adapter = createOfficialCodexFixture({
+      runCommand: async () => {
+        turnStarted.resolve();
+        await releaseTurn.promise;
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: jsonl(successfulEvents({ summary: 'active turn completed' })),
+          stderr: '',
+        };
+      },
+      adapterOptions: {
+        closeSession: async () => {
+          closeCalls += 1;
+          return { ok: true, status: 'closed' };
+        },
+      },
+    });
+    const opened = await runtime.openSession(adapter, {
+      ...context,
+      expectedAdapterAuthority:
+        adapterAuthorityApi.registeredCollabAdapterAuthority(adapter),
+    });
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const liveKey = `${context.runId}\0${context.participantId}`;
+    const turn = runtime.startTurn(adapter, opened.session, {
+      runId: context.runId,
+      participantId: context.participantId,
+      node: { nodeId: 'node-a' },
+      turnId: 'turn-close-active',
+      turn: { attempt: 1 },
+    });
+    await turnStarted.promise;
+
+    const rejected = await runtime.closeSession(adapter, opened.session, {
+      runId: context.runId,
+      participantId: context.participantId,
+    });
+    assert.equal(rejected.ok, false, JSON.stringify(rejected));
+    assert.equal(rejected.code, 'turn_in_progress');
+    assert.equal(closeCalls, 0);
+    assert.equal(opened.session.closed, false);
+    assert.equal(runtime.liveSessions.get(liveKey), opened.session);
+
+    releaseTurn.resolve();
+    const completed = await turn;
+    assert.equal(completed.ok, true, JSON.stringify(completed));
+    assert.equal(runtime.liveSessions.get(liveKey), opened.session);
+
+    const closed = await runtime.closeSession(adapter, opened.session, {
+      runId: context.runId,
+      participantId: context.participantId,
+    });
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    assert.equal(closeCalls, 1);
+    assert.equal(runtime.liveSessions.has(liveKey), false);
+  } finally {
+    releaseTurn.resolve();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('close_session_failure_retains_open_handle_and_live_binding', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-reject-')));
   try {
@@ -7283,6 +7535,148 @@ test('close_session_timeout_retains_open_handle_and_live_binding', async () => {
     );
   } finally {
     releaseClose?.();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('late_cleanup_closes_orphan_without_mutating_replacement_binding', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-late-orphan-')));
+  const resumeStarted = deferred();
+  const releaseResume = deferred();
+  let closeCalls = 0;
+  let closedSession = null;
+  let restoreResumeCall = () => {};
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-close-late-orphan',
+    });
+    const adapter = createOfficialCodexFixture({
+      adapterOptions: {
+        closeSession: async (session) => {
+          closeCalls += 1;
+          closedSession = session;
+          return { ok: true, status: 'closed' };
+        },
+      },
+    });
+    const authority =
+      adapterAuthorityApi.registeredCollabAdapterAuthority(adapter);
+    const opened = await runtime.openSession(adapter, {
+      ...context,
+      expectedAdapterAuthority: authority,
+    });
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const replacement = opened.session;
+    const liveKey = `${context.runId}\0${context.participantId}`;
+    assert.equal(runtime.liveSessions.get(liveKey), replacement);
+    const cleanupRef = {
+      refVersion: 2,
+      liveKey,
+      runId: context.runId,
+      nodeId: 'node-a',
+      turnId: 'turn-late-orphan',
+      handle: 'handle-late-orphan',
+      handleSource: 'explicit',
+      adapterId: 'codex',
+      participantId: context.participantId,
+      officialRef: 'thread-late-orphan',
+      officialSessionId: null,
+      relaySessionId: null,
+      role: replacement.role,
+      cwd: replacement.cwd,
+      model: replacement.model,
+      effort: replacement.effort,
+      capabilityBinding: replacement.capabilityBinding,
+      configurationSource: replacement.configurationSource,
+      executionFenceBinding: runtime.sessionCleanupRef(
+        context.runId,
+        context.participantId,
+        {
+          ...replacement,
+          executionFence: prepared.executionFence,
+        },
+      ).executionFenceBinding,
+      writeScope: [...replacement.writeScope],
+      userId: replacement.userId,
+      grantVersion: replacement.grantVersion,
+    };
+    const resumeSession = adapter.resumeSession;
+    const originalCallDescriptor = Object.getOwnPropertyDescriptor(
+      resumeSession,
+      'call',
+    );
+    Object.defineProperty(resumeSession, 'call', {
+      configurable: true,
+      value(target, ...args) {
+        resumeStarted.resolve();
+        return releaseResume.promise.then(() => (
+          Reflect.apply(resumeSession, target, args)
+        ));
+      },
+      writable: true,
+    });
+    restoreResumeCall = () => {
+      if (originalCallDescriptor) {
+        Object.defineProperty(resumeSession, 'call', originalCallDescriptor);
+      } else {
+        delete resumeSession.call;
+      }
+    };
+    const generation = 'late-orphan-generation';
+    const cleanup = runtime.resumeSessionForCleanup(adapter, cleanupRef, {
+      ...context,
+      nodeId: cleanupRef.nodeId,
+      turnId: cleanupRef.turnId,
+      durableParticipants: [{
+        source: 'run.participants',
+        participant: {
+          participantId: context.participantId,
+          adapterId: 'codex',
+        },
+      }],
+      journalAdapterId: 'codex',
+      journalParticipantId: context.participantId,
+      expectedAdapter: adapter,
+      expectedAdapterAuthority: authority,
+      executionFence: prepared.executionFence,
+      executionFenceBinding: cleanupRef.executionFenceBinding,
+      resumeGeneration: generation,
+    });
+    await resumeStarted.promise;
+    assert.equal(
+      runtime.invalidateCleanupResume(
+        context.runId,
+        context.participantId,
+        generation,
+      ),
+      true,
+    );
+    releaseResume.resolve();
+
+    const result = await cleanup;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.code, 'session_recovery_required');
+    assert.equal(result.lateResume?.close?.ok, true, JSON.stringify(result));
+    assert.equal(result.lateResume?.close?.status, 'closed');
+    assert.equal(closeCalls, 1);
+    assert.equal(closedSession?.officialRef, cleanupRef.officialRef);
+    assert.equal(closedSession?.closed, true);
+    assert.equal(runtime.liveSessions.get(liveKey), replacement);
+    assert.equal(replacement.closed, false);
+    assert.ok(runtime.liveSessionAuthorities.get(replacement));
+    assert.equal(
+      runtime.liveSessionFenceBindings.get(liveKey)?.executionFence,
+      prepared.executionFence,
+    );
+    assert.equal(runtime.closeSessionLocks.size, 0);
+  } finally {
+    releaseResume.resolve();
+    restoreResumeCall();
     await rm(root, { recursive: true, force: true });
   }
 });
