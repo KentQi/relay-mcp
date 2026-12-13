@@ -377,7 +377,8 @@
         "forged_role_and_cross_run_or_expired_approval_are_rejected_before_effect",
         "allowed_participant_can_request_a_bound_approval",
         "prompt_injection_is_fenced_as_untrusted_data_and_cannot_set_instructions",
-        "collab_runtime_is_private_ignored_and_absent_from_repository_projection"
+        "collab_runtime_is_private_ignored_and_absent_from_repository_projection",
+        "provider_action_and_normalized_action_are_both_bound"
       ]
     },
     {
@@ -482,7 +483,10 @@
         "probe_turn_rejects_wrong_call_or_turn_even_with_exit_evidence",
         "cancel_turn_falls_back_to_probe_with_the_exact_live_call_ref",
         "probe_and_cancel_require_trusted_terminal_or_isolation_evidence",
-        "persisted_call_ref_wins_over_a_live_turn_that_has_no_ref"
+        "persisted_call_ref_wins_over_a_live_turn_that_has_no_ref",
+        "approved_write_requires_policy_and_content_digest",
+        "deferred_authorize_retry_is_exactly_bound",
+        "session_fence_is_nonreentrant_and_released"
       ]
     },
     {
