@@ -438,6 +438,7 @@ const siblingContinuationConflict = ({
   intent.unknownReason = receipt.error.message;
   intent.failedAt = decidedAt;
   intent.continuation = clone(authorized.evidence || null);
+  intent.eventCursor = currentPending.providerEventSeq ?? 0;
   currentPending.status = 'consumed';
   currentPending.authorizationStatus = 'effect_unknown';
   currentPending.usedAt = decidedAt;
@@ -461,11 +462,8 @@ const siblingContinuationConflict = ({
       termination: clone(authorized.termination || null),
     },
   };
-  for (const sibling of siblings) {
-    sibling.status = 'effect_unknown';
-    sibling.authorizationStatus = 'effect_unknown';
-    sibling.usedAt = decidedAt;
-  }
+  // The terminal continuation proves this request finished. Surviving sibling
+  // records stay pending until their own official evidence is consumed.
   turn.status = 'effect_unknown';
   turn.unknownReason = receipt.error.message;
   turn.permissionStatus = 'effect_unknown';
@@ -1442,6 +1440,59 @@ export class CollabScheduler {
     return current;
   }
 
+  async #recoverOfficialAuthorization(runId, normalized, authorizationDigest) {
+    const recovered = await this.store.recover(runId);
+    const run = recovered.state.run;
+    const scheduler = ensureSchedulerState(run);
+    const pendingApproval = run.pendingApprovals?.[normalized.approvalId];
+    const intent = scheduler.authorizationIntents?.[normalized.approvalId];
+    if (
+      !pendingApproval
+      || !intent
+      || intent.requestDigest !== authorizationDigest
+      || intent.decision !== normalized.decision
+      || intent.officialRequestId !== pendingApproval.officialRequestId
+    ) {
+      return {
+        ok: false,
+        code: 'permission_recovery_mismatch',
+        message: 'durable authorization intent no longer matches the retry',
+      };
+    }
+    const turn = run.turns.find(
+      (item) => item.turnId === pendingApproval.turnId,
+    );
+    const node = turn ? nodeOf(run, turn.nodeId) : null;
+    const participant = node ? participantOf(run, node.participantId) : null;
+    if (!turn || !node || !participant) {
+      return {
+        ok: false,
+        code: COLLAB_ERROR_CODES.STALE_TURN,
+        message: 'authorization recovery lost its current turn, node, or participant',
+      };
+    }
+    const selection = await this.#selectAdapter(participant, { node });
+    if (!selection.ok) return selection;
+    const session = scheduler.sessionHandles?.[
+      turn.sessionHandleKey || turn.sessionKey
+    ] || null;
+    const observed = await this.runtime.reconcilePermissionDecision({
+      run,
+      pendingApproval: {
+        ...clone(pendingApproval),
+        decision: normalized.decision,
+      },
+      adapter: selection.adapter,
+      session,
+      cursor: intent.eventCursor ?? pendingApproval.providerEventSeq ?? 0,
+    });
+    return {
+      ...observed,
+      state: recovered.state,
+      intent: clone(intent),
+    };
+  }
+
   async #authorize(request, { identity: suppliedIdentity = null } = {}) {
     const recovered = await this.store.recover(request.runId);
     this.runtime.captureTrustedState(recovered.state);
@@ -1454,15 +1505,52 @@ export class CollabScheduler {
     const normalized = validated.details.request;
     const authorizationDigest = requestDigest(normalized);
     const replay = recovered.receipts.get(validated.details.idempotencyKey);
+    let recoveryObservation = null;
     if (replay) {
-      return replay.requestDigest === authorizationDigest
-        ? clone(replay.receipt)
-        : rejected(
+      if (replay.requestDigest !== authorizationDigest) {
+        return rejected(
           'authorize',
           'idempotency_conflict',
           'authorization request ID was already used for a different decision or approval',
           normalized.requestId,
         );
+      }
+      const replayScheduler = ensureSchedulerState(recovered.state.run);
+      const replayIntent =
+        replayScheduler.authorizationIntents?.[normalized.approvalId];
+      if (replayIntent?.status === 'completed' && replayIntent.receipt) {
+        return clone(replayIntent.receipt);
+      }
+      if (replay.receipt?.status !== COLLAB_STATUSES.EFFECT_UNKNOWN) {
+        return clone(replay.receipt);
+      }
+      const observed = await this.#recoverOfficialAuthorization(
+        request.runId,
+        normalized,
+        authorizationDigest,
+      );
+      if (!observed?.ok) return clone(replay.receipt);
+      if (observed.status === 'decision_delivered') {
+        await this.store.transact(request.runId, {}, (state) => {
+          const scheduler = ensureSchedulerState(state.run);
+          const intent = scheduler.authorizationIntents?.[normalized.approvalId];
+          if (intent) {
+            intent.status = 'decision_delivered';
+            intent.eventCursor = observed.cursor;
+            intent.lastObservedAt = new Date(this.now()).toISOString();
+          }
+          return {
+            state,
+            events: [{
+              type: 'authorization_decision_observed',
+              approvalId: normalized.approvalId,
+              turnId: replayIntent?.turnId || null,
+            }],
+          };
+        });
+        return clone(replay.receipt);
+      }
+      recoveryObservation = observed;
     }
     const pendingApproval = recovered.state.run.pendingApprovals?.[normalized.approvalId];
     if (!pendingApproval) {
@@ -1474,8 +1562,11 @@ export class CollabScheduler {
       );
     }
     if (
-      pendingApproval.status === 'consumed'
-      || recovered.state.run.approvals?.[normalized.approvalId]
+      !recoveryObservation
+      && (
+        pendingApproval.status === 'consumed'
+        || recovered.state.run.approvals?.[normalized.approvalId]
+      )
     ) {
       return rejected(
         'authorize',
@@ -1484,7 +1575,113 @@ export class CollabScheduler {
         normalized.requestId,
       );
     }
-    const prepared = await this.store.transact(
+    if (!recoveryObservation) {
+      const priorScheduler = ensureSchedulerState(recovered.state.run);
+      const priorIntent =
+        priorScheduler.authorizationIntents?.[normalized.approvalId];
+      if (
+        priorIntent
+        && ['dispatching', 'effect_unknown', 'decision_delivered']
+          .includes(priorIntent.status)
+      ) {
+        const observed = await this.#recoverOfficialAuthorization(
+          request.runId,
+          normalized,
+          authorizationDigest,
+        );
+        if (observed?.ok && observed.status === 'decision_delivered') {
+          const receipt = effectUnknown(
+            'authorize',
+            normalized.requestId,
+            'official events prove the decision was delivered without a committed continuation',
+            {
+              approvalId: normalized.approvalId,
+              turnId: priorIntent.turnId,
+            },
+          );
+          return this.store.transact(
+            request.runId,
+            {
+              idempotencyKey: validated.details.idempotencyKey,
+              requestDigest: authorizationDigest,
+            },
+            (state) => {
+              const scheduler = ensureSchedulerState(state.run);
+              const intent =
+                scheduler.authorizationIntents?.[normalized.approvalId];
+              if (intent) {
+                intent.status = 'decision_delivered';
+                intent.receipt = clone(receipt);
+                intent.eventCursor = observed.cursor ?? intent.eventCursor ?? 0;
+              }
+              return {
+                state,
+                events: [{
+                  type: 'authorization_decision_observed',
+                  approvalId: normalized.approvalId,
+                  turnId: priorIntent.turnId,
+                }],
+                receipt,
+              };
+            },
+          );
+        }
+        if (observed?.ok) recoveryObservation = observed;
+      }
+    }
+    let prepared;
+    if (recoveryObservation) {
+      prepared = await this.store.transact(request.runId, {}, (state) => {
+        const run = state.run;
+        const scheduler = ensureSchedulerState(run);
+        const currentPending = run.pendingApprovals?.[normalized.approvalId];
+        const intent = scheduler.authorizationIntents?.[normalized.approvalId];
+        const turn = currentPending
+          ? run.turns.find((item) => item.turnId === currentPending.turnId)
+          : null;
+        const node = turn ? nodeOf(run, turn.nodeId) : null;
+        if (
+          !currentPending
+          || !intent
+          || !turn
+          || !node
+          || intent.requestDigest !== authorizationDigest
+          || intent.decision !== normalized.decision
+        ) {
+          return {
+            state,
+            events: [],
+            result: {
+              ok: false,
+              receipt: rejected(
+                'authorize',
+                'permission_recovery_mismatch',
+                'official authorization evidence no longer matches the pending turn',
+                normalized.requestId,
+              ),
+            },
+          };
+        }
+        intent.status = 'dispatching';
+        intent.eventCursor = recoveryObservation.cursor ?? intent.eventCursor ?? 0;
+        intent.recoveryAttempt = (intent.recoveryAttempt || 0) + 1;
+        intent.recoveredAt = new Date(this.now()).toISOString();
+        currentPending.status = 'pending';
+        currentPending.authorizationStatus = 'recovering';
+        turn.status = 'permission_required';
+        node.status = 'permission_required';
+        return {
+          state,
+          events: [{
+            type: 'authorization_recovery_started',
+            approvalId: normalized.approvalId,
+            turnId: turn.turnId,
+          }],
+          result: { ok: true, intent: clone(intent) },
+        };
+      });
+    } else {
+      prepared = await this.store.transact(
       request.runId,
       {
         idempotencyKey: validated.details.idempotencyKey,
@@ -1683,8 +1880,10 @@ export class CollabScheduler {
           userId: currentPending.userId,
           officialRequestId: currentPending.officialRequestId,
           actionDigest: currentPending.actionDigest,
+          providerActionDigest: currentPending.providerActionDigest,
           grantVersion: currentPending.grantVersion,
           expiresAt: currentPending.expiresAt,
+          eventCursor: currentPending.providerEventSeq ?? 0,
           preparedAt: new Date(this.now()).toISOString(),
           attempt: (previousIntent?.attempt || 0) + 1,
         };
@@ -1700,27 +1899,46 @@ export class CollabScheduler {
           result: { ok: true, intent: clone(intent) },
         };
       },
-    );
+      );
+    }
     if (!prepared?.ok) return prepared.receipt;
 
-    let authorized;
-    try {
-      authorized = await this.runtime.authorizePendingApproval({
-        run: recovered.state.run,
-        pendingApproval,
-        identity,
-        decision: normalized.decision,
-        requestId: normalized.requestId,
-      });
-    } catch (error) {
-      authorized = {
-        kind: 'effect_unknown',
-        ok: false,
-        status: 'effect_unknown',
-        code: error?.code || COLLAB_ERROR_CODES.EFFECT_UNKNOWN,
-        message: error?.message || String(error),
-        sideEffect: 'unknown',
-      };
+    let authorized = recoveryObservation;
+    if (!authorized) {
+      let dispatchError = null;
+      try {
+        authorized = await this.runtime.authorizePendingApproval({
+          run: recovered.state.run,
+          pendingApproval,
+          identity,
+          decision: normalized.decision,
+          requestId: normalized.requestId,
+        });
+      } catch (error) {
+        dispatchError = error;
+      }
+      if (dispatchError) {
+        const observed = await this.#recoverOfficialAuthorization(
+          request.runId,
+          normalized,
+          authorizationDigest,
+        ).catch(() => null);
+        authorized = observed?.ok && [
+          'resumed',
+          'denied',
+          'permission_required',
+          'decision_delivered',
+        ].includes(observed.status)
+          ? observed
+          : {
+              kind: 'effect_unknown',
+              ok: false,
+              status: 'effect_unknown',
+              code: dispatchError?.code || COLLAB_ERROR_CODES.EFFECT_UNKNOWN,
+              message: dispatchError?.message || String(dispatchError),
+              sideEffect: 'unknown',
+            };
+      }
     }
     if (
       authorized?.kind === 'effect_unknown'
@@ -1799,6 +2017,36 @@ export class CollabScheduler {
       } catch {
         return receipt;
       }
+    }
+    if (authorized?.status === 'decision_delivered') {
+      const receipt = effectUnknown(
+        'authorize',
+        normalized.requestId,
+        'official events prove the decision was delivered but no continuation outcome is available',
+        {
+          approvalId: normalized.approvalId,
+          turnId: prepared.intent.turnId,
+        },
+      );
+      await this.store.transact(request.runId, {}, (state) => {
+        const scheduler = ensureSchedulerState(state.run);
+        const intent = scheduler.authorizationIntents?.[normalized.approvalId];
+        if (intent) {
+          intent.status = 'decision_delivered';
+          intent.receipt = clone(receipt);
+          intent.eventCursor = authorized.cursor ?? intent.eventCursor ?? 0;
+          intent.lastObservedAt = new Date(this.now()).toISOString();
+        }
+        return {
+          state,
+          events: [{
+            type: 'authorization_decision_observed',
+            approvalId: normalized.approvalId,
+            turnId: prepared.intent.turnId,
+          }],
+        };
+      });
+      return receipt;
     }
     if (!authorized?.ok) {
       await this.store.transact(request.runId, {}, (state) => {
@@ -1886,19 +2134,25 @@ export class CollabScheduler {
         )
       )
     ) {
+      const finalIdempotencyKey = recoveryObservation
+        ? `${validated.details.idempotencyKey}:recovery:${prepared.intent.recoveryAttempt}`
+        : validated.details.idempotencyKey;
       return this.#completeDeferredAuthorizedProposal({
         runId: request.runId,
         normalized,
         authorized,
         authorizationDigest,
-        idempotencyKey: validated.details.idempotencyKey,
+        idempotencyKey: finalIdempotencyKey,
         managed: managedProposal,
       });
     }
-    return this.store.transact(
+    const finalIdempotencyKey = recoveryObservation
+      ? `${validated.details.idempotencyKey}:recovery:${prepared.intent.recoveryAttempt}`
+      : validated.details.idempotencyKey;
+    const finalReceipt = await this.store.transact(
       request.runId,
       {
-        idempotencyKey: validated.details.idempotencyKey,
+        idempotencyKey: finalIdempotencyKey,
         requestDigest: authorizationDigest,
       },
       (state) => {
@@ -2239,6 +2493,18 @@ export class CollabScheduler {
         };
       },
     );
+    if (recoveryObservation && finalReceipt?.schemaVersion === 1) {
+      await this.store.transact(request.runId, {}, (state) => {
+        const scheduler = ensureSchedulerState(state.run);
+        const intent = scheduler.authorizationIntents?.[normalized.approvalId];
+        if (intent) {
+          intent.receipt = clone(finalReceipt);
+          intent.receiptRecoveredAt = new Date(this.now()).toISOString();
+        }
+        return { state, events: [] };
+      });
+    }
+    return finalReceipt;
   }
 
   async #finalizeDeferredAuthorization({

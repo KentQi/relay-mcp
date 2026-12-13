@@ -4089,7 +4089,7 @@ const assertSiblingTerminalConflict = async () => {
     assert.equal(after.run.blocked.code, 'effect_unknown');
     assert.equal(after.run.pendingApprovals[first.approvalId].status, 'consumed');
     assert.equal(after.run.pendingApprovals[second.approvalId].status, 'consumed');
-    assert.equal(after.run.pendingApprovals[third.approvalId].status, 'effect_unknown');
+    assert.equal(after.run.pendingApprovals[third.approvalId].status, 'pending');
     assert.deepEqual(
       after.run.turns[0].permissionRequests.map((request) => request.officialRequestId),
       ['official-request-sibling-third'],
@@ -4214,7 +4214,7 @@ test('worktree_terminal_with_pending_sibling_fails_closed_before_capture', async
       (approval) => approval.officialRequestId === 'official-request-worktree-sibling-third',
     );
     assert.ok(third, JSON.stringify(after.run.pendingApprovals));
-    assert.equal(third.status, 'effect_unknown');
+    assert.equal(third.status, 'pending');
     assert.equal(after.run.approvals[second.approvalId].conflictingApprovalIds.length, 1);
   } finally {
     await harness.cleanup();
@@ -4884,5 +4884,570 @@ test('unknown_p4_cancel_waits_for_real_exit_evidence_before_redispatch', async (
     releaseFirst();
     if (running) await running.catch(() => {});
     await harness.cleanup();
+  }
+});
+
+test('approved_write_requires_policy_and_content_digest', async () => {
+  const runDecision = async (decision) => {
+    const runId = `run-approved-write-${decision}`;
+    const clock = 1_900_000_000_000;
+    const expiresAt = clock + 30_000;
+    let providerCalls = 0;
+    const rawAction = {
+      kind: 'file_write',
+      path: 'src\\approved file.txt   ',
+      contentSha256: `sha256:${'d'.repeat(64)}`,
+    };
+    const harness = await setupRuntimeHarness({
+      runId,
+      withStartGrant: true,
+      now: () => clock,
+      runCommand: async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl([
+          { type: 'session.started', session_id: `official-session-${decision}` },
+          {
+            type: 'permission.request',
+            request_id: `official-approved-write-${decision}`,
+            action: rawAction,
+            expiresAt,
+          },
+        ]),
+        stderr: '',
+      }),
+      permissionResponder: async () => {
+        providerCalls += 1;
+        return {
+          ok: true,
+          events: decision === 'allow'
+            ? [
+                {
+                  type: 'result',
+                  subtype: 'success',
+                  result: JSON.stringify({
+                    outcome: 'propose',
+                    body: { summary: 'approved write continuation' },
+                  }),
+                },
+                { type: 'turn.completed' },
+              ]
+            : [{ type: 'turn.failed', reason: 'user denied write' }],
+        };
+      },
+    });
+    const user = { kind: 'user', id: 'user-1', authenticated: true };
+    try {
+      const pendingRun = await harness.scheduler.run(runId);
+      assert.equal(pendingRun.status, 'blocked', JSON.stringify(pendingRun));
+      const pendingState = await harness.store.recover(runId);
+      const pending = Object.values(pendingState.state.run.pendingApprovals || {})[0];
+      const currentTurn = pendingState.state.run.turns[0];
+      assert.ok(pending, JSON.stringify(pendingState.state.run.pendingApprovals));
+      assert.equal(pending.providerActionDigest, collabConstraintsDigest(rawAction));
+      assert.notEqual(pending.providerActionDigest, pending.actionDigest);
+      assert.deepEqual(pending.nodeWriteScope, ['src/**']);
+      assert.deepEqual(pending.effectiveWriteScope, ['src/**']);
+      assert.equal(typeof pending.workspaceHandle?.workspaceRoot, 'string');
+      assert.match(pending.workspaceHandle.workspaceRoot, /results[\\/]node-a$/);
+      assert.equal(pending.policyDigest, collabConstraintsDigest(pending.policy));
+
+      const mutate = (updater) => {
+        const candidate = structuredClone(pending);
+        updater(candidate);
+        return candidate;
+      };
+      const invalidCases = [
+        ['user', { identity: { ...user, id: 'user-2' } }, (value) => {}],
+        ['turn', {}, (value) => { value.turnId = 'turn-foreign'; }],
+        ['official request', {}, (value) => {
+          value.officialRequestId = 'official-foreign-request';
+        }],
+        ['grant', {}, (value) => { value.grantVersion += 1; }],
+        ['node write scope', {}, (value) => { value.nodeWriteScope = ['docs/**']; }],
+        ['workspace handle', {}, (value) => {
+          value.workspaceHandle = {
+            ...value.workspaceHandle,
+            workspaceRoot: path.join(harness.root, 'foreign-workspace'),
+          };
+        }],
+        ['content', {}, (value) => {
+          value.action.contentSha256 = `sha256:${'e'.repeat(64)}`;
+        }],
+        ['expiry', {}, (value) => { value.expiresAt += 1; }],
+        ['policy', {}, (value) => {
+          value.policyDigest = `sha256:${'f'.repeat(64)}`;
+        }],
+      ];
+      for (const [label, options, updater] of invalidCases) {
+        const receipt = await harness.scheduler.runtime.authorizePendingApproval({
+          run: pendingState.state.run,
+          pendingApproval: mutate(updater),
+          identity: options.identity || user,
+          decision,
+          requestId: `authorize-invalid-${label.replaceAll(' ', '-')}`,
+        });
+        assert.equal(receipt.ok, false, `${label}: ${JSON.stringify(receipt)}`);
+        assert.equal(providerCalls, 0, `${label} reached the fake official endpoint`);
+      }
+
+      const beforeAuthorization = await harness.store.recover(runId);
+      const authorized = await harness.scheduler.authorize({
+        root: harness.root,
+        action: 'authorize',
+        runId,
+        approvalId: pending.approvalId,
+        decision,
+        requestId: `authorize-valid-${decision}`,
+      }, { identity: user });
+      assert.equal(authorized.status, 'completed', JSON.stringify(authorized));
+      assert.equal(providerCalls, 1);
+      const afterAuthorization = await harness.store.recover(runId);
+      assert.ok(
+        afterAuthorization.events.length > beforeAuthorization.events.length,
+        'authorization must append durable ledger evidence',
+      );
+      const completedTurn = afterAuthorization.state.run.turns.find(
+        (turn) => turn.turnId === currentTurn.turnId,
+      );
+      assert.equal(
+        completedTurn.status,
+        decision === 'allow' ? 'completed' : 'denied',
+      );
+      assert.equal(afterAuthorization.state.run.pendingApprovals[pending.approvalId].status, 'consumed');
+
+      const replay = await harness.scheduler.authorize({
+        root: harness.root,
+        action: 'authorize',
+        runId,
+        approvalId: pending.approvalId,
+        decision,
+        requestId: `authorize-valid-${decision}`,
+      }, { identity: user });
+      assert.deepEqual(replay, authorized);
+      assert.equal(providerCalls, 1, 'a completed approval must not grant a reusable permission');
+    } finally {
+      await harness.cleanup();
+    }
+  };
+
+  await runDecision('allow');
+  await runDecision('deny');
+  assert.equal(executionPolicyForProfile('codex').available, false);
+  assert.equal(executionPolicyForProfile('claude-code-permission-host').available, false);
+});
+
+test('deferred_authorize_retry_is_exactly_bound', async () => {
+  const runId = 'run-deferred-authorize-retry';
+  const clock = 1_900_000_000_000;
+  const expiresAt = clock + 30_000;
+  const rawActions = {
+    first: {
+      kind: 'file_write',
+      path: 'src\\first approved.txt ',
+      contentSha256: `sha256:${'a'.repeat(64)}`,
+    },
+    second: {
+      kind: 'file_read',
+      path: 'src/second.txt',
+    },
+  };
+  let providerCalls = 0;
+  let readCalls = 0;
+  let officialEvents = [];
+  const adapterBase = createSyntheticAdapter({
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-deferred-retry-session' },
+        {
+          type: 'permission.request',
+          request_id: 'official-deferred-first',
+          action: rawActions.first,
+          expiresAt,
+        },
+        {
+          type: 'permission.request',
+          request_id: 'official-deferred-second',
+          action: rawActions.second,
+          expiresAt,
+        },
+      ]),
+      stderr: '',
+    }),
+    permissionResponder: async ({ request }) => {
+      providerCalls += 1;
+      const turnId = request.turnId;
+      const continuation = [
+        {
+          type: 'authorization.ack',
+          turn_id: turnId,
+          request_id: request.data.officialRequestId,
+          action: request.data.action,
+        },
+        {
+          type: 'result',
+          subtype: 'success',
+          turn_id: turnId,
+          result: JSON.stringify({
+            outcome: 'propose',
+            body: { summary: 'reconciled official continuation' },
+          }),
+        },
+        {
+          type: 'turn.completed',
+          turn_id: turnId,
+        },
+      ];
+      officialEvents = continuation.map((event, index) => ({
+        seq: (request.seq || 0) + index + 1,
+        turnId,
+        type: event.type === 'authorization.ack'
+          ? 'authorization_ack'
+          : event.type === 'turn.completed'
+            ? 'termination'
+            : 'result',
+        data: event.type === 'authorization.ack'
+          ? {
+              officialRequestId: request.data.officialRequestId,
+              decision: 'allow',
+              action: request.data.action,
+              actionDigest: collabConstraintsDigest({
+                kind: 'file_write',
+                path: 'src/first approved.txt',
+                contentSha256: rawActions.first.contentSha256,
+              }),
+              providerActionDigest: collabConstraintsDigest(rawActions.first),
+            }
+          : event,
+      }));
+      return { ok: true, events: continuation };
+    },
+  });
+  const adapter = {
+    ...adapterBase,
+    async readEvents(turn, cursor = 0) {
+      readCalls += 1;
+      const events = officialEvents.filter((event) => (
+        event.turnId === turn.turnId && event.seq > cursor
+      ));
+      return {
+        ok: true,
+        status: 'events',
+        events,
+        nextCursor: events.length ? cursor + events.length : cursor,
+      };
+    },
+  };
+  const harness = await setupRuntimeHarness({
+    runId,
+    withStartGrant: true,
+    now: () => clock,
+    adapters: { [workerParticipant.participantId]: adapter },
+  });
+  const user = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const pendingState = await harness.store.recover(runId);
+    const approvals = Object.values(pendingState.state.run.pendingApprovals || {});
+    const first = approvals.find(
+      (approval) => approval.officialRequestId === 'official-deferred-first',
+    );
+    const second = approvals.find(
+      (approval) => approval.officialRequestId === 'official-deferred-second',
+    );
+    assert.ok(first, JSON.stringify(pendingState.state.run.pendingApprovals));
+    assert.ok(second, JSON.stringify(pendingState.state.run.pendingApprovals));
+    assert.match(first.providerActionDigest, /^sha256:[0-9a-f]{64}$/);
+    assert.notEqual(first.approvalId, first.officialRequestId);
+
+    const request = {
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: first.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-deferred-first',
+    };
+    const runtimeMethod = harness.scheduler.runtime.authorizePendingApproval
+      .bind(harness.scheduler.runtime);
+    let interrupted = true;
+    harness.scheduler.runtime.authorizePendingApproval = async (input) => {
+      const receipt = await runtimeMethod(input);
+      if (interrupted) {
+        interrupted = false;
+        throw Object.assign(new Error('fixture interrupted after official ACK'), {
+          code: 'effect_unknown',
+          sideEffect: 'unknown',
+        });
+      }
+      return receipt;
+    };
+    const interruptedReceipt = await harness.scheduler.authorize(request, { identity: user });
+    assert.equal(interruptedReceipt.status, 'effect_unknown', JSON.stringify(interruptedReceipt));
+    assert.equal(providerCalls, 1);
+    assert.ok(readCalls >= 1, 'the uncertainty must be checked against official events');
+    const afterInterruption = await harness.store.recover(runId);
+    assert.equal(
+      afterInterruption.state.run.pendingApprovals[second.approvalId].status,
+      'pending',
+      'a same-turn pending sibling must survive the uncertain authorization',
+    );
+
+    const withEvidence = (updater) => {
+      const original = officialEvents;
+      officialEvents = original.map((event) => structuredClone(event));
+      updater(officialEvents);
+      return () => { officialEvents = original; };
+    };
+    const retry = () => harness.scheduler.authorize(request, { identity: user });
+
+    let restore = withEvidence((events) => {
+      events.forEach((event) => { event.turnId = 'turn-foreign'; });
+    });
+    const foreignTurn = await retry();
+    assert.equal(foreignTurn.status, 'effect_unknown', JSON.stringify(foreignTurn));
+    assert.ok(readCalls > 0, 'retry must query official events before any resend');
+    restore();
+
+    restore = withEvidence((events) => {
+      events.find((event) => event.type === 'authorization_ack')
+        .data.officialRequestId = 'official-different-request';
+    });
+    const foreignRequest = await retry();
+    assert.equal(foreignRequest.status, 'effect_unknown', JSON.stringify(foreignRequest));
+    restore();
+
+    restore = withEvidence((events) => {
+      events.find((event) => event.type === 'authorization_ack')
+        .data.providerActionDigest = `sha256:${'0'.repeat(64)}`;
+    });
+    const changedContent = await retry();
+    assert.equal(changedContent.status, 'effect_unknown', JSON.stringify(changedContent));
+    restore();
+
+    const siblingBlocked = await retry();
+    assert.equal(siblingBlocked.status, 'effect_unknown', JSON.stringify(siblingBlocked));
+    const withSibling = await harness.store.recover(runId);
+    assert.equal(withSibling.state.run.pendingApprovals[second.approvalId].status, 'pending');
+    assert.equal(withSibling.state.run.results.length, 0);
+
+    await harness.store.transact(runId, {}, (state) => {
+      state.run.pendingApprovals[second.approvalId].status = 'cancelled';
+      state.run.pendingApprovals[second.approvalId].authorizationStatus = 'cancelled';
+      return {
+        state,
+        events: [{ type: 'fixture_pending_sibling_cancelled' }],
+      };
+    });
+    const afterSiblingCancel = await harness.store.recover(runId);
+    assert.deepEqual(
+      Object.values(afterSiblingCancel.state.run.pendingApprovals)
+        .filter((approval) => approval.status === 'pending')
+        .map((approval) => approval.approvalId),
+      [],
+    );
+    const completed = await retry();
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+    assert.equal(providerCalls, 1, 'retry must reconcile official events without responding twice');
+    const completedState = await harness.store.recover(runId);
+    assert.equal(completedState.state.run.results.length, 1);
+    assert.deepEqual(completedState.state.run.results[0].body, {
+      summary: 'reconciled official continuation',
+    });
+    const replay = await retry();
+    assert.deepEqual(replay, completed);
+    assert.equal(providerCalls, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('session_fence_is_nonreentrant_and_released', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-session-fence-')));
+  let clock = 1_900_000_000_000;
+  let releaseFirst;
+  let markStarted;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  let calls = 0;
+  let closeCalls = 0;
+  try {
+    const prepared = await preparePortableExecutionFence({
+      root,
+      runId: 'run-session-fence',
+    });
+    const runtime = prepared.runtime;
+    runtime.now = () => clock;
+    const adapter = {
+      adapterId: 'portable-fixture',
+      fenceCustody: 'context',
+      async openSession(context) {
+        return {
+          adapterId: 'portable-fixture',
+          participantId: context.participantId,
+          role: context.role,
+          cwd: context.cwd,
+        };
+      },
+      async startTurn(session, input) {
+        calls += 1;
+        if (input.turnId === 'turn-session-first') {
+          markStarted();
+          await new Promise((resolve) => {
+            releaseFirst = resolve;
+          });
+        } else if (input.turnId === 'turn-session-exception') {
+          throw Object.assign(new Error('fixture adapter exception'), {
+            code: 'adapter_exception',
+          });
+        } else if (input.turnId === 'turn-session-timeout') {
+          return {
+            ok: false,
+            status: 'effect_unknown',
+            code: 'turn_timeout',
+            message: 'fixture turn timeout',
+            sideEffect: 'unknown',
+          };
+        }
+        return {
+          ok: true,
+          status: 'completed',
+          turn: {
+            adapterId: 'portable-fixture',
+            participantId: input.participantId,
+            turnId: input.turnId,
+            attempt: input.turn.attempt,
+          },
+          result: {
+            outcome: 'propose',
+            body: { call: calls },
+          },
+        };
+      },
+      async resumeSession() {
+        return {
+          ok: false,
+          code: 'native_resume_unavailable',
+          message: 'fixture requires rebuild',
+        };
+      },
+      async closeSession() {
+        closeCalls += 1;
+        return { ok: true, status: 'closed' };
+      },
+    };
+    const opened = await runtime.openSession(adapter, prepared.context);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const turnInput = (turnId) => ({
+      runId: prepared.context.runId,
+      participantId: prepared.context.participantId,
+      node: { nodeId: 'node-a' },
+      turnId,
+      turn: { attempt: 1 },
+    });
+
+    const first = runtime.startTurn(
+      adapter,
+      opened.session,
+      turnInput('turn-session-first'),
+    );
+    await started;
+    const concurrent = await runtime.startTurn(
+      adapter,
+      opened.session,
+      turnInput('turn-session-concurrent'),
+    );
+    assert.equal(concurrent.ok, false, JSON.stringify(concurrent));
+    assert.equal(concurrent.code, 'turn_in_progress');
+    assert.equal(calls, 1, 'concurrent turns must not reach the adapter');
+    releaseFirst();
+    const completed = await first;
+    assert.equal(completed.ok, true, JSON.stringify(completed));
+
+    const failed = await runtime.startTurn(
+      adapter,
+      opened.session,
+      turnInput('turn-session-exception'),
+    );
+    assert.equal(failed.ok, false, JSON.stringify(failed));
+    const afterException = await runtime.startTurn(
+      adapter,
+      opened.session,
+      turnInput('turn-session-after-exception'),
+    );
+    assert.equal(afterException.ok, true, JSON.stringify(afterException));
+
+    const timedOut = await runtime.startTurn(
+      adapter,
+      opened.session,
+      turnInput('turn-session-timeout'),
+    );
+    assert.equal(timedOut.status, 'effect_unknown', JSON.stringify(timedOut));
+    const afterTimeout = await runtime.startTurn(
+      adapter,
+      opened.session,
+      turnInput('turn-session-after-timeout'),
+    );
+    assert.equal(afterTimeout.ok, true, JSON.stringify(afterTimeout));
+
+    const permissionKey = `${prepared.context.runId}\0official-session-fence-ttl`;
+    runtime.pendingPermissions.set(permissionKey, {
+      runId: prepared.context.runId,
+      participantId: prepared.context.participantId,
+      turnId: 'turn-session-ttl',
+      expiresAt: clock + 100,
+    });
+    clock += 99;
+    assert.equal(runtime.pruneExpiredPermissionBindings(prepared.context.runId), 0);
+    assert.equal(runtime.pendingPermissions.has(permissionKey), true);
+    clock += 1;
+    assert.equal(runtime.pruneExpiredPermissionBindings(prepared.context.runId), 1);
+    assert.equal(runtime.pendingPermissions.has(permissionKey), false);
+
+    runtime.pendingPermissions.set(permissionKey, {
+      runId: prepared.context.runId,
+      participantId: prepared.context.participantId,
+      turnId: 'turn-session-close',
+      expiresAt: clock + 1_000,
+    });
+    const closed = await runtime.closeSession(
+      adapter,
+      opened.session,
+      {
+        runId: prepared.context.runId,
+        participantId: prepared.context.participantId,
+      },
+    );
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    assert.equal(closeCalls, 1);
+    assert.equal(runtime.pendingPermissions.size, 0);
+    assert.equal(runtime.liveSessionFenceBindings.size, 0);
+    assert.equal(runtime.liveSessions.size, 0);
+    assert.equal(runtime.startTurnLocks.size, 0);
+
+    const reopened = await runtime.openSession(adapter, prepared.context);
+    assert.equal(reopened.ok, true, JSON.stringify(reopened));
+    runtime.pendingPermissions.set(permissionKey, {
+      runId: prepared.context.runId,
+      participantId: prepared.context.participantId,
+      turnId: 'turn-session-rebuild',
+      expiresAt: clock + 1_000,
+    });
+    const rebuilt = await runtime.resumeSession(
+      adapter,
+      runtime.sessionRecord(reopened.session),
+      prepared.context,
+    );
+    assert.equal(rebuilt.status, 'rebuild', JSON.stringify(rebuilt));
+    assert.equal(runtime.pendingPermissions.size, 0);
+    assert.equal(runtime.liveSessionFenceBindings.size, 0);
+    assert.equal(runtime.liveSessions.size, 0);
+    assert.equal(runtime.startTurnLocks.size, 0);
+  } finally {
+    releaseFirst?.();
+    await rm(root, { recursive: true, force: true });
   }
 });

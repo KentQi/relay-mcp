@@ -416,3 +416,160 @@ test('collab_runtime_is_private_ignored_and_absent_from_repository_projection', 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('provider_action_and_normalized_action_are_both_bound', async () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'relay-provider-action-digest-')));
+  const now = 1_900_000_000_000;
+  try {
+    const constraints = constraintsFor(root);
+    const startGrant = startGrantFor(root, constraints);
+    const created = await createApprovalStore({
+      adapterId: 'synthetic',
+      mode: 'result',
+      startGrant,
+      now: () => now,
+    });
+    assert.equal(created.ok, true, created.message);
+
+    const providerAction = {
+      kind: 'file_write',
+      path: 'src\\"quoted folder"\\result.txt   ',
+      contentSha256: sha256('first content'),
+    };
+    const request = (officialRequestId, action = providerAction) => ({
+      trustedChannel: true,
+      actor: {
+        kind: 'participant',
+        id: 'participant-a',
+        participantId: 'participant-a',
+        authenticated: true,
+      },
+      officialRequestId,
+      runId: 'run-provider-action',
+      nodeId: 'node-a',
+      turnId: 'turn-a',
+      grantVersion: 1,
+      writeScope: ['src/**'],
+      expiresAt: now + 30_000,
+      action,
+      providerAction: action,
+    });
+
+    const first = await created.store.requestApproval(
+      request('official-provider-action-a'),
+    );
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.match(first.approval.actionDigest, /^sha256:[0-9a-f]{64}$/);
+    assert.match(first.approval.providerActionDigest, /^sha256:[0-9a-f]{64}$/);
+    assert.equal(
+      first.approval.providerActionDigest,
+      collabConstraintsDigest(providerAction),
+    );
+    assert.notEqual(first.approval.providerActionDigest, first.approval.actionDigest);
+    assert.equal(first.approval.action.path, 'src/"quoted folder"/result.txt');
+    assert.notEqual(first.approval.approvalId, first.approval.officialRequestId);
+
+    const sameActionDifferentRequest = await created.store.requestApproval(
+      request('official-provider-action-b'),
+    );
+    assert.equal(sameActionDifferentRequest.ok, true, JSON.stringify(sameActionDifferentRequest));
+    assert.equal(
+      sameActionDifferentRequest.approval.providerActionDigest,
+      first.approval.providerActionDigest,
+    );
+    assert.notEqual(
+      sameActionDifferentRequest.approval.approvalId,
+      first.approval.approvalId,
+    );
+
+    const changedContent = {
+      ...providerAction,
+      contentSha256: sha256('different content'),
+    };
+    const changed = await created.store.requestApproval(
+      request('official-provider-action-c', changedContent),
+    );
+    assert.equal(changed.ok, true, JSON.stringify(changed));
+    assert.notEqual(
+      changed.approval.providerActionDigest,
+      first.approval.providerActionDigest,
+    );
+    assert.notEqual(changed.approval.actionDigest, first.approval.actionDigest);
+
+    const commandAction = {
+      kind: 'subprocess',
+      argv: ['node', '-e', 'console.log("quoted")', 'C:\\tmp\\with trailing space   '],
+      cwd: 'tools\\nested ',
+    };
+    const command = await created.store.requestApproval(
+      request('official-provider-command', commandAction),
+    );
+    assert.equal(command.ok, true, JSON.stringify(command));
+    assert.equal(
+      command.approval.providerActionDigest,
+      collabConstraintsDigest(commandAction),
+    );
+    assert.notEqual(command.approval.providerActionDigest, command.approval.actionDigest);
+
+    const authorized = await created.store.authorizeApproval({
+      trustedChannel: true,
+      actor: userIdentity,
+      decision: 'allow',
+      approvalId: first.approval.approvalId,
+      actionDigest: first.approval.actionDigest,
+      providerActionDigest: first.approval.providerActionDigest,
+      requestId: 'decision-provider-action',
+    });
+    assert.equal(authorized.ok, true, JSON.stringify(authorized));
+
+    const wrongProviderDigest = await created.store.consumePermissionApproval({
+      trustedChannel: true,
+      actor: userIdentity,
+      approvalId: first.approval.approvalId,
+      turnId: first.approval.turnId,
+      decision: 'allow',
+      actionDigest: first.approval.actionDigest,
+      providerActionDigest: `sha256:${'0'.repeat(64)}`,
+      grantVersion: first.approval.grantVersion,
+      expiresAt: first.approval.expiresAt,
+    });
+    assert.equal(wrongProviderDigest.ok, false, JSON.stringify(wrongProviderDigest));
+    assert.equal(wrongProviderDigest.code, 'approval_mismatch');
+
+    const consumed = await created.store.consumePermissionApproval({
+      trustedChannel: true,
+      actor: userIdentity,
+      approvalId: first.approval.approvalId,
+      turnId: first.approval.turnId,
+      decision: 'allow',
+      actionDigest: first.approval.actionDigest,
+      providerActionDigest: first.approval.providerActionDigest,
+      grantVersion: first.approval.grantVersion,
+      expiresAt: first.approval.expiresAt,
+    });
+    assert.equal(consumed.ok, true, JSON.stringify(consumed));
+
+    const legacy = {
+      ...structuredClone(first.approval),
+      approvalId: 'approval-99-legacy',
+      officialRequestId: 'official-provider-legacy',
+      status: 'pending',
+      decision: null,
+      usedAt: null,
+    };
+    delete legacy.providerActionDigest;
+    assert.equal(created.store.restoreApprovals([legacy]), 1);
+    const legacyAuthorization = await created.store.authorizeApproval({
+      trustedChannel: true,
+      actor: userIdentity,
+      decision: 'allow',
+      approvalId: legacy.approvalId,
+      actionDigest: legacy.actionDigest,
+      requestId: 'decision-provider-legacy',
+    });
+    assert.equal(legacyAuthorization.ok, false, JSON.stringify(legacyAuthorization));
+    assert.equal(legacyAuthorization.code, 'permission_rebind_required');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
