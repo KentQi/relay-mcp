@@ -764,7 +764,7 @@ const isNullableString = (value) =>
 const isMachineIdentifier = (value) =>
   typeof value === 'string' && MACHINE_IDENTIFIER_RE.test(value);
 
-const CLAUDE_RESULT_INTEGER_FIELDS = new Set([
+const CLAUDE_SUCCESS_INTEGER_FIELDS = new Set([
   'ttft_ms',
   'ttft_stream_ms',
   'time_to_request_ms',
@@ -806,12 +806,12 @@ const CLAUDE_RESULT_INTEGER_FIELDS = new Set([
   'text_post_gap_over_500ms_count',
   'text_post_flush_timer_max_late_ms',
   'time_to_request_from_spawn_ms',
+]);
+
+const CLAUDE_COMMON_INTEGER_FIELDS = new Set([
   'process_start_tuning',
   'process_start_purge_delay_ms',
-  'api_error_status',
-  'safety_stops',
   'queued_turn_count',
-  'result_index',
 ]);
 
 const CLAUDE_PROCESS_TURN_STATE_FIELDS = new Set([
@@ -903,6 +903,9 @@ const canonicalClaudeProcessTurnStates = (value) => {
 const canonicalClaudeInputAttachmentsDetail = (value) => {
   if (value === undefined) return true;
   if (!isRecord(value)) return false;
+  if (value.slowest_producer !== undefined && typeof value.slowest_producer !== 'string') {
+    return false;
+  }
   if (!safeIntegerFields(value, CLAUDE_INPUT_ATTACHMENT_INTEGER_FIELDS)) {
     return false;
   }
@@ -971,15 +974,10 @@ const canonicalClaudeSubagentStats = (value) => {
   return true;
 };
 
-const canonicalClaudeIntegerDetails = (raw) => {
-  for (const field of CLAUDE_RESULT_INTEGER_FIELDS) {
-    if (field === 'api_error_status' && raw[field] === null) continue;
-    if (raw[field] !== undefined && !Number.isSafeInteger(raw[field])) {
-      return false;
-    }
-  }
+const canonicalClaudeSuccessTimings = (raw) => {
   if (
-    !optionalSafeIntegerMap(raw.time_to_request_phases_ms)
+    !safeIntegerFields(raw, CLAUDE_SUCCESS_INTEGER_FIELDS)
+    || !optionalSafeIntegerMap(raw.time_to_request_phases_ms)
     || !optionalSafeIntegerMap(raw.handoff_intake_phases_ms)
     || !optionalSafeIntegerMap(raw.frame_intake_phases_ms)
     || !optionalSafeIntegerMap(raw.turn_start_phases_ms)
@@ -1004,22 +1002,6 @@ const canonicalClaudeIntegerDetails = (raw) => {
       raw.request_build_detail,
       ['records_ms', 'system_ms', 'headers_ms', 'cache_break_record_ms', 'plans_ms', 'retry_setup_ms', 'sent_build_ms', 'record_attempt_ms', 'other_ms'],
       ['sent_build_safety_context_ms', 'sent_build_cache_breakpoints_ms', 'sent_build_surrogate_scan_ms'],
-    )
-    || !canonicalClaudeGarbageCollections(raw.process_garbage_collections)
-    || !canonicalClaudeSubagentStats(raw.subagent_stats)
-    || (
-      raw.model_usage_since_last_result !== undefined
-      && !canonicalClaudeModelUsage(raw.model_usage_since_last_result)
-    )
-    || (
-      raw.runner_exit !== undefined
-      && (
-        !isRecord(raw.runner_exit)
-        || (
-          raw.runner_exit.exit_code !== undefined
-          && !isNullableSafeInteger(raw.runner_exit.exit_code)
-        )
-      )
     )
   ) {
     return false;
@@ -1095,10 +1077,9 @@ const canonicalClaudeUsage = (usage) => {
 
 const canonicalClaudeModelUsage = (modelUsage) => {
   if (!isRecord(modelUsage)) return false;
-  for (const [model, usage] of Object.entries(modelUsage)) {
+  for (const usage of Object.values(modelUsage)) {
     if (
-      model.trim() === ''
-      || !isRecord(usage)
+      !isRecord(usage)
       || !isSafeInteger(usage.inputTokens)
       || !isSafeInteger(usage.outputTokens)
       || !isSafeInteger(usage.cacheReadInputTokens)
@@ -1156,6 +1137,18 @@ const canonicalClaudePermissionDenial = (denial) =>
   && typeof denial.tool_use_id === 'string'
   && isRecord(denial.tool_input);
 
+const canonicalClaudeDeferredToolUse = (tool) =>
+  isRecord(tool)
+  && typeof tool.id === 'string'
+  && typeof tool.name === 'string'
+  && isRecord(tool.input);
+
+const canonicalClaudeRunnerExit = (runner) =>
+  isRecord(runner)
+  && (runner.phase === 'setup' || runner.phase === 'run')
+  && (runner.exit_code === undefined || isNullableSafeInteger(runner.exit_code))
+  && (runner.signal === undefined || isNullableString(runner.signal));
+
 const canonicalClaudeResult = (raw, expectedSessionId) => {
   if (!isRecord(raw) || raw.type !== 'result') return null;
   const success = raw.subtype === 'success';
@@ -1179,27 +1172,15 @@ const canonicalClaudeResult = (raw, expectedSessionId) => {
     || !Number.isFinite(raw.total_cost_usd)
     || !canonicalClaudeUsage(raw.usage)
     || !canonicalClaudeModelUsage(raw.modelUsage)
+    || (
+      raw.model_usage_since_last_result !== undefined
+      && !canonicalClaudeModelUsage(raw.model_usage_since_last_result)
+    )
     || !Array.isArray(raw.permission_denials)
     || !raw.permission_denials.every(canonicalClaudePermissionDenial)
-    || !canonicalClaudeIntegerDetails(raw)
-  ) {
-    return null;
-  }
-  if (success && typeof raw.result !== 'string') {
-    return null;
-  }
-  if (
-    failure
-    && (
-      !Array.isArray(raw.errors)
-      || !raw.errors.every((value) => typeof value === 'string')
-    )
-  ) {
-    return null;
-  }
-  if (
-    failure
-    && Object.keys(raw).some((key) => key.startsWith('api_error'))
+    || !safeIntegerFields(raw, CLAUDE_COMMON_INTEGER_FIELDS)
+    || !canonicalClaudeGarbageCollections(raw.process_garbage_collections)
+    || !canonicalClaudeSubagentStats(raw.subagent_stats)
   ) {
     return null;
   }
@@ -1215,27 +1196,22 @@ const canonicalClaudeResult = (raw, expectedSessionId) => {
   ) {
     return null;
   }
-  if (
-    success
-    && raw.api_error_code !== undefined
-    && !isMachineIdentifier(raw.api_error_code)
-  ) {
-    return null;
-  }
-  if (
-    success
-    && raw.api_error_type !== undefined
-    && !isMachineIdentifier(raw.api_error_type)
-  ) {
-    return null;
-  }
-  if (
-    success
-    && raw.api_error_status !== undefined
-    && !(
-      raw.api_error_status === null
-      || Number.isSafeInteger(raw.api_error_status)
-    )
+  // Claude 2.1.325 strips keys not declared by the selected result variant.
+  if (success) {
+    if (
+      typeof raw.result !== 'string'
+      || !canonicalClaudeSuccessTimings(raw)
+      || (raw.deferred_tool_use !== undefined && !canonicalClaudeDeferredToolUse(raw.deferred_tool_use))
+      || (raw.api_error_code !== undefined && !isMachineIdentifier(raw.api_error_code))
+      || (raw.api_error_type !== undefined && !isMachineIdentifier(raw.api_error_type))
+      || (raw.api_error_status !== undefined && !isNullableSafeInteger(raw.api_error_status))
+    ) {
+      return null;
+    }
+  } else if (
+    !Array.isArray(raw.errors)
+    || !raw.errors.every((value) => typeof value === 'string')
+    || (raw.runner_exit !== undefined && !canonicalClaudeRunnerExit(raw.runner_exit))
   ) {
     return null;
   }
