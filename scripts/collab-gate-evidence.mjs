@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -246,6 +247,59 @@ const OFFLINE_ENVIRONMENT_ALLOWLIST = Object.freeze([
   'WINDIR',
 ]);
 
+// Inspect names only in a separate process. No environment values cross the pipe.
+const observeSensitiveEnvironment = (env) => {
+  const child = spawnSync(process.execPath, ['-e', `
+    const sensitive = /token|secret|password|passwd|credential|api[_-]?key|access[_-]?key|private[_-]?key|auth|openai|anthropic|moonshot/i;
+    process.stdout.write(Object.keys(process.env).some(key => sensitive.test(key)) ? 'yes' : 'no');
+  `], { env, encoding: 'utf8', timeout: 5000 });
+  if (child.status !== 0 || !['yes', 'no'].includes(child.stdout)) {
+    throw new Error('offline child environment could not be observed');
+  }
+  return child.stdout === 'yes';
+};
+
+export const observeOfflineCanaries = ({ env, root, providerCommands }) => {
+  const sensitiveControlDetected = observeSensitiveEnvironment({
+    ...env, RELAY_CANARY_API_KEY: 'synthetic-only',
+  });
+  if (!sensitiveControlDetected || observeSensitiveEnvironment(env)) {
+    throw new Error('offline sensitive environment control failed');
+  }
+  // Never fall through to an installed command if a fixture is missing.
+  const bin = path.join(root, 'provider-tripwire');
+  const evidence = { sensitiveControlDetected };
+  for (const mode of ['path', 'absolute']) {
+    const log = path.join(root, `control-${mode}.log`);
+    for (const provider of providerCommands) {
+      const windows = process.platform === 'win32';
+      const target = path.join(bin, windows ? `${provider}.cmd` : provider);
+      const command = mode === 'path' ? provider : target;
+      const child = spawnSync(
+        windows ? path.join(env.SystemRoot, 'System32', 'cmd.exe') : command,
+        windows ? ['/d', '/c', mode === 'path' ? provider : '"%RELAY_CONTROL_TARGET%"'] : [],
+        {
+          cwd: root,
+          windowsVerbatimArguments: windows,
+          env: {
+            ...env, PATH: bin, RELAY_CONTROL_TARGET: target,
+            RELAY_COLLAB_PROVIDER_LAUNCH_PATH: log,
+          },
+          timeout: 5000,
+          stdio: 'ignore',
+        },
+      );
+      if (child.status !== 86) throw new Error(`offline ${mode} tripwire failed for ${provider}`);
+    }
+    const observed = existsSync(log) ? readFileSync(log, 'utf8').trim().split(/\r?\n/) : [];
+    if (observed.join(',') !== 'codex,claude,kimi') {
+      throw new Error(`offline ${mode} tripwire did not observe every provider`);
+    }
+    evidence[mode] = observed;
+  }
+  return evidence;
+};
+
 export const createOfflineExecutionEnvironment = async (
   root,
   { processEnv = process.env } = {},
@@ -321,16 +375,12 @@ export const createOfflineExecutionEnvironment = async (
     RELAY_COLLAB_TRIPWIRE_NODE: process.execPath,
     RELAY_COLLAB_TRIPWIRE_SCRIPT: tripwireScript,
   });
-  const sensitiveNames = Object.keys(processEnv).filter((name) => (
-    /(?:token|secret|password|passwd|credential|api[_-]?key|access[_-]?key|private[_-]?key|auth|openai|anthropic|moonshot)/i
-      .test(name)
-  ));
   return {
     root,
     env,
     providerLaunchPath,
     providerCommands: [...providers],
-    sensitiveEnvironmentInherited: sensitiveNames.some((name) => env[name] !== undefined),
+    sensitiveEnvironmentInherited: observeSensitiveEnvironment(env),
     environmentPolicy: 'explicit-allowlist-v1',
     temporaryHome: true,
     arbitraryExternalExecution: 'not-enforced',

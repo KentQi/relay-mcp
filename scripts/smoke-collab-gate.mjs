@@ -218,6 +218,30 @@ test('gate_provider_tripwire_uses_argv_and_observes_every_provider', async () =>
   }
 });
 
+test('offline_canaries_are_observed_from_child', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-canary-'));
+  try {
+    const offline = await createOfflineExecutionEnvironment(root, {
+      processEnv: { ...process.env, RELAY_CANARY_API_KEY: 'synthetic-only' },
+    });
+    assert.equal(offline.sensitiveEnvironmentInherited, false);
+    const evidence = gateEvidenceApi.observeOfflineCanaries(offline);
+    assert.deepEqual(evidence, {
+      sensitiveControlDetected: true,
+      path: ['codex', 'claude', 'kimi'],
+      absolute: ['codex', 'claude', 'kimi'],
+    });
+    await assert.rejects(readFile(offline.providerLaunchPath), { code: 'ENOENT' });
+    offline.env.RELAY_CANARY_API_KEY = 'synthetic-only';
+    assert.throws(() => gateEvidenceApi.observeOfflineCanaries(offline), /sensitive/);
+    delete offline.env.RELAY_CANARY_API_KEY;
+    await rm(offline.env.RELAY_COLLAB_TRIPWIRE_SCRIPT);
+    assert.throws(() => gateEvidenceApi.observeOfflineCanaries(offline), /tripwire/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('gate_windows_tripwire_requires_registered_case_execution', async () => {
   const renamedPattern = '^gate_provider_tripwire_missing_after_rename$';
   const result = run([
@@ -887,6 +911,11 @@ test('offline_gate_accounts_for_external_launches', () => {
   assert.equal(gateSummary.externalLaunchAccounting.temporaryHome, true);
   assert.equal(gateSummary.externalLaunchAccounting.sensitiveEnvironmentInherited, false);
   assert.equal(gateSummary.externalLaunchAccounting.providerLaunchAttempts, 0);
+  assert.deepEqual(gateSummary.externalLaunchAccounting.canaries, {
+    sensitiveControlDetected: true,
+    path: ['codex', 'claude', 'kimi'],
+    absolute: ['codex', 'claude', 'kimi'],
+  });
 
   const e2eResult = runE2ESelfTest();
   assert.equal(e2eResult.status, 0, e2eResult.stderr);

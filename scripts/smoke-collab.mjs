@@ -21,6 +21,7 @@ import {
   isFullGitObjectId,
   loadCaseInventory,
   offlineGateStatus,
+  observeOfflineCanaries,
   strictBlockingCapabilities,
 } from './collab-gate-evidence.mjs';
 
@@ -385,6 +386,7 @@ const runFixtureSuite = async (
     const result = {
       ...evaluation,
       runnerPath: path.relative(ROOT, runnerPath).replaceAll(path.sep, '/'),
+      canaries: mode === 'empty' ? observeOfflineCanaries(offlineEnvironment) : null,
       providerLaunchAttempts,
       environmentPolicy: offlineEnvironment.environmentPolicy,
       temporaryHome: offlineEnvironment.temporaryHome,
@@ -764,7 +766,8 @@ const runGateSelfTest = async () => {
     externalLaunchAccounting: {
       fixtureRunnerLaunches: Object.keys(controlEvidence).length
         + (processCleanup.timeout.status === 'passed' ? 1 : 0),
-      providerCommandsIntercepted: 3,
+      canaries: controlEvidence.empty.canaries,
+      providerCommandsIntercepted: controlEvidence.empty.canaries.path.length,
       providerLaunchAttempts: Object.values(controlEvidence)
         .reduce((total, result) => total + result.providerLaunchAttempts, 0),
       environmentPolicy: 'explicit-allowlist-v1',
@@ -1194,6 +1197,7 @@ const executeOfflineGate = async ({ strict = false } = {}) => {
   const offlineEnvironment = await createOfflineExecutionEnvironment(offlineRoot);
   const suiteResults = [];
   try {
+    const canaries = observeOfflineCanaries(offlineEnvironment);
     for (const [label, suite] of requiredSuites) {
       const result = await runNodeTest(label, suite, offlineEnvironment);
       suiteResults.push(result);
@@ -1231,7 +1235,8 @@ const executeOfflineGate = async ({ strict = false } = {}) => {
       temporaryHome: offlineEnvironment.temporaryHome,
       sensitiveEnvironmentInherited: offlineEnvironment.sensitiveEnvironmentInherited,
       suiteRunnerLaunches: suiteResults.length,
-      providerCommandsIntercepted: offlineEnvironment.providerCommands.length,
+      canaries,
+      providerCommandsIntercepted: canaries.path.length,
       providerLaunchAttempts,
       arbitraryExternalExecution: offlineEnvironment.arbitraryExternalExecution,
       networkEgress: offlineEnvironment.networkEgress,
