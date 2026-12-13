@@ -481,7 +481,9 @@ export const registerProcessTree = async (child, {
 };
 
 export const completeProcessTree = async (registeredTree) => {
-  if (!registeredTree?.recordPath) return { state: 'dead', reason: 'not_registered' };
+  if (!registeredTree?.recordPath) {
+    return { state: 'unconfirmable', reason: 'not_registered' };
+  }
   const observed = await inspectProcessTree(registeredTree.record);
   if (observed.state === 'dead' || observed.state === 'reused') {
     await unlink(registeredTree.recordPath).catch(() => {});

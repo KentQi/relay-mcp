@@ -156,7 +156,18 @@ export const defaultCommandRunner = async ({
       settled = true;
       if (killTimer) clearTimeout(killTimer);
       Promise.resolve(registration)
-        .then(() => completeProcessTree(registeredTree))
+        .then(async () => {
+          if (!registration) return { state: 'dead', reason: 'not_registered' };
+          if (!registeredTree?.recordPath) {
+            return {
+              state: 'unconfirmable',
+              reason: registrationError
+                ? 'registration_failed'
+                : 'ownership_not_established',
+            };
+          }
+          return completeProcessTree(registeredTree);
+        })
         .catch((error) => ({
           state: 'unconfirmable',
           reason: error?.code || 'process_tree_completion_failed',

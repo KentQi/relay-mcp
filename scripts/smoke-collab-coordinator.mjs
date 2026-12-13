@@ -837,6 +837,56 @@ test('private_endpoint_is_per_user_root_and_generation', {
   }
 });
 
+test('failed_process_tree_registration_is_not_reported_as_exited', {
+  skip: process.platform === 'win32'
+    ? 'native Windows process-tree evidence is gated separately'
+    : false,
+  timeout: 15_000,
+}, async () => {
+  const root = await makeRoot('relay-process-tree-registration-failure-');
+  const blockedLedger = path.join(root, 'blocked-ledger');
+  const environmentKeys = [
+    'RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR',
+    'RELAY_COLLAB_PROCESS_TREE_ROOT',
+    'RELAY_COLLAB_PROCESS_TREE_CONTROLLER_GENERATION',
+  ];
+  const previousEnvironment = new Map(
+    environmentKeys.map((key) => [key, process.env[key]]),
+  );
+  try {
+    await writeFile(blockedLedger, 'not a directory\n', { mode: 0o600 });
+    process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR = blockedLedger;
+    process.env.RELAY_COLLAB_PROCESS_TREE_ROOT = await realpath(root);
+    process.env.RELAY_COLLAB_PROCESS_TREE_CONTROLLER_GENERATION =
+      'failed-registration-controller';
+
+    const result = await defaultCommandRunner({
+      binary: process.execPath,
+      args: ['-e', 'process.exit(0)'],
+      cwd: root,
+      env: process.env,
+      input: null,
+      signal: null,
+    });
+
+    assert.equal(result.status, 'effect_unknown');
+    assert.equal(result.code, 'effect_unknown');
+    assert.equal(result.effect, 'effect_unknown');
+    assert.equal(result.termination.exited, false);
+    assert.equal(result.termination.effect, 'effect_unknown');
+    assert.equal(result.termination.processTreeState, 'unconfirmable');
+    assert.equal(result.termination.processTreeReason, 'registration_failed');
+    assert.equal(result.termination.ownershipError, 'EEXIST');
+    assert.equal(result.termination.processTree, null);
+  } finally {
+    for (const [key, value] of previousEnvironment) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('process_tree_ownership_survives_controller_restart', {
   skip: process.platform === 'win32'
     ? 'native Windows process-tree evidence is gated separately'
