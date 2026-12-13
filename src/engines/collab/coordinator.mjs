@@ -29,6 +29,7 @@ import {
 import { CollabFinalizer } from './finalize.mjs';
 import { createManagedInitiator } from './managed-initiator.mjs';
 import {
+  assertPrivateEndpointLayout,
   assertPrivateEndpointAddress,
   createEndpointIdentity,
   currentPrincipal,
@@ -110,8 +111,11 @@ const endpointPaths = async (controlRoot, runtimeBaseDir = null) => {
   });
   return {
     controlRoot: root,
+    directoryIdentity: layout.directoryIdentity,
     endpointIdentity: layout.endpointIdentity,
     principal: layout.principal,
+    principalRoot: layout.principalRoot,
+    rootDirectory: layout.rootDirectory,
     runtimeBaseDir: layout.runtimeBaseDir,
     runtimeDir: layout.runtimeDir,
     socketPath: layout.socketPath,
@@ -202,22 +206,51 @@ const assertPrivateFile = async (target, mode = PRIVATE_FILE_MODE) => {
   return info;
 };
 
+const directoryIdentityMatches = (left, right) => {
+  if (!left || !right) return false;
+  const names = ['base', 'principalRoot', 'rootDirectory', 'runtimeDir'];
+  return names.every((name) => (
+    left[name]?.device === right[name]?.device
+    && left[name]?.inode === right[name]?.inode
+  ));
+};
+
 const atomicPrivateWrite = async (target, value) => {
   const dir = path.dirname(target);
   const temp = path.join(dir, `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`);
-  const handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
+  let handle = null;
+  let opened = false;
+  let failure = null;
+  const cleanupErrors = [];
   try {
+    handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
+    opened = true;
     await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
     await handle.sync();
-  } finally {
     await handle.close();
-  }
-  try {
+    handle = null;
     await rename(temp, target);
     await chmod(target, PRIVATE_FILE_MODE);
-  } finally {
-    await unlink(temp).catch(() => {});
+  } catch (error) {
+    failure = error;
   }
+  if (handle) {
+    await handle.close().catch((error) => cleanupErrors.push(error));
+  }
+  if (opened) {
+    await unlink(temp).catch((error) => {
+      if (error?.code !== 'ENOENT') cleanupErrors.push(error);
+    });
+  }
+  if (failure) {
+    if (failure && typeof failure === 'object') {
+      failure.publicationTarget = target;
+      failure.temporaryPath = temp;
+      if (cleanupErrors.length > 0) failure.cleanupErrors = cleanupErrors;
+    }
+    throw failure;
+  }
+  if (cleanupErrors.length > 0) throw cleanupErrors[0];
 };
 
 const readJsonPrivate = async (target, code) => {
@@ -280,9 +313,33 @@ const processCwd = async (pid) => {
   return row ? row.slice(1) : null;
 };
 
-const isRelayWriterCommand = (command) => (
-  /(?:^|[\s/\\])src[/\\](?:index|cli)\.mjs(?:\s|$)/.test(command)
-);
+const isDirectRelayEntryExecution = (command) => {
+  const text = String(command || '').trim();
+  const entry = String.raw`(?:[^\s"']+[\\/])?src[\\/](?:index|cli)\.mjs`;
+  const endingEntry = new RegExp(`${entry}(?=\\s|$)`, 'i');
+  const scriptPath = (value) => {
+    const candidate = value.trim().replace(/^["'`]|["'`]$/g, '');
+    return endingEntry.test(candidate)
+      && (
+        path.isAbsolute(candidate)
+        || /^(?:\.{1,2}[\\/]|[A-Za-z]:[\\/]|src[\\/])/i.test(candidate)
+      );
+  };
+  if (scriptPath(text.split(/\s+/, 1)[0])) return true;
+
+  const tokens = text.split(/\s+/);
+  if (/^(?:env|env\.exe)$/i.test(path.basename(tokens[0] || ''))) tokens.shift();
+  const binary = tokens.shift() || '';
+  if (!/^node(?:js)?(?:\.exe)?$/i.test(path.basename(binary))) return false;
+  while (tokens.length > 0 && tokens[0].startsWith('-')) {
+    const option = tokens.shift();
+    if (/^(?:-e|--eval|-p|--print)(?:=|$)/i.test(option)) return false;
+  }
+  const candidate = tokens.join(' ');
+  return scriptPath(candidate)
+    && !candidate.includes(' -f ')
+    && !candidate.startsWith('-');
+};
 
 export const discoverLegacyWriterInventory = async () => {
   const result = await spawnCapture('ps', ['-axo', 'pid=,command=']);
@@ -299,7 +356,7 @@ export const discoverLegacyWriterInventory = async () => {
     if (!match) continue;
     const pid = Number(match[1]);
     const command = match[2];
-    if (pid === process.pid || !isRelayWriterCommand(command)) continue;
+    if (pid === process.pid || !isDirectRelayEntryExecution(command)) continue;
     const startToken = await processStartToken(pid);
     const cwd = await processCwd(pid);
     // A short-lived CLI can exit between ps and either identity probe.
@@ -363,11 +420,31 @@ const safeTokenEqual = (left, right) => {
 };
 
 const validateEndpoint = async (paths) => {
+  if (paths.directoryIdentity) await assertPrivateEndpointLayout(paths);
   await ensurePrivateDirectory(path.dirname(paths.runtimeDir));
   await ensurePrivateDirectory(paths.runtimeDir);
   const info = await readJsonPrivate(paths.infoPath, 'coordinator_unavailable');
   const credential = await readJsonPrivate(paths.credentialPath, 'coordinator_unavailable');
   const ownership = await readJsonPrivate(paths.lockPath, 'coordinator_unavailable');
+  if (paths.directoryIdentity) await assertPrivateEndpointLayout(paths);
+  const recordedDirectoryIdentities = [
+    info.directoryIdentity,
+    credential.directoryIdentity,
+    ownership.directoryIdentity,
+  ];
+  if (recordedDirectoryIdentities.some(Boolean)) {
+    if (
+      !paths.directoryIdentity
+      || recordedDirectoryIdentities.some((identity) => (
+        !directoryIdentityMatches(identity, paths.directoryIdentity)
+      ))
+    ) {
+      coordinatorFailure(
+        'endpoint_unsafe',
+        'coordinator endpoint directory identity was replaced or is incomplete',
+      );
+    }
+  }
   if (info.endpointIdentity && endpointIsExpired(info.endpointIdentity)) {
     coordinatorFailure('endpoint_expired', 'coordinator endpoint generation has expired', {
       retryable: false,
@@ -1550,6 +1627,7 @@ const acquireOwnership = async (paths, generation, {
   ownerPrincipal,
   rootId,
 }) => {
+  await assertPrivateEndpointLayout(paths);
   await ensurePrivateDirectory(path.dirname(paths.runtimeDir));
   await ensurePrivateDirectory(paths.runtimeDir);
   const ownerStartToken = (await processStartToken(process.pid)) || 'unknown';
@@ -1561,6 +1639,7 @@ const acquireOwnership = async (paths, generation, {
         version: PROTOCOL_VERSION,
         protocol: PROTOCOL,
         controlRoot: paths.controlRoot,
+        directoryIdentity: paths.directoryIdentity,
         ownerPid: process.pid,
         ownerStartToken,
         ownerUid: currentUid(),
@@ -1694,9 +1773,11 @@ export const startCoordinator = async ({
     generation,
     expiresAt,
   });
+  await assertPrivateEndpointLayout(paths);
   await atomicPrivateWrite(paths.credentialPath, {
     version: PROTOCOL_VERSION,
     controlRoot: paths.controlRoot,
+    directoryIdentity: paths.directoryIdentity,
     ownerStartToken,
     ownerUid: currentUid(),
     ownerPrincipal: endpointIdentity.ownerPrincipal,
@@ -1935,6 +2016,7 @@ export const startCoordinator = async ({
     });
   });
 
+  await assertPrivateEndpointLayout(paths);
   await new Promise((resolve, reject) => {
     const onError = (error) => {
       server.off('listening', onListening);
@@ -1949,10 +2031,12 @@ export const startCoordinator = async ({
     server.listen(paths.socketPath);
   });
   await chmod(paths.socketPath, PRIVATE_FILE_MODE);
+  await assertPrivateEndpointLayout(paths);
   await atomicPrivateWrite(paths.infoPath, {
     version: PROTOCOL_VERSION,
     protocol: PROTOCOL,
     controlRoot: paths.controlRoot,
+    directoryIdentity: paths.directoryIdentity,
     ownerPid: process.pid,
     ownerStartToken,
     ownerUid: currentUid(),

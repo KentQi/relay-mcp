@@ -24,12 +24,34 @@ export const PROCESS_START_TOKEN_PREFIX = 'relay-process-start-v1:';
 export const PROCESS_START_TOKEN_VERSION = 1;
 export const PROCESS_TREE_LEDGER_VERSION = 1;
 export const PROCESS_TREE_PROTOCOL = 'relay-process-tree-v1';
+export const PROCESS_GROUP_OWNERSHIP_VERSION = 1;
+export const PROCESS_GROUP_OWNERSHIP_PROTOCOL = 'relay-process-group-v1';
 
 const sha256 = (value) => createHash('sha256').update(String(value), 'utf8').digest('hex');
 
 const platformFailure = (code, message, details = {}) => {
   throw Object.assign(new Error(message), { code, ...details });
 };
+
+const processGroupOwnershipDigest = (record) => sha256(JSON.stringify([
+  record.platform,
+  record.rootIdentity,
+  record.controllerGeneration,
+  record.launchGeneration,
+  record.leaderPid,
+  record.leaderStartToken,
+  record.processGroupId,
+]));
+
+const processGroupOwnershipMatches = (record, platform) => (
+  record.platform === platform
+  && record.processGroupId === record.leaderPid
+  && typeof record.leaderStartToken === 'string'
+  && record.leaderStartToken.startsWith(PROCESS_START_TOKEN_PREFIX)
+  && record.processGroupOwnership?.version === PROCESS_GROUP_OWNERSHIP_VERSION
+  && record.processGroupOwnership?.protocol === PROCESS_GROUP_OWNERSHIP_PROTOCOL
+  && record.processGroupOwnership?.digest === processGroupOwnershipDigest(record)
+);
 
 const safeUsername = () =>
   os.userInfo().username || process.env.USER || process.env.USERNAME || 'unknown';
@@ -70,9 +92,15 @@ const ensurePrivateDirectory = async (target, principal) => {
       'native Windows private endpoints require measured SID, DACL, and handle-inheritance evidence',
     );
   }
-  await mkdir(target, { recursive: true, mode: PRIVATE_DIR_MODE });
-  await chmod(target, PRIVATE_DIR_MODE);
-  const info = await lstat(target);
+  let info = await lstat(target).catch((error) => {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!info) {
+    await mkdir(target, { recursive: true, mode: PRIVATE_DIR_MODE });
+    await chmod(target, PRIVATE_DIR_MODE);
+    info = await lstat(target);
+  }
   if (info.isSymbolicLink() || !info.isDirectory()) {
     platformFailure('private_directory_unsafe', `${target} must be a real directory`);
   }
@@ -83,6 +111,50 @@ const ensurePrivateDirectory = async (target, principal) => {
     platformFailure('private_directory_unsafe', `${target} must have mode 0700`);
   }
   return info;
+};
+
+const privateDirectoryIdentity = (info) => Object.freeze({
+  device: String(info.dev),
+  inode: String(info.ino),
+});
+
+const privateDirectoryIdentityMatches = (left, right) => (
+  Boolean(left && right)
+  && left.device === right.device
+  && left.inode === right.inode
+);
+
+export const assertPrivateEndpointLayout = async (layout) => {
+  const expected = layout?.directoryIdentity;
+  if (!expected) {
+    platformFailure('invalid_private_endpoint', 'endpoint layout identity is required');
+  }
+  for (const [name, target] of Object.entries({
+    base: layout.runtimeBaseDir,
+    principalRoot: layout.principalRoot,
+    rootDirectory: layout.rootDirectory,
+    runtimeDir: layout.runtimeDir,
+  })) {
+    const info = await lstat(target);
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      platformFailure('private_directory_unsafe', `${target} must be a real directory`);
+    }
+    if (typeof layout.principal?.uid === 'number' && info.uid !== layout.principal.uid) {
+      platformFailure('private_directory_unsafe', `${target} is owned by another principal`);
+    }
+    if ((info.mode & 0o777) !== PRIVATE_DIR_MODE) {
+      platformFailure('private_directory_unsafe', `${target} must have mode 0700`);
+    }
+    if (!privateDirectoryIdentityMatches(
+      privateDirectoryIdentity(info),
+      expected[name],
+    )) {
+      platformFailure(
+        'private_directory_unsafe',
+        `${target} was renamed or replaced after endpoint preparation`,
+      );
+    }
+  }
 };
 
 export const assertPrivateEndpointAddress = (target) => {
@@ -133,17 +205,24 @@ const canonicalRuntimeBase = async ({
   generation,
   perGeneration,
 }) => {
+  const principalKey = principalPathKey(principal.id);
+  const xdgRuntimeDir = process.platform !== 'win32'
+    && typeof process.env.XDG_RUNTIME_DIR === 'string'
+    && path.isAbsolute(process.env.XDG_RUNTIME_DIR)
+    ? process.env.XDG_RUNTIME_DIR
+    : null;
   const requested = runtimeBaseDir
     ? path.resolve(String(runtimeBaseDir))
-    : path.join(os.tmpdir(), namespace);
+    : path.join(xdgRuntimeDir || os.tmpdir(), `${namespace}-${principalKey}`);
   const candidates = [
     requested,
-    path.join(os.tmpdir(), 'relay-ipc'),
-    path.join(platformTemporaryDirectory(), 'relay-ipc'),
+    path.join(os.tmpdir(), `relay-ipc-${principalKey}`),
+    path.join(platformTemporaryDirectory(), `relay-ipc-${principalKey}`),
   ];
   for (const candidate of candidates) {
     await mkdir(candidate, { recursive: true, mode: PRIVATE_DIR_MODE });
     const actual = await realpath(candidate);
+    const info = await ensurePrivateDirectory(actual, principal);
     const address = endpointAddressForBase({
       base: actual,
       principal,
@@ -152,7 +231,7 @@ const canonicalRuntimeBase = async ({
       perGeneration,
     });
     if (Buffer.byteLength(address, 'utf8') <= PRIVATE_ENDPOINT_MAX_PATH_BYTES) {
-      return actual;
+      return { info, path: actual };
     }
   }
   platformFailure(
@@ -226,7 +305,7 @@ export const preparePrivateEndpoint = async ({
     platformFailure('invalid_private_endpoint', 'endpoint namespace and root source are required');
   }
   const endpointRoot = endpointRootId(rootSource);
-  const base = await canonicalRuntimeBase({
+  const baseLayout = await canonicalRuntimeBase({
     runtimeBaseDir,
     namespace,
     principal,
@@ -234,14 +313,15 @@ export const preparePrivateEndpoint = async ({
     generation,
     perGeneration,
   });
+  const base = baseLayout.path;
   const principalRoot = path.join(base, `p-${principalPathKey(principal.id)}`);
-  await ensurePrivateDirectory(principalRoot, principal);
+  const principalRootInfo = await ensurePrivateDirectory(principalRoot, principal);
   const rootDirectory = path.join(principalRoot, endpointDirectoryKey(endpointRoot));
-  await ensurePrivateDirectory(rootDirectory, principal);
+  const rootDirectoryInfo = await ensurePrivateDirectory(rootDirectory, principal);
   const runtimeDir = perGeneration
     ? path.join(rootDirectory, generationKey(generation))
     : rootDirectory;
-  await ensurePrivateDirectory(runtimeDir, principal);
+  const runtimeDirInfo = await ensurePrivateDirectory(runtimeDir, principal);
   const socketPath = assertPrivateEndpointAddress(path.join(runtimeDir, 's'));
   const resolvedOwnerStartToken = ownerStartToken !== null
     ? ownerStartToken || ''
@@ -253,8 +333,14 @@ export const preparePrivateEndpoint = async ({
     generation,
     expiresAt,
   });
-  return Object.freeze({
+  const layout = {
     endpointIdentity,
+    directoryIdentity: Object.freeze({
+      base: privateDirectoryIdentity(baseLayout.info),
+      principalRoot: privateDirectoryIdentity(principalRootInfo),
+      rootDirectory: privateDirectoryIdentity(rootDirectoryInfo),
+      runtimeDir: privateDirectoryIdentity(runtimeDirInfo),
+    }),
     namespace,
     principal,
     principalRoot,
@@ -263,7 +349,9 @@ export const preparePrivateEndpoint = async ({
     runtimeDir,
     socketPath,
     transport: endpointIdentity.transport,
-  });
+  };
+  await assertPrivateEndpointLayout(layout);
+  return Object.freeze(layout);
 };
 
 const processProbe = (pid, { processGroup = false } = {}) => {
@@ -529,19 +617,39 @@ const writeJsonPrivate = async (target, value) => {
     directory,
     `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
   );
-  const handle = await open(temporary, 'wx', PRIVATE_FILE_MODE);
+  let handle = null;
+  let opened = false;
+  let failure = null;
+  const cleanupErrors = [];
   try {
+    handle = await open(temporary, 'wx', PRIVATE_FILE_MODE);
+    opened = true;
     await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
     await handle.sync();
-  } finally {
     await handle.close();
-  }
-  try {
+    handle = null;
     await rename(temporary, target);
     if (process.platform !== 'win32') await chmod(target, PRIVATE_FILE_MODE);
-  } finally {
-    await unlink(temporary).catch(() => {});
+  } catch (error) {
+    failure = error;
   }
+  if (handle) {
+    await handle.close().catch((error) => cleanupErrors.push(error));
+  }
+  if (opened) {
+    await unlink(temporary).catch((error) => {
+      if (error?.code !== 'ENOENT') cleanupErrors.push(error);
+    });
+  }
+  if (failure) {
+    if (failure && typeof failure === 'object') {
+      failure.publicationTarget = target;
+      failure.temporaryPath = temporary;
+      if (cleanupErrors.length > 0) failure.cleanupErrors = cleanupErrors;
+    }
+    throw failure;
+  }
+  if (cleanupErrors.length > 0) throw cleanupErrors[0];
 };
 
 export const registerProcessTree = async (child, {
@@ -592,6 +700,19 @@ export const registerProcessTree = async (child, {
     leaderPid: child.pid,
     leaderStartToken: leaderStartToken || null,
     processGroupId: child.pid,
+    processGroupOwnership: Object.freeze({
+      version: PROCESS_GROUP_OWNERSHIP_VERSION,
+      protocol: PROCESS_GROUP_OWNERSHIP_PROTOCOL,
+      digest: processGroupOwnershipDigest({
+        platform: process.platform,
+        rootIdentity: path.resolve(String(rootIdentity)),
+        controllerGeneration: String(controllerGeneration),
+        launchGeneration: String(launchGeneration),
+        leaderPid: child.pid,
+        leaderStartToken: leaderStartToken || null,
+        processGroupId: child.pid,
+      }),
+    }),
     transport: String(transport),
     createdAt: new Date().toISOString(),
   });
@@ -704,6 +825,16 @@ export const inspectProcessTree = async (record, {
       }
       return { state: 'unconfirmable', reason: 'reused_leader_group_survived' };
     }
+    const groupState = processProbe(record.processGroupId, { processGroup: true });
+    if (groupState === 'dead') {
+      return { state: 'unconfirmable', reason: 'owned_group_missing' };
+    }
+    if (groupState === 'unknown') {
+      return { state: 'unconfirmable', reason: 'group_probe_unavailable' };
+    }
+    if (!processGroupOwnershipMatches(record, platform)) {
+      return { state: 'unconfirmable', reason: 'group_ownership_unproven' };
+    }
     return { state: 'alive', reason: 'start_identity_matches' };
   }
   if (leaderState === 'unknown') {
@@ -711,7 +842,9 @@ export const inspectProcessTree = async (record, {
   }
   const groupState = processProbe(record.processGroupId, { processGroup: true });
   if (groupState === 'alive') {
-    return { state: 'unconfirmable', reason: 'group_survived_leader' };
+    return processGroupOwnershipMatches(record, platform)
+      ? { state: 'alive', reason: 'leader_dead_group_owned' }
+      : { state: 'unconfirmable', reason: 'group_ownership_unproven' };
   }
   if (groupState === 'unknown') {
     return { state: 'unconfirmable', reason: 'group_probe_unavailable' };
