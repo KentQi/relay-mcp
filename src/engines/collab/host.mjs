@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import {
   collabConstraintsDigest,
   normalizeAdapterCapability,
+  OBSERVABLE_ADAPTER_OPERATIONS,
 } from './contract.mjs';
 import {
   CODEX_APP_SERVER_TRANSPORT,
@@ -113,6 +114,7 @@ const SENSITIVE_FIELD_PARTS = Object.freeze([
   'secret',
   'token',
 ]);
+const ADAPTER_OPERATION_METHODS = new Set(OBSERVABLE_ADAPTER_OPERATIONS);
 const PRIVATE_FILE_MODE = 0o600;
 
 const currentUid = () => process.getuid?.() ?? 0;
@@ -369,6 +371,83 @@ const capabilityForController = (measured, expected) => {
     );
   }
   return capability;
+};
+
+const restrictCapabilityOperations = (capability, allowedOperations) => {
+  if (!isPlainObject(capability) || !Array.isArray(capability.operations)) {
+    return capability;
+  }
+  const allowed = new Set(allowedOperations);
+  return {
+    ...capability,
+    operations: [...new Set(capability.operations)].filter(
+      (operation) => allowed.has(operation),
+    ),
+  };
+};
+
+const restrictProbeReceipt = (receipt, allowedOperations) => {
+  if (!isPlainObject(receipt)) return receipt;
+  const restricted = Array.isArray(receipt.operations)
+    ? restrictCapabilityOperations(receipt, allowedOperations)
+    : { ...receipt };
+  if (isPlainObject(receipt.capability)) {
+    restricted.capability = restrictCapabilityOperations(
+      receipt.capability,
+      allowedOperations,
+    );
+  }
+  if (isPlainObject(receipt.result?.capability)) {
+    restricted.result = {
+      ...receipt.result,
+      capability: restrictCapabilityOperations(
+        receipt.result.capability,
+        allowedOperations,
+      ),
+    };
+  }
+  return restricted;
+};
+
+const restrictInstalledAdapter = (adapter, capability) => {
+  const allowedOperations = [...capability.operations];
+  const operationMethods = new Map();
+  const forwardedMethods = new Map();
+  return new Proxy(Object.create(Object.getPrototypeOf(adapter)), {
+    get(_, property) {
+      if (property === 'getCapability') {
+        const getCapability = Reflect.get(adapter, property, adapter);
+        if (typeof getCapability !== 'function') return getCapability;
+        return () => {
+          const current = Reflect.apply(getCapability, adapter, []);
+          return current && typeof current.then === 'function'
+            ? current.then((value) => restrictCapabilityOperations(
+                value,
+                allowedOperations,
+              ))
+            : restrictCapabilityOperations(current, allowedOperations);
+        };
+      }
+      const value = Reflect.get(adapter, property, adapter);
+      if (typeof value !== 'function') return value;
+      if (typeof property === 'string' && ADAPTER_OPERATION_METHODS.has(property)) {
+        if (!allowedOperations.includes(property)) return undefined;
+        if (operationMethods.has(property)) return operationMethods.get(property);
+        const restrictedMethod = property === 'probe'
+          ? async (...args) => restrictProbeReceipt(
+              await Reflect.apply(value, adapter, args),
+              allowedOperations,
+            )
+          : (...args) => Reflect.apply(value, adapter, args);
+        operationMethods.set(property, restrictedMethod);
+        return restrictedMethod;
+      }
+      if (forwardedMethods.has(property)) return forwardedMethods.get(property);
+      const forwardedMethod = (...args) => Reflect.apply(value, adapter, args);
+      forwardedMethods.set(property, forwardedMethod);
+      return forwardedMethod;
+    },
+  });
 };
 
 const normalizeStartScope = (value, index, label) => {
@@ -1019,12 +1098,15 @@ export const loadConfiguredCoordinatorOptions = async ({
         binding.adapterId,
       );
     }
-    installedAdapters[binding.participantId] = adapter;
+    const controllerCapability = capabilityForController(
+      normalized.capability,
+      install?.expectedCapability,
+    );
+    installedAdapters[binding.participantId] = install
+      ? restrictInstalledAdapter(adapter, controllerCapability)
+      : adapter;
     capabilityByParticipant.set(binding.participantId, {
-      [binding.adapterId]: capabilityForController(
-        normalized.capability,
-        install?.expectedCapability,
-      ),
+      [binding.adapterId]: controllerCapability,
     });
   }
   const allCapabilities = Object.assign(
