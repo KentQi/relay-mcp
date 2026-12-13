@@ -1416,13 +1416,6 @@ export class CollabRuntime {
         nodeWriteScope,
         executionFenceWriteScope,
       );
-      if (effectiveWriteScope.length === 0) {
-        return failure(
-          'paused',
-          'write_scope_intersection_empty',
-          'participant, node, and execution-fence scopes have no common write boundary',
-        );
-      }
       const workspaceHandle = {
         runId: run.runId,
         nodeId: node.nodeId,
@@ -1567,11 +1560,29 @@ export class CollabRuntime {
       );
     }
     const current = storeReceipt.store.getApproval(pendingApproval.approvalId);
-    const turn = (run.turns || []).find(
-      (item) => item.turnId === pendingApproval.turnId,
-    );
+    const projectedTurns = Array.isArray(run.turns) && run.turns.length > 0
+      ? run.turns
+      : null;
+    const turn = projectedTurns
+      ? projectedTurns.find((item) => item.turnId === pendingApproval.turnId)
+      : {
+          turnId: pendingApproval.turnId,
+          nodeId: pendingApproval.nodeId,
+          nodeRevision: pendingApproval.nodeRevision,
+          participantId: pendingApproval.participantId,
+        };
     const node = turn
-      ? (run.nodes || []).find((item) => item.nodeId === turn.nodeId)
+      ? (
+          projectedTurns
+            ? (run.nodes || []).find((item) => item.nodeId === turn.nodeId)
+            : {
+                nodeId: pendingApproval.nodeId,
+                participantId: pendingApproval.participantId,
+                nodeRevision: pendingApproval.nodeRevision,
+                grantVersion: pendingApproval.grantVersion,
+                writeScope: pendingApproval.nodeWriteScope,
+              }
+        )
       : null;
     const participant = node
       ? [
@@ -1680,6 +1691,13 @@ export class CollabRuntime {
       );
     }
     if (decision === 'allow') {
+      if (effectiveWriteScope.length === 0) {
+        return failure(
+          'paused',
+          'write_scope_intersection_empty',
+          'participant, node, and execution-fence scopes have no common write boundary',
+        );
+      }
       if (
         current.action.kind === 'file_write'
         && !effectiveWriteScope.some((scope) =>

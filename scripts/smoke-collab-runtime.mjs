@@ -5033,6 +5033,67 @@ test('approved_write_requires_policy_and_content_digest', async () => {
 
   await runDecision('allow');
   await runDecision('deny');
+
+  const emptyScopeParticipant = {
+    ...workerParticipant,
+    writeScope: [],
+  };
+  let emptyScopeProviderCalls = 0;
+  const emptyScopeHarness = await setupRuntimeHarness({
+    runId: 'run-approved-write-empty-scope',
+    withStartGrant: true,
+    participant: emptyScopeParticipant,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      emptyScopeProviderCalls += 1;
+      return {
+        ok: true,
+        events: [
+          {
+            type: 'result',
+            subtype: 'success',
+            result: JSON.stringify({
+              outcome: 'propose',
+              body: { summary: 'empty scope must not be allowed' },
+            }),
+          },
+          { type: 'turn.completed' },
+        ],
+      };
+    },
+  });
+  try {
+    const pending = await emptyScopeHarness.scheduler.run(
+      'run-approved-write-empty-scope',
+    );
+    assert.equal(pending.status, 'blocked', JSON.stringify(pending));
+    const emptyScopeState = await emptyScopeHarness.store.recover(
+      'run-approved-write-empty-scope',
+    );
+    const emptyScopeApproval = Object.values(
+      emptyScopeState.state.run.pendingApprovals || {},
+    )[0];
+    assert.ok(emptyScopeApproval, JSON.stringify(emptyScopeState.state.run));
+    const deniedAllow = await emptyScopeHarness.scheduler.runtime
+      .authorizePendingApproval({
+        run: emptyScopeState.state.run,
+        pendingApproval: emptyScopeApproval,
+        identity: { kind: 'user', id: 'user-1', authenticated: true },
+        decision: 'allow',
+        requestId: 'authorize-empty-scope-allow',
+      });
+    assert.equal(deniedAllow.ok, false, JSON.stringify(deniedAllow));
+    assert.equal(deniedAllow.code, 'write_scope_intersection_empty');
+    assert.equal(emptyScopeProviderCalls, 0);
+  } finally {
+    await emptyScopeHarness.cleanup();
+  }
+
   assert.equal(executionPolicyForProfile('codex').available, false);
   assert.equal(executionPolicyForProfile('claude-code-permission-host').available, false);
 });
