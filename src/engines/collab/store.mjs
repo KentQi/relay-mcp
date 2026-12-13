@@ -46,6 +46,8 @@ const COORDINATOR_CONTROL_RUN_ID = 'coordinator-control';
 const RUN_LOCK_STALE_MS = 120_000;
 const RUN_RECLAIMER_VERSION = 2;
 const RUN_LOCK_VERSION = 2;
+const PROCESS_START_TOKEN_PREFIX = 'relay-process-start-v1:';
+const PROCESS_START_TOKEN_VERSION = 1;
 const SAFE_OPEN_FLAGS = process.platform === 'win32'
   ? 0
   : (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
@@ -467,7 +469,7 @@ const parseRunLockRecord = (identity) => {
   }
 };
 
-const readProcessStartToken = async (pid) => new Promise((resolve) => {
+const readPsStartToken = async (pid) => new Promise((resolve) => {
   let child;
   let timer = null;
   let output = '';
@@ -479,7 +481,14 @@ const readProcessStartToken = async (pid) => new Promise((resolve) => {
     resolve(value);
   };
   try {
-    child = spawn('ps', ['-o', 'lstart=', '-p', String(pid)], {
+    child = spawn('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+      env: {
+        ...process.env,
+        LANG: 'C',
+        LC_ALL: 'C',
+        LC_TIME: 'C',
+        TZ: 'UTC',
+      },
       stdio: ['ignore', 'pipe', 'ignore'],
     });
   } catch {
@@ -500,6 +509,39 @@ const readProcessStartToken = async (pid) => new Promise((resolve) => {
   });
 });
 
+const readLinuxProcessStartToken = async (pid) => {
+  try {
+    const [bootIdSource, statSource] = await Promise.all([
+      readFile('/proc/sys/kernel/random/boot_id', 'utf8'),
+      readFile(`/proc/${pid}/stat`, 'utf8'),
+    ]);
+    const bootId = bootIdSource.trim();
+    const closeParen = statSource.lastIndexOf(')');
+    if (!bootId || closeParen < 0) return undefined;
+    const fields = statSource.slice(closeParen + 1).trim().split(/\s+/);
+    const startTicks = fields[19];
+    if (!/^\d+$/.test(startTicks || '')) return undefined;
+    return `${PROCESS_START_TOKEN_PREFIX}linux:${bootId}:${startTicks}`;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    return undefined;
+  }
+};
+
+const readProcessStartToken = async (pid) => {
+  if (process.platform === 'linux') return readLinuxProcessStartToken(pid);
+  if (process.platform !== 'darwin') return undefined;
+  const token = await readPsStartToken(pid);
+  return token ? `${PROCESS_START_TOKEN_PREFIX}darwin:${token}` : token;
+};
+
+let ownProcessStartTokenPromise = null;
+const processStartTokenFor = (pid) => {
+  if (pid !== process.pid) return readProcessStartToken(pid);
+  ownProcessStartTokenPromise ??= readProcessStartToken(pid);
+  return ownProcessStartTokenPromise;
+};
+
 const runLockOwnerState = async (record) => {
   const pid = record?.pid;
   if (!Number.isSafeInteger(pid) || pid <= 0) return 'invalid';
@@ -516,9 +558,10 @@ const runLockOwnerState = async (record) => {
     else if (error?.code === 'EPERM') signalState = 'alive';
     else return 'unknown';
   }
-  const currentStartToken = await readProcessStartToken(pid);
+  const currentStartToken = await processStartTokenFor(pid);
   if (currentStartToken === undefined) return 'unknown';
   if (currentStartToken === null) return signalState === 'dead' ? 'dead' : 'unknown';
+  if (record.startTokenVersion !== PROCESS_START_TOKEN_VERSION) return 'unverifiable';
   return currentStartToken === startToken ? 'alive' : 'reused';
 };
 
@@ -555,6 +598,7 @@ const acquireStaleReclaimer = async (reclaimPath, runId, startToken) => {
       version: RUN_RECLAIMER_VERSION,
       pid: process.pid,
       startToken,
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: nowIso(),
       runId,
       token: generation,
@@ -594,6 +638,7 @@ const recoverInterruptedReclaimer = async ({
       version: RUN_RECLAIMER_VERSION,
       pid: process.pid,
       startToken,
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: nowIso(),
       runId,
       token: generation,
@@ -628,7 +673,7 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
   await assertNoSymlinkComponents(root, COLLAB_REL, '协作记录目录');
   await ensurePrivateDirectory(collabDir, 'collaboration record directory');
   await ensurePrivateDirectory(lockDir, 'collaboration lock directory');
-  const processStartToken = await readProcessStartToken(process.pid);
+  const processStartToken = await processStartTokenFor(process.pid);
   if (!processStartToken) {
     fail(
       'run_lock_identity_unavailable',
@@ -674,6 +719,7 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
           version: RUN_LOCK_VERSION,
           pid: process.pid,
           startToken: processStartToken,
+          startTokenVersion: PROCESS_START_TOKEN_VERSION,
           acquiredAt: nowIso(),
           runId,
           token: generation,
