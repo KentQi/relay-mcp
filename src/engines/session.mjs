@@ -64,8 +64,23 @@ const controlCharError = (label) =>
   `\`${label}\` 含换行/控制字符(可伪造协议行或破坏锁文件结构),已拒绝。修复:改为单行纯文本后重试。`;
 const flattenText = (value) => String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
 const safeStatusPath = (value) => {
-  const safe = flattenText(value).replaceAll('`', '\\`');
+  const safe = flattenText(value);
   return safe.length > 160 ? `${safe.slice(0, 157)}...` : safe;
+};
+const statusPathCodeSpan = (value) => {
+  const safe = safeStatusPath(value) || '(空)';
+  const tickRuns = safe.match(/`+/g) || [];
+  const fence = '`'.repeat(Math.max(1, ...tickRuns.map((run) => run.length + 1)));
+  return `${fence} ${safe} ${fence}`;
+};
+const formatRepeatedExitStatusPaths = (paths) => {
+  const current = Array.isArray(paths) ? paths : [];
+  return [
+    ...current.slice(0, 50).map((p) => `- ${statusPathCodeSpan(p)}`),
+    ...(current.length > 50
+      ? [`- … 另 ${current.length - 50} 条路径未显示`]
+      : []),
+  ];
 };
 
 // —— 敏感内容闸(T014/R11)——
@@ -2059,10 +2074,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
         '',
         '## 出场后未提交改动',
         '',
-        ...currentStatus.paths.slice(0, 50).map((p) => `- \`${safeStatusPath(p)}\``),
-        ...(currentStatus.paths.length > 50
-          ? [`- … 另 ${currentStatus.paths.length - 50} 条路径未显示`]
-          : []),
+        ...formatRepeatedExitStatusPaths(currentStatus.paths),
         '',
         '上述路径保留在工作区,本次重复出场未提交、未改写。',
       );
@@ -3229,6 +3241,7 @@ const nextTaskIdFromLines = (lines) => {
 
 
 export const relaySessionEnd = async (args = {}) => relaySessionEndInternal(args);
+export const __formatRepeatedExitStatusPathsForTest = formatRepeatedExitStatusPaths;
 
 registerCollabSessionBridge({
   claim: (args, internal = {}) => relayClaimInternal(args, {

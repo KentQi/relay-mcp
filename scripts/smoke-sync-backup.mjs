@@ -93,6 +93,76 @@ try {
     ok(backupsOf(dir).length === before, '无漂移时不产生多余备份', `before=${before}, after=${backupsOf(dir).length}`);
   }
 
+  console.log('\n== 3b. manifest 补 collab 时保留原有 JSON 格式与幂等 ==');
+  {
+    const cases = [
+      { name: 'compact + 无尾随换行', indent: null, eol: '', trailing: '' },
+      { name: '2 空格 + LF + 尾随换行', indent: 2, eol: '\n', trailing: '\n' },
+      { name: '4 空格 + CRLF + 尾随 CRLF', indent: 4, eol: '\r\n', trailing: '\r\n' },
+      { name: '2 空格 + LF + 无尾随换行', indent: 2, eol: '\n', trailing: '' },
+      { name: 'compact 既有 collab 缺子字段', indent: null, eol: '', trailing: '', collab: { mode: 'legacy' } },
+      {
+        name: '4 空格 CRLF 既有 collab 缺子字段',
+        indent: 4,
+        eol: '\r\n',
+        trailing: '\r\n',
+        collab: { mode: 'legacy', nested: { keep: true } },
+      },
+    ];
+    for (const formatCase of cases) {
+      const dir = fresh(`sync-manifest-format-${formatCase.name}`);
+      const manifestPath = path.join(dir, '.relay', 'manifest.json');
+      const manifest = JSON.parse(read(manifestPath));
+      if (formatCase.collab) manifest.collab = formatCase.collab;
+      else delete manifest.collab;
+      const before = `${JSON.stringify(manifest, null, formatCase.indent)
+        .replace(/\n/g, formatCase.eol)}${formatCase.trailing}`;
+      write(manifestPath, before);
+      const beforeBackups = readdirSync(path.join(dir, '.relay'))
+        .filter((f) => f.startsWith('manifest.json.relay-bak-')).length;
+      const synced = cli('relay_sync', { root: dir });
+      ok(synced.status === 0, `N-41: relay_sync 成功(${formatCase.name})`, out(synced).slice(0, 500));
+
+      const after = read(manifestPath);
+      let expected;
+      if (formatCase.collab) {
+        const renderNested = (value) => JSON.stringify(value, null, formatCase.indent)
+          .replace(/\n/g, `${formatCase.eol}${' '.repeat(formatCase.indent)}`);
+        const collabBefore = renderNested(formatCase.collab);
+        const collabAfter = renderNested({
+          ...formatCase.collab,
+          legacyWriterGuardVersion: 1,
+        });
+        ok(before.includes(collabBefore), `N-41: 测试夹具包含原 collab(${formatCase.name})`);
+        expected = before.replace(collabBefore, collabAfter);
+      } else {
+        const close = before.lastIndexOf('}');
+        const beforeClose = before.slice(0, close);
+        const trailingWhitespace = beforeClose.match(/[ \t\r\n]*$/)?.[0] || '';
+        const insertAt = beforeClose.length - trailingWhitespace.length;
+        const insertion = formatCase.indent == null
+          ? ',"collab":{"legacyWriterGuardVersion":1}'
+          : `,${formatCase.eol}${' '.repeat(formatCase.indent)}"collab": {${formatCase.eol}`
+            + `${' '.repeat(formatCase.indent * 2)}"legacyWriterGuardVersion": 1${formatCase.eol}`
+            + `${' '.repeat(formatCase.indent)}}`;
+        expected = `${before.slice(0, insertAt)}${insertion}${before.slice(insertAt)}`;
+      }
+      ok(after === expected, `N-41: 只插入缺失字段，保留 ${formatCase.name}`, after);
+      ok(after.endsWith(`}${formatCase.trailing}`), `N-41: 保留末尾换行形状(${formatCase.name})`, JSON.stringify(after.slice(-8)));
+      ok(JSON.parse(after).collab?.legacyWriterGuardVersion === 1, `N-41: collab guard 可解析(${formatCase.name})`);
+
+      const afterBackups = readdirSync(path.join(dir, '.relay'))
+        .filter((f) => f.startsWith('manifest.json.relay-bak-')).length;
+      const repeated = cli('relay_sync', { root: dir });
+      ok(repeated.status === 0 && read(manifestPath) === after,
+        `N-41: 第二次 sync 字节幂等(${formatCase.name})`, out(repeated).slice(0, 500));
+      ok(readdirSync(path.join(dir, '.relay'))
+        .filter((f) => f.startsWith('manifest.json.relay-bak-')).length === afterBackups,
+      `N-41: 幂等重跑不新增 manifest 备份(${formatCase.name})`,
+      `before=${beforeBackups}, after=${afterBackups}`);
+    }
+  }
+
   console.log('\n== 4. .relay 下的 manifest 备份同样被忽略(嵌套路径)==');
   {
     const dir = fresh('sync-backup-nested');

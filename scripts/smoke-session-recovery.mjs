@@ -6,10 +6,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { __runAcceptanceForTest } from '../src/engines/session.mjs';
+import * as sessionApi from '../src/engines/session.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src/cli.mjs');
+const { __runAcceptanceForTest } = sessionApi;
 const roots = [];
 const mk = () => { const root = mkdtempSync(path.join(tmpdir(), 'relay-session-recovery-')); roots.push(root); return root; };
 const run = (tool, args, env = {}, timeout = 180000) => spawnSync(process.execPath, [CLI, tool, '--root', args.root, '--json', JSON.stringify(args)], {
@@ -88,6 +89,26 @@ try {
     assert.equal(readFileSync(path.join(root, 'TASKS.md'), 'utf8'), beforeTasks);
   }
   check('session_end manifest 读 1 次且损坏不进入写盘', () => {});
+
+  console.log('\n== 重复出场状态列表:Markdown 安全且最多展示 50 条 ==');
+  {
+    assert.equal(typeof sessionApi.__formatRepeatedExitStatusPathsForTest, 'function',
+      'session.mjs 必须导出重复出场状态列表的纯格式化入口');
+    const paths = Array.from({ length: 51 }, (_, i) => `src/file-${String(i).padStart(2, '0')}.js`);
+    paths[0] = 'src/`tick`\nnext-line.js';
+    const lines = sessionApi.__formatRepeatedExitStatusPathsForTest(paths);
+    assert.equal(lines.length, 51, '50 条路径 + 1 条省略摘要');
+    assert.equal(lines.at(-1), '- … 另 1 条路径未显示');
+
+    const renderedPaths = lines.slice(0, 50).map((line) => {
+      const match = line.match(/^- (`+)(?: (.*?) )\1$/u);
+      assert.ok(match, `每行必须使用长度高于路径内反引号连续段的安全 code span:${line}`);
+      return match[2];
+    });
+    assert.equal(renderedPaths[0], 'src/`tick` next-line.js', '换行与控制字符扁平化，反引号保持可见');
+    assert.ok(!renderedPaths.some((p) => /[\r\n]/.test(p)), '展示内容不得含真实换行');
+  }
+  check('重复出场状态列表对反引号/换行安全并限制 50 条', () => {});
 
   console.log('\n== next.title=无待办 不生成可认领占位任务 ==');
   {
