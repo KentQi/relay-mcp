@@ -31,6 +31,7 @@ import {
   capabilityStatusesForPlatform,
   createOfflineExecutionEnvironment,
   createSourceBinding,
+  evaluateProcessCleanup,
   isFullGitObjectId,
   loadCaseInventory,
 } from './collab-gate-evidence.mjs';
@@ -890,6 +891,8 @@ const validateOfflineGateEvidence = async (value, {
   for (const expectedSuite of OFFLINE_REQUIRED_SUITES) {
     const item = observed.get(expectedSuite.path);
     if (!item) continue;
+    const cleanup = evaluateProcessCleanup({ suitePath: expectedSuite.path, cleanup: item.cleanup });
+    if (!cleanup.ok) fail('offline_gate_cleanup_invalid', cleanup.message);
     const caseFailure = auditSuiteCaseEvidence(item);
     if (caseFailure) {
       fail(caseFailure.code, caseFailure.message);
@@ -5540,6 +5543,7 @@ const buildOfflineGateFixtureForSelfTest = async (
       outputSha256: 'a'.repeat(64),
       outputBytes: 1,
       result: { exitCode: 0, signal: null, timedOut: false },
+      cleanup: { status: 'already_clean', residualProcessGroup: false },
       startedAt,
       finishedAt,
       durationMs: 5,
@@ -6356,6 +6360,14 @@ const selfTest = async () => {
   ]) {
     const invalid = await validateOfflineGateEvidence({ ...boundEvidence, ...patch }, bindingContext);
     assert.equal(invalid.code, code);
+  }
+  for (const cleanup of [null, { status: 'reaped', residualProcessGroup: true },
+    { status: 'platform_limitation', residualProcessGroup: null }]) {
+    const invalid = await validateOfflineGateEvidence({
+      ...boundEvidence,
+      suites: [{ ...boundEvidence.suites[0], cleanup }, ...boundEvidence.suites.slice(1)],
+    }, bindingContext);
+    assert.equal(invalid.code, 'offline_gate_cleanup_invalid');
   }
   const silentSuiteEvidence = await validateOfflineGateEvidence({
     ...boundEvidence,
