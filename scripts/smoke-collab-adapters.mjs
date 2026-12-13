@@ -225,9 +225,11 @@ const CLAUDE_MODEL_USAGE = () => ({
   },
 });
 
-const claudeResult = ({
-  subtype = 'error_during_execution',
-  isError = true,
+const CLAUDE_SAFE_INTEGER_OVERFLOW = Number.MAX_SAFE_INTEGER + 1;
+
+const claudeBaseResult = ({
+  subtype,
+  isError,
   sessionId = CLAUDE_SESSION_ID,
   resultIndex = 0,
   origin = { kind: 'human' },
@@ -239,15 +241,7 @@ const claudeResult = ({
   duration_api_ms: 10,
   is_error: isError,
   num_turns: 1,
-  ...(subtype === 'success'
-    ? {
-        result: 'fixture current-turn result',
-        stop_reason: null,
-      }
-    : {
-        errors: ['fixture current-turn error'],
-        stop_reason: 'error',
-      }),
+  stop_reason: subtype === 'success' ? null : 'error',
   total_cost_usd: 0,
   usage: CLAUDE_USAGE(),
   modelUsage: CLAUDE_MODEL_USAGE(),
@@ -256,6 +250,29 @@ const claudeResult = ({
   ...(resultIndex === null ? {} : { result_index: resultIndex }),
   uuid: CLAUDE_RESULT_UUID,
   session_id: sessionId,
+  ...overrides,
+});
+
+const claudeSuccessResult = ({
+  isError = false,
+  result = 'fixture current-turn result',
+  ...overrides
+} = {}) => claudeBaseResult({
+  subtype: 'success',
+  isError,
+  result,
+  ...overrides,
+});
+
+const claudeFailureResult = ({
+  subtype = 'error_during_execution',
+  isError = true,
+  errors = ['fixture current-turn error'],
+  ...overrides
+} = {}) => claudeBaseResult({
+  subtype,
+  isError,
+  errors,
   ...overrides,
 });
 
@@ -651,7 +668,10 @@ test('canonical_claude_auth_failure_survives_partial_stdout_parse_error', async 
       stdout: [
         jsonl([
           { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
-          claudeResult({ api_error: 'authentication_failed' }),
+          claudeSuccessResult({
+            isError: true,
+            api_error: 'provider_credentials',
+          }),
         ]).trimEnd(),
         '{"type":"result","subtype":"success"',
       ].join('\n'),
@@ -663,7 +683,7 @@ test('canonical_claude_auth_failure_survives_partial_stdout_parse_error', async 
 
   assert.equal(failed.ok, false);
   assert.equal(failed.status, 'capability_unavailable');
-  assert.equal(failed.structuredFailure?.code, 'authentication_failed');
+  assert.equal(failed.structuredFailure?.code, 'provider_credentials');
   await assertCapabilityRevokedAndFollowupsBlocked(adapter, session);
 });
 
@@ -712,8 +732,9 @@ test('malformed_claude_results_do_not_revoke_capability', async () => {
   const cases = [
     {
       name: 'missing-usage-field',
-      event: claudeResult({
-        api_error: 'authentication_failed',
+      event: claudeSuccessResult({
+        isError: true,
+        api_error: 'provider_credentials',
         usage: {
           ...CLAUDE_USAGE(),
           server_tool_use: undefined,
@@ -722,40 +743,43 @@ test('malformed_claude_results_do_not_revoke_capability', async () => {
     },
     {
       name: 'fractional-duration',
-      event: claudeResult({
-        api_error: 'authentication_failed',
+      event: claudeSuccessResult({
+        isError: true,
+        api_error: 'provider_credentials',
         duration_ms: 1.5,
       }),
     },
     {
       name: 'wrong-api-error-case',
-      event: claudeResult({
+      event: claudeSuccessResult({
+        isError: true,
         api_error: 'Authentication_Failed',
       }),
     },
     {
       name: 'wrong-subtype-case',
-      event: claudeResult({
+      event: claudeSuccessResult({
         subtype: 'ERROR_DURING_EXECUTION',
         api_error_type: 'authentication_error',
       }),
     },
     {
       name: 'wrong-machine-code-case',
-      event: claudeResult({
+      event: claudeSuccessResult({
         api_error_code: 'MODEL_NOT_FOUND',
       }),
     },
     {
       name: 'unsupported-lowercase-machine-code',
-      event: claudeResult({
+      event: claudeSuccessResult({
         api_error_type: 'provider_not_configured',
       }),
     },
     {
       name: 'malformed-model-usage',
-      event: claudeResult({
-        api_error: 'authentication_failed',
+      event: claudeSuccessResult({
+        isError: true,
+        api_error: 'provider_credentials',
         modelUsage: {
           'fixture-model': {
             inputTokens: 1,
@@ -765,18 +789,18 @@ test('malformed_claude_results_do_not_revoke_capability', async () => {
     },
     {
       name: 'malformed-permission-denial',
-      event: claudeResult({
-        api_error: 'authentication_failed',
+      event: claudeSuccessResult({
+        isError: true,
+        api_error: 'provider_credentials',
         permission_denials: [{
           tool_name: 'Bash',
         }],
       }),
     },
     {
-      name: 'invalid-api-error-enum',
-      event: claudeResult({
-        api_error: 'unknown_machine_kind',
-        api_error_type: 'authentication_error',
+      name: 'failure-with-top-level-api-error',
+      event: claudeFailureResult({
+        api_error_code: 'authentication_error',
       }),
     },
     {
@@ -822,9 +846,13 @@ test('malformed_claude_results_do_not_revoke_capability', async () => {
 
 test('claude_current_turn_api_error_auth_codes_revoke_and_block_followup_operations', async () => {
   for (const apiError of [
-    'authentication_failed',
-    'oauth_org_not_allowed',
-    'cloud_credential_error',
+    'provider_credentials',
+    'gateway_signin_required',
+    'gateway_session_expired',
+    'api_key_auth_disabled',
+    'org_disabled_credential',
+    'invalid_credential_header',
+    'stored_login_refused',
   ]) {
     const adapter = createClaudeAdapter({
       binary: '/fixture/claude',
@@ -834,7 +862,10 @@ test('claude_current_turn_api_error_auth_codes_revoke_and_block_followup_operati
         signal: null,
         stdout: jsonl([
           { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
-          claudeResult({ api_error: apiError }),
+          claudeSuccessResult({
+            isError: true,
+            api_error: apiError,
+          }),
         ]),
         stderr: '',
       }),
@@ -880,7 +911,8 @@ test('claude_current_turn_result_chooses_first_allowlisted_machine_code', async 
       signal: null,
       stdout: jsonl([
         { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
-        claudeResult({
+        claudeSuccessResult({
+          isError: true,
           api_error_type: 'invalid_request_error',
           api_error_code: 'model_not_found',
         }),
@@ -898,15 +930,331 @@ test('claude_current_turn_result_chooses_first_allowlisted_machine_code', async 
   assert.deepEqual(adapter.getCapability().operations, ['probe']);
 });
 
+test('claude_unknown_success_api_error_falls_back_to_allowlisted_machine_code', async () => {
+  const adapter = createClaudeAdapter({
+    binary: '/fixture/claude',
+    profile: profile({ models: ['fixture-model'] }),
+    runCommand: async () => ({
+      exitCode: 1,
+      signal: null,
+      stdout: jsonl([
+        { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
+        claudeSuccessResult({
+          isError: true,
+          api_error: 'future_unreviewed_api_error',
+          api_error_code: 'authentication_error',
+        }),
+      ]),
+      stderr: '',
+    }),
+  });
+  const { session } = await openFixtureSession(adapter, CLAUDE_SESSION_ID);
+  const failed = await adapter.startTurn(
+    session,
+    inputFor('turn-claude-unknown-api-error-code-fallback'),
+  );
+
+  assert.equal(failed.ok, false);
+  assert.equal(failed.status, 'capability_unavailable');
+  assert.equal(failed.structuredFailure?.code, 'authentication_error');
+  await assertCapabilityRevokedAndFollowupsBlocked(adapter, session);
+});
+
+test('claude_schema_open_strings_do_not_hide_current_auth_failure', async () => {
+  const adapter = createClaudeAdapter({
+    binary: '/fixture/claude',
+    profile: profile({ models: ['fixture-model'] }),
+    runCommand: async () => ({
+      exitCode: 1,
+      signal: null,
+      stdout: jsonl([
+        { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
+        claudeSuccessResult({
+          isError: true,
+          api_error: 'provider_credentials',
+          usage: {
+            ...CLAUDE_USAGE(),
+            service_tier: 'future-tier',
+            speed: 'future-speed',
+          },
+          modelUsage: {
+            'fixture-model': {
+              ...CLAUDE_MODEL_USAGE()['fixture-model'],
+              canonicalModel: '',
+              provider: '',
+            },
+          },
+          permission_denials: [{
+            tool_name: '',
+            tool_use_id: '',
+            tool_input: {},
+          }],
+        }),
+      ]),
+      stderr: '',
+    }),
+  });
+  const { session } = await openFixtureSession(adapter, CLAUDE_SESSION_ID);
+  const failed = await adapter.startTurn(
+    session,
+    inputFor('turn-claude-open-string-fields'),
+  );
+
+  assert.equal(failed.ok, false);
+  assert.equal(failed.status, 'capability_unavailable');
+  await assertCapabilityRevokedAndFollowupsBlocked(adapter, session);
+});
+
+test('claude_unsafe_integer_fields_make_result_malformed_without_revocation', async () => {
+  const cases = [
+    {
+      name: 'duration-ms',
+      mutate(event) {
+        event.duration_ms = CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'duration-api-ms',
+      mutate(event) {
+        event.duration_api_ms = CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'num-turns',
+      mutate(event) {
+        event.num_turns = CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    ...[
+      'input_tokens',
+      'output_tokens',
+      'cache_creation_input_tokens',
+      'cache_read_input_tokens',
+    ].map((field) => ({
+      name: `usage-${field}`,
+      mutate(event) {
+        event.usage[field] = CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    })),
+    {
+      name: 'usage-cache-creation-ephemeral-1h',
+      mutate(event) {
+        event.usage.cache_creation.ephemeral_1h_input_tokens =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'usage-cache-creation-ephemeral-5m',
+      mutate(event) {
+        event.usage.cache_creation.ephemeral_5m_input_tokens =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'usage-server-tool-web-search',
+      mutate(event) {
+        event.usage.server_tool_use.web_search_requests =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'usage-server-tool-web-fetch',
+      mutate(event) {
+        event.usage.server_tool_use.web_fetch_requests =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'usage-output-thinking-tokens',
+      mutate(event) {
+        event.usage.output_tokens_details.thinking_tokens =
+          CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    ...[
+      'inputTokens',
+      'outputTokens',
+      'cacheReadInputTokens',
+      'cacheCreationInputTokens',
+      'webSearchRequests',
+      'contextWindow',
+      'maxOutputTokens',
+    ].map((field) => ({
+      name: `model-usage-${field}`,
+      mutate(event) {
+        event.modelUsage['fixture-model'][field] = CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    })),
+    ...[
+      'thinkingTokens',
+      'cacheCreationEphemeral5mInputTokens',
+      'cacheCreationEphemeral1hInputTokens',
+    ].map((field) => ({
+      name: `model-usage-${field}`,
+      mutate(event) {
+        event.modelUsage['fixture-model'][field] = CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    })),
+    {
+      name: 'api-error-status',
+      mutate(event) {
+        event.api_error_status = CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+    {
+      name: 'result-index',
+      mutate(event) {
+        event.result_index = CLAUDE_SAFE_INTEGER_OVERFLOW;
+      },
+    },
+  ];
+
+  for (const entry of cases) {
+    const event = claudeSuccessResult({
+      isError: true,
+      api_error_code: 'authentication_error',
+    });
+    entry.mutate(event);
+    const adapter = createClaudeAdapter({
+      binary: '/fixture/claude',
+      profile: profile({ models: ['fixture-model'] }),
+      runCommand: async () => ({
+        exitCode: 1,
+        signal: null,
+        stdout: jsonl([
+          { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
+          event,
+        ]),
+        stderr: '',
+      }),
+    });
+    const { session } = await openFixtureSession(adapter, CLAUDE_SESSION_ID);
+    const failed = await adapter.startTurn(
+      session,
+      inputFor(`turn-claude-unsafe-${entry.name}`),
+    );
+
+    assert.equal(failed.ok, false, entry.name);
+    assert.equal(failed.status, 'error', entry.name);
+    assert.equal(failed.code, 'turn_failed', entry.name);
+    assert.equal(adapter.getCapability().verified, true, entry.name);
+    assert.equal(
+      adapter.getCapability().operations.includes('openSession'),
+      true,
+      entry.name,
+    );
+  }
+});
+
+test('claude_current_success_ignores_later_noncurrent_results', async () => {
+  const cases = [
+    {
+      name: 'background',
+      event: claudeFailureResult({
+        resultIndex: 1,
+        origin: { kind: 'task-notification' },
+      }),
+    },
+    {
+      name: 'foreign-session',
+      event: claudeFailureResult({
+        sessionId: '8f16c524-54ae-4a8e-bc72-cf93ea48fda5',
+      }),
+    },
+    {
+      name: 'parented',
+      event: claudeFailureResult({
+        parent_tool_use_id: 'toolu_background',
+      }),
+    },
+    {
+      name: 'malformed',
+      event: {
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        duration_ms: 1.5,
+        session_id: CLAUDE_SESSION_ID,
+      },
+    },
+  ];
+
+  for (const entry of cases) {
+    const adapter = createClaudeAdapter({
+      binary: '/fixture/claude',
+      profile: profile({ models: ['fixture-model'] }),
+      runCommand: async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl([
+          { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
+          claudeSuccessResult({ result: `current success: ${entry.name}` }),
+          entry.event,
+        ]),
+        stderr: '',
+      }),
+    });
+    const { session } = await openFixtureSession(adapter, CLAUDE_SESSION_ID);
+    const completed = await adapter.startTurn(
+      session,
+      inputFor(`turn-claude-current-success-${entry.name}`),
+    );
+
+    assert.equal(completed.ok, true, entry.name);
+    assert.equal(completed.status, 'completed', entry.name);
+    assert.equal(
+      completed.result?.text,
+      `current success: ${entry.name}`,
+      entry.name,
+    );
+    assert.equal(adapter.getCapability().verified, true, entry.name);
+    assert.equal(
+      adapter.getCapability().operations.includes('openSession'),
+      true,
+      entry.name,
+    );
+  }
+});
+
+test('claude_current_success_survives_later_partial_json_line', async () => {
+  const adapter = createClaudeAdapter({
+    binary: '/fixture/claude',
+    profile: profile({ models: ['fixture-model'] }),
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: [
+        jsonl([
+          { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
+          claudeSuccessResult({ result: 'current success before partial line' }),
+        ]).trimEnd(),
+        '{"type":"result","subtype":"success"',
+      ].join('\n'),
+      stderr: '',
+    }),
+  });
+  const { session } = await openFixtureSession(adapter, CLAUDE_SESSION_ID);
+  const completed = await adapter.startTurn(
+    session,
+    inputFor('turn-claude-current-success-partial-tail'),
+  );
+
+  assert.equal(completed.ok, true);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.result?.text, 'current success before partial line');
+  assert.equal(adapter.getCapability().verified, true);
+  assert.equal(adapter.getCapability().operations.includes('openSession'), true);
+});
+
 test('claude_current_turn_auth_failure_survives_foreign_malformed_and_background_results', async () => {
   const cases = [
     {
       name: 'background',
-      event: claudeResult({
-        subtype: 'success',
-        isError: false,
+      event: claudeSuccessResult({
+        isError: true,
         resultIndex: 1,
         origin: { kind: 'task-notification' },
+        api_error: 'provider_credentials',
       }),
     },
     {
@@ -921,20 +1269,20 @@ test('claude_current_turn_auth_failure_survives_foreign_malformed_and_background
     },
     {
       name: 'foreign-session',
-      event: claudeResult({
-        subtype: 'success',
-        isError: false,
+      event: claudeSuccessResult({
+        isError: true,
         sessionId: '8f16c524-54ae-4a8e-bc72-cf93ea48fda5',
         resultIndex: 1,
+        api_error: 'provider_credentials',
       }),
     },
     {
       name: 'parented',
-      event: claudeResult({
-        subtype: 'success',
-        isError: false,
+      event: claudeSuccessResult({
+        isError: true,
         resultIndex: 1,
         parent_tool_use_id: 'toolu_background',
+        api_error: 'provider_credentials',
       }),
     },
   ];
@@ -948,7 +1296,10 @@ test('claude_current_turn_auth_failure_survives_foreign_malformed_and_background
         signal: null,
         stdout: jsonl([
           { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID },
-          claudeResult({ api_error_type: 'authentication_error' }),
+          claudeSuccessResult({
+            isError: true,
+            api_error_type: 'authentication_error',
+          }),
           entry.event,
         ]),
         stderr: '',
@@ -968,10 +1319,11 @@ test('claude_background_and_malformed_auth_results_do_not_revoke_capability', as
   const cases = [
     {
       name: 'background',
-      event: claudeResult({
+      event: claudeSuccessResult({
+        isError: true,
         resultIndex: 1,
         origin: { kind: 'task-notification' },
-        api_error: 'authentication_failed',
+        api_error: 'provider_credentials',
       }),
     },
     {
@@ -1599,7 +1951,7 @@ test('process_level_429_revokes_capability_and_blocks_followup_operations', asyn
         signal: null,
         stdout: jsonl([
           { type: 'system', subtype: 'init', session_id: CLAUDE_SESSION_ID, cwd: ROOT },
-          claudeResult({
+          claudeFailureResult({
             errors: ['429 Token Plan exhaustion'],
           }),
         ]),
@@ -1705,16 +2057,28 @@ test('native_resume_is_preferred_and_rebuild_requires_explicit_unavailability', 
 
 test('rebuild_invalidates_claude_official_session_seed_as_well_as_native_ref', async () => {
   const oldId = '9fbb2f00-bf9b-468f-a7bb-44a9ac62b0fc';
-  const newId = '2fbb2f00-bf9b-468f-a7bb-44a9ac62b0fd';
   const invocations = [];
   const adapter = createClaudeAdapter({
     binary: '/fixture/claude',
     nativeResumeAvailable: false,
     profile: profile({ models: ['sonnet'] }),
-    runCommand: queuedRunner([[
-      { type: 'system', subtype: 'init', session_id: newId, cwd: ROOT },
-      { type: 'result', subtype: 'success', result: 'fresh claude session' },
-    ]], invocations),
+    runCommand: async (invocation) => {
+      invocations.push(invocation);
+      const seedIndex = invocation.argv.indexOf('--session-id');
+      const newId = invocation.argv[seedIndex + 1];
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl([
+          { type: 'system', subtype: 'init', session_id: newId, cwd: ROOT },
+          claudeSuccessResult({
+            sessionId: newId,
+            result: 'fresh claude session',
+          }),
+        ]),
+        stderr: '',
+      };
+    },
   });
   const { session } = await openFixtureSession(adapter, oldId, { model: 'sonnet' });
   session.officialRef = oldId;
@@ -1746,18 +2110,28 @@ test('rebuild_after_native_reference_loss_also_invalidates_the_seeded_session', 
   const adapter = createClaudeAdapter({
     binary: '/fixture/claude',
     profile: profile({ models: ['sonnet'] }),
-    runCommand: queuedRunner([
-      [
-        { type: 'system', subtype: 'init', session_id: oldId, cwd: ROOT },
-        { type: 'result', subtype: 'success', result: 'first session result' },
-        { type: 'turn.completed' },
-      ],
-      [
-        { type: 'system', subtype: 'init', session_id: '3fbb2f00-bf9b-468f-a7bb-44a9ac62b0fe', cwd: ROOT },
-        { type: 'result', subtype: 'success', result: 'replacement session result' },
-        { type: 'turn.completed' },
-      ],
-    ], invocations),
+    runCommand: async (invocation) => {
+      invocations.push(invocation);
+      const firstTurn = invocations.length === 1;
+      const sessionId = firstTurn
+        ? oldId
+        : invocation.argv[invocation.argv.indexOf('--session-id') + 1];
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl([
+          { type: 'system', subtype: 'init', session_id: sessionId, cwd: ROOT },
+          claudeSuccessResult({
+            sessionId,
+            result: firstTurn
+              ? 'first session result'
+              : 'replacement session result',
+          }),
+          { type: 'turn.completed' },
+        ]),
+        stderr: '',
+      };
+    },
   });
   const { session } = await openFixtureSession(adapter, oldId, { model: 'sonnet' });
   const first = await adapter.startTurn(session, inputFor('turn-before-lost-reference'));
@@ -1784,17 +2158,29 @@ test('rebuild_after_native_reference_loss_also_invalidates_the_seeded_session', 
 
 test('disabled_native_resume_without_official_ref_still_invalidates_the_claude_seed', async () => {
   const oldId = '7fbb2f00-bf9b-468f-a7bb-44a9ac62b0fc';
-  const newId = '8fbb2f00-bf9b-468f-a7bb-44a9ac62b0fd';
   const invocations = [];
   const adapter = createClaudeAdapter({
     binary: '/fixture/claude',
     nativeResumeAvailable: false,
     profile: profile({ models: ['sonnet'] }),
-    runCommand: queuedRunner([[
-      { type: 'system', subtype: 'init', session_id: newId, cwd: ROOT },
-      { type: 'result', subtype: 'success', result: 'fresh replacement result' },
-      { type: 'turn.completed' },
-    ]], invocations),
+    runCommand: async (invocation) => {
+      invocations.push(invocation);
+      const newId =
+        invocation.argv[invocation.argv.indexOf('--session-id') + 1];
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: jsonl([
+          { type: 'system', subtype: 'init', session_id: newId, cwd: ROOT },
+          claudeSuccessResult({
+            sessionId: newId,
+            result: 'fresh replacement result',
+          }),
+          { type: 'turn.completed' },
+        ]),
+        stderr: '',
+      };
+    },
   });
   const { session } = await openFixtureSession(adapter, oldId, { model: 'sonnet' });
   assert.equal(session.officialRef, null);

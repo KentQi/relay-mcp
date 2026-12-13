@@ -692,41 +692,71 @@ const CAPABILITY_FAILURE_CODES = new Map([
   ['cloud_credential_error', 'authentication'],
   ['account_on_hold', 'authentication'],
   ['verification_required', 'authentication'],
+  ['provider_credentials', 'authentication'],
+  ['gateway_signin_required', 'authentication'],
+  ['gateway_session_expired', 'authentication'],
+  ['api_key_auth_disabled', 'authentication'],
+  ['org_disabled_credential', 'authentication'],
+  ['invalid_credential_header', 'authentication'],
+  ['stored_login_refused', 'authentication'],
   ['model_not_found', 'model_configuration'],
 ]);
 
-const CLAUDE_RESULT_SUBTYPES = new Set([
-  'success',
+const CLAUDE_FAILURE_SUBTYPES = new Set([
   'error_during_execution',
   'error_max_turns',
   'error_max_budget_usd',
   'error_max_structured_output_retries',
 ]);
 
-const CLAUDE_API_ERROR_VALUES = new Set([
-  'authentication_failed',
-  'oauth_org_not_allowed',
-  'account_on_hold',
-  'verification_required',
-  'billing_error',
-  'rate_limit',
-  'overloaded',
-  'invalid_request',
-  'model_not_found',
-  'server_error',
-  'unknown',
+const CLAUDE_RESULT_API_ERROR_VALUES = new Set([
   'max_output_tokens',
-  'cloud_credential_error',
+  'dlp_request_denied',
+  'claude_code_version_too_old',
+  'safety_monitor_blocked',
+  'hook_denied',
+  'effort_requires_thinking',
+  'advisor_incompatible',
+  'tool_history_mismatch',
+  'autocompact_thrashing',
+  'pdf_too_large',
+  'pdf_password_protected',
+  'stored_login_refused',
+  'media_removed',
+  'no_response',
+  'tls_untrusted_ca',
+  'gateway_content_type',
+  'connection_failed',
+  'stream_idle_timeout',
+  'computer_slept',
+  'provider_credentials',
+  'gateway_signin_required',
+  'gateway_session_expired',
+  'api_key_auth_disabled',
+  'org_disabled_credential',
+  'invalid_credential_header',
+  'model_requires_usage_credits',
+  'long_context_credits_required',
+  'consent_unanswered',
+  'no_allowed_fallback',
+  'model_substitution_disabled',
+  'field_not_granted',
+  'usage_limit_reached',
+  'empty_completion',
+  'malformed_tool_use_exhausted',
+  'unattended_start_limit',
+  'unattended_start_unconfirmed',
+  'network_edge_blocked',
 ]);
 
-const CLAUDE_SERVICE_TIERS = new Set(['standard', 'priority', 'batch']);
 const MACHINE_IDENTIFIER_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const isRecord = (value) =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
-const isNonNegativeInteger = (value) =>
-  Number.isInteger(value) && value >= 0;
-const isNullableNonNegativeInteger = (value) =>
-  value === null || isNonNegativeInteger(value);
+const isSafeInteger = Number.isSafeInteger;
+const isSafeNonNegativeInteger = (value) =>
+  Number.isSafeInteger(value) && value >= 0;
+const isNullableSafeInteger = (value) =>
+  value === null || Number.isSafeInteger(value);
 const isNullableString = (value) =>
   value === null || typeof value === 'string';
 const isMachineIdentifier = (value) =>
@@ -744,30 +774,27 @@ const firstAllowlistedCapabilityCode = (...values) => {
 const canonicalClaudeUsage = (usage) => {
   if (
     !isRecord(usage)
-    || !isNonNegativeInteger(usage.input_tokens)
-    || !isNonNegativeInteger(usage.output_tokens)
-    || !isNullableNonNegativeInteger(usage.cache_creation_input_tokens)
-    || !isNullableNonNegativeInteger(usage.cache_read_input_tokens)
+    || !isSafeInteger(usage.input_tokens)
+    || !isSafeInteger(usage.output_tokens)
+    || !isNullableSafeInteger(usage.cache_creation_input_tokens)
+    || !isNullableSafeInteger(usage.cache_read_input_tokens)
     || !(
       usage.cache_creation === null
       || (
         isRecord(usage.cache_creation)
-        && isNonNegativeInteger(usage.cache_creation.ephemeral_1h_input_tokens)
-        && isNonNegativeInteger(usage.cache_creation.ephemeral_5m_input_tokens)
+        && isSafeInteger(usage.cache_creation.ephemeral_1h_input_tokens)
+        && isSafeInteger(usage.cache_creation.ephemeral_5m_input_tokens)
       )
     )
     || !(
       usage.server_tool_use === null
       || (
         isRecord(usage.server_tool_use)
-        && isNonNegativeInteger(usage.server_tool_use.web_search_requests)
-        && isNonNegativeInteger(usage.server_tool_use.web_fetch_requests)
+        && isSafeInteger(usage.server_tool_use.web_search_requests)
+        && isSafeInteger(usage.server_tool_use.web_fetch_requests)
       )
     )
-    || !(
-      usage.service_tier === null
-      || CLAUDE_SERVICE_TIERS.has(usage.service_tier)
-    )
+    || !isNullableString(usage.service_tier)
   ) {
     return false;
   }
@@ -779,11 +806,7 @@ const canonicalClaudeUsage = (usage) => {
   }
   if (
     usage.speed !== undefined
-    && !(
-      usage.speed === null
-      || usage.speed === 'standard'
-      || usage.speed === 'fast'
-    )
+    && !isNullableString(usage.speed)
   ) {
     return false;
   }
@@ -795,7 +818,7 @@ const canonicalClaudeUsage = (usage) => {
         isRecord(usage.output_tokens_details)
         && (
           usage.output_tokens_details.thinking_tokens === undefined
-          || isNonNegativeInteger(usage.output_tokens_details.thinking_tokens)
+          || isSafeInteger(usage.output_tokens_details.thinking_tokens)
         )
       )
     )
@@ -811,50 +834,44 @@ const canonicalClaudeModelUsage = (modelUsage) => {
     if (
       model.trim() === ''
       || !isRecord(usage)
-      || !isNonNegativeInteger(usage.inputTokens)
-      || !isNonNegativeInteger(usage.outputTokens)
-      || !isNonNegativeInteger(usage.cacheReadInputTokens)
-      || !isNonNegativeInteger(usage.cacheCreationInputTokens)
-      || !isNonNegativeInteger(usage.webSearchRequests)
+      || !isSafeInteger(usage.inputTokens)
+      || !isSafeInteger(usage.outputTokens)
+      || !isSafeInteger(usage.cacheReadInputTokens)
+      || !isSafeInteger(usage.cacheCreationInputTokens)
+      || !isSafeInteger(usage.webSearchRequests)
       || !Number.isFinite(usage.costUSD)
-      || !isNonNegativeInteger(usage.contextWindow)
-      || !isNonNegativeInteger(usage.maxOutputTokens)
+      || !isSafeInteger(usage.contextWindow)
+      || !isSafeInteger(usage.maxOutputTokens)
     ) {
       return false;
     }
     if (
       usage.thinkingTokens !== undefined
-      && !isNonNegativeInteger(usage.thinkingTokens)
+      && !isSafeInteger(usage.thinkingTokens)
     ) {
       return false;
     }
     if (
       usage.cacheCreationEphemeral5mInputTokens !== undefined
-      && !isNonNegativeInteger(usage.cacheCreationEphemeral5mInputTokens)
+      && !isSafeInteger(usage.cacheCreationEphemeral5mInputTokens)
     ) {
       return false;
     }
     if (
       usage.cacheCreationEphemeral1hInputTokens !== undefined
-      && !isNonNegativeInteger(usage.cacheCreationEphemeral1hInputTokens)
+      && !isSafeInteger(usage.cacheCreationEphemeral1hInputTokens)
     ) {
       return false;
     }
     if (
       usage.canonicalModel !== undefined
-      && (
-        typeof usage.canonicalModel !== 'string'
-        || usage.canonicalModel.trim() === ''
-      )
+      && typeof usage.canonicalModel !== 'string'
     ) {
       return false;
     }
     if (
       usage.provider !== undefined
-      && (
-        typeof usage.provider !== 'string'
-        || usage.provider.trim() === ''
-      )
+      && typeof usage.provider !== 'string'
     ) {
       return false;
     }
@@ -871,16 +888,14 @@ const canonicalClaudeModelUsage = (modelUsage) => {
 const canonicalClaudePermissionDenial = (denial) =>
   isRecord(denial)
   && typeof denial.tool_name === 'string'
-  && denial.tool_name.trim() !== ''
   && typeof denial.tool_use_id === 'string'
-  && denial.tool_use_id.trim() !== ''
   && isRecord(denial.tool_input);
 
 const canonicalClaudeResult = (raw, expectedSessionId) => {
   if (!isRecord(raw) || raw.type !== 'result') return null;
-  if (!CLAUDE_RESULT_SUBTYPES.has(raw.subtype)) return null;
   const success = raw.subtype === 'success';
-  const failure = raw.subtype !== 'success';
+  const failure = CLAUDE_FAILURE_SUBTYPES.has(raw.subtype);
+  if (!success && !failure) return null;
   if (
     typeof raw.session_id !== 'string'
     || raw.session_id.trim() === ''
@@ -892,9 +907,9 @@ const canonicalClaudeResult = (raw, expectedSessionId) => {
     typeof raw.uuid !== 'string'
     || raw.uuid.trim() === ''
     || typeof raw.is_error !== 'boolean'
-    || !isNonNegativeInteger(raw.duration_ms)
-    || !isNonNegativeInteger(raw.duration_api_ms)
-    || !isNonNegativeInteger(raw.num_turns)
+    || !isSafeInteger(raw.duration_ms)
+    || !isSafeInteger(raw.duration_api_ms)
+    || !isSafeInteger(raw.num_turns)
     || !(raw.stop_reason === null || typeof raw.stop_reason === 'string')
     || !Number.isFinite(raw.total_cost_usd)
     || !canonicalClaudeUsage(raw.usage)
@@ -918,50 +933,44 @@ const canonicalClaudeResult = (raw, expectedSessionId) => {
     return null;
   }
   if (
-    raw.api_error !== undefined
-    && !CLAUDE_API_ERROR_VALUES.has(raw.api_error)
-  ) {
-    return null;
-  }
-  if (
-    raw.api_error_code !== undefined
-    && !isMachineIdentifier(raw.api_error_code)
-  ) {
-    return null;
-  }
-  if (
-    raw.api_error_type !== undefined
-    && !isMachineIdentifier(raw.api_error_type)
-  ) {
-    return null;
-  }
-  if (
-    raw.api_error_status !== undefined
-    && !(
-      raw.api_error_status === null
-      || Number.isInteger(raw.api_error_status)
-    )
-  ) {
-    return null;
-  }
-  if (
-    raw.api_error_origin !== undefined
-    && raw.api_error_origin !== 'first_party'
+    failure
+    && Object.keys(raw).some((key) => key.startsWith('api_error'))
   ) {
     return null;
   }
   if (
     raw.result_index !== undefined
-    && !isNonNegativeInteger(raw.result_index)
+    && !isSafeNonNegativeInteger(raw.result_index)
   ) {
     return null;
   }
-  if (raw.parent_tool_use_id !== undefined && raw.parent_tool_use_id !== null) {
+  if (
+    success
+    && raw.api_error_code !== undefined
+    && !isMachineIdentifier(raw.api_error_code)
+  ) {
+    return null;
+  }
+  if (
+    success
+    && raw.api_error_type !== undefined
+    && !isMachineIdentifier(raw.api_error_type)
+  ) {
+    return null;
+  }
+  if (
+    success
+    && raw.api_error_status !== undefined
+    && !(
+      raw.api_error_status === null
+      || Number.isSafeInteger(raw.api_error_status)
+    )
+  ) {
     return null;
   }
   if (
     raw.origin !== undefined
-    && (!isRecord(raw.origin) || raw.origin.kind !== 'human')
+    && (!isRecord(raw.origin) || typeof raw.origin.kind !== 'string')
   ) {
     return null;
   }
@@ -986,27 +995,40 @@ const canonicalClaudeResult = (raw, expectedSessionId) => {
     return null;
   }
   return {
+    apiError:
+      success && CLAUDE_RESULT_API_ERROR_VALUES.has(raw.api_error)
+        ? raw.api_error
+        : undefined,
+    apiErrorCode: success ? raw.api_error_code : undefined,
+    apiErrorType: success ? raw.api_error_type : undefined,
     isError: raw.is_error === true,
-    resultIndex: Number.isInteger(raw.result_index) ? raw.result_index : null,
+    originKind: raw.origin?.kind,
+    parentToolUseId: raw.parent_tool_use_id ?? null,
+    resultIndex:
+      Number.isSafeInteger(raw.result_index) ? raw.result_index : null,
     subtype: raw.subtype,
     raw,
   };
 };
 
-const claudeCurrentTurnCapabilityFailure = (parsed, context) => {
-  let current = null;
+const canonicalClaudeCurrentResult = (parsed, context = {}) => {
   for (const entry of parsed?.events || []) {
-    const result = canonicalClaudeResult(entry.raw, context?.sessionId);
+    const result = canonicalClaudeResult(entry.raw, context.sessionId);
     if (!result) continue;
     if (result.resultIndex !== null && result.resultIndex !== 0) continue;
-    current = result;
-    break;
+    if (result.parentToolUseId !== null) continue;
+    if (result.originKind !== undefined && result.originKind !== 'human') continue;
+    return result;
   }
+  return null;
+};
+
+const claudeCurrentTurnCapabilityFailure = (current) => {
   if (!current?.isError) return null;
   const evidence = firstAllowlistedCapabilityCode(
-    current.raw.api_error,
-    current.raw.api_error_code,
-    current.raw.api_error_type,
+    current.apiError,
+    current.apiErrorCode,
+    current.apiErrorType,
   );
   return evidence
     ? {
@@ -1028,9 +1050,14 @@ const kimiCurrentTurnCapabilityFailure = () => {
   return null;
 };
 
-const currentStructuredCapabilityFailure = (adapterId, parsed, context = {}) => {
+const currentStructuredCapabilityFailure = (
+  adapterId,
+  parsed,
+  context = {},
+  selectedClaudeResult = null,
+) => {
   if (adapterId === 'claude-code') {
-    return claudeCurrentTurnCapabilityFailure(parsed, context);
+    return claudeCurrentTurnCapabilityFailure(selectedClaudeResult);
   }
   if (adapterId === 'codex') {
     return codexCurrentTurnCapabilityFailure(parsed, context);
@@ -1943,6 +1970,45 @@ export const createCliAdapter = (spec) => {
       }
       const parsed = parseJsonLines(response.stdout);
       const normalized = normalizeEvents(parsed, { turnId: input.turnId, adapterId });
+      const sessionRef = session.officialRef || session.officialSessionSeed;
+      const sessionArgIndex = invocation.argv.indexOf('--session-id');
+      const invocationSessionId =
+        sessionArgIndex >= 0 ? invocation.argv[sessionArgIndex + 1] : null;
+      const officialSessionId =
+        adapterId === 'claude-code'
+          ? expectedOfficialRef || invocationSessionId || sessionRef
+          : sessionRef;
+      const currentClaudeResult =
+        adapterId === 'claude-code'
+          ? canonicalClaudeCurrentResult(parsed, {
+              sessionId: officialSessionId,
+            })
+          : null;
+      if (adapterId === 'claude-code') {
+        if (currentClaudeResult) {
+          const selectedError =
+            currentClaudeResult.subtype === 'success'
+              ? currentClaudeResult.raw.result
+              : currentClaudeResult.raw.errors;
+          normalized.result = {
+            error: currentClaudeResult.isError ? selectedError : null,
+            final: true,
+            isError: currentClaudeResult.isError,
+            terminal: true,
+            text:
+              currentClaudeResult.subtype === 'success'
+                ? currentClaudeResult.raw.result
+                : '',
+          };
+          normalized.termination = {
+            completed: !currentClaudeResult.isError,
+            reason: 'official_result',
+          };
+        } else {
+          normalized.result = null;
+          normalized.termination = null;
+        }
+      }
       turn.events = normalized.events;
       turn.result = normalized.result;
       turn.permissionRequests = normalized.permissionRequests;
@@ -1956,8 +2022,8 @@ export const createCliAdapter = (spec) => {
           : null;
       const structuredCapabilityFailure =
         currentStructuredCapabilityFailure(adapterId, parsed, {
-          sessionId: session.officialRef || session.officialSessionSeed,
-        });
+          sessionId: officialSessionId,
+        }, currentClaudeResult);
       if (structuredCapabilityFailure || processCapabilityFailure) {
         const failed = structuredCapabilityFailure
           ? capabilityFailure(
@@ -1981,7 +2047,10 @@ export const createCliAdapter = (spec) => {
           audit,
         };
       }
-      if (parsed.errors.length > 0) {
+      if (
+        parsed.errors.length > 0
+        && !(adapterId === 'claude-code' && currentClaudeResult)
+      ) {
         turn.status = 'error';
         session.activeTurn = null;
         return failure(
@@ -2088,11 +2157,18 @@ export const createCliAdapter = (spec) => {
           audit,
         };
       }
-      const failedResult = normalized.events.find(
-        (event) => event.type === 'result' && event.data?.isError === true,
-      );
-      if (failedResult) {
-        const message = JSON.stringify(failedResult.data.error || failedResult.data.text || '');
+      const failedResultData =
+        adapterId === 'claude-code'
+          ? currentClaudeResult?.isError
+            ? normalized.result
+            : null
+          : normalized.events.find(
+              (event) => event.type === 'result' && event.data?.isError === true,
+            )?.data || null;
+      if (failedResultData) {
+        const message = JSON.stringify(
+          failedResultData.error || failedResultData.text || '',
+        );
         const failed = /429|rate.?limit|quota/i.test(message)
           ? capabilityFailure(adapterId, 'official provider reported a rate limit or exhausted quota')
           : failure('error', 'official_result_error', message, { audit });
