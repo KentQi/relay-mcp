@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import {
   chmod,
@@ -43,7 +44,10 @@ const MAX_REPLAY_RECORDS = 100_000;
 const MAX_BOUNDARY_BYTES = 1024 * 1024;
 const COORDINATOR_CONTROL_RUN_ID = 'coordinator-control';
 const RUN_LOCK_STALE_MS = 120_000;
-const RUN_RECLAIMER_VERSION = 1;
+const RUN_RECLAIMER_VERSION = 2;
+const RUN_LOCK_VERSION = 2;
+const PROCESS_START_TOKEN_PREFIX = 'relay-process-start-v1:';
+const PROCESS_START_TOKEN_VERSION = 1;
 const SAFE_OPEN_FLAGS = process.platform === 'win32'
   ? 0
   : (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
@@ -465,25 +469,114 @@ const parseRunLockRecord = (identity) => {
   }
 };
 
-const runLockOwnerState = (pid) => {
+const readPsStartToken = async (pid) => new Promise((resolve) => {
+  let child;
+  let timer = null;
+  let output = '';
+  let settled = false;
+  const finish = (value) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolve(value);
+  };
+  try {
+    child = spawn('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+      env: {
+        ...process.env,
+        LANG: 'C',
+        LC_ALL: 'C',
+        LC_TIME: 'C',
+        TZ: 'UTC',
+      },
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    finish(undefined);
+    return;
+  }
+  timer = setTimeout(() => {
+    child.kill('SIGKILL');
+    finish(undefined);
+  }, 5_000);
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.once('error', () => finish(undefined));
+  child.once('close', (code) => {
+    if (code === 0) finish(output.trim() || undefined);
+    else if (code === 1) finish(null);
+    else finish(undefined);
+  });
+});
+
+const readLinuxProcessStartToken = async (pid) => {
+  try {
+    const [bootIdSource, statSource] = await Promise.all([
+      readFile('/proc/sys/kernel/random/boot_id', 'utf8'),
+      readFile(`/proc/${pid}/stat`, 'utf8'),
+    ]);
+    const bootId = bootIdSource.trim();
+    const closeParen = statSource.lastIndexOf(')');
+    if (!bootId || closeParen < 0) return undefined;
+    const fields = statSource.slice(closeParen + 1).trim().split(/\s+/);
+    const startTicks = fields[19];
+    if (!/^\d+$/.test(startTicks || '')) return undefined;
+    return `${PROCESS_START_TOKEN_PREFIX}linux:${bootId}:${startTicks}`;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    return undefined;
+  }
+};
+
+const readProcessStartToken = async (pid) => {
+  if (process.platform === 'linux') return readLinuxProcessStartToken(pid);
+  if (process.platform !== 'darwin') return undefined;
+  const token = await readPsStartToken(pid);
+  return token ? `${PROCESS_START_TOKEN_PREFIX}darwin:${token}` : token;
+};
+
+let ownProcessStartTokenPromise = null;
+const processStartTokenFor = (pid) => {
+  if (pid !== process.pid) return readProcessStartToken(pid);
+  ownProcessStartTokenPromise ??= readProcessStartToken(pid);
+  return ownProcessStartTokenPromise;
+};
+
+const runLockOwnerState = async (record) => {
+  const pid = record?.pid;
   if (!Number.isSafeInteger(pid) || pid <= 0) return 'invalid';
+  const startToken = typeof record?.startToken === 'string' && record.startToken.trim()
+    ? record.startToken
+    : null;
+  if (!startToken) return 'unverifiable';
+  let signalState = 'unknown';
   try {
     process.kill(pid, 0);
-    return 'alive';
+    signalState = 'alive';
   } catch (error) {
-    if (error?.code === 'ESRCH') return 'dead';
-    return 'unknown';
+    if (error?.code === 'ESRCH') signalState = 'dead';
+    else if (error?.code === 'EPERM') signalState = 'alive';
+    else return 'unknown';
   }
+  const currentStartToken = await processStartTokenFor(pid);
+  if (currentStartToken === undefined) return 'unknown';
+  if (currentStartToken === null) return signalState === 'dead' ? 'dead' : 'unknown';
+  if (record.startTokenVersion !== PROCESS_START_TOKEN_VERSION) return 'unverifiable';
+  return currentStartToken === startToken ? 'alive' : 'reused';
 };
 
 const isAgedUnverifiableLock = (identity, ownerState) => (
   ownerState === 'invalid' && Date.now() - identity.mtimeMs >= RUN_LOCK_STALE_MS
 );
 
-const assertReclaimerProgress = (identity, runId, reclaimPath) => {
+const assertReclaimerProgress = async (identity, runId, reclaimPath) => {
   const record = parseRunLockRecord(identity);
-  const ownerState = runLockOwnerState(record?.pid);
-  if (ownerState === 'dead' || isAgedUnverifiableLock(identity, ownerState)) {
+  const ownerState = await runLockOwnerState(record);
+  if (
+    ownerState === 'unverifiable'
+    || ownerState === 'unknown'
+    || isAgedUnverifiableLock(identity, ownerState)
+  ) {
     fail(
       'run_recovery_incomplete',
       `collaboration run ${runId} has an interrupted stale-lock recovery; verify the run before removing ${reclaimPath}`,
@@ -493,24 +586,28 @@ const assertReclaimerProgress = (identity, runId, reclaimPath) => {
       },
     );
   }
+  return ownerState;
 };
 
-const acquireStaleReclaimer = async (reclaimPath, runId) => {
-  const token = randomUUID();
+const acquireStaleReclaimer = async (reclaimPath, runId, startToken) => {
+  const generation = randomUUID();
   const published = await publishPrivateExclusiveRecord({
     directory: path.dirname(reclaimPath),
     target: reclaimPath,
     content: `${JSON.stringify({
       version: RUN_RECLAIMER_VERSION,
       pid: process.pid,
+      startToken,
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
       acquiredAt: nowIso(),
       runId,
-      token,
+      token: generation,
+      generation,
     })}\n`,
     failureCode: 'run_recovery_incomplete',
     label: `stale-lock reclaimer for ${runId}`,
   });
-  return published ? token : null;
+  return published ? generation : null;
 };
 
 const releaseStaleReclaimer = async (reclaimPath, token) => {
@@ -521,7 +618,54 @@ const releaseStaleReclaimer = async (reclaimPath, token) => {
   });
 };
 
-const withRunLock = async (root, runId, callback) => {
+const recoverInterruptedReclaimer = async ({
+  reclaimPath,
+  identity,
+  runId,
+  startToken,
+}) => {
+  const record = parseRunLockRecord(identity);
+  const markerIdentity = createHash('sha256')
+    .update(`${identity.dev}\0${identity.ino}\0${canonicalJson(record)}`)
+    .digest('hex')
+    .slice(0, 24);
+  const cleanupPath = `${reclaimPath}.cleanup-${markerIdentity}`;
+  const generation = randomUUID();
+  const published = await publishPrivateExclusiveRecord({
+    directory: path.dirname(cleanupPath),
+    target: cleanupPath,
+    content: `${JSON.stringify({
+      version: RUN_RECLAIMER_VERSION,
+      pid: process.pid,
+      startToken,
+      startTokenVersion: PROCESS_START_TOKEN_VERSION,
+      acquiredAt: nowIso(),
+      runId,
+      token: generation,
+      generation,
+    })}\n`,
+    failureCode: 'run_recovery_incomplete',
+    label: `interrupted stale-lock reclaimer cleanup for ${runId}`,
+  });
+  if (!published) return false;
+  try {
+    const current = await readRunLockIdentity(reclaimPath);
+    if (!sameRunLockIdentity(identity, current)) return false;
+    await unlink(reclaimPath).catch((error) => {
+      if (error?.code !== 'ENOENT') {
+        fail(
+          'run_recovery_incomplete',
+          `cannot clear the interrupted stale-lock reclaimer for ${runId}: ${error?.message || String(error)}`,
+        );
+      }
+    });
+    return true;
+  } finally {
+    await releaseStaleReclaimer(cleanupPath, generation);
+  }
+};
+
+const withRunLock = async (root, runId, callback, lifecycle = null) => {
   const collabDir = path.join(root, COLLAB_REL);
   const lockDir = path.join(collabDir, '.locks');
   const lockPath = path.join(lockDir, `${runId}.lock`);
@@ -529,9 +673,16 @@ const withRunLock = async (root, runId, callback) => {
   await assertNoSymlinkComponents(root, COLLAB_REL, '协作记录目录');
   await ensurePrivateDirectory(collabDir, 'collaboration record directory');
   await ensurePrivateDirectory(lockDir, 'collaboration lock directory');
+  const processStartToken = await processStartTokenFor(process.pid);
+  if (!processStartToken) {
+    fail(
+      'run_lock_identity_unavailable',
+      `cannot establish the process start identity required to lock collaboration run ${runId}`,
+    );
+  }
 
   let acquired = false;
-  let ownedToken = null;
+  let ownedIdentity = null;
   let reclaimPending = false;
   for (let attempt = 0; attempt < 100 && !acquired; attempt += 1) {
     // The exclusive reclaimer serializes the dead-owner recheck and unlink.
@@ -539,7 +690,19 @@ const withRunLock = async (root, runId, callback) => {
     // ensure the checked marker is still current.
     const observedReclaim = await readRunLockIdentity(reclaimPath);
     if (observedReclaim) {
-      assertReclaimerProgress(observedReclaim, runId, reclaimPath);
+      const reclaimerState = await assertReclaimerProgress(observedReclaim, runId, reclaimPath);
+      if (reclaimerState === 'dead' || reclaimerState === 'reused') {
+        const recovered = await recoverInterruptedReclaimer({
+          reclaimPath,
+          identity: observedReclaim,
+          runId,
+          startToken: processStartToken,
+        });
+        if (recovered) {
+          reclaimPending = false;
+          continue;
+        }
+      }
       reclaimPending = true;
       await new Promise((resolve) => setTimeout(resolve, 10 + attempt));
       continue;
@@ -548,35 +711,47 @@ const withRunLock = async (root, runId, callback) => {
 
     const observed = await readRunLockIdentity(lockPath);
     if (!observed) {
-      const token = randomUUID();
+      const generation = randomUUID();
       const published = await publishPrivateExclusiveRecord({
         directory: lockDir,
         target: lockPath,
         content: `${JSON.stringify({
+          version: RUN_LOCK_VERSION,
           pid: process.pid,
+          startToken: processStartToken,
+          startTokenVersion: PROCESS_START_TOKEN_VERSION,
           acquiredAt: nowIso(),
           runId,
-          token,
+          token: generation,
+          generation,
         })}\n`,
         failureCode: 'run_lock_publish_failed',
         label: `run lock for ${runId}`,
       });
       if (published) {
-        ownedToken = token;
+        const publishedIdentity = await readRunLockIdentity(lockPath);
+        if (parseRunLockRecord(publishedIdentity)?.token !== generation) {
+          fail('run_lock_publish_failed', `run lock for ${runId} changed during publication`);
+        }
+        ownedIdentity = publishedIdentity;
         acquired = true;
       }
       continue;
     }
 
-    const ownerState = runLockOwnerState(parseRunLockRecord(observed)?.pid);
-    if (isAgedUnverifiableLock(observed, ownerState)) {
+    const ownerState = await runLockOwnerState(parseRunLockRecord(observed));
+    if (
+      ownerState === 'unverifiable'
+      || ownerState === 'unknown'
+      || isAgedUnverifiableLock(observed, ownerState)
+    ) {
       fail(
         'run_recovery_incomplete',
-        `collaboration run ${runId} has an unverifiable owner; verify the run before removing ${lockPath}`,
+        `collaboration run ${runId} has an owner whose process identity cannot be verified; verify the run before removing ${lockPath}`,
       );
     }
-    if (ownerState === 'dead') {
-      const reclaimToken = await acquireStaleReclaimer(reclaimPath, runId);
+    if (ownerState === 'dead' || ownerState === 'reused') {
+      const reclaimToken = await acquireStaleReclaimer(reclaimPath, runId, processStartToken);
       if (!reclaimToken) {
         reclaimPending = true;
         continue;
@@ -612,14 +787,24 @@ const withRunLock = async (root, runId, callback) => {
     fail('run_busy', `collaboration run ${runId} is busy`);
   }
   try {
-    return await callback();
+    const assertOwned = async () => {
+      const current = await readRunLockIdentity(lockPath);
+      if (!sameRunLockIdentity(ownedIdentity, current)) {
+        fail(
+          'run_lock_lost',
+          `collaboration run ${runId} lock generation changed before the write`,
+        );
+      }
+    };
+    return await callback({ assertOwned });
   } finally {
     // Release only the owner record managed by this callback.
     try {
-      const current = await readRunLockIdentity(lockPath);
-      const currentToken = parseRunLockRecord(current)?.token ?? null;
-      if (currentToken === ownedToken) {
-        await unlink(lockPath).catch(() => {});
+      if (!lifecycle?.skipRelease) {
+        const current = await readRunLockIdentity(lockPath);
+        if (sameRunLockIdentity(ownedIdentity, current)) {
+          await unlink(lockPath).catch(() => {});
+        }
       }
     } catch {
       // A later lock scan can recover an unreadable release without replacing
@@ -2099,7 +2284,7 @@ export class CollabStore {
     await ensurePrivateDirectory(path.join(root, COLLAB_REL), 'collaboration record directory');
     await ensurePrivateDirectory(dir, `collaboration run ${id}`);
 
-    return withRunLock(root, id, async () => {
+    return withRunLock(root, id, async ({ assertOwned }) => {
       const ledger = path.join(dir, 'ledger.log');
       const boundary = path.join(dir, 'boundary.json');
       let ledgerInfo = null;
@@ -2155,6 +2340,7 @@ export class CollabStore {
           ) {
             fail('committed_history_corrupt', 'initialization record failed its identity or digest check');
           }
+          await assertOwned();
           await writeBoundary(boundary, makeBoundary({
             runId: id,
             seq: 1,
@@ -2204,6 +2390,7 @@ export class CollabStore {
       };
       record.digest = recordDigest(record);
       const payload = `${JSON.stringify(record)}\n`;
+      await assertOwned();
       const handle = await open(
         ledger,
         ledgerInfo ? fsConstants.O_WRONLY | SAFE_OPEN_FLAGS : 'wx',
@@ -2229,6 +2416,7 @@ export class CollabStore {
       } finally {
         await handle.close();
       }
+      await assertOwned();
       await syncDirectory(dir);
       await writeBoundary(boundary, makeBoundary({
         runId: id,
@@ -2248,10 +2436,11 @@ export class CollabStore {
   async transact(runId, options, updater) {
     const id = ensureRunId(runId);
     const root = await canonicalRoot(this.controlRoot);
+    const lockLifecycle = { skipRelease: false };
     if (this.halted.has(id)) {
       fail('store_halted', `collaboration store for ${id} is halted after an ambiguous history error`);
     }
-    return withRunLock(root, id, async () => {
+    return withRunLock(root, id, async ({ assertOwned }) => {
       if (this.halted.has(id)) {
         fail('store_halted', `collaboration store for ${id} is halted after an ambiguous history error`);
       }
@@ -2283,6 +2472,7 @@ export class CollabStore {
       if (!mutation || typeof mutation !== 'object' || mutation.state == null) {
         fail('invalid_transaction', 'transaction updater must return {state, events?, receipt?}');
       }
+      await assertOwned();
 
       const records = [];
       let seq = recovered.boundary.seq;
@@ -2354,6 +2544,7 @@ export class CollabStore {
       } finally {
         await handle.close().catch(() => {});
       }
+      await assertOwned();
 
       if (effectiveFault === 'afterLedgerSync') {
         fail('boundary_publish_failed', 'fault injection stopped the transaction before boundary publication', {
@@ -2375,6 +2566,9 @@ export class CollabStore {
           boundaryCommitted: false,
         });
       }
+      if (effectiveFault === 'beforeLockRelease') {
+        lockLifecycle.skipRelease = true;
+      }
 
       if (effectiveFault === 'afterBoundaryBeforeAck') {
         fail('ack_delivery_failed', 'fault injection dropped the acknowledgement after boundary publication', {
@@ -2385,13 +2579,14 @@ export class CollabStore {
       if (mutation.receipt != null) return clone(mutation.receipt);
       if (mutation.result !== undefined) return clone(mutation.result);
       return clone(mutation.state);
-    });
+    }, lockLifecycle);
   }
 
   async recover(runId, options = {}) {
     const id = ensureRunId(runId);
     const root = await canonicalRoot(this.controlRoot);
-    return withRunLock(root, id, async () => {
+    return withRunLock(root, id, async ({ assertOwned }) => {
+      await assertOwned();
       try {
         return await this.#recoverUnlocked(id, options);
       } catch (error) {

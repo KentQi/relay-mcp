@@ -39,6 +39,32 @@ const MCP_PATH = path.join(ROOT, 'src', 'index.mjs');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const execFile = promisify(execFileCallback);
+const supportsProcessStartIdentity = ['darwin', 'linux'].includes(process.platform);
+
+const processStartToken = async (pid = process.pid) => {
+  if (process.platform === 'darwin') {
+    const { stdout } = await execFile('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+      env: {
+        ...process.env,
+        LANG: 'C',
+        LC_ALL: 'C',
+        LC_TIME: 'C',
+        TZ: 'UTC',
+      },
+    });
+    return `relay-process-start-v1:darwin:${stdout.trim()}`;
+  }
+  if (process.platform === 'linux') {
+    const [bootIdSource, statSource] = await Promise.all([
+      readFile('/proc/sys/kernel/random/boot_id', 'utf8'),
+      readFile(`/proc/${pid}/stat`, 'utf8'),
+    ]);
+    const closeParen = statSource.lastIndexOf(')');
+    const fields = statSource.slice(closeParen + 1).trim().split(/\s+/);
+    return `relay-process-start-v1:linux:${bootIdSource.trim()}:${fields[19]}`;
+  }
+  assert.fail(`unsupported test platform for process identity: ${process.platform}`);
+};
 
 const load = async (specifier) => import(`${specifier}?test=${Date.now()}-${Math.random()}`);
 
@@ -55,6 +81,10 @@ const waitForPath = async (target, { timeoutMs = 10_000 } = {}) => {
   }
   assert.fail(`timed out waiting for ${target}`);
 };
+
+const waitForFirstPath = async (targets, options) => Promise.any(
+  targets.map((target) => waitForPath(target, options).then(() => target)),
+);
 
 const makeRoot = async (prefix = 'relay-collab-p2-') => {
   const root = await mkdtemp(path.join(os.tmpdir(), prefix));
@@ -236,6 +266,28 @@ const runChild = (command, args, { input = '', env = {} } = {}) => new Promise((
   child.on('close', (code) => resolve({ code, stdout, stderr }));
   child.stdin.end(input);
 });
+
+const runManagedChild = (command, args, { env = {} } = {}) => {
+  const child = spawn(command, args, {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      ...env,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const result = new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+  return { child, result };
+};
 
 const runCliCollab = async (args, brokerToken) => {
   const child = await runChild(process.execPath, [
@@ -959,9 +1011,13 @@ test('lock_owner_publication_is_complete_and_rejects_nonregular_inputs', async (
       const ownerInfo = await lstat(lockPath);
       assert.equal(ownerInfo.isFile(), true);
       const owner = JSON.parse(await readFile(lockPath, 'utf8'));
+      assert.equal(owner.version, 2);
       assert.equal(owner.pid, process.pid);
+      assert.equal(owner.startToken, await processStartToken());
+      assert.equal(owner.startTokenVersion, 1);
       assert.equal(owner.runId, runId);
       assert.match(owner.token, /^[a-f0-9-]{36}$/);
+      assert.equal(owner.generation, owner.token);
       assert.deepEqual(
         (await readdir(lockDir)).filter((name) => name.endsWith('.tmp')),
         [],
@@ -979,7 +1035,7 @@ test('lock_owner_publication_is_complete_and_rejects_nonregular_inputs', async (
   }
 });
 
-test('interrupted_stale_lock_recovery_marker_is_preserved', async () => {
+test('unverifiable_reclaimer_identity_is_preserved_and_fails_closed', async () => {
   const root = await makeRoot();
   try {
     const { CollabStore, CollabStoreError } = await load(STORE_MODULE);
@@ -1006,10 +1062,12 @@ test('interrupted_stale_lock_recovery_marker_is_preserved', async () => {
     const reclaimPath = path.join(lockDir, `${runId}.reclaim`);
     const legacyLock = {
       pid: stalePid,
+      startToken: 'exited-owner-generation',
       acquiredAt: '2026-12-10T00:00:00.000Z',
       runId,
     };
     const abandonedRecovery = {
+      version: 2,
       pid: stalePid,
       acquiredAt: '2026-12-10T00:00:01.000Z',
       runId,
@@ -1040,7 +1098,64 @@ test('interrupted_stale_lock_recovery_marker_is_preserved', async () => {
   }
 });
 
-test('aged_lock_does_not_evict_a_live_owner', async () => {
+test('dead_reclaimer_with_reused_pid_is_recovered_by_start_identity', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-reused-reclaimer-pid';
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+
+    const exited = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const stalePid = exited.pid;
+    await new Promise((resolve, reject) => {
+      exited.once('error', reject);
+      exited.once('close', resolve);
+    });
+
+    const lockDir = path.join(root, '.relay', 'collab', '.locks');
+    const lockPath = path.join(lockDir, `${runId}.lock`);
+    const reclaimPath = path.join(lockDir, `${runId}.reclaim`);
+    await writeFile(lockPath, `${JSON.stringify({
+      version: 2,
+      pid: stalePid,
+      startToken: 'exited-owner-generation',
+      acquiredAt: '2026-12-10T00:00:00.000Z',
+      runId,
+      token: 'exited-owner-token',
+      generation: 'exited-owner-generation-id',
+    })}\n`, { mode: 0o600 });
+    await writeFile(reclaimPath, `${JSON.stringify({
+      version: 1,
+      pid: process.pid,
+      startToken: 'crashed-reclaimer-generation',
+      startTokenVersion: 1,
+      acquiredAt: '2026-12-10T00:00:01.000Z',
+      runId,
+      token: 'crashed-reclaimer-token',
+      generation: 'crashed-reclaimer-generation-id',
+    })}\n`, { mode: 0o600 });
+
+    const updated = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return {
+        state,
+        events: [{ type: 'reused_reclaimer_pid_recovered' }],
+      };
+    });
+
+    assert.equal(updated.value, 1);
+    await assert.rejects(stat(reclaimPath), (error) => error?.code === 'ENOENT');
+    await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('aged_lock_does_not_evict_live_owner_with_matching_start_identity', async () => {
   const root = await makeRoot();
   try {
     const { CollabStore } = await load(STORE_MODULE);
@@ -1053,6 +1168,8 @@ test('aged_lock_does_not_evict_a_live_owner', async () => {
     const lockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
     await writeFile(lockPath, `${JSON.stringify({
       pid: process.pid,
+      startToken: await processStartToken(),
+      startTokenVersion: 1,
       acquiredAt: '2020-01-01T00:00:00.000Z',
       runId,
       token: 'reused-pid-owner',
@@ -1069,8 +1186,402 @@ test('aged_lock_does_not_evict_a_live_owner', async () => {
   }
 });
 
-test('two_processes_cannot_both_acquire_stale_lock', async () => {
+test('live_owner_keeps_lock_across_competing_process_timezone_and_locale', {
+  timeout: 20_000,
+  skip: !supportsProcessStartIdentity,
+}, async () => {
   const root = await makeRoot();
+  const fixtureDir = path.join(root, '.relay', 'cross-environment-owner');
+  let owner = null;
+  let releasePath = null;
+  const savedEnvironment = {
+    TZ: process.env.TZ,
+    LC_ALL: process.env.LC_ALL,
+    LANG: process.env.LANG,
+  };
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-cross-environment-owner';
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      writers: [],
+    });
+    await mkdir(fixtureDir, { recursive: true });
+    const readyPath = path.join(fixtureDir, 'owner-ready');
+    releasePath = path.join(fixtureDir, 'owner-release');
+    const ownerDonePath = path.join(fixtureDir, 'owner-callback-done');
+    owner = runManagedChild(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `
+        const { access, writeFile } = await import('node:fs/promises');
+        const { CollabStore } = await import(process.env.RELAY_OWNER_STORE_URL);
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const exists = (target) => access(target).then(() => true, () => false);
+        const store = new CollabStore({ controlRoot: process.env.RELAY_OWNER_ROOT });
+        await store.transact(process.env.RELAY_OWNER_RUN_ID, {}, async (state) => {
+          await writeFile(process.env.RELAY_OWNER_READY, \`\${process.pid}\\n\`, { mode: 0o600 });
+          while (!(await exists(process.env.RELAY_OWNER_RELEASE))) await sleep(5);
+          state.writers = [...(state.writers || []), 'owner'];
+          await writeFile(process.env.RELAY_OWNER_DONE, 'done\\n', { mode: 0o600 });
+          return {
+            state,
+            events: [{ type: 'cross_environment_owner_committed' }],
+          };
+        });
+        process.stdout.write(JSON.stringify({ ok: true, pid: process.pid }));
+      `,
+    ], {
+      env: {
+        RELAY_OWNER_ROOT: root,
+        RELAY_OWNER_RUN_ID: runId,
+        RELAY_OWNER_STORE_URL: pathToFileURL(STORE_MODULE).href,
+        RELAY_OWNER_READY: readyPath,
+        RELAY_OWNER_RELEASE: releasePath,
+        RELAY_OWNER_DONE: ownerDonePath,
+        TZ: 'Pacific/Honolulu',
+        LC_ALL: 'C',
+        LANG: 'C',
+      },
+    });
+    await Promise.race([
+      waitForPath(readyPath),
+      owner.result.then(({ code, stderr }) => {
+        assert.fail(`owner exited before acquiring the lock (${code}): ${stderr}`);
+      }),
+    ]);
+
+    process.env.TZ = 'Asia/Tokyo';
+    process.env.LC_ALL = 'en_US.UTF-8';
+    process.env.LANG = 'en_US.UTF-8';
+    let entrantRanBeforeOwnerRelease = false;
+    const entrant = store.transact(runId, {}, async (state) => {
+      entrantRanBeforeOwnerRelease = await stat(ownerDonePath).then(() => false, () => true);
+      state.writers = [...(state.writers || []), 'entrant'];
+      return {
+        state,
+        events: [{ type: 'cross_environment_entrant_committed' }],
+      };
+    });
+    const ownerReleaseDeadline = Date.now() + 1_500;
+    while (!entrantRanBeforeOwnerRelease && Date.now() < ownerReleaseDeadline) {
+      await sleep(10);
+    }
+    await writeFile(releasePath, 'release\n', { mode: 0o600 });
+
+    const [entrantResult, ownerResult] = await Promise.all([entrant, owner.result]);
+    assert.equal(
+      entrantRanBeforeOwnerRelease,
+      false,
+      'a competing process reclaimed a live lock after the timestamp changed with TZ and locale',
+    );
+    assert.equal(ownerResult.code, 0, ownerResult.stderr);
+    assert.equal(JSON.parse(ownerResult.stdout).ok, true, ownerResult.stdout);
+    assert.deepEqual(entrantResult.writers, ['owner', 'entrant']);
+  } finally {
+    for (const [name, value] of Object.entries(savedEnvironment)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    if (releasePath) await writeFile(releasePath, 'release\n', { mode: 0o600 }).catch(() => {});
+    if (owner?.child.exitCode == null) owner.child.kill('SIGKILL');
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('live_legacy_owner_identity_is_preserved_fail_closed', {
+  skip: !supportsProcessStartIdentity,
+}, async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-live-legacy-owner';
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+
+    const ownerEntered = deferred();
+    const releaseOwner = deferred();
+    const ownerTransaction = store.transact(runId, {}, async (state) => {
+      ownerEntered.resolve();
+      await releaseOwner.promise;
+      state.value = 1;
+      return { state };
+    });
+    await ownerEntered.promise;
+
+    const lockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+    const legacyOwner = JSON.parse(await readFile(lockPath, 'utf8'));
+    delete legacyOwner.startTokenVersion;
+    legacyOwner.startToken = 'legacy-path-ps-timestamp';
+    const legacyRecord = `${JSON.stringify(legacyOwner)}\n`;
+    await writeFile(lockPath, legacyRecord, { mode: 0o600 });
+
+    const contender = new CollabStore({ controlRoot: root });
+    await assert.rejects(
+      contender.transact(runId, {}, (state) => {
+        state.value = 2;
+        return { state };
+      }),
+      { code: 'run_recovery_incomplete' },
+    );
+    assert.equal(await readFile(lockPath, 'utf8'), legacyRecord);
+
+    releaseOwner.resolve();
+    await assert.rejects(ownerTransaction, { code: 'run_lock_lost' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('local_process_start_identity_is_cached_across_locks', async () => {
+  const root = await makeRoot();
+  try {
+    const preloadPath = path.join(root, 'identity-read-counter.cjs');
+    await writeFile(preloadPath, `
+      const childProcess = require('node:child_process');
+      const fsPromises = require('node:fs/promises');
+      const { syncBuiltinESMExports } = require('node:module');
+      const originalSpawn = childProcess.spawn;
+      const originalReadFile = fsPromises.readFile;
+      globalThis.__relayIdentityReadCount = 0;
+      childProcess.spawn = function countedSpawn(command, ...args) {
+        if (command === '/bin/ps') globalThis.__relayIdentityReadCount += 1;
+        return originalSpawn.call(this, command, ...args);
+      };
+      fsPromises.readFile = function countedReadFile(target, ...args) {
+        if (/^\\/proc\\/\\d+\\/stat$/.test(String(target))) {
+          globalThis.__relayIdentityReadCount += 1;
+        }
+        return originalReadFile.call(this, target, ...args);
+      };
+      syncBuiltinESMExports();
+    `, 'utf8');
+    const child = await runChild(process.execPath, [
+      '--require',
+      preloadPath,
+      '--input-type=module',
+      '-e',
+      `
+        const { CollabStore } = await import(process.env.RELAY_IDENTITY_STORE_URL);
+        const store = new CollabStore({ controlRoot: process.env.RELAY_IDENTITY_ROOT });
+        const runId = 'run-cached-local-process-identity';
+        try {
+          await store.initializeRun(runId, {
+            run: { runId, controlRoot: process.env.RELAY_IDENTITY_ROOT, planRevision: 0 },
+            value: 0,
+          });
+          for (let value = 1; value <= 3; value += 1) {
+            await store.transact(runId, {}, (state) => {
+              state.value = value;
+              return { state };
+            });
+          }
+          process.stdout.write(JSON.stringify({
+            ok: true,
+            identityReads: globalThis.__relayIdentityReadCount,
+          }));
+        } catch (error) {
+          process.stdout.write(JSON.stringify({
+            ok: false,
+            code: error?.code || null,
+            identityReads: globalThis.__relayIdentityReadCount,
+          }));
+        }
+      `,
+    ], {
+      env: {
+        RELAY_IDENTITY_ROOT: root,
+        RELAY_IDENTITY_STORE_URL: pathToFileURL(STORE_MODULE).href,
+      },
+    });
+    assert.equal(child.code, 0, child.stderr);
+    assert.deepEqual(
+      JSON.parse(child.stdout),
+      supportsProcessStartIdentity
+        ? { ok: true, identityReads: 1 }
+        : { ok: false, code: 'run_lock_identity_unavailable', identityReads: 0 },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('reused_stale_owner_pid_is_reclaimed_by_process_start_identity', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-reused-owner-pid';
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+    const lockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+    await writeFile(lockPath, `${JSON.stringify({
+      version: 2,
+      pid: process.pid,
+      startToken: 'different-process-generation',
+      startTokenVersion: 1,
+      acquiredAt: '2020-01-01T00:00:00.000Z',
+      runId,
+      token: 'stale-reused-pid-owner',
+      generation: 'stale-reused-pid-generation',
+    })}\n`, { mode: 0o600 });
+    const staleAt = new Date('2020-01-01T00:00:00.000Z');
+    await utimes(lockPath, staleAt, staleAt);
+
+    const updated = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return {
+        state,
+        events: [{ type: 'reused_pid_owner_reclaimed' }],
+      };
+    });
+
+    assert.equal(updated.value, 1);
+    await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('owner_without_process_start_identity_is_preserved_fail_closed', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-unverifiable-stale-owner';
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+
+    const exited = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const stalePid = exited.pid;
+    await new Promise((resolve, reject) => {
+      exited.once('error', reject);
+      exited.once('close', resolve);
+    });
+
+    const lockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+    const original = `${JSON.stringify({
+      pid: stalePid,
+      acquiredAt: '2026-12-10T00:00:00.000Z',
+      runId,
+      token: 'unverifiable-stale-owner',
+    })}\n`;
+    await writeFile(lockPath, original, { mode: 0o600 });
+    const staleAt = new Date('2020-01-01T00:00:00.000Z');
+    await utimes(lockPath, staleAt, staleAt);
+
+    await assert.rejects(
+      store.transact(runId, {}, (state) => {
+        state.value = 1;
+        return { state };
+      }),
+      { code: 'run_recovery_incomplete' },
+    );
+    assert.equal(await readFile(lockPath, 'utf8'), original);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('late_owner_cannot_append_after_lock_generation_changes', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-late-owner-write';
+    const initialized = await store.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+    const lockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+    const entered = deferred();
+    const releaseUpdater = deferred();
+    const pending = store.transact(runId, {}, async (state) => {
+      entered.resolve();
+      await releaseUpdater.promise;
+      state.value = 1;
+      return {
+        state,
+        events: [{ type: 'late_owner_write' }],
+      };
+    });
+
+    await entered.promise;
+    const replacement = `${JSON.stringify({
+      version: 2,
+      pid: process.pid,
+      startToken: await processStartToken(),
+      startTokenVersion: 1,
+      acquiredAt: new Date().toISOString(),
+      runId,
+      token: 'replacement-lock-token',
+      generation: 'replacement-lock-generation',
+    })}\n`;
+    await writeFile(lockPath, replacement, { mode: 0o600 });
+    releaseUpdater.resolve();
+
+    await assert.rejects(pending, { code: 'run_lock_lost' });
+    assert.equal((await store.readBoundary(runId)).seq, initialized.boundary.seq);
+    assert.equal(await readFile(lockPath, 'utf8'), replacement);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('release_failure_preserves_committed_result_and_owner_record', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    let fault = null;
+    const store = new CollabStore({
+      controlRoot: root,
+      faults: {
+        nextFault: () => {
+          const current = fault;
+          fault = null;
+          return current;
+        },
+      },
+    });
+    const runId = 'run-release-failure';
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+    fault = 'beforeLockRelease';
+
+    const updated = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return {
+        state,
+        events: [{ type: 'release_failed_after_commit' }],
+      };
+    });
+
+    assert.equal(updated.value, 1);
+    assert.equal((await store.readBoundary(runId)).seq, 3);
+    const lockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+    const owner = JSON.parse(await readFile(lockPath, 'utf8'));
+    assert.equal(owner.runId, runId);
+    assert.equal(owner.pid, process.pid);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('two_processes_cannot_both_acquire_stale_lock', { timeout: 30_000 }, async () => {
+  const root = await makeRoot();
+  let reclaimer = null;
+  let raceA = null;
+  let raceB = null;
   try {
     const { CollabStore, CollabStoreError } = await load(STORE_MODULE);
     const store = new CollabStore({ controlRoot: root });
@@ -1094,19 +1605,59 @@ test('two_processes_cannot_both_acquire_stale_lock', async () => {
     const raceDir = path.join(root, '.relay', 'stale-lock-race-fixture');
     await mkdir(raceDir, { recursive: true });
     const lockPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.lock`);
+    const reclaimPath = path.join(root, '.relay', 'collab', '.locks', `${runId}.reclaim`);
     const paths = {
       start: path.join(raceDir, 'start'),
+      releaseFirst: path.join(raceDir, 'release-first'),
     };
 
     await writeFile(
       lockPath,
       `${JSON.stringify({
         pid: stalePid,
+        startToken: 'exited-owner-generation',
         acquiredAt: '2026-12-10T00:00:00.000Z',
         runId,
       })}\n`,
       { mode: 0o600 },
     );
+
+    const reclaimerReady = path.join(raceDir, 'reclaimer-ready');
+    reclaimer = spawn(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `
+        const { writeFile } = await import('node:fs/promises');
+        await writeFile(process.env.RELAY_RACE_READY, \`\${process.pid}\\n\`, { mode: 0o600 });
+        setInterval(() => {}, 1_000);
+        await new Promise(() => {});
+      `,
+    ], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        RELAY_RACE_READY: reclaimerReady,
+      },
+      stdio: 'ignore',
+    });
+    await waitForPath(reclaimerReady);
+    await writeFile(reclaimPath, `${JSON.stringify({
+      version: 2,
+      pid: reclaimer.pid,
+      startToken: 'reused-reclaimer-generation',
+      startTokenVersion: 1,
+      acquiredAt: '2026-12-10T00:00:01.000Z',
+      runId,
+      token: 'interrupted-reclaimer-token',
+      generation: 'interrupted-reclaimer-generation',
+    })}\n`, { mode: 0o600 });
+    const reclaimerClosed = new Promise((resolve, reject) => {
+      reclaimer.once('error', reject);
+      reclaimer.once('close', resolve);
+    });
+    reclaimer.kill('SIGKILL');
+    await reclaimerClosed;
+    reclaimer = null;
 
     const childSource = `
       const { access, readFile, writeFile } = await import('node:fs/promises');
@@ -1117,7 +1668,12 @@ test('two_processes_cannot_both_acquire_stale_lock', async () => {
       try {
         await writeFile(process.env.RELAY_RACE_READY, \`\${process.pid}\\n\`, { mode: 0o600 });
         while (!(await exists(process.env.RELAY_RACE_START))) await sleep(5);
-        const store = new CollabStore({ controlRoot: process.env.RELAY_RACE_ROOT });
+        const store = new CollabStore({
+          controlRoot: process.env.RELAY_RACE_ROOT,
+          faults: {
+            nextFault: () => 'beforeLockRelease',
+          },
+        });
         await store.transact(process.env.RELAY_RACE_RUN_ID, {}, async (state) => {
           const owner = JSON.parse(await readFile(process.env.RELAY_RACE_LOCK, 'utf8'));
           await writeFile(process.env.RELAY_RACE_WITNESS, JSON.stringify({
@@ -1125,7 +1681,7 @@ test('two_processes_cannot_both_acquire_stale_lock', async () => {
             pid: process.pid,
             owner,
           }), { mode: 0o600 });
-          await sleep(200);
+          while (!(await exists(process.env.RELAY_RACE_RELEASE_FIRST))) await sleep(5);
           state.raceWriters = [...(state.raceWriters || []), role];
           return {
             state,
@@ -1149,6 +1705,7 @@ test('two_processes_cannot_both_acquire_stale_lock', async () => {
       RELAY_RACE_ROLE: role,
       RELAY_RACE_READY: path.join(raceDir, `${role.toLowerCase()}-ready`),
       RELAY_RACE_START: paths.start,
+      RELAY_RACE_RELEASE_FIRST: paths.releaseFirst,
       RELAY_RACE_LOCK: lockPath,
       RELAY_RACE_WITNESS: path.join(raceDir, `${role.toLowerCase()}-witness.json`),
     });
@@ -1158,10 +1715,10 @@ test('two_processes_cannot_both_acquire_stale_lock', async () => {
       childSource,
     ];
 
-    const processA = runChild(process.execPath, childArgs, {
+    raceA = runManagedChild(process.execPath, childArgs, {
       env: childEnv('A'),
     });
-    const processB = runChild(process.execPath, childArgs, {
+    raceB = runManagedChild(process.execPath, childArgs, {
       env: childEnv('B'),
     });
     await Promise.all([
@@ -1170,22 +1727,42 @@ test('two_processes_cannot_both_acquire_stale_lock', async () => {
     ]);
     await writeFile(paths.start, 'go\n', { mode: 0o600 });
 
-    const [resultA, resultB] = await Promise.all([processA, processB]);
+    const firstWitnessPath = await waitForFirstPath([
+      path.join(raceDir, 'a-witness.json'),
+      path.join(raceDir, 'b-witness.json'),
+    ]);
+    const firstRole = path.basename(firstWitnessPath).startsWith('a-') ? 'A' : 'B';
+    const firstWitness = JSON.parse(await readFile(firstWitnessPath, 'utf8'));
+    assert.equal(firstWitness.role, firstRole);
+    assert.equal(firstWitness.owner.pid, firstWitness.pid);
+
+    await writeFile(lockPath, `${JSON.stringify({
+      version: 2,
+      pid: process.pid,
+      startToken: 'replacement-owner-generation',
+      startTokenVersion: 1,
+      acquiredAt: new Date().toISOString(),
+      runId,
+      token: 'replacement-owner-token',
+      generation: 'replacement-owner-generation',
+    })}\n`, { mode: 0o600 });
+    await writeFile(paths.releaseFirst, 'release\n', { mode: 0o600 });
+
+    const [resultA, resultB] = await Promise.all([raceA.result, raceB.result]);
     const outcomeA = JSON.parse(resultA.stdout);
     const outcomeB = JSON.parse(resultB.stdout);
-    assert.deepEqual(outcomeA, { ok: true, role: 'A' });
-    assert.deepEqual(outcomeB, { ok: true, role: 'B' });
-
-    const witnesses = await Promise.all(
-      ['a', 'b'].map(async (role) => JSON.parse(
-        await readFile(path.join(raceDir, `${role}-witness.json`), 'utf8'),
-      )),
-    );
-    for (const witness of witnesses) {
-      assert.equal(witness.owner.pid, witness.pid);
-      assert.match(witness.owner.token, /^[a-f0-9-]{36}$/);
-    }
-    assert.notEqual(witnesses[0].owner.token, witnesses[1].owner.token);
+    const outcomes = { A: outcomeA, B: outcomeB };
+    const secondRole = firstRole === 'A' ? 'B' : 'A';
+    assert.equal(outcomes[firstRole].code, 'run_lock_lost');
+    assert.equal(outcomes[secondRole].ok, true);
+    const secondWitness = JSON.parse(await readFile(
+      path.join(raceDir, `${secondRole.toLowerCase()}-witness.json`),
+      'utf8',
+    ));
+    assert.equal(secondWitness.role, secondRole);
+    assert.equal(secondWitness.owner.pid, secondWitness.pid);
+    assert.match(secondWitness.owner.token, /^[a-f0-9-]{36}$/);
+    assert.notEqual(secondWitness.owner.token, firstWitness.owner.token);
 
     let recoveryError = null;
     let recovered = null;
@@ -1201,18 +1778,24 @@ test('two_processes_cannot_both_acquire_stale_lock', async () => {
       `ledger recovery failed after the stale-lock race: ${recoveryError?.message || ''}`,
     );
     assert.deepEqual(
-      [...recovered.state.raceWriters].sort(),
-      ['A', 'B'],
-      'the two writers were not serialized through the durable ledger',
+      recovered.state.raceWriters,
+      [secondRole],
+      'the late owner wrote after its lock generation was replaced',
     );
     const boundary = await store.readBoundary(runId);
     const ledger = path.join(await store.runDir(runId), 'ledger.log');
-    assert.equal(boundary.seq, 5);
+    const records = (await readFile(ledger, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.deepEqual(records.map((record) => record.seq), [1, 2, 3]);
+    assert.equal(boundary.seq, 3);
     assert.equal(boundary.offset, (await stat(ledger)).size);
     assert.match(boundary.headDigest, /^sha256:[a-f0-9]{64}$/);
     await assert.rejects(stat(lockPath), (error) => error?.code === 'ENOENT');
   } finally {
+    if (reclaimer && reclaimer.exitCode == null) reclaimer.kill('SIGKILL');
+    if (raceA?.child.exitCode == null) raceA.child.kill('SIGKILL');
+    if (raceB?.child.exitCode == null) raceB.child.kill('SIGKILL');
     await writeFile(path.join(root, '.relay', 'stale-lock-race-fixture', 'start'), '').catch(() => {});
+    await writeFile(path.join(root, '.relay', 'stale-lock-race-fixture', 'release-first'), 'release\n').catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
 });
