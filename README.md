@@ -106,7 +106,7 @@ node scripts/smoke-plugin.mjs           # 51 断言：合规 + 真实 initialize
 
 旧版本引擎一次只能记一个完成任务，多任务交付会缺逐任务完成条目。补这种缺口时不手写普通完成条目（那与引擎产物不可区分），而是写成独立证据类型：
 
-- 归档 `docs/archive/LOG-*.md` 中标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`；
+- 归档 `docs/archive/LOG-*.md` 中标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>`；
 - `DECISIONS.md` 追加一条标题以 `(T###)` 结尾、状态「现行」的批准条目，含 `- 历史校正批准: T001,T002 | 依据: <sha>;<证据> | 决定: …`。
 
 R9 与 doctor D8 只认这类校正：形状非法或未批准 → ERROR；校正被删除 → ERROR（不再回落成不阻断的 WARN）。校正标题不匹配完成语义，因此不进入 R10/R7 的对账窗口，也不写事实行/worktree 行。

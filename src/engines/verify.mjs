@@ -403,7 +403,7 @@ const correctionProblem = (block, id, approvals) => {
   const lines = block.lines.filter((l) => /^- 校正批准:/.test(String(l)));
   if (lines.length !== 1) return `校正批准行数量异常(${lines.length},应为 1)`;
   const m = lines[0].match(CORRECTION_APPROVAL_RE);
-  if (!m) return '校正批准行格式非法(应为 decision=T### | evidence=<40位hex> | source=<文本>)';
+  if (!m) return '校正批准行格式非法(应为 decision=T### | evidence=<40 或 64 位 hex> | source=<文本>)';
   const [, decisionId, evidence] = m;
   const approval = approvals.get(id);
   if (!approval) return `DECISIONS 中没有现行的 ${id} 历史校正批准`;
@@ -487,7 +487,7 @@ const checkR9 = async (root, snap, pendingTasks = []) => {
   if (evidence.invalidCorrections.length) {
     const detail = evidence.invalidCorrections.map((c) => `${c.id}(${c.file}):${c.reason}`).join('; ');
     return bad('R9', 'ERROR', `归档中的历史校正条目无效:${detail}`,
-      '修正校正条目:标题 task=T### 历史校正、model 带 (历史校正) 后缀、正文恰有一条「- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>」,且 DECISIONS 有状态「现行」并以 (T###) 结尾的批准条目');
+      '修正校正条目:标题 task=T### 历史校正、model 带 (历史校正) 后缀、正文恰有一条「- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>」,且 DECISIONS 有状态「现行」并以 (T###) 结尾的批准条目');
   }
   if (missing.length || evidence.archiveUnreadable) {
     return bad('R9', 'ERROR', `已完成任务缺少 LOG/归档完成证据:${missing.join(', ') || '(归档不可完整读取)'}`,

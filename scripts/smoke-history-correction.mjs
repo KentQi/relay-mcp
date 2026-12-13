@@ -14,6 +14,7 @@ import { DONE_TASK_RE, CORRECTION_TASK_RE } from '../src/engines/verify.mjs';
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SHA = 'a'.repeat(40);
 const OTHER_SHA = 'b'.repeat(40);
+const SHA256 = 'c'.repeat(64);
 const tmpDirs = [];
 let pass = 0;
 let fail = 0;
@@ -83,6 +84,15 @@ try {
     const r10 = row(verify(dir), 'R10');
     ok(!/历史校正/.test(r10), 'R10 不以校正条目为对账目标', r10);
   }
+  {
+    const dir = fresh('hc-valid-sha256');
+    markDone(dir, 'T002');
+    appendDecisions(dir, approval('T002', 'T900', SHA256));
+    addArchive(dir, 'LOG-2026-01.md', correction('T002', { evidence: SHA256 }));
+    pointer(dir, 'docs/archive/LOG-2026-01.md');
+    const r9 = row(verify(dir), 'R9');
+    ok(/\| R9 \| PASS/.test(r9) && /历史校正/.test(r9), 'SHA-256 64 位 evidence → R9 PASS', r9);
+  }
 
   console.log('\n== 2. 缺校正批准行 → R9 ERROR(不是放行)==');
   {
@@ -94,6 +104,20 @@ try {
     ok(/\| R9 \| ERROR/.test(r9) && /历史校正条目无效/.test(r9) && /校正批准行数量异常/.test(r9), '缺校正批准行 → R9 ERROR(点名校正条目无效)', r9);
     const d8 = row(doctor(dir), 'D8');
     ok(/D8 .*\|\s*WARN/.test(d8) && /历史校正条目无效/.test(d8), '缺校正批准行 → D8 WARN 并点名', d8);
+  }
+  {
+    const dir = fresh('hc-invalid-evidence-hint');
+    markDone(dir, 'T002');
+    addArchive(dir, 'LOG-2026-01.md', correction('T002', {
+      body: '- 校正批准: decision=T900 | evidence=not-a-hash | source=夹具',
+    }));
+    pointer(dir, 'docs/archive/LOG-2026-01.md');
+    const r9 = row(verify(dir), 'R9');
+    ok(
+      /\| R9 \| ERROR/.test(r9) && /40/.test(r9) && /64/.test(r9),
+      '校正批准格式提示同时接受 SHA-1 40 位与 SHA-256 64 位',
+      r9,
+    );
   }
 
   console.log('\n== 3. 指向不存在/已废弃的决定 → R9 ERROR ==');
@@ -190,6 +214,26 @@ try {
     ok(/历史校正批准: T055,T056,T057/.test(decisionsText) && /\(T075\)/.test(decisionsText), 'DECISIONS 含 T075 批准锚点');
     const cat = spawnSync('git', ['cat-file', '-e', '0e7a544f1ae0ec1ccb6de47e1b8089a9c463e734'], { cwd: RELAY, encoding: 'utf8' });
     ok(cat.status === 0, '证据提交 0e7a544 在仓库对象库中真实存在', out(cat));
+  }
+
+  console.log('\n== 11. 用户可见 SHA 指引同时覆盖 SHA-1 40 位与 SHA-256 64 位 ==');
+  for (const relativePath of [
+    'README.md',
+    'CHANGELOG.md',
+    'DECISIONS.md',
+    'docs-design/CONTRACT.md',
+    'templates/DECISIONS.md',
+    'skills/relay-protocol/SKILL.md',
+  ]) {
+    const text = read(path.join(RELAY, relativePath));
+    const stale = text
+      .split('\n')
+      .filter((line) => /<40位hex>|<40-hex>/.test(line));
+    ok(stale.length === 0, `${relativePath} 不再只写 40 位 SHA`, stale.join('\n'));
+    ok(
+      /40[\s\S]{0,40}64|64[\s\S]{0,40}40/.test(text),
+      `${relativePath} 明示 40/64 两种对象格式`,
+    );
   }
 } catch (e) {
   fail += 1;

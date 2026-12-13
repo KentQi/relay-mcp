@@ -61,6 +61,8 @@ const DEFAULT_WAIT_MS = 5_000;
 const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 const COORDINATOR_CONTROL_RUN = 'coordinator-control';
 const DEFAULT_ENDPOINT_TTL_MS = 24 * 60 * 60 * 1000;
+const BROKER_CONNECTION_TTL_MS = 10 * 60_000;
+const MAX_BROKER_CONNECTIONS = 64;
 // Start approval is one-shot; node permission approvals use the longer run-scoped bound.
 const COLLAB_RUN_GRANT_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -1394,6 +1396,19 @@ const dispatchRequest = async ({
     if (!broker) {
       return { ok: false, code: 'unauthorized', message: 'broker credential is invalid' };
     }
+    const now = Date.now();
+    for (const [token, connection] of connections) {
+      if (connection.expiresAt <= now) connections.delete(token);
+    }
+    if (connections.size >= MAX_BROKER_CONNECTIONS) {
+      return {
+        ok: false,
+        code: 'broker_connection_capacity',
+        message: `coordinator broker connection capacity ${MAX_BROKER_CONNECTIONS} is exhausted`,
+        capacity: MAX_BROKER_CONNECTIONS,
+        retryable: true,
+      };
+    }
     const connectionToken = randomBytes(32).toString('hex');
     connections.set(connectionToken, {
       token: connectionToken,
@@ -1402,8 +1417,8 @@ const dispatchRequest = async ({
       capabilities: clone(broker.capabilities),
       managedInitiator: clone(broker.managedInitiator || null),
       pid: request.auth.pid,
-      createdAt: Date.now(),
-      expiresAt: Date.now() + 10 * 60_000,
+      createdAt: now,
+      expiresAt: now + BROKER_CONNECTION_TTL_MS,
     });
     return {
       ok: true,
@@ -1413,6 +1428,32 @@ const dispatchRequest = async ({
         kind: broker.identity.kind,
         id: broker.identity.id,
       },
+    };
+  }
+  if (request.kind === 'broker_disconnect') {
+    const connectionToken = String(request.connectionToken || '');
+    const connection = connections.get(connectionToken);
+    if (!connection) {
+      return {
+        ok: true,
+        kind: 'broker_disconnect',
+        disconnected: false,
+        stale: true,
+      };
+    }
+    if (connection.pid !== request.auth.pid) {
+      return {
+        ok: false,
+        code: COLLAB_ERROR_CODES.UNAUTHORIZED,
+        message: 'broker connection is bound to another process',
+      };
+    }
+    connections.delete(connectionToken);
+    return {
+      ok: true,
+      kind: 'broker_disconnect',
+      disconnected: true,
+      stale: connection.expiresAt <= Date.now(),
     };
   }
   if (request.kind === 'shutdown') {
@@ -1461,22 +1502,21 @@ const dispatchRequest = async ({
   }
   if (request.kind === 'invoke') {
     const connection = connections.get(String(request.connectionToken || ''));
-    if (
-      !connection
-      || connection.pid !== request.auth.pid
-      || connection.expiresAt <= Date.now()
-    ) {
-      if (connection) connections.delete(connection.token);
-      return {
-        ok: false,
-        code: COLLAB_ERROR_CODES.UNAUTHORIZED,
-        receipt: receiptRejected(
-          request.request?.action || null,
-          COLLAB_ERROR_CODES.UNAUTHORIZED,
-          'verified broker connection is required',
-          request.request?.requestId || null,
-        ),
-      };
+    const rejectConnection = () => ({
+      ok: false,
+      code: COLLAB_ERROR_CODES.UNAUTHORIZED,
+      receipt: receiptRejected(
+        request.request?.action || null,
+        COLLAB_ERROR_CODES.UNAUTHORIZED,
+        'verified broker connection is required',
+        request.request?.requestId || null,
+      ),
+    });
+    if (!connection) return rejectConnection();
+    if (connection.pid !== request.auth.pid) return rejectConnection();
+    if (connection.expiresAt <= Date.now()) {
+      connections.delete(connection.token);
+      return rejectConnection();
     }
     try {
       const receipt = await invokeReceipt({
@@ -1977,34 +2017,101 @@ export const startCoordinator = async ({
     finalizer: collabFinalizer,
     brokerTokens,
     processTreeRecovery,
-    createBrokerClient: (brokerId) => {
+    createBrokerClient: (brokerId, {
+      persistent = false,
+      timeoutMs = DEFAULT_WAIT_MS,
+      disconnectTimeoutMs = DEFAULT_WAIT_MS,
+    } = {}) => {
       const brokerToken = brokerTokens[brokerId];
       if (!brokerToken) throw new Error(`unknown broker id: ${brokerId}`);
+      let heldConnectionToken = null;
+      const connect = () => unixRequest({
+        socketPath: endpoint.socketPath,
+        token: endpoint.token,
+        body: {
+          kind: 'broker_connect',
+          brokerToken,
+        },
+        timeoutMs,
+      });
+      const disconnect = (connectionToken) => unixRequest({
+        socketPath: endpoint.socketPath,
+        token: endpoint.token,
+        body: {
+          kind: 'broker_disconnect',
+          connectionToken,
+        },
+        timeoutMs: disconnectTimeoutMs,
+      });
+      const invoke = (connectionToken, request) => unixRequest({
+        socketPath: endpoint.socketPath,
+        token: endpoint.token,
+        body: {
+          kind: 'invoke',
+          connectionToken,
+          request,
+        },
+        timeoutMs,
+      });
       return {
         async invoke(request) {
-          const brokerConnection = await unixRequest({
-            socketPath: endpoint.socketPath,
-            token: endpoint.token,
-            body: {
-              kind: 'broker_connect',
-              brokerToken,
-            },
-            timeoutMs: DEFAULT_WAIT_MS,
-          });
-          if (!brokerConnection.ok) return brokerConnection;
-          return unixRequest({
-            socketPath: endpoint.socketPath,
-            token: endpoint.token,
-            body: {
-              kind: 'invoke',
-              connectionToken: brokerConnection.connectionToken,
-              request,
-            },
-            timeoutMs: DEFAULT_WAIT_MS,
-          });
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            let connectionToken = persistent ? heldConnectionToken : null;
+            if (!connectionToken) {
+              const brokerConnection = await connect();
+              if (!brokerConnection.ok) return brokerConnection;
+              connectionToken = brokerConnection.connectionToken;
+              if (persistent) heldConnectionToken = connectionToken;
+            }
+            try {
+              const response = await invoke(connectionToken, request);
+              if (
+                persistent
+                && attempt === 0
+                && response?.ok === false
+                && response.code === COLLAB_ERROR_CODES.UNAUTHORIZED
+              ) {
+                if (heldConnectionToken === connectionToken) heldConnectionToken = null;
+                continue;
+              }
+              if (!persistent) await disconnect(connectionToken);
+              return response;
+            } catch (error) {
+              if (persistent && heldConnectionToken === connectionToken) {
+                heldConnectionToken = null;
+              }
+              await disconnect(connectionToken).catch(() => null);
+              throw error;
+            }
+          }
+          return {
+            ok: false,
+            code: COLLAB_ERROR_CODES.UNAUTHORIZED,
+            message: 'verified broker connection could not be renewed',
+          };
+        },
+        async close() {
+          if (!persistent || !heldConnectionToken) {
+            return {
+              ok: true,
+              kind: 'broker_disconnect',
+              disconnected: false,
+              stale: true,
+            };
+          }
+          const connectionToken = heldConnectionToken;
+          const response = await disconnect(connectionToken);
+          if (response?.ok) heldConnectionToken = null;
+          return response;
         },
       };
     },
+    ...(testMode ? {
+      connectionCount: () => connections.size,
+      expireBrokerConnections: () => {
+        for (const connection of connections.values()) connection.expiresAt = 0;
+      },
+    } : {}),
     close,
     closed,
     server,
@@ -2140,14 +2247,32 @@ export const invokeCoordinator = async (controlRoot, {
       message: brokerConnection.message || 'protected broker connection failed',
     };
   }
-  return callCoordinator(controlRoot, {
-    kind: 'invoke',
-    connectionToken: brokerConnection.connectionToken,
-    request,
-  }, {
-    timeoutMs,
-    runtimeBaseDir,
-  });
+  let invokeError = null;
+  try {
+    return await callCoordinator(controlRoot, {
+      kind: 'invoke',
+      connectionToken: brokerConnection.connectionToken,
+      request,
+    }, {
+      timeoutMs,
+      runtimeBaseDir,
+    });
+  } catch (error) {
+    invokeError = error;
+    throw error;
+  } finally {
+    try {
+      await callCoordinator(controlRoot, {
+        kind: 'broker_disconnect',
+        connectionToken: brokerConnection.connectionToken,
+      }, {
+        timeoutMs,
+        runtimeBaseDir,
+      });
+    } catch (error) {
+      if (!invokeError) throw error;
+    }
+  }
 };
 
 export const stopCoordinatorDaemon = async (controlRoot, {

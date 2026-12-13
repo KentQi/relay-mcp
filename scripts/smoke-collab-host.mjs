@@ -1195,6 +1195,62 @@ test('same host runtime entry serves configured synthetic adapters through CLI a
   }
 });
 
+test('hosted CLI and MCP release broker connections after preflight and invoke', async () => {
+  const root = await makeRoot('relay-collab-host-connection-lifecycle-');
+  const fixture = await makeHostFixture({
+    root,
+    participantAdapterId: 'synthetic',
+    participantAdapter: null,
+  });
+  const adapter = createSyntheticAdapter({ adapterId: 'synthetic' });
+  let handle = null;
+  try {
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { startCoordinator } = await import(COORDINATOR_MODULE);
+    const options = await loadConfiguredCoordinatorOptions({
+      configPath: fixture.configPath,
+      controlRoot: root,
+      adapters: { 'worker-a': adapter },
+    });
+    handle = await startCoordinator({
+      ...options,
+      testMode: true,
+      writerInventory: async () => [],
+    });
+    assert.equal(handle.connectionCount(), 0);
+
+    const cli = await runHostedCli({
+      root,
+      action: 'status',
+      runId: 'missing-host-connection-cli',
+    }, {
+      configPath: fixture.configPath,
+      broker: 'codex-initiator',
+    });
+    assert.equal(cli.code, 1, cli.stderr || cli.stdout);
+    assert.equal(cli.receipt?.code, 'run_not_initialized');
+    assert.equal(handle.connectionCount(), 0, 'hosted CLI preflight and invoke must release connections');
+
+    const mcp = await runHostedMcp({
+      root,
+      action: 'status',
+      runId: 'missing-host-connection-mcp',
+    }, {
+      configPath: fixture.configPath,
+      broker: 'codex-initiator',
+    });
+    assert.equal(mcp.code, 0, mcp.stderr);
+    const receipt = JSON.parse(mcp.response.result.content[0].text);
+    assert.equal(receipt.code, 'run_not_initialized');
+    assert.equal(handle.connectionCount(), 0, 'hosted MCP preflight and invoke must release connections');
+  } finally {
+    if (handle) await handle.close('test-cleanup').catch(() => {});
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
 test('host launch isolates credentials and keeps a fail-closed daemon boundary', async () => {
   const root = await makeRoot('relay-collab-host-env-');
   const fixture = await makeHostFixture({ root });
