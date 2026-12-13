@@ -1019,7 +1019,7 @@ test('workspace_manager_must_supply_the_expected_result_write_scope', async () =
   }
 });
 
-test('persisted_official_receipt_without_live_handle_resumes_after_observation_validation', async () => {
+test('runtime_resume_passes_verified_live_fence_to_persisted_adapter_session', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-fence-')));
   try {
     const {
@@ -1043,12 +1043,14 @@ test('persisted_official_receipt_without_live_handle_resumes_after_observation_v
     };
     let resumeCalls = 0;
     let receivedFence = null;
+    let receivedLiveFence = null;
     const resumed = await runtime.resumeSession({
       adapterId: 'codex',
       fenceCustody: 'context',
       async resumeSession(session, expected) {
         resumeCalls += 1;
         receivedFence = session.executionFence;
+        receivedLiveFence = expected.executionFence;
         assert.equal(expected.writeScope[0], 'src/**');
         return {
           ok: true,
@@ -1061,6 +1063,7 @@ test('persisted_official_receipt_without_live_handle_resumes_after_observation_v
 
     assert.equal(resumed.ok, true, JSON.stringify(resumed));
     assert.equal(resumeCalls, 1);
+    assert.equal(receivedLiveFence, prepared.executionFence);
     assert.deepEqual(receivedFence, runtime.executionFenceRecord(prepared.executionFence));
     assert.equal(typeof receivedFence.wrapInvocation, 'undefined');
     assert.equal(Object.hasOwn(receivedFence, 'profile'), false);

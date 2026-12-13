@@ -856,6 +856,7 @@ export class CollabRuntime {
         writeScope: context.writeScope,
         userId: context.userId,
         grantVersion: context.grantVersion,
+        executionFence: context.executionFence,
       });
       if (!receiptLike(receipt)) {
         const bound = await this.#validateSession(receipt, {
