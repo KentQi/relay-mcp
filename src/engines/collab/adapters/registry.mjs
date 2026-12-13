@@ -692,52 +692,195 @@ const CAPABILITY_FAILURE_CODES = new Map([
   ['cloud_credential_error', 'authentication'],
   ['account_on_hold', 'authentication'],
   ['verification_required', 'authentication'],
-  ['auth_failed', 'authentication'],
-  ['auth.login_required', 'authentication'],
-  ['auth.token_missing', 'authentication'],
-  ['auth.token_unauthorized', 'authentication'],
-  ['invalid_api_key', 'authentication'],
-  ['login_required', 'authentication'],
-  ['not_logged_in', 'authentication'],
-  ['auth.model_not_resolved', 'model_configuration'],
-  ['auth.provisioning_required', 'model_configuration'],
-  ['model_configuration_unavailable', 'model_configuration'],
-  ['model_not_configured', 'model_configuration'],
-  ['model_not_current', 'model_configuration'],
   ['model_not_found', 'model_configuration'],
-  ['no_default_model', 'model_configuration'],
-  ['no_provider_configured', 'model_configuration'],
-  ['provider_not_configured', 'model_configuration'],
 ]);
 
-const machineValue = (value) =>
-  typeof value === 'string' && value.trim() !== ''
-    ? value.trim().toLowerCase()
-    : null;
+const CLAUDE_RESULT_SUBTYPES = new Set([
+  'success',
+  'error_during_execution',
+  'error_max_turns',
+  'error_max_budget_usd',
+  'error_max_structured_output_retries',
+]);
+
+const CLAUDE_API_ERROR_VALUES = new Set([
+  'authentication_failed',
+  'oauth_org_not_allowed',
+  'account_on_hold',
+  'verification_required',
+  'billing_error',
+  'rate_limit',
+  'overloaded',
+  'invalid_request',
+  'model_not_found',
+  'server_error',
+  'unknown',
+  'max_output_tokens',
+  'cloud_credential_error',
+]);
+
+const CLAUDE_SERVICE_TIERS = new Set(['standard', 'priority', 'batch']);
+const MACHINE_IDENTIFIER_RE = /^[a-z][a-z0-9_]{0,63}$/;
+const isRecord = (value) =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+const isNonNegativeInteger = (value) =>
+  Number.isInteger(value) && value >= 0;
+const isNullableNonNegativeInteger = (value) =>
+  value === null || isNonNegativeInteger(value);
+const isNullableString = (value) =>
+  value === null || typeof value === 'string';
+const isMachineIdentifier = (value) =>
+  typeof value === 'string' && MACHINE_IDENTIFIER_RE.test(value);
 
 const firstAllowlistedCapabilityCode = (...values) => {
   for (const value of values) {
-    const normalized = machineValue(value);
-    const category = normalized && CAPABILITY_FAILURE_CODES.get(normalized);
-    if (category) return { category, code: normalized };
+    if (typeof value !== 'string') continue;
+    const category = CAPABILITY_FAILURE_CODES.get(value);
+    if (category) return { category, code: value };
   }
   return null;
 };
 
-const isRecord = (value) =>
-  value !== null && typeof value === 'object' && !Array.isArray(value);
+const canonicalClaudeUsage = (usage) => {
+  if (
+    !isRecord(usage)
+    || !isNonNegativeInteger(usage.input_tokens)
+    || !isNonNegativeInteger(usage.output_tokens)
+    || !isNullableNonNegativeInteger(usage.cache_creation_input_tokens)
+    || !isNullableNonNegativeInteger(usage.cache_read_input_tokens)
+    || !(
+      usage.cache_creation === null
+      || (
+        isRecord(usage.cache_creation)
+        && isNonNegativeInteger(usage.cache_creation.ephemeral_1h_input_tokens)
+        && isNonNegativeInteger(usage.cache_creation.ephemeral_5m_input_tokens)
+      )
+    )
+    || !(
+      usage.server_tool_use === null
+      || (
+        isRecord(usage.server_tool_use)
+        && isNonNegativeInteger(usage.server_tool_use.web_search_requests)
+        && isNonNegativeInteger(usage.server_tool_use.web_fetch_requests)
+      )
+    )
+    || !(
+      usage.service_tier === null
+      || CLAUDE_SERVICE_TIERS.has(usage.service_tier)
+    )
+  ) {
+    return false;
+  }
+  if (
+    usage.inference_geo !== undefined
+    && !isNullableString(usage.inference_geo)
+  ) {
+    return false;
+  }
+  if (
+    usage.speed !== undefined
+    && !(
+      usage.speed === null
+      || usage.speed === 'standard'
+      || usage.speed === 'fast'
+    )
+  ) {
+    return false;
+  }
+  if (
+    usage.output_tokens_details !== undefined
+    && !(
+      usage.output_tokens_details === null
+      || (
+        isRecord(usage.output_tokens_details)
+        && (
+          usage.output_tokens_details.thinking_tokens === undefined
+          || isNonNegativeInteger(usage.output_tokens_details.thinking_tokens)
+        )
+      )
+    )
+  ) {
+    return false;
+  }
+  return true;
+};
+
+const canonicalClaudeModelUsage = (modelUsage) => {
+  if (!isRecord(modelUsage)) return false;
+  for (const [model, usage] of Object.entries(modelUsage)) {
+    if (
+      model.trim() === ''
+      || !isRecord(usage)
+      || !isNonNegativeInteger(usage.inputTokens)
+      || !isNonNegativeInteger(usage.outputTokens)
+      || !isNonNegativeInteger(usage.cacheReadInputTokens)
+      || !isNonNegativeInteger(usage.cacheCreationInputTokens)
+      || !isNonNegativeInteger(usage.webSearchRequests)
+      || !Number.isFinite(usage.costUSD)
+      || !isNonNegativeInteger(usage.contextWindow)
+      || !isNonNegativeInteger(usage.maxOutputTokens)
+    ) {
+      return false;
+    }
+    if (
+      usage.thinkingTokens !== undefined
+      && !isNonNegativeInteger(usage.thinkingTokens)
+    ) {
+      return false;
+    }
+    if (
+      usage.cacheCreationEphemeral5mInputTokens !== undefined
+      && !isNonNegativeInteger(usage.cacheCreationEphemeral5mInputTokens)
+    ) {
+      return false;
+    }
+    if (
+      usage.cacheCreationEphemeral1hInputTokens !== undefined
+      && !isNonNegativeInteger(usage.cacheCreationEphemeral1hInputTokens)
+    ) {
+      return false;
+    }
+    if (
+      usage.canonicalModel !== undefined
+      && (
+        typeof usage.canonicalModel !== 'string'
+        || usage.canonicalModel.trim() === ''
+      )
+    ) {
+      return false;
+    }
+    if (
+      usage.provider !== undefined
+      && (
+        typeof usage.provider !== 'string'
+        || usage.provider.trim() === ''
+      )
+    ) {
+      return false;
+    }
+    if (
+      usage.costBasis !== undefined
+      && !['list', 'managed', 'unknown'].includes(usage.costBasis)
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const canonicalClaudePermissionDenial = (denial) =>
+  isRecord(denial)
+  && typeof denial.tool_name === 'string'
+  && denial.tool_name.trim() !== ''
+  && typeof denial.tool_use_id === 'string'
+  && denial.tool_use_id.trim() !== ''
+  && isRecord(denial.tool_input);
 
 const canonicalClaudeResult = (raw, expectedSessionId) => {
   if (!isRecord(raw) || raw.type !== 'result') return null;
-  const subtype = machineValue(raw.subtype);
-  const success = subtype === 'success';
-  const failure = [
-    'error_during_execution',
-    'error_max_turns',
-    'error_max_budget_usd',
-    'error_max_structured_output_retries',
-  ].includes(subtype);
-  if (!success && !failure) return null;
+  if (!CLAUDE_RESULT_SUBTYPES.has(raw.subtype)) return null;
+  const success = raw.subtype === 'success';
+  const failure = raw.subtype !== 'success';
   if (
     typeof raw.session_id !== 'string'
     || raw.session_id.trim() === ''
@@ -749,27 +892,67 @@ const canonicalClaudeResult = (raw, expectedSessionId) => {
     typeof raw.uuid !== 'string'
     || raw.uuid.trim() === ''
     || typeof raw.is_error !== 'boolean'
-    || !Number.isFinite(raw.duration_ms)
-    || !Number.isFinite(raw.duration_api_ms)
-    || !Number.isInteger(raw.num_turns)
-    || raw.num_turns < 0
+    || !isNonNegativeInteger(raw.duration_ms)
+    || !isNonNegativeInteger(raw.duration_api_ms)
+    || !isNonNegativeInteger(raw.num_turns)
     || !(raw.stop_reason === null || typeof raw.stop_reason === 'string')
     || !Number.isFinite(raw.total_cost_usd)
-    || !isRecord(raw.usage)
-    || !isRecord(raw.modelUsage)
+    || !canonicalClaudeUsage(raw.usage)
+    || !canonicalClaudeModelUsage(raw.modelUsage)
     || !Array.isArray(raw.permission_denials)
+    || !raw.permission_denials.every(canonicalClaudePermissionDenial)
   ) {
     return null;
   }
   if (success && typeof raw.result !== 'string') {
     return null;
   }
-  if (failure && (raw.is_error !== true || !Array.isArray(raw.errors))) {
+  if (
+    failure
+    && (
+      raw.is_error !== true
+      || !Array.isArray(raw.errors)
+      || !raw.errors.every((value) => typeof value === 'string')
+    )
+  ) {
+    return null;
+  }
+  if (
+    raw.api_error !== undefined
+    && !CLAUDE_API_ERROR_VALUES.has(raw.api_error)
+  ) {
+    return null;
+  }
+  if (
+    raw.api_error_code !== undefined
+    && !isMachineIdentifier(raw.api_error_code)
+  ) {
+    return null;
+  }
+  if (
+    raw.api_error_type !== undefined
+    && !isMachineIdentifier(raw.api_error_type)
+  ) {
+    return null;
+  }
+  if (
+    raw.api_error_status !== undefined
+    && !(
+      raw.api_error_status === null
+      || Number.isInteger(raw.api_error_status)
+    )
+  ) {
+    return null;
+  }
+  if (
+    raw.api_error_origin !== undefined
+    && raw.api_error_origin !== 'first_party'
+  ) {
     return null;
   }
   if (
     raw.result_index !== undefined
-    && (!Number.isInteger(raw.result_index) || raw.result_index < 0)
+    && !isNonNegativeInteger(raw.result_index)
   ) {
     return null;
   }
@@ -805,7 +988,7 @@ const canonicalClaudeResult = (raw, expectedSessionId) => {
   return {
     isError: raw.is_error === true,
     resultIndex: Number.isInteger(raw.result_index) ? raw.result_index : null,
-    subtype,
+    subtype: raw.subtype,
     raw,
   };
 };
@@ -1759,6 +1942,45 @@ export const createCliAdapter = (spec) => {
         };
       }
       const parsed = parseJsonLines(response.stdout);
+      const normalized = normalizeEvents(parsed, { turnId: input.turnId, adapterId });
+      turn.events = normalized.events;
+      turn.result = normalized.result;
+      turn.permissionRequests = normalized.permissionRequests;
+      const processFailure =
+        response.exitCode !== 0
+          ? adapterFailureFromProcess(adapterId, { audit }, response)
+          : null;
+      const processCapabilityFailure =
+        processFailure?.status === 'capability_unavailable'
+          ? processFailure
+          : null;
+      const structuredCapabilityFailure =
+        currentStructuredCapabilityFailure(adapterId, parsed, {
+          sessionId: session.officialRef || session.officialSessionSeed,
+        });
+      if (structuredCapabilityFailure || processCapabilityFailure) {
+        const failed = structuredCapabilityFailure
+          ? capabilityFailure(
+              adapterId,
+              structuredCapabilityFailure.category === 'authentication'
+                ? `official provider authentication is unavailable (${structuredCapabilityFailure.code})`
+                : `official provider model configuration is unavailable (${structuredCapabilityFailure.code})`,
+            )
+          : processCapabilityFailure;
+        revokeCapability(failed.message);
+        turn.status = failed.status;
+        session.activeTurn = null;
+        session.turns.push(turn);
+        return {
+          ...failed,
+          ...(capability ? { capability } : {}),
+          ...(structuredCapabilityFailure ? { structuredFailure: structuredCapabilityFailure } : {}),
+          ...(parsed.errors.length > 0 ? { parseErrors: parsed.errors } : {}),
+          turn,
+          events: turn.events,
+          audit,
+        };
+      }
       if (parsed.errors.length > 0) {
         turn.status = 'error';
         session.activeTurn = null;
@@ -1769,10 +1991,6 @@ export const createCliAdapter = (spec) => {
           { lines: parsed.errors, audit },
         );
       }
-      const normalized = normalizeEvents(parsed, { turnId: input.turnId, adapterId });
-      turn.events = normalized.events;
-      turn.result = normalized.result;
-      turn.permissionRequests = normalized.permissionRequests;
       if (inputEvidence.failed && !controller.signal.aborted && response.aborted !== true) {
         const message = `${adapterId} stdin transport failed; refusing turn result`;
         turn.status = 'error';
@@ -1858,35 +2076,7 @@ export const createCliAdapter = (spec) => {
           audit,
         });
       }
-      const structuredCapabilityFailure =
-        currentStructuredCapabilityFailure(adapterId, parsed, {
-          sessionId: session.officialRef || session.officialSessionSeed,
-        });
-      if (structuredCapabilityFailure) {
-        const failed = capabilityFailure(
-          adapterId,
-          structuredCapabilityFailure.category === 'authentication'
-            ? `official provider authentication is unavailable (${structuredCapabilityFailure.code})`
-            : `official provider model configuration is unavailable (${structuredCapabilityFailure.code})`,
-        );
-        revokeCapability(failed.message);
-        turn.status = failed.status;
-        session.activeTurn = null;
-        session.turns.push(turn);
-        return {
-          ...failed,
-          ...(capability ? { capability } : {}),
-          structuredFailure: structuredCapabilityFailure,
-          turn,
-          events: turn.events,
-          audit,
-        };
-      }
-      if (response.exitCode !== 0) {
-        const processFailure = adapterFailureFromProcess(adapterId, { audit }, response);
-        if (processFailure.status === 'capability_unavailable') {
-          revokeCapability(processFailure.message);
-        }
+      if (processFailure) {
         turn.status = processFailure.status;
         session.activeTurn = null;
         session.turns.push(turn);
