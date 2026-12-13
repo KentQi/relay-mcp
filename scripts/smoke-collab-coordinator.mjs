@@ -38,6 +38,7 @@ import { readLinuxProcessStartToken } from '../src/engines/collab/platform.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const STORE_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs');
+const SCHEDULER_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'scheduler.mjs');
 const COORDINATOR_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'coordinator.mjs');
 const CLAUDE_BROKER_MODULE = path.join(
   ROOT,
@@ -5541,6 +5542,634 @@ test('binding_absence_requires_never_armed_intent_and_replays_idempotently', asy
   }
 });
 
+test('cancelled_turn_requires_structured_terminal_proof_before_settlement', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-terminal-proof';
+    const turnId = 'turn-terminal-proof';
+    const callRef = 'call-terminal-proof';
+    const participant = {
+      participantId: 'worker-a',
+      adapterId: 'synthetic',
+      role: 'worker',
+      writeScope: [],
+    };
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        planRevision: 1,
+        constraints: { version: 1, participants: [participant] },
+        participants: [participant],
+        nodes: [{
+          nodeId: 'node-a',
+          participantId: 'worker-a',
+          nodeRevision: 1,
+          grantVersion: 1,
+          status: 'cancelled',
+          dependsOn: [],
+          inputRefs: [],
+          writeScope: [],
+        }],
+        turns: [{
+          turnId,
+          nodeId: 'node-a',
+          nodeRevision: 1,
+          participantId: 'worker-a',
+          attempt: 1,
+          status: 'cancelled',
+          callRef,
+          terminationEvidence: { status: 'terminated' },
+        }],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'cancelled',
+        blocked: null,
+      },
+      cancelled: true,
+    });
+    const adapter = createSyntheticAdapter({ adapterId: 'synthetic' });
+    adapter.setStateProbe((observedCallRef) => ({
+      ok: true,
+      status: 'terminated',
+      callRef: observedCallRef,
+      evidence: {
+        turnId,
+        terminalStatus: 'terminated',
+      },
+      termination: {
+        exited: true,
+        reason: 'operator verified process exit',
+      },
+    }));
+    const scheduler = new CollabScheduler({
+      store,
+      adapters: { 'worker-a': adapter },
+    });
+    const first = await scheduler.reconcileCancelledTurns(runId);
+    assert.equal(first.status, 'completed', JSON.stringify(first));
+    assert.equal(
+      adapter.events.filter((event) => event.type === 'probeTurn').length,
+      1,
+    );
+    const recovered = await store.recover(runId);
+    const proof = recovered.state.run.turns[0].terminationEvidence;
+    assert.equal(proof.version, 1);
+    assert.equal(proof.runId, runId);
+    assert.equal(proof.turnId, turnId);
+    assert.equal(proof.callRef, callRef);
+    assert.equal(proof.status, 'terminated');
+    assert.equal(proof.termination.exited, true);
+    assert.match(proof.digest, /^sha256:[a-f0-9]{64}$/);
+
+    const repeated = await scheduler.reconcileCancelledTurns(runId);
+    assert.equal(repeated.status, 'completed', JSON.stringify(repeated));
+    assert.equal(
+      adapter.events.filter((event) => event.type === 'probeTurn').length,
+      1,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('pending_cancel_replay_claims_one_durable_effect_and_probes_only', { timeout: 30_000 }, async () => {
+  const root = await makeRoot();
+  const entered = deferred();
+  const release = deferred();
+  let cancelCalls = 0;
+  let probeCalls = 0;
+  let firstCancellation = null;
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-cancel-effect-single-flight';
+    const turnId = 'turn-cancel-effect-single-flight';
+    const callRef = 'call-cancel-effect-single-flight';
+    const participant = {
+      participantId: 'worker-a',
+      adapterId: 'synthetic',
+      role: 'worker',
+      writeScope: [],
+    };
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        planRevision: 1,
+        constraints: {
+          version: 1,
+          participants: [participant],
+          allowedModes: ['result'],
+        },
+        participants: [participant],
+        nodes: [{
+          nodeId: 'node-a',
+          participantId: 'worker-a',
+          nodeRevision: 1,
+          grantVersion: 1,
+          status: 'active',
+          dependsOn: [],
+          inputRefs: [],
+          writeScope: [],
+        }],
+        turns: [{
+          turnId,
+          nodeId: 'node-a',
+          nodeRevision: 1,
+          participantId: 'worker-a',
+          attempt: 1,
+          status: 'active',
+          callRef,
+        }],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    const adapter = createSyntheticAdapter({ adapterId: 'synthetic' });
+    adapter.cancelTurn = async (turn) => {
+      cancelCalls += 1;
+      if (cancelCalls === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      return {
+        status: 'unknown',
+        callRef: turn.callRef,
+        evidence: 'fixture cancellation remains in flight',
+      };
+    };
+    adapter.setStateProbe((observedCallRef) => {
+      probeCalls += 1;
+      return {
+        status: 'unknown',
+        callRef: observedCallRef,
+        evidence: {
+          turnId,
+          terminalStatus: 'unknown',
+        },
+      };
+    });
+    const identity = {
+      kind: 'initiator',
+      id: 'initiator-1',
+      authenticated: true,
+    };
+    const request = {
+      requestId: 'cancel-effect-single-flight',
+    };
+    const firstScheduler = new CollabScheduler({
+      store,
+      adapters: { 'worker-a': adapter },
+    });
+    firstCancellation = firstScheduler.cancel(runId, {
+      ...request,
+      identity,
+    });
+    await entered.promise;
+
+    const persisted = await store.recover(runId);
+    const cancelIntents = Object.values(
+      persisted.state.run.scheduler.cancelIntents || {},
+    );
+    assert.equal(cancelIntents.length, 1);
+    const effect = cancelIntents[0].cancelEffects?.[turnId];
+    assert.equal(effect?.version, 1);
+    assert.equal(effect?.owner, firstScheduler.runnerId);
+    assert.equal(effect?.turnId, turnId);
+    assert.equal(effect?.callRef, callRef);
+    assert.equal(effect?.status, 'in_flight');
+    assert.match(effect?.generation, /^[0-9a-f-]{36}$/);
+    assert.equal(Number.isNaN(Date.parse(effect?.acquiredAt)), false);
+    assert.equal(Number.isNaN(Date.parse(effect?.leaseExpiresAt)), false);
+
+    const replayScheduler = new CollabScheduler({
+      store,
+      adapters: { 'worker-a': adapter },
+    });
+    const replay = await replayScheduler.cancel(runId, {
+      ...request,
+      identity,
+    });
+    assert.notEqual(replay.status, 'completed', JSON.stringify(replay));
+    assert.equal(cancelCalls, 1);
+    assert.ok(probeCalls >= 1);
+
+    release.resolve();
+    const firstResult = await firstCancellation;
+    firstCancellation = null;
+    assert.notEqual(firstResult.status, 'completed', JSON.stringify(firstResult));
+  } finally {
+    release.resolve();
+    if (firstCancellation) await firstCancellation.catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('pending_cancel_restart_probes_a_persisted_effect_and_never_reissues_it', { timeout: 30_000 }, async () => {
+  const root = await makeRoot();
+  const entered = deferred();
+  const release = deferred();
+  let cancelCalls = 0;
+  let probeCalls = 0;
+  let firstCancellation = null;
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-cancel-effect-restart';
+    const turnId = 'turn-cancel-effect-restart';
+    const callRef = 'call-cancel-effect-restart';
+    const participant = {
+      participantId: 'worker-a',
+      adapterId: 'synthetic',
+      role: 'worker',
+      writeScope: [],
+    };
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        planRevision: 1,
+        constraints: {
+          version: 1,
+          participants: [participant],
+          allowedModes: ['result'],
+        },
+        participants: [participant],
+        nodes: [{
+          nodeId: 'node-a',
+          participantId: 'worker-a',
+          nodeRevision: 1,
+          grantVersion: 1,
+          status: 'active',
+          dependsOn: [],
+          inputRefs: [],
+          writeScope: [],
+        }],
+        turns: [{
+          turnId,
+          nodeId: 'node-a',
+          nodeRevision: 1,
+          participantId: 'worker-a',
+          attempt: 1,
+          status: 'active',
+          callRef,
+        }],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    const adapter = createSyntheticAdapter({ adapterId: 'synthetic' });
+    adapter.cancelTurn = async (turn) => {
+      cancelCalls += 1;
+      entered.resolve();
+      await release.promise;
+      return {
+        status: 'unknown',
+        callRef: turn.callRef,
+        evidence: 'fixture process stopped after cancel entered',
+      };
+    };
+    adapter.setStateProbe((observedCallRef) => {
+      probeCalls += 1;
+      return {
+        status: 'unknown',
+        callRef: observedCallRef,
+        evidence: {
+          turnId,
+          terminalStatus: 'unknown',
+        },
+      };
+    });
+    const identity = {
+      kind: 'initiator',
+      id: 'initiator-1',
+      authenticated: true,
+    };
+    const request = {
+      requestId: 'cancel-effect-restart',
+    };
+    const firstScheduler = new CollabScheduler({
+      store,
+      adapters: { 'worker-a': adapter },
+    });
+    firstCancellation = firstScheduler.cancel(runId, {
+      ...request,
+      identity,
+    });
+    await entered.promise;
+
+    const beforeRestart = await store.recover(runId);
+    const effect = Object.values(
+      beforeRestart.state.run.scheduler.cancelIntents || {},
+    )[0]?.cancelEffects?.[turnId];
+    assert.equal(effect?.owner, firstScheduler.runnerId);
+    assert.equal(effect?.status, 'in_flight');
+
+    const restartedScheduler = new CollabScheduler({
+      store,
+      adapters: { 'worker-a': adapter },
+    });
+    const restartWhileUnknown = await restartedScheduler.cancel(runId, {
+      ...request,
+      identity,
+    });
+    assert.notEqual(
+      restartWhileUnknown.status,
+      'completed',
+      JSON.stringify(restartWhileUnknown),
+    );
+    assert.equal(cancelCalls, 1);
+    assert.ok(probeCalls >= 1);
+
+    release.resolve();
+    await firstCancellation;
+    firstCancellation = null;
+    adapter.setStateProbe((observedCallRef) => {
+      probeCalls += 1;
+      return {
+        ok: true,
+        status: 'terminated',
+        callRef: observedCallRef,
+        evidence: {
+          turnId,
+          terminalStatus: 'terminated',
+        },
+        termination: {
+          exited: true,
+          reason: 'fixture termination observed after restart',
+        },
+      };
+    });
+    const completed = await restartedScheduler.cancel(runId, {
+      ...request,
+      identity,
+    });
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+    assert.equal(cancelCalls, 1);
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.run.status, 'cancelled');
+    assert.equal(recovered.state.run.turns[0].terminationEvidence.status, 'terminated');
+  } finally {
+    release.resolve();
+    if (firstCancellation) await firstCancellation.catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('cancel_effect_generation_replacement_blocks_terminal_commit', { timeout: 30_000 }, async () => {
+  const root = await makeRoot();
+  const entered = deferred();
+  const release = deferred();
+  let cancellation = null;
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-cancel-effect-generation-cas';
+    const turnId = 'turn-cancel-effect-generation-cas';
+    const callRef = 'call-cancel-effect-generation-cas';
+    const participant = {
+      participantId: 'worker-a',
+      adapterId: 'synthetic',
+      role: 'worker',
+      writeScope: [],
+    };
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        planRevision: 1,
+        constraints: {
+          version: 1,
+          participants: [participant],
+          allowedModes: ['result'],
+        },
+        participants: [participant],
+        nodes: [{
+          nodeId: 'node-a',
+          participantId: 'worker-a',
+          nodeRevision: 1,
+          grantVersion: 1,
+          status: 'active',
+          dependsOn: [],
+          inputRefs: [],
+          writeScope: [],
+        }],
+        turns: [{
+          turnId,
+          nodeId: 'node-a',
+          nodeRevision: 1,
+          participantId: 'worker-a',
+          attempt: 1,
+          status: 'active',
+          callRef,
+        }],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    const adapter = createSyntheticAdapter({ adapterId: 'synthetic' });
+    adapter.cancelTurn = async (turn) => {
+      entered.resolve();
+      await release.promise;
+      return {
+        ok: true,
+        status: 'terminated',
+        callRef: turn.callRef,
+        turn: {
+          turnId,
+          callRef: turn.callRef,
+        },
+        termination: {
+          exited: true,
+          reason: 'fixture terminal result arrived after effect replacement',
+        },
+      };
+    };
+    const scheduler = new CollabScheduler({
+      store,
+      adapters: { 'worker-a': adapter },
+    });
+    cancellation = scheduler.cancel(runId, {
+      requestId: 'cancel-effect-generation-cas',
+      identity: {
+        kind: 'initiator',
+        id: 'initiator-1',
+        authenticated: true,
+      },
+    });
+    await entered.promise;
+
+    await store.transact(runId, {}, (state) => {
+      const intent = Object.values(
+        state.run.scheduler.cancelIntents || {},
+      )[0];
+      intent.cancelEffects[turnId].generation = 'replacement-effect-generation';
+      return { state };
+    });
+    release.resolve();
+    const result = await cancellation;
+    cancellation = null;
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.blocked?.code, 'cancel_effect_identity_conflict');
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.run.status, 'cancelling');
+    assert.notEqual(recovered.state.cancelled, true);
+    assert.equal(
+      recovered.state.run.scheduler.cancelIntents &&
+        Object.values(recovered.state.run.scheduler.cancelIntents)[0]
+          .cancelEffects[turnId].generation,
+      'replacement-effect-generation',
+    );
+  } finally {
+    release.resolve();
+    if (cancellation) await cancellation.catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('cancel_without_a_persisted_effect_attempt_can_enter_once_after_binding', async () => {
+  const root = await makeRoot();
+  let cancelCalls = 0;
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const { CollabScheduler } = await load(SCHEDULER_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-cancel-before-effect-attempt';
+    const turnId = 'turn-cancel-before-effect-attempt';
+    const participant = {
+      participantId: 'worker-a',
+      adapterId: 'synthetic',
+      role: 'worker',
+      writeScope: [],
+    };
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        initiatorId: 'initiator-1',
+        planRevision: 1,
+        constraints: {
+          version: 1,
+          participants: [participant],
+          allowedModes: ['result'],
+        },
+        participants: [participant],
+        nodes: [{
+          nodeId: 'node-a',
+          participantId: 'worker-a',
+          nodeRevision: 1,
+          grantVersion: 1,
+          status: 'active',
+          dependsOn: [],
+          inputRefs: [],
+          writeScope: [],
+        }],
+        turns: [{
+          turnId,
+          nodeId: 'node-a',
+          nodeRevision: 1,
+          participantId: 'worker-a',
+          attempt: 1,
+          status: 'active',
+          callRef: null,
+        }],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    const adapter = createSyntheticAdapter({ adapterId: 'synthetic' });
+    adapter.cancelTurn = async (turn) => {
+      cancelCalls += 1;
+      return {
+        ok: true,
+        status: 'terminated',
+        callRef: turn.callRef,
+        evidence: {
+          turnId,
+          terminalStatus: 'terminated',
+        },
+        turn: {
+          turnId,
+          callRef: turn.callRef,
+        },
+        termination: {
+          exited: true,
+          reason: 'fixture terminated',
+        },
+      };
+    };
+    const identity = {
+      kind: 'initiator',
+      id: 'initiator-1',
+      authenticated: true,
+    };
+    const request = {
+      requestId: 'cancel-before-effect-attempt',
+    };
+    const scheduler = new CollabScheduler({
+      store,
+      adapters: { 'worker-a': adapter },
+    });
+    const blocked = await scheduler.cancel(runId, {
+      ...request,
+      identity,
+    });
+    assert.notEqual(blocked.status, 'completed', JSON.stringify(blocked));
+    assert.equal(cancelCalls, 0);
+    const beforeBinding = await store.recover(runId);
+    const intent = Object.values(
+      beforeBinding.state.run.scheduler.cancelIntents || {},
+    )[0];
+    assert.equal(intent?.cancelEffects?.[turnId], undefined);
+
+    await store.transact(runId, {}, (state) => {
+      state.run.turns[0].callRef = 'call-bound-after-restart';
+      return { state };
+    });
+    const completed = await scheduler.cancel(runId, {
+      ...request,
+      identity,
+    });
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+    assert.equal(cancelCalls, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('cancel_settlement_recovers_missing_termination_evidence_after_restart', { timeout: 30_000 }, async () => {
   const root = await makeRoot();
   await makeManagedWorktreeFixture(root, { task: 'T982' });
@@ -5988,6 +6617,275 @@ test('pending_cancel_settlement_restart_fails_closed_on_corrupt_control_ledger',
   } finally {
     if (firstHandle) await firstHandle.close().catch(() => {});
     if (restartedHandle) await restartedHandle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('pending_cancel_restart_completes_staged_finalizer_before_binding_settlement', async () => {
+  const root = await makeRoot();
+  await makeManagedWorktreeFixture(root, { task: 'T987' });
+  let firstHandle = null;
+  let restartedHandle = null;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const { CollabStore, COLLAB_BINDING_REL } = await load(STORE_MODULE);
+    const { collabRequestDigest } = await load(CONTRACT_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    firstHandle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      worktreeManager: syntheticWorktreeManagerFor(root),
+      writerInventory: async () => [],
+    });
+    const started = await firstHandle.createBrokerClient('initiator').invoke({
+      root: await realpath(root),
+      action: 'start',
+      mode: 'worktree',
+      task: 'T987',
+      constraints: {
+        version: 1,
+        participants: [{
+          participantId: 'worker-a',
+          adapterId: 'synthetic',
+          role: 'worker',
+          writeScope: [],
+        }],
+        allowedModes: ['worktree'],
+        returnTo: 'managed',
+        acceptance: 'node --test fixture.mjs',
+      },
+      requestId: 'finalizer-restart-start',
+    });
+    assert.equal(started.receipt.status, 'accepted', JSON.stringify(started));
+    const runId = started.receipt.details.runId;
+    const settlementRequest = {
+      root: await realpath(root),
+      action: 'cancel',
+      runId,
+      requestId: 'finalizer-restart-cancel',
+    };
+    await store.transact(runId, {}, (state) => {
+      state.cancelled = true;
+      state.cancelling = false;
+      state.run.status = 'cancelled';
+      state.finalize = {
+        version: 1,
+        finalizeId: 'finalize-staged-before-restart',
+        status: 'prepared',
+      };
+      state.cancelSettlement = {
+        version: 1,
+        requestId: settlementRequest.requestId,
+        requestDigest: collabRequestDigest(settlementRequest),
+        status: 'pending',
+        request: settlementRequest,
+      };
+      return {
+        state,
+        events: [{ type: 'fixture_scheduler_cancelled_before_finalizer' }],
+      };
+    });
+    await firstHandle.close();
+    firstHandle = null;
+
+    const restartedStore = new CollabStore({ controlRoot: root });
+    restartedHandle = await startCoordinator({
+      controlRoot: root,
+      store: restartedStore,
+      brokers: [initiatorBroker()],
+      worktreeManager: syntheticWorktreeManagerFor(root),
+      writerInventory: async () => [],
+    });
+    const recovered = await restartedStore.recover(runId);
+    assert.equal(recovered.state.finalize.status, 'cancelled');
+    assert.equal(
+      recovered.state.cancelSettlement.status,
+      'settled',
+      JSON.stringify(recovered.state.cancelSettlement),
+    );
+    const bindings = JSON.parse(
+      await readFile(path.join(root, COLLAB_BINDING_REL), 'utf8'),
+    ).bindings;
+    assert.equal(
+      bindings.filter((item) => item.runId === runId && item.status === 'settled').length,
+      1,
+    );
+  } finally {
+    if (firstHandle) await firstHandle.close().catch(() => {});
+    if (restartedHandle) await restartedHandle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('pending_cancel_census_recovers_a_run_without_start_intent', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T988' });
+  let handle = null;
+  try {
+    const {
+      CollabStore,
+      COLLAB_BINDING_REL,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+    } = await load(STORE_MODULE);
+    const { collabRequestDigest } = await load(CONTRACT_MODULE);
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-pending-without-start-intent';
+    const participant = {
+      participantId: 'worker-a',
+      adapterId: 'synthetic',
+      role: 'worker',
+      writeScope: [],
+    };
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T988',
+        initiatorId: 'initiator-1',
+        planRevision: 0,
+        constraints: { version: 1, participants: [participant] },
+        participants: [participant],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    await publishRootBinding({
+      controlRoot: root,
+      runId,
+      mode: 'worktree',
+      task: 'T988',
+      initiatorId: 'initiator-1',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T988',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T988'),
+    });
+    const request = {
+      root: await realpath(root),
+      action: 'cancel',
+      runId,
+      requestId: 'census-cancel-without-start-intent',
+    };
+    await store.transact(runId, {}, (state) => {
+      state.cancelled = true;
+      state.cancelling = false;
+      state.run.status = 'cancelled';
+      state.cancelSettlement = {
+        version: 1,
+        requestId: request.requestId,
+        requestDigest: collabRequestDigest(request),
+        status: 'pending',
+        request,
+      };
+      return {
+        state,
+        events: [{ type: 'fixture_pending_without_start_intent' }],
+      };
+    });
+
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      worktreeManager: syntheticWorktreeManagerFor(root),
+      writerInventory: async () => [],
+    });
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.cancelSettlement.status, 'settled');
+    const bindings = JSON.parse(
+      await readFile(path.join(root, COLLAB_BINDING_REL), 'utf8'),
+    ).bindings;
+    assert.equal(
+      bindings.filter((item) => item.runId === runId && item.status === 'settled').length,
+      1,
+    );
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('pending_cancel_census_fails_closed_on_a_bound_corrupt_run', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T989' });
+  let handle = null;
+  try {
+    const {
+      CollabStore,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+    } = await load(STORE_MODULE);
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-corrupt-census-binding';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T989',
+        initiatorId: 'initiator-1',
+        planRevision: 0,
+        constraints: { version: 1, participants: [] },
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    await publishRootBinding({
+      controlRoot: root,
+      runId,
+      mode: 'worktree',
+      task: 'T989',
+      initiatorId: 'initiator-1',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T989',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T989'),
+    });
+    const runDir = await store.runDir(runId);
+    await truncate(path.join(runDir, 'ledger.log'), 1);
+
+    const startup = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      worktreeManager: syntheticWorktreeManagerFor(root),
+      writerInventory: async () => [],
+    }).then(
+      (startedHandle) => ({ startedHandle }),
+      (error) => ({ error }),
+    );
+    handle = startup.startedHandle || null;
+    assert.equal(
+      startup.error?.code,
+      'cancel_settlement_census_failed',
+      String(startup.error?.stack || ''),
+    );
+    assert.equal(startup.error?.runId, runId);
+    assert.equal(startup.error?.cause?.code, 'committed_history_corrupt');
+  } finally {
+    if (handle) await handle.close().catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
 });

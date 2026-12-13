@@ -3284,6 +3284,50 @@ export class CollabStore {
     return path.join(root, COLLAB_REL, ensureRunId(runId));
   }
 
+  async listRunIdsForRecovery() {
+    const root = await canonicalRoot(this.controlRoot);
+    const collabDir = path.join(root, COLLAB_REL);
+    const entries = await readdir(collabDir, { withFileTypes: true }).catch((error) => {
+      if (error?.code === 'ENOENT') return [];
+      throw error;
+    });
+    const runIds = [];
+    for (const entry of entries) {
+      if (
+        !RUN_ID_RE.test(entry.name)
+        || entry.name === COORDINATOR_CONTROL_RUN_ID
+      ) {
+        continue;
+      }
+      if (entry.isSymbolicLink()) {
+        fail(
+          'committed_history_corrupt',
+          `collaboration run ${entry.name} is a symbolic link`,
+        );
+      }
+      if (!entry.isDirectory()) continue;
+      const runDir = path.join(collabDir, entry.name);
+      const hasEvidence = await Promise.all([
+        lstat(path.join(runDir, 'ledger.log')).then(
+          () => true,
+          (error) => {
+            if (error?.code === 'ENOENT') return false;
+            throw error;
+          },
+        ),
+        lstat(path.join(runDir, 'boundary.json')).then(
+          () => true,
+          (error) => {
+            if (error?.code === 'ENOENT') return false;
+            throw error;
+          },
+        ),
+      ]);
+      if (hasEvidence.some(Boolean)) runIds.push(entry.name);
+    }
+    return runIds.sort();
+  }
+
   async initializeRun(runId, state) {
     const id = ensureRunId(runId);
     const root = await canonicalRoot(this.controlRoot);
