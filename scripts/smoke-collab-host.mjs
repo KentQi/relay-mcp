@@ -1539,6 +1539,105 @@ test('host accepts a reordered required operation subset and publishes no extras
   }
 });
 
+test('host confines installed adapter capabilities and operation methods at runtime', async () => {
+  const root = await makeRoot('relay-collab-host-runtime-operations-');
+  const fixture = await makeHostFixture({ root });
+  const participant = fixture.config.bindings.find(
+    (binding) => binding.id === 'worker-a',
+  );
+  const requiredOperations = [
+    'probe',
+    'openSession',
+    'startTurn',
+    'readEvents',
+    'closeSession',
+  ];
+  participant.adapter.profile.operations = [...requiredOperations];
+
+  const {
+    ok,
+    status,
+    permissionProfile,
+    ...profileCapabilityFields
+  } = participant.adapter.profile;
+  const measuredCapability = {
+    adapterId: 'codex',
+    ...structuredClone(profileCapabilityFields),
+    operations: [...ADAPTER_OPERATIONS, 'probeTurn'],
+  };
+  let observedThis = null;
+  const injectedAdapter = {
+    adapterId: 'codex',
+    getCapability: () => structuredClone(measuredCapability),
+    async probe() {
+      return structuredClone(measuredCapability);
+    },
+    async probeTurn() {
+      return { status: 'unknown' };
+    },
+    async openSession() {
+      observedThis = this;
+      return { ok: true };
+    },
+    async resumeSession() {
+      return { ok: true };
+    },
+    async startTurn() {
+      return { ok: true };
+    },
+    async readEvents() {
+      return [];
+    },
+    async respondPermission() {
+      return { ok: true };
+    },
+    async cancelTurn() {
+      return { ok: true };
+    },
+    async closeSession() {
+      return { ok: true };
+    },
+  };
+
+  await writeFixtureConfig(fixture);
+  try {
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const options = await loadConfiguredCoordinatorOptions({
+      configPath: fixture.configPath,
+      controlRoot: root,
+      adapters: { 'worker-a': injectedAdapter },
+    });
+    const runtimeAdapter = options.adapters['worker-a'];
+
+    assert.deepEqual(
+      runtimeAdapter.getCapability().operations,
+      requiredOperations,
+    );
+    for (const operation of [
+      'cancelTurn',
+      'probeTurn',
+      'resumeSession',
+      'respondPermission',
+    ]) {
+      assert.equal(runtimeAdapter[operation], undefined, operation);
+    }
+
+    await runtimeAdapter.openSession();
+    assert.equal(observedThis, injectedAdapter);
+
+    const reprobed = await runtimeAdapter.probe();
+    assert.deepEqual(reprobed.operations, requiredOperations);
+    assert.deepEqual(
+      runtimeAdapter.getCapability().operations,
+      requiredOperations,
+    );
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
 test('host rejects a factory profile that omits a required operation', async () => {
   const root = await makeRoot('relay-collab-host-missing-operation-');
   const fixture = await makeHostFixture({ root });
@@ -1619,6 +1718,7 @@ test('production participants require an adapter install while explicit injectio
     participantAdapterId: 'synthetic',
     participantAdapter: null,
   });
+  const injectedAdapter = createSyntheticAdapter({ adapterId: 'synthetic' });
   try {
     const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
     await assert.rejects(
@@ -1633,10 +1733,15 @@ test('production participants require an adapter install while explicit injectio
       configPath: fixture.configPath,
       controlRoot: root,
       adapters: {
-        'worker-a': createSyntheticAdapter({ adapterId: 'synthetic' }),
+        'worker-a': injectedAdapter,
       },
     });
-    assert.ok(injected.adapters['worker-a']);
+    assert.equal(injected.adapters['worker-a'], injectedAdapter);
+    assert.equal(
+      injectedAdapter.getCapability().operations.includes('cancelTurn'),
+      true,
+    );
+    assert.equal(typeof injectedAdapter.cancelTurn, 'function');
   } finally {
     await stopDaemon(root);
     await rm(root, { recursive: true, force: true });
