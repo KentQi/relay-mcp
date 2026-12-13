@@ -616,9 +616,182 @@ const checkOfflineDelegation = async () => {
   }
 };
 
+const runProductionRunnerSelfTest = async () => {
+  const probeRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-production-runner-'));
+  try {
+    const offlineEnvironment = await createOfflineExecutionEnvironment(probeRoot);
+    const fixturePath = path.join(
+      ROOT,
+      'scripts',
+      'fixtures',
+      'collab',
+      'gate-runner-cases.mjs',
+    );
+    const relativeFixture = path.relative(ROOT, fixturePath).replaceAll('\\', '/');
+    const summarize = (result) => ({
+      ok: result.ok,
+      failureCode: result.failureCode,
+      timeoutMs: result.timeoutMs,
+      budgetRemainingMs: result.budgetRemainingMs,
+      cleanup: processCleanupEvidence(result.cleanup),
+      cleanupEvaluation: result.cleanupEvaluation,
+      temporaryRootRemoved: result.temporaryRootRemoved,
+    });
+    const success = await runNodeTest(
+      'production runner success probe',
+      relativeFixture,
+      offlineEnvironment,
+      5_000,
+      {
+        requiredCases: ['gate_fixture_required_pass'],
+        quiet: true,
+      },
+    );
+    const timeout = await runNodeTest(
+      'production runner timeout probe',
+      relativeFixture,
+      offlineEnvironment,
+      250,
+      {
+        requiredCases: ['gate_fixture_required_timeout'],
+        environment: { RELAY_GATE_FIXTURE_MODE: 'timeout' },
+        quiet: true,
+      },
+    );
+    const missingOutput = await runNodeTest(
+      'production runner missing evidence probe',
+      relativeFixture,
+      offlineEnvironment,
+      5_000,
+      {
+        requiredCases: [],
+        runnerPath: path.join(
+          ROOT,
+          'scripts',
+          'fixtures',
+          'collab',
+          'gate-missing-output-runner.mjs',
+        ),
+        quiet: true,
+      },
+    );
+    const successAccepted = process.platform === 'win32'
+      ? (
+        success.failureCode === 'suite_cleanup_platform_limitation'
+        && success.cleanup?.status === 'platform_limitation'
+      )
+      : success.ok === true && success.cleanupEvaluation?.ok === true;
+    const timeoutCleanupAccepted = process.platform === 'win32'
+      ? timeout.cleanup?.status === 'platform_limitation'
+      : timeout.cleanupEvaluation?.ok === true;
+    const missingOutputCleanupAccepted = process.platform === 'win32'
+      ? missingOutput.cleanup?.status === 'platform_limitation'
+      : missingOutput.cleanupEvaluation?.ok === true;
+    if (
+      !successAccepted
+      || timeout.failureCode !== 'suite_timeout'
+      || !timeoutCleanupAccepted
+      || timeout.temporaryRootRemoved !== true
+      || missingOutput.failureCode !== 'structured_evidence_missing'
+      || !missingOutputCleanupAccepted
+      || missingOutput.temporaryRootRemoved !== true
+    ) {
+      throw new Error(`production runner self-test failed: ${JSON.stringify({
+        success: summarize(success),
+        timeout: summarize(timeout),
+        missingOutput: summarize(missingOutput),
+      })}`);
+    }
+    return {
+      success: summarize(success),
+      timeout: {
+        ...summarize(timeout),
+        cleanupAccepted: timeoutCleanupAccepted,
+      },
+      missingOutput: {
+        ...summarize(missingOutput),
+        cleanupAccepted: missingOutputCleanupAccepted,
+      },
+    };
+  } finally {
+    await rm(probeRoot, { recursive: true, force: true });
+  }
+};
+
+const runProductionBudgetSelfTest = async () => {
+  const fixturePath = path.join(
+    ROOT,
+    'scripts',
+    'fixtures',
+    'collab',
+    'gate-runner-cases.mjs',
+  );
+  const fixture = path.relative(ROOT, fixturePath).replaceAll('\\', '/');
+  const casesByPath = new Map([
+    [fixture, new Set(['gate_fixture_required_pass'])],
+  ]);
+  const gateBudgetMs = 10_000;
+  const suiteBudgetMs = 60_000;
+  const result = await executeOfflineGate({
+    gateBudgetMs,
+    suiteBudgetMs,
+    suites: [
+      ['production budget probe one', fixture],
+      ['production budget probe two', fixture],
+    ],
+    casesByPath,
+    allowedSkipsByPath: new Map(),
+    quiet: true,
+    acceptPlatformLimitation: true,
+  });
+  const suites = (result.evidence?.suites || []).map((suite) => ({
+    status: suite.status,
+    timeoutMs: suite.timeoutMs,
+    budgetRemainingMs: suite.budgetRemainingMs,
+  }));
+  const cleanupReserveMs = PROCESS_CLEANUP_GRACE_MS + PROCESS_CLEANUP_DEADLINE_MS;
+  const status = (
+    result.ok === true
+    && suites.length === 2
+    && suites.every((suite) => (
+      suite.status === 'passed'
+      && Number.isInteger(suite.timeoutMs)
+      && suite.timeoutMs > 0
+      && suite.timeoutMs <= suiteBudgetMs
+      && suite.timeoutMs <= suite.budgetRemainingMs
+    ))
+    && suites[0].timeoutMs < suiteBudgetMs
+    && suites[1].timeoutMs <= suites[0].timeoutMs
+    && suites[0].budgetRemainingMs <= gateBudgetMs - cleanupReserveMs
+  ) ? 'passed' : 'failed';
+  if (status !== 'passed') {
+    throw new Error(`production budget self-test failed: ${JSON.stringify({
+      status,
+      gateBudgetMs,
+      suiteBudgetMs,
+      cleanupReserveMs,
+      suites,
+      result: {
+        ok: result.ok,
+        exitCode: result.exitCode,
+        message: result.message,
+      },
+    })}`);
+  }
+  return {
+    status,
+    gateBudgetMs,
+    suiteBudgetMs,
+    cleanupReserveMs,
+    suites,
+  };
+};
+
 const runGateSelfTest = async () => {
   const fixtureRoot = realpathSync(ROOT);
   const processCleanup = await runProcessCleanupSelfTest();
+  const productionRunner = await runProductionRunnerSelfTest();
+  const productionBudget = await runProductionBudgetSelfTest();
   const cleanSource = createSourceBinding({
     root: fixtureRoot,
     head: 'a'.repeat(40),
@@ -847,6 +1020,8 @@ const runGateSelfTest = async () => {
     missingSuiteFailureClosed: missingFixture.ok === false,
     duplicateSuiteFailureClosed: duplicateFixture.ok === false,
     ...await checkOfflineDelegation(),
+    productionRunner,
+    productionBudget,
     processCleanup,
     cleanupPolicyControls,
     offlineCleanupEvidence: {
@@ -930,11 +1105,6 @@ const runGateSelfTest = async () => {
   };
 };
 
-if (argv.includes('--self-test')) {
-  console.log(JSON.stringify(await runGateSelfTest(), null, 2));
-  process.exit(0);
-}
-
 const nodeTestMode = Boolean(process.env.NODE_TEST_CONTEXT);
 if (nodeTestMode && argv.length > 0) {
   console.error('NODE_TEST_CONTEXT mode accepts no business arguments.');
@@ -991,6 +1161,7 @@ for (const name of [
 const runChild = (label, command, args, {
   timeoutMs,
   env = realChildEnv,
+  emitOutput = true,
 }) => new Promise((resolve) => {
   const child = spawn(command, args, {
     cwd: ROOT,
@@ -1010,7 +1181,9 @@ const runChild = (label, command, args, {
     outputHash.update(stream);
     outputHash.update('\0');
     outputHash.update(buffer);
-    (stream === 'stdout' ? process.stdout : process.stderr).write(buffer);
+    if (emitOutput) {
+      (stream === 'stdout' ? process.stdout : process.stderr).write(buffer);
+    }
   };
   child.stdout?.on('data', (chunk) => forwardOutput('stdout', chunk));
   child.stderr?.on('data', (chunk) => forwardOutput('stderr', chunk));
@@ -1035,7 +1208,9 @@ const runChild = (label, command, args, {
   };
   const timeoutTimer = setTimeout(() => {
     timedOut = true;
-    console.error(`\n${label} timed out after ${timeoutMs}ms; terminating its process group.`);
+    if (emitOutput) {
+      console.error(`\n${label} timed out after ${timeoutMs}ms; terminating its process group.`);
+    }
     if (process.platform === 'win32') child.kill('SIGTERM');
     else signalProcessGroup(child.pid, 'SIGTERM');
     forceKillTimer = setTimeout(() => {
@@ -1075,19 +1250,36 @@ for (const capability of Object.values(capabilityStatuses)) {
   }
 }
 
-const runNodeTest = async (label, relativePath, offlineEnvironment, timeoutMs) => {
-  console.log(`\n== ${label}: ${relativePath} ==`);
+const runNodeTest = async (
+  label,
+  relativePath,
+  offlineEnvironment,
+  timeoutMs,
+  {
+    requiredCases = null,
+    allowedSkips = null,
+    environment = {},
+    runnerPath = path.join(ROOT, NODE_TEST_RUNNER_RELATIVE_PATH),
+    quiet = false,
+    budgetRemainingMs = null,
+    acceptPlatformLimitation = false,
+  } = {},
+) => {
+  if (!quiet) console.log(`\n== ${label}: ${relativePath} ==`);
   const startedAt = new Date().toISOString();
   const evidenceRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-suite-evidence-'));
   const evidencePath = path.join(evidenceRoot, 'evidence.json');
-  const runnerPath = path.join(ROOT, NODE_TEST_RUNNER_RELATIVE_PATH);
   const result = await runChild(
     label,
     process.execPath,
     [runnerPath, '--suite', relativePath, '--output', evidencePath],
     {
       timeoutMs,
-      env: offlineEnvironment.env,
+      env: {
+        ...offlineEnvironment.env,
+        ...environment,
+      },
+      emitOutput: !quiet,
     },
   );
   let evidence = null;
@@ -1098,12 +1290,14 @@ const runNodeTest = async (label, relativePath, offlineEnvironment, timeoutMs) =
   } finally {
     await rm(evidenceRoot, { recursive: true, force: true });
   }
-  const cases = suiteCases.get(relativePath);
-  const allowedSkips = allowedSkipsBySuite.get(relativePath) || [];
+  const cases = new Set(requiredCases ?? suiteCases.get(relativePath) ?? []);
+  const expectedSkips = allowedSkips
+    ?? allowedSkipsBySuite.get(relativePath)
+    ?? [];
   const evaluation = evaluateSuiteRun({
     suitePath: relativePath,
     requiredCases: [...cases],
-    allowedSkips,
+    allowedSkips: expectedSkips,
     processResult: {
       exitCode: result.code,
       signal: result.signal,
@@ -1115,16 +1309,26 @@ const runNodeTest = async (label, relativePath, offlineEnvironment, timeoutMs) =
     suitePath: relativePath,
     cleanup: result.cleanup,
   });
-  const finalEvaluation = evaluation.ok && !cleanupEvaluation.ok
+  const acceptedPlatformLimitation = (
+    acceptPlatformLimitation === true
+    && process.platform === 'win32'
+    && cleanupEvaluation.code === 'suite_cleanup_platform_limitation'
+  );
+  const finalEvaluation = evaluation.ok && !cleanupEvaluation.ok && !acceptedPlatformLimitation
     ? cleanupEvaluation
     : evaluation;
   if (!finalEvaluation.ok) {
-    console.error(`${relativePath}: FAILED (${finalEvaluation.code}: ${finalEvaluation.message})`);
-    for (const item of evidence?.cases || []) {
-      if (item.status === 'failed') {
-        console.error(`  ✖ ${item.caseId}: ${item.failureMessage || 'test failed'}`);
+    if (!quiet) {
+      console.error(
+        `${relativePath}: FAILED (${finalEvaluation.code}: ${finalEvaluation.message})`,
+      );
+      for (const item of evidence?.cases || []) {
+        if (item.status === 'failed') {
+          console.error(`  ✖ ${item.caseId}: ${item.failureMessage || 'test failed'}`);
+        }
       }
     }
+    await rm(evidenceRoot, { recursive: true, force: true });
     return {
       ...result,
       ok: false,
@@ -1136,15 +1340,25 @@ const runNodeTest = async (label, relativePath, offlineEnvironment, timeoutMs) =
       failure: finalEvaluation.message,
       failureCode: finalEvaluation.code,
       evidence,
+      timeoutMs,
+      budgetRemainingMs,
+      cleanupEvaluation: {
+        ok: cleanupEvaluation.ok,
+        code: cleanupEvaluation.code,
+        residualProcessGroup: cleanupEvaluation.cleanup.residualProcessGroup,
+        acceptedPlatformLimitation,
+      },
+      temporaryRootRemoved: !existsSync(evidenceRoot),
       caseEvidence: {
         expectedCases: [...cases],
         observedCases: evidence?.cases?.map((item) => item.caseId) || [],
-        notRunCases: allowedSkips,
+        notRunCases: expectedSkips,
         caseSetDigest: sha256Value(JSON.stringify([...cases])),
-        strictReady: allowedSkips.length === 0,
+        strictReady: expectedSkips.length === 0,
       },
     };
   }
+  await rm(evidenceRoot, { recursive: true, force: true });
   return {
     ...result,
     ok: true,
@@ -1154,6 +1368,15 @@ const runNodeTest = async (label, relativePath, offlineEnvironment, timeoutMs) =
     failure: null,
     failureCode: null,
     evidence,
+    timeoutMs,
+    budgetRemainingMs,
+    cleanupEvaluation: {
+      ok: cleanupEvaluation.ok,
+      code: cleanupEvaluation.code,
+      residualProcessGroup: cleanupEvaluation.cleanup.residualProcessGroup,
+      acceptedPlatformLimitation,
+    },
+    temporaryRootRemoved: !existsSync(evidenceRoot),
     caseEvidence: {
       contract: evidence.contract,
       manifestContract: caseInventory.contract,
@@ -1228,6 +1451,8 @@ const buildOfflineEvidence = async (
       fileSha256: sha256Value(fileBytes),
       outputSha256: result.output.sha256,
       outputBytes: result.output.bytes,
+      timeoutMs: result.timeoutMs,
+      budgetRemainingMs: result.budgetRemainingMs,
       result: {
         exitCode: result.code,
         signal: result.signal,
@@ -1329,13 +1554,28 @@ const writeOfflineEvidence = async (target, evidence) => {
   await chmod(target, 0o600);
 };
 
-const executeOfflineGate = async ({ strict = false } = {}) => {
-  const deadline = performance.now() + gateTimeoutMs;
+const executeOfflineGate = async ({
+  strict = false,
+  gateBudgetMs = gateTimeoutMs,
+  suiteBudgetMs = suiteTimeoutMs,
+  suites = requiredSuites,
+  casesByPath = suiteCases,
+  allowedSkipsByPath = allowedSkipsBySuite,
+  quiet = false,
+  acceptPlatformLimitation = false,
+} = {}) => {
+  const log = (...args) => {
+    if (!quiet) console.log(...args);
+  };
+  const logError = (...args) => {
+    if (!quiet) console.error(...args);
+  };
+  const deadline = performance.now() + gateBudgetMs;
   const remaining = () => Math.floor(deadline - performance.now()
     - PROCESS_CLEANUP_GRACE_MS - PROCESS_CLEANUP_DEADLINE_MS);
   const expired = () => {
     const message = 'gate_timeout: offline budget exhausted before cleanup';
-    console.error(message);
+    logError(message);
     return { ok: false, exitCode: 1, message };
   };
   if (remaining() <= 0) return expired();
@@ -1361,13 +1601,26 @@ const executeOfflineGate = async ({ strict = false } = {}) => {
   const suiteResults = [];
   try {
     const canaries = observeOfflineCanaries(offlineEnvironment);
-    for (const [label, suite] of requiredSuites) {
-      const timeoutMs = Math.min(suiteTimeoutMs, remaining());
+    for (const [label, suite] of suites) {
+      const budgetRemainingMs = remaining();
+      const timeoutMs = Math.min(suiteBudgetMs, budgetRemainingMs);
       if (timeoutMs <= 0) return expired();
-      const result = await runNodeTest(label, suite, offlineEnvironment, timeoutMs);
+      const result = await runNodeTest(
+        label,
+        suite,
+        offlineEnvironment,
+        timeoutMs,
+        {
+          requiredCases: [...(casesByPath.get(suite) || [])],
+          allowedSkips: [...(allowedSkipsByPath.get(suite) || [])],
+          quiet,
+          budgetRemainingMs,
+          acceptPlatformLimitation,
+        },
+      );
       suiteResults.push(result);
       if (!result.ok) {
-        console.error('\nCollaboration P1-P7 gate failed. Real acceptance was not started.');
+        logError('\nCollaboration P1-P7 gate failed. Real acceptance was not started.');
         return {
           ok: false,
           exitCode: 1,
@@ -1426,14 +1679,14 @@ const executeOfflineGate = async ({ strict = false } = {}) => {
       strictBlocking: offlineEvidence.summary.strictBlocking,
     });
     if (!gateStatus.ok) {
-      console.error('\nCollaboration P1-P7 strict gate failed.');
+      logError('\nCollaboration P1-P7 strict gate failed.');
       for (const blocker of offlineEvidence.summary.strictBlocking) {
-        console.error(
+        logError(
           `- ${blocker.capability} is ${blocker.reasonCode || 'blocked'}: ${blocker.cases.join(', ')}`,
         );
       }
       if (offlineEvidence.summary.notRunCaseIds.length > 0) {
-        console.error(
+        logError(
           `Required cases that did not run: ${offlineEvidence.summary.notRunCaseIds.join(', ')}`,
         );
       }
@@ -1446,9 +1699,9 @@ const executeOfflineGate = async ({ strict = false } = {}) => {
       };
     }
     if (offlineEvidence.summary.strictReady) {
-      console.log('\nCollaboration P1-P7 offline gate passed.');
+      log('\nCollaboration P1-P7 offline gate passed.');
     } else {
-      console.log([
+      log([
         '',
         'Collaboration P1-P7 offline contract passed.',
         'Strict real acceptance is blocked because one or more platform fence positives did not run.',
@@ -1575,6 +1828,10 @@ const executeRealGate = async (offline) => {
 };
 
 const strict = argv.includes('--strict') || argv.includes('--real');
+if (argv.includes('--self-test')) {
+  console.log(JSON.stringify(await runGateSelfTest(), null, 2));
+  process.exit(0);
+}
 if (nodeTestMode) {
   const { default: test } = await import('node:test');
   test('collaboration_gate_runs_all_required_cases', async () => {
