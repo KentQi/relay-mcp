@@ -40,6 +40,7 @@ const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
 const STORE_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs');
 const SCHEDULER_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'scheduler.mjs');
 const COORDINATOR_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'coordinator.mjs');
+const FINALIZE_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'finalize.mjs');
 const CLAUDE_BROKER_MODULE = path.join(
   ROOT,
   'src',
@@ -3051,6 +3052,60 @@ test('release_failure_preserves_committed_result_and_owner_record', async () => 
   }
 });
 
+test('run_lock_release_failure_is_recorded_in_the_recovery_receipt', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const runId = 'run-release-diagnostic';
+    let injectReleaseFailure = false;
+    const store = new CollabStore({
+      controlRoot: root,
+      faults: {
+        afterOwnedPathQuarantine: async ({ label }) => {
+          if (
+            injectReleaseFailure
+            && label === `run lock for ${runId}`
+          ) {
+            injectReleaseFailure = false;
+            const error = new Error('simulated durable lock release verification failure');
+            error.code = 'SIMULATED_RELEASE_FAILURE';
+            throw error;
+          }
+        },
+      },
+    });
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+    injectReleaseFailure = true;
+
+    const updated = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return {
+        state,
+        events: [{ type: 'release_failure_after_commit' }],
+      };
+    });
+    assert.equal(updated.value, 1);
+
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.value, 1);
+    assert.equal(recovered.recoveryDiagnostics.length, 1);
+    assert.equal(
+      recovered.recoveryDiagnostics[0].code,
+      'run_lock_release_failed',
+    );
+    assert.equal(
+      recovered.recoveryDiagnostics[0].causeCode,
+      'SIMULATED_RELEASE_FAILURE',
+    );
+    assert.equal(recovered.recoveryDiagnostics[0].runId, runId);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('two_processes_cannot_both_acquire_stale_lock', {
   timeout: 30_000,
   skip: process.platform === 'darwin',
@@ -5490,6 +5545,279 @@ test('binding_publication_arms_its_durable_intent_before_ledger_write', async ()
   }
 });
 
+test('base_era_binding_migrates_idempotently_across_the_state_ledger_gap', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T991' });
+  try {
+    const {
+      CollabStore,
+      COLLAB_BINDING_REL,
+      ensureBindingLedger,
+      readClaimGeneration,
+      settleRootBinding,
+    } = await load(STORE_MODULE);
+    const { collabStoreInternals } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const runId = 'run-base-era-binding-migration';
+    const bindingId = 'binding-11111111-1111-4111-8111-111111111111';
+    const baseBinding = {
+      version: 1,
+      bindingId,
+      runId,
+      mode: 'worktree',
+      controlRoot: await realpath(root),
+      initiatorId: 'initiator-1',
+      status: 'active',
+      task: 'T991',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T991',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T991'),
+      createdAt: '2026-12-13T00:00:00.000Z',
+      settledAt: null,
+      settleReason: null,
+    };
+    const bindingPath = path.join(root, COLLAB_BINDING_REL);
+    await writeFile(
+      bindingPath,
+      `${JSON.stringify({ version: 1, bindings: [baseBinding] }, null, 2)}\n`,
+      'utf8',
+    );
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T991',
+        initiatorId: 'initiator-1',
+        status: 'preparing',
+        planRevision: 0,
+        constraints: { version: 1, participants: [] },
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        blocked: null,
+        repositoryIdentity: {
+          version: 1,
+          rootCommits: [managed.baseline],
+        },
+      },
+      rootBindingIntent: undefined,
+      rootBindingHistory: undefined,
+      acceptedCommands: {},
+      cancelled: false,
+    });
+
+    const restarted = new CollabStore({ controlRoot: root });
+    const migrated = await restarted.initializeRun(runId, {});
+    const migratedIntent = migrated.state.rootBindingIntent;
+    assert.equal(migratedIntent.bindingId, bindingId);
+    assert.equal(migratedIntent.generation, 1);
+    assert.equal(migratedIntent.status, 'published');
+    assert.deepEqual(migratedIntent.migration, {
+      version: 1,
+      kind: 'base-era-binding-v1',
+      approved: true,
+      sourceRecordDigest: collabStoreInternals.digestOf(baseBinding),
+    });
+    assert.deepEqual(
+      migrated.state.rootBindingHistory.map((entry) => entry.status),
+      ['published'],
+    );
+    assert.equal(migrated.state.run.repositoryIdentity.version, 3);
+
+    const migratedLedger = JSON.parse(await readFile(bindingPath, 'utf8'));
+    const migratedBinding = migratedLedger.bindings.find((item) => item.runId === runId);
+    assert.equal(migratedBinding.generation, 1);
+    assert.equal(migratedBinding.schemaVersion, 2);
+    assert.deepEqual(migratedBinding.migration, migratedIntent.migration);
+
+    delete migratedBinding.generation;
+    delete migratedBinding.schemaVersion;
+    delete migratedBinding.migration;
+    await writeFile(bindingPath, `${JSON.stringify(migratedLedger, null, 2)}\n`, 'utf8');
+
+    const settled = await settleRootBinding({
+      controlRoot: root,
+      runId,
+      task: 'T991',
+      reason: 'base-era migration crash-gap replay',
+      requireCurrentGeneration: true,
+    });
+    assert.equal(settled.status, 'settled');
+    const after = await restarted.recover(runId);
+    assert.equal(after.state.rootBindingIntent.status, 'settled');
+    assert.deepEqual(
+      after.state.rootBindingHistory.map((entry) => entry.status),
+      ['published', 'settled'],
+    );
+    const finalLedger = JSON.parse(await readFile(bindingPath, 'utf8'));
+    assert.equal(
+      finalLedger.bindings.find((item) => item.runId === runId).generation,
+      1,
+    );
+
+    const beforeReplay = await restarted.recover(runId);
+    const replay = await restarted.initializeRun(runId, {});
+    assert.deepEqual(
+      replay.state.rootBindingIntent,
+      beforeReplay.state.rootBindingIntent,
+    );
+    assert.deepEqual(
+      replay.state.rootBindingHistory,
+      beforeReplay.state.rootBindingHistory,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('repository_instance_identity_creation_is_atomic_under_256_way_concurrency', {
+  timeout: 60_000,
+}, async () => {
+  const root = await makeRoot('relay-collab-identity-race-');
+  try {
+    await execFile('git', ['init', '-q', root]);
+    await execFile('git', ['-C', root, 'config', 'user.name', 'Relay Fixture']);
+    await execFile('git', ['-C', root, 'config', 'user.email', 'relay@example.invalid']);
+    await execFile('git', ['-C', root, 'add', '.']);
+    await execFile('git', ['-C', root, 'commit', '-qm', 'identity race baseline']);
+
+    const { CollabStore } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    const settled = await Promise.allSettled(
+      Array.from({ length: 256 }, (_, index) => {
+        const runId = `run-identity-race-${String(index).padStart(3, '0')}`;
+        return store.initializeRun(runId, {
+          run: {
+            runId,
+            controlRoot: root,
+            mode: 'result',
+            task: null,
+            status: 'active',
+          },
+          cancelled: false,
+        });
+      }),
+    );
+    const failures = settled
+      .filter((result) => result.status === 'rejected')
+      .map((result) => ({
+        code: result.reason?.code || null,
+        message: result.reason?.message || String(result.reason),
+      }));
+    assert.deepEqual(failures, []);
+    const instanceIds = new Set(settled.map((result) => (
+      result.value.state.run.repositoryIdentity.cloneInstanceId
+    )));
+    assert.equal(instanceIds.size, 1, JSON.stringify([...instanceIds]));
+    assert.equal(settled[0].value.state.run.repositoryIdentity.version, 3);
+    const commonDir = (await execFile('git', ['-C', root, 'rev-parse', '--git-common-dir']))
+      .stdout.trim();
+    const commonDirReal = await realpath(path.resolve(root, commonDir));
+    const identity = JSON.parse(await readFile(
+      path.join(commonDirReal, 'relay-mcp-repository-identity.json'),
+      'utf8',
+    ));
+    assert.equal([...instanceIds][0], identity.instanceId);
+    assert.deepEqual(
+      (await readdir(commonDirReal)).filter((name) => name.includes('.tmp')),
+      [],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('binding_settlement_rejects_terminal_intent_and_history_chain_corruption', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T992' });
+  try {
+    const {
+      CollabStore,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+      settleRootBinding,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const runId = 'run-binding-history-state-machine';
+    const store = new CollabStore({ controlRoot: root });
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T992',
+        initiatorId: 'initiator-1',
+        status: 'active',
+        planRevision: 0,
+        constraints: { version: 1, participants: [] },
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    await publishRootBinding({
+      controlRoot: root,
+      runId,
+      mode: 'worktree',
+      task: 'T992',
+      initiatorId: 'initiator-1',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T992',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T992'),
+    });
+    await store.transact(runId, {}, (state) => {
+      state.rootBindingIntent.status = 'settled';
+      return { state };
+    });
+
+    const terminalIntent = await settleRootBinding({
+      controlRoot: root,
+      runId,
+      task: 'T992',
+      reason: 'must reject premature terminal intent',
+      requireCurrentGeneration: true,
+    }).then(() => null, (error) => error);
+    assert.equal(
+      terminalIntent?.code,
+      'binding_history_corrupt',
+      String(terminalIntent?.stack || ''),
+    );
+
+    await store.transact(runId, {}, (state) => {
+      state.rootBindingIntent.status = 'published';
+      state.rootBindingHistory.at(-1).digest = `sha256:${'0'.repeat(64)}`;
+      return { state };
+    });
+    const brokenDigest = await settleRootBinding({
+      controlRoot: root,
+      runId,
+      task: 'T992',
+      reason: 'must reject broken history digest',
+      requireCurrentGeneration: true,
+    }).then(() => null, (error) => error);
+    assert.equal(
+      brokenDigest?.code,
+      'binding_history_corrupt',
+      String(brokenDigest?.stack || ''),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('binding_absence_requires_never_armed_intent_and_replays_idempotently', async () => {
   const root = await makeRoot();
   try {
@@ -5620,12 +5948,23 @@ test('cancelled_turn_requires_structured_terminal_proof_before_settlement', asyn
     );
     const recovered = await store.recover(runId);
     const proof = recovered.state.run.turns[0].terminationEvidence;
-    assert.equal(proof.version, 1);
+    assert.equal(proof.version, 2);
     assert.equal(proof.runId, runId);
     assert.equal(proof.turnId, turnId);
     assert.equal(proof.callRef, callRef);
+    assert.equal(proof.dispatchId, null);
+    assert.equal(proof.effectGeneration, null);
     assert.equal(proof.status, 'terminated');
+    assert.deepEqual(proof.terminal, {
+      version: 1,
+      source: 'provider',
+      identifier: `synthetic:${callRef}`,
+      terminalStatus: 'terminated',
+    });
     assert.equal(proof.termination.exited, true);
+    assert.equal(proof.termination.source, 'provider');
+    assert.equal(proof.termination.terminalStatus, 'terminated');
+    assert.equal(proof.isolation, null);
     assert.match(proof.digest, /^sha256:[a-f0-9]{64}$/);
 
     const repeated = await scheduler.reconcileCancelledTurns(runId);
@@ -6532,6 +6871,160 @@ test('cancel_replay_after_restart_consumes_new_termination_probe', { timeout: 30
   }
 });
 
+test('first_pending_cancel_settlement_request_is_immutable', {
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot();
+  await makeManagedWorktreeFixture(root, { task: 'T993' });
+  let handle = null;
+  const startedTurn = deferred();
+  const releaseTurn = deferred();
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const {
+      CollabStore,
+      COLLAB_SETTLEMENT_INDEX_REL,
+    } = await load(STORE_MODULE);
+    const adapter = createSyntheticAdapter({
+      adapterId: 'synthetic',
+      script: async () => {
+        startedTurn.resolve();
+        await releaseTurn.promise;
+        return { outcome: 'propose', body: { stale: true } };
+      },
+    });
+    let cancelCalls = 0;
+    adapter.cancelTurn = async (turn) => {
+      cancelCalls += 1;
+      return {
+        status: 'unknown',
+        callRef: turn.callRef,
+        message: 'fixture cancellation remains pending',
+      };
+    };
+    adapter.setStateProbe((callRef) => ({
+      status: 'unknown',
+      callRef,
+      evidence: {
+        turnId: 'turn-n1',
+        terminalStatus: 'unknown',
+      },
+    }));
+    const store = new CollabStore({ controlRoot: root });
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      adapters: { 'worker-a': adapter },
+      worktreeManager: syntheticWorktreeManagerFor(root),
+      writerInventory: async () => [],
+    });
+    const client = handle.createBrokerClient('initiator');
+    const participants = [{
+      participantId: 'worker-a',
+      adapterId: 'synthetic',
+      role: 'worker',
+      writeScope: [],
+    }];
+    const started = await client.invoke({
+      root: await realpath(root),
+      action: 'start',
+      mode: 'worktree',
+      task: 'T993',
+      constraints: {
+        version: 1,
+        participants,
+        allowedModes: ['worktree'],
+        returnTo: 'managed',
+        acceptance: 'node --test fixture.mjs',
+      },
+      requestId: 'immutable-settlement-start',
+    });
+    assert.equal(started.receipt.status, 'accepted', JSON.stringify(started));
+    const runId = started.receipt.details.runId;
+    const planned = await client.invoke({
+      root: await realpath(root),
+      action: 'plan',
+      runId,
+      expectedPlanRevision: 0,
+      participants,
+      nodes: [{
+        nodeId: 'node-a',
+        participantId: 'worker-a',
+        role: 'worker',
+        nodeRevision: 1,
+        grantVersion: 1,
+        dependsOn: [],
+        inputRefs: [],
+        writeScope: [],
+      }],
+      requestId: 'immutable-settlement-plan',
+    });
+    assert.equal(planned.receipt.status, 'completed', JSON.stringify(planned));
+    await startedTurn.promise;
+
+    const firstRequest = {
+      root: await realpath(root),
+      action: 'cancel',
+      runId,
+      requestId: 'cancel-settlement-first-request',
+    };
+    const first = await client.invoke(firstRequest);
+    assert.equal(first?.receipt?.status, 'effect_unknown', JSON.stringify(first));
+    const afterFirst = await store.recover(runId);
+    assert.equal(afterFirst.state.cancelSettlement.status, 'pending');
+    assert.equal(
+      afterFirst.state.cancelSettlement.requestId,
+      firstRequest.requestId,
+    );
+    const firstIndex = JSON.parse(await readFile(
+      path.join(root, COLLAB_SETTLEMENT_INDEX_REL),
+      'utf8',
+    ));
+    assert.equal(firstIndex.entries.length, 1);
+    assert.equal(firstIndex.entries[0].runId, runId);
+    assert.equal(firstIndex.entries[0].requestId, firstRequest.requestId);
+    assert.equal(firstIndex.entries[0].requestDigest, afterFirst.state.cancelSettlement.requestDigest);
+    await rm(path.join(root, COLLAB_SETTLEMENT_INDEX_REL));
+
+    const second = await client.invoke({
+      ...firstRequest,
+      requestId: 'cancel-settlement-second-request',
+    });
+    assert.equal(second.receipt.status, 'rejected', JSON.stringify(second));
+    assert.equal(second.receipt.code, 'cancel_settlement_conflict');
+    const afterSecond = await store.recover(runId);
+    assert.equal(afterSecond.state.cancelSettlement.status, 'pending');
+    assert.equal(
+      afterSecond.state.cancelSettlement.requestId,
+      firstRequest.requestId,
+    );
+    assert.equal(
+      afterSecond.state.cancelSettlement.requestDigest,
+      afterFirst.state.cancelSettlement.requestDigest,
+    );
+    assert.deepEqual(
+      afterSecond.state.cancelSettlement.request,
+      firstRequest,
+    );
+    const repairedIndex = JSON.parse(await readFile(
+      path.join(root, COLLAB_SETTLEMENT_INDEX_REL),
+      'utf8',
+    ));
+    assert.equal(repairedIndex.entries.length, 1);
+    assert.equal(repairedIndex.entries[0].requestId, firstRequest.requestId);
+    assert.equal(
+      repairedIndex.entries[0].requestDigest,
+      afterFirst.state.cancelSettlement.requestDigest,
+    );
+    assert.equal(cancelCalls, 1);
+  } finally {
+    releaseTurn.resolve();
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('pending_cancel_settlement_restart_fails_closed_on_corrupt_control_ledger', async () => {
   const root = await makeRoot();
   await makeManagedWorktreeFixture(root, { task: 'T984' });
@@ -6817,6 +7310,107 @@ test('pending_cancel_census_recovers_a_run_without_start_intent', async () => {
   }
 });
 
+test('pending_cancel_census_seeds_state_from_the_durable_index_gap', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T990' });
+  let handle = null;
+  try {
+    const {
+      CollabStore,
+      COLLAB_BINDING_REL,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+      recordSettlementIndexEntry,
+    } = await load(STORE_MODULE);
+    const { collabRequestDigest } = await load(CONTRACT_MODULE);
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-index-before-settlement-state';
+    const participant = {
+      participantId: 'worker-a',
+      adapterId: 'synthetic',
+      role: 'worker',
+      writeScope: [],
+    };
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T990',
+        initiatorId: 'initiator-1',
+        planRevision: 0,
+        constraints: { version: 1, participants: [participant] },
+        participants: [participant],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    await publishRootBinding({
+      controlRoot: root,
+      runId,
+      mode: 'worktree',
+      task: 'T990',
+      initiatorId: 'initiator-1',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T990',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T990'),
+    });
+    const request = {
+      root: await realpath(root),
+      action: 'cancel',
+      runId,
+      requestId: 'census-index-state-gap',
+    };
+    await recordSettlementIndexEntry({
+      controlRoot: root,
+      runId,
+      request,
+      requestDigest: collabRequestDigest(request),
+      status: 'pending',
+    });
+    const before = await store.recover(runId);
+    assert.equal(before.state.cancelSettlement, undefined);
+
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      worktreeManager: syntheticWorktreeManagerFor(root),
+      writerInventory: async () => [],
+    });
+    const recovered = await store.recover(runId);
+    assert.equal(
+      recovered.state.cancelSettlement?.status,
+      'settled',
+      JSON.stringify(recovered.state.cancelSettlement),
+    );
+    assert.equal(
+      recovered.state.cancelSettlement.requestId,
+      request.requestId,
+    );
+    const bindings = JSON.parse(
+      await readFile(path.join(root, COLLAB_BINDING_REL), 'utf8'),
+    ).bindings;
+    assert.equal(
+      bindings.filter((item) => item.runId === runId && item.status === 'settled').length,
+      1,
+    );
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('pending_cancel_census_fails_closed_on_a_bound_corrupt_run', async () => {
   const root = await makeRoot();
   const managed = await makeManagedWorktreeFixture(root, { task: 'T989' });
@@ -6879,13 +7473,170 @@ test('pending_cancel_census_fails_closed_on_a_bound_corrupt_run', async () => {
     handle = startup.startedHandle || null;
     assert.equal(
       startup.error?.code,
-      'cancel_settlement_census_failed',
+      'binding_recovery_census_failed',
       String(startup.error?.stack || ''),
     );
     assert.equal(startup.error?.runId, runId);
     assert.equal(startup.error?.cause?.code, 'committed_history_corrupt');
   } finally {
     if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('cancel_settlement_census_ignores_unrelated_corrupt_runs', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  try {
+    const {
+      CollabStore,
+      ensureBindingLedger,
+    } = await load(STORE_MODULE);
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const unrelatedRunId = 'run-unrelated-corrupt-census';
+    await store.initializeRun(unrelatedRunId, {
+      run: {
+        runId: unrelatedRunId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        task: null,
+        status: 'completed',
+      },
+      cancelled: false,
+    });
+    const unrelatedDir = await store.runDir(unrelatedRunId);
+    await truncate(path.join(unrelatedDir, 'ledger.log'), 1);
+
+    handle = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      writerInventory: async () => [],
+    });
+    assert.ok(handle);
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('cancel_settlement_census_fails_closed_for_an_active_binding_with_no_run', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T994' });
+  try {
+    const {
+      CollabStore,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+    } = await load(STORE_MODULE);
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-active-binding-without-ledger';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T994',
+        initiatorId: 'initiator-1',
+        planRevision: 0,
+        constraints: { version: 1, participants: [] },
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        status: 'active',
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    await publishRootBinding({
+      controlRoot: root,
+      runId,
+      mode: 'worktree',
+      task: 'T994',
+      initiatorId: 'initiator-1',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T994',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T994'),
+    });
+    await rm(await store.runDir(runId), { recursive: true, force: true });
+
+    const startup = await startCoordinator({
+      controlRoot: root,
+      store,
+      brokers: [initiatorBroker()],
+      worktreeManager: syntheticWorktreeManagerFor(root),
+      writerInventory: async () => [],
+    }).then((started) => ({ started }), (error) => ({ error }));
+    if (startup.started) await startup.started.close().catch(() => {});
+    assert.equal(
+      startup.error?.code,
+      'binding_recovery_census_failed',
+      String(startup.error?.stack || ''),
+    );
+    assert.equal(startup.error?.runId, runId);
+    assert.equal(startup.error?.cause?.code, 'run_not_initialized');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('cancel_settlement_index_enforces_a_bounded_visible_backlog', async () => {
+  const root = await makeRoot();
+  try {
+    const {
+      COLLAB_SETTLEMENT_INDEX_REL,
+      MAX_SETTLEMENT_INDEX_ENTRIES,
+      readSettlementIndex,
+    } = await load(STORE_MODULE);
+    const rootReal = await realpath(root);
+    await mkdir(path.dirname(path.join(root, COLLAB_SETTLEMENT_INDEX_REL)), {
+      recursive: true,
+      mode: 0o700,
+    });
+    const entries = Array.from(
+      { length: MAX_SETTLEMENT_INDEX_ENTRIES + 1 },
+      (_, index) => {
+        const runId = `run-settlement-backlog-${index}`;
+        return {
+          version: 1,
+          runId,
+          requestId: `cancel-${index}`,
+          requestDigest: `sha256:${'0'.repeat(64)}`,
+          status: 'pending',
+          attempts: 1,
+          updatedAt: '2026-12-13T00:00:00.000Z',
+          request: {
+            root: rootReal,
+            action: 'cancel',
+            runId,
+            requestId: `cancel-${index}`,
+          },
+        };
+      },
+    );
+    await writeFile(
+      path.join(root, COLLAB_SETTLEMENT_INDEX_REL),
+      `${JSON.stringify({
+        controlRoot: rootReal,
+        version: 1,
+        entries,
+      }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      readSettlementIndex(root),
+      { code: 'cancel_settlement_index_limit' },
+    );
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -7294,6 +8045,7 @@ test('legacy_guard_replay_cost_is_bounded', async (t) => {
       return value;
     });
     let count = 0;
+    let priorSize = 0;
     for (const size of [0, 100, 1000]) {
       while (count < size) {
         await Promise.all(Array.from({ length: 20 }, () => writeRun(count++)));
@@ -7304,8 +8056,9 @@ test('legacy_guard_replay_cost_is_bounded', async (t) => {
         const result = await guard();
         t.diagnostic(JSON.stringify({ size, pass, ledgerBytes, replayed, ms: performance.now() - start }));
         assert.equal(result.allowed, true, JSON.stringify(result));
-        assert.equal(replayed, size);
+        assert.equal(replayed, pass === 'first' ? size - priorSize : 0);
       }
+      priorSize = size;
     }
     const file = path.join(dir(0), 'ledger.log');
     const before = await stat(file);
@@ -7320,7 +8073,7 @@ test('legacy_guard_replay_cost_is_bounded', async (t) => {
   }
 });
 
-test('legacy_guard_replays_committed_history_without_unsafe_metadata_cache', async () => {
+test('legacy_guard_reuses_boundary_commits_without_replaying_ledger_bytes', async () => {
   const root = await makeRoot();
   try {
     const {
@@ -7365,7 +8118,7 @@ test('legacy_guard_replays_committed_history_without_unsafe_metadata_cache', asy
     } finally {
       handlePrototype.read = originalRead;
     }
-    assert.ok(committedReads > 0, 'repeat legacy guard must replay committed history');
+    assert.equal(committedReads, 0, 'repeat legacy guard must use the exact boundary commit');
     assert.equal(repeated.allowed, true, JSON.stringify(repeated));
 
     const ledgerPath = path.join(root, '.relay', 'collab', runId, 'ledger.log');
@@ -7391,15 +8144,13 @@ test('legacy_guard_replays_committed_history_without_unsafe_metadata_cache', asy
     } finally {
       handlePrototype.read = originalRead;
     }
-    assert.equal(committedReads, 1, 'atomic replacement must invalidate the I/O cache');
+    assert.equal(committedReads, 1, 'ledger identity changes invalidate the bounded authority cache');
     assert.equal(replaced.allowed, true, JSON.stringify(replaced));
 
-    const beforeCorruption = await stat(ledgerPath);
-    const originalText = originalLedger.toString('utf8');
-    const corruptedText = originalText.replace('"status":"completed"', '"status":"cancelled"');
-    assert.equal(Buffer.byteLength(corruptedText), originalLedger.length);
-    await writeFile(ledgerPath, corruptedText, { mode: 0o600 });
-    await utimes(ledgerPath, beforeCorruption.atime, beforeCorruption.mtime);
+    const boundaryPath = path.join(path.dirname(ledgerPath), 'boundary.json');
+    const boundary = JSON.parse(await readFile(boundaryPath, 'utf8'));
+    boundary.headDigest = `sha256:${'0'.repeat(64)}`;
+    await writeFile(boundaryPath, `${JSON.stringify(boundary)}\n`, { mode: 0o600 });
     const corrupted = await guard();
     assert.equal(corrupted.allowed, false, JSON.stringify(corrupted));
     assert.equal(corrupted.code, 'durable_run_authority_ambiguous');
@@ -7520,8 +8271,160 @@ test('boundary_publication_preserves_a_replaced_temp_file', async () => {
     assert.deepEqual(await readFile(boundaryPath), targetBefore);
     const tempNames = (await readdir(runDir))
       .filter((name) => name.startsWith('.boundary.json.') && name.endsWith('.tmp'));
-    assert.equal(tempNames.length, 1);
-    assert.deepEqual(await readFile(path.join(runDir, tempNames[0])), replacementBytes);
+    assert.equal(tempNames.length, 0);
+    const quarantineDir = path.join(runDir, '.quarantine');
+    const quarantined = await readdir(quarantineDir);
+    assert.equal(quarantined.length, 1, JSON.stringify(quarantined));
+    assert.deepEqual(
+      await readFile(path.join(quarantineDir, quarantined[0])),
+      replacementBytes,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('boundary_cleanup_quarantines_a_replacement_after_identity_verification', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const runId = 'run-boundary-temp-post-check-replacement';
+    const initialStore = new CollabStore({ controlRoot: root });
+    await initialStore.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+    const runDir = await initialStore.runDir(runId);
+    const replacementBytes = Buffer.from('{"replacement_after_check":true}\n');
+    let removedPath = null;
+    let ownedBytes = null;
+    const store = new CollabStore({
+      controlRoot: root,
+      faults: {
+        async afterBoundaryTempSync() {
+          throw Object.assign(new Error('stop after temporary file sync'), {
+            code: 'fixture_stop_after_temp_sync',
+          });
+        },
+        async beforeOwnedPathRemoval({ path: target, identity, label }) {
+          if (label !== 'committed boundary temporary file') return;
+          assert.equal(typeof identity.dev, 'string');
+          assert.equal(typeof identity.ino, 'string');
+          removedPath = target;
+          await rename(target, `${target}.owner`);
+          await writeFile(target, replacementBytes, { mode: 0o600 });
+        },
+      },
+    });
+    const result = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    }).then(() => null, (error) => error);
+    assert.equal(result?.code, 'boundary_publish_failed', String(result?.stack || ''));
+    assert.ok(removedPath);
+    ownedBytes = await readFile(`${removedPath}.owner`, 'utf8');
+    assert.match(ownedBytes, /"seq": 2/);
+    await assert.rejects(stat(removedPath), (error) => error?.code === 'ENOENT');
+    const quarantineDir = path.join(runDir, '.quarantine');
+    const quarantined = await readdir(quarantineDir);
+    assert.equal(quarantined.length, 1, JSON.stringify(quarantined));
+    assert.deepEqual(
+      await readFile(path.join(quarantineDir, quarantined[0])),
+      replacementBytes,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('reclaimer_release_quarantines_a_replacement_after_identity_verification', async () => {
+  const root = await makeRoot();
+  try {
+    const { CollabStore } = await load(STORE_MODULE);
+    const initialStore = new CollabStore({ controlRoot: root });
+    const runId = 'run-reclaimer-post-check-replacement';
+    await initialStore.initializeRun(runId, {
+      run: { runId, controlRoot: await realpath(root), planRevision: 0 },
+      value: 0,
+    });
+    const exited = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const deadPid = exited.pid;
+    await new Promise((resolve, reject) => {
+      exited.once('error', reject);
+      exited.once('close', resolve);
+    });
+    const lockDir = path.join(root, '.relay', 'collab', '.locks');
+    const lockPath = path.join(lockDir, `${runId}.lock`);
+    const reclaimPath = path.join(lockDir, `${runId}.reclaim`);
+    await writeFile(lockPath, `${JSON.stringify({
+      version: 2,
+      pid: deadPid,
+      startToken: 'dead-owner-before-reclaimer-window',
+      startTokenVersion: 1,
+      acquiredAt: '2026-12-13T00:00:00.000Z',
+      runId,
+      token: 'dead-owner-before-reclaimer-window',
+      generation: 'dead-owner-before-reclaimer-window',
+    })}\n`, { mode: 0o600 });
+    const replacementBytes = Buffer.from('{"same_token_replacement":true}\n');
+    let hookCalls = 0;
+    const hookTargets = [];
+    const quarantineResults = [];
+    let replacementInode = null;
+    const store = new CollabStore({
+      controlRoot: root,
+      faults: {
+        async beforeOwnedPathRemoval({ path: target, identity, label }) {
+          hookCalls += 1;
+          hookTargets.push(target);
+          assert.equal(typeof identity.dev, 'string');
+          assert.equal(typeof identity.ino, 'string');
+          if (!target.endsWith(`.locks/${runId}.reclaim`)) return;
+          assert.match(label, /reclaimer/);
+          await rename(target, `${target}.owner`);
+          await writeFile(target, replacementBytes, { mode: 0o600 });
+          replacementInode = (await lstat(target, { bigint: true })).ino.toString();
+          assert.notEqual(replacementInode, identity.ino);
+        },
+        async afterOwnedPathQuarantine(result) {
+          quarantineResults.push({
+            ...result,
+            content: (await readFile(result.quarantinedPath)).toString('utf8'),
+            replacementInode,
+          });
+        },
+      },
+    });
+    const result = await store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    }).then(() => null, (error) => error);
+    assert.ok(hookCalls >= 1);
+    assert.equal(
+      result?.code,
+      'run_reclaimer_release_conflict',
+      JSON.stringify({
+        resultCode: result?.code || null,
+        resultMessage: result?.message || null,
+        hookTargets,
+        quarantineResults,
+      }),
+    );
+    await assert.rejects(stat(reclaimPath), (error) => error?.code === 'ENOENT');
+    const quarantineDir = path.join(lockDir, '.quarantine');
+    const quarantined = await readdir(quarantineDir);
+    let replacementName = null;
+    for (const name of quarantined) {
+      if ((await readFile(path.join(quarantineDir, name))).equals(replacementBytes)) {
+        replacementName = name;
+        break;
+      }
+    }
+    assert.ok(replacementName, JSON.stringify(quarantined));
+    assert.deepEqual(
+      await readFile(path.join(quarantineDir, replacementName)),
+      replacementBytes,
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -7680,6 +8583,7 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
       checkLegacyWriter,
       ensureBindingLedger,
       rebindRunRoot,
+      readRepositoryBindingEvidence,
       collabStoreInternals,
     } = await load(STORE_MODULE);
     await ensureBindingLedger(root);
@@ -7700,6 +8604,7 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
 
     await cp(root, movedRoot, { recursive: true });
     await rm(root, { recursive: true, force: true });
+    const movedEvidence = await readRepositoryBindingEvidence(movedRoot);
     const movedInfo = await lstat(movedRoot, { bigint: true });
     assert.notEqual(
       movedInfo.ino.toString(),
@@ -7726,6 +8631,7 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
       expectedRepositoryDigest: collabStoreInternals.digestOf(
         original.state.run.repositoryIdentity,
       ),
+      expectedRepositoryHeadDigest: (await readRepositoryBindingEvidence(unrelatedRoot)).headDigest,
       confirm: true,
     }).then(() => null, (error) => error);
     assert.equal(unrelated?.code, 'root_rebind_repository_mismatch', unrelated?.stack);
@@ -7747,6 +8653,7 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
       expectedRepositoryDigest: collabStoreInternals.digestOf(
         original.state.run.repositoryIdentity,
       ),
+      expectedRepositoryHeadDigest: (await readRepositoryBindingEvidence(corruptRoot)).headDigest,
       confirm: true,
     }).then(() => null, (error) => error);
     assert.equal(corrupt?.code, 'committed_history_corrupt', corrupt?.stack);
@@ -7758,6 +8665,7 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
       expectedRepositoryDigest: collabStoreInternals.digestOf(
         original.state.run.repositoryIdentity,
       ),
+      expectedRepositoryHeadDigest: movedEvidence.headDigest,
       confirm: true,
     }).then(() => null, (error) => error);
     assert.equal(wrongEvidence?.code, 'root_rebind_evidence_mismatch', wrongEvidence?.stack);
@@ -7781,6 +8689,7 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
       expectedRepositoryDigest: collabStoreInternals.digestOf(
         original.state.run.repositoryIdentity,
       ),
+      expectedRepositoryHeadDigest: movedEvidence.headDigest,
       confirm: true,
     });
     assert.equal(rebound.ok, true);
@@ -7805,6 +8714,187 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
     await rm(movedRoot, { recursive: true, force: true });
     await rm(unrelatedRoot, { recursive: true, force: true });
     await rm(corruptRoot, { recursive: true, force: true });
+  }
+});
+
+test('root_rebind_cas_rejects_a_no_op_boundary_advance_at_the_transaction_window', async () => {
+  const root = await makeRoot();
+  const movedRoot = `${root}-rebind-cas`;
+  let cleanupRoot = root;
+  try {
+    await execFile('git', ['init', '-q', root]);
+    await execFile('git', ['-C', root, 'config', 'user.name', 'Relay Fixture']);
+    await execFile('git', ['-C', root, 'config', 'user.email', 'relay@example.invalid']);
+    await writeFile(path.join(root, 'repo-marker.txt'), 'rebind CAS baseline\n');
+    await execFile('git', ['-C', root, 'add', '.']);
+    await execFile('git', ['-C', root, 'commit', '-qm', 'rebind CAS baseline']);
+
+    const {
+      CollabStore,
+      ensureBindingLedger,
+      rebindRunRoot,
+      readRepositoryBindingEvidence,
+      collabStoreInternals,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-rebind-boundary-cas';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        task: null,
+        status: 'completed',
+      },
+      cancelled: false,
+    });
+    const original = await store.recover(runId);
+    await cp(root, movedRoot, { recursive: true });
+    await rm(root, { recursive: true, force: true });
+    cleanupRoot = movedRoot;
+    const evidence = await readRepositoryBindingEvidence(movedRoot);
+    const movedStore = new CollabStore({ controlRoot: movedRoot });
+    let raceBoundary = null;
+    const raced = await rebindRunRoot({
+      controlRoot: movedRoot,
+      runId,
+      expectedBoundaryHead: original.boundary.headDigest,
+      expectedRepositoryDigest: collabStoreInternals.digestOf(
+        original.state.run.repositoryIdentity,
+      ),
+      expectedRepositoryHeadDigest: evidence.headDigest,
+      confirm: true,
+      faults: {
+        async beforeRebindTransaction() {
+          await movedStore.transact(runId, {}, (state) => ({ state }));
+          raceBoundary = await movedStore.recover(runId);
+        },
+      },
+    }).then(() => null, (error) => error);
+    assert.equal(
+      raced?.code,
+      'root_rebind_stale_evidence',
+      String(raced?.stack || ''),
+    );
+    assert.ok(raceBoundary);
+    assert.notEqual(raceBoundary.boundary.headDigest, original.boundary.headDigest);
+    assert.equal(
+      (await movedStore.recover(runId)).boundary.headDigest,
+      raceBoundary.boundary.headDigest,
+    );
+
+    const retried = await rebindRunRoot({
+      controlRoot: movedRoot,
+      runId,
+      expectedBoundaryHead: raceBoundary.boundary.headDigest,
+      expectedRepositoryDigest: collabStoreInternals.digestOf(
+        original.state.run.repositoryIdentity,
+      ),
+      expectedRepositoryHeadDigest: evidence.headDigest,
+      confirm: true,
+    });
+    assert.equal(retried.ok, true);
+  } finally {
+    await rm(cleanupRoot, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+    await rm(movedRoot, { recursive: true, force: true });
+  }
+});
+
+test('root_rebind_accepts_unrelated_ref_churn_with_explicit_current_head_evidence', async () => {
+  const root = await makeRoot();
+  const movedRoot = `${root}-ref-churn`;
+  let cleanupRoot = root;
+  try {
+    await execFile('git', ['init', '-q', root]);
+    await execFile('git', ['-C', root, 'config', 'user.name', 'Relay Fixture']);
+    await execFile('git', ['-C', root, 'config', 'user.email', 'relay@example.invalid']);
+    await writeFile(path.join(root, 'repo-marker.txt'), 'head evidence baseline\n');
+    await execFile('git', ['-C', root, 'add', '.']);
+    await execFile('git', ['-C', root, 'commit', '-qm', 'head evidence baseline']);
+
+    const {
+      CollabStore,
+      ensureBindingLedger,
+      rebindRunRoot,
+      readRepositoryBindingEvidence,
+      collabStoreInternals,
+    } = await load(STORE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-rebind-unrelated-ref-churn';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        task: null,
+        status: 'completed',
+      },
+      cancelled: false,
+    });
+    const original = await store.recover(runId);
+    const originalHeadEvidence = await readRepositoryBindingEvidence(root);
+    await cp(root, movedRoot, { recursive: true });
+    await rm(root, { recursive: true, force: true });
+    cleanupRoot = movedRoot;
+
+    const mainBranch = (await execFile('git', [
+      '-C',
+      movedRoot,
+      'symbolic-ref',
+      '--short',
+      'HEAD',
+    ])).stdout.trim();
+    await execFile('git', ['-C', movedRoot, 'checkout', '-qb', 'unrelated']);
+    await writeFile(path.join(movedRoot, 'unrelated.txt'), 'unrelated ref churn\n');
+    await execFile('git', ['-C', movedRoot, 'add', 'unrelated.txt']);
+    await execFile('git', ['-C', movedRoot, 'commit', '-qm', 'unrelated branch update']);
+    await execFile('git', ['-C', movedRoot, 'checkout', '-q', mainBranch]);
+    const currentHeadEvidence = await readRepositoryBindingEvidence(movedRoot);
+    assert.notEqual(
+      currentHeadEvidence.headDigest,
+      originalHeadEvidence.headDigest,
+    );
+
+    const staleHead = await rebindRunRoot({
+      controlRoot: movedRoot,
+      runId,
+      expectedBoundaryHead: original.boundary.headDigest,
+      expectedRepositoryDigest: collabStoreInternals.digestOf(
+        original.state.run.repositoryIdentity,
+      ),
+      expectedRepositoryHeadDigest: originalHeadEvidence.headDigest,
+      confirm: true,
+    }).then(() => null, (error) => error);
+    assert.equal(
+      staleHead?.code,
+      'root_rebind_head_evidence_mismatch',
+      String(staleHead?.stack || ''),
+    );
+
+    const rebound = await rebindRunRoot({
+      controlRoot: movedRoot,
+      runId,
+      expectedBoundaryHead: original.boundary.headDigest,
+      expectedRepositoryDigest: collabStoreInternals.digestOf(
+        original.state.run.repositoryIdentity,
+      ),
+      expectedRepositoryHeadDigest: currentHeadEvidence.headDigest,
+      confirm: true,
+    });
+    assert.equal(rebound.ok, true);
+    assert.equal(rebound.repositoryHeadDigest, currentHeadEvidence.headDigest);
+    const recovered = await new CollabStore({ controlRoot: movedRoot }).recover(runId);
+    assert.equal(
+      recovered.state.run.rootRebind.repositoryHeadDigest,
+      currentHeadEvidence.headDigest,
+    );
+  } finally {
+    await rm(cleanupRoot, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+    await rm(movedRoot, { recursive: true, force: true });
   }
 });
 
@@ -7932,6 +9022,7 @@ test('root_rebind_rejects_a_clone_with_the_same_root_commits', async () => {
       CollabStore,
       ensureBindingLedger,
       rebindRunRoot,
+      readRepositoryBindingEvidence,
       collabStoreInternals,
     } = await load(STORE_MODULE);
     await ensureBindingLedger(root);
@@ -7953,6 +9044,7 @@ test('root_rebind_rejects_a_clone_with_the_same_root_commits', async () => {
       force: true,
     });
     await rm(root, { recursive: true, force: true });
+    const cloneEvidence = await readRepositoryBindingEvidence(cloneRoot);
 
     const clone = await rebindRunRoot({
       controlRoot: cloneRoot,
@@ -7961,6 +9053,7 @@ test('root_rebind_rejects_a_clone_with_the_same_root_commits', async () => {
       expectedRepositoryDigest: collabStoreInternals.digestOf(
         original.state.run.repositoryIdentity,
       ),
+      expectedRepositoryHeadDigest: cloneEvidence.headDigest,
       confirm: true,
     }).then(() => null, (error) => error);
     assert.equal(
@@ -8752,6 +9845,158 @@ test('legacy_writer_guard_version_has_trusted_producer', async () => {
   }
 });
 
+test('finalizer_cancel_returns_effect_unknown_when_binding_settlement_fails', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T995' });
+  try {
+    const {
+      CollabStore,
+      COLLAB_BINDING_REL,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+    } = await load(STORE_MODULE);
+    const { CollabFinalizer } = await load(FINALIZE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-finalizer-binding-settlement-failure';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T995',
+        initiatorId: 'initiator-1',
+        status: 'active',
+        planRevision: 0,
+        constraints: { version: 1, participants: [] },
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    await publishRootBinding({
+      controlRoot: root,
+      runId,
+      mode: 'worktree',
+      task: 'T995',
+      initiatorId: 'initiator-1',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T995',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T995'),
+    });
+    await store.transact(runId, {}, (state) => {
+      state.finalize = {
+        runId,
+        finalizeId: 'finalize-binding-settlement-failure',
+        candidateId: 'candidate-binding-settlement-failure',
+        mode: 'worktree',
+        task: 'T995',
+        status: 'accepted',
+      };
+      state.rootBindingIntent.bindingId = 'binding-99999999-9999-4999-8999-999999999999';
+      return { state };
+    });
+
+    const finalizer = new CollabFinalizer({ controlRoot: root, store });
+    const cancelled = await finalizer.cancel(runId, {
+      requestId: 'finalizer-binding-settlement-failure',
+      reason: 'fixture settlement failure',
+    });
+    assert.equal(cancelled.status, 'effect_unknown', JSON.stringify(cancelled));
+    assert.equal(cancelled.code, 'binding_settlement_failed');
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.finalize.status, 'cancelled');
+    assert.equal(recovered.state.finalize.lastError.code, 'binding_settlement_failed');
+    assert.equal(recovered.state.finalize.lastError.cause.code, 'binding_history_corrupt');
+    const bindings = JSON.parse(
+      await readFile(path.join(root, COLLAB_BINDING_REL), 'utf8'),
+    ).bindings;
+    assert.equal(
+      bindings.find((binding) => binding.runId === runId).status,
+      'active',
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('finalizer_cancel_without_finalize_attempts_binding_settlement', async () => {
+  const root = await makeRoot();
+  const managed = await makeManagedWorktreeFixture(root, { task: 'T996' });
+  try {
+    const {
+      CollabStore,
+      COLLAB_BINDING_REL,
+      ensureBindingLedger,
+      publishRootBinding,
+      readClaimGeneration,
+    } = await load(STORE_MODULE);
+    const { CollabFinalizer } = await load(FINALIZE_MODULE);
+    await ensureBindingLedger(root);
+    const store = new CollabStore({ controlRoot: root });
+    const runId = 'run-finalizer-no-operation-settlement-failure';
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'worktree',
+        task: 'T996',
+        initiatorId: 'initiator-1',
+        status: 'active',
+        planRevision: 0,
+        constraints: { version: 1, participants: [] },
+        participants: [],
+        nodes: [],
+        turns: [],
+        messages: [],
+        results: [],
+        candidates: [],
+        blocked: null,
+      },
+      cancelled: false,
+    });
+    await publishRootBinding({
+      controlRoot: root,
+      runId,
+      mode: 'worktree',
+      task: 'T996',
+      initiatorId: 'initiator-1',
+      executionRoot: managed.executionRoot,
+      executionBranch: 'relay/T996',
+      baseSha: managed.baseline,
+      claimGeneration: await readClaimGeneration(root, 'T996'),
+    });
+    await store.transact(runId, {}, (state) => {
+      state.rootBindingIntent.generation = 2;
+      return { state };
+    });
+
+    const finalizer = new CollabFinalizer({ controlRoot: root, store });
+    const cancelled = await finalizer.cancel(runId, {
+      requestId: 'finalizer-no-operation-settlement-failure',
+      reason: 'fixture no-finalize settlement failure',
+    });
+    assert.equal(cancelled.status, 'effect_unknown', JSON.stringify(cancelled));
+    assert.equal(cancelled.code, 'binding_settlement_failed');
+    const bindings = JSON.parse(
+      await readFile(path.join(root, COLLAB_BINDING_REL), 'utf8'),
+    ).bindings;
+    assert.equal(
+      bindings.find((binding) => binding.runId === runId).status,
+      'active',
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('cancel_without_finalize_releases_only_own_binding', async () => {
   const terminatedRoot = await makeRoot();
   const unknownRoot = await makeRoot();
@@ -9073,7 +10318,7 @@ test('cancel_without_finalize_releases_only_own_binding', async () => {
         root: await realpath(unknownRoot),
         action: 'cancel',
         runId: unknownRunId,
-        requestId: `cancel-with-${turnStatus}-turn`,
+        requestId: 'cancel-with-interrupted-turn',
       });
       assert.equal(interrupted.receipt.status, 'effect_unknown', JSON.stringify(interrupted));
       const bindings = JSON.parse(
@@ -9089,7 +10334,7 @@ test('cancel_without_finalize_releases_only_own_binding', async () => {
       root: await realpath(unknownRoot),
       action: 'cancel',
       runId: unknownRunId,
-      requestId: 'cancel-unknown-effect',
+      requestId: 'cancel-with-interrupted-turn',
     });
     assert.equal(unknownCancel.receipt.status, 'effect_unknown', JSON.stringify(unknownCancel));
     const unknownBindings = JSON.parse(

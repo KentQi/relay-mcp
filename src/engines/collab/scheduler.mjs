@@ -358,21 +358,37 @@ const cancellationRequested = (state, turn = null, node = null) => (
   || node?.status === 'cancelling'
 );
 
-const hasIsolationEvidence = (value) => {
-  if (value === true) return true;
-  if (typeof value === 'string') return value.trim() !== '';
-  if (Array.isArray(value)) return value.some(hasIsolationEvidence);
-  if (!value || typeof value !== 'object') return false;
-  return Object.keys(value).some((key) => hasIsolationEvidence(value[key]));
+const TERMINAL_STATUSES = new Set([
+  'cancelled',
+  'completed',
+  'end_turn',
+  'error',
+  'exited',
+  'failed',
+  'interrupted',
+  'refusal',
+  'terminated',
+]);
+
+const terminalStatusValue = (value, fallback = null) => {
+  const normalized = String(value || fallback || '').trim().toLowerCase();
+  return TERMINAL_STATUSES.has(normalized) ? normalized : null;
 };
+
+const evidenceIdentifier = (...values) => (
+  values.find((value) => typeof value === 'string' && value.trim() !== '') || null
+);
 
 const terminationProofCore = (proof) => ({
   version: proof.version,
   runId: proof.runId,
   turnId: proof.turnId,
   callRef: proof.callRef,
+  dispatchId: proof.dispatchId,
+  effectGeneration: proof.effectGeneration,
   status: proof.status,
   reason: proof.reason,
+  terminal: proof.terminal,
   termination: proof.termination,
   isolation: proof.isolation,
 });
@@ -380,6 +396,10 @@ const terminationProofCore = (proof) => ({
 const buildTerminationProof = (probe, {
   runId,
   turnId,
+  turn = null,
+  dispatchIntent = null,
+  cancelEffect = null,
+  adapterId = null,
   trustedTurnBinding = false,
 }) => {
   if (
@@ -402,6 +422,32 @@ const buildTerminationProof = (probe, {
     return null;
   }
   if (evidenceTurnId === null && !trustedTurnBinding) return null;
+  const expectedCallRef = (
+    turn?.callRef
+    || cancelEffect?.callRef
+    || dispatchIntent?.callRef
+    || null
+  );
+  if (expectedCallRef != null && probe.callRef !== expectedCallRef) return null;
+  if (
+    dispatchIntent?.callRef != null
+    && dispatchIntent.callRef !== probe.callRef
+  ) {
+    return null;
+  }
+  if (
+    turn?.dispatchId
+    && dispatchIntent?.dispatchId
+    && turn.dispatchId !== dispatchIntent.dispatchId
+  ) {
+    return null;
+  }
+  if (
+    cancelEffect?.callRef != null
+    && cancelEffect.callRef !== probe.callRef
+  ) {
+    return null;
+  }
   const termination = clone(
     probe.termination
       ?? probe.evidence?.termination
@@ -413,8 +459,108 @@ const buildTerminationProof = (probe, {
       ?? probe.isolation
       ?? null,
   );
-  if (probe.status === 'terminated' && termination?.exited !== true) return null;
-  if (probe.status === 'isolated' && !hasIsolationEvidence(isolation)) return null;
+  const evidenceStatus = terminalStatusValue(
+    probe.evidence?.terminalStatus
+      ?? probe.terminalStatus
+      ?? termination?.terminalStatus
+      ?? isolation?.terminalStatus,
+  );
+  let terminal = null;
+  let strictTermination = null;
+  let strictIsolation = null;
+  if (probe.status === 'terminated') {
+    if (!termination || termination.exited !== true) return null;
+    const terminationStatus = terminalStatusValue(
+      termination.terminalStatus,
+      evidenceStatus || 'terminated',
+    );
+    if (!terminationStatus || (evidenceStatus && terminationStatus !== evidenceStatus)) {
+      return null;
+    }
+    const processIdentifier = evidenceIdentifier(
+      termination.processIdentifier,
+      termination.processId,
+      termination.pid == null ? null : String(termination.pid),
+      probe.evidence?.processIdentifier,
+    );
+    const declaredSource = termination.source
+      ?? probe.evidence?.terminalSource
+      ?? probe.terminalSource;
+    const source = ['provider', 'process'].includes(declaredSource)
+      ? declaredSource
+      : processIdentifier
+        ? 'process'
+        : 'provider';
+    const identifier = source === 'process'
+      ? evidenceIdentifier(
+          processIdentifier,
+          termination.sourceIdentifier,
+          termination.identifier,
+          probe.evidence?.terminalIdentifier,
+          probe.terminalIdentifier,
+          adapterId && probe.callRef ? `${adapterId}:${probe.callRef}` : null,
+        )
+      : evidenceIdentifier(
+          termination.sourceIdentifier,
+          termination.identifier,
+          probe.evidence?.terminalIdentifier,
+          probe.terminalIdentifier,
+          adapterId && probe.callRef ? `${adapterId}:${probe.callRef}` : null,
+        );
+    if (!identifier) return null;
+    terminal = {
+      version: 1,
+      source,
+      identifier,
+      terminalStatus: terminationStatus,
+    };
+    strictTermination = {
+      version: 1,
+      exited: true,
+      source,
+      terminalStatus: terminationStatus,
+      ...(processIdentifier ? { processIdentifier } : {}),
+      reason: typeof termination.reason === 'string' && termination.reason.trim()
+        ? termination.reason.trim()
+        : null,
+    };
+  } else {
+    if (!isolation || typeof isolation !== 'object' || Array.isArray(isolation)) {
+      return null;
+    }
+    const isolationStatus = terminalStatusValue(
+      isolation.terminalStatus,
+      evidenceStatus || 'interrupted',
+    );
+    if (!isolationStatus || (evidenceStatus && isolationStatus !== evidenceStatus)) {
+      return null;
+    }
+    const source = isolation.source === 'process' ? 'process' : 'provider';
+    const identifier = evidenceIdentifier(
+      isolation.isolationIdentifier,
+      isolation.identifier,
+      isolation.evidenceRef,
+      probe.evidence?.isolationIdentifier,
+      adapterId && probe.callRef ? `${adapterId}:${probe.callRef}:isolated` : null,
+    );
+    if (!identifier) return null;
+    terminal = {
+      version: 1,
+      source,
+      identifier,
+      terminalStatus: isolationStatus,
+    };
+    strictIsolation = {
+      version: 1,
+      isolated: true,
+      source,
+      terminalStatus: isolationStatus,
+      isolationIdentifier: identifier,
+      reason: typeof isolation.reason === 'string' && isolation.reason.trim()
+        ? isolation.reason.trim()
+        : null,
+    };
+  }
   const reason = String(
     probe.reason
       || probe.message
@@ -424,14 +570,17 @@ const buildTerminationProof = (probe, {
   ).trim();
   if (!reason) return null;
   const core = {
-    version: 1,
+    version: 2,
     runId,
     turnId,
     callRef: probe.callRef,
+    dispatchId: turn?.dispatchId || dispatchIntent?.dispatchId || null,
+    effectGeneration: cancelEffect?.generation || null,
     status: probe.status,
     reason,
-    termination: probe.status === 'terminated' ? termination : null,
-    isolation: probe.status === 'isolated' ? isolation : null,
+    terminal,
+    termination: strictTermination,
+    isolation: strictIsolation,
   };
   return {
     ...core,
@@ -439,12 +588,31 @@ const buildTerminationProof = (probe, {
   };
 };
 
-const validTerminationProof = (proof, { runId, turnId }) => {
+const hasOnlyObjectKeys = (value, {
+  required,
+  optional = [],
+}) => (
+  value
+  && typeof value === 'object'
+  && !Array.isArray(value)
+  && required.every((key) => Object.hasOwn(value, key))
+  && Object.keys(value).every((key) => (
+    required.includes(key) || optional.includes(key)
+  ))
+);
+
+const validTerminationProof = (proof, {
+  runId,
+  turnId,
+  turn = null,
+  dispatchIntent = null,
+  cancelEffect = null,
+}) => {
   if (
     !proof
     || typeof proof !== 'object'
     || Array.isArray(proof)
-    || proof.version !== 1
+    || proof.version !== 2
     || proof.runId !== runId
     || proof.turnId !== turnId
     || proof.callRef == null
@@ -453,11 +621,123 @@ const validTerminationProof = (proof, { runId, turnId }) => {
     || !['terminated', 'isolated'].includes(proof.status)
     || typeof proof.reason !== 'string'
     || proof.reason.trim() === ''
+    || !['terminated', 'isolated'].includes(proof.status)
+    || !hasOnlyObjectKeys(proof, {
+      required: [
+        'version',
+        'runId',
+        'turnId',
+        'callRef',
+        'dispatchId',
+        'effectGeneration',
+        'status',
+        'reason',
+        'terminal',
+        'termination',
+        'isolation',
+        'digest',
+      ],
+    })
+    || (
+      proof.dispatchId != null
+      && typeof proof.dispatchId !== 'string'
+    )
+    || (
+      proof.effectGeneration != null
+      && (typeof proof.effectGeneration !== 'string' || proof.effectGeneration.trim() === '')
+    )
+    || !proof.terminal
+    || !hasOnlyObjectKeys(proof.terminal, {
+      required: ['version', 'source', 'identifier', 'terminalStatus'],
+    })
+    || proof.terminal.version !== 1
+    || !['provider', 'process'].includes(proof.terminal.source)
+    || typeof proof.terminal.identifier !== 'string'
+    || proof.terminal.identifier.trim() === ''
+    || !TERMINAL_STATUSES.has(proof.terminal.terminalStatus)
   ) {
     return false;
   }
-  if (proof.status === 'terminated' && proof.termination?.exited !== true) return false;
-  if (proof.status === 'isolated' && !hasIsolationEvidence(proof.isolation)) return false;
+  if (turn) {
+    if (proof.callRef !== turn.callRef) return false;
+    const expectedDispatchId = turn.dispatchId || dispatchIntent?.dispatchId || null;
+    if (proof.dispatchId !== expectedDispatchId) return false;
+    const expectedEffectGeneration = cancelEffect?.generation || null;
+    if (proof.effectGeneration !== expectedEffectGeneration) return false;
+    if (
+      turn.dispatchId
+      && (
+        !dispatchIntent
+        || dispatchIntent.dispatchId !== turn.dispatchId
+        || dispatchIntent.callRef !== proof.callRef
+      )
+    ) {
+      return false;
+    }
+    if (dispatchIntent?.callRef != null && dispatchIntent.callRef !== proof.callRef) {
+      return false;
+    }
+    if (
+      cancelEffect
+      && (
+        cancelEffect.callRef !== proof.callRef
+        || cancelEffect.generation !== proof.effectGeneration
+      )
+    ) {
+      return false;
+    }
+  }
+  if (proof.status === 'terminated') {
+    if (
+      !proof.termination
+      || !hasOnlyObjectKeys(proof.termination, {
+        required: [
+          'version',
+          'exited',
+          'source',
+          'terminalStatus',
+          'reason',
+        ],
+        optional: ['processIdentifier'],
+      })
+      || proof.termination.version !== 1
+      || proof.termination.exited !== true
+      || proof.termination.source !== proof.terminal.source
+      || proof.termination.terminalStatus !== proof.terminal.terminalStatus
+      || !['provider', 'process'].includes(proof.termination.source)
+      || proof.isolation !== null
+      || (
+        proof.terminal.source === 'process'
+        && proof.termination.processIdentifier != null
+        && proof.terminal.identifier !== proof.termination.processIdentifier
+      )
+    ) {
+      return false;
+    }
+  } else if (
+    !proof.isolation
+    || !hasOnlyObjectKeys(proof.isolation, {
+      required: [
+        'version',
+        'isolated',
+        'source',
+        'terminalStatus',
+        'isolationIdentifier',
+        'reason',
+      ],
+    })
+    || proof.isolation.version !== 1
+    || proof.isolation.isolated !== true
+    || proof.isolation.source !== proof.terminal.source
+    || proof.isolation.terminalStatus !== proof.terminal.terminalStatus
+    || !['provider', 'process'].includes(proof.isolation.source)
+    || typeof proof.isolation.isolationIdentifier !== 'string'
+    || proof.isolation.isolationIdentifier.trim() === ''
+    || proof.terminal.identifier !== proof.isolation.isolationIdentifier
+    || proof.termination !== null
+  ) {
+    return false;
+  }
   return proof.digest === collabStoreInternals.digestOf(terminationProofCore(proof));
 };
 
@@ -536,6 +816,30 @@ const cancelIntentForTurn = (scheduler, runId, turnId) => (
   )) || null
 );
 
+const dispatchIntentForTurn = (run, turn) => {
+  const scheduler = ensureSchedulerState(run);
+  return (scheduler.dispatchIntents || []).find((intent) => (
+    intent?.turnId === turn?.turnId
+    && (
+      !turn?.dispatchId
+      || !intent.dispatchId
+      || intent.dispatchId === turn.dispatchId
+    )
+  )) || null;
+};
+
+const terminationProofContextFor = (state, turn) => {
+  const scheduler = ensureSchedulerState(state.run);
+  const intent = cancelIntentForTurn(scheduler, state.run.runId, turn.turnId);
+  return {
+    turn,
+    dispatchIntent: dispatchIntentForTurn(state.run, turn),
+    cancelEffect: turn.cancelEffect?.generation
+      ? turn.cancelEffect
+      : intent?.cancelEffects?.[turn.turnId] || null,
+  };
+};
+
 const validCancelEffect = (effect, { turnId, callRef }) => (
   effect
   && typeof effect === 'object'
@@ -545,7 +849,7 @@ const validCancelEffect = (effect, { turnId, callRef }) => (
   && nonEmptyString(effect.generation)
   && effect.turnId === turnId
   && effect.callRef === callRef
-  && ['in_flight', 'unknown', 'completed'].includes(effect.status)
+  && ['in_flight', 'unknown', 'manual_resolved', 'completed'].includes(effect.status)
   && Number.isFinite(Date.parse(effect.acquiredAt))
   && Number.isFinite(Date.parse(effect.leaseExpiresAt))
 );
@@ -899,8 +1203,14 @@ export class CollabScheduler {
     this.authorizationChains = new Map();
   }
 
-  hasValidTerminationProof(proof, { runId, turnId }) {
-    return validTerminationProof(proof, { runId, turnId });
+  hasValidTerminationProof(proof, options) {
+    return validTerminationProof(proof, options);
+  }
+
+  terminationProofContext(state, turnId) {
+    const turn = state?.run?.turns?.find((item) => item.turnId === turnId) || null;
+    if (!turn) return null;
+    return terminationProofContextFor(state, turn);
   }
 
   async status(runId) {
@@ -3642,14 +3952,19 @@ export class CollabScheduler {
       });
     }
     const selected = new Set(Array.isArray(turnIds) ? turnIds : []);
-    const unresolved = run.turns.filter((turn) => (
-      turn.status === 'cancelled'
-      && !validTerminationProof(turn.terminationEvidence, {
+    const unresolved = run.turns.filter((turn) => {
+      if (
+        turn.status !== 'cancelled'
+        || (selected.size > 0 && !selected.has(turn.turnId))
+      ) {
+        return false;
+      }
+      return !validTerminationProof(turn.terminationEvidence, {
         runId,
         turnId: turn.turnId,
-      })
-      && (selected.size === 0 || selected.has(turn.turnId))
-    ));
+        ...terminationProofContextFor(recovered.state, turn),
+      });
+    });
     if (unresolved.length === 0) {
       return { status: 'completed', evidence: [] };
     }
@@ -3670,6 +3985,10 @@ export class CollabScheduler {
         });
       }
       const adapter = this.#adapter(participant);
+      const proofContext = terminationProofContextFor(
+        recovered.state,
+        turn,
+      );
       const observed = this.runtime.observeTurnCallRef(adapter, turn, {
         runId,
         participantId: participant.participantId,
@@ -3702,6 +4021,8 @@ export class CollabScheduler {
       const proof = buildTerminationProof(probe, {
         runId,
         turnId: turn.turnId,
+        ...proofContext,
+        adapterId: adapter?.adapterId || participant.adapterId || null,
       });
       if (!proof || probe.callRef !== observed.callRef) {
         return blockedResult({
@@ -3717,6 +4038,7 @@ export class CollabScheduler {
         turn,
         callRef: observed.callRef,
         proof,
+        proofContext,
       });
     }
 
@@ -3730,12 +4052,24 @@ export class CollabScheduler {
           }),
         };
       }
-      for (const { turn, callRef, proof } of probes) {
+      for (const {
+        turn,
+        callRef,
+        proof,
+        proofContext,
+      } of probes) {
         const current = state.run.turns.find((item) => item.turnId === turn.turnId);
+        const currentContext = current
+          ? terminationProofContextFor(state, current)
+          : null;
         if (
           !current
           || current.status !== 'cancelled'
           || current.callRef !== callRef
+          || currentContext?.dispatchIntent?.dispatchId
+            !== proofContext.dispatchIntent?.dispatchId
+          || currentContext?.cancelEffect?.generation
+            !== proofContext.cancelEffect?.generation
         ) {
           return {
             state,
@@ -3749,6 +4083,7 @@ export class CollabScheduler {
         if (validTerminationProof(current.terminationEvidence, {
           runId,
           turnId: turn.turnId,
+          ...currentContext,
         })) {
           if (
             current.terminationEvidence.digest !== proof.digest
@@ -3764,7 +4099,33 @@ export class CollabScheduler {
           }
           continue;
         }
+        if (!validTerminationProof(proof, {
+          runId,
+          turnId: turn.turnId,
+          ...currentContext,
+        })) {
+          return {
+            state,
+            result: blockedResult({
+              code: 'cancel_termination_conflict',
+              message: `cancelled turn ${turn.turnId} proof does not match its current turn or effect`,
+              continueCondition: 'refresh the current turn, dispatch, and cancellation effect before retrying',
+            }),
+          };
+        }
         current.terminationEvidence = clone(proof);
+        if (currentContext.cancelEffect) {
+          current.cancelEffect = clone({
+            version: 1,
+            owner: currentContext.cancelEffect.owner,
+            generation: currentContext.cancelEffect.generation,
+            turnId: current.turnId,
+            callRef: currentContext.cancelEffect.callRef,
+            status: 'completed',
+            completedAt: new Date(this.now()).toISOString(),
+            terminalDigest: proof.digest,
+          });
+        }
         current.cancelProbeResolvedAt = new Date(this.now()).toISOString();
       }
       return {
@@ -3783,6 +4144,220 @@ export class CollabScheduler {
       };
     });
     return committed;
+  }
+
+  async resolveCancelEffect(runId, {
+    turnId,
+    effectGeneration,
+    resolution,
+    evidence = null,
+    evidenceIdentifier = null,
+    confirm = false,
+  } = {}) {
+    if (confirm !== true) {
+      return blockedResult({
+        code: 'cancel_effect_resolution_confirmation_required',
+        message: 'manual cancellation-effect resolution requires confirm: true',
+      });
+    }
+    if (!['not_entered', 'terminated', 'isolated'].includes(resolution)) {
+      return blockedResult({
+        code: 'invalid_cancel_effect_resolution',
+        message: 'resolution must be not_entered, terminated, or isolated',
+      });
+    }
+    if (
+      !nonEmptyString(turnId)
+      || !nonEmptyString(effectGeneration)
+    ) {
+      return blockedResult({
+        code: 'invalid_cancel_effect_resolution',
+        message: 'turnId and effectGeneration are required',
+      });
+    }
+    return this.store.transact(runId, {}, (state) => {
+      const scheduler = ensureSchedulerState(state.run);
+      const intent = cancelIntentForTurn(scheduler, runId, turnId);
+      const currentTurn = state.run.turns.find((turn) => turn.turnId === turnId);
+      const currentEffect = intent?.cancelEffects?.[turnId];
+      if (
+        !intent
+        || !currentTurn
+        || !currentEffect
+        || currentEffect.generation !== effectGeneration
+        || currentTurn.callRef !== currentEffect.callRef
+      ) {
+        return {
+          state,
+          result: blockedResult({
+            code: 'stale_cancel_effect',
+            message: 'cancellation effect changed before manual resolution',
+          }),
+        };
+      }
+      if (!validCancelEffect(currentEffect, {
+        turnId,
+        callRef: currentTurn.callRef,
+      })) {
+        return {
+          state,
+          result: blockedResult({
+            code: 'cancel_effect_corrupt',
+            message: 'cancellation effect identity is corrupt',
+          }),
+        };
+      }
+      const resolutions = (
+        intent.manualResolutions
+        && typeof intent.manualResolutions === 'object'
+        && !Array.isArray(intent.manualResolutions)
+      ) ? intent.manualResolutions : {};
+      intent.manualResolutions = resolutions;
+      const prior = Array.isArray(resolutions[turnId]) ? resolutions[turnId] : [];
+      const duplicate = prior.find((item) => (
+        item.effectGeneration === effectGeneration
+        && item.resolution === resolution
+        && item.evidenceIdentifier === evidenceIdentifier
+      ));
+      if (duplicate) {
+        return {
+          state,
+          result: {
+            status: COLLAB_STATUSES.EFFECT_UNKNOWN,
+            code: 'cancel_effect_manual_resolution_recorded',
+            details: {
+              runId,
+              turnId,
+              effectGeneration,
+              resolution,
+              replayed: true,
+            },
+          },
+        };
+      }
+      const at = new Date(this.now()).toISOString();
+      let proof = null;
+      if (resolution === 'not_entered') {
+        if (!nonEmptyString(evidenceIdentifier)) {
+          return {
+            state,
+            result: blockedResult({
+              code: 'cancel_effect_resolution_evidence_required',
+              message: 'not_entered resolution requires an evidenceIdentifier',
+            }),
+          };
+        }
+        delete intent.cancelEffects[turnId];
+        currentTurn.status = 'cancelling';
+        currentTurn.manualCancelResolution = {
+          effectGeneration,
+          resolution,
+          evidenceIdentifier,
+          at,
+        };
+        const currentNode = nodeOf(state.run, currentTurn.nodeId);
+        if (currentNode) currentNode.status = 'cancelling';
+      } else {
+        const terminalStatus = terminalStatusValue(
+          evidence?.terminalStatus,
+          resolution,
+        );
+        const identifier = evidenceIdentifier || evidence?.identifier;
+        const source = evidence?.source === 'process' ? 'process' : 'provider';
+        if (!terminalStatus || !nonEmptyString(identifier)) {
+          return {
+            state,
+            result: blockedResult({
+              code: 'cancel_effect_resolution_evidence_required',
+              message: 'terminal manual resolution requires terminalStatus, source, and identifier evidence',
+            }),
+          };
+        }
+        const context = terminationProofContextFor(state, currentTurn);
+        proof = buildTerminationProof({
+          status: resolution,
+          callRef: currentTurn.callRef,
+          reason: nonEmptyString(evidence?.reason)
+            ? evidence.reason
+            : `manual ${resolution} resolution`,
+          evidence: {
+            turnId,
+            terminalStatus,
+            terminalSource: source,
+            terminalIdentifier: identifier,
+          },
+          ...(resolution === 'terminated'
+            ? {
+                termination: {
+                  exited: true,
+                  source,
+                  terminalStatus,
+                  processIdentifier: evidence?.processIdentifier || null,
+                  reason: evidence?.reason || `manual ${resolution} resolution`,
+                },
+              }
+            : {
+                isolationEvidence: {
+                  source,
+                  terminalStatus,
+                  isolationIdentifier: identifier,
+                  reason: evidence?.reason || `manual ${resolution} resolution`,
+                },
+              }),
+        }, {
+          runId,
+          turnId,
+          ...context,
+          adapterId: evidence?.adapterId || null,
+        });
+        if (!proof) {
+          return {
+            state,
+            result: blockedResult({
+              code: 'cancel_effect_resolution_evidence_invalid',
+              message: 'manual terminal evidence does not match the current turn and cancellation effect',
+            }),
+          };
+        }
+        currentTurn.manualTerminationEvidence = clone(proof);
+        currentEffect.status = 'manual_resolved';
+        currentEffect.updatedAt = at;
+        currentEffect.manualResolutionDigest = proof.digest;
+      }
+      resolutions[turnId] = [
+        ...prior,
+        {
+          version: 1,
+          effectGeneration,
+          resolution,
+          evidenceIdentifier: evidenceIdentifier || evidence?.identifier || null,
+          ...(proof ? { proofDigest: proof.digest } : {}),
+          at,
+        },
+      ];
+      return {
+        state,
+        events: [{
+          type: 'cancel_effect_manual_resolved',
+          turnId,
+          effectGeneration,
+          resolution,
+        }],
+        result: {
+          status: COLLAB_STATUSES.EFFECT_UNKNOWN,
+          code: 'cancel_effect_manual_resolution_recorded',
+          details: {
+            runId,
+            turnId,
+            effectGeneration,
+            resolution,
+            nextAction: resolution === 'not_entered'
+              ? 'retry the original cancel requestId to enter the adapter effect'
+              : 'retry the original cancel requestId to commit the manual terminal proof',
+          },
+        },
+      };
+    });
   }
 
   async cancel(runId, {
@@ -3999,6 +4574,7 @@ export class CollabScheduler {
       let cancellation;
       let terminalProof = null;
       let cancelEffect = null;
+      let lastProbe = null;
       if (!observed.ok) {
         cancellation = {
           status: 'unknown',
@@ -4098,12 +4674,33 @@ export class CollabScheduler {
                   },
                 };
               }
+              if (
+                current.manualTerminationEvidence
+                && !validTerminationProof(current.manualTerminationEvidence, {
+                  runId,
+                  turnId: turn.turnId,
+                  ...terminationProofContextFor(state, current),
+                })
+              ) {
+                return {
+                  state,
+                  result: {
+                    ok: false,
+                    message: 'persisted manual termination evidence no longer matches the turn',
+                    callRef: bound.callRef,
+                    effect: clone(existing),
+                  },
+                };
+              }
               return {
                 state,
                 result: {
                   ok: true,
                   claimed: false,
                   effect: clone(existing),
+                  manualTerminationEvidence: clone(
+                    current.manualTerminationEvidence || null,
+                  ),
                 },
               };
             }
@@ -4160,10 +4757,20 @@ export class CollabScheduler {
                   callRef: error?.callRef || boundTurn.callRef || null,
                 };
               }
+            } else if (claimed.manualTerminationEvidence) {
+              terminalProof = clone(claimed.manualTerminationEvidence);
+              cancellation = {
+                status: terminalProof.status,
+                callRef: terminalProof.callRef,
+                evidence: clone(terminalProof),
+                ...(terminalProof.status === 'terminated'
+                  ? { termination: clone(terminalProof.termination) }
+                  : { isolationEvidence: clone(terminalProof.isolation) }),
+              };
             } else {
               cancellation = {
                 status: 'unknown',
-                message: `cancellation effect ${cancelEffect.generation} was already claimed by ${cancelEffect.owner}; probe only`,
+                message: `cancellation effect ${cancelEffect.generation} may have entered ${cancelEffect.owner}; probe only`,
                 evidence: clone(cancelEffect),
                 callRef: cancelEffect.callRef,
               };
@@ -4180,6 +4787,7 @@ export class CollabScheduler {
             runId,
             participantId: participant.participantId,
           });
+          lastProbe = clone(probe);
           if (['terminated', 'isolated'].includes(probe?.status)) {
             cancellation = {
               ...probe,
@@ -4194,10 +4802,17 @@ export class CollabScheduler {
           };
         }
       }
-      if (['terminated', 'isolated'].includes(cancellation?.status)) {
+      if (
+        ['terminated', 'isolated'].includes(cancellation?.status)
+        && !terminalProof
+      ) {
         terminalProof = buildTerminationProof(cancellation, {
           runId,
           turnId: turn.turnId,
+          turn: boundTurn,
+          dispatchIntent: dispatchIntentForTurn(run, boundTurn),
+          cancelEffect,
+          adapterId: adapter?.adapterId || participant.adapterId || null,
           trustedTurnBinding: true,
         });
         if (!terminalProof) {
@@ -4206,53 +4821,6 @@ export class CollabScheduler {
             message: 'cancellation did not provide a complete terminal proof',
             evidence: clone(cancellation || null),
             callRef: cancellation?.callRef || boundTurn.callRef || null,
-          };
-        }
-      }
-      if (['terminated', 'isolated'].includes(cancellation?.status)) {
-        const verified = await this.store.transact(runId, commitOptions, (state) => {
-          if (cancellationCommitted(state)) return { state, result: receipt };
-          const current = state.run.turns.find((item) => item.turnId === turn.turnId);
-          const binding = bindTurnCallRef(state.run, current, terminalProof.callRef);
-          const scheduler = ensureSchedulerState(state.run);
-          const currentEffect = scheduler.cancelIntents?.[idempotencyKey]
-            ?.cancelEffects?.[turn.turnId];
-          if (
-            !current
-            || !binding.ok
-            || !binding.callRef
-            || binding.callRef !== terminalProof.callRef
-            || (
-              cancelEffect
-              && !sameCancelEffectAttempt(currentEffect, cancelEffect, {
-                turnId: turn.turnId,
-                callRef: terminalProof.callRef,
-              })
-            )
-          ) {
-            return {
-              state,
-              result: {
-                ok: false,
-                code: 'cancel_effect_identity_conflict',
-                message: cancelEffect
-                  ? 'cancellation evidence does not match the current effect attempt'
-                  : 'cancellation evidence does not match the current turn binding',
-                callRef: binding.callRef || null,
-                effect: clone(currentEffect || null),
-              },
-            };
-          }
-          return { state, result: binding };
-        });
-        if (verified.status === COLLAB_STATUSES.COMPLETED) return verified;
-        if (!verified?.ok) {
-          terminalProof = null;
-          cancellation = {
-            status: 'unknown',
-            message: verified?.message || 'cancellation evidence failed binding verification',
-            evidence: clone(verified || null),
-            callRef: verified?.callRef || boundTurn.callRef || null,
           };
         }
       }
@@ -4311,6 +4879,7 @@ export class CollabScheduler {
               ? cancellationReason
               : `${cancellationReason}: ${callRefBinding.message}`;
             currentTurn.terminationEvidence = clone(cancellation);
+          if (lastProbe) currentTurn.lastCancelProbe = clone(lastProbe);
             if (currentTurn.sessionKey) {
               scheduler.executionSlots[currentTurn.sessionKey] = currentTurn.turnId;
             }
@@ -4327,6 +4896,16 @@ export class CollabScheduler {
               now: this.now(),
             },
           );
+          if (currentEffect && currentEffect.status !== 'completed') {
+            blockedValue.manualResolutionRequired = true;
+            blockedValue.cancelEffect = clone({
+              turnId: currentTurn?.turnId || turn.turnId,
+              callRef: currentEffect.callRef,
+              generation: currentEffect.generation,
+              status: currentEffect.status,
+            });
+            blockedValue.resolutionMethods = ['not_entered', 'terminated', 'isolated'];
+          }
           scheduler.blocked = clone(blockedValue);
           return {
             state,
@@ -4338,8 +4917,17 @@ export class CollabScheduler {
                 }]
               : [{ type: 'cancel_termination_unknown', turnId: turn.turnId }],
             result: currentEffect
-              ? { ...blockedValue, effect: clone(currentEffect) }
-              : blockedValue,
+              ? {
+                  ...blockedValue,
+                  effect: clone(currentEffect),
+                  termination: clone(cancellation),
+                  probe: clone(lastProbe),
+                }
+              : {
+                  ...blockedValue,
+                  termination: clone(cancellation),
+                  probe: clone(lastProbe),
+                },
           };
         });
         if (blocked?.ok === false) return blockedResult(blocked);
@@ -4361,12 +4949,22 @@ export class CollabScheduler {
         }
         for (const item of evidence) {
           if (!item.proof) continue;
+          const currentTurn = state.run.turns.find((turn) => (
+            turn.turnId === item.turnId
+          ));
           const currentEffect = intent.cancelEffects?.[item.turnId];
           if (
+            !currentTurn
+            ||
             !item.effect
             || !sameCancelEffectAttempt(currentEffect, item.effect, {
               turnId: item.turnId,
               callRef: item.proof.callRef,
+            })
+            || !validTerminationProof(item.proof, {
+              runId,
+              turnId: item.turnId,
+              ...terminationProofContextFor(state, currentTurn),
             })
           ) {
             return {
@@ -4382,6 +4980,17 @@ export class CollabScheduler {
           currentEffect.status = 'completed';
           currentEffect.completedAt = new Date(this.now()).toISOString();
           currentEffect.terminalDigest = item.proof.digest;
+          currentTurn.terminationEvidence = clone(item.proof);
+          currentTurn.cancelEffect = {
+            version: 1,
+            owner: currentEffect.owner,
+            generation: currentEffect.generation,
+            turnId: currentTurn.turnId,
+            callRef: currentEffect.callRef,
+            status: 'completed',
+            completedAt: currentEffect.completedAt,
+            terminalDigest: item.proof.digest,
+          };
         }
         if (!nodeId) state.cancelling = false;
         if (nodeId) {
