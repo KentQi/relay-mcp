@@ -1676,7 +1676,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
             binary: process.execPath,
             args: [
               await stageCandidateNpmRuntime(isolation.env),
-              ...(!shell && command === 'npm' ? args : ['test']),
+              ...(shell ? ['test'] : args),
             ],
           };
         }

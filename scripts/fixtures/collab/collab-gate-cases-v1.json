@@ -364,7 +364,10 @@
         "frozen_candidate_tests_cannot_modify_publish_roots",
         "candidate_output_cannot_override_acceptance_failure_code",
         "candidate_same_group_descendant_blocks_publication",
-        "candidate_process_group_containment_fails_closed_on_windows"
+        "candidate_process_group_containment_fails_closed_on_windows",
+        "pre_acceptance_rejection_pauses_durably_and_retries_the_frozen_candidate",
+        "later_rejection_cannot_unlock_an_uncertain_publication",
+        "candidate_exact_whitelisted_npm_test_uses_staged_runtime"
       ]
     },
     {
@@ -622,7 +625,8 @@
         "branded_fence_rejects_same_path_workspace_or_temp_replacement",
         "candidate_tests_cannot_read_host_credentials",
         "candidate_tests_cannot_reach_network",
-        "frozen_candidate_tests_cannot_modify_publish_roots"
+        "frozen_candidate_tests_cannot_modify_publish_roots",
+        "candidate_exact_whitelisted_npm_test_uses_staged_runtime"
       ],
       "negativeCases": [
         "p0_profile_limits_fail_closed_until_official_transport_is_verified",

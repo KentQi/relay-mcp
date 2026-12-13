@@ -2581,7 +2581,6 @@ test('candidate_exact_whitelisted_npm_test_uses_staged_runtime', requiresSandbox
     controlRoot: fixture.controlRoot,
     store: fixture.store,
     sessionEnd: collabSessionEnd,
-    executionFenceFactory: createSyntheticExecutionFence,
     acceptanceWorkspaceCleanup: async (baseRoot, options) => {
       const observationPath = path.join(
         baseRoot,
