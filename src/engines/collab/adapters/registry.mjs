@@ -157,16 +157,28 @@ export const defaultCommandRunner = async ({
       if (killTimer) clearTimeout(killTimer);
       Promise.resolve(registration)
         .then(() => completeProcessTree(registeredTree))
-        .catch(() => {})
-        .finally(() => {
+        .catch((error) => ({
+          state: 'unconfirmable',
+          reason: error?.code || 'process_tree_completion_failed',
+        }))
+        .then((completion) => {
+          const exited = completion.state === 'dead' || completion.state === 'reused';
           resolve({
             ...value,
+            ...(!exited ? {
+              status: 'effect_unknown',
+              code: 'effect_unknown',
+              effect: 'effect_unknown',
+            } : {}),
             termination: {
               signals: [...sentSignals],
-              exited: true,
+              exited,
+              effect: exited ? 'exited' : 'effect_unknown',
               exitCode: value.exitCode ?? null,
               signal: value.signal ?? null,
               processTree: registeredTree?.record || null,
+              processTreeState: completion.state,
+              processTreeReason: completion.reason,
               ownershipError: registrationError?.code || null,
               closedAt: new Date().toISOString(),
             },
@@ -1402,6 +1414,22 @@ export const createCliAdapter = (spec) => {
         signal: response.signal ?? null,
       };
       resolveProcessDone(turn.processEvidence);
+      if (turn.processEvidence.effect === 'effect_unknown') {
+        turn.status = 'effect_unknown';
+        session.activeTurn = null;
+        session.turns.push(turn);
+        return {
+          ...failure(
+            'effect_unknown',
+            'effect_unknown',
+            'provider process-tree termination could not be proven',
+            { audit },
+          ),
+          turn,
+          events: turn.events,
+          audit,
+        };
+      }
       const parsed = parseJsonLines(response.stdout);
       if (parsed.errors.length > 0) {
         turn.status = 'error';

@@ -1,5 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { chmod, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, rmdir, unlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
@@ -331,6 +331,42 @@ const expectedIdentityMatches = (payload, identity) =>
     input: payload.input,
   });
 
+const cleanupFailure = (code, message, cause = null) =>
+  Object.assign(new Error(message), { code, ...(cause ? { cause } : {}) });
+
+const captureDirectoryIdentity = async (directory) => {
+  const info = await lstat(directory);
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    throw cleanupFailure(
+      'permission_broker_cleanup_identity_mismatch',
+      'permission broker generation directory is not a real directory',
+    );
+  }
+  return Object.freeze({
+    dev: info.dev,
+    ino: info.ino,
+    birthtimeMs: info.birthtimeMs,
+  });
+};
+
+const directoryIdentityMatches = (expected, actual) =>
+  expected.dev === actual.dev
+  && expected.ino === actual.ino
+  && expected.birthtimeMs === actual.birthtimeMs;
+
+const unlinkKnownFile = async (target) => {
+  try {
+    await unlink(target);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    throw cleanupFailure(
+      'permission_broker_cleanup_failed',
+      `cannot remove permission broker file ${target}`,
+      error,
+    );
+  }
+};
+
 export const createPermissionBroker = async ({
   identity,
   token,
@@ -374,6 +410,42 @@ export const createPermissionBroker = async ({
   const directory = endpoint.runtimeDir;
   const socketPath = endpoint.socketPath;
   const statePath = path.join(directory, 'state.json');
+  const directoryIdentity = await captureDirectoryIdentity(directory);
+  const cleanupCreatedDirectory = async () => {
+    let current;
+    try {
+      current = await lstat(directory);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return;
+      throw cleanupFailure(
+        'permission_broker_cleanup_failed',
+        'cannot inspect permission broker generation directory',
+        error,
+      );
+    }
+    if (
+      current.isSymbolicLink()
+      || !current.isDirectory()
+      || !directoryIdentityMatches(directoryIdentity, current)
+    ) {
+      throw cleanupFailure(
+        'permission_broker_cleanup_identity_mismatch',
+        'permission broker generation directory identity changed before cleanup',
+      );
+    }
+    await unlinkKnownFile(statePath);
+    await unlinkKnownFile(socketPath);
+    try {
+      await rmdir(directory);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return;
+      throw cleanupFailure(
+        'permission_broker_cleanup_failed',
+        'permission broker generation directory is not empty or cannot be removed',
+        error,
+      );
+    }
+  };
   await writeFile(
     statePath,
     `${JSON.stringify({
@@ -462,13 +534,18 @@ export const createPermissionBroker = async ({
     if (server.listening) {
       await new Promise((resolve) => server.close(() => resolve())).catch(() => {});
     }
-    await rm(directory, { recursive: true, force: true });
+    try {
+      await cleanupCreatedDirectory();
+    } catch (cleanupError) {
+      error.cleanupError = cleanupError;
+    }
     throw error;
   }
   return Object.freeze({
     socketPath,
     statePath,
     directory,
+    directoryIdentity,
     endpointIdentity: endpoint.endpointIdentity,
     identity: normalizedIdentity,
     close() {
@@ -479,7 +556,7 @@ export const createPermissionBroker = async ({
           await new Promise((resolve) => server.close(() => resolve()))
             .catch(() => {});
         }
-        await rm(directory, { recursive: true, force: true });
+        await cleanupCreatedDirectory();
       })();
       return closing;
     },
