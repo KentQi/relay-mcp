@@ -3872,8 +3872,12 @@ export const createCollabWorktreeManager = ({
           status: 'active',
           createdAt: new Date().toISOString(),
         };
-        if (previous) Object.assign(previous, record);
-        else state.worktrees.push(record);
+        if (previous) {
+          Object.assign(previous, record);
+          for (const field of ['release', 'releaseCleanup', 'releaseIntent', 'releasedAt']) {
+            delete previous[field];
+          }
+        } else state.worktrees.push(record);
         await writeJsonState(paths.worktrees, state, { expectedHash: readWorktrees.hash });
         return success('ready', {
           workspace: publicWorktree(record, fenced.fence),
@@ -4609,6 +4613,7 @@ export const createCollabWorktreeManager = ({
             release.message || 'result workspace is preserved without identity-bound leaf unlink',
             {
               ...(release.details || {}),
+              terminal: true,
               worktree: structuredClone(worktree),
             },
           ),

@@ -4600,10 +4600,86 @@ test('result_workspace_release_preserves_post_digest_leaf_replacement_without_un
     'result_release_identity_unlink_unavailable',
     JSON.stringify(released),
   );
+  assert.equal(released.details?.terminal, true, JSON.stringify(released));
+  assert.equal(released.retryable, false, JSON.stringify(released));
+  assert.equal(released.recoveryRequired, true, JSON.stringify(released));
   assert.equal(capability.stats.unlinkedFiles, 0);
   assert.notEqual(originalInode, replacementInode);
   assert.deepEqual(readFileSync(fixture.resultPath), original);
   assert.deepEqual(readFileSync(`${fixture.resultPath}.opened`), original);
+
+  const replayed = await fixture.live.manager.releaseWriterWorktree({
+    runId: fixture.runId,
+    nodeId: fixture.nodeId,
+  });
+  assert.equal(replayed.ok, false, JSON.stringify(replayed));
+  assert.equal(replayed.status, 'preserved', JSON.stringify(replayed));
+  assert.equal(
+    replayed.code,
+    'result_release_identity_unlink_unavailable',
+    JSON.stringify(replayed),
+  );
+  assert.equal(replayed.details?.terminal, true, JSON.stringify(replayed));
+  assert.equal(replayed.retryable, false, JSON.stringify(replayed));
+  assert.equal(replayed.recoveryRequired, true, JSON.stringify(replayed));
+  assert.deepEqual(replayed.cleanup, released.cleanup, JSON.stringify(replayed));
+});
+
+test('result_workspace_release_recreation_clears_terminal_release_metadata', async () => {
+  const fixture = await createManualResultArtifactFixture({
+    tag: 'result-release-manual-remove-recreate',
+    nodeId: 'node-release-manual-remove-recreate',
+    resultReleaseCapability: createAnchoredResultReleaseCapability(),
+  });
+  const released = await fixture.live.manager.releaseWriterWorktree({
+    runId: fixture.runId,
+    nodeId: fixture.nodeId,
+  });
+  assert.equal(released.ok, false, JSON.stringify(released));
+  assert.equal(released.status, 'preserved', JSON.stringify(released));
+  assert.equal(
+    released.code,
+    'result_release_identity_unlink_unavailable',
+    JSON.stringify(released),
+  );
+  const preservedState = JSON.parse(
+    readFileSync(path.join(fixture.runRoot, 'worktrees.json'), 'utf8'),
+  );
+  const preservedRecord = preservedState.worktrees.find(
+    (entry) => entry.nodeId === fixture.nodeId,
+  );
+  assert.equal(preservedRecord.status, 'preserved', JSON.stringify(preservedRecord));
+  assert.equal(typeof preservedRecord.release, 'object', JSON.stringify(preservedRecord));
+  assert.equal(preservedRecord.release?.terminal, true, JSON.stringify(preservedRecord));
+
+  rmSync(fixture.created.workspace.path, { recursive: true, force: true });
+  const recreated = await fixture.live.manager.createResultWorkspace({
+    runId: fixture.runId,
+    nodeId: fixture.nodeId,
+    baseSha: fixture.baseSha,
+    inputRefs: [],
+    dependencies: [],
+    environment: {},
+    gitInputs: [],
+    adapterId: 'synthetic',
+  });
+  assert.equal(recreated.ok, true, JSON.stringify(recreated));
+  assert.equal(recreated.workspace?.status, 'active', JSON.stringify(recreated));
+
+  const recreatedState = JSON.parse(
+    readFileSync(path.join(fixture.runRoot, 'worktrees.json'), 'utf8'),
+  );
+  const recreatedRecord = recreatedState.worktrees.find(
+    (entry) => entry.nodeId === fixture.nodeId,
+  );
+  assert.equal(recreatedRecord.status, 'active', JSON.stringify(recreatedRecord));
+  for (const field of ['release', 'releaseCleanup', 'releaseIntent', 'releasedAt']) {
+    assert.equal(
+      Object.hasOwn(recreatedRecord, field),
+      false,
+      `${field} must not survive preserved-to-active recreation: ${JSON.stringify(recreatedRecord)}`,
+    );
+  }
 });
 
 test('result_workspace_release_rejects_oversized_artifact_before_read', async () => {
