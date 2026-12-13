@@ -1,9 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  cp,
   lstat,
   mkdtemp,
   mkdir,
   readFile,
+  readdir,
+  realpath,
   rm,
   rmdir,
 } from 'node:fs/promises';
@@ -14,6 +17,11 @@ import {
   COLLAB_STATUSES,
   makeCollabReceipt,
 } from './contract.mjs';
+import {
+  createCollabExecutionFence,
+  isTrustedCollabExecutionFence,
+  validateCollabExecutionFenceHandle,
+} from './execution-fence.mjs';
 import { validateCollabWrite } from './permissions.mjs';
 import {
   assertRootBindingCurrent,
@@ -38,6 +46,29 @@ const FINALIZE_VERSION = 1;
 const SHA_RE = /^[0-9a-f]{40}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const FINALIZE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ACCEPTANCE_COPY_SKIP = new Set(['.git', '.relay', 'node_modules']);
+const ACCEPTANCE_SENSITIVE = new Set([
+  '.env',
+  '.npmrc',
+  '.netrc',
+  '.pypirc',
+  '.ssh',
+  '.aws',
+  '.gnupg',
+]);
+const MAX_ACCEPTANCE_FILES = 10_000;
+const MAX_ACCEPTANCE_BYTES = 128 * 1024 * 1024;
+const isAcceptanceSensitive = (name) => {
+  const lower = name.toLowerCase();
+  return (
+    ACCEPTANCE_SENSITIVE.has(lower)
+    || lower.startsWith('.env.')
+    || lower.includes('credential')
+    || lower.includes('secret')
+    || /^id_(?:rsa|ed25519)(?:\.|$)/.test(lower)
+    || /\.(?:key|pem)$/.test(lower)
+  );
+};
 
 const clone = (value) => structuredClone(value);
 
@@ -484,6 +515,96 @@ const candidateRootFor = (controlRoot, runId, finalizeId) => path.join(
   'candidate',
 );
 
+const acceptancePathParts = (sourceRoot, sourcePath) => {
+  const relative = path.relative(sourceRoot, sourcePath);
+  if (!relative) return [];
+  if (relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    fail('candidate_environment_failed', 'candidate snapshot path escaped its frozen source');
+  }
+  return relative.split(path.sep);
+};
+
+const validateFrozenAcceptanceSource = async (
+  sourceRoot,
+  {
+    expectedHead,
+    expectedTree,
+  },
+) => {
+  const head = await gitOrFail(sourceRoot, 'rev-parse', 'HEAD');
+  const tree = await gitOrFail(sourceRoot, 'rev-parse', 'HEAD^{tree}');
+  if (head !== expectedHead || tree !== expectedTree) {
+    fail('candidate_changed', 'candidate snapshot no longer matches the frozen tree');
+  }
+  const status = await gitOrFail(
+    sourceRoot,
+    'status',
+    '--porcelain',
+    '--untracked-files=all',
+    '--ignored=matching',
+  );
+  if (status) {
+    fail('candidate_changed', 'candidate snapshot is dirty before acceptance');
+  }
+
+  let files = 0;
+  let bytes = 0;
+  const pending = [sourceRoot];
+  while (pending.length) {
+    const directory = pending.pop();
+    const entries = await readdir(directory, { withFileTypes: true });
+    for (const entry of entries) {
+      if (ACCEPTANCE_COPY_SKIP.has(entry.name)) continue;
+      const absolute = path.join(directory, entry.name);
+      if (isAcceptanceSensitive(entry.name)) {
+        fail(
+          'candidate_environment_unsafe',
+          `candidate acceptance source contains protected path ${path.relative(sourceRoot, absolute)}`,
+        );
+      }
+      if (entry.isSymbolicLink()) {
+        fail(
+          'candidate_environment_unsupported',
+          `candidate acceptance source contains a symlink: ${path.relative(sourceRoot, absolute)}`,
+        );
+      }
+      if (entry.isDirectory()) {
+        pending.push(absolute);
+        continue;
+      }
+      if (!entry.isFile()) {
+        fail(
+          'candidate_environment_unsupported',
+          `candidate acceptance source contains a non-regular entry: ${path.relative(sourceRoot, absolute)}`,
+        );
+      }
+      const metadata = await lstat(absolute);
+      files += 1;
+      bytes += metadata.size;
+      if (files > MAX_ACCEPTANCE_FILES || bytes > MAX_ACCEPTANCE_BYTES) {
+        fail(
+          'candidate_environment_too_large',
+          'candidate acceptance source exceeds the private snapshot budget',
+        );
+      }
+    }
+  }
+};
+
+const copyFrozenAcceptanceSource = async (sourceRoot, workspaceRoot) => {
+  await cp(sourceRoot, workspaceRoot, {
+    recursive: true,
+    errorOnExist: true,
+    force: false,
+    dereference: false,
+    verbatimSymlinks: true,
+    filter: (sourcePath) => (
+      !acceptancePathParts(sourceRoot, sourcePath)
+        .some((part) => ACCEPTANCE_COPY_SKIP.has(part))
+    ),
+  });
+};
+
 const gitWithFreshEmptyHooks = async (finalizeRoot, root, ...args) => {
   const hooksRoot = await mkdtemp(path.join(finalizeRoot, '.candidate-hooks-'));
   try {
@@ -582,6 +703,8 @@ export class CollabFinalizer {
     sessionEnd = collabSessionEnd,
     verifyPublishedGit = sessionEnd === collabSessionEnd,
     now = () => Date.now(),
+    executionFenceFactory = createCollabExecutionFence,
+    acceptanceWorkspaceCleanup = rm,
   } = {}) {
     if (typeof controlRoot !== 'string' || !controlRoot.trim()) {
       throw new TypeError('controlRoot is required');
@@ -592,11 +715,19 @@ export class CollabFinalizer {
     if (typeof sessionEnd !== 'function') {
       throw new TypeError('sessionEnd must be a function');
     }
+    if (typeof executionFenceFactory !== 'function') {
+      throw new TypeError('executionFenceFactory must be a function');
+    }
+    if (typeof acceptanceWorkspaceCleanup !== 'function') {
+      throw new TypeError('acceptanceWorkspaceCleanup must be a function');
+    }
     this.controlRoot = path.resolve(controlRoot);
     this.store = store;
     this.sessionEnd = sessionEnd;
     this.verifyPublishedGit = verifyPublishedGit === true;
     this.now = now;
+    this.executionFenceFactory = executionFenceFactory;
+    this.acceptanceWorkspaceCleanup = acceptanceWorkspaceCleanup;
     this.locks = new Map();
   }
 
@@ -1787,6 +1918,164 @@ export class CollabFinalizer {
     };
   }
 
+  async #createCandidateAcceptanceEnvironment({
+    sourceRoot,
+    expectedHead,
+    expectedTree,
+    executionRoot,
+  }) {
+    const baseRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-acceptance-'));
+    const cleanup = async () => this.acceptanceWorkspaceCleanup(
+      baseRoot,
+      {
+        recursive: true,
+        force: true,
+        maxRetries: 3,
+        retryDelay: 50,
+      },
+    );
+    try {
+      await validateFrozenAcceptanceSource(sourceRoot, {
+        expectedHead,
+        expectedTree,
+      });
+      const workspaceRoot = path.join(baseRoot, 'workspace');
+      const tempRoot = path.join(baseRoot, 'temp');
+      const homeRoot = path.join(baseRoot, 'home');
+      const homeConfig = path.join(homeRoot, '.config');
+      const homeCache = path.join(homeRoot, '.cache');
+      const npmCache = path.join(homeRoot, '.npm');
+      await mkdir(tempRoot, { mode: 0o700 });
+      await mkdir(homeRoot, { mode: 0o700 });
+      await Promise.all([
+        mkdir(homeConfig, { recursive: true, mode: 0o700 }),
+        mkdir(homeCache, { recursive: true, mode: 0o700 }),
+        mkdir(npmCache, { recursive: true, mode: 0o700 }),
+      ]);
+      await copyFrozenAcceptanceSource(sourceRoot, workspaceRoot);
+      await validateFrozenAcceptanceSource(sourceRoot, {
+        expectedHead,
+        expectedTree,
+      });
+
+      const [workspaceReal, controlReal, executionReal] = await Promise.all([
+        realpath(workspaceRoot),
+        realpath(this.controlRoot),
+        realpath(executionRoot),
+      ]);
+      if (
+        workspaceReal === controlReal
+        || workspaceReal === executionReal
+        || workspaceReal.startsWith(`${controlReal}${path.sep}`)
+        || workspaceReal.startsWith(`${executionReal}${path.sep}`)
+      ) {
+        fail(
+          'candidate_environment_unsafe',
+          'candidate acceptance snapshot is not isolated from the publish roots',
+        );
+      }
+      const workspaceEntries = await readdir(workspaceReal, { withFileTypes: true });
+      const writeScope = [
+        '*',
+        ...workspaceEntries
+          .filter((entry) => entry.isDirectory() && !ACCEPTANCE_COPY_SKIP.has(entry.name))
+          .map((entry) => `${entry.name}/**`),
+      ];
+      const denied = new Set();
+      for (const requested of [this.controlRoot, executionRoot, os.homedir()]) {
+        const actual = await realpath(requested).catch(() => null);
+        if (actual) denied.add(actual);
+      }
+      const fenceInput = {
+        workspaceRoot: workspaceReal,
+        writeScope,
+        tempRoot,
+        denyReadRoots: [...denied],
+        readMode: 'workspace',
+        network: false,
+        networkPolicy: 'denied',
+      };
+      const created = await this.executionFenceFactory(fenceInput);
+      if (!created?.ok || !created.fence) {
+        fail(
+          created?.code || 'execution_fence_required',
+          created?.message || 'verified candidate acceptance fence is unavailable',
+          created?.details || { status: created?.status || null },
+        );
+      }
+      const checked = await validateCollabExecutionFenceHandle(created.fence, {
+        workspaceRoot: workspaceReal,
+        writeScope,
+        factoryVerified: true,
+        captureIdentity: !isTrustedCollabExecutionFence(created.fence),
+      });
+      if (!checked.ok) {
+        fail(
+          'execution_fence_required',
+          checked.message || 'candidate acceptance fence did not validate',
+          checked.details || null,
+        );
+      }
+      const runtimeTemp = path.join(tempRoot, 'run');
+      const runtimeHome = path.join(homeRoot, 'run');
+      await Promise.all([
+        mkdir(runtimeTemp, { recursive: true, mode: 0o700 }),
+        mkdir(runtimeHome, { recursive: true, mode: 0o700 }),
+      ]);
+      const [runtimeTempReal, runtimeHomeReal] = await Promise.all([
+        realpath(runtimeTemp),
+        realpath(runtimeHome),
+      ]);
+      return {
+        workspaceRoot: workspaceReal,
+        tempRoot: runtimeTempReal,
+        fence: created.fence,
+        fenceFactoryVerified: true,
+        fenceIdentity: checked.filesystemIdentity,
+        writeScope,
+        dependencyPolicy: 'frozen-tree-no-installed-dependencies',
+        env: {
+          PATH: [
+            path.dirname(process.execPath),
+            '/usr/local/bin',
+            '/opt/homebrew/bin',
+            '/usr/bin',
+            '/bin',
+            '/usr/sbin',
+            '/sbin',
+          ].join(path.delimiter),
+          HOME: runtimeHomeReal,
+          TMPDIR: runtimeTempReal,
+          TMP: runtimeTempReal,
+          TEMP: runtimeTempReal,
+          XDG_CONFIG_HOME: path.join(runtimeHomeReal, '.config'),
+          XDG_CACHE_HOME: path.join(runtimeHomeReal, '.cache'),
+          XDG_DATA_HOME: path.join(runtimeHomeReal, '.local', 'share'),
+          npm_config_cache: path.join(runtimeHomeReal, '.npm'),
+          npm_config_offline: 'true',
+          npm_config_audit: 'false',
+          npm_config_fund: 'false',
+          CI: '1',
+        },
+        cleanup,
+      };
+    } catch (error) {
+      try {
+        await cleanup();
+      } catch (cleanupError) {
+        throw new CollabFinalizeError(
+          'candidate_acceptance_cleanup_failed',
+          `candidate acceptance cleanup failed after ${error?.code || 'setup error'}: ${cleanupError?.message || cleanupError}`,
+          {
+            cause: error,
+            cleanupError: cleanupError?.message || String(cleanupError),
+          },
+        );
+      }
+      throw error;
+    }
+  }
+
   async #commitReceipt(root, sha, label) {
     if (!SHA_RE.test(String(sha || ''))) {
       fail('invalid_publish_evidence', `${label} commit SHA is invalid`);
@@ -2332,6 +2621,21 @@ export class CollabFinalizer {
             requireCleanHead: (initialOperation.attempts || 0) === 0,
           });
         };
+        const createAcceptance = async () => {
+          if (checked.run.mode !== 'worktree' || !candidateRoot || !checked.binding) {
+            fail(
+              'candidate_acceptance_unavailable',
+              'result-mode collaboration has no frozen worktree for mandatory command execution',
+            );
+          }
+          await preflight();
+          return this.#createCandidateAcceptanceEnvironment({
+            sourceRoot: candidateRoot.path,
+            expectedHead: candidateRoot.commit,
+            expectedTree: checked.candidate.treeSha,
+            executionRoot: checked.binding.executionRoot,
+          });
+        };
         const collabFinalize = {
           version: 1,
           runId,
@@ -2348,6 +2652,7 @@ export class CollabFinalizer {
           scopeDigest: checked.candidate.scopeDigest,
           approvalDigest: checked.candidate.approvalDigest,
           claimGeneration: checked.binding?.claimGeneration || null,
+          createAcceptance,
           verifyAuthorization: async () => this.#verifyPublishAuthorization({
             runId,
             candidateId,
@@ -2405,6 +2710,13 @@ export class CollabFinalizer {
           };
         }
         if (published?.isError) {
+          const failureCode = (
+            typeof published?.details?.collabFinalizeErrorCode === 'string'
+            && /^[a-z0-9_]+$/.test(published.details.collabFinalizeErrorCode)
+          )
+            ? published.details.collabFinalizeErrorCode
+            : 'publish_failed';
+          const prePublishFailure = failureCode !== 'publish_failed';
           await this.store.transact(runId, {}, (state) => {
             if (state.finalize?.finalizeId === finalizeId) {
               state.finalize.lastError = {
@@ -2418,13 +2730,16 @@ export class CollabFinalizer {
             };
           }).catch(() => {});
           return receipt({
-            status: COLLAB_STATUSES.EFFECT_UNKNOWN,
-            code: 'publish_failed',
+            status: prePublishFailure
+              ? 'paused'
+              : COLLAB_STATUSES.EFFECT_UNKNOWN,
+            code: failureCode,
             message: sessionFailureMessage(published),
             requestId: options.requestId || initialOperation.requestId,
             details: {
               finalizeId,
               retryable: true,
+              boundaryCommitted: false,
             },
           });
         }

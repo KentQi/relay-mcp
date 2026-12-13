@@ -36,11 +36,17 @@ import { relayClaim, relaySessionEnd } from '../src/engines/session.mjs';
 import { deriveManagedWorktreeBinding } from '../src/engines/worktree.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
+import {
+  createCollabExecutionFence as createSyntheticExecutionFence,
+} from './fixtures/collab/synthetic-execution-fence.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const temporaryRoots = new Set();
 const FIXTURE_GIT_NAME = 'Relay Test';
 const FIXTURE_GIT_EMAIL = 'relay-test@example.invalid';
+const requiresSandbox = {
+  skip: existsSync('/usr/bin/sandbox-exec') ? false : 'requires macOS sandbox-exec',
+};
 const {
   createCollabWorktreeManager: createSyntheticFencedCollabWorktreeManager,
 } = await loadSyntheticFencedWorktrees();
@@ -300,6 +306,59 @@ const setupManagedRun = async (tag, {
     executionRoot: claimed.executionRoot,
   };
 };
+
+const acceptanceObservationSource = (
+  kind,
+  observationPath,
+  {
+    checkFreshInput = false,
+    spawnChild = false,
+    writeFreshInput = false,
+  } = {},
+) => {
+  const childKind = kind === 'formatter' ? 'formatter-child' : `${kind}-child`;
+  return [
+    "import { appendFileSync, existsSync, writeFileSync } from 'node:fs';",
+    "import { spawnSync } from 'node:child_process';",
+    "import path from 'node:path';",
+    "import { fileURLToPath } from 'node:url';",
+    `const observationPath = ${JSON.stringify(observationPath)};`,
+    `const kind = process.env.RELAY_T088_ACCEPTANCE_CHILD === '1' ? ${JSON.stringify(childKind)} : ${JSON.stringify(kind)};`,
+    "const freshInputPath = path.join(process.cwd(), 'candidate-local.txt');",
+    `const freshInput = ${checkFreshInput ? '!existsSync(freshInputPath)' : 'null'};`,
+    'appendFileSync(observationPath, `${JSON.stringify({',
+    '  kind,',
+    '  cwd: process.cwd(),',
+    '  tmpdir: process.env.TMPDIR || null,',
+    '  home: process.env.HOME || null,',
+    "  leakedCredential: Object.hasOwn(process.env, 'RELAY_T088_FAKE_CREDENTIAL'),",
+    "  hasNodeModules: existsSync(path.join(process.cwd(), 'node_modules')),",
+    '  freshInput,',
+    '})}\\n`,',
+    "'utf8');",
+    ...(writeFreshInput ? [
+      "writeFileSync(freshInputPath, 'this file must not cross command boundaries\\n', 'utf8');",
+    ] : []),
+    ...(spawnChild ? [
+      "if (process.env.RELAY_T088_ACCEPTANCE_CHILD !== '1') {",
+      "  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {",
+      "    env: { ...process.env, RELAY_T088_ACCEPTANCE_CHILD: '1' },",
+      "    stdio: 'inherit',",
+      "  });",
+      '  if (child.error) throw child.error;',
+      '  if (child.status !== 0) process.exit(child.status ?? 1);',
+      '}',
+    ] : []),
+    '',
+  ].join('\n');
+};
+
+const observationKinds = (observationPath) => (
+  readFileSync(observationPath, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+);
 
 const setupResultRun = async (tag, {
   runId = `run-result-${tag}`,
@@ -1264,7 +1323,7 @@ test('changed_approved_scope_invalidates_confirmation_before_publication', async
   assert.equal(recovered.state.confirmation, null);
 });
 
-test('test_side_effect_is_excluded_from_candidate_and_code_commit', async () => {
+test('test_side_effect_is_excluded_from_candidate_and_code_commit', requiresSandbox, async () => {
   const fixture = await setupManagedRun('side-effect', {
     acceptance: 'test:scripts/acceptance.mjs',
     files: {
@@ -1337,6 +1396,438 @@ echo fired > ${JSON.stringify(hookSentinel)}
     'HEAD',
   ).split('\n');
   assert.equal(committedPaths.includes('scripts/test-side-effect.txt'), false);
+});
+
+test('unverified_candidate_test_launcher_starts_zero_children', async () => {
+  const observationPath = path.join(
+    tempRoot('fenced-candidate-test-observation'),
+    'observed.jsonl',
+  );
+  const fixture = await setupManagedRun('unfenced-candidate-test', {
+    acceptance: 'test:scripts/acceptance.mjs',
+    files: {
+      'src/result.txt': 'must not publish without an execution fence\n',
+      'scripts/acceptance.mjs': acceptanceObservationSource(
+        'acceptance',
+        observationPath,
+        { spawnChild: true },
+      ),
+    },
+  });
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+    executionFenceFactory: async () => ({
+      ok: false,
+      status: 'capability_unavailable',
+      code: 'capability_unavailable',
+      message: 'fixture fence backend unavailable',
+    }),
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'reject unfenced candidate test',
+    requestId: 'finalize-unfenced-candidate-test',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+
+  assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal(receipt.code, 'capability_unavailable', JSON.stringify(receipt));
+  assert.equal(existsSync(observationPath), false);
+});
+
+test('unverified_candidate_formatter_launcher_starts_zero_children', async () => {
+  const observationPath = path.join(
+    tempRoot('fenced-candidate-formatter-observation'),
+    'observed.jsonl',
+  );
+  const fixture = await setupManagedRun('unfenced-candidate-formatter', {
+    files: {
+      'package.json': `${JSON.stringify({
+        private: true,
+        scripts: {
+          pretest: 'node scripts/formatter.mjs',
+          test: 'node scripts/project-test.mjs',
+        },
+      }, null, 2)}\n`,
+      'src/result.txt': 'formatter must not run without an execution fence\n',
+      'scripts/formatter.mjs': acceptanceObservationSource(
+        'formatter',
+        observationPath,
+      ),
+      'scripts/project-test.mjs': acceptanceObservationSource(
+        'project-test',
+        observationPath,
+        { spawnChild: true },
+      ),
+    },
+  });
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+    executionFenceFactory: async () => ({
+      ok: false,
+      status: 'capability_unavailable',
+      code: 'capability_unavailable',
+      message: 'fixture fence backend unavailable',
+    }),
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'reject unfenced candidate formatter',
+    requestId: 'finalize-unfenced-candidate-formatter',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+
+  assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal(receipt.code, 'capability_unavailable', JSON.stringify(receipt));
+  assert.equal(existsSync(observationPath), false);
+});
+
+test('unavailable_candidate_command_blocks_publication', async () => {
+  const missingCommand = 'relay-t088-missing-command';
+  const fixture = await setupManagedRun('unavailable-candidate-command', {
+    acceptance: `test:${missingCommand}`,
+    files: {
+      'src/result.txt': 'must not publish when mandatory command is unavailable\n',
+    },
+  });
+  const manifestPath = path.join(
+    fixture.controlRoot,
+    '.relay',
+    'manifest.json',
+  );
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  manifest.acceptance = {
+    ...(manifest.acceptance || {}),
+    commands: [missingCommand],
+  };
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+    executionFenceFactory: createSyntheticExecutionFence,
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'block an unavailable mandatory candidate command',
+    requestId: 'finalize-unavailable-candidate-command',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+
+  assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal(receipt.code, 'candidate_command_failed', JSON.stringify(receipt));
+  assert.doesNotMatch(
+    readFileSync(path.join(fixture.controlRoot, 'TASKS.md'), 'utf8'),
+    new RegExp(`^- \\[x\\] ${fixture.task} `, 'm'),
+  );
+});
+
+test('candidate_acceptance_rejects_credential_shaped_snapshot_before_launch', async () => {
+  const observationPath = path.join(
+    tempRoot('candidate-credential-shape-observation'),
+    'observed.jsonl',
+  );
+  const fixture = await setupManagedRun('candidate-credential-shape', {
+    acceptance: 'test:scripts/acceptance.mjs',
+    files: {
+      '.env.fixture': 'synthetic placeholder only\n',
+      'src/result.txt': 'must not publish with a credential-shaped input\n',
+      'scripts/acceptance.mjs': acceptanceObservationSource(
+        'acceptance',
+        observationPath,
+      ),
+    },
+  });
+  git(fixture.executionRoot, 'add', '-f', '--', '.env.fixture');
+  git(
+    fixture.executionRoot,
+    'commit',
+    '-m',
+    'fixture: commit credential-shaped snapshot input',
+  );
+  const manifestPath = path.join(fixture.controlRoot, '.relay', 'manifest.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  manifest.allowedTopLevel = [
+    ...new Set([...(manifest.allowedTopLevel || []), '.env.fixture']),
+  ];
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  let fenceCalls = 0;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+    executionFenceFactory: async (input) => {
+      fenceCalls += 1;
+      return createSyntheticExecutionFence(input);
+    },
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'reject a credential-shaped candidate snapshot',
+    requestId: 'finalize-candidate-credential-shape',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+
+  assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal(receipt.code, 'candidate_environment_unsafe', JSON.stringify(receipt));
+  assert.equal(fenceCalls, 0);
+  assert.equal(existsSync(observationPath), false);
+});
+
+test('candidate_acceptance_cleanup_failure_blocks_publication', async () => {
+  const observationPath = path.join(
+    tempRoot('candidate-cleanup-observation'),
+    'observed.jsonl',
+  );
+  const fixture = await setupManagedRun('candidate-cleanup-failure', {
+    acceptance: 'test:scripts/acceptance.mjs',
+    files: {
+      'src/result.txt': 'must not publish after cleanup failure\n',
+      'scripts/acceptance.mjs': acceptanceObservationSource(
+        'acceptance',
+        observationPath,
+      ),
+    },
+  });
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+    executionFenceFactory: createSyntheticExecutionFence,
+    acceptanceWorkspaceCleanup: async () => {
+      throw new Error('fixture acceptance cleanup failure');
+    },
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'reject publication after acceptance cleanup failure',
+    requestId: 'finalize-candidate-cleanup-failure',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const tasksBefore = readFileSync(
+    path.join(fixture.controlRoot, 'TASKS.md'),
+    'utf8',
+  );
+
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+
+  assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal(
+    receipt.code,
+    'candidate_acceptance_cleanup_failed',
+    JSON.stringify(receipt),
+  );
+  assert.equal(
+    readFileSync(path.join(fixture.controlRoot, 'TASKS.md'), 'utf8'),
+    tasksBefore,
+  );
+});
+
+test('candidate_acceptance_uses_private_fenced_copy_and_scrubbed_environment', async () => {
+  const observationPath = path.join(
+    tempRoot('fenced-candidate-positive-observation'),
+    'observed.jsonl',
+  );
+  const fixture = await setupManagedRun('fenced-candidate-positive', {
+    acceptance: 'test:scripts/acceptance.mjs',
+    files: {
+      'package.json': `${JSON.stringify({
+        private: true,
+        scripts: {
+          pretest: 'node scripts/formatter.mjs',
+          test: 'node scripts/project-test.mjs',
+        },
+      }, null, 2)}\n`,
+      'src/result.txt': 'publish only after private fenced acceptance\n',
+      'scripts/acceptance.mjs': acceptanceObservationSource(
+        'acceptance',
+        observationPath,
+        {
+          spawnChild: true,
+          writeFreshInput: true,
+        },
+      ),
+      'scripts/formatter.mjs': acceptanceObservationSource(
+        'formatter',
+        observationPath,
+        { checkFreshInput: true },
+      ),
+      'scripts/project-test.mjs': acceptanceObservationSource(
+        'project-test',
+        observationPath,
+        {
+          checkFreshInput: true,
+          spawnChild: true,
+        },
+      ),
+    },
+  });
+  const fenceInputs = [];
+  const controlRootReal = await realpath(fixture.controlRoot);
+  const executionRootReal = await realpath(fixture.executionRoot);
+  const executionFenceFactory = async (input) => {
+    fenceInputs.push({
+      ...input,
+      workspaceRoot: await realpath(input.workspaceRoot),
+      tempRoot: await realpath(input.tempRoot),
+    });
+    return createSyntheticExecutionFence(input);
+  };
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: collabSessionEnd,
+    executionFenceFactory,
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'publish through private fenced acceptance',
+    requestId: 'finalize-private-fenced-acceptance',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const previousCredential = process.env.RELAY_T088_FAKE_CREDENTIAL;
+  process.env.RELAY_T088_FAKE_CREDENTIAL = 'fixture-only-secret';
+  let receipt;
+  try {
+    receipt = await finalizer.finalize({
+      runId: fixture.runId,
+      candidateId: 'candidate-1',
+      evidenceDigest: sha256('evidence'),
+      ...finalizeRequest,
+    });
+  } finally {
+    if (previousCredential === undefined) {
+      delete process.env.RELAY_T088_FAKE_CREDENTIAL;
+    } else {
+      process.env.RELAY_T088_FAKE_CREDENTIAL = previousCredential;
+    }
+  }
+
+  assert.equal(receipt.ok, true, JSON.stringify(receipt));
+  assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+  assert.equal(fenceInputs.length, 2, JSON.stringify(fenceInputs));
+  assert.equal(new Set(fenceInputs.map((item) => item.workspaceRoot)).size, 2);
+  for (const fenceInput of fenceInputs) {
+    assert.notEqual(fenceInput.workspaceRoot, fixture.controlRoot);
+    assert.notEqual(fenceInput.workspaceRoot, fixture.executionRoot);
+    assert.equal(fenceInput.workspaceRoot.includes(`${path.sep}.relay${path.sep}`), false);
+    assert.ok(fenceInput.writeScope.includes('*'), JSON.stringify(fenceInput));
+    assert.ok(fenceInput.writeScope.includes('scripts/**'), JSON.stringify(fenceInput));
+    assert.ok(fenceInput.writeScope.includes('src/**'), JSON.stringify(fenceInput));
+    assert.equal(fenceInput.network, false);
+    assert.equal(fenceInput.networkPolicy, 'denied');
+    assert.ok(fenceInput.denyReadRoots.includes(controlRootReal));
+    assert.ok(fenceInput.denyReadRoots.includes(executionRootReal));
+  }
+
+  const observations = observationKinds(observationPath);
+  assert.deepEqual(
+    observations.map((item) => item.kind),
+    ['acceptance', 'acceptance-child', 'formatter', 'project-test', 'project-test-child'],
+  );
+  for (const observation of observations) {
+    assert.equal(observation.leakedCredential, false, JSON.stringify(observation));
+    assert.equal(observation.hasNodeModules, false, JSON.stringify(observation));
+    const fenceInput = fenceInputs.find((item) => item.workspaceRoot === observation.cwd);
+    assert.ok(fenceInput, JSON.stringify({ observation, fenceInputs }));
+    assert.ok(
+      observation.tmpdir === fenceInput.tempRoot
+      || observation.tmpdir.startsWith(`${fenceInput.tempRoot}${path.sep}`),
+      JSON.stringify({ observation, fenceInput }),
+    );
+    assert.notEqual(observation.home, os.homedir());
+  }
+  assert.equal(
+    observations.find((item) => item.kind === 'formatter')?.freshInput,
+    true,
+    JSON.stringify(observations),
+  );
+  assert.equal(
+    observations.find((item) => item.kind === 'project-test')?.freshInput,
+    true,
+    JSON.stringify(observations),
+  );
+  assert.equal(
+    existsSync(path.join(fixture.executionRoot, 'candidate-local.txt')),
+    false,
+  );
+  assert.equal(
+    existsSync(path.join(fixture.controlRoot, 'candidate-local.txt')),
+    false,
+  );
 });
 
 test('candidate_root_symlink_component_is_rejected', async (t) => {
@@ -1814,8 +2305,6 @@ const startCapturedIntegration = async (t, tag, integrationFiles, { includeRevie
   assert.equal(readFileSync(path.join(controlRoot, 'LOG.md'), 'utf8'), logBefore);
   return { ...fixture, coordinator, state, worker, review, integration };
 };
-
-const requiresSandbox = { skip: existsSync('/usr/bin/sandbox-exec') ? false : 'requires macOS sandbox-exec' };
 
 test('accepted_results_and_verified_artifacts_flow_through_confirm_and_finalize', requiresSandbox, async (t) => {
   const {
