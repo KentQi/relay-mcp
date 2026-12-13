@@ -27,6 +27,7 @@ import {
   createKimiAcpAdapter,
 } from './adapters/kimi-acp.mjs';
 import { minimalAdapterEnvironment } from './adapters/registry.mjs';
+import { transferTrustedCollabAdapter } from './adapter-authority.mjs';
 import { TASK_LINE_RE } from '../verify.mjs';
 import { scanSecrets } from '../../util.mjs';
 
@@ -429,7 +430,7 @@ const restrictInstalledAdapter = (adapter, capability) => {
       ? async (...args) => restrictProbeReceipt(await invoke(...args), allowed)
       : invoke;
   }
-  return Object.freeze(facade);
+  return transferTrustedCollabAdapter(adapter, Object.freeze(facade));
 };
 
 const normalizeStartScope = (value, index, label) => {

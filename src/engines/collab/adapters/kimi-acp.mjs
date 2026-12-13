@@ -25,6 +25,7 @@ import {
   collabAdapterCapability,
   resolveAdapterBinary,
 } from './registry.mjs';
+import { createTrustedCollabAdapter } from '../adapter-authority.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 
 export const KIMI_ACP_ADAPTER_ID = 'kimi-code';
@@ -2517,7 +2518,7 @@ export const createKimiAcpAdapter = (options = {}) => {
     },
   };
 
-  return Object.freeze(adapter);
+  return createTrustedCollabAdapter(adapter, { fenceCustody: 'context' });
 };
 
 export const createKimiAcpAdapterFactory = createKimiAcpAdapter;

@@ -18,6 +18,7 @@ import {
   resolveAdapterBinary,
 } from './registry.mjs';
 import { validateCollabExecutionFenceHandle } from '../execution-fence.mjs';
+import { createTrustedCollabAdapter } from '../adapter-authority.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 
 export const CLAUDE_PERMISSION_HOST_DEFAULT_BINARY = 'claude';
@@ -1984,7 +1985,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     },
   };
 
-  return Object.freeze(adapter);
+  return createTrustedCollabAdapter(adapter, { fenceCustody: 'context' });
 };
 
 if (

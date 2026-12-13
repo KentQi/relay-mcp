@@ -15,6 +15,7 @@ import {
   executionPolicyForProfile,
   validateExecutionAction,
 } from './permissions.mjs';
+import { trustedCollabAdapterFenceCustody } from './adapter-authority.mjs';
 
 const clone = (value) => structuredClone(value);
 
@@ -1446,10 +1447,8 @@ export class CollabRuntime {
       if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'openSession');
       fenceObservation = { observed: true, omitted: false, custody: 'adapter' };
     } else if (executionFence) {
-      if (adapter?.fenceCustody === 'context') {
+      if (trustedCollabAdapterFenceCustody(adapter) === 'context') {
         fenceObservation = { observed: false, omitted: true, custody: 'context' };
-      } else if (session.fenceEnforced === true) {
-        fenceObservation = { observed: false, omitted: true, custody: 'attested' };
       } else {
         return failure(
           'invalid_request',
@@ -1483,6 +1482,17 @@ export class CollabRuntime {
         },
       );
       if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'openSession');
+      if (
+        adapter?.fenceCustody === 'context'
+        && trustedCollabAdapterFenceCustody(adapter) !== 'context'
+      ) {
+        return failure(
+          'invalid_request',
+          'session_fence_mismatch',
+          'adapter context custody is not authorized by relay',
+          { requirement: 'executionFence' },
+        );
+      }
     }
     try {
       const receipt = await adapter.openSession(context);
@@ -1554,6 +1564,17 @@ export class CollabRuntime {
         },
       );
       if (!fenceCheck.ok) return normalizedFailure(fenceCheck, 'resumeSession');
+      if (
+        adapter?.fenceCustody === 'context'
+        && trustedCollabAdapterFenceCustody(adapter) !== 'context'
+      ) {
+        return failure(
+          'invalid_request',
+          'session_fence_mismatch',
+          'adapter context custody is not authorized by relay',
+          { requirement: 'executionFence' },
+        );
+      }
     }
     const session = {
       ...clone(sessionRecord),

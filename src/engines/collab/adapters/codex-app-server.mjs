@@ -17,6 +17,7 @@ import {
   minimalAdapterEnvironment,
   resolveAdapterBinary,
 } from './registry.mjs';
+import { createTrustedCollabAdapter } from '../adapter-authority.mjs';
 
 export const CODEX_APP_SERVER_DEFAULT_BINARY = 'codex';
 export const CODEX_APP_SERVER_TRANSPORT = 'app-server';
@@ -2331,7 +2332,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
     }
     return opened;
   };
-  return Object.freeze(adapter);
+  return createTrustedCollabAdapter(adapter, { fenceCustody: 'context' });
 };
 
 export const createCodexAppServerAdapterFactory = createCodexAppServerAdapter;
