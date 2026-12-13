@@ -7,6 +7,7 @@ import {
   COLLAB_ERROR_CODES,
   collabConstraintsDigest,
   validateCollabRequest,
+  collabWriteScopeAllows,
 } from './contract.mjs';
 import { isTrustedCollabExecutionFence } from './execution-fence.mjs';
 import {
@@ -348,6 +349,11 @@ const validatedWrite = async ({
   }
 
   const normalizedScope = receipt.details.request.nodes[0].writeScope[0];
+  if (!collabWriteScopeAllows(nodeWriteScope, normalizedScope)
+      || !collabWriteScopeAllows(participantWriteScope, normalizedScope)) {
+    return failure('paused', COLLAB_ERROR_CODES.USER_CONSTRAINT_VIOLATION,
+      'file write exceeds the participant or node writeScope');
+  }
   const protectedReason = protectedPathReason(normalizedScope);
   if (protectedReason) {
     return failure('paused', 'protected_path', protectedReason);

@@ -317,7 +317,7 @@ const capturedChangesFor = async ({ run, binding, owner, artifact }) => {
   const participant = (run.participants || []).find((item) => item.participantId === node.participantId);
   if (!participant) fail('integration_artifact_scope_changed', `participant for ${node.nodeId} is missing`);
   const approved = (run.constraints?.participants || []).find((item) => item.participantId === node.participantId);
-  const scopes = new Map([node.writeScope || [], participant.writeScope || [], approved?.writeScope]
+  const scopes = new Map([participant.writeScope || [], approved?.writeScope]
     .filter((scope) => scope !== undefined).map((scope) => [JSON.stringify(scope), scope]));
   // With a common base, identical raw entries prove the blob, mode and deletion agree.
   const entries = (await gitOrFail(
@@ -336,6 +336,7 @@ const capturedChangesFor = async ({ run, binding, owner, artifact }) => {
         adapterId: participant.adapterId,
         role: participant.role,
         participantWriteScope: scope,
+        nodeWriteScope: node.writeScope || [],
         path: file,
       });
       if (!allowed.ok || allowed.normalizedPath !== file) {

@@ -3719,3 +3719,27 @@ test('two_writers_get_distinct_worktrees_and_artifact_hash_is_recomputable', asy
     rmSync(repo.root, { recursive: true, force: true });
   }
 });
+
+test('concrete_write_requires_both_participant_and_node_scope', async () => {
+  const repo = createRepository();
+  try {
+    const check = (participantWriteScope, nodeWriteScope, target = 'src/a/report.txt') =>
+      validateCollabWrite({
+        repositoryRoot: repo.root,
+        adapterId: 'codex',
+        participantId: 'worker',
+        role: 'backend',
+        participantWriteScope,
+        nodeWriteScope,
+        path: target,
+      });
+    for (const narrow of [[], ['src/b/**'], undefined]) {
+      assert.equal((await check(['src/**'], narrow)).ok, false);
+      assert.equal((await check(narrow, ['src/**'])).ok, false);
+    }
+    assert.equal((await check(['src/**'], ['src/a/**'])).ok, true);
+    assert.equal((await check(['src/**'], ['src/a/**'], 'src/ab/report.txt')).ok, false);
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});

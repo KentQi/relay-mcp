@@ -276,7 +276,8 @@
         "windows_structural_records_use_native_canonical_roots",
         "windows_structural_result_paths_use_native_separators",
         "windows_structural_fixture_uses_posix_fallback_for_synthetic_unix_paths",
-        "node22_loader_fallback_routes_only_boundary_fixture_imports"
+        "node22_loader_fallback_routes_only_boundary_fixture_imports",
+        "concrete_write_requires_both_participant_and_node_scope"
       ]
     },
     {

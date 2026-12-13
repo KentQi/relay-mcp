@@ -1043,6 +1043,11 @@ const scopesWithin = (candidateScopes, allowedScopes) => {
   );
 };
 
+export const collabWriteScopeAllows = (writeScope, normalizedPath) => {
+  const scopes = normalizeScopeArray(writeScope, 'writeScope');
+  return scopes.ok && scopesWithin([normalizedPath], scopes.value);
+};
+
 const findCycle = (nodes) => {
   const indegree = new Map();
   const outgoing = new Map(nodes.map((node) => [node.nodeId, []]));
