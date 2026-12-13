@@ -226,6 +226,42 @@ const rawGitRun = async (root, ...rest) => {
 };
 
 export const disabledFilterArgs = async (root) => {
+  const readOptional = async (target) => {
+    try {
+      return await readFile(target, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    }
+  };
+  const filterConfigMayExist = async () => {
+    const gitEntry = path.join(root, '.git');
+    const info = await lstat(gitEntry).catch((error) => {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!info) return false;
+    let adminDir = gitEntry;
+    if (info.isFile()) {
+      const pointer = await readFile(gitEntry, 'utf8');
+      const match = pointer.match(/^gitdir:\s*(.+)$/m);
+      if (!match) return true;
+      adminDir = path.resolve(root, match[1].trim());
+    }
+    const commonDirPointer = await readOptional(path.join(adminDir, 'commondir'));
+    const commonDir = commonDirPointer
+      ? path.resolve(adminDir, commonDirPointer.trim())
+      : adminDir;
+    const configs = await Promise.all([
+      readOptional(path.join(commonDir, 'config')),
+      readOptional(path.join(adminDir, 'config.worktree')),
+    ]);
+    return configs.some((text) => (
+      typeof text === 'string'
+      && /(?:\[\s*(?:filter|include|includeIf)\b|^\s*filter\.)/im.test(text)
+    ));
+  };
+  if (!await filterConfigMayExist()) return [];
   const configured = await rawGitRun(
     root,
     'config',
