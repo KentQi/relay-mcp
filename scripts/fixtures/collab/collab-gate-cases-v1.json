@@ -112,7 +112,9 @@
         "legacy_writer_guard_version_has_trusted_producer",
         "cancel_without_finalize_releases_only_own_binding",
         "different_task_can_claim_during_active_run",
-        "writer_inventory_ignores_only_confirmed_exits_during_identity_lookup"
+        "writer_inventory_ignores_only_confirmed_exits_during_identity_lookup",
+        "private_endpoint_is_per_user_root_and_generation",
+        "process_tree_ownership_survives_controller_restart"
       ]
     },
     {
