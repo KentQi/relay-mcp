@@ -738,6 +738,16 @@ export class CollabRuntime {
       ? session.relaySessionId
       : null;
     const handle = nonEmptyString(session.handle) ? session.handle : null;
+    const adapterId = nonEmptyString(binding?.adapterId)
+      ? binding.adapterId
+      : (nonEmptyString(session.adapterId) ? session.adapterId : null);
+    const authoritativeParticipantId = nonEmptyString(binding?.participantId)
+      ? binding.participantId
+      : (
+          nonEmptyString(session.participantId)
+            ? session.participantId
+            : participantId
+        );
     return {
       refVersion: CLEANUP_REF_VERSION,
       liveKey: this.liveSessionKey(runId, participantId),
@@ -746,8 +756,8 @@ export class CollabRuntime {
       turnId: session.turnId || binding?.turnId || null,
       handle,
       handleSource: handle ? CLEANUP_HANDLE_SOURCE_EXPLICIT : null,
-      adapterId: session.adapterId || null,
-      participantId: session.participantId || participantId,
+      adapterId,
+      participantId: authoritativeParticipantId || null,
       officialRef,
       officialSessionId,
       relaySessionId,
@@ -805,7 +815,104 @@ export class CollabRuntime {
     ].some((identity) => nonEmptyString(identity) && identity === handle);
   }
 
-  cleanupSessionIdentityMismatch(cleanupRef, session) {
+  resolveCleanupSessionIdentity(cleanupRef, {
+    adapter = null,
+    participant = null,
+    participantId = null,
+  } = {}) {
+    const actualAdapterIdCandidates = [
+      ['adapter', adapter?.adapterId],
+      ['adapterObject', adapter?.id],
+    ].filter(([, value]) => nonEmptyString(value));
+    if (actualAdapterIdCandidates.length === 0) {
+      return sessionRecoveryRequired(
+        'the selected cleanup adapter has no verifiable object identity',
+        {
+          causeCode: 'cleanup_adapter_object_identity_missing',
+        },
+      );
+    }
+    const participantAdapterId = nonEmptyString(participant?.adapterId)
+      ? participant.adapterId
+      : null;
+    if (!participantAdapterId) {
+      return sessionRecoveryRequired(
+        'the durable cleanup participant has no adapter binding',
+        {
+          causeCode: 'cleanup_participant_adapter_binding_missing',
+        },
+      );
+    }
+    const adapterCandidates = [
+      ['journal', cleanupRef?.adapterId],
+      ['participant', participantAdapterId],
+      ...actualAdapterIdCandidates,
+    ].filter(([, value]) => nonEmptyString(value));
+    const participantCandidates = [
+      ['journal', cleanupRef?.participantId],
+      ['context', participantId],
+      ['participant', participant?.participantId],
+    ].filter(([, value]) => nonEmptyString(value));
+    const uniqueAdapterIds = [...new Set(adapterCandidates.map(([, value]) => value))];
+    const uniqueParticipantIds = [
+      ...new Set(participantCandidates.map(([, value]) => value)),
+    ];
+    if (uniqueAdapterIds.length === 0) {
+      return sessionRecoveryRequired(
+        'the cleanup adapter identity cannot be reconstructed',
+        {
+          causeCode: 'cleanup_adapter_identity_missing',
+          sources: adapterCandidates,
+        },
+      );
+    }
+    if (uniqueAdapterIds.length > 1) {
+      return sessionRecoveryRequired(
+        'the cleanup adapter identity is not unique',
+        {
+          causeCode: 'cleanup_adapter_identity_mismatch',
+          expected: uniqueAdapterIds[0],
+          actual: uniqueAdapterIds[1],
+          sources: adapterCandidates,
+        },
+      );
+    }
+    if (uniqueParticipantIds.length === 0) {
+      return sessionRecoveryRequired(
+        'the cleanup participant identity cannot be reconstructed',
+        {
+          causeCode: 'cleanup_participant_identity_missing',
+          sources: participantCandidates,
+        },
+      );
+    }
+    if (uniqueParticipantIds.length > 1) {
+      return sessionRecoveryRequired(
+        'the cleanup participant identity is not unique',
+        {
+          causeCode: 'cleanup_participant_identity_mismatch',
+          expected: uniqueParticipantIds[0],
+          actual: uniqueParticipantIds[1],
+          sources: participantCandidates,
+        },
+      );
+    }
+    const adapterId = uniqueAdapterIds[0];
+    const resolvedParticipantId = uniqueParticipantIds[0];
+    return success('resolved', {
+      adapterId,
+      participantId: resolvedParticipantId,
+      ref: {
+        ...clone(cleanupRef || {}),
+        adapterId,
+        participantId: resolvedParticipantId,
+      },
+    });
+  }
+
+  cleanupSessionIdentityMismatch(cleanupRef, session, {
+    allowMissingAdapterId = false,
+  } = {}) {
     const includeHandle = !this.#cleanupHandleIsSynthesized(cleanupRef);
     const fields = [
       'adapterId',
@@ -819,6 +926,7 @@ export class CollabRuntime {
       const expected = nonEmptyString(cleanupRef?.[field]) ? cleanupRef[field] : null;
       if (!expected) continue;
       const actual = nonEmptyString(session?.[field]) ? session[field] : null;
+      if (field === 'adapterId' && actual == null && allowMissingAdapterId) continue;
       if (actual !== expected) {
         return { field, expected, actual };
       }
@@ -845,6 +953,12 @@ export class CollabRuntime {
         'the persisted cleanup session has no adapter-resumable identity',
       );
     }
+    const resolvedIdentity = this.resolveCleanupSessionIdentity(cleanupRef, {
+      adapter,
+      participant: context.participant || null,
+      participantId: context.participantId || null,
+    });
+    if (!resolvedIdentity.ok) return resolvedIdentity;
     if (typeof adapter?.resumeSession !== 'function') {
       return sessionRecoveryRequired(
         'the persisted cleanup session adapter cannot resume provider state',
@@ -855,8 +969,8 @@ export class CollabRuntime {
       runId: cleanupRef.runId || context.runId || null,
       nodeId: cleanupRef.nodeId || context.nodeId || null,
       turnId: cleanupRef.turnId || context.turnId || null,
-      adapterId: cleanupRef.adapterId || adapter.adapterId || null,
-      participantId: cleanupRef.participantId || context.participantId || null,
+      adapterId: resolvedIdentity.adapterId,
+      participantId: resolvedIdentity.participantId,
       handle,
       officialRef,
       officialSessionId,
@@ -901,11 +1015,7 @@ export class CollabRuntime {
       executionFence: context.executionFence || null,
       closed: false,
     };
-    const identityRef = {
-      ...cleanupRef,
-      adapterId: session.adapterId,
-      participantId: session.participantId,
-    };
+    const identityRef = resolvedIdentity.ref;
     const resumeGeneration = nonEmptyString(context.resumeGeneration)
       ? context.resumeGeneration
       : null;
@@ -979,7 +1089,11 @@ export class CollabRuntime {
             : null,
         );
       }
-      const identityMismatch = this.cleanupSessionIdentityMismatch(identityRef, liveSession);
+      const identityMismatch = this.cleanupSessionIdentityMismatch(
+        identityRef,
+        liveSession,
+        { allowMissingAdapterId: true },
+      );
       if (identityMismatch) {
         if (resumeGeneration && resumeCurrent) {
           this.invalidateCleanupResume(

@@ -5122,6 +5122,8 @@ export class CollabScheduler {
             runId,
             nodeId: prepared.node.nodeId,
             turnId: prepared.turn.turnId,
+            adapterId: prepared.participant.adapterId,
+            participantId: prepared.participant.participantId,
           },
         ),
         workspace: this.runtime.workspaceRecord(workspaceReceipt?.workspace || null),
@@ -5354,12 +5356,17 @@ export class CollabScheduler {
         let resumeTask = null;
         let resumeGeneration = null;
         try {
+          const currentRun = run || (await this.store.recover(runId)).state.run;
+          const scheduler = ensureSchedulerState(currentRun);
+          const participant = participantOf(currentRun, record.participantId);
+          const node = nodeOf(currentRun, record.nodeId);
+          const identityParticipant = participant || {
+            participantId: record.participantId,
+            adapterId: record.adapterId,
+            role: node?.role || null,
+          };
           const liveSession = this.runtime.liveSession(runId, record.participantId);
           if (!liveSession) {
-            const currentRun = run || (await this.store.recover(runId)).state.run;
-            const scheduler = ensureSchedulerState(currentRun);
-            const participant = participantOf(currentRun, record.participantId);
-            const node = nodeOf(currentRun, record.nodeId);
             const turn = (currentRun.turns || []).find(
               (item) => item.turnId === record.turnId,
             ) || null;
@@ -5472,12 +5479,32 @@ export class CollabScheduler {
               );
             }
           } else {
-            const identityMismatch = this.runtime.cleanupSessionIdentityMismatch(
+            const resolvedIdentity = this.runtime.resolveCleanupSessionIdentity(
               record.session,
-              liveSession,
+              {
+                adapter,
+                participant: identityParticipant,
+                participantId: record.participantId,
+              },
             );
-            cleanup.session = identityMismatch
-              ? {
+            if (!resolvedIdentity.ok) {
+              cleanup.session = {
+                ok: false,
+                code: 'session_recovery_required',
+                message:
+                  resolvedIdentity.message || 'the cleanup adapter identity is unavailable',
+                retryable: false,
+                recoveryRequired: true,
+                evidence: clone(resolvedIdentity.evidence || null),
+              };
+            } else {
+              const identityMismatch = this.runtime.cleanupSessionIdentityMismatch(
+                resolvedIdentity.ref,
+                liveSession,
+                { allowMissingAdapterId: true },
+              );
+              cleanup.session = identityMismatch
+                ? {
                   ok: false,
                   code: 'session_recovery_required',
                   message:
@@ -5489,16 +5516,17 @@ export class CollabScheduler {
                     expected: identityMismatch.expected,
                     actual: identityMismatch.actual,
                   },
-                }
-              : await this.runtime.closeSession(
-                  adapter,
-                  liveSession,
-                  {
-                    runId,
-                    participantId: record.participantId,
-                    timeoutMs: this.cleanupTimeoutMs,
-                  },
-                );
+                  }
+                : await this.runtime.closeSession(
+                    adapter,
+                    liveSession,
+                    {
+                      runId,
+                      participantId: record.participantId,
+                      timeoutMs: this.cleanupTimeoutMs,
+                    },
+                  );
+            }
           }
         } catch (error) {
           if (
