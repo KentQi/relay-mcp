@@ -936,7 +936,143 @@ const splitYamlMapping = (content) => {
   };
 };
 
+const maskYamlQuotedSegments = (value) => {
+  let quote = null;
+  let masked = '';
+  for (let index = 0; index < value.length; index += 1) {
+    const character = value[index];
+    if (quote === "'") {
+      masked += ' ';
+      if (character === "'" && value[index + 1] === "'") {
+        masked += ' ';
+        index += 1;
+      } else if (character === "'") {
+        quote = null;
+      }
+    } else if (quote === '"') {
+      masked += ' ';
+      if (character === '\\') {
+        masked += ' ';
+        index += 1;
+      } else if (character === '"') {
+        quote = null;
+      }
+    } else if (character === "'" || character === '"') {
+      quote = character;
+      masked += ' ';
+    } else {
+      masked += character;
+    }
+  }
+  return masked;
+};
+
+const scanWorkflowYamlPreflight = (workflow) => {
+  const lines = workflow.replace(/^\uFEFF/, '').split(/\r?\n/);
+  let contentSeen = false;
+  for (const [index, line] of lines.entries()) {
+    const indentMatch = /^( *)/.exec(line);
+    const indent = indentMatch?.[1].length ?? 0;
+    if (line.slice(indent).startsWith('\t')) {
+      return `workflow line ${index + 1} uses unsupported tab indentation`;
+    }
+    const content = stripYamlComment(line.slice(indent)).trimEnd();
+    const trimmed = content.trim();
+    if (trimmed === '') continue;
+    if (trimmed === '---') {
+      if (contentSeen) {
+        return `workflow line ${index + 1} starts a second YAML document`;
+      }
+      continue;
+    }
+    if (/^(?:---|\.\.\.)(?:\s|$)/.test(trimmed)) {
+      return `workflow line ${index + 1} uses an unsupported YAML document marker`;
+    }
+    if (indent === 0 && trimmed.startsWith('%')) {
+      return `workflow line ${index + 1} uses an unsupported YAML directive`;
+    }
+    contentSeen = true;
+    const unmasked = maskYamlQuotedSegments(content);
+    const sequenceAdjusted = content.trim().replace(/^-\s*/, '');
+    if (splitYamlMapping(sequenceAdjusted)?.key === '<<') {
+      return `workflow line ${index + 1} uses an unsupported YAML merge key`;
+    }
+    if (/(?:^|[\s[{,:])(?:&[A-Za-z0-9_-]+|\*[A-Za-z0-9_-]+|!(?:![A-Za-z0-9_-]+|[A-Za-z0-9_-]+))/.test(unmasked)) {
+      return `workflow line ${index + 1} uses an unsupported YAML anchor, alias, or tag`;
+    }
+  }
+  return null;
+};
+
+const findUnsafeParsedKey = (value, location = 'workflow') => {
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      const error = findUnsafeParsedKey(item, `${location}[${index}]`);
+      if (error) return error;
+    }
+    return null;
+  }
+  if (!value || typeof value !== 'object') return null;
+  for (const [key, item] of Object.entries(value)) {
+    if (key === '<<' || /^[&*!]/.test(key)) {
+      return `${location} contains unsupported YAML key ${key}`;
+    }
+    const error = findUnsafeParsedKey(item, `${location}.${key}`);
+    if (error) return error;
+  }
+  return null;
+};
+
+const validateParsedWorkflowStructure = (parsed) => {
+  if (parsed.documentCount !== 1) {
+    return 'workflow must contain exactly one YAML document';
+  }
+  return findUnsafeParsedKey({
+    environment: parsed.environment,
+    jobs: parsed.jobs,
+  });
+};
+
+const parseYamlEnvironment = (
+  entries,
+  headerIndex,
+  endIndex,
+  label,
+) => {
+  const header = entries[headerIndex];
+  const parsedHeader = header?.invalid ? null : splitYamlMapping(header?.content || '');
+  if (!parsedHeader || parsedHeader.key !== 'env') {
+    return { error: `${label} env header is invalid`, environment: null };
+  }
+  if (!['', '{}'].includes(parsedHeader.value.raw)) {
+    return { error: `${label} env must use restricted block mapping syntax`, environment: null };
+  }
+  const environment = {};
+  for (const entry of entries.slice(headerIndex + 1, endIndex)) {
+    if (entry.indent <= header.indent) break;
+    if (entry.indent !== header.indent + 2) {
+      return { error: `${label} env contains unsupported nested structure`, environment: null };
+    }
+    const parsed = entry.invalid ? null : splitYamlMapping(entry.content);
+    if (!parsed) {
+      return { error: `${label} env entry ${entry.index + 1} is invalid`, environment: null };
+    }
+    if (parsed.key === '<<' || /^[&*!]/.test(parsed.key)) {
+      return { error: `${label} env uses unsupported YAML key ${parsed.key}`, environment: null };
+    }
+    if (Object.hasOwn(environment, parsed.key)) {
+      return { error: `${label} env contains duplicate key ${parsed.key}`, environment: null };
+    }
+    environment[parsed.key] = parsed.value;
+  }
+  return { error: null, environment };
+};
+
 const parseWorkflowStructure = (workflow) => {
+  const preflightError = scanWorkflowYamlPreflight(workflow);
+  if (preflightError) {
+    return { error: preflightError, jobs: null, environment: null, documentCount: 0 };
+  }
   const lines = workflow.replace(/^\uFEFF/, '').split(/\r?\n/);
   const entries = lines.map((line, index) => {
     const indentMatch = /^( *)/.exec(line);
@@ -957,7 +1093,44 @@ const parseWorkflowStructure = (workflow) => {
     return {
       error: `workflow line ${invalidEntry.index + 1} uses unsupported tab indentation`,
       jobs: null,
+      environment: null,
+      documentCount: 1,
     };
+  }
+  const rootEnvironmentHeaders = entries
+    .map((entry, entryIndex) => ({ entry, entryIndex }))
+    .filter(({ entry }) => (
+      entry.indent === 0 && splitYamlMapping(entry.content)?.key === 'env'
+    ));
+  if (rootEnvironmentHeaders.length > 1) {
+    return {
+      error: 'workflow has duplicate root env mappings',
+      jobs: null,
+      environment: null,
+      documentCount: 1,
+    };
+  }
+  let environment = {};
+  if (rootEnvironmentHeaders.length === 1) {
+    const { entry, entryIndex } = rootEnvironmentHeaders[0];
+    const nextRoot = entries.findIndex((item, index) => (
+      index > entryIndex && item.indent === 0
+    ));
+    const parsedEnvironment = parseYamlEnvironment(
+      entries,
+      entryIndex,
+      nextRoot === -1 ? entries.length : nextRoot,
+      'workflow',
+    );
+    if (parsedEnvironment.error) {
+      return {
+        error: parsedEnvironment.error,
+        jobs: null,
+        environment: null,
+        documentCount: 1,
+      };
+    }
+    environment = parsedEnvironment.environment;
   }
   const jobsHeader = entries.find((entry) => (
     entry.indent === 0 && splitYamlMapping(entry.content)?.key === 'jobs'
@@ -973,7 +1146,12 @@ const parseWorkflowStructure = (workflow) => {
       documentEnd === -1 ? undefined : documentEnd,
     );
   } else if (entries.some((entry) => entry.indent === 0)) {
-    return { error: 'workflow jobs mapping is missing', jobs: null };
+    return {
+      error: 'workflow jobs mapping is missing',
+      jobs: null,
+      environment: null,
+      documentCount: 1,
+    };
   }
   const jobHeaders = jobsEntries
     .map((entry, entryIndex) => ({ entry, entryIndex }))
@@ -981,15 +1159,28 @@ const parseWorkflowStructure = (workflow) => {
   const jobs = {};
   for (const [jobIndex, { entry, entryIndex }] of jobHeaders.entries()) {
     const parsedHeader = entry.invalid ? null : splitYamlMapping(entry.content);
-    if (!parsedHeader) return { error: `job header ${entry.index + 1} is invalid`, jobs: null };
+    if (!parsedHeader) {
+      return {
+        error: `job header ${entry.index + 1} is invalid`,
+        jobs: null,
+        environment: null,
+        documentCount: 1,
+      };
+    }
     if (Object.hasOwn(jobs, parsedHeader.key)) {
-      return { error: `duplicate job: ${parsedHeader.key}`, jobs: null };
+      return {
+        error: `duplicate job: ${parsedHeader.key}`,
+        jobs: null,
+        environment: null,
+        documentCount: 1,
+      };
     }
     const nextHeader = jobHeaders[jobIndex + 1]?.entryIndex ?? jobsEntries.length;
     const jobLines = jobsEntries.slice(entryIndex + 1, nextHeader);
     const job = {
       if: undefined,
       continueOnError: undefined,
+      env: undefined,
       steps: [],
       stepCount: 0,
       invalid: null,
@@ -1012,9 +1203,38 @@ const parseWorkflowStructure = (workflow) => {
           break;
         }
         job.continueOnError = parsed.value;
+      } else if (parsed.key === 'env') {
+        if (job.env !== undefined) {
+          job.invalid = `job ${parsedHeader.key} has duplicate env keys`;
+          break;
+        }
+        const localIndex = jobLines.findIndex((line) => line.index === property.index);
+        const parsedEnvironment = parseYamlEnvironment(
+          jobLines,
+          localIndex,
+          jobLines.length,
+          `job ${parsedHeader.key}`,
+        );
+        if (parsedEnvironment.error) {
+          return {
+            error: parsedEnvironment.error,
+            jobs: null,
+            environment: null,
+            documentCount: 1,
+          };
+        }
+        job.env = parsedEnvironment.environment;
       }
     }
-    if (job.invalid) return { error: job.invalid, jobs: null };
+    if (job.invalid) {
+      return {
+        error: job.invalid,
+        jobs: null,
+        environment: null,
+        documentCount: 1,
+      };
+    }
+    job.env ||= {};
     const stepHeaders = jobLines
       .map((line, lineIndex) => ({ line, lineIndex }))
       .filter(({ line }) => line.indent === 6 && /^- (?:\S|$)/.test(line.content));
@@ -1026,12 +1246,14 @@ const parseWorkflowStructure = (workflow) => {
         run: undefined,
         if: undefined,
         continueOnError: undefined,
+        env: undefined,
       };
       const mappingLines = [{
         ...stepHeader,
         indent: 8,
         content: stepHeader.content.slice(2),
       }];
+      const stepEntries = jobLines.slice(lineIndex, nextStep);
       for (const line of jobLines.slice(lineIndex + 1, nextStep)) {
         if (line.indent === 8) mappingLines.push(line);
       }
@@ -1042,6 +1264,8 @@ const parseWorkflowStructure = (workflow) => {
           return {
             error: `job ${parsedHeader.key} step ${stepIndex} has an invalid property`,
             jobs: null,
+            environment: null,
+            documentCount: 1,
           };
         }
         const field = {
@@ -1050,22 +1274,52 @@ const parseWorkflowStructure = (workflow) => {
           run: 'run',
           if: 'if',
           'continue-on-error': 'continueOnError',
+          env: 'env',
         }[parsed.key];
         if (!field) continue;
         if (step[field] !== undefined) {
           return {
             error: `job ${parsedHeader.key} step ${stepIndex} has duplicate ${parsed.key} keys`,
             jobs: null,
+            environment: null,
+            documentCount: 1,
           };
         }
-        step[field] = parsed.value;
+        if (field === 'env') {
+          const localIndex = stepEntries.findIndex((line) => (
+            line.index === mappingLine.index
+          ));
+          const parsedEnvironment = parseYamlEnvironment(
+            stepEntries,
+            localIndex,
+            stepEntries.length,
+            `job ${parsedHeader.key} step ${stepIndex}`,
+          );
+          if (parsedEnvironment.error) {
+            return {
+              error: parsedEnvironment.error,
+              jobs: null,
+              environment: null,
+              documentCount: 1,
+            };
+          }
+          step.env = parsedEnvironment.environment;
+        } else {
+          step[field] = parsed.value;
+        }
       }
+      step.env ||= {};
       job.steps.push(step);
     }
     job.stepCount = job.steps.length;
     jobs[parsedHeader.key] = job;
   }
-  return { error: null, jobs };
+  return {
+    error: null,
+    jobs,
+    environment,
+    documentCount: 1,
+  };
 };
 
 const workflowStepLabel = (step, index) => (
@@ -1113,6 +1367,10 @@ export const evaluateRequiredWorkflowJob = (
   const parsedWorkflow = parseWorkflowStructure(workflow);
   if (parsedWorkflow.error) {
     return failure('required_workflow_yaml_invalid', parsedWorkflow.error);
+  }
+  const parsedStructureError = validateParsedWorkflowStructure(parsedWorkflow);
+  if (parsedStructureError) {
+    return failure('required_workflow_yaml_invalid', parsedStructureError);
   }
   const job = parsedWorkflow.jobs[jobName];
   if (!job) {
@@ -1165,6 +1423,24 @@ export const evaluateRequiredWorkflowJob = (
           'required_step_conditional',
           `required workflow step condition changed: ${label}`,
         );
+      }
+      if (Array.isArray(required.environmentAllowlist)) {
+        const allowedEnvironment = new Set(required.environmentAllowlist);
+        const inheritedEnvironment = [
+          ['workflow', parsedWorkflow.environment],
+          [`job ${jobName}`, job.env],
+          [label, step.env],
+        ];
+        for (const [scope, environment] of inheritedEnvironment) {
+          const disallowedKey = Object.keys(environment || {})
+            .find((key) => !allowedEnvironment.has(key));
+          if (disallowedKey) {
+            return failure(
+              'required_step_environment_injection',
+              `${label} inherits disallowed env ${disallowedKey} from ${scope}`,
+            );
+          }
+        }
       }
     }
     return {

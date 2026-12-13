@@ -2,7 +2,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -20,6 +27,10 @@ const PACKAGE_PATH = path.join(ROOT, 'package.json');
 const COLLAB_GATE = 'node scripts/smoke-collab.mjs';
 const CHECKOUT_ACTION = 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262';
 const SETUP_NODE_ACTION = 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020';
+const WINDOWS_REQUIRED_ENV_ALLOWLIST = Object.freeze([
+  'RELAY_COLLAB_REQUIRED_SUITE',
+  'RELAY_COLLAB_REQUIRED_CASE',
+]);
 const ORIGINAL_TEST_COMMANDS = [
   'node scripts/smoke.mjs',
   'node scripts/smoke-patches.mjs',
@@ -134,11 +145,19 @@ const REQUIRED_WORKFLOW_JOBS = Object.freeze({
       name: 'Collaboration coordinator suite on Windows',
       if: "runner.os == 'Windows'",
       run: 'node --test scripts/smoke-collab-coordinator.mjs',
+      environmentAllowlist: WINDOWS_REQUIRED_ENV_ALLOWLIST,
     }),
     Object.freeze({
       name: 'Collaboration adapter suite on Windows',
       if: "runner.os == 'Windows'",
       run: 'node --test scripts/smoke-collab-adapters.mjs',
+      environmentAllowlist: WINDOWS_REQUIRED_ENV_ALLOWLIST,
+    }),
+    Object.freeze({
+      name: 'Collaboration production runner self-tests on Windows',
+      if: "runner.os == 'Windows'",
+      run: 'node --test --test-name-pattern="gate_(production_runner_negative_evidence_is_mandatory|reserves_cleanup_time_before_starting_another_suite)" scripts/smoke-collab-gate.mjs',
+      environmentAllowlist: WINDOWS_REQUIRED_ENV_ALLOWLIST,
     }),
     Object.freeze({
       name: 'Assert Windows process-tree policy is blocked',
@@ -220,7 +239,7 @@ const workflowStepRanges = (lines, jobName) => {
 
 const quotedYamlKey = (key, quote) => `${quote}${key}${quote}`;
 
-const setQuotedWorkflowProperty = (
+const setWorkflowProperty = (
   workflow,
   {
     jobName,
@@ -228,7 +247,7 @@ const setQuotedWorkflowProperty = (
     indent,
     key,
     value,
-    quote,
+    quote = null,
   },
 ) => {
   const lines = workflow.split(/\r?\n/);
@@ -244,7 +263,8 @@ const setQuotedWorkflowProperty = (
   const existing = new RegExp(
     `^${prefix}(?:${escapedKey}|'${escapedKey}'|"${escapedKey}")\\s*:`,
   );
-  const replacement = `${prefix}${quotedYamlKey(key, quote)}: ${value}`;
+  const renderedKey = quote === null ? key : quotedYamlKey(key, quote);
+  const replacement = `${prefix}${renderedKey}: ${value}`;
   const existingIndex = lines.findIndex((line, index) => (
     index >= start && index < end && existing.test(line)
   ));
@@ -252,6 +272,72 @@ const setQuotedWorkflowProperty = (
   else lines[existingIndex] = replacement;
   return lines.join('\n');
 };
+
+const setQuotedWorkflowProperty = (workflow, options) => (
+  setWorkflowProperty(workflow, options)
+);
+
+const setNestedWorkflowProperty = (
+  workflow,
+  {
+    jobName,
+    stepIndex = null,
+    headerIndent,
+    headerKey,
+    key,
+    value,
+  },
+) => {
+  const lines = workflow.split(/\r?\n/);
+  let start;
+  let end;
+  if (stepIndex === null) {
+    ({ start, end } = workflowJobRange(lines, jobName));
+  } else {
+    ({ start, end } = workflowStepRanges(lines, jobName)[stepIndex]);
+  }
+  const headerPrefix = ' '.repeat(headerIndent);
+  const headerPattern = new RegExp(
+    `^${headerPrefix}(?:${headerKey}|'${headerKey}'|"${headerKey}")\\s*:$`,
+  );
+  const headerIndex = lines.findIndex((line, index) => (
+    index >= start && index < end && headerPattern.test(line)
+  ));
+  assert.notEqual(headerIndex, -1, `missing ${headerKey} under ${jobName}`);
+  const childPrefix = ' '.repeat(headerIndent + 2);
+  const childPattern = new RegExp(`^${childPrefix}${key}\\s*:`);
+  const existingIndex = lines.findIndex((line, index) => (
+    index > headerIndex && index < end && childPattern.test(line)
+  ));
+  const replacement = `${childPrefix}${key}: ${value}`;
+  if (existingIndex === -1) lines.splice(headerIndex + 1, 0, replacement);
+  else lines[existingIndex] = replacement;
+  return lines.join('\n');
+};
+
+const insertWorkflowEnvironment = (workflow, key, value) => (
+  workflow.replace(/^jobs:\r?$/m, `env:\n  ${key}: ${value}\njobs:`)
+);
+
+const insertStepEnvironment = (workflow, jobName, stepIndex, key, value) => {
+  const lines = workflow.split(/\r?\n/);
+  const range = workflowStepRanges(lines, jobName)[stepIndex];
+  assert.ok(range, `missing step ${stepIndex} under ${jobName}`);
+  lines.splice(range.start + 1, 0, '        env:', `          ${key}: ${value}`);
+  return lines.join('\n');
+};
+
+const insertWorkflowAnchorFixtures = (workflow) => (
+  workflow.replace(/^jobs:\r?$/m, [
+    'x-disable-if: &disable_if',
+    '  if: false',
+    'x-disable-continue-on-error: &disable_continue_on_error',
+    '  continue-on-error: true',
+    'x-platform-probe: &platform_probe',
+    '  RELAY_PLATFORM_URL: file:///tmp/injected-platform.mjs',
+    'jobs:',
+  ].join('\n'))
+);
 
 const evaluateWorkflowJob = (workflow, jobName) => (
   evaluateRequiredWorkflowJob(workflow, {
@@ -296,7 +382,13 @@ const findYamlParser = () => {
       command: 'ruby',
       args: [
         '-e',
-        'require "yaml"; ARGV.each { |filename| YAML.parse_file(filename) }',
+        [
+          'require "yaml"',
+          'ARGV.each do |filename|',
+          '  documents = YAML.parse_stream(File.read(filename))',
+          '  abort("expected exactly one YAML document: #{filename}") unless documents.children.length == 1',
+          'end',
+        ].join('\n'),
       ],
     };
   }
@@ -509,19 +601,144 @@ test('CI contract treats quoted and unquoted workflow control keys equally', () 
   }
 });
 
+test('CI contract rejects YAML merge aliases for every required job and step', () => {
+  const workflow = insertWorkflowAnchorFixtures(read(CI_PATH));
+  for (const [jobName, steps] of Object.entries(REQUIRED_WORKFLOW_JOBS)) {
+    for (const [key, anchor] of [
+      ['if', 'disable_if'],
+      ['continue-on-error', 'disable_continue_on_error'],
+    ]) {
+      const mergedJob = setWorkflowProperty(workflow, {
+        jobName,
+        indent: 4,
+        key: '<<',
+        value: `*${anchor}`,
+      });
+      const jobResult = evaluateWorkflowJob(mergedJob, jobName);
+      assert.equal(
+        jobResult.ok,
+        false,
+        `${jobName} accepted merge alias ${key}`,
+      );
+
+      for (const [stepIndex] of steps.entries()) {
+        const mergedStep = setWorkflowProperty(workflow, {
+          jobName,
+          stepIndex,
+          indent: 8,
+          key: '<<',
+          value: `*${anchor}`,
+        });
+        const stepResult = evaluateWorkflowJob(mergedStep, jobName);
+        assert.equal(
+          stepResult.ok,
+          false,
+          `${jobName} step ${stepIndex} accepted merge alias ${key}`,
+        );
+      }
+    }
+  }
+});
+
+test('CI contract rejects trailing YAML documents', () => {
+  const workflow = `${read(CI_PATH)}
+---
+name: injected-second-document
+jobs: {}
+`;
+  for (const jobName of Object.keys(REQUIRED_WORKFLOW_JOBS)) {
+    const result = evaluateWorkflowJob(workflow, jobName);
+    assert.equal(result.ok, false, `${jobName} accepted a second YAML document`);
+  }
+});
+
 test('Windows collaboration suites run without platform or token probes', () => {
-  const lines = read(CI_PATH).split(/\r?\n/);
-  const ranges = workflowStepRanges(lines, 'collab-fence');
-  for (const name of [
+  const workflow = read(CI_PATH);
+  const jobName = 'collab-fence';
+  const clean = evaluateWorkflowJob(workflow, jobName);
+  assert.equal(clean.ok, true, clean.message);
+
+  for (const [key, value] of [
+    ['RELAY_PLATFORM_URL', 'file:///tmp/injected-platform.mjs'],
+    ['RELAY_TEST_TOKEN', 'fixture-only'],
+  ]) {
+    const workflowInjection = insertWorkflowEnvironment(workflow, key, value);
+    const workflowResult = evaluateWorkflowJob(workflowInjection, jobName);
+    assert.equal(workflowResult.ok, false, `accepted workflow env ${key}`);
+
+    const jobInjection = setNestedWorkflowProperty(workflow, {
+      jobName,
+      headerIndent: 4,
+      headerKey: 'env',
+      key,
+      value,
+    });
+    const jobResult = evaluateWorkflowJob(jobInjection, jobName);
+    assert.equal(jobResult.ok, false, `accepted job env ${key}`);
+  }
+
+  const windowsStepNames = [
     'Collaboration coordinator suite on Windows',
     'Collaboration adapter suite on Windows',
-  ]) {
-    const stepIndex = REQUIRED_WORKFLOW_JOBS['collab-fence']
+    'Collaboration production runner self-tests on Windows',
+  ];
+  for (const name of windowsStepNames) {
+    const stepIndex = REQUIRED_WORKFLOW_JOBS[jobName]
       .findIndex((step) => step.name === name);
     assert.notEqual(stepIndex, -1);
-    const step = lines.slice(ranges[stepIndex].start, ranges[stepIndex].end).join('\n');
-    assert.doesNotMatch(step, /^ {8}(?:env|'env'|"env")\s*:/m);
-    assert.doesNotMatch(step, /RELAY_(?:COLLAB_)?(?:PLATFORM|TOKEN|PROBE)/i);
+    for (const [key, value] of [
+      ['RELAY_PLATFORM_URL', 'file:///tmp/injected-platform.mjs'],
+      ['RELAY_TEST_TOKEN', 'fixture-only'],
+    ]) {
+      const stepInjection = insertStepEnvironment(
+        workflow,
+        jobName,
+        stepIndex,
+        key,
+        value,
+      );
+      const stepResult = evaluateWorkflowJob(stepInjection, jobName);
+      assert.equal(stepResult.ok, false, `${name} accepted inherited probe env ${key}`);
+    }
+  }
+
+  const anchored = insertWorkflowAnchorFixtures(workflow);
+  const workflowMerge = anchored.replace(
+    /^jobs:\r?$/m,
+    'env:\n  <<: *platform_probe\njobs:',
+  );
+  assert.equal(
+    evaluateWorkflowJob(workflowMerge, jobName).ok,
+    false,
+    'accepted workflow env merge alias',
+  );
+  const jobMerge = setNestedWorkflowProperty(anchored, {
+    jobName,
+    headerIndent: 4,
+    headerKey: 'env',
+    key: '<<',
+    value: '*platform_probe',
+  });
+  assert.equal(
+    evaluateWorkflowJob(jobMerge, jobName).ok,
+    false,
+    'accepted job env merge alias',
+  );
+  for (const name of windowsStepNames) {
+    const stepIndex = REQUIRED_WORKFLOW_JOBS[jobName]
+      .findIndex((step) => step.name === name);
+    const stepMerge = setWorkflowProperty(anchored, {
+      jobName,
+      stepIndex,
+      indent: 8,
+      key: '<<',
+      value: '*platform_probe',
+    });
+    assert.equal(
+      evaluateWorkflowJob(stepMerge, jobName).ok,
+      false,
+      `${name} accepted env merge alias`,
+    );
   }
 });
 
@@ -605,6 +822,66 @@ test('workflow YAML parses with an independent YAML parser', (t) => {
     { cwd: ROOT, encoding: 'utf8' },
   );
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+});
+
+test('Ruby YAML fallback rejects multiple documents', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Ruby fallback probe requires a POSIX shell');
+    return;
+  }
+  const ruby = spawnSync(
+    'ruby',
+    ['-e', 'require "yaml"; puts Psych::VERSION'],
+    { encoding: 'utf8' },
+  );
+  if (ruby.status !== 0) {
+    t.skip('Ruby with Psych is not available');
+    return;
+  }
+
+  const probeRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-ruby-yaml-'));
+  const fakeBin = path.join(probeRoot, 'bin');
+  const fakePython = path.join(fakeBin, 'python3');
+  const singlePath = path.join(probeRoot, 'single.yml');
+  const multiplePath = path.join(probeRoot, 'multiple.yml');
+  const originalPath = process.env.PATH;
+  try {
+    await mkdir(fakeBin);
+    await writeFile(fakePython, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    await chmod(fakePython, 0o700);
+    await writeFile(singlePath, 'name: single\njobs: {}\n');
+    await writeFile(multiplePath, [
+      'name: first',
+      'jobs: {}',
+      '---',
+      'name: second',
+      'jobs: {}',
+      '',
+    ].join('\n'));
+    process.env.PATH = `${fakeBin}${path.delimiter}${originalPath}`;
+    const parser = findYamlParser();
+    assert.equal(parser?.command, 'ruby');
+    const single = spawnSync(
+      parser.command,
+      [...parser.args, singlePath],
+      { encoding: 'utf8' },
+    );
+    assert.equal(single.status, 0, `${single.stdout}\n${single.stderr}`);
+    const multiple = spawnSync(
+      parser.command,
+      [...parser.args, multiplePath],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(
+      multiple.status,
+      0,
+      'Ruby fallback accepted a workflow with multiple YAML documents',
+    );
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    await rm(probeRoot, { recursive: true, force: true });
+  }
 });
 
 test('node-test mode runs the complete collaboration gate and all planned cases', {

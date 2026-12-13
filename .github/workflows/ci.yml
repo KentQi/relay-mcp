@@ -155,6 +155,12 @@ jobs:
       - name: Collaboration adapter suite on Windows
         if: runner.os == 'Windows'
         run: node --test scripts/smoke-collab-adapters.mjs
+      - name: Collaboration production runner self-tests on Windows
+        if: runner.os == 'Windows'
+        env:
+          RELAY_COLLAB_REQUIRED_SUITE: ''
+          RELAY_COLLAB_REQUIRED_CASE: ''
+        run: node --test --test-name-pattern="gate_(production_runner_negative_evidence_is_mandatory|reserves_cleanup_time_before_starting_another_suite)" scripts/smoke-collab-gate.mjs
       - name: Assert Windows process-tree policy is blocked
         if: runner.os == 'Windows'
         env:

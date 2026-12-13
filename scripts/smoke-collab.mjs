@@ -742,6 +742,7 @@ const runProductionBudgetSelfTest = async () => {
     casesByPath,
     allowedSkipsByPath: new Map(),
     quiet: true,
+    acceptPlatformLimitation: true,
   });
   const suites = (result.evidence?.suites || []).map((suite) => ({
     status: suite.status,
@@ -1261,6 +1262,7 @@ const runNodeTest = async (
     runnerPath = path.join(ROOT, NODE_TEST_RUNNER_RELATIVE_PATH),
     quiet = false,
     budgetRemainingMs = null,
+    acceptPlatformLimitation = false,
   } = {},
 ) => {
   if (!quiet) console.log(`\n== ${label}: ${relativePath} ==`);
@@ -1307,7 +1309,12 @@ const runNodeTest = async (
     suitePath: relativePath,
     cleanup: result.cleanup,
   });
-  const finalEvaluation = evaluation.ok && !cleanupEvaluation.ok
+  const acceptedPlatformLimitation = (
+    acceptPlatformLimitation === true
+    && process.platform === 'win32'
+    && cleanupEvaluation.code === 'suite_cleanup_platform_limitation'
+  );
+  const finalEvaluation = evaluation.ok && !cleanupEvaluation.ok && !acceptedPlatformLimitation
     ? cleanupEvaluation
     : evaluation;
   if (!finalEvaluation.ok) {
@@ -1339,6 +1346,7 @@ const runNodeTest = async (
         ok: cleanupEvaluation.ok,
         code: cleanupEvaluation.code,
         residualProcessGroup: cleanupEvaluation.cleanup.residualProcessGroup,
+        acceptedPlatformLimitation,
       },
       temporaryRootRemoved: !existsSync(evidenceRoot),
       caseEvidence: {
@@ -1366,6 +1374,7 @@ const runNodeTest = async (
       ok: cleanupEvaluation.ok,
       code: cleanupEvaluation.code,
       residualProcessGroup: cleanupEvaluation.cleanup.residualProcessGroup,
+      acceptedPlatformLimitation,
     },
     temporaryRootRemoved: !existsSync(evidenceRoot),
     caseEvidence: {
@@ -1553,6 +1562,7 @@ const executeOfflineGate = async ({
   casesByPath = suiteCases,
   allowedSkipsByPath = allowedSkipsBySuite,
   quiet = false,
+  acceptPlatformLimitation = false,
 } = {}) => {
   const log = (...args) => {
     if (!quiet) console.log(...args);
@@ -1605,6 +1615,7 @@ const executeOfflineGate = async ({
           allowedSkips: [...(allowedSkipsByPath.get(suite) || [])],
           quiet,
           budgetRemainingMs,
+          acceptPlatformLimitation,
         },
       );
       suiteResults.push(result);
