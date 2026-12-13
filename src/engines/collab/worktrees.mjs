@@ -361,19 +361,20 @@ const userStatusSnapshot = async (controlRoot) => {
 
 const gitOutput = async (cwd, object, filePath) => {
   try {
+    const environment = trustedGitEnvironment();
     const { stdout } = await execFileAsync(
       'git',
       [
         '-C',
         cwd,
-        ...await trustedGitArgs(cwd),
+        ...await trustedGitArgs(cwd, { env: environment, discoverFilters: false }),
         'show',
         `${object}:${filePath}`,
       ],
       {
         encoding: 'buffer',
         maxBuffer: MAX_ARTIFACT_BYTES,
-        env: trustedGitEnvironment(),
+        env: environment,
       },
     );
     return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
@@ -406,13 +407,14 @@ const treeManifest = async (root, tree, env = {}) => {
   if (!objectFormat) {
     return failure('paused', 'git_tree_unreadable', 'Git object format is unavailable');
   }
+  const environment = trustedGitEnvironment(env, { literalLast: true });
   try {
     const { stdout } = await execFileAsync(
       'git',
       [
         '-C',
         root,
-        ...await trustedGitArgs(root),
+        ...await trustedGitArgs(root, { env: environment, discoverFilters: false }),
         'ls-tree',
         '-r',
         '-l',
@@ -424,7 +426,7 @@ const treeManifest = async (root, tree, env = {}) => {
         encoding: 'buffer',
         timeout: 8000,
         maxBuffer: MAX_INPUT_BYTES,
-        env: trustedGitEnvironment(env, { literalLast: true }),
+        env: environment,
       },
     );
     const bytes = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
@@ -446,17 +448,18 @@ const treeManifest = async (root, tree, env = {}) => {
 };
 
 const gitBuffer = async (root, args, env = {}) => {
+  const environment = trustedGitEnvironment(env);
   try {
     const { stdout } = await execFileAsync('git', [
       '-C',
       root,
-      ...await trustedGitArgs(root),
+      ...await trustedGitArgs(root, { env: environment }),
       ...args,
     ], {
       encoding: 'buffer',
       timeout: 8000,
       maxBuffer: MAX_CAPTURE_TOTAL_BYTES + (4 * 1024 * 1024),
-      env: trustedGitEnvironment(env),
+      env: environment,
     });
     return { ok: true, stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout) };
   } catch (error) {
@@ -694,8 +697,6 @@ const captureWorkspaceTree = async ({ workspace, worktree }) => {
       GIT_OBJECT_DIRECTORY: quarantineObjects,
       GIT_ALTERNATE_OBJECT_DIRECTORIES: formalObjects,
       GIT_OPTIONAL_LOCKS: '0',
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: '/dev/null',
     };
     const gitOptions = {
       __gitOpts: true,
@@ -1167,7 +1168,11 @@ const gitInputBlobEntries = async (root, input) => {
     return failure('paused', 'git_input_unreadable', 'repository object format is unavailable');
   }
   let stdout;
-  const safetyArgs = await trustedGitArgs(root);
+  const environment = trustedGitEnvironment();
+  const safetyArgs = await trustedGitArgs(root, {
+    env: environment,
+    discoverFilters: false,
+  });
   try {
     ({ stdout } = await execFileAsync(
       'git',
@@ -1186,7 +1191,7 @@ const gitInputBlobEntries = async (root, input) => {
       {
         encoding: 'buffer',
         maxBuffer: MAX_ARTIFACT_BYTES,
-        env: trustedGitEnvironment(),
+        env: environment,
       },
     ));
   } catch (error) {
@@ -1250,7 +1255,11 @@ const gitBlobBatch = async (root, objectIds, { includeBytes = false } = {}) => {
   if (!objectFormat) {
     return failure('paused', 'git_input_unreadable', 'repository object format is unavailable');
   }
-  const safetyArgs = await trustedGitArgs(root);
+  const environment = trustedGitEnvironment();
+  const safetyArgs = await trustedGitArgs(root, {
+    env: environment,
+    discoverFilters: false,
+  });
   return new Promise((resolve) => {
     const ids = [...new Set(objectIds)];
     if (ids.length === 0) {
@@ -1260,7 +1269,7 @@ const gitBlobBatch = async (root, objectIds, { includeBytes = false } = {}) => {
     const child = spawn('git', ['-C', root, ...safetyArgs, 'cat-file', '--batch'], {
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: trustedGitEnvironment(),
+      env: environment,
     });
     const chunks = [];
     let outputBytes = 0;

@@ -170,10 +170,15 @@ export const NULL_CONFIG_PATH = gitNullDevicePath();
 
 const TRUSTED_PROCESS_ENV_KEYS = new Set([
   'PATH', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'XDG_CONFIG_HOME',
-  'TMPDIR', 'TMP', 'TEMP',
+  'TMPDIR', 'TMP', 'TEMP', 'PROGRAMDATA',
   'SHELL', 'COMSPEC', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR',
   'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TZ',
   'USER', 'LOGNAME', 'USERNAME',
+  'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM',
+  'GNUPGHOME', 'GPG_AGENT_INFO', 'GPG_TTY',
+  'SSH_AUTH_SOCK', 'SSH_AGENT_PID', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE',
+  'PINENTRY_USER_DATA', 'DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS',
+  'XAUTHORITY', 'TERM',
   'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE',
   'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_COMMITTER_DATE',
   'GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF',
@@ -181,19 +186,33 @@ const TRUSTED_PROCESS_ENV_KEYS = new Set([
   'RELAY_GIT_TRACE',
 ].map((key) => key.toUpperCase()));
 
+const TRUSTED_GIT_OVERRIDE_ENV_KEYS = new Set([
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_OPTIONAL_LOCKS',
+  'GIT_NO_REPLACE_OBJECTS',
+].map((key) => key.toUpperCase()));
+
 const trustedProcessEnvironment = () => Object.fromEntries(
   Object.entries(process.env).filter(([key]) => TRUSTED_PROCESS_ENV_KEYS.has(key.toUpperCase())),
+);
+
+const trustedGitOverrideEnvironment = (extra) => Object.fromEntries(
+  Object.entries(extra || {}).filter(([key]) => TRUSTED_GIT_OVERRIDE_ENV_KEYS.has(key.toUpperCase())),
 );
 
 export const trustedGitEnvironment = (
   extra = {},
   { literalLast = false } = {},
-) => ({
-  ...trustedProcessEnvironment(),
-  ...(literalLast ? extra : LITERAL_GIT_ENV),
-  ...(literalLast ? LITERAL_GIT_ENV : extra),
-  GIT_CONFIG_NOSYSTEM: '1',
-});
+) => {
+  const overrides = trustedGitOverrideEnvironment(extra);
+  return {
+    ...trustedProcessEnvironment(),
+    ...(literalLast ? overrides : LITERAL_GIT_ENV),
+    ...(literalLast ? LITERAL_GIT_ENV : overrides),
+  };
+};
 
 // execFile('git', ['-C', root, ...args]) 包装:8 秒超时,永不抛错
 // 返回 {ok, stdout, stderr};ok = exit 0
@@ -227,65 +246,30 @@ const rawGitRun = async (root, ...rest) => {
   }
 };
 
-export const disabledFilterArgs = async (root) => {
-  const readOptional = async (target) => {
-    try {
-      return await readFile(target, 'utf8');
-    } catch (error) {
-      if (error?.code === 'ENOENT') return null;
-      throw error;
+export const disabledFilterArgs = async (
+  root,
+  {
+    env = trustedGitEnvironment(),
+    configArgs = [],
+  } = {},
+) => {
+  const queryConfigArgs = [];
+  for (let index = 0; index + 1 < configArgs.length; index += 2) {
+    if (configArgs[index] !== '-c') continue;
+    const key = String(configArgs[index + 1]).split('=', 1)[0];
+    if (/^(?:filter|include|includeif)\./i.test(key)) {
+      queryConfigArgs.push('-c', configArgs[index + 1]);
     }
-  };
-  const filterConfigMayExist = async () => {
-    const gitEntry = path.join(root, '.git');
-    const info = await lstat(gitEntry).catch((error) => {
-      if (error?.code === 'ENOENT') return null;
-      throw error;
-    });
-    if (!info) return false;
-    let adminDir = gitEntry;
-    if (info.isFile()) {
-      const pointer = await readFile(gitEntry, 'utf8');
-      const match = pointer.match(/^gitdir:\s*(.+)$/m);
-      if (!match) return true;
-      adminDir = path.resolve(root, match[1].trim());
-    }
-    const commonDirPointer = await readOptional(path.join(adminDir, 'commondir'));
-    const commonDir = commonDirPointer
-      ? path.resolve(adminDir, commonDirPointer.trim())
-      : adminDir;
-    const homes = new Set([
-      process.env.HOME,
-      process.env.USERPROFILE,
-      process.env.HOMEDRIVE && process.env.HOMEPATH
-        ? `${process.env.HOMEDRIVE}${process.env.HOMEPATH}`
-        : '',
-    ].filter(Boolean));
-    const globalConfigs = [];
-    for (const home of homes) {
-      globalConfigs.push(path.join(home, '.gitconfig'));
-      const xdgRoot = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
-      globalConfigs.push(path.join(xdgRoot, 'git', 'config'));
-    }
-    const configs = await Promise.all([
-      readOptional(path.join(commonDir, 'config')),
-      readOptional(path.join(adminDir, 'config.worktree')),
-      ...globalConfigs.map(readOptional),
-    ]);
-    return configs.some((text) => (
-      typeof text === 'string'
-      && /(?:\[\s*(?:filter|include|includeIf)\b|^\s*filter\.)/im.test(text)
-    ));
-  };
-  if (!await filterConfigMayExist()) return [];
+  }
   const configured = await rawGitRun(
     root,
+    ...queryConfigArgs,
     'config',
     '--includes',
     '--name-only',
     '--get-regexp',
     '^filter\\..*\\.(clean|smudge|process)$',
-    { __gitOpts: true, env: trustedGitEnvironment() },
+    { __gitOpts: true, env },
   );
   // `git config --get-regexp` exits 1 without output when no driver is configured.
   if (!configured.ok && configured.exitCode === 1 && !configured.stdout && !configured.stderr) return [];
@@ -308,23 +292,107 @@ export const disabledFilterArgs = async (root) => {
   ]);
 };
 
-export const trustedGitArgs = async (root, { discoverFilters = true } = {}) => [
+export const trustedGitArgs = async (
+  root,
+  {
+    discoverFilters = true,
+    env = trustedGitEnvironment(),
+    configArgs = [],
+  } = {},
+) => [
   '-c', `core.hooksPath=${NO_HOOKS_PATH}`,
   '-c', 'core.fsmonitor=false',
   '-c', 'core.untrackedCache=false',
   '-c', `core.attributesFile=${NULL_CONFIG_PATH}`,
   '-c', 'submodule.recurse=false',
-  ...(discoverFilters ? await disabledFilterArgs(root) : []),
+  ...(discoverFilters ? await disabledFilterArgs(root, { env, configArgs }) : []),
 ];
+
+const FILTER_FREE_GIT_COMMANDS = new Set([
+  'branch',
+  'cat-file',
+  'check-ref-format',
+  'commit-tree',
+  'config',
+  'for-each-ref',
+  'log',
+  'ls-files',
+  'ls-tree',
+  'merge-base',
+  'name-rev',
+  'rev-list',
+  'rev-parse',
+  'show-ref',
+  'symbolic-ref',
+  'update-ref',
+]);
+
+const GLOBAL_GIT_FLAGS_WITHOUT_VALUE = new Set([
+  '--bare',
+  '--literal-pathspecs',
+  '--no-pager',
+  '--no-replace-objects',
+]);
+
+const parseGitInvocation = (args) => {
+  const configArgs = [];
+  let index = 0;
+  while (index < args.length) {
+    if (args[index] === '-c' && index + 1 < args.length) {
+      configArgs.push('-c', args[index + 1]);
+      index += 2;
+      continue;
+    }
+    if (args[index].startsWith('-c') && args[index].length > 2) {
+      configArgs.push('-c', args[index].slice(2));
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  const commandArgs = args.slice(index);
+  let commandIndex = 0;
+  while (
+    commandIndex < commandArgs.length
+    && GLOBAL_GIT_FLAGS_WITHOUT_VALUE.has(commandArgs[commandIndex])
+  ) {
+    commandIndex += 1;
+  }
+  return {
+    configArgs,
+    commandArgs,
+    command: commandArgs[commandIndex],
+    commandTail: commandArgs.slice(commandIndex),
+  };
+};
+
+// status, diff, add, and write-tree are absent deliberately: each may hash
+// worktree bytes through a clean filter even when it does not look like a write.
+const commandMayRunFilters = (command, commandTail) => {
+  if (!command) return true;
+  if (command === 'worktree' && commandTail[1] === 'list') return false;
+  return !FILTER_FREE_GIT_COMMANDS.has(command);
+};
 
 export const gitRun = async (root, ...input) => {
   const args = [...input];
   const options = args.at(-1)?.__gitOpts === true ? args.pop() : {};
+  const invocation = parseGitInvocation(args);
+  const environment = trustedGitEnvironment(options.env || {}, { literalLast: true });
   let safetyArgs;
+  let filterArgs;
   try {
     safetyArgs = await trustedGitArgs(root, {
-      discoverFilters: !['init', 'clone', '--version', '--help'].includes(args[0]),
+      discoverFilters: false,
+      env: environment,
+      configArgs: invocation.configArgs,
     });
+    filterArgs = (
+      !['init', 'clone', '--version', '--help'].includes(invocation.command)
+      && commandMayRunFilters(invocation.command, invocation.commandTail)
+    )
+      ? await disabledFilterArgs(root, { env: environment, configArgs: invocation.configArgs })
+      : [];
   } catch (error) {
     return {
       ok: false,
@@ -332,25 +400,27 @@ export const gitRun = async (root, ...input) => {
       stderr: error?.message || String(error),
     };
   }
-  const commandArgs = [...args];
+  const commandArgs = [...invocation.commandArgs];
   if (
-    ['diff', 'diff-tree', 'diff-index', 'log', 'show'].includes(commandArgs[0])
+    ['diff', 'diff-tree', 'diff-index', 'log', 'show'].includes(invocation.command)
     && !commandArgs.includes('--no-ext-diff')
   ) {
     const separator = commandArgs.indexOf('--');
     const insertAt = separator < 0 ? commandArgs.length : separator;
     commandArgs.splice(insertAt, 0, '--no-ext-diff');
   }
-  const result = await rawGitRun(root, ...safetyArgs, ...commandArgs, {
+  const result = await rawGitRun(
+    root,
+    ...safetyArgs,
+    ...invocation.configArgs,
+    ...filterArgs,
+    ...commandArgs,
+    {
     ...options,
     __gitOpts: true,
-    env: {
-      ...trustedProcessEnvironment(),
-      ...(options.env || {}),
-      ...LITERAL_GIT_ENV,
-      GIT_CONFIG_NOSYSTEM: '1',
+    env: environment,
     },
-  });
+  );
   const { exitCode, message, ...publicResult } = result;
   if (!publicResult.ok && !publicResult.stderr) publicResult.stderr = message;
   return publicResult;

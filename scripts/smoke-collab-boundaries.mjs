@@ -275,6 +275,10 @@ test('git_fixture_pins_path_quoting_and_line_ending_behavior', async () => {
   await assertGlobalGitConfigInheritance();
   assertGitNullDevicePolicy();
   await assertIncludedRequiredFiltersDisabled();
+  await assertCaptureTurnOutputRespectsGlobalExcludes();
+  await assertExplicitGitConfigScopesPreserved();
+  await assertSyntheticSigningRuntimePreserved();
+  await assertOptionsEnvironmentCannotExecuteRequiredFilters();
 });
 
 const assertGlobalGitConfigInheritance = async () => {
@@ -384,6 +388,215 @@ const assertIncludedRequiredFiltersDisabled = async () => {
         const added = await trustedGitRun(repo.root, 'add', '--', 'filter-target.txt');
         assert.equal(added.ok, true, added.stderr);
         assert.equal(existsSync(marker), false, `${scope} include filter executed`);
+      } finally {
+        rmSync(repo.root, { recursive: true, force: true });
+      }
+    }
+  });
+};
+
+const assertCaptureTurnOutputRespectsGlobalExcludes = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const ignorePath = path.join(home, 'capture-global-ignore');
+    writeFileSync(ignorePath, 'global-ignored.txt\n');
+    writeFileSync(path.join(home, '.gitconfig'), [
+      '[core]',
+      `  excludesFile = ${ignorePath}`,
+      '',
+    ].join('\n'));
+    const repo = createRepository();
+    try {
+      const runId = 'run-capture-global-excludes';
+      const { workspace } = createRegisteredCaptureWriter({ repo, runId });
+      const { store, capabilities } = await createCaptureLedger({
+        repo,
+        runId,
+        writers: [{ nodeId: 'node-a', turnId: 'turn-a', resultId: 'result-a' }],
+      });
+      const manager = createCollabWorktreeManager({
+        controlRoot: repo.root,
+        captureAuthority: store.captureVerifier,
+      });
+      writeFileSync(
+        path.join(workspace, 'src', 'a', 'global-ignored.txt'),
+        'global ignore must survive capture\n',
+      );
+
+      const captured = await manager.manager.captureTurnOutput({
+        capability: capabilities['node-a'],
+      });
+
+      assert.equal(captured.ok, false);
+      assert.equal(captured.code, 'ignored_output');
+    } finally {
+      rmSync(repo.root, { recursive: true, force: true });
+    }
+  });
+};
+
+const assertExplicitGitConfigScopesPreserved = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const emptyConfig = path.join(home, 'empty.gitconfig');
+    writeFileSync(emptyConfig, '');
+
+    for (const scope of ['global', 'system']) {
+      process.env.GIT_CONFIG_GLOBAL = emptyConfig;
+      process.env.GIT_CONFIG_SYSTEM = emptyConfig;
+      const ignorePath = path.join(home, `${scope}-explicit-ignore`);
+      const ignoredName = `${scope}-explicit-ignored.txt`;
+      const configPath = path.join(home, `${scope}-explicit.gitconfig`);
+      writeFileSync(ignorePath, `${ignoredName}\n`);
+      writeFileSync(configPath, [
+        '[user]',
+        `  name = Explicit ${scope} User`,
+        `  email = explicit-${scope}@example.invalid`,
+        `  signingkey = synthetic-${scope}-signing-key`,
+        '[core]',
+        `  excludesFile = ${ignorePath}`,
+        '',
+      ].join('\n'));
+      process.env[
+        scope === 'global' ? 'GIT_CONFIG_GLOBAL' : 'GIT_CONFIG_SYSTEM'
+      ] = configPath;
+
+      const repo = createRepository();
+      try {
+        assert.deepEqual(await gitIdentityArgs(repo.root), []);
+        assert.equal(
+          (await trustedGitRun(repo.root, 'config', '--get', 'user.signingkey')).stdout.trim(),
+          `synthetic-${scope}-signing-key`,
+        );
+        writeFileSync(path.join(repo.root, ignoredName), 'must stay ignored\n');
+        writeFileSync(path.join(repo.root, `${scope}-visible.txt`), 'must be staged\n');
+
+        const status = await trustedGitRun(
+          repo.root,
+          'status',
+          '--porcelain',
+          '--untracked-files=all',
+        );
+        assert.equal(status.ok, true, status.stderr);
+        assert.equal(status.stdout.includes(ignoredName), false);
+
+        const added = await trustedGitRun(repo.root, 'add', '-A');
+        assert.equal(added.ok, true, added.stderr);
+        const staged = await trustedGitRun(repo.root, 'diff', '--cached', '--name-only');
+        assert.equal(staged.ok, true, staged.stderr);
+        assert.equal(staged.stdout.trim(), `${scope}-visible.txt`);
+      } finally {
+        rmSync(repo.root, { recursive: true, force: true });
+      }
+    }
+  });
+};
+
+const assertSyntheticSigningRuntimePreserved = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const repo = createRepository();
+    try {
+      const gnupgHome = path.join(home, 'synthetic-gnupg-home');
+      const sshAuthSock = path.join(home, 'synthetic-agent.sock');
+      const signerMarker = path.join(home, 'synthetic-signer-called.txt');
+      const signerRuntime = path.join(home, 'synthetic-signer-runtime.json');
+      const signer = path.join(home, 'synthetic-signer.mjs');
+      mkdirSync(gnupgHome, { recursive: true });
+      writeFileSync(signer, [
+        '#!/usr/bin/env node',
+        "import { writeFileSync } from 'node:fs';",
+        `writeFileSync(${JSON.stringify(signerRuntime)}, JSON.stringify({`,
+        '  gnupgHome: process.env.GNUPGHOME || null,',
+        '  sshAuthSock: process.env.SSH_AUTH_SOCK || null,',
+        '}));',
+        `if (process.env.GNUPGHOME !== ${JSON.stringify(gnupgHome)}) process.exit(41);`,
+        `if (process.env.SSH_AUTH_SOCK !== ${JSON.stringify(sshAuthSock)}) process.exit(42);`,
+        "process.stdin.resume();",
+        "process.stdin.on('end', () => {",
+        `  writeFileSync(${JSON.stringify(signerMarker)}, 'called\\n');`,
+        "  process.stderr.write('[GNUPG:] SIG_CREATED D 1 1 00 0 0\\n');",
+        "  process.stdout.write('synthetic-signature\\n');",
+        '});',
+        '',
+      ].join('\n'));
+      chmodSync(signer, 0o755);
+      process.env.GNUPGHOME = gnupgHome;
+      process.env.SSH_AUTH_SOCK = sshAuthSock;
+      writeFileSync(path.join(home, '.gitconfig'), [
+        '[user]',
+        '  name = Synthetic Signing User',
+        '  email = synthetic-signing@example.invalid',
+        '  signingkey = synthetic-signing-key',
+        '[commit]',
+        '  gpgsign = true',
+        '[gpg]',
+        `  program = ${signer}`,
+        '',
+      ].join('\n'));
+      writeFileSync(path.join(repo.root, 'signed.txt'), 'signed through trusted git\n');
+      const added = await trustedGitRun(repo.root, 'add', '--', 'signed.txt');
+      assert.equal(added.ok, true, added.stderr);
+
+      const committed = await trustedGitRun(repo.root, 'commit', '-m', 'synthetic signed commit');
+
+      assert.equal(
+        committed.ok,
+        true,
+        `${committed.stderr}\nruntime=${readFileSync(signerRuntime, 'utf8')}`,
+      );
+      assert.equal(readFileSync(signerMarker, 'utf8'), 'called\n');
+    } finally {
+      rmSync(repo.root, { recursive: true, force: true });
+    }
+  });
+};
+
+const assertOptionsEnvironmentCannotExecuteRequiredFilters = async () => {
+  await withIsolatedGitHome(async (home) => {
+    const emptyConfig = path.join(home, 'empty-filter.gitconfig');
+    writeFileSync(emptyConfig, '');
+    const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+    const filterProgram = path.join(home, 'synthetic-options-filter.mjs');
+    writeFileSync(filterProgram, [
+      "import { writeFileSync } from 'node:fs';",
+      "writeFileSync(process.argv[2], 'filter executed\\n');",
+      'process.stdin.pipe(process.stdout);',
+      '',
+    ].join('\n'));
+
+    for (const mode of ['explicit-global', 'options-env']) {
+      process.env.GIT_CONFIG_GLOBAL = emptyConfig;
+      const repo = createRepository();
+      try {
+        const marker = path.join(home, `${mode}-filter-ran.txt`);
+        const filterConfig = path.join(home, `${mode}-filter.gitconfig`);
+        const clean = `${shellQuote(process.execPath)} ${shellQuote(filterProgram)} ${shellQuote(marker)}`;
+        writeFileSync(filterConfig, [
+          '[filter "injected"]',
+          `  clean = ${clean}`,
+          '  required = true',
+          '',
+        ].join('\n'));
+        writeFileSync(path.join(repo.root, '.gitattributes'), 'target.txt filter=injected\n');
+        writeFileSync(path.join(repo.root, 'target.txt'), 'must not run a filter\n');
+
+        const options = { __gitOpts: true };
+        if (mode === 'explicit-global') {
+          process.env.GIT_CONFIG_GLOBAL = filterConfig;
+        } else {
+          options.env = {
+            GIT_CONFIG_COUNT: '2',
+            GIT_CONFIG_KEY_0: 'filter.injected.clean',
+            GIT_CONFIG_VALUE_0: clean,
+            GIT_CONFIG_KEY_1: 'filter.injected.required',
+            GIT_CONFIG_VALUE_1: 'true',
+          };
+          const environment = trustedGitEnvironment(options.env);
+          assert.equal(Object.hasOwn(environment, 'GIT_CONFIG_COUNT'), false);
+          assert.equal(Object.hasOwn(environment, 'GIT_CONFIG_KEY_0'), false);
+          assert.equal(Object.hasOwn(environment, 'GIT_CONFIG_VALUE_0'), false);
+        }
+        const added = await trustedGitRun(repo.root, 'add', '--', 'target.txt', options);
+        assert.equal(added.ok, true, added.stderr);
+        assert.equal(existsSync(marker), false, `${mode} executed required filter`);
       } finally {
         rmSync(repo.root, { recursive: true, force: true });
       }
@@ -837,8 +1050,10 @@ const createRepository = () => {
 
 const withIsolatedGitHome = async (run) => {
   const keys = [
-    'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME',
+    'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'PROGRAMDATA', 'XDG_CONFIG_HOME',
     'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM',
+    'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS',
+    'GNUPGHOME', 'SSH_AUTH_SOCK', 'GPG_AGENT_INFO', 'GPG_TTY',
     'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE',
     'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_COMMITTER_DATE',
   ];
@@ -851,8 +1066,11 @@ const withIsolatedGitHome = async (run) => {
     for (const key of keys) delete process.env[key];
     process.env.HOME = home;
     process.env.USERPROFILE = home;
+    process.env.PROGRAMDATA = home;
     process.env.XDG_CONFIG_HOME = path.join(home, '.config');
-    process.env.GIT_CONFIG_NOSYSTEM = '1';
+    const systemConfig = path.join(home, 'system.gitconfig');
+    writeFileSync(systemConfig, '');
+    process.env.GIT_CONFIG_SYSTEM = systemConfig;
     await run(home);
   } finally {
     for (const key of keys) {
