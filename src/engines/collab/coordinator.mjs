@@ -215,29 +215,73 @@ const directoryIdentityMatches = (left, right) => {
   ));
 };
 
-const atomicPrivateWrite = async (target, value) => {
+const fileIdentity = (info) => Object.freeze({
+  device: String(info.dev),
+  inode: String(info.ino),
+});
+
+const fileIdentityMatches = (left, right) => (
+  Boolean(left && right)
+  && left.device === right.device
+  && left.inode === right.inode
+);
+
+const atomicPrivateWrite = async (target, value, {
+  beforeWrite = null,
+  beforePublish = null,
+  afterPublish = null,
+} = {}) => {
   const dir = path.dirname(target);
   const temp = path.join(dir, `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`);
   let handle = null;
   let opened = false;
+  let published = false;
+  let openedIdentity = null;
   let failure = null;
   const cleanupErrors = [];
   try {
     handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
     opened = true;
+    const handleInfo = await handle.stat();
+    const temporaryInfo = await assertPrivateFile(temp);
+    openedIdentity = fileIdentity(handleInfo);
+    if (!fileIdentityMatches(openedIdentity, fileIdentity(temporaryInfo))) {
+      coordinatorFailure(
+        'endpoint_unsafe',
+        'temporary endpoint file no longer matches its opened handle',
+      );
+    }
+    await beforeWrite?.({ fileIdentity: openedIdentity, target, temporary: temp });
     await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
     await handle.sync();
+    await beforePublish?.({ fileIdentity: openedIdentity, target, temporary: temp });
     await handle.close();
     handle = null;
     await rename(temp, target);
+    published = true;
     await chmod(target, PRIVATE_FILE_MODE);
+    const targetInfo = await assertPrivateFile(target);
+    if (!fileIdentityMatches(openedIdentity, fileIdentity(targetInfo))) {
+      coordinatorFailure(
+        'endpoint_unsafe',
+        'published endpoint file no longer matches its opened handle',
+      );
+    }
+    await afterPublish?.({ fileIdentity: openedIdentity, target, temporary: temp });
   } catch (error) {
     failure = error;
   }
   if (handle) {
     await handle.close().catch((error) => cleanupErrors.push(error));
   }
-  if (opened) {
+  if (failure && published && openedIdentity) {
+    const publishedInfo = await lstat(target).catch(() => null);
+    if (publishedInfo && fileIdentityMatches(openedIdentity, fileIdentity(publishedInfo))) {
+      await unlink(target).catch((error) => {
+        if (error?.code !== 'ENOENT') cleanupErrors.push(error);
+      });
+    }
+  } else if (failure && opened) {
     await unlink(temp).catch((error) => {
       if (error?.code !== 'ENOENT') cleanupErrors.push(error);
     });
@@ -313,32 +357,155 @@ const processCwd = async (pid) => {
   return row ? row.slice(1) : null;
 };
 
-const isDirectRelayEntryExecution = (command) => {
-  const text = String(command || '').trim();
-  const entry = String.raw`(?:[^\s"']+[\\/])?src[\\/](?:index|cli)\.mjs`;
-  const endingEntry = new RegExp(`${entry}(?=\\s|$)`, 'i');
-  const scriptPath = (value) => {
-    const candidate = value.trim().replace(/^["'`]|["'`]$/g, '');
-    return endingEntry.test(candidate)
-      && (
-        path.isAbsolute(candidate)
-        || /^(?:\.{1,2}[\\/]|[A-Za-z]:[\\/]|src[\\/])/i.test(candidate)
-      );
-  };
-  if (scriptPath(text.split(/\s+/, 1)[0])) return true;
+const NODE_OPTIONS_WITH_SEPARATE_VALUE = new Set([
+  '-C',
+  '-r',
+  '--build-snapshot-config',
+  '--conditions',
+  '--cpu-prof-dir',
+  '--cpu-prof-name',
+  '--debug-port',
+  '--diagnostic-dir',
+  '--disable-warning',
+  '--env-file',
+  '--env-file-if-exists',
+  '--experimental-default-type',
+  '--experimental-loader',
+  '--experimental-policy',
+  '--experimental-sea-config',
+  '--heap-prof-dir',
+  '--heap-prof-name',
+  '--icu-data-dir',
+  '--import',
+  '--inspect-port',
+  '--input-type',
+  '--loader',
+  '--openssl-config',
+  '--redirect-warnings',
+  '--report-dir',
+  '--report-filename',
+  '--report-signal',
+  '--require',
+  '--snapshot-blob',
+  '--test-concurrency',
+  '--test-name-pattern',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-skip-pattern',
+  '--test-timeout',
+  '--title',
+  '--trace-event-categories',
+  '--trace-event-file-pattern',
+  '--watch-kill-signal',
+  '--watch-path',
+]);
 
-  const tokens = text.split(/\s+/);
-  if (/^(?:env|env\.exe)$/i.test(path.basename(tokens[0] || ''))) tokens.shift();
-  const binary = tokens.shift() || '';
-  if (!/^node(?:js)?(?:\.exe)?$/i.test(path.basename(binary))) return false;
-  while (tokens.length > 0 && tokens[0].startsWith('-')) {
-    const option = tokens.shift();
-    if (/^(?:-e|--eval|-p|--print)(?:=|$)/i.test(option)) return false;
+const readCommandToken = (text, start = 0) => {
+  let index = start;
+  while (index < text.length && /\s/.test(text[index])) index += 1;
+  if (index >= text.length) return null;
+  const tokenStart = index;
+  let value = '';
+  let quote = null;
+  let escaped = false;
+  for (; index < text.length; index += 1) {
+    const character = text[index];
+    if (escaped) {
+      value += character;
+      escaped = false;
+      continue;
+    }
+    if (character === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (character === quote) quote = null;
+      else value += character;
+      continue;
+    }
+    if (character === '"' || character === "'" || character === '`') {
+      quote = character;
+      continue;
+    }
+    if (/\s/.test(character)) break;
+    value += character;
   }
-  const candidate = tokens.join(' ');
-  return scriptPath(candidate)
-    && !candidate.includes(' -f ')
-    && !candidate.startsWith('-');
+  return { end: index, start: tokenStart, value };
+};
+
+const isRelayEntryPath = (candidate) => {
+  const value = String(candidate || '').trim().replace(/^["'`]|["'`]$/g, '');
+  return /(?:^|[\\/])src[\\/](?:index|cli)\.mjs$/i.test(value)
+    && (
+      path.isAbsolute(value)
+      || /^(?:\.{1,2}[\\/]|[A-Za-z]:[\\/]|src[\\/])/i.test(value)
+    );
+};
+
+const scriptPathEndingAtRelayEntry = async (text, start) => {
+  const remainder = text.slice(start);
+  const match = remainder.match(
+    /^(.+?[\\/]src[\\/](?:index|cli)\.mjs)(?=\s|$)/i,
+  );
+  if (!match) return false;
+  const candidate = match[1].replace(/^["'`]|["'`]$/g, '');
+  if (!isRelayEntryPath(candidate)) return false;
+  return lstat(candidate).then((info) => info.isFile(), () => false);
+};
+
+const isDirectRelayEntryExecution = async (command) => {
+  const text = String(command || '').trim();
+  const first = readCommandToken(text);
+  if (first && isRelayEntryPath(first.value)) return true;
+  if (!first) return false;
+
+  let cursor = first.end;
+  let binary = first;
+  if (/^(?:env|env\.exe)$/i.test(path.basename(binary.value))) {
+    binary = readCommandToken(text, cursor);
+    if (!binary) return false;
+    cursor = binary.end;
+  }
+  if (!/^node(?:js)?(?:\.exe)?$/i.test(path.basename(binary.value))) return false;
+
+  let parsesOnly = false;
+  while (cursor < text.length) {
+    const option = readCommandToken(text, cursor);
+    if (!option) return false;
+    cursor = option.end;
+    if (option.value === '--') {
+      const script = readCommandToken(text, cursor);
+      return !parsesOnly
+        && Boolean(script)
+        && (
+          isRelayEntryPath(script.value)
+          || await scriptPathEndingAtRelayEntry(text, script.start)
+        );
+    }
+    if (!option.value.startsWith('-')) {
+      return !parsesOnly
+        && (
+          isRelayEntryPath(option.value)
+          || await scriptPathEndingAtRelayEntry(text, option.start)
+        );
+    }
+    const optionName = option.value.split('=', 1)[0];
+    if (
+      ['--check', '-c', '-e', '--eval', '-p', '--print', '--run'].includes(optionName)
+      || /^-[ep].+/.test(option.value)
+    ) {
+      parsesOnly = true;
+    }
+    if (option.value.includes('=')) continue;
+    if (/^-[rC].+/.test(option.value)) continue;
+    if (NODE_OPTIONS_WITH_SEPARATE_VALUE.has(option.value)) {
+      const value = readCommandToken(text, cursor);
+      if (!value) return false;
+      cursor = value.end;
+    }
+  }
+  return false;
 };
 
 export const discoverLegacyWriterInventory = async () => {
@@ -356,7 +523,7 @@ export const discoverLegacyWriterInventory = async () => {
     if (!match) continue;
     const pid = Number(match[1]);
     const command = match[2];
-    if (pid === process.pid || !isDirectRelayEntryExecution(command)) continue;
+    if (pid === process.pid || !await isDirectRelayEntryExecution(command)) continue;
     const startToken = await processStartToken(pid);
     const cwd = await processCwd(pid);
     // A short-lived CLI can exit between ps and either identity probe.
@@ -1774,21 +1941,37 @@ export const startCoordinator = async ({
     expiresAt,
   });
   await assertPrivateEndpointLayout(paths);
-  await atomicPrivateWrite(paths.credentialPath, {
-    version: PROTOCOL_VERSION,
-    controlRoot: paths.controlRoot,
-    directoryIdentity: paths.directoryIdentity,
-    ownerStartToken,
-    ownerUid: currentUid(),
-    ownerPrincipal: endpointIdentity.ownerPrincipal,
-    rootId: endpointIdentity.rootId,
-    generation,
-    expiresAt,
-    endpointIdentity,
-    processLedgerDir: paths.processLedgerDir,
-    processTreeRecovery,
-    token,
-  });
+  const endpointLayoutGuard = () => assertPrivateEndpointLayout(paths);
+  try {
+    await atomicPrivateWrite(paths.credentialPath, {
+      version: PROTOCOL_VERSION,
+      controlRoot: paths.controlRoot,
+      directoryIdentity: paths.directoryIdentity,
+      ownerStartToken,
+      ownerUid: currentUid(),
+      ownerPrincipal: endpointIdentity.ownerPrincipal,
+      rootId: endpointIdentity.rootId,
+      generation,
+      expiresAt,
+      endpointIdentity,
+      processLedgerDir: paths.processLedgerDir,
+      processTreeRecovery,
+      token,
+    }, {
+      beforeWrite: endpointLayoutGuard,
+      beforePublish: endpointLayoutGuard,
+      afterPublish: endpointLayoutGuard,
+    });
+  } catch (error) {
+    const cleanupErrors = [];
+    await unlink(paths.lockPath).catch((cleanupError) => {
+      if (cleanupError?.code !== 'ENOENT') cleanupErrors.push(cleanupError);
+    });
+    if (cleanupErrors.length > 0 && error && typeof error === 'object') {
+      error.cleanupErrors = cleanupErrors;
+    }
+    throw error;
+  }
   const collabStore = store || new CollabStore({ controlRoot: paths.controlRoot });
   const gitRoot = await gitRun(paths.controlRoot, 'rev-parse', '--git-dir');
   let worktreeManager = suppliedWorktreeManager;
@@ -2047,6 +2230,10 @@ export const startCoordinator = async ({
     endpointIdentity,
     socketPath: paths.socketPath,
     startedAt: new Date().toISOString(),
+  }, {
+    beforeWrite: endpointLayoutGuard,
+    beforePublish: endpointLayoutGuard,
+    afterPublish: endpointLayoutGuard,
   });
   restoreProcessTreeEnvironment = installProcessTreeEnvironment({
     ledgerDir: paths.processLedgerDir,

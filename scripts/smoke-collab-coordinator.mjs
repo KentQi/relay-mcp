@@ -49,6 +49,13 @@ const SESSION_MODULE = path.join(ROOT, 'src', 'engines', 'session.mjs');
 const RESCUE_MODULE = path.join(ROOT, 'src', 'engines', 'rescue.mjs');
 const CLI_PATH = path.join(ROOT, 'src', 'cli.mjs');
 const MCP_PATH = path.join(ROOT, 'src', 'index.mjs');
+const SIGNAL_IGNORE_FIXTURE = path.join(
+  ROOT,
+  'scripts',
+  'fixtures',
+  'collab',
+  'signal-ignore.mjs',
+);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const execFile = promisify(execFileCallback);
@@ -978,6 +985,7 @@ test('atomic_publication_removes_partial_temporary_files_after_enospc', {
     '    publishedTarget = path.join(path.dirname(target), targetName);',
     '    return {',
     '      close: (...closeArgs) => handle.close(...closeArgs),',
+    '      stat: (...statArgs) => handle.stat(...statArgs),',
     '      sync: (...syncArgs) => handle.sync(...syncArgs),',
     '      writeFile: async (value, encoding) => {',
     '        await handle.writeFile(String(value).slice(0, 7), encoding);',
@@ -1089,6 +1097,187 @@ test('atomic_publication_removes_partial_temporary_files_after_enospc', {
     await rm(root, { recursive: true, force: true });
     await rm(runtimeBase, { recursive: true, force: true });
     await rm(ledgerDir, { recursive: true, force: true });
+  }
+});
+
+test('credential_is_not_published_into_a_replaced_runtime_directory', {
+  skip: process.platform === 'win32'
+    ? 'native Windows principal and DACL publication are gated separately'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay credential replacement ');
+  const runtimeBase = await mkdtemp(path.join(os.tmpdir(), 'relay credential replacement base '));
+  const source = [
+    "import * as realFs from 'node:fs/promises';",
+    "import { mock } from 'node:test';",
+    "import path from 'node:path';",
+    'let replaced = false;',
+    'let replacementDirectory = null;',
+    'mock.module("node:fs/promises", { namedExports: {',
+    '  ...realFs,',
+    '  open: async (target, ...args) => {',
+    '    if (!replaced && /^\\.cred\\.json\\./.test(path.basename(target))) {',
+    '      replacementDirectory = path.dirname(target);',
+    '      await realFs.rename(replacementDirectory, `${replacementDirectory}.moved`);',
+    '      await realFs.mkdir(replacementDirectory, { recursive: true, mode: 0o755 });',
+    '      replaced = true;',
+    '    }',
+    '    return realFs.open(target, ...args);',
+    '  },',
+    '} });',
+    'let failure = null;',
+    'let handle = null;',
+    'try {',
+    '  const { startCoordinator } = await import(process.env.COORDINATOR_URL);',
+    '  handle = await startCoordinator({',
+    '    controlRoot: process.env.ROOT_IDENTITY,',
+    '    runtimeBaseDir: process.env.RUNTIME_BASE,',
+    '    writerInventory: async () => [],',
+    '  });',
+    '} catch (error) {',
+    '  failure = error;',
+    '} finally {',
+    '  if (handle) await handle.close("replacement-test").catch(() => {});',
+    '}',
+    'const entries = replacementDirectory',
+    '  ? await realFs.readdir(replacementDirectory)',
+    '  : [];',
+    'process.stdout.write(JSON.stringify({',
+    '  errorCode: failure?.code || null,',
+    '  credentialExists: entries.includes("cred.json"),',
+    '  temporaryFiles: entries.filter((name) => name.endsWith(".tmp")),',
+    '}));',
+  ].join('\n');
+  try {
+    const { stdout, stderr } = await execFile(process.execPath, [
+      '--experimental-test-module-mocks',
+      '--no-warnings',
+      '--input-type=module',
+      '-e',
+      source,
+    ], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        ROOT_IDENTITY: await realpath(root),
+        RUNTIME_BASE: runtimeBase,
+        COORDINATOR_URL: pathToFileURL(COORDINATOR_MODULE).href,
+      },
+    });
+    assert.equal(stderr, '');
+    const result = JSON.parse(stdout);
+    assert.equal(result.errorCode, 'private_directory_unsafe');
+    assert.equal(result.credentialExists, false);
+    assert.deepEqual(result.temporaryFiles, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(runtimeBase, { recursive: true, force: true });
+  }
+});
+
+test('enospc_during_credential_publication_releases_ownership_for_immediate_retry', {
+  skip: process.platform === 'win32'
+    ? 'native Windows principal and DACL publication are gated separately'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay credential retry ');
+  const runtimeBase = await mkdtemp(path.join(os.tmpdir(), 'relay credential retry base '));
+  const source = [
+    "import * as realFs from 'node:fs/promises';",
+    "import { mock } from 'node:test';",
+    "import path from 'node:path';",
+    'let injected = false;',
+    'mock.module("node:fs/promises", { namedExports: {',
+    '  ...realFs,',
+    '  open: async (target, ...args) => {',
+    '    const handle = await realFs.open(target, ...args);',
+    '    if (injected || !/^\\.cred\\.json\\./.test(path.basename(target))) return handle;',
+    '    injected = true;',
+    '    return {',
+    '      close: (...closeArgs) => handle.close(...closeArgs),',
+    '      stat: (...statArgs) => handle.stat(...statArgs),',
+    '      sync: (...syncArgs) => handle.sync(...syncArgs),',
+    '      writeFile: async (value, encoding) => {',
+    '        await handle.writeFile(String(value).slice(0, 7), encoding);',
+    '        throw Object.assign(',
+    '          new Error("synthetic credential ENOSPC"),',
+    '          { code: "ENOSPC" },',
+    '        );',
+    '      },',
+    '    };',
+    '  },',
+    '} });',
+    'const { startCoordinator } = await import(process.env.COORDINATOR_URL);',
+    'const { preparePrivateEndpoint } = await import(process.env.PLATFORM_URL);',
+    'const layout = await preparePrivateEndpoint({',
+    '  namespace: "relay-collab-coordinator",',
+    '  rootSource: process.env.ROOT_IDENTITY,',
+    '  generation: "path-layout",',
+    '  runtimeBaseDir: process.env.RUNTIME_BASE,',
+    '  perGeneration: false,',
+    '  ownerStartToken: null,',
+    '  expiresAt: new Date(Date.now() + 60_000),',
+    '});',
+    'const lockPath = path.join(layout.runtimeDir, "owner");',
+    'const first = await startCoordinator({',
+    '  controlRoot: process.env.ROOT_IDENTITY,',
+    '  runtimeBaseDir: process.env.RUNTIME_BASE,',
+    '  writerInventory: async () => [],',
+    '}).then(',
+    '  async (started) => { await started.close("unexpected-first"); return { error: null }; },',
+    '  (error) => ({ error }),',
+    ');',
+    'const ownerExistsAfterFailure = await realFs.lstat(lockPath)',
+    '  .then(() => true, () => false);',
+    'const second = await startCoordinator({',
+    '  controlRoot: process.env.ROOT_IDENTITY,',
+    '  runtimeBaseDir: process.env.RUNTIME_BASE,',
+    '  writerInventory: async () => [],',
+    '}).then(',
+    '  async (started) => { await started.close("retry-test"); return { error: null }; },',
+    '  (error) => ({ error }),',
+    ');',
+    'process.stdout.write(JSON.stringify({',
+    '  firstErrorCode: first.error?.code || null,',
+    '  ownerExistsAfterFailure,',
+    '  retryErrorCode: second.error?.code || null,',
+    '  retrySucceeded: !second.error,',
+    '}));',
+  ].join('\n');
+  try {
+    const { stdout, stderr } = await execFile(process.execPath, [
+      '--experimental-test-module-mocks',
+      '--no-warnings',
+      '--input-type=module',
+      '-e',
+      source,
+    ], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        ROOT_IDENTITY: await realpath(root),
+        RUNTIME_BASE: runtimeBase,
+        PLATFORM_URL: pathToFileURL(path.join(
+          ROOT,
+          'src',
+          'engines',
+          'collab',
+          'platform.mjs',
+        )).href,
+        COORDINATOR_URL: pathToFileURL(COORDINATOR_MODULE).href,
+      },
+    });
+    assert.equal(stderr, '');
+    const result = JSON.parse(stdout);
+    assert.equal(result.firstErrorCode, 'ENOSPC');
+    assert.equal(result.ownerExistsAfterFailure, false);
+    assert.equal(result.retryErrorCode, null);
+    assert.equal(result.retrySucceeded, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(runtimeBase, { recursive: true, force: true });
   }
 });
 
@@ -1834,6 +2023,78 @@ test('recovery_reclaims_a_proven_group_after_its_leader_exits', {
     }
     await rm(descendantPidPath, { force: true });
     await rm(ambiguousLedger, { recursive: true, force: true });
+    await rm(ledgerDir, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('recovery_escalates_to_sigkill_for_a_proven_group_that_ignores_sigterm', {
+  skip: process.platform === 'win32'
+    ? 'native Windows process-tree evidence is gated separately'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay sigterm-ignore group ');
+  const ledgerDir = await mkdtemp(path.join(os.tmpdir(), 'relay sigterm-ignore ledger '));
+  const readyPath = path.join(root, 'descendant.ready');
+  const launchGeneration = 'leader-dead-sigterm-ignored';
+  let leader = null;
+  try {
+    const {
+      recoverOwnedProcessTrees,
+      registerProcessTree,
+    } = await load(COORDINATOR_MODULE);
+    leader = spawn(process.execPath, [
+      SIGNAL_IGNORE_FIXTURE,
+      readyPath,
+    ], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    await waitForPath(readyPath);
+    const registered = await registerProcessTree(leader, {
+      ledgerDir,
+      controllerPid: process.pid,
+      controllerGeneration: 'sigterm-ignore-controller',
+      launchGeneration,
+      rootIdentity: await realpath(root),
+      transport: 'fixture',
+    });
+    leader.kill('SIGKILL');
+    await new Promise((resolve, reject) => {
+      leader.once('error', reject);
+      leader.once('exit', resolve);
+    });
+    assert.doesNotThrow(
+      () => process.kill(-leader.pid, 0),
+      'fixture descendant must keep the leader process group alive',
+    );
+
+    const recovered = await recoverOwnedProcessTrees({
+      ledgerDir,
+      rootIdentity: await realpath(root),
+      controllerGeneration: 'sigterm-ignore-controller-next',
+      terminationGraceMs: 200,
+    });
+    assert.equal(recovered.reclaimed.includes(launchGeneration), true);
+    assert.deepEqual(recovered.preserved, []);
+    assert.equal(
+      recovered.results.find((item) => item.launchGeneration === launchGeneration)?.state,
+      'reclaimed',
+    );
+    await assert.rejects(
+      stat(registered.recordPath),
+      (error) => error?.code === 'ENOENT',
+    );
+    assert.throws(
+      () => process.kill(-leader.pid, 0),
+      (error) => error?.code === 'ESRCH',
+    );
+  } finally {
+    if (leader?.pid) {
+      try { process.kill(-leader.pid, 'SIGKILL'); } catch { /* group already reclaimed */ }
+    }
+    await rm(readyPath, { force: true });
     await rm(ledgerDir, { recursive: true, force: true });
     await rm(root, { recursive: true, force: true });
   }
@@ -5564,6 +5825,95 @@ test('writer_inventory_ignores_a_viewer_that_only_names_the_relay_entry', {
     }
     process.env.PATH = previousPath;
     for (const [key, value] of previousFixtureValues) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_parses_node_option_prefixes_and_excludes_check_mode', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot();
+  const outside = await mkdtemp(path.join(os.tmpdir(), 'relay-node-options-cwd-'));
+  const previousPath = process.env.PATH;
+  const environmentKeys = [
+    'RELAY_FIXTURE_WRITER_PID',
+    'RELAY_FIXTURE_COMMAND',
+    'RELAY_FIXTURE_REAL_PS',
+  ];
+  const previousEnvironment = new Map(
+    environmentKeys.map((key) => [key, process.env[key]]),
+  );
+  let child = null;
+  try {
+    const entry = path.join(root, 'src', 'index.mjs');
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [
+      '-e',
+      'setInterval(() => {}, 1000);',
+    ], {
+      cwd: outside,
+      stdio: 'ignore',
+    });
+    await sleep(50);
+
+    const fakeBin = path.join(root, 'fake-bin');
+    const psPath = path.join(fakeBin, 'ps');
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(psPath, [
+      '#!/bin/sh',
+      'if [ "$1" = "-axo" ] && [ "$2" = "pid=,command=" ]; then',
+      '  printf "%s %s\\n" "$RELAY_FIXTURE_WRITER_PID" "$RELAY_FIXTURE_COMMAND"',
+      '  exit 0',
+      'fi',
+      'exec "$RELAY_FIXTURE_REAL_PS" "$@"',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+    process.env.RELAY_FIXTURE_WRITER_PID = String(child.pid);
+    process.env.RELAY_FIXTURE_REAL_PS = process.platform === 'darwin'
+      ? '/bin/ps'
+      : '/usr/bin/ps';
+
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const cases = [
+      ['env-file-separate', `node --env-file /tmp/relay.env ${entry}`, true],
+      ['env-file-compact', `node --env-file=/tmp/relay.env ${entry}`, true],
+      ['import-separate', `node --import /tmp/loader.mjs ${entry}`, true],
+      ['require-separate', `node --require /tmp/preload.cjs ${entry}`, true],
+      ['require-compact', `node -r/tmp/preload.cjs ${entry}`, true],
+      ['option-terminator', `node -- ${entry}`, true],
+      ['check-mode', `node --check ${entry}`, false],
+      ['eval-argv', `node -e "console.log(process.argv)" ${entry}`, false],
+      ['viewer-script', `node /tmp/viewer.mjs ${entry}`, false],
+    ];
+    const observed = [];
+    for (const [name, command] of cases) {
+      process.env.RELAY_FIXTURE_COMMAND = command;
+      const writers = await discoverLegacyWriterInventory();
+      observed.push({
+        name,
+        detected: writers.some((writer) => writer.pid === child.pid),
+      });
+    }
+    assert.deepEqual(observed, cases.map(([name, , expected]) => ({
+      name,
+      detected: expected,
+    })));
+  } finally {
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    process.env.PATH = previousPath;
+    for (const [key, value] of previousEnvironment) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }

@@ -889,17 +889,49 @@ const reclaimProcessTree = async (record, terminationGraceMs) => {
   }
   const reread = await inspectProcessTree(record);
   if (reread.state !== 'alive') return reread;
-  try {
-    process.kill(-record.processGroupId, 'SIGTERM');
-  } catch (error) {
-    if (error?.code !== 'ESRCH') {
-      return { state: 'unconfirmable', reason: 'group_termination_failed' };
+  const signalGroup = (signal) => {
+    try {
+      process.kill(-record.processGroupId, signal);
+      return { state: 'signaled' };
+    } catch (error) {
+      if (error?.code === 'ESRCH') return { state: 'empty' };
+      return { state: 'unknown', error };
     }
+  };
+  const graceful = signalGroup('SIGTERM');
+  if (graceful.state === 'unknown') {
+    return { state: 'unconfirmable', reason: 'group_termination_failed' };
   }
-  const stopped = await waitForProcessTreeExit(record, terminationGraceMs);
-  return stopped.state === 'dead'
-    ? { state: 'reclaimed', reason: 'terminated' }
-    : { state: 'unconfirmable', reason: 'group_survived_termination' };
+  if (graceful.state === 'empty') {
+    const afterEmpty = await inspectProcessTree(record);
+    return afterEmpty.state === 'dead' || afterEmpty.state === 'reused'
+      ? afterEmpty
+      : { state: 'unconfirmable', reason: 'group_disappeared_during_termination' };
+  }
+  const stoppedByTerm = await waitForProcessTreeExit(record, terminationGraceMs);
+  if (stoppedByTerm.state === 'dead' || stoppedByTerm.state === 'reused') {
+    return { state: 'reclaimed', reason: 'terminated' };
+  }
+  if (stoppedByTerm.state !== 'alive') {
+    return stoppedByTerm;
+  }
+  const forced = signalGroup('SIGKILL');
+  if (forced.state === 'unknown') {
+    return { state: 'unconfirmable', reason: 'group_kill_failed' };
+  }
+  if (forced.state === 'empty') {
+    const afterForcedEmpty = await inspectProcessTree(record);
+    return afterForcedEmpty.state === 'dead' || afterForcedEmpty.state === 'reused'
+      ? afterForcedEmpty
+      : { state: 'unconfirmable', reason: 'group_disappeared_during_force_termination' };
+  }
+  const stoppedByKill = await waitForProcessTreeExit(record, terminationGraceMs);
+  if (stoppedByKill.state === 'dead' || stoppedByKill.state === 'reused') {
+    return { state: 'reclaimed', reason: 'terminated_after_sigkill' };
+  }
+  return stoppedByKill.state === 'unconfirmable'
+    ? stoppedByKill
+    : { state: 'unconfirmable', reason: 'group_survived_sigkill' };
 };
 
 export const recoverOwnedProcessTrees = async ({
