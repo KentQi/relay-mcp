@@ -1781,7 +1781,7 @@ export class CollabRuntime {
     runId,
     participantId,
     timeoutMs,
-  }, orphan) {
+  }, orphan, providerLifecycle = null) {
     const bound = orphan
       ? this.#orphanCloseBinding(adapter, session, { runId, participantId })
       : this.#currentLiveCloseBinding(adapter, session, { runId, participantId });
@@ -1803,8 +1803,10 @@ export class CollabRuntime {
     let receipt;
     try {
       if (bound.closeSession) {
+        const providerClose = bound.closeSession.call(adapter, session);
+        providerLifecycle?.onProviderStart?.(providerClose);
         const closed = await withTimeout(
-          bound.closeSession.call(adapter, session),
+          providerClose,
           timeoutMs,
           {
             code: 'session_close_timeout',
@@ -1874,6 +1876,17 @@ export class CollabRuntime {
         'the managed session cannot close while a turn is active',
       ));
     }
+    let providerStarted = false;
+    let settleProvider;
+    const providerSettled = new Promise((resolve) => {
+      settleProvider = resolve;
+    });
+    const providerLifecycle = {
+      onProviderStart(providerClose) {
+        providerStarted = true;
+        Promise.resolve(providerClose).then(settleProvider, settleProvider);
+      },
+    };
     const entry = {
       adapter,
       orphan,
@@ -1885,7 +1898,11 @@ export class CollabRuntime {
       participantId,
       runId,
       timeoutMs,
-    }, orphan).finally(() => {
+    }, orphan, providerLifecycle);
+    entry.promise.finally(() => {
+      if (!providerStarted) settleProvider();
+    }).catch(() => {});
+    Promise.allSettled([entry.promise, providerSettled]).then(() => {
       if (this.closeSessionLocks.get(lockKey) === entry) {
         this.closeSessionLocks.delete(lockKey);
       }
@@ -2370,6 +2387,13 @@ export class CollabRuntime {
         'paused',
         'turn_in_progress',
         'the managed session already has an active turn',
+      );
+    }
+    if (this.closeSessionLocks.has(lockKey)) {
+      return failure(
+        'paused',
+        'close_in_progress',
+        'the managed session cannot start a turn while close is in progress',
       );
     }
     const lock = {

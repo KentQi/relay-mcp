@@ -7539,6 +7539,182 @@ test('close_session_timeout_retains_open_handle_and_live_binding', async () => {
   }
 });
 
+test('start_turn_rejects_an_in_flight_close_and_preserves_live_binding', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-start-during-close-')));
+  const closeStarted = deferred();
+  const releaseClose = deferred();
+  let closeCalls = 0;
+  let turnCalls = 0;
+  let closePromise = null;
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-start-during-close',
+    });
+    const adapter = createOfficialCodexFixture({
+      runCommand: async () => {
+        turnCalls += 1;
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: jsonl(successfulEvents({ summary: 'turn during close' })),
+          stderr: '',
+        };
+      },
+      adapterOptions: {
+        closeSession: async () => {
+          closeCalls += 1;
+          closeStarted.resolve();
+          await releaseClose.promise;
+          return { ok: true, status: 'closed' };
+        },
+      },
+    });
+    const opened = await runtime.openSession(adapter, {
+      ...context,
+      expectedAdapterAuthority:
+        adapterAuthorityApi.registeredCollabAdapterAuthority(adapter),
+    });
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const liveKey = `${context.runId}\0${context.participantId}`;
+
+    closePromise = runtime.closeSession(adapter, opened.session, {
+      runId: context.runId,
+      participantId: context.participantId,
+    });
+    await closeStarted.promise;
+
+    const rejected = await runtime.startTurn(adapter, opened.session, {
+      runId: context.runId,
+      participantId: context.participantId,
+      node: { nodeId: 'node-a' },
+      turnId: 'turn-during-close',
+      turn: { attempt: 1 },
+    });
+    assert.equal(rejected.ok, false, JSON.stringify(rejected));
+    assert.equal(rejected.status, 'paused', JSON.stringify(rejected));
+    assert.equal(rejected.code, 'close_in_progress', JSON.stringify(rejected));
+    assert.equal(turnCalls, 0);
+    assert.equal(closeCalls, 1);
+    assert.equal(opened.session.closed, false);
+    assert.equal(runtime.liveSessions.get(liveKey), opened.session);
+
+    releaseClose.resolve();
+    const closed = await closePromise;
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    assert.equal(closeCalls, 1);
+    assert.equal(runtime.liveSessions.has(liveKey), false);
+  } finally {
+    releaseClose.resolve();
+    await closePromise?.catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('timed_out_close_guard_blocks_retry_and_turn_until_provider_settles', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-timeout-guard-')));
+  const closeStarted = deferred();
+  const releaseClose = deferred();
+  let closeCalls = 0;
+  let turnCalls = 0;
+  let retryPromise = null;
+  let turnPromise = null;
+  try {
+    const {
+      runtime,
+      prepared,
+      context,
+    } = await preparePortableExecutionFence({
+      root,
+      runId: 'run-close-timeout-guard',
+    });
+    const adapter = createOfficialCodexFixture({
+      runCommand: async () => {
+        turnCalls += 1;
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: jsonl(successfulEvents({ summary: 'turn after close timeout' })),
+          stderr: '',
+        };
+      },
+      adapterOptions: {
+        closeSession: async () => {
+          closeCalls += 1;
+          if (closeCalls === 1) {
+            closeStarted.resolve();
+            await releaseClose.promise;
+          }
+          return { ok: true, status: 'closed' };
+        },
+      },
+    });
+    const opened = await runtime.openSession(adapter, {
+      ...context,
+      expectedAdapterAuthority:
+        adapterAuthorityApi.registeredCollabAdapterAuthority(adapter),
+    });
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const liveKey = `${context.runId}\0${context.participantId}`;
+    const closeOptions = {
+      runId: context.runId,
+      participantId: context.participantId,
+      timeoutMs: 20,
+    };
+
+    const firstClose = runtime.closeSession(
+      adapter,
+      opened.session,
+      closeOptions,
+    );
+    await closeStarted.promise;
+    const firstReceipt = await firstClose;
+    assert.equal(firstReceipt.ok, false, JSON.stringify(firstReceipt));
+    assert.equal(firstReceipt.code, 'session_close_timeout', JSON.stringify(firstReceipt));
+
+    retryPromise = runtime.closeSession(adapter, opened.session, closeOptions);
+    turnPromise = runtime.startTurn(adapter, opened.session, {
+      runId: context.runId,
+      participantId: context.participantId,
+      node: { nodeId: 'node-a' },
+      turnId: 'turn-after-close-timeout',
+      turn: { attempt: 1 },
+    });
+    const [retryReceipt, turnReceipt] = await Promise.all([
+      retryPromise,
+      turnPromise,
+    ]);
+    assert.equal(retryReceipt.ok, false, JSON.stringify(retryReceipt));
+    assert.equal(turnReceipt.ok, false, JSON.stringify(turnReceipt));
+    assert.equal(turnReceipt.status, 'paused', JSON.stringify(turnReceipt));
+    assert.equal(turnReceipt.code, 'close_in_progress', JSON.stringify(turnReceipt));
+    assert.equal(closeCalls, 1);
+    assert.equal(turnCalls, 0);
+    assert.equal(opened.session.closed, false);
+    assert.equal(runtime.liveSessions.get(liveKey), opened.session);
+    assert.equal(runtime.closeSessionLocks.size, 1);
+
+    releaseClose.resolve();
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (runtime.closeSessionLocks.size === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    assert.equal(runtime.closeSessionLocks.size, 0);
+    assert.equal(closeCalls, 1);
+  } finally {
+    releaseClose.resolve();
+    await Promise.allSettled([
+      ...(retryPromise ? [retryPromise] : []),
+      ...(turnPromise ? [turnPromise] : []),
+    ]);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('late_cleanup_closes_orphan_without_mutating_replacement_binding', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-close-late-orphan-')));
   const resumeStarted = deferred();
