@@ -301,17 +301,66 @@ const cancellationRequested = (state, turn = null, node = null) => (
   || node?.status === 'cancelling'
 );
 
-const noLiveSessionCancellation = (cancellation) => {
-  const evidence = cancellation?.evidence;
-  const code = evidence?.code;
-  const message = cancellation?.message || evidence?.message || '';
-  return (
-    code === 'unknown_turn'
-    && /turn is not bound to an? (?:open adapter|managed(?: Claude)?) session/i.test(message)
-  ) || (
-    code === 'effect_unknown'
-    && /turn has no live ACP prompt evidence for cancellation/i.test(message)
-  );
+const nonEmptyString = (value) => (
+  typeof value === 'string' && value.trim() !== ''
+);
+
+const provisionalCallRefFor = (turn) => [
+  'relay-call',
+  turn?.dispatchId || 'legacy-turn',
+  turn?.turnId || 'unknown-turn',
+].join(':');
+
+const bindTurnCallRef = (run, turn, candidateCallRef = null) => {
+  if (!turn) {
+    return {
+      ok: false,
+      code: 'stale_turn',
+      message: 'turn is no longer present',
+      callRef: null,
+    };
+  }
+  const scheduler = ensureSchedulerState(run);
+  const intent = (scheduler.dispatchIntents || []).find((item) => (
+    item?.turnId === turn.turnId
+    && (!turn.dispatchId || !item.dispatchId || item.dispatchId === turn.dispatchId)
+  )) || null;
+  if (
+    turn.dispatchId
+    && intent?.dispatchId
+    && turn.dispatchId !== intent.dispatchId
+  ) {
+    return {
+      ok: false,
+      code: 'stale_turn',
+      message: 'turn and dispatch intent generation do not match',
+      callRef: turn.callRef || intent.callRef || null,
+    };
+  }
+  const turnCallRef = nonEmptyString(turn.callRef) ? turn.callRef : null;
+  const intentCallRef = nonEmptyString(intent?.callRef) ? intent.callRef : null;
+  const candidate = nonEmptyString(candidateCallRef) ? candidateCallRef : null;
+  const known = [...new Set([turnCallRef, intentCallRef, candidate].filter(Boolean))];
+  if (known.length > 1) {
+    return {
+      ok: false,
+      code: 'stale_turn',
+      message: 'turn callRef evidence belongs to another dispatch',
+      callRef: turnCallRef || intentCallRef || null,
+    };
+  }
+  const callRef = known[0] || null;
+  if (!turnCallRef && callRef) {
+    turn.callRef = callRef;
+    turn.callRefBoundAt = new Date().toISOString();
+  }
+  if (intent && !intentCallRef && callRef) intent.callRef = callRef;
+  return {
+    ok: true,
+    callRef: callRef || null,
+    intent,
+    newlyBound: Boolean(callRef && !turnCallRef),
+  };
 };
 
 const cancelIntentForTurn = (scheduler, runId, turnId) => (
@@ -997,6 +1046,21 @@ export class CollabScheduler {
             ),
           };
         }
+        const callRefBinding = bindTurnCallRef(run, activeTurn, adapterResult?.callRef);
+        if (!callRefBinding.ok) {
+          const mismatch = rejected(
+            'report',
+            COLLAB_ERROR_CODES.STALE_TURN,
+            callRefBinding.message,
+            normalized.requestId,
+          );
+          return {
+            state,
+            events: [],
+            receipt: mismatch,
+            result: mismatch,
+          };
+        }
         let outcome = normalized.outcome;
         let messageFailure = null;
         const events = [];
@@ -1028,7 +1092,6 @@ export class CollabScheduler {
           );
           if (intent) Object.assign(intent, clone(sessionUpdate.sessionFacts || {}));
         }
-        if (adapterResult?.callRef) activeTurn.callRef = adapterResult.callRef;
         const executedMessageIds = new Set(activeTurn.inputSnapshot?.messageIds || []);
         for (const message of run.messages || []) {
           if (executedMessageIds.has(message.messageId) && !message.processedByTurn) {
@@ -2837,7 +2900,50 @@ export class CollabScheduler {
       const node = nodeOf(run, turn.nodeId);
       const participant = participantOf(run, node.participantId);
       const adapter = this.#adapter(participant);
-      const probe = await this.runtime.probeTurn(adapter, turn, {
+      const observedCallRef = this.runtime.observeTurnCallRef(adapter, turn, {
+        runId,
+        participantId: participant.participantId,
+      });
+      const candidateCallRef = observedCallRef.ok
+        ? observedCallRef.callRef
+        : provisionalCallRefFor(turn);
+      const bound = await this.store.transact(runId, {}, (state) => {
+        const blocked = blockedByCancellation(state);
+        if (blocked) return { state, result: blocked };
+        const scheduler = ensureSchedulerState(state.run);
+        const current = state.run.turns.find((item) => item.turnId === turn.turnId);
+        if (
+          !current
+          || current.status !== turn.status
+          || current.cancelRequestedAt !== turn.cancelRequestedAt
+        ) {
+          return {
+            state,
+            result: {
+              ok: false,
+              message: 'turn changed while binding its probe callRef',
+            },
+          };
+        }
+        const binding = bindTurnCallRef(state.run, current, candidateCallRef);
+        if (!binding.ok) return { state, result: binding };
+        if (current.sessionKey) {
+          scheduler.executionSlots[current.sessionKey] = current.turnId;
+        }
+        return { state, result: binding };
+      });
+      if (bound.status === COLLAB_STATUSES.COMPLETED) return bound;
+      if (!bound?.ok || !bound.callRef) {
+        return blockedResult({
+          code: 'effect_unknown',
+          message: bound?.message || 'the persisted turn has no exact callRef for probing',
+          continueCondition: 'restore the original official call binding before resuming',
+        });
+      }
+      const probe = await this.runtime.probeTurn(adapter, {
+        ...turn,
+        callRef: bound.callRef,
+      }, {
         runId,
         participantId: participant.participantId,
       });
@@ -2865,13 +2971,22 @@ export class CollabScheduler {
         probe,
         turn: state.run.turns.find((item) => item.turnId === observed.turnId),
         node: nodeOf(state.run, observed.nodeId),
+        intent: ensureSchedulerState(state.run).dispatchIntents.find(
+          (item) => item.turnId === observed.turnId,
+        ) || null,
       }));
-      if (resolvedTurns.some(({ observed, turn, node }) => (
+      if (resolvedTurns.some(({ observed, probe, turn, node, intent }) => (
         !turn
         || node?.nodeRevision !== observed.nodeRevision
         || turn.status !== observed.status
-        || turn.callRef !== observed.callRef
         || turn.cancelRequestedAt !== observed.cancelRequestedAt
+        || !nonEmptyString(probe.callRef)
+        || probe.callRef !== turn.callRef
+        || probe.evidence?.turnId !== turn.turnId
+        || (
+          intent?.callRef
+          && intent.callRef !== turn.callRef
+        )
       ))) {
         return {
           state,
@@ -2883,6 +2998,45 @@ export class CollabScheduler {
         };
       }
       const scheduler = ensureSchedulerState(state.run);
+      const unreconciledCompletion = resolvedTurns.find(({ turn, probe }) => (
+        ['completed', 'end_turn'].includes(
+          String(probe?.evidence?.terminalStatus || '').toLowerCase(),
+        )
+        && !terminalResultForTurn(state.run, turn)
+      ));
+      if (unreconciledCompletion) {
+        const { turn, node, probe } = unreconciledCompletion;
+        turn.status = 'effect_unknown';
+        turn.terminationEvidence = clone(probe);
+        turn.unknownReason =
+          `official ${probe.evidence.terminalStatus} outcome has no captured result`;
+        if (turn.sessionKey) {
+          scheduler.executionSlots[turn.sessionKey] = turn.turnId;
+        }
+        if (node) {
+          node.status = 'effect_unknown';
+          node.wait = null;
+        }
+        const blockedValue = setBlocked(
+          state.run,
+          'effect_unknown',
+          turn.unknownReason,
+          {
+            continueCondition: 'recover the exact official result or a verified isolation record before any new dispatch',
+            now: this.now(),
+          },
+        );
+        scheduler.blocked = clone(blockedValue);
+        return {
+          state,
+          events: [{
+            type: 'official_completion_without_result',
+            turnId: turn.turnId,
+            terminalStatus: probe.evidence.terminalStatus,
+          }],
+          result: { unreconciledCompletion: blockedValue },
+        };
+      }
       for (const { turn, node, probe } of resolvedTurns) {
         turn.status = probe.status === 'terminated' ? 'cancelled' : 'isolated';
         turn.terminationEvidence = clone(probe);
@@ -2904,6 +3058,9 @@ export class CollabScheduler {
         result: null,
       };
     });
+    if (blockedAfterProbe?.unreconciledCompletion) {
+      return blockedResult(blockedAfterProbe.unreconciledCompletion);
+    }
     return blockedAfterProbe || this.run(runId);
   }
 
@@ -3086,30 +3243,102 @@ export class CollabScheduler {
       const node = nodeOf(run, turn.nodeId);
       const participant = participantOf(run, node.participantId);
       const adapter = this.#adapter(participant);
-      let cancellation;
-      try {
-        cancellation = await this.runtime.cancelTurn(adapter, turn, {
-          runId,
-          participantId: participant.participantId,
-        });
-      } catch (error) {
-        cancellation = {
-          status: ['terminated', 'isolated'].includes(error?.status) ? error.status : 'unknown',
-          message: error?.message || String(error),
-          evidence: error?.evidence || null,
-          callRef: error?.callRef || turn.callRef || null,
+      let observed = this.runtime.observeTurnCallRef(adapter, turn, {
+        runId,
+        participantId: participant.participantId,
+      });
+      if (!observed.ok && !turn.callRef) {
+        observed = {
+          ok: true,
+          status: 'provisional',
+          callRef: provisionalCallRefFor(turn),
+          turnId: turn.turnId,
+          message: observed.message,
         };
       }
-      if (!['terminated', 'isolated'].includes(cancellation?.status)) {
+      let boundTurn = turn;
+      let cancellation;
+      if (!observed.ok) {
+        cancellation = {
+          status: 'unknown',
+          message: observed.message,
+          evidence: clone(observed),
+          callRef: observed.callRef || turn.callRef || null,
+        };
+      } else {
+        const bound = await this.store.transact(runId, commitOptions, (state) => {
+          if (cancellationCommitted(state)) return { state, result: receipt };
+          const scheduler = ensureSchedulerState(state.run);
+          const current = state.run.turns.find((item) => item.turnId === turn.turnId);
+          if (
+            !current
+            || current.cancelRequestedAt !== turn.cancelRequestedAt
+            || current.nodeId !== turn.nodeId
+          ) {
+            return {
+              state,
+              result: {
+                ok: false,
+                message: 'turn changed before its callRef could be bound',
+              },
+            };
+          }
+          const binding = bindTurnCallRef(state.run, current, observed.callRef);
+          if (!binding.ok) {
+            return { state, result: binding };
+          }
+          if (current.sessionKey) {
+            scheduler.executionSlots[current.sessionKey] = current.turnId;
+          }
+          return {
+            state,
+            events: binding.newlyBound
+              ? [{ type: 'turn_call_ref_bound', turnId: current.turnId, callRef: binding.callRef }]
+              : [],
+            result: binding,
+          };
+        });
+        if (bound.status === COLLAB_STATUSES.COMPLETED) return bound;
+        if (!bound?.ok) {
+          cancellation = {
+            status: 'unknown',
+            message: bound?.message || 'failed to bind the cancellation callRef',
+            evidence: clone(bound || null),
+            callRef: bound?.callRef || turn.callRef || null,
+          };
+        } else {
+          boundTurn = {
+            ...turn,
+            callRef: bound.callRef,
+          };
+          try {
+            cancellation = await this.runtime.cancelTurn(adapter, boundTurn, {
+              runId,
+              participantId: participant.participantId,
+            });
+          } catch (error) {
+            cancellation = {
+              status: 'unknown',
+              message: error?.message || String(error),
+              evidence: error?.evidence || null,
+              callRef: error?.callRef || boundTurn.callRef || null,
+            };
+          }
+        }
+      }
+      if (
+        !['terminated', 'isolated'].includes(cancellation?.status)
+        && cancellation?.probe === undefined
+      ) {
         try {
-          const probe = await this.runtime.probeTurn(adapter, turn, {
+          const probe = await this.runtime.probeTurn(adapter, boundTurn, {
             runId,
             participantId: participant.participantId,
           });
           if (['terminated', 'isolated'].includes(probe?.status)) {
             cancellation = {
               ...probe,
-              callRef: probe.callRef || cancellation.callRef || turn.callRef || null,
+              callRef: probe.callRef || cancellation.callRef || boundTurn.callRef || null,
               cancellation,
             };
           }
@@ -3120,14 +3349,40 @@ export class CollabScheduler {
           };
         }
       }
-      if (noLiveSessionCancellation(cancellation)) {
-        cancellation = {
-          status: 'isolated',
-          callRef: cancellation.callRef || turn.callRef || null,
-          message: cancellation.message,
-          evidence: clone(cancellation.evidence),
-          isolationEvidence: clone(cancellation.evidence),
-        };
+      if (['terminated', 'isolated'].includes(cancellation?.status)) {
+        const verified = await this.store.transact(runId, commitOptions, (state) => {
+          if (cancellationCommitted(state)) return { state, result: receipt };
+          const current = state.run.turns.find((item) => item.turnId === turn.turnId);
+          const binding = bindTurnCallRef(state.run, current, cancellation.callRef);
+          const evidenceTurnId = cancellation?.evidence?.turnId
+            ?? cancellation?.evidence?.turn?.turnId
+            ?? null;
+          if (
+            !current
+            || !binding.ok
+            || !binding.callRef
+            || (evidenceTurnId !== null && evidenceTurnId !== current.turnId)
+          ) {
+            return {
+              state,
+              result: {
+                ok: false,
+                message: 'cancellation evidence does not match the current turn binding',
+                callRef: binding.callRef || null,
+              },
+            };
+          }
+          return { state, result: binding };
+        });
+        if (verified.status === COLLAB_STATUSES.COMPLETED) return verified;
+        if (!verified?.ok) {
+          cancellation = {
+            status: 'unknown',
+            message: verified?.message || 'cancellation evidence failed binding verification',
+            evidence: clone(verified || null),
+            callRef: verified?.callRef || boundTurn.callRef || null,
+          };
+        }
       }
       evidence.push({ turnId: turn.turnId, cancellation });
       if (!['terminated', 'isolated'].includes(cancellation?.status)) {
@@ -3137,15 +3392,23 @@ export class CollabScheduler {
           const currentTurn = state.run.turns.find((item) => item.turnId === turn.turnId);
           const currentNode = currentTurn ? nodeOf(state.run, currentTurn.nodeId) : null;
           if (currentTurn) {
+            const callRefBinding = bindTurnCallRef(
+              state.run,
+              currentTurn,
+              cancellation?.callRef,
+            );
+            const persistedCallRef = callRefBinding.callRef || currentTurn.callRef || null;
             currentTurn.status = 'effect_unknown';
-            currentTurn.callRef = cancellation?.callRef || currentTurn.callRef || null;
+            currentTurn.callRef = persistedCallRef;
             const cancellationReason = cancellation?.message
               || `cancellation of ${turn.turnId} did not provide termination evidence`;
-            currentTurn.unknownReason = cancellation?.evidence
-              ? `${cancellationReason}: ${cancellation.evidence}`
-              : cancellationReason;
+            currentTurn.unknownReason = callRefBinding.ok
+              ? cancellationReason
+              : `${cancellationReason}: ${callRefBinding.message}`;
             currentTurn.terminationEvidence = clone(cancellation);
-            if (currentTurn.sessionKey) delete scheduler.executionSlots[currentTurn.sessionKey];
+            if (currentTurn.sessionKey) {
+              scheduler.executionSlots[currentTurn.sessionKey] = currentTurn.turnId;
+            }
           }
           if (currentNode) currentNode.status = 'effect_unknown';
           const blockedValue = setBlocked(
@@ -3407,7 +3670,9 @@ export class CollabScheduler {
           node.status = 'effect_unknown';
           node.wait = null;
         }
-        if (turn.sessionKey) delete currentScheduler.executionSlots[turn.sessionKey];
+        if (turn.sessionKey) {
+          currentScheduler.executionSlots[turn.sessionKey] = turn.turnId;
+        }
         reconciledTurnIds.push(turn.turnId);
       }
       if (reconciledTurnIds.length === 0) return { state };
@@ -3478,6 +3743,7 @@ export class CollabScheduler {
         || (previous?.nodeId === nodeId && previous.sessionBinding.cwd === legacyHandle?.cwd ? legacyHandle : null);
       const attempt = (node.attempt || 0) + 1;
       const turnId = `turn-${node.nodeId}-r${node.nodeRevision}-a${attempt}`;
+      const dispatchId = `dispatch-${randomUUID()}`;
       const inputSnapshot = inputSnapshotFor(run, node, messages);
       if (managed) {
         inputSnapshot.candidate = delivery.candidate;
@@ -3489,6 +3755,7 @@ export class CollabScheduler {
         nodeRevision: node.nodeRevision,
         participantId: participant.participantId,
         attempt,
+        dispatchId,
         sessionKey,
         sessionHandleKey,
         runnerId: this.runnerId,
@@ -3507,7 +3774,7 @@ export class CollabScheduler {
       scheduler.turnCounter += 1;
       scheduler.dispatchGeneration = (scheduler.dispatchGeneration || 0) + 1;
       scheduler.dispatchIntents.push({
-        dispatchId: `dispatch-${randomUUID()}`,
+        dispatchId,
         turnId,
         nodeId: node.nodeId,
         participantId: participant.participantId,
@@ -3616,7 +3883,10 @@ export class CollabScheduler {
       const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
       const node = nodeOf(run, prepared.node.nodeId);
       const identity = turn ? identityFor(run, turn.participantId) : null;
+      const callRefBinding = bindTurnCallRef(run, turn, adapterResult?.callRef);
       if (
+        !callRefBinding.ok
+        ||
         !writesTaskTree(run, node)
         || turn?.status !== 'active'
         || turn.purpose === 'initiator'
@@ -3654,14 +3924,14 @@ export class CollabScheduler {
         ...(send ? { relayMessage: send.details.request } : {}),
         officialResult: {
           adapterStatus: adapterResult?.status || null,
-          callRef: adapterResult?.callRef || null,
+          callRef: callRefBinding.callRef || null,
           adapterEvidence: clone(adapterResult?.evidence || null),
         },
         status: 'capturing',
         stagedAt: new Date(this.now()).toISOString(),
       };
       run.results.push(result);
-      turn.callRef = result.officialResult.callRef;
+      turn.callRef = callRefBinding.callRef || turn.callRef || null;
       turn.adapterStatus = result.officialResult.adapterStatus;
       turn.adapterEvidence = clone(result.officialResult.adapterEvidence);
       turn.status = 'capturing';
@@ -3975,17 +4245,25 @@ export class CollabScheduler {
             };
           }
           const node = nodeOf(run, prepared.node.nodeId);
+          const callRefBinding = bindTurnCallRef(run, turn, callRef);
+          const persistedCallRef = callRefBinding.callRef || turn?.callRef || null;
           if (turn) {
             turn.status = 'effect_unknown';
-            turn.callRef = callRef || turn.callRef || null;
-            turn.unknownReason = message;
+            turn.callRef = persistedCallRef;
+            turn.unknownReason = callRefBinding.ok
+              ? message
+              : `${message}: ${callRefBinding.message}`;
             turn.terminationEvidence = clone(returned || error?.evidence || null);
-            releaseTurnSlot(run, turn);
+            if (turn.sessionKey) {
+              scheduler.executionSlots[turn.sessionKey] = turn.turnId;
+            }
           }
           const intent = scheduler.dispatchIntents.find(
             (item) => item.turnId === prepared.turn.turnId,
           );
-          if (intent) intent.callRef = callRef || intent.callRef || null;
+          if (intent && persistedCallRef && !intent.callRef) {
+            intent.callRef = persistedCallRef;
+          }
           if (node) {
             node.status = 'effect_unknown';
             node.wait = null;
@@ -4005,7 +4283,7 @@ export class CollabScheduler {
             events: [{
               type: 'effect_unknown_paused',
               turnId: prepared.turn.turnId,
-              callRef,
+              callRef: persistedCallRef,
             }],
           };
         });
@@ -4091,7 +4369,7 @@ export class CollabScheduler {
     sessionFacts,
   }) {
     const approvals = approvalReceipt?.ok ? approvalReceipt.approvals || [] : [];
-    const permissionError = approvalReceipt?.ok
+    let permissionError = approvalReceipt?.ok
       ? null
       : {
           code: approvalReceipt?.code || 'permission_binding_unavailable',
@@ -4101,6 +4379,15 @@ export class CollabScheduler {
     const scheduler = ensureSchedulerState(run);
     const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
     const node = nodeOf(run, prepared.node.nodeId);
+    const callRefBinding = turn
+      ? bindTurnCallRef(run, turn, adapterResult?.callRef)
+      : { ok: false, message: 'permission turn is no longer present', callRef: null };
+    if (!callRefBinding.ok) {
+      permissionError = {
+        code: 'permission_binding_unavailable',
+        message: callRefBinding.message,
+      };
+    }
     if (scheduler.sessionHandles[prepared.sessionKey] && session) {
       scheduler.sessionHandles[prepared.sessionKey] = clone(
         this.runtime.sessionRecord(session),
@@ -4123,6 +4410,7 @@ export class CollabScheduler {
       turn.permissionError = permissionError ? clone(permissionError) : null;
       turn.adapterStatus = adapterResult.status || null;
       turn.adapterCallRef = adapterResult.callRef || null;
+      turn.callRef = callRefBinding.callRef || turn.callRef || null;
       turn.adapterEvidence = clone(adapterResult.evidence || null);
       Object.assign(turn, clone(sessionFacts || {}));
     }
@@ -4301,6 +4589,13 @@ export class CollabScheduler {
       const scheduler = ensureSchedulerState(run);
       const turn = run.turns.find((item) => item.turnId === prepared.turn.turnId);
       if (turn?.status !== 'active' || state.cancelling) return { state, events: [] };
+      const callRefBinding = bindTurnCallRef(run, turn, adapterResult?.callRef);
+      if (!callRefBinding.ok) {
+        throw Object.assign(
+          new Error(callRefBinding.message),
+          { code: COLLAB_ERROR_CODES.STALE_TURN },
+        );
+      }
 
       const initiator = run.managedInitiator;
       const offered = turn.inputSnapshot;
@@ -4311,7 +4606,7 @@ export class CollabScheduler {
         ? normalizeInitiatorReply(adapterResult.body, run, turn)
         : { ok: false, message: 'current official initiator result is required' };
       turn.status = reply.ok ? 'completed' : 'failed';
-      turn.callRef = adapterResult.callRef || null;
+      turn.callRef = callRefBinding.callRef || null;
       turn.finishedAt = new Date(this.now()).toISOString();
       turn.adapterEvidence = clone(adapterResult.evidence || null);
       if (session) {

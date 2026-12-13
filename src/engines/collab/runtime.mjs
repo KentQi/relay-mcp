@@ -133,13 +133,62 @@ const hasEvidenceValue = (value) => {
   return Boolean(value && typeof value === 'object' && Object.keys(value).length > 0);
 };
 
-const terminationEvidenceOf = (receipt) => (
-  receipt?.termination
-  || receipt?.turn?.processDone
-  || receipt?.turn?.continuationTermination
-  || receipt?.turn?.termination
+const nonEmptyString = (value) => (
+  typeof value === 'string' && value.trim() !== ''
+);
+
+const callRefOf = (value) => (
+  (nonEmptyString(value?.callRef) && value.callRef)
+  || (nonEmptyString(value?.turn?.callRef) && value.turn.callRef)
+  || (nonEmptyString(value?.evidence?.turn?.callRef) && value.evidence.turn.callRef)
   || null
 );
+
+const evidenceTurnIdOf = (value) => (
+  value?.evidence?.turnId
+  ?? value?.evidence?.turn?.turnId
+  ?? value?.turn?.turnId
+  ?? null
+);
+
+const terminalStatusOf = (value) => (
+  value?.evidence?.terminalStatus
+  ?? value?.turn?.evidence?.terminalStatus
+  ?? value?.details?.terminalStatus
+  ?? null
+);
+
+const terminalStatus = (value) => (
+  typeof value === 'string'
+  && [
+    'completed',
+    'cancelled',
+    'failed',
+    'terminated',
+    'exited',
+    'error',
+    'interrupted',
+    'end_turn',
+    'refusal',
+  ].includes(value.toLowerCase())
+);
+
+const terminationEvidenceOf = (receipt) => {
+  const processDone = receipt?.turn?.processDone;
+  return (
+    receipt?.termination
+    || receipt?.turn?.processEvidence
+    || receipt?.processEvidence
+    || receipt?.turn?.continuationTermination
+    || receipt?.turn?.termination
+    || (
+      processDone
+      && typeof processDone.then !== 'function'
+      && processDone
+    )
+    || null
+  );
+};
 
 const permissionContinuationEvidence = (receipt, {
   turnId,
@@ -1371,48 +1420,146 @@ export class CollabRuntime {
     });
   }
 
-  async probeTurn(adapter, turn, { runId, participantId } = {}) {
-    if (typeof adapter?.probeTurn === 'function') {
-      return this.normalizeProbe(await adapter.probeTurn(turn?.callRef || null));
-    }
-    const liveTurn = this.liveTurns.get(`${runId}\0${participantId}`)
-      || this.liveSessions.get(`${runId}\0${participantId}`)?.activeTurn
-      || null;
-    if (liveTurn?.status === 'cancelled') {
+  observeTurnCallRef(adapter, turn, { runId, participantId } = {}) {
+    const turnId = turn?.turnId || null;
+    if (!turnId) {
       return {
-        status: 'terminated',
-        callRef: liveTurn.callRef || turn?.callRef || null,
-        evidence: sanitize(liveTurn),
+        ok: false,
+        status: 'unknown',
+        callRef: null,
+        message: 'turnId is required before an adapter call can be bound',
       };
     }
-    if (liveTurn?.processEvidence?.exited === true) {
+    const key = `${runId}\0${participantId}`;
+    const sessionTurn = this.liveSessions.get(key)?.activeTurn || null;
+    const rememberedTurn = this.liveTurns.get(key) || null;
+    const liveTurn = [sessionTurn, rememberedTurn].find((candidate) => (
+      candidate
+      && candidate.turnId === turnId
+      && (
+        !adapter?.adapterId
+        || candidate.adapterId === undefined
+        || candidate.adapterId === adapter.adapterId
+      )
+    )) || null;
+    const persistedCallRef = callRefOf(turn);
+    const observedLiveCallRef = callRefOf(liveTurn);
+    if (
+      persistedCallRef
+      && observedLiveCallRef
+      && persistedCallRef !== observedLiveCallRef
+    ) {
       return {
-        status: 'terminated',
-        callRef: liveTurn.callRef || turn?.callRef || null,
-        evidence: sanitize(liveTurn),
+        ok: false,
+        status: 'unknown',
+        callRef: persistedCallRef,
+        observedCallRef: observedLiveCallRef,
+        turnId,
+        message: 'trusted live turn does not match the persisted callRef',
       };
+    }
+    const callRef = persistedCallRef || observedLiveCallRef || liveTurn?.turnId || null;
+    if (!callRef) {
+      return {
+        ok: false,
+        status: 'unknown',
+        callRef: null,
+        turnId,
+        message: 'no persisted or trusted live callRef is available',
+      };
+    }
+    if (liveTurn && !callRefOf(liveTurn)) {
+      liveTurn.callRef = callRef;
     }
     return {
-      status: 'unknown',
-      callRef: liveTurn?.callRef || turn?.callRef || null,
-      evidence: liveTurn ? sanitize(liveTurn) : null,
+      ok: true,
+      status: persistedCallRef ? 'persisted' : 'observed',
+      callRef,
+      turnId,
+      liveTurn,
     };
   }
 
-  normalizeProbe(receipt) {
+  async probeTurn(adapter, turn, { runId, participantId } = {}) {
+    const observed = this.observeTurnCallRef(adapter, turn, {
+      runId,
+      participantId,
+    });
+    if (!observed.ok) return observed;
+    const binding = {
+      turnId: observed.turnId,
+      callRef: observed.callRef,
+    };
+    if (typeof adapter?.probeTurn === 'function') {
+      return this.normalizeProbe(
+        await adapter.probeTurn(observed.callRef),
+        binding,
+      );
+    }
+    const liveTurn = observed.liveTurn;
+    const termination = terminationEvidenceOf(liveTurn);
+    if (termination?.exited === true) {
+      return {
+        ok: true,
+        status: 'terminated',
+        callRef: observed.callRef,
+        evidence: {
+          turnId: observed.turnId,
+          terminalStatus: liveTurn?.status || 'terminated',
+          turn: sanitize(liveTurn),
+        },
+        termination: clone(termination),
+      };
+    }
+    return {
+      ok: false,
+      status: 'unknown',
+      callRef: observed.callRef,
+      evidence: {
+        turnId: observed.turnId,
+        terminalStatus: liveTurn?.status || 'unknown',
+        turn: sanitize(liveTurn),
+      },
+    };
+  }
+
+  normalizeProbe(receipt, binding = null) {
     const normalized = receiptLike(receipt)
       ? receipt
       : (receipt?.status ? { ...receipt, ok: true } : null);
     if (!normalized) return { status: 'unknown' };
+    const actualCallRef = callRefOf(normalized);
+    const actualTurnId = evidenceTurnIdOf(normalized);
+    if (
+      binding
+      && (
+        actualCallRef !== binding.callRef
+        || actualTurnId !== binding.turnId
+      )
+    ) {
+      return {
+        status: 'unknown',
+        code: 'probe_binding_mismatch',
+        message: 'adapter probe evidence does not match the persisted turn and callRef',
+        callRef: actualCallRef || binding.callRef || null,
+        evidence: sanitize(normalized),
+      };
+    }
     const termination = terminationEvidenceOf(normalized);
+    if (
+      normalized.ok === true
+      && normalized.status === 'isolated'
+      && hasEvidenceValue(normalized.isolationEvidence)
+    ) {
+      return clone(normalized);
+    }
     const actualEvidence = (
       termination?.exited === true
-      || hasEvidenceValue(normalized.evidence)
-      || hasEvidenceValue(normalized.isolationEvidence)
+      || terminalStatus(terminalStatusOf(normalized))
     );
     if (
       normalized.ok === true
-      && ['terminated', 'isolated'].includes(normalized.status)
+      && normalized.status === 'terminated'
       && actualEvidence
     ) {
       if (!termination && normalized.evidence !== undefined) {
@@ -1452,69 +1599,113 @@ export class CollabRuntime {
         message: 'adapter does not implement cancelTurn',
       };
     }
-    const liveTurn = this.liveSessions.get(`${runId}\0${participantId}`)?.activeTurn
-      || this.liveTurns.get(`${runId}\0${participantId}`)
-      || persistedTurn;
+    const observed = this.observeTurnCallRef(adapter, persistedTurn, {
+      runId,
+      participantId,
+    });
+    if (!observed.ok) {
+      return {
+        status: 'unknown',
+        message: observed.message,
+        evidence: sanitize(observed),
+        callRef: observed.callRef || null,
+      };
+    }
+    const liveTurn = observed.liveTurn || {
+      ...persistedTurn,
+      callRef: observed.callRef,
+    };
+    if (!callRefOf(liveTurn)) liveTurn.callRef = observed.callRef;
+    const binding = {
+      turnId: observed.turnId,
+      callRef: observed.callRef,
+    };
+    let cancellation;
     try {
       const receipt = await adapter.cancelTurn(liveTurn);
       const evidenceTurn = receipt?.turn || receipt?.details?.turn || null;
       if (evidenceTurn) {
         this.rememberLiveTurn(runId, participantId, evidenceTurn);
       }
-      return this.normalizeCancel(receipt);
+      cancellation = this.normalizeCancel(receipt, binding);
     } catch (error) {
-      return {
-        status: ['terminated', 'isolated'].includes(error?.status)
-          ? error.status
-          : 'unknown',
+      cancellation = {
+        status: 'unknown',
         message: error?.message || String(error),
         evidence: error?.evidence || null,
-        callRef: error?.callRef || liveTurn?.callRef || null,
+        callRef: error?.callRef || observed.callRef,
       };
     }
+    if (['terminated', 'isolated'].includes(cancellation?.status)) {
+      return cancellation;
+    }
+    const probed = await this.probeTurn(
+      adapter,
+      { ...persistedTurn, callRef: observed.callRef },
+      { runId, participantId },
+    );
+    if (['terminated', 'isolated'].includes(probed?.status)) {
+      return {
+        ...probed,
+        cancellation: sanitize(cancellation),
+      };
+    }
+    return {
+      ...cancellation,
+      probe: sanitize(probed),
+    };
   }
 
-  normalizeCancel(receipt) {
+  normalizeCancel(receipt, binding = null) {
     const normalized = receiptLike(receipt)
       ? receipt
       : (receipt?.status ? { ...receipt, ok: true } : null);
     if (!normalized) {
       return failure('effect_unknown', 'effect_unknown', 'adapter cancellation has no receipt');
     }
+    const actualCallRef = callRefOf(normalized);
+    if (binding && actualCallRef !== binding.callRef) {
+      return {
+        status: 'unknown',
+        code: 'cancel_binding_mismatch',
+        message: 'adapter cancellation does not match the persisted callRef',
+        callRef: actualCallRef || binding.callRef || null,
+        evidence: sanitize(normalized),
+      };
+    }
+    if (
+      normalized.ok === true
+      && normalized.status === 'isolated'
+      && hasEvidenceValue(normalized.isolationEvidence)
+    ) {
+      return {
+        ...clone(normalized),
+        callRef: actualCallRef || binding?.callRef || null,
+      };
+    }
+    const termination = terminationEvidenceOf(normalized);
     const terminated = (
       normalized.ok === true
+      && ['cancel_requested', 'already_terminated', 'cancelled', 'terminated']
+        .includes(normalized.status)
       && (
-        ['cancel_requested', 'already_terminated', 'cancelled', 'terminated', 'isolated']
-          .includes(normalized.status)
+        termination?.exited === true
+        || terminalStatus(terminalStatusOf(normalized))
       )
-      && normalized.termination?.exited === true
     );
     if (terminated) {
       return {
         status: 'terminated',
         evidence: sanitize(normalized),
-        callRef: normalized.turn?.callRef || normalized.callRef || null,
+        callRef: actualCallRef || binding?.callRef || null,
         termination: clone(normalized.termination || null),
       };
-    }
-    const termination = terminationEvidenceOf(normalized);
-    const actualEvidence = (
-      termination?.exited === true
-      || hasEvidenceValue(normalized.evidence)
-      || hasEvidenceValue(normalized.isolationEvidence)
-    );
-    if (
-      normalized.ok === true
-      && ['terminated', 'isolated'].includes(normalized.status)
-      && actualEvidence
-    ) {
-      return clone(normalized);
     }
     return {
       status: 'unknown',
       message: normalized.message || 'adapter cancellation did not prove termination',
       evidence: sanitize(normalized),
-      callRef: normalized.turn?.callRef || normalized.callRef || null,
+      callRef: actualCallRef || binding?.callRef || null,
     };
   }
 }
