@@ -209,6 +209,14 @@ const blockedResult = (blocked) => ({
   waitingOn: clone(blocked.waitingOn || []),
 });
 
+const isCloseInProgressPause = (result) => (
+  result?.kind === 'failure'
+  && result?.ok === false
+  && result?.status === 'paused'
+  && result?.code === 'close_in_progress'
+  && result?.sideEffect !== 'unknown'
+);
+
 const contextFor = (state, identity) => ({
   trustedChannel: true,
   identity,
@@ -4964,6 +4972,70 @@ export class CollabScheduler {
     }
   }
 
+  async #releaseCloseInProgressDispatch(runId, prepared, adapterResult) {
+    let blocked = null;
+    await this.store.transact(runId, {}, (state) => {
+      if (!this.#dispatchStillCurrentState(state, runId, prepared)) {
+        return { state, events: [] };
+      }
+      const run = state.run;
+      const scheduler = ensureSchedulerState(run);
+      const turnIndex = run.turns.findIndex((turn) => (
+        turn.turnId === prepared.turn.turnId
+        && turn.dispatchId === prepared.turn.dispatchId
+        && turn.status === 'active'
+      ));
+      if (turnIndex < 0) return { state, events: [] };
+      const turn = run.turns[turnIndex];
+      const node = nodeOf(run, turn.nodeId);
+      if (
+        !node
+        || node.status !== 'running'
+        || node.attempt !== turn.attempt
+      ) {
+        return { state, events: [] };
+      }
+
+      const intentIndex = scheduler.dispatchIntents.findIndex((intent) => (
+        intent.turnId === turn.turnId
+        && intent.dispatchId === turn.dispatchId
+      ));
+      releaseTurnSlot(run, turn);
+      run.turns.splice(turnIndex, 1);
+      if (intentIndex >= 0) scheduler.dispatchIntents.splice(intentIndex, 1);
+      scheduler.turnCounter = Math.max(0, scheduler.turnCounter - 1);
+
+      node.status = 'pending';
+      node.attempt = Math.max(0, turn.attempt - 1);
+      node.wait = null;
+      node.wakePending = messageForParticipant(
+        run,
+        node.participantId,
+      ).length > 0;
+      blocked = setBlocked(
+        run,
+        'close_in_progress',
+        adapterResult?.message
+          || 'the managed session cannot start a turn while close is in progress',
+        {
+          continueCondition: 'resume after the in-flight session close settles',
+          now: this.now(),
+        },
+      );
+      scheduler.blocked = clone(blocked);
+      return {
+        state,
+        events: [{
+          type: 'dispatch_paused',
+          turnId: turn.turnId,
+          nodeId: node.nodeId,
+          code: 'close_in_progress',
+        }],
+      };
+    });
+    return blocked;
+  }
+
   async #persistPermissionRequired(runId, prepared, outcome) {
     await this.store.transact(runId, {}, (state) =>
       this.#recordPermissionRequired(state, prepared, outcome)
@@ -5823,20 +5895,28 @@ export class CollabScheduler {
       resolveEffectSettled = resolve;
     });
     let effectResult = null;
+    let effectDidStart = false;
     const admitted = await this.store.withRunEffect(runId, async ({ state, assertOwned }) => {
       if (!this.#dispatchStillCurrentState(state, runId, prepared)) return false;
       await assertOwned();
       if (!this.#dispatchStillCurrentState(state, runId, prepared)) return false;
       effectResult = this.runtime.startTurn(adapter, session, input, {
         artifactInput,
-        onEffectStart: resolveEffectStarted,
+        onEffectStart: () => {
+          effectDidStart = true;
+          resolveEffectStarted();
+        },
       });
       effectResult.then(resolveEffectSettled, resolveEffectSettled);
       await Promise.race([effectStarted, effectSettled]);
       return true;
     });
     if (!admitted || !effectResult) return { admitted: false, result: null };
-    return { admitted: true, result: await effectResult };
+    return {
+      admitted: true,
+      result: await effectResult,
+      effectStarted: effectDidStart,
+    };
   }
 
   async #guardDispatch(runId, prepared) {
@@ -6348,6 +6428,10 @@ export class CollabScheduler {
 
     if (adapterResult?.kind === 'effect_unknown' || adapterResult?.status === 'effect_unknown') {
       await this.#markEffectUnknown(runId, prepared, null, adapterResult);
+      return null;
+    }
+    if (isCloseInProgressPause(adapterResult) && admission.effectStarted !== true) {
+      await this.#releaseCloseInProgressDispatch(runId, prepared, adapterResult);
       return null;
     }
     if (adapterResult?.kind === 'failure') {
