@@ -5590,6 +5590,45 @@ test('session_turn_lock_uses_only_runtime_session_identity', async () => {
   assert.equal(completed.ok, true, JSON.stringify(completed));
 });
 
+test('sessionless_turn_locks_are_scoped_by_run_and_participant', async () => {
+  const runtime = new CollabRuntime();
+  let calls = 0;
+  let releaseTurns;
+  const turnGate = new Promise((resolve) => {
+    releaseTurns = resolve;
+  });
+  const adapter = {
+    adapterId: 'sessionless-lock-fixture',
+    async startTurn(session, input) {
+      assert.equal(session, null);
+      calls += 1;
+      await turnGate;
+      return {
+        outcome: 'propose',
+        body: { turnId: input.turnId },
+      };
+    },
+  };
+  const first = runtime.startTurn(adapter, null, {
+    runId: 'run-sessionless-a',
+    participantId: 'participant-sessionless-a',
+    turnId: 'turn-sessionless-a',
+    turn: { attempt: 1 },
+  });
+  const second = runtime.startTurn(adapter, null, {
+    runId: 'run-sessionless-b',
+    participantId: 'participant-sessionless-b',
+    turnId: 'turn-sessionless-b',
+    turn: { attempt: 1 },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const callsBeforeRelease = calls;
+  releaseTurns();
+  const completed = await Promise.all([first, second]);
+  assert.equal(callsBeforeRelease, 2, 'sessionless turns must not share the null identity lock');
+  assert.equal(completed.every((receipt) => receipt.ok === true), true, JSON.stringify(completed));
+});
+
 test('recovery_ack_requires_both_request_ids', async () => {
   const approval = {
     approvalId: 'approval-exact-ack',
