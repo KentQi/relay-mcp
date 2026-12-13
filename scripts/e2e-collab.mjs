@@ -3588,6 +3588,20 @@ const handleApprovals = async (context, report, run, runKey) => {
   }
 };
 
+// Runtime records the official receipt under the turn, not the participant's body.
+const outputFromReceipt = (turn) => {
+  const receipt = turn.permissionDecision === 'allow'
+    ? turn.permissionEvidence?.turn
+    : turn.adapterEvidence?.turn;
+  if (
+    turn.status !== 'completed' || receipt?.status !== 'completed'
+    || !turn.turnId || receipt.turnId !== turn.turnId
+    || !turn.callRef || receipt.callRef !== turn.callRef
+    || !isObject(receipt.result) || Object.keys(receipt.result).length === 0
+  ) return null;
+  return { resultDigest: sha256(JSON.stringify(receipt.result)) };
+};
+
 const derivedRunSnapshot = (run) => ({
   runId: run?.runId || null,
   status: run?.status || null,
@@ -3644,7 +3658,7 @@ const derivedRunSnapshot = (run) => ({
     providerTurnId: turn.providerTurnId || null,
     callRef: turn.callRef || null,
     inputSnapshot: turn.inputSnapshot || null,
-    activeOutput: turn.activeOutput || null,
+    activeOutput: outputFromReceipt(turn),
     adapterEvidence: turn.adapterEvidence || null,
     terminationEvidence: turn.terminationEvidence || null,
     permissionDecision: turn.permissionDecision || null,
@@ -6604,6 +6618,31 @@ const selfTest = async () => {
     if (field === 'officialTurnRef') audit[field] = plan[field];
     else frontend[field] = backend[field];
     assert.equal(auditE1Schedule(wrongIdentity).code, 'e1_schedule_evidence_missing', field);
+  }
+
+  const ledgerRun = structuredClone(parallelSchedule.runs.E1.latestSnapshot);
+  for (const turn of ledgerRun.turns) {
+    delete turn.activeOutput;
+    turn.callRef = turn.officialTurnRef;
+    delete turn.officialTurnRef;
+    turn.adapterEvidence = {
+      turn: {
+        turnId: turn.turnId, callRef: turn.callRef, status: 'completed',
+        result: { text: 'fixture-only output' },
+      },
+    };
+  }
+  const projected = derivedRunSnapshot(ledgerRun);
+  assert.equal(auditE1Schedule(projected).status, 'verified');
+  assert.equal(projected.turns[0].activeOutput.resultDigest, sha256(JSON.stringify({
+    text: 'fixture-only output',
+  })));
+  for (const patch of [
+    { turnId: 'another-turn' }, { callRef: 'another-call' }, { status: 'failed' }, { result: null },
+  ]) {
+    const foreign = structuredClone(ledgerRun);
+    Object.assign(foreign.turns[0].adapterEvidence.turn, patch);
+    assert.equal(auditE1Schedule(derivedRunSnapshot(foreign)).code, 'e1_schedule_evidence_missing');
   }
 
   const serialSchedule = makeE1ScheduleReport({
