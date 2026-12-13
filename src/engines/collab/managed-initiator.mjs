@@ -84,6 +84,33 @@ export const managedInitiatorInput = (run) => {
   };
 };
 
+export const managedInitiatorFailureIdentity = (run, turn) => {
+  const initiator = run?.managedInitiator;
+  if (
+    !initiator?.participant
+    || !initiator?.node
+    || !turn
+    || turn.purpose !== 'initiator'
+    || turn.nodeId !== initiator.node.nodeId
+    || turn.participantId !== initiator.participant.participantId
+    || initiator.node.participantId !== initiator.participant.participantId
+  ) {
+    return null;
+  }
+  return {
+    kind: 'managed-initiator',
+    id: initiator.participant.participantId,
+    participantId: initiator.participant.participantId,
+    adapterId: initiator.participant.adapterId,
+    nodeId: initiator.node.nodeId,
+    turnId: turn.turnId,
+    attempt: turn.attempt,
+    authenticated: true,
+    trustedChannel: true,
+    source: 'scheduler',
+  };
+};
+
 export const normalizeInitiatorReply = (body, run, turn) => {
   const invalid = (message) => ({ ok: false, message });
   if (
