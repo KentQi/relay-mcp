@@ -388,8 +388,10 @@ const runCapture = async (
 const boundedProbeOutput = (value) =>
   String(value || '').replace(/\s+/g, ' ').trim().slice(0, 2_048);
 
-const windowsProbeFailure = (result) => {
-  const details = Object.freeze({
+let lastWindowsProcessStartTokenFailure = null;
+
+const recordWindowsProcessStartTokenFailure = (result) => {
+  lastWindowsProcessStartTokenFailure = Object.freeze({
     state: result.state,
     timedOut: result.timedOut === true,
     killAccepted: result.killAccepted ?? null,
@@ -398,19 +400,14 @@ const windowsProbeFailure = (result) => {
     signal: result.signal ?? null,
     stdout: boundedProbeOutput(result.output),
     stderr: boundedProbeOutput(result.stderr),
+    error: result.error?.message || null,
   });
-  const error = new Error(
-    'Windows process start identity probe failed '
-      + `(state=${details.state}, exitCode=${details.exitCode}, `
-      + `timedOut=${details.timedOut}, stdout=${JSON.stringify(details.stdout)}, `
-      + `stderr=${JSON.stringify(details.stderr)})`,
-  );
-  error.code = 'run_lock_identity_unavailable';
-  error.details = details;
-  return error;
+  return lastWindowsProcessStartTokenFailure;
 };
 
-const WINDOWS_PROCESS_START_TIMEOUT_MS = 15_000;
+export const lastProcessStartTokenFailure = () => lastWindowsProcessStartTokenFailure;
+
+const WINDOWS_PROCESS_START_TIMEOUT_MS = 20_000;
 const WINDOWS_PROCESS_START_KILL_GRACE_MS = 2_000;
 
 const readWindowsProcessStartToken = async (pid) => {
@@ -427,6 +424,10 @@ const readWindowsProcessStartToken = async (pid) => {
     '-NoLogo',
     '-NoProfile',
     '-NonInteractive',
+    '-InputFormat',
+    'None',
+    '-OutputFormat',
+    'Text',
     '-Command',
     `try { $p = [System.Diagnostics.Process]::GetProcessById(${pid}); `
       + '[Console]::WriteLine($p.StartTime.ToUniversalTime().Ticks) } '
@@ -436,10 +437,17 @@ const readWindowsProcessStartToken = async (pid) => {
     killGraceMs: WINDOWS_PROCESS_START_KILL_GRACE_MS,
   });
   if (result.exitCode === 3) return null;
-  if (result.state !== 'ok') throw windowsProbeFailure(result);
+  if (result.state !== 'ok') {
+    recordWindowsProcessStartTokenFailure(result);
+    return undefined;
+  }
   const ticks = result.output.trim();
   if (!/^[1-9]\d{16,18}$/.test(ticks)) {
-    throw windowsProbeFailure({ ...result, state: 'invalid_output' });
+    recordWindowsProcessStartTokenFailure({
+      ...result,
+      state: 'invalid_output',
+    });
+    return undefined;
   }
   return `${PROCESS_START_TOKEN_PREFIX}win32:${ticks}`;
 };

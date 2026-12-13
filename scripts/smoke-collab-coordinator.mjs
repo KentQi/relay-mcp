@@ -124,6 +124,23 @@ const makeRoot = async (prefix = 'relay-collab-p2-') => {
   return root;
 };
 
+const makeFakeWindowsPowerShell = async (body) => {
+  const systemRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-fake-windows-root-'));
+  const directory = path.join(
+    systemRoot,
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+  );
+  await mkdir(directory, { recursive: true });
+  await writeFile(
+    path.join(directory, 'powershell.exe'),
+    `#!/bin/sh\n${body}\n`,
+    { mode: 0o700 },
+  );
+  return systemRoot;
+};
+
 const makeClaimFixture = async (root, {
   task = 'T900',
   model = 'fixture-model',
@@ -931,6 +948,156 @@ test('process_exit_observed_before_tree_registration_remains_exited', async () =
     }
     await rm(ledgerDir, { recursive: true, force: true });
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('windows_process_start_probe_unavailability_preserves_tristate_and_diagnostic', async () => {
+  const scenarios = [
+    {
+      body: [
+        'case " $* " in',
+        '  *" -InputFormat None -OutputFormat Text "*) ;;',
+        '  *) echo "missing PowerShell format flags" >&2; exit 9 ;;',
+        'esac',
+        "printf 'synthetic powershell failure\\n' >&2",
+        'exit 2',
+      ].join('\n'),
+      expected: {
+        state: 'missing',
+        exitCode: 2,
+        stderr: 'synthetic powershell failure',
+      },
+    },
+    {
+      body: "printf 'not-a-start-token\\n'",
+      expected: {
+        state: 'invalid_output',
+        exitCode: 0,
+        stdout: 'not-a-start-token',
+      },
+    },
+  ];
+  for (const scenario of scenarios) {
+    const systemRoot = await makeFakeWindowsPowerShell(scenario.body);
+    try {
+      const child = await runChild(process.execPath, [
+        '--input-type=module',
+        '-e',
+        `
+          Object.defineProperty(process, 'platform', { value: 'win32' });
+          const {
+            lastProcessStartTokenFailure,
+            readProcessStartToken,
+          } = await import(process.env.RELAY_PLATFORM_URL);
+          let thrown = null;
+          let value = 'not-called';
+          try {
+            value = await readProcessStartToken(process.pid);
+          } catch (error) {
+            thrown = {
+              name: error?.name || null,
+              code: error?.code || null,
+              message: error?.message || String(error),
+            };
+          }
+          const diagnostic = typeof lastProcessStartTokenFailure === 'function'
+            ? lastProcessStartTokenFailure()
+            : null;
+          process.stdout.write(JSON.stringify({
+            thrown,
+            value: value === undefined ? 'undefined' : value,
+            diagnostic,
+            diagnosticFrozen: Boolean(diagnostic && Object.isFrozen(diagnostic)),
+          }));
+        `,
+      ], {
+        env: {
+          RELAY_PLATFORM_URL: pathToFileURL(path.join(
+            ROOT,
+            'src',
+            'engines',
+            'collab',
+            'platform.mjs',
+          )).href,
+          SystemRoot: systemRoot,
+        },
+      });
+      assert.equal(child.code, 0, child.stderr);
+      const result = JSON.parse(child.stdout);
+      assert.equal(result.thrown, null);
+      assert.equal(result.value, 'undefined');
+      assert.equal(result.diagnosticFrozen, true);
+      assert.equal(result.diagnostic.state, scenario.expected.state);
+      assert.equal(result.diagnostic.exitCode, scenario.expected.exitCode);
+      if (scenario.expected.stderr) {
+        assert.equal(result.diagnostic.stderr, scenario.expected.stderr);
+      }
+      if (scenario.expected.stdout) {
+        assert.equal(result.diagnostic.stdout, scenario.expected.stdout);
+      }
+    } finally {
+      await rm(systemRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test('windows_process_tree_identity_probe_failure_is_unconfirmable', async () => {
+  const systemRoot = await makeFakeWindowsPowerShell(
+    "printf 'tree identity probe unavailable\\n' >&2\nexit 2",
+  );
+  try {
+    const child = await runChild(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `
+        Object.defineProperty(process, 'platform', { value: 'win32' });
+        const { inspectProcessTree } = await import(process.env.RELAY_PLATFORM_URL);
+        let thrown = null;
+        let observed = null;
+        try {
+          observed = await inspectProcessTree({
+            version: 1,
+            protocol: 'relay-process-tree-v1',
+            platform: 'win32',
+            rootIdentity: process.env.RELAY_ROOT_IDENTITY,
+            controllerGeneration: 'fixture-controller',
+            launchGeneration: 'fixture-launch',
+            leaderPid: process.pid,
+            leaderStartToken: 'relay-process-start-v1:win32:133900000000000000',
+            processGroupId: process.pid,
+            transport: 'stdio',
+          });
+        } catch (error) {
+          thrown = {
+            name: error?.name || null,
+            code: error?.code || null,
+            message: error?.message || String(error),
+          };
+        }
+        process.stdout.write(JSON.stringify({ thrown, observed }));
+      `,
+    ], {
+      env: {
+        RELAY_PLATFORM_URL: pathToFileURL(path.join(
+          ROOT,
+          'src',
+          'engines',
+          'collab',
+          'platform.mjs',
+        )).href,
+        RELAY_ROOT_IDENTITY: ROOT,
+        SystemRoot: systemRoot,
+      },
+    });
+    assert.equal(child.code, 0, child.stderr);
+    const result = JSON.parse(child.stdout);
+    assert.equal(result.thrown, null);
+    assert.deepEqual(result.observed, {
+      state: 'unconfirmable',
+      reason: 'identity_probe_unavailable',
+    });
+  } finally {
+    await rm(systemRoot, { recursive: true, force: true });
   }
 });
 
@@ -2161,7 +2328,77 @@ test('local_process_start_identity_is_cached_across_locks', async () => {
   }
 });
 
-test('process_start_identity_retries_after_timed_out_probe_and_reuses_success', async () => {
+test('store_process_start_probe_failure_is_collab_store_error', async () => {
+  const root = await makeRoot();
+  const systemRoot = await makeFakeWindowsPowerShell(
+    "printf 'store identity probe unavailable\\n' >&2\nexit 2",
+  );
+  try {
+    const child = await runChild(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `
+        Object.defineProperty(process, 'platform', { value: 'win32' });
+        const { CollabStore } = await import(process.env.RELAY_STORE_URL);
+        const store = new CollabStore({ controlRoot: process.env.RELAY_STORE_ROOT });
+        let thrown = null;
+        try {
+          await store.transact('run-windows-store-identity-contract', {}, (state) => ({
+            state,
+          }));
+        } catch (error) {
+          thrown = {
+            name: error?.name || null,
+            code: error?.code || null,
+            message: error?.message || String(error),
+          };
+        }
+        process.stdout.write(JSON.stringify({ thrown }));
+      `,
+    ], {
+      env: {
+        RELAY_STORE_ROOT: root,
+        RELAY_STORE_URL: pathToFileURL(STORE_MODULE).href,
+        SystemRoot: systemRoot,
+      },
+    });
+    assert.equal(child.code, 0, child.stderr);
+    const result = JSON.parse(child.stdout);
+    assert.equal(result.thrown?.name, 'CollabStoreError');
+    assert.equal(result.thrown?.code, 'run_lock_identity_unavailable');
+    assert.match(result.thrown?.message || '', /cannot establish the process start identity/);
+  } finally {
+    await rm(systemRoot, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('process_start_identity_retries_after_unavailable_probe_and_reuses_success', async () => {
+  const { processStartTokenFor } = await load(path.join(
+    ROOT,
+    'src',
+    'engines',
+    'collab',
+    'platform.mjs',
+  ));
+  const reads = [];
+  const successfulToken = 'relay-process-start-v1:win32:133900000000000000';
+  const readToken = async (pid) => {
+    reads.push(pid);
+    return reads.length === 1 ? undefined : successfulToken;
+  };
+
+  const first = await processStartTokenFor(process.pid, { readToken });
+  const second = await processStartTokenFor(process.pid, { readToken });
+  const third = await processStartTokenFor(process.pid, { readToken });
+
+  assert.equal(first, undefined);
+  assert.equal(second, successfulToken);
+  assert.equal(third, successfulToken);
+  assert.deepEqual(reads, [process.pid, process.pid]);
+});
+
+test('process_start_identity_retries_after_rejected_probe_and_reuses_success', async () => {
   const { processStartTokenFor } = await load(path.join(
     ROOT,
     'src',
