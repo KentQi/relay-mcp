@@ -334,7 +334,13 @@
         "candidate_root_symlink_component_is_rejected",
         "candidate_leaf_sentinel_is_rejected_before_mutation",
         "candidate_git_uses_fresh_empty_hooks_and_preserves_legacy",
-        "result_workspace_release_uses_directory_cleanup"
+        "result_workspace_release_uses_directory_cleanup",
+        "unverified_candidate_test_launcher_starts_zero_children",
+        "unverified_candidate_formatter_launcher_starts_zero_children",
+        "unavailable_candidate_command_blocks_publication",
+        "candidate_acceptance_rejects_credential_shaped_snapshot_before_launch",
+        "candidate_acceptance_cleanup_failure_blocks_publication",
+        "candidate_acceptance_uses_private_fenced_copy_and_scrubbed_environment"
       ]
     },
     {
@@ -377,7 +383,8 @@
         "gate_strict_policy_consumes_strict_blocking_capabilities",
         "gate_offline_evidence_status_matches_diagnostic_and_strict_outcomes",
         "gate_runner_negative_evidence_rejects_nonterminal_case_status",
-        "gate_production_runner_negative_evidence_is_mandatory"
+        "gate_production_runner_negative_evidence_is_mandatory",
+        "timed_out_suite_reaps_descendants"
       ]
     },
     {
@@ -570,6 +577,7 @@
       "executable": "/usr/bin/sandbox-exec",
       "strictBlocking": true,
       "positiveCases": [
+        "test_side_effect_is_excluded_from_candidate_and_code_commit",
         "accepted_results_and_verified_artifacts_flow_through_confirm_and_finalize",
         "captured integration accepts a read-only review dependency without an artifact",
         "captured integration requires the exact upstream change before freezing",
