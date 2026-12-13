@@ -318,13 +318,16 @@ try {
     rmSync(spyPath, { force: true });
   }
   // H-A-2: ../ 目录逃逸
-  writeFileSync(path.join(tmpdir(), 'outside.test.js'), 'test("x",()=>{});\n');
-  const tkEscape = tkSaved.replace('## 待办', '## 待办\n- [ ] T011 逃逸验收\n  验收: test:../outside.test.js');
+  // Use this invocation's sibling fixture, never a shared file in the system temp root.
+  const outside = path.join(tmpB, 'outside.test.js');
+  writeFileSync(outside, 'test("x",()=>{});\n', { flag: 'wx' });
+  const tkEscape = tkSaved.replace('## 待办', `## 待办\n- [ ] T011 逃逸验收\n  验收: test:../${path.basename(tmpB)}/outside.test.js`);
   writeFileSync(tkP, tkEscape);
   const pwn2 = await tool('relay_session_end', { root: tmpA, model: 'smoke-model', summary: '逃逸尝试', done_task: 'T011' });
   ok(pwn2.isError && pwn2.text.includes('位于项目目录内'), 'H-A: ../ 目录逃逸被拒', pwn2.text.slice(0, 200));
   writeFileSync(tkP, tkSaved);
-  rmSync(path.join(tmpA, 'scripts', '--require=pwn.js')); rmSync(path.join(tmpdir(), 'outside.test.js'));
+  rmSync(path.join(tmpA, 'scripts', '--require=pwn.js'));
+  rmSync(outside);
   // H-B: onboard 遇工作区密钥 → 拒绝自动提交
   const secP = path.join(tmpB, 'id_rsa');
   writeFileSync(secP, '-----BEGIN PRIVATE KEY-----\n');
