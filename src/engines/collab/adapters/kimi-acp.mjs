@@ -2214,20 +2214,6 @@ export const createKimiAcpAdapter = (options = {}) => {
       const approval = pending.session.permissionApprovals?.find(
         (item) => item.approvalId === decision.approvalId,
       );
-      recordEvent(pending.session, pending.turn, 'authorization_ack', {
-        officialRequestId: pending.request.officialRequestId,
-        approvalId: decision.approvalId,
-        runId: approval?.runId ?? pending.session.runId ?? decision.runId,
-        nodeId: approval?.nodeId ?? pending.turn.nodeId,
-        turnId: pending.turn.turnId,
-        sessionId: pending.session.officialSessionId,
-        participantId: approval?.participantId ?? pending.session.participantId,
-        decision: decision.decision,
-        actionDigest: pending.request.actionDigest,
-        providerActionDigest: pending.request.providerActionDigest,
-        grantVersion: decision.grantVersion,
-        expiresAt: decision.expiresAt,
-      });
       pending.resolve({
         outcome: 'selected',
         optionId: option.optionId,
@@ -2249,6 +2235,23 @@ export const createKimiAcpAdapter = (options = {}) => {
         runtime,
         pending.turn.permissionRequests.length,
       );
+      if (progress.type === 'final' && !progress.receipt.ok) {
+        return progress.receipt;
+      }
+      recordEvent(pending.session, pending.turn, 'authorization_ack', {
+        officialRequestId: pending.request.officialRequestId,
+        approvalId: decision.approvalId,
+        runId: approval?.runId ?? pending.session.runId ?? decision.runId,
+        nodeId: approval?.nodeId ?? pending.turn.nodeId,
+        turnId: pending.turn.turnId,
+        sessionId: pending.session.officialSessionId,
+        participantId: approval?.participantId ?? pending.session.participantId,
+        decision: decision.decision,
+        actionDigest: pending.request.actionDigest,
+        providerActionDigest: pending.request.providerActionDigest,
+        grantVersion: decision.grantVersion,
+        expiresAt: decision.expiresAt,
+      });
       if (progress.type === 'permission') {
         pending.turn.status = 'permission_required';
         return success('permission_required', {
@@ -2256,9 +2259,6 @@ export const createKimiAcpAdapter = (options = {}) => {
           turn: pending.turn,
           permissionRequests: clone(pending.turn.permissionRequests),
         });
-      }
-      if (!progress.receipt.ok) {
-        return progress.receipt;
       }
       pending.turn.continuationRequestId = pending.request.officialRequestId;
       pending.turn.continuationTermination = {
