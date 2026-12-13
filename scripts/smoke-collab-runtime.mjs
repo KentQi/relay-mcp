@@ -6982,6 +6982,7 @@ test('recovery_bounds_ack_evidence_and_ignores_unrelated_malicious_ack', async (
     ),
     true,
   );
+  assert.equal(recovered.evidence.acknowledgement.seq, exactAck.seq);
   assert.equal(recovered.evidence.events.length <= 4, true);
 });
 
@@ -7421,6 +7422,84 @@ test('recovery_uses_earliest_post_ack_termination_boundary', async () => {
       Object.hasOwn(recovered, field),
       false,
       `earlier termination must not expose ${field}: ${JSON.stringify(recovered)}`,
+    );
+  }
+});
+
+test('recovery_mixed_unsequenced_post_ack_termination_never_resumes_a_late_result', async () => {
+  const adapter = createCodexAppServerAdapter();
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-codex-mixed-unsequenced-terminal',
+    siblingId: 'official-codex-mixed-unsequenced-terminal-sibling',
+    consumedId: 'official-codex-mixed-unsequenced-terminal-consumed',
+    includeSibling: false,
+    includeTermination: false,
+  });
+  fixture.approval.decision = 'allow';
+  const originalAck = fixture.turn.events.find(
+    (event) => event.type === 'authorization_ack',
+  );
+  originalAck.data.decision = 'allow';
+  const persistedTurn = structuredClone(fixture.turn);
+  persistedTurn.continuationTermination = { completed: true };
+  const providerTurn = structuredClone(fixture.turn);
+  providerTurn.events.push(
+    ...structuredClone([100, 101].map((seq) => ({
+      ...originalAck,
+      seq,
+    }))),
+    {
+      turnId: fixture.turn.turnId,
+      type: 'termination',
+      data: {
+        completed: true,
+        reason: 'legacy unsequenced provider termination',
+      },
+    },
+    {
+      seq: 12,
+      turnId: fixture.turn.turnId,
+      type: 'result',
+      data: {
+        text: JSON.stringify({
+          outcome: 'propose',
+          body: { mustRemainHiddenAfterLegacyTermination: true },
+        }),
+      },
+    },
+  );
+  providerTurn.continuationTermination = { completed: true };
+  fixture.runtime.pendingPermissions.get(
+    `${fixture.run.runId}\0${fixture.consumedRequest.officialRequestId}`,
+  ).officialTurn = persistedTurn;
+  fixture.session.activeTurn = persistedTurn;
+  fixture.session.turns = [persistedTurn];
+  const readEvents = adapter.readEvents.bind(adapter);
+  const providerAdapter = Object.create(adapter);
+  Object.defineProperty(providerAdapter, 'readEvents', {
+    value: (turn, cursor, recovery) => readEvents(
+      providerTurn,
+      cursor,
+      recovery,
+    ),
+  });
+
+  const recovered = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter: providerAdapter,
+    session: fixture.session,
+    cursor: fixture.approval.providerEventSeq,
+  });
+  assert.equal(recovered.ok, false, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'effect_unknown', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'effect_unknown', JSON.stringify(recovered));
+  for (const field of ['result', 'capture', 'outcome', 'body', 'waitingOn']) {
+    assert.equal(
+      Object.hasOwn(recovered, field),
+      false,
+      `mixed legacy termination must not expose ${field}: ${JSON.stringify(recovered)}`,
     );
   }
 });

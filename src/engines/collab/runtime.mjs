@@ -363,9 +363,14 @@ const normalizePermissionResult = (value, { turnId, adapterId }) => {
 const earliestTerminationAfterAcknowledgement = (
   events,
   acknowledgement,
+  {
+    acknowledgementMatches,
+    postCursorStartIndex = -1,
+    allowUnanchoredPostCursor = false,
+  } = {},
 ) => {
   const acknowledgementSeq = acknowledgement?.seq;
-  const acknowledgementIndex = events.findLastIndex((event) => (
+  const acknowledgementIndex = events.findIndex((event) => (
     event === acknowledgement
     || (
       Number.isSafeInteger(acknowledgementSeq)
@@ -374,27 +379,134 @@ const earliestTerminationAfterAcknowledgement = (
         event?.type === 'authorization_ack'
         || event?.type === 'authorization.ack'
       )
+      && (
+        typeof acknowledgementMatches !== 'function'
+        || acknowledgementMatches(event)
+      )
     )
   ));
-  return events.reduce((earliest, event, index) => {
-    if (event?.type !== 'termination') return earliest;
-    const followsAcknowledgement = (
+  const localAcknowledgementIndex = (
+    typeof acknowledgementMatches === 'function'
+      ? events.findIndex(acknowledgementMatches)
+      : -1
+  );
+  let earliest = null;
+  let orderingUnproven = false;
+  events.forEach((event, index) => {
+    if (event?.type !== 'termination') return;
+    let followsAcknowledgement = false;
+    if (
       Number.isSafeInteger(acknowledgementSeq)
       && Number.isSafeInteger(event.seq)
-        ? event.seq > acknowledgementSeq
-        : acknowledgementIndex >= 0 && index > acknowledgementIndex
-    );
-    if (!followsAcknowledgement) return earliest;
-    if (!earliest) return { event, index };
+    ) {
+      followsAcknowledgement = event.seq > acknowledgementSeq;
+    } else if (acknowledgementIndex >= 0) {
+      followsAcknowledgement = index > acknowledgementIndex;
+    } else if (localAcknowledgementIndex >= 0) {
+      if (index > localAcknowledgementIndex) {
+        followsAcknowledgement = true;
+      } else {
+        orderingUnproven = true;
+      }
+    } else if (index > postCursorStartIndex) {
+      if (allowUnanchoredPostCursor) {
+        followsAcknowledgement = true;
+      } else {
+        orderingUnproven = true;
+      }
+    }
+    if (!followsAcknowledgement) return;
+    if (!earliest) {
+      earliest = { event, index };
+      return;
+    }
     if (
       Number.isSafeInteger(event.seq)
       && Number.isSafeInteger(earliest.event.seq)
       && event.seq < earliest.event.seq
     ) {
-      return { event, index };
+      earliest = { event, index };
     }
-    return earliest;
-  }, null);
+  });
+  return {
+    boundary: earliest,
+    orderingUnproven,
+  };
+};
+
+const earliestTerminationBoundary = (window, persisted) => {
+  if (!window) return { boundary: persisted, orderingUnproven: false };
+  if (!persisted) return { boundary: window, orderingUnproven: false };
+  if (
+    window.event === persisted.event
+    || (
+      Number.isSafeInteger(window.event.seq)
+      && Number.isSafeInteger(persisted.event.seq)
+    )
+  ) {
+    return {
+      boundary: (
+        Number.isSafeInteger(window.event.seq)
+        && Number.isSafeInteger(persisted.event.seq)
+        && persisted.event.seq < window.event.seq
+      ) ? persisted : window,
+      orderingUnproven: false,
+    };
+  }
+  return {
+    boundary: null,
+    orderingUnproven: true,
+  };
+};
+
+const permissionResultOrdering = ({
+  resultEntry,
+  resultIndex,
+  terminationBoundary,
+  source,
+  windowTermination,
+  persistedTermination,
+  persistedEvents,
+}) => {
+  if (!resultEntry || !terminationBoundary) return { unproven: false, late: false };
+  if (
+    Number.isSafeInteger(resultEntry.seq)
+    && Number.isSafeInteger(terminationBoundary.event.seq)
+  ) {
+    return {
+      unproven: false,
+      late: resultEntry.seq > terminationBoundary.event.seq,
+    };
+  }
+  if (
+    source === 'window'
+    && terminationBoundary === windowTermination
+  ) {
+    return {
+      unproven: false,
+      late: resultIndex > terminationBoundary.index,
+    };
+  }
+  if (
+    source === 'persisted'
+    && terminationBoundary === persistedTermination
+  ) {
+    const persistedResultIndex = persistedEvents.findIndex((event) => (
+      event === resultEntry
+      || (
+        event?.type === 'result'
+        && Number.isSafeInteger(event.seq)
+        && event.seq === resultEntry.seq
+      )
+    ));
+    if (persistedResultIndex >= 0) {
+      return {
+        unproven: false,
+        late: persistedResultIndex > terminationBoundary.index,
+      };
+    }
+  }
+  return { unproven: true, late: false };
 };
 
 const permissionContinuationEvidence = (receipt, {
@@ -2912,6 +3024,10 @@ export class CollabRuntime {
       event?.type === 'authorization_ack'
       || event?.type === 'authorization.ack'
     ));
+    const persistedAcknowledgements = persistedEvents.filter((event) => (
+      event?.type === 'authorization_ack'
+      || event?.type === 'authorization.ack'
+    ));
     const durableAckEvidence = Array.isArray(durableAcknowledgements)
       ? durableAcknowledgements.filter((event) => (
           event?.type === 'authorization_ack'
@@ -2920,6 +3036,7 @@ export class CollabRuntime {
       : [];
     const acknowledgements = [
       ...providerAcknowledgements,
+      ...persistedAcknowledgements,
       ...durableAckEvidence,
     ];
     const completeAcknowledgements = acknowledgements.filter(
@@ -2942,8 +3059,17 @@ export class CollabRuntime {
         'official acknowledgement reused the request with different approval evidence',
       );
     }
-    const exactAcknowledgement = completeAcknowledgements.find(
-      acknowledgementMatches,
+    const exactAcknowledgement = completeAcknowledgements.reduce(
+      (earliest, event) => (
+        acknowledgementMatches(event)
+        && (
+          !earliest
+          || event.seq < earliest.seq
+        )
+          ? event
+          : earliest
+      ),
+      null,
     );
     if (!exactAcknowledgement) {
       return failure(
@@ -2956,45 +3082,71 @@ export class CollabRuntime {
           : 'official events do not prove that the decision was delivered',
       );
     }
-    const acknowledgementOrderingSequence = Math.min(
-      ...completeAcknowledgements
-        .filter(acknowledgementMatches)
-        .map((event) => event.seq),
-      ...persistedEvents
-        .filter((event) => (
-          (
-            event?.type === 'authorization_ack'
-            || event?.type === 'authorization.ack'
-          )
-          && completeRecoveryAcknowledgement(event)
-          && acknowledgementMatches(event)
-        ))
-        .map((event) => event.seq),
-    );
+    const acknowledgementOrderingSequence = exactAcknowledgement.seq;
     const resultIndex = events.findLastIndex((event) => event?.type === 'result');
     const resultEntry = resultIndex >= 0 ? events[resultIndex] : null;
-    const acknowledgementBoundary = {
-      seq: acknowledgementOrderingSequence,
-    };
-    const windowTermination = earliestTerminationAfterAcknowledgement(
+    const recoveryCursorValue = (
+      Number.isSafeInteger(cursor)
+      && cursor >= 0
+    ) ? cursor : 0;
+    const allowUnanchoredPostCursor = (
+      acknowledgementOrderingSequence <= recoveryCursorValue
+    );
+    const windowTerminationOrdering = earliestTerminationAfterAcknowledgement(
       events,
-      acknowledgementBoundary,
+      exactAcknowledgement,
+      {
+        acknowledgementMatches,
+        postCursorStartIndex: -1,
+        allowUnanchoredPostCursor,
+      },
     );
-    const persistedTermination = earliestTerminationAfterAcknowledgement(
+    const persistedCursorIndex = persistedEvents.reduce(
+      (found, event, index) => (
+        Number.isSafeInteger(event?.seq)
+        && event.seq <= recoveryCursorValue
+          ? index
+          : found
+      ),
+      -1,
+    );
+    const persistedTerminationOrdering = earliestTerminationAfterAcknowledgement(
       persistedEvents,
-      acknowledgementBoundary,
+      exactAcknowledgement,
+      {
+        acknowledgementMatches,
+        postCursorStartIndex: persistedCursorIndex,
+        allowUnanchoredPostCursor,
+      },
     );
-    const terminationBoundary = (
-      persistedTermination
-      && (
-        !windowTermination
-        || (
-          Number.isSafeInteger(persistedTermination.event.seq)
-          && Number.isSafeInteger(windowTermination.event.seq)
-          && persistedTermination.event.seq <= windowTermination.event.seq
-        )
-      )
-    ) ? persistedTermination : windowTermination;
+    if (
+      windowTerminationOrdering.orderingUnproven
+      || persistedTerminationOrdering.orderingUnproven
+    ) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'official termination ordering cannot be proven across mixed event sources',
+      );
+    }
+    const windowTermination = windowTerminationOrdering.boundary;
+    const persistedTermination = persistedTerminationOrdering.boundary;
+    const combinedTermination = earliestTerminationBoundary(
+      windowTermination,
+      persistedTermination,
+    );
+    if (combinedTermination.orderingUnproven) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'official termination ordering is ambiguous across mixed event sources',
+      );
+    }
+    const terminationBoundary = combinedTermination.boundary;
+    const terminationBoundarySource = (
+      terminationBoundary
+      && terminationBoundary === windowTermination
+    ) ? 'window' : 'persisted';
     const terminationEntry = terminationBoundary?.event || null;
     const termination = terminationEntry?.data
       ?? terminationEvidenceOf({ turn: officialTurn });
@@ -3150,27 +3302,23 @@ export class CollabRuntime {
         'official decision was acknowledged without a current-turn result',
       );
     }
-    if (
-      resultEntry
-      && terminationEntry
-      && (
-        (
-          Number.isSafeInteger(resultEntry.seq)
-          && Number.isSafeInteger(terminationEntry.seq)
-          && resultEntry.seq > terminationEntry.seq
-        )
-        || (
-          windowTermination
-          && terminationBoundary === windowTermination
-          && resultIndex > windowTermination.index
-        )
-        || (
-          persistedTermination
-          && terminationBoundary === persistedTermination
-          && persistedEvents.indexOf(resultEntry) > persistedTermination.index
-        )
-      )
-    ) {
+    const resultOrdering = permissionResultOrdering({
+      resultEntry,
+      resultIndex,
+      terminationBoundary,
+      source: terminationBoundarySource,
+      windowTermination,
+      persistedTermination,
+      persistedEvents,
+    });
+    if (resultOrdering.unproven) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'permission result and termination ordering cannot be proven across mixed event sources',
+      );
+    }
+    if (resultOrdering.late) {
       return failure(
         'effect_unknown',
         'effect_unknown',
