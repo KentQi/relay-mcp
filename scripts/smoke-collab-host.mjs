@@ -1411,13 +1411,27 @@ test('host config rejects synthetic factories secret fields and cross-factory pr
   }
 });
 
-test('host rejects trusted profile capability drift and missing evidence before start', async () => {
+test('host rejects trusted profile authentication, capability drift, and missing evidence before start', async () => {
   const root = await makeRoot('relay-collab-host-official-capability-');
   const fixture = await makeOfficialAdaptersHostFixture(root);
   const codex = fixture.config.bindings.find((binding) => binding.id === 'codex-participant');
   const originalProfile = structuredClone(codex.adapter.profile);
   try {
     const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    codex.adapter.profile.authentication.status = 'expired';
+    await writeFixtureConfig(fixture);
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: fixture.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'adapter_capability_unavailable'
+        && /authenticated/.test(error.message),
+    );
+
+    codex.adapter.profile.authentication = structuredClone(
+      originalProfile.authentication,
+    );
     codex.adapter.profile.version = '0.176.0-alpha.9';
     await writeFixtureConfig(fixture);
     await assert.rejects(
@@ -1434,14 +1448,13 @@ test('host rejects trusted profile capability drift and missing evidence before 
       (operation) => operation !== 'cancelTurn',
     );
     await writeFixtureConfig(fixture);
-    await assert.rejects(
+    await assert.doesNotReject(
       loadConfiguredCoordinatorOptions({
         configPath: fixture.configPath,
         controlRoot: root,
       }),
-      (error) => error?.code === 'adapter_capability_unavailable'
-        && /operations|exactly match/i.test(error.message),
     );
+    codex.adapter.profile.operations = [...originalProfile.operations];
 
     delete codex.adapter.profile.evidenceRef;
     await writeFixtureConfig(fixture);
@@ -1476,6 +1489,73 @@ test('host rejects trusted profile capability drift and missing evidence before 
       }),
       (error) => error?.code === 'invalid_host_config'
         && /transport/.test(error.message),
+    );
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('host accepts a reordered required operation subset and publishes no extras', async () => {
+  const root = await makeRoot('relay-collab-host-required-operations-');
+  const fixture = await makeHostFixture({ root });
+  const participant = fixture.config.bindings.find(
+    (binding) => binding.id === 'worker-a',
+  );
+  const requiredOperations = [
+    'cancelTurn',
+    'closeSession',
+    'readEvents',
+    'startTurn',
+    'probe',
+    'openSession',
+  ];
+  participant.adapter.profile.operations = [...requiredOperations];
+  await writeFixtureConfig(fixture);
+  try {
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const options = await loadConfiguredCoordinatorOptions({
+      configPath: fixture.configPath,
+      controlRoot: root,
+    });
+    const participantBroker = options.brokers.find(
+      (broker) => broker.id === 'worker-a',
+    );
+    const published = participantBroker.capabilities.codex.operations;
+    assert.deepEqual(
+      [...published].sort(),
+      [...requiredOperations].sort(),
+    );
+    assert.equal(published.includes('resumeSession'), false);
+    assert.equal(published.includes('respondPermission'), false);
+    assert.equal(published.includes('probeTurn'), false);
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('host rejects a factory profile that omits a required operation', async () => {
+  const root = await makeRoot('relay-collab-host-missing-operation-');
+  const fixture = await makeHostFixture({ root });
+  const participant = fixture.config.bindings.find(
+    (binding) => binding.id === 'worker-a',
+  );
+  participant.adapter.profile.operations = participant.adapter.profile.operations.filter(
+    (operation) => operation !== 'closeSession',
+  );
+  await writeFixtureConfig(fixture);
+  try {
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    await assert.rejects(
+      loadConfiguredCoordinatorOptions({
+        configPath: fixture.configPath,
+        controlRoot: root,
+      }),
+      (error) => error?.code === 'invalid_host_config'
+        && /operations|closeSession/.test(error.message),
     );
   } finally {
     await stopDaemon(root);
