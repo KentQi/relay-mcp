@@ -2096,13 +2096,31 @@ test('cli_adapter_stdin_failure_exit_zero_cannot_complete_valid_result_on_start_
     'setInterval(() => {}, 1000);',
   ].join('\n');
   const invocations = [];
+  const nestedOnlyRunner = async (invocation) => {
+    const response = await defaultCommandRunner(invocation);
+    if (!response?.termination?.inputError) return response;
+    const {
+      inputError: _inputError,
+      terminationReason: _terminationReason,
+      termination,
+      ...rest
+    } = response;
+    const {
+      terminationReason: _nestedTerminationReason,
+      ...nestedEvidence
+    } = termination;
+    return {
+      ...rest,
+      termination: nestedEvidence,
+    };
+  };
   const adapter = createCliAdapter({
     adapterId: 'synthetic',
     binary: process.execPath,
     version: 'fixture-1',
     evidenceRef: 'fixture://stdin-failure-valid-result',
     profile: profile(),
-    runCommand: defaultCommandRunner,
+    runCommand: nestedOnlyRunner,
     promptViaStdin: true,
     terminationGraceMs: 100,
     buildStartArgs: () => {
@@ -2201,6 +2219,11 @@ test('cli_adapter_probe_rejects_stdin_failure_with_valid_version_output', async 
   assert.equal(inputFailure.ok, false, JSON.stringify(inputFailure));
   assert.equal(inputFailure.status, 'capability_unavailable', JSON.stringify(inputFailure));
   assert.equal(inputFailure.audit.inputError, 'write EPIPE', JSON.stringify(inputFailure.audit));
+  assert.equal(
+    inputFailure.audit.inputEvidenceSources.inputError,
+    'response.inputError',
+    JSON.stringify(inputFailure.audit),
+  );
 
   const terminationFailure = await makeAdapter({
     termination: {
@@ -2221,6 +2244,61 @@ test('cli_adapter_probe_rejects_stdin_failure_with_valid_version_output', async 
     terminationFailure.audit.terminationReason,
     'stdin_write_failed',
     JSON.stringify(terminationFailure.audit),
+  );
+
+  const nestedInputFailure = await makeAdapter({
+    termination: {
+      exited: true,
+      effect: 'exited',
+      exitCode: 0,
+      signal: null,
+      inputError: 'write EPIPE',
+    },
+  }).probe({});
+  assert.equal(nestedInputFailure.ok, false, JSON.stringify(nestedInputFailure));
+  assert.equal(
+    nestedInputFailure.status,
+    'capability_unavailable',
+    JSON.stringify(nestedInputFailure),
+  );
+  assert.equal(
+    nestedInputFailure.audit.inputError,
+    'write EPIPE',
+    JSON.stringify(nestedInputFailure.audit),
+  );
+  assert.equal(
+    nestedInputFailure.audit.terminationReason,
+    'stdin_write_failed',
+    JSON.stringify(nestedInputFailure.audit),
+  );
+  assert.equal(
+    nestedInputFailure.audit.inputEvidenceSources.inputError,
+    'response.termination.inputError',
+    JSON.stringify(nestedInputFailure.audit),
+  );
+
+  const topLevelTerminationFailure = await makeAdapter({
+    terminationReason: 'stdin_write_failed',
+  }).probe({});
+  assert.equal(
+    topLevelTerminationFailure.ok,
+    false,
+    JSON.stringify(topLevelTerminationFailure),
+  );
+  assert.equal(
+    topLevelTerminationFailure.status,
+    'capability_unavailable',
+    JSON.stringify(topLevelTerminationFailure),
+  );
+  assert.equal(
+    topLevelTerminationFailure.audit.terminationReason,
+    'stdin_write_failed',
+    JSON.stringify(topLevelTerminationFailure.audit),
+  );
+  assert.equal(
+    topLevelTerminationFailure.audit.inputEvidenceSources.terminationReason,
+    'response.terminationReason',
+    JSON.stringify(topLevelTerminationFailure.audit),
   );
 });
 

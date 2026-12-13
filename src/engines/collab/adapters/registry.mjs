@@ -706,18 +706,47 @@ const adapterFailureFromProcess = (adapterId, invocation, response) => {
   );
 };
 
-const commandInputFailure = (response = {}) => {
-  const inputError = response.inputError
-    ? safeMessage(response.inputError)
-    : null;
-  const terminationReason =
-    response.termination?.terminationReason
-    || response.terminationReason
-    || null;
-  if (!inputError && terminationReason !== 'stdin_write_failed') return null;
+const selectCommandEvidence = (candidates) => {
+  const selected = candidates.find(
+    ([, value]) => value !== undefined && value !== null,
+  );
+  return selected
+    ? { source: selected[0], value: selected[1] }
+    : { source: null, value: null };
+};
+
+const commandInputEvidence = (response = {}) => {
+  const termination =
+    response.termination && typeof response.termination === 'object'
+      ? response.termination
+      : {};
+  const inputError = selectCommandEvidence([
+    ['response.inputError', response.inputError],
+    ['response.termination.inputError', termination.inputError],
+  ]);
+  const terminationReason = selectCommandEvidence([
+    ['response.termination.terminationReason', termination.terminationReason],
+    ['response.terminationReason', response.terminationReason],
+  ]);
+  const normalizedInputError = inputError.value === null
+    ? null
+    : safeMessage(inputError.value) || 'stdin_error';
+  const normalizedTerminationReason = terminationReason.value === null
+    ? null
+    : safeMessage(terminationReason.value) || 'unknown_termination_reason';
+  const failed =
+    normalizedInputError !== null
+    || normalizedTerminationReason === 'stdin_write_failed';
   return {
-    inputError,
-    terminationReason: terminationReason || 'stdin_write_failed',
+    failed,
+    inputError: normalizedInputError,
+    terminationReason:
+      normalizedTerminationReason
+      || (failed ? 'stdin_write_failed' : null),
+    sources: {
+      inputError: inputError.source,
+      terminationReason: terminationReason.source,
+    },
   };
 };
 
@@ -954,7 +983,7 @@ export const createCliAdapter = (spec) => {
           };
         }
       }
-      const inputFailure = commandInputFailure(response);
+      const inputEvidence = commandInputEvidence(response);
       const audit = {
         argv,
         cwd,
@@ -964,8 +993,9 @@ export const createCliAdapter = (spec) => {
         signal: response.signal,
         stdout: String(response.stdout || '').trim().slice(0, 500),
         stderr: String(response.stderr || '').trim().slice(0, 500),
-        inputError: inputFailure?.inputError || null,
-        terminationReason: inputFailure?.terminationReason || null,
+        inputError: inputEvidence.inputError,
+        terminationReason: inputEvidence.terminationReason,
+        inputEvidenceSources: inputEvidence.sources,
       };
       if (runVerification) {
         if (typeof spec.probeVerifier !== 'function') {
@@ -979,7 +1009,7 @@ export const createCliAdapter = (spec) => {
         }
         if (
           response.exitCode !== 0
-          || inputFailure
+          || inputEvidence.failed
           || !String(response.stdout || '').trim()
         ) {
           const reason = 'version verification did not produce successful evidence';
@@ -1092,7 +1122,7 @@ export const createCliAdapter = (spec) => {
           audit,
         };
       }
-      if (response.exitCode !== 0 || inputFailure) {
+      if (response.exitCode !== 0 || inputEvidence.failed) {
         const reason = `version probe failed: ${response.stderr || response.stdout}`;
         revokeCapability(reason);
         return {
@@ -1520,7 +1550,7 @@ export const createCliAdapter = (spec) => {
           stderr: safeMessage(error),
         };
       }
-      const inputFailure = commandInputFailure(response);
+      const inputEvidence = commandInputEvidence(response);
       const processEvidence = response.termination || {
         signals: controller.signal.aborted ? ['SIGTERM'] : [],
         exited:
@@ -1532,17 +1562,15 @@ export const createCliAdapter = (spec) => {
       };
       turn.processEvidence = {
         ...processEvidence,
-        inputError:
-          inputFailure?.inputError
-          || processEvidence.inputError
-          || null,
+        inputError: inputEvidence.inputError,
         terminationReason:
-          inputFailure?.terminationReason
+          inputEvidence.terminationReason
           || processEvidence.terminationReason
           || null,
       };
       audit.inputError = turn.processEvidence.inputError;
       audit.terminationReason = turn.processEvidence.terminationReason;
+      audit.inputEvidenceSources = inputEvidence.sources;
       resolveProcessDone(turn.processEvidence);
       if (turn.processEvidence.effect === 'effect_unknown') {
         turn.status = 'effect_unknown';
@@ -1575,7 +1603,7 @@ export const createCliAdapter = (spec) => {
       turn.events = normalized.events;
       turn.result = normalized.result;
       turn.permissionRequests = normalized.permissionRequests;
-      if (inputFailure && !controller.signal.aborted && response.aborted !== true) {
+      if (inputEvidence.failed && !controller.signal.aborted && response.aborted !== true) {
         const message = `${adapterId} stdin transport failed; refusing turn result`;
         turn.status = 'error';
         turn.error = {
@@ -1592,8 +1620,8 @@ export const createCliAdapter = (spec) => {
             {
               exitCode: response.exitCode ?? null,
               signal: response.signal ?? null,
-              inputError: inputFailure.inputError,
-              terminationReason: inputFailure.terminationReason,
+              inputError: inputEvidence.inputError,
+              terminationReason: inputEvidence.terminationReason,
               stderr: String(response.stderr || '').slice(0, 2000),
               processEvidence: turn.processEvidence,
               audit,
