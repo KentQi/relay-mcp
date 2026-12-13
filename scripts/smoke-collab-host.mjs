@@ -3,13 +3,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile as execFileCallback, fork } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
+  stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
@@ -751,6 +754,104 @@ test('installed host config survives daemon restart and rejects unbound starts',
     const noBrokerReceipt = JSON.parse(noBroker.stdout.trim());
     assert.equal(noBrokerReceipt.status, 'unavailable');
     assert.equal(noBrokerReceipt.code, 'coordinator_unavailable');
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('first_host_key_is_atomic', async () => {
+  const root = await makeRoot('relay-collab-host-key-');
+  const fixture = await makeHostFixture({
+    root,
+    participantAdapterId: 'synthetic',
+    participantAdapter: null,
+  });
+  const keyPath = `${fixture.configPath}.key`;
+  const adapter = createSyntheticAdapter({ adapterId: 'synthetic' });
+  const load = () => import(HOST_PATH).then(({ loadConfiguredCoordinatorOptions }) =>
+    loadConfiguredCoordinatorOptions({
+      configPath: fixture.configPath,
+      controlRoot: root,
+      adapters: { synthetic: adapter },
+    }));
+  try {
+    const initialEntries = new Set(await readdir(fixture.home));
+    const observedKeyRecords = new Set();
+    let observing = true;
+    const observer = (async () => {
+      while (observing) {
+        try {
+          observedKeyRecords.add(readFileSync(keyPath, 'utf8'));
+        } catch {
+          // The formal path is absent until publication.
+        }
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    })();
+    let concurrent;
+    try {
+      concurrent = await Promise.all(
+        Array.from({ length: 256 }, () => load()),
+      );
+    } finally {
+      observing = false;
+      await observer;
+    }
+    assert.equal(
+      new Set(concurrent.map((options) => options.hostConfigGeneration)).size,
+      1,
+    );
+    assert.deepEqual(
+      [...observedKeyRecords].filter((record) => !/^[a-f0-9]{64}$/.test(record)),
+      [],
+    );
+
+    const initialKey = await readFile(keyPath, 'utf8');
+    assert.match(initialKey, /^[a-f0-9]{64}$/);
+    assert.equal((await stat(keyPath)).mode & 0o777, 0o600);
+    assert.deepEqual(
+      (await readdir(fixture.home)).filter((entry) => !initialEntries.has(entry)),
+      [path.basename(keyPath)],
+    );
+
+    const user = fixture.config.bindings.find((binding) => binding.role === 'user');
+    const initiator = fixture.config.bindings.find(
+      (binding) => binding.role === 'initiator',
+    );
+    user.id = 'local-user-rotated';
+    initiator.userId = user.id;
+    await writeFixtureConfig(fixture);
+    const rotated = await load();
+    assert.notEqual(rotated.hostConfigGeneration, concurrent[0].hostConfigGeneration);
+    assert.equal(await readFile(keyPath, 'utf8'), initialKey);
+
+    await writeFile(keyPath, 'incomplete', { mode: 0o600 });
+    await chmod(keyPath, 0o600);
+    await assert.rejects(load(), (error) => error?.code === 'invalid_host_config'
+      && /host key is invalid/.test(error.message));
+    assert.equal(await readFile(keyPath, 'utf8'), 'incomplete');
+
+    const replacementPath = path.join(fixture.home, 'replacement.key');
+    await writeFile(replacementPath, initialKey, { mode: 0o600 });
+    await chmod(replacementPath, 0o600);
+    await rm(keyPath, { force: true });
+    await symlink(replacementPath, keyPath);
+    await assert.rejects(load(), (error) => error?.code === 'invalid_host_config'
+      && /host key.*regular file|host key.*replaced/.test(error.message));
+    assert.equal(await readFile(replacementPath, 'utf8'), initialKey);
+
+    await rm(keyPath, { force: true });
+    await mkdir(keyPath);
+    const failedPublicationEntries = new Set(await readdir(fixture.home));
+    await assert.rejects(load(), (error) => error?.code === 'invalid_host_config');
+    assert.deepEqual(
+      (await readdir(fixture.home)).filter(
+        (entry) => !failedPublicationEntries.has(entry),
+      ),
+      [],
+    );
   } finally {
     await stopDaemon(root);
     await rm(root, { recursive: true, force: true });

@@ -1,11 +1,14 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { constants as fsConstants } from 'node:fs';
 import {
   chmod,
+  link,
   lstat,
   open,
   readFile,
   realpath,
+  rm,
   stat,
 } from 'node:fs/promises';
 import path from 'node:path';
@@ -114,6 +117,8 @@ const SENSITIVE_FIELD_PARTS = Object.freeze([
   'token',
 ]);
 const PRIVATE_FILE_MODE = 0o600;
+const PRIVATE_READ_FLAGS =
+  fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
 
 const currentUid = () => process.getuid?.() ?? 0;
 
@@ -143,8 +148,7 @@ const hostFailure = (code, message) => {
   throw new CollabHostError(code, message);
 };
 
-const assertPrivateFile = async (target, label) => {
-  const info = await lstat(target).catch(() => null);
+const assertPrivateInfo = (info, label) => {
   if (!info || info.isSymbolicLink() || !info.isFile()) {
     hostFailure('invalid_host_config', `${label} must be a regular file`);
   }
@@ -156,6 +160,12 @@ const assertPrivateFile = async (target, label) => {
   }
   return info;
 };
+
+const assertPrivateFile = async (target, label) =>
+  assertPrivateInfo(await lstat(target).catch(() => null), label);
+
+const sameFile = (left, right) =>
+  left.dev === right.dev && left.ino === right.ino;
 
 const isInside = (parent, child) => {
   const relative = path.relative(parent, child);
@@ -717,21 +727,48 @@ const normalizeConfig = (value) => {
 
 const ensureHostKey = async (configPath) => {
   const keyPath = `${configPath}${COLLAB_HOST_KEY_SUFFIX}`;
+  const temporaryKeyPath = path.join(
+    path.dirname(keyPath),
+    `.${path.basename(keyPath)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`,
+  );
   let handle = null;
   try {
-    handle = await open(keyPath, 'wx', 0o600);
+    handle = await open(temporaryKeyPath, 'wx', PRIVATE_FILE_MODE);
     const key = randomBytes(COLLAB_HOST_KEY_BYTES);
     await handle.writeFile(key.toString('hex'), 'utf8');
     await handle.sync();
     await handle.close();
     handle = null;
-    await chmod(keyPath, 0o600);
-  } catch (error) {
+    await chmod(temporaryKeyPath, PRIVATE_FILE_MODE);
+    try {
+      await link(temporaryKeyPath, keyPath);
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+    }
+  } finally {
     await handle?.close().catch(() => {});
-    if (error?.code !== 'EEXIST') throw error;
+    await rm(temporaryKeyPath, { force: true });
   }
-  await assertPrivateFile(keyPath, 'host key');
-  const encoded = (await readFile(keyPath, 'utf8')).trim();
+  const before = await assertPrivateFile(keyPath, 'host key');
+  let readHandle = null;
+  let encoded;
+  try {
+    readHandle = await open(keyPath, PRIVATE_READ_FLAGS).catch(() => hostFailure(
+      'invalid_host_config',
+      'host key was replaced or is not a regular file',
+    ));
+    const opened = assertPrivateInfo(await readHandle.stat(), 'host key');
+    if (!sameFile(before, opened)) {
+      hostFailure('invalid_host_config', 'host key was replaced while it was being read');
+    }
+    encoded = (await readHandle.readFile('utf8')).trim();
+    const after = await assertPrivateFile(keyPath, 'host key');
+    if (!sameFile(opened, after)) {
+      hostFailure('invalid_host_config', 'host key was replaced while it was being read');
+    }
+  } finally {
+    await readHandle?.close().catch(() => {});
+  }
   if (!new RegExp(`^[a-f0-9]{${COLLAB_HOST_KEY_BYTES * 2}}$`).test(encoded)) {
     hostFailure('invalid_host_config', 'host key is invalid');
   }
