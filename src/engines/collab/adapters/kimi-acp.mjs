@@ -18,6 +18,7 @@ import {
 import {
   isTrustedCollabExecutionFence,
   validateCollabExecutionFenceHandle,
+  validateCollabExecutionFenceObservation,
 } from '../execution-fence.mjs';
 import { createKimiAcpStdioTransport } from './kimi-acp-stdio.mjs';
 import {
@@ -366,8 +367,11 @@ export const createKimiAcpAdapter = (options = {}) => {
   let initializePromise = null;
   let initializeResult = null;
   let verifiedWorkspaceRoot = options.workspaceRoot || profile.workspaceRoot || null;
-  let activeExecutionFence = options.executionFence || null;
   let protocolFailure = null;
+  let transportGeneration = 0;
+  let activeTransportGeneration = null;
+  let transportFenceBinding = null;
+  let pendingTransportFenceBinding = null;
   const observations = createTurnObservations();
   const sessions = new Map();
   const turns = new Map();
@@ -444,6 +448,13 @@ export const createKimiAcpAdapter = (options = {}) => {
   };
 
   const transportFailure = (error, operation, { prompt = false } = {}) => {
+    if (error?.adapterCode === 'execution_fence_mismatch') {
+      return failure(
+        'capability_unavailable',
+        'execution_fence_mismatch',
+        `${KIMI_ACP_ADAPTER_ID}: ${safeMessage(error)}`,
+      );
+    }
     if (prompt) {
       return failure(
         'effect_unknown',
@@ -538,11 +549,54 @@ export const createKimiAcpAdapter = (options = {}) => {
     }
   };
 
+  const fenceBindingFor = (fenceCheck) => ({
+    fence: fenceCheck.fence || null,
+    identityDigest: fenceCheck.identity
+      ? collabConstraintsDigest(fenceCheck.identity)
+      : null,
+  });
+
+  const sameFenceBinding = (left, right) => (
+    left?.fence === right?.fence
+    && left?.identityDigest === right?.identityDigest
+  );
+
+  const fenceBindingMismatch = () => capabilityError(
+    'execution_fence_mismatch',
+    'Kimi ACP transport is already bound to a different validated execution fence',
+  );
+
+  const clearTransportGeneration = ({ invalidateSessions = false } = {}) => {
+    activeTransportGeneration = null;
+    transportFenceBinding = null;
+    pendingTransportFenceBinding = null;
+    transport = null;
+    transportPromise = null;
+    initialized = false;
+    initializePromise = null;
+    initializeResult = null;
+    protocolFailure = null;
+    pendingPermissions.clear();
+    usedApprovals.clear();
+    turns.clear();
+    turnRuntime.clear();
+    if (invalidateSessions) {
+      for (const session of sessions.values()) {
+        session.status = 'effect_unknown';
+        session.closed = true;
+        session.activeTurn = null;
+      }
+      sessions.clear();
+    }
+  };
+
   const createTransport = async ({
     cwd = verifiedWorkspaceRoot || options.workspaceRoot,
     purpose = 'session',
-    executionFence = activeExecutionFence,
+    fenceCheck = { fence: null, identity: null },
+    generation = null,
   } = {}) => {
+    const executionFence = fenceCheck.fence || null;
     if (!injectedTransportFactory && !executionFence) {
       throw capabilityError(
         'execution_fence_required',
@@ -571,14 +625,36 @@ export const createKimiAcpAdapter = (options = {}) => {
               'reverse requests are unavailable during the ephemeral probe',
             );
           }
-        : handleRequest,
+        : async (message) => {
+            if (generation !== activeTransportGeneration) {
+              throw rpcError(
+                -32000,
+                'stale Kimi ACP transport generation',
+              );
+            }
+            return handleRequest(message);
+          },
       onNotification: probe
         ? async () => ({ ok: true, status: 'probe_ignored' })
-        : handleNotification,
-      onProtocolError: probe ? () => {} : handleProtocolError,
+        : async (message) => {
+            if (generation !== activeTransportGeneration) {
+              return {
+                ok: true,
+                status: 'stale_transport_generation',
+              };
+            }
+            return handleNotification(message);
+          },
+      onProtocolError: probe
+        ? () => {}
+        : (error) => {
+            if (generation !== activeTransportGeneration) return;
+            handleProtocolError(error);
+          },
       onError: probe
         ? () => {}
         : (error) => {
+            if (generation !== activeTransportGeneration) return;
             revoked('transport_error', safeMessage(error));
           },
       cwd,
@@ -599,16 +675,44 @@ export const createKimiAcpAdapter = (options = {}) => {
     return candidate;
   };
 
-  const ensureTransport = async () => {
-    if (transport) return transport;
+  const ensureTransport = async (fenceCheck) => {
+    const requestedBinding = fenceBindingFor(fenceCheck);
+    if (transport) {
+      if (!sameFenceBinding(transportFenceBinding, requestedBinding)) {
+        throw fenceBindingMismatch();
+      }
+      return transport;
+    }
     if (protocolFailure) throw protocolFailure;
-    if (transportPromise) return transportPromise;
-    transportPromise = createTransport();
+    if (transportPromise) {
+      if (!sameFenceBinding(pendingTransportFenceBinding, requestedBinding)) {
+        throw fenceBindingMismatch();
+      }
+      return transportPromise;
+    }
+    const generation = ++transportGeneration;
+    activeTransportGeneration = generation;
+    pendingTransportFenceBinding = requestedBinding;
+    transportPromise = createTransport({
+      fenceCheck,
+      generation,
+    });
     try {
       transport = await transportPromise;
+      if (activeTransportGeneration !== generation) {
+        await transport.close().catch(() => {});
+        throw capabilityError(
+          'transport_generation_stale',
+          'Kimi ACP transport creation finished after its generation was invalidated',
+        );
+      }
+      transportFenceBinding = requestedBinding;
+      pendingTransportFenceBinding = null;
       return transport;
     } catch (error) {
-      transportPromise = null;
+      if (activeTransportGeneration === generation) {
+        clearTransportGeneration();
+      }
       throw error;
     }
   };
@@ -635,11 +739,17 @@ export const createKimiAcpAdapter = (options = {}) => {
     return response;
   };
 
-  const ensureInitialized = async () => {
-    if (initialized) return initializeResult;
-    if (initializePromise) return initializePromise;
+  const ensureInitialized = async (fenceCheck) => {
+    if (initialized) {
+      await ensureTransport(fenceCheck);
+      return initializeResult;
+    }
+    if (initializePromise) {
+      await ensureTransport(fenceCheck);
+      return initializePromise;
+    }
     initializePromise = (async () => {
-      const rpc = await ensureTransport();
+      const rpc = await ensureTransport(fenceCheck);
       const response = await initializeTransport(rpc);
       initializeResult = response;
       initialized = true;
@@ -662,7 +772,7 @@ export const createKimiAcpAdapter = (options = {}) => {
     revoked('transport_protocol_error', safeMessage(protocolFailure));
   }
 
-  const validateSession = (session) => {
+  const validateSession = (session, { allowTransportRotation = false } = {}) => {
     if (!session || session.adapterId !== KIMI_ACP_ADAPTER_ID) {
       return failure(
         'invalid_request',
@@ -677,15 +787,28 @@ export const createKimiAcpAdapter = (options = {}) => {
         'session is closed',
       );
     }
+    if (
+      allowTransportRotation !== true
+      && session.transportGeneration !== undefined
+      && session.transportGeneration !== activeTransportGeneration
+    ) {
+      return failure(
+        'effect_unknown',
+        'transport_generation_changed',
+        'session belongs to a retired Kimi ACP transport generation',
+      );
+    }
     return null;
   };
 
   const validateExecutionFence = async (context, cwd) => {
-    const candidate =
-      context.executionFence
-      || activeExecutionFence
-      || null;
-    if (!candidate && injectedTransportFactory) return null;
+    const candidate = context.executionFence || null;
+    if (!candidate && injectedTransportFactory) {
+      return success('verified', {
+        fence: null,
+        identity: null,
+      });
+    }
     if (!candidate) {
       return failure(
         'capability_unavailable',
@@ -714,7 +837,10 @@ export const createKimiAcpAdapter = (options = {}) => {
           checked.message || 'execution fence validation failed',
         );
       }
-      return null;
+      return success('verified', {
+        fence: candidate,
+        identity: checked.filesystemIdentity,
+      });
     }
     if (
       candidate.verified !== true
@@ -767,7 +893,13 @@ export const createKimiAcpAdapter = (options = {}) => {
         'execution fence grantVersion does not match the managed session',
       );
     }
-    return null;
+    return success('verified', {
+      fence: candidate,
+      identity: Object.freeze({
+        kind: 'injected',
+        workspaceRoot: cwd,
+      }),
+    });
   };
 
   const modelConfigFailure = (message) => failure(
@@ -776,7 +908,13 @@ export const createKimiAcpAdapter = (options = {}) => {
     `${KIMI_ACP_ADAPTER_ID}: ${message}`,
   );
 
-  const selectModel = async (sessionId, configOptions, requestedModel, activeTransport = null) => {
+  const selectModel = async (
+    sessionId,
+    configOptions,
+    requestedModel,
+    activeTransport = null,
+    fenceCheck = null,
+  ) => {
     const parsed = parseModelConfig(configOptions);
     if (!parsed.ok) return modelConfigFailure(parsed.message);
     const model = requestedModel || parsed.currentModel;
@@ -789,7 +927,7 @@ export const createKimiAcpAdapter = (options = {}) => {
     }
     let selectedOptions = configOptions;
     if (model !== parsed.currentModel) {
-      const rpc = activeTransport || await ensureTransport();
+      const rpc = activeTransport || await ensureTransport(fenceCheck);
       const selected = await rpc.request('session/set_config_option', {
         sessionId,
         configId: parsed.option.id,
@@ -1305,14 +1443,14 @@ export const createKimiAcpAdapter = (options = {}) => {
     getCapabilityError: () => clone(capabilityErrorValue),
 
     async probe(input = {}) {
-      const probeFence = input.executionFence || activeExecutionFence || null;
-      const fenceError = await validateExecutionFence({
+      const probeFence = input.executionFence || null;
+      const fenceCheck = await validateExecutionFence({
         executionFence: probeFence,
         writeScope: probeFence?.writeScope || [],
         userId: input.userId,
         grantVersion: input.grantVersion,
       }, probeFence?.workspaceRoot || input.workspaceRoot || verifiedWorkspaceRoot);
-      if (fenceError) return fenceError;
+      if (!fenceCheck.ok) return fenceCheck;
       let probeTransport = null;
       let probeWorkspace = null;
       let outcome;
@@ -1323,7 +1461,7 @@ export const createKimiAcpAdapter = (options = {}) => {
         probeTransport = await createTransport({
           cwd: probeWorkspace,
           purpose: 'probe',
-          executionFence: probeFence,
+          fenceCheck,
         });
         const response = await initializeTransport(probeTransport);
         if (input.runVerification === true) {
@@ -1487,15 +1625,11 @@ export const createKimiAcpAdapter = (options = {}) => {
           safeMessage(error),
         );
       }
-      const fenceError = await validateExecutionFence(context, cwd);
-      if (fenceError) return fenceError;
-      activeExecutionFence =
-        context.executionFence
-        || activeExecutionFence
-        || null;
+      const fenceCheck = await validateExecutionFence(context, cwd);
+      if (!fenceCheck.ok) return fenceCheck;
       try {
-        await ensureInitialized();
-        const rpc = await ensureTransport();
+        await ensureInitialized(fenceCheck);
+        const rpc = await ensureTransport(fenceCheck);
         const created = await rpc.request('session/new', {
           cwd,
           additionalDirectories: [],
@@ -1508,6 +1642,8 @@ export const createKimiAcpAdapter = (options = {}) => {
           created.sessionId,
           created.configOptions,
           context.model || null,
+          null,
+          fenceCheck,
         );
         if (!selected.ok) {
           return {
@@ -1536,7 +1672,8 @@ export const createKimiAcpAdapter = (options = {}) => {
           configOptions: selected.configOptions,
           modes: clone(created.modes || null),
           currentModeId: created.modes?.currentModeId || null,
-          executionFence: context.executionFence || null,
+          executionFence: fenceCheck.fence,
+          transportGeneration: activeTransportGeneration,
           writeScope: [...(context.writeScope || [])],
           userId: context.userId || context.executionFence?.userId || null,
           grantVersion: context.grantVersion || context.executionFence?.grantVersion || null,
@@ -1583,7 +1720,7 @@ export const createKimiAcpAdapter = (options = {}) => {
     async resumeSession(session, expected = {}) {
       const blocked = requireReady();
       if (blocked) return blocked;
-      const invalid = validateSession(session);
+      const invalid = validateSession(session, { allowTransportRotation: true });
       if (invalid) return invalid;
       if (expected.effort) {
         return failure(
@@ -1593,23 +1730,39 @@ export const createKimiAcpAdapter = (options = {}) => {
           { session },
         );
       }
-      const launchFence =
-        activeExecutionFence
-        || session.executionFence
-        || null;
-      const fenceError = await validateExecutionFence({
+      const hasControllerFence = Object.hasOwn(expected, 'executionFence');
+      let launchFence = hasControllerFence
+        ? expected.executionFence
+        : session.executionFence || null;
+      if (
+        !hasControllerFence
+        && session.executionFence
+        && transportFenceBinding
+      ) {
+        const observation = await validateCollabExecutionFenceObservation(
+          session.executionFence,
+          {
+            expected: transportFenceBinding.fence,
+            workspaceRoot: session.cwd,
+            writeScope: session.writeScope,
+            userId: session.userId,
+            grantVersion: session.grantVersion,
+          },
+        );
+        if (observation.ok) launchFence = transportFenceBinding.fence;
+      }
+      const fenceCheck = await validateExecutionFence({
         executionFence: launchFence,
-        writeScope: session.writeScope || [],
-        userId: session.userId,
-        grantVersion: session.grantVersion,
-      }, session.cwd);
-      if (fenceError) {
+        writeScope: expected.writeScope ?? session.writeScope ?? [],
+        userId: expected.userId ?? session.userId,
+        grantVersion: expected.grantVersion ?? session.grantVersion,
+      }, expected.cwd ?? session.cwd);
+      if (!fenceCheck.ok) {
         return {
-          ...fenceError,
+          ...fenceCheck,
           session,
         };
       }
-      if (launchFence) activeExecutionFence = launchFence;
       const isolationError = await requireToolIsolation('resumeSession', {
         officialSessionId: session.officialSessionId,
         cwd: session.cwd,
@@ -1653,11 +1806,25 @@ export const createKimiAcpAdapter = (options = {}) => {
           { session },
         );
       }
-      const previousSession = sessions.get(session.officialSessionId) || null;
-      sessions.set(session.officialSessionId, session);
+      let previousSession = null;
+      let bindingInstalled = false;
+      const restorePreviousBinding = () => {
+        if (!bindingInstalled) return;
+        if (previousSession) {
+          sessions.set(session.officialSessionId, previousSession);
+        } else {
+          sessions.delete(session.officialSessionId);
+        }
+        bindingInstalled = false;
+      };
       try {
-        const initializedResponse = await ensureInitialized();
-        const rpc = await ensureTransport();
+        const initializedResponse = await ensureInitialized(fenceCheck);
+        const rpc = await ensureTransport(fenceCheck);
+        previousSession = sessions.get(session.officialSessionId) || null;
+        session.executionFence = fenceCheck.fence;
+        session.transportGeneration = activeTransportGeneration;
+        sessions.set(session.officialSessionId, session);
+        bindingInstalled = true;
         const sessionCapabilities =
           initializedResponse.agentCapabilities?.sessionCapabilities || {};
         const method = sessionCapabilities.resume
@@ -1676,8 +1843,13 @@ export const createKimiAcpAdapter = (options = {}) => {
             session.officialSessionId,
             response.configOptions,
             session.model,
+            null,
+            fenceCheck,
           );
           if (!selected.ok) {
+            restorePreviousBinding();
+            session.replayMode = null;
+            session.historyReplay = [];
             return {
               ...selected,
               session,
@@ -1709,11 +1881,7 @@ export const createKimiAcpAdapter = (options = {}) => {
           session,
         });
       } catch (error) {
-        if (previousSession) {
-          sessions.set(session.officialSessionId, previousSession);
-        } else {
-          sessions.delete(session.officialSessionId);
-        }
+        restorePreviousBinding();
         session.replayMode = null;
         session.historyReplay = [];
         if (errorCode(error) === -32601) {
@@ -1774,21 +1942,21 @@ export const createKimiAcpAdapter = (options = {}) => {
           { session },
         );
       }
-      const fenceError = await validateExecutionFence({
+      const fenceCheck = await validateExecutionFence({
         executionFence: session.executionFence,
         writeScope: session.writeScope,
         userId: session.userId,
         grantVersion: session.grantVersion,
       }, session.cwd);
-      if (fenceError) {
+      if (!fenceCheck.ok) {
         return {
-          ...fenceError,
+          ...fenceCheck,
           session,
         };
       }
       sessions.set(session.officialSessionId, session);
       try {
-        const rpc = await ensureTransport();
+        const rpc = await ensureTransport(fenceCheck);
         const promptText = buildTurnPrompt(input, session);
         const turn = {
           adapterId: KIMI_ACP_ADAPTER_ID,
@@ -2106,7 +2274,9 @@ export const createKimiAcpAdapter = (options = {}) => {
       ]);
       clearTimeout(cancelTimer);
       if (!receipt) {
-        const evidence = await transport.close({ force: true }).catch(() => null);
+        const rpc = transport;
+        clearTransportGeneration({ invalidateSessions: true });
+        const evidence = await rpc.close({ force: true }).catch(() => null);
         return failure(
           'effect_unknown',
           'cancel_timeout',
@@ -2139,9 +2309,22 @@ export const createKimiAcpAdapter = (options = {}) => {
         const cancelled = await adapter.cancelTurn(session.activeTurn);
         turn = cancelled.turn || session.activeTurn;
       }
+      const fenceCheck = await validateExecutionFence({
+        executionFence: session.executionFence,
+        writeScope: session.writeScope,
+        userId: session.userId,
+        grantVersion: session.grantVersion,
+      }, session.cwd);
+      if (!fenceCheck.ok) {
+        return {
+          ...fenceCheck,
+          session,
+          turn,
+        };
+      }
       try {
-        const initializedResponse = await ensureInitialized();
-        const rpc = await ensureTransport();
+        const initializedResponse = await ensureInitialized(fenceCheck);
+        const rpc = await ensureTransport(fenceCheck);
         if (initializedResponse.agentCapabilities?.sessionCapabilities?.close) {
           await rpc.request('session/close', {
             sessionId: session.officialSessionId,
@@ -2154,12 +2337,7 @@ export const createKimiAcpAdapter = (options = {}) => {
         let transportEvidence = null;
         if (sessions.size === 0) {
           transportEvidence = await rpc.close();
-          transport = null;
-          transportPromise = null;
-          initialized = false;
-          initializePromise = null;
-          initializeResult = null;
-          protocolFailure = null;
+          clearTransportGeneration();
         }
         return success('closed', {
           result: {
