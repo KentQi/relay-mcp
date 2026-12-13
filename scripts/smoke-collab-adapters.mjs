@@ -451,7 +451,7 @@ test('probe_failure_or_version_change_revokes_capability_operations', async () =
   assert.equal(invocations.length, 2);
 });
 
-test('provider_auth_failure_revokes_capability_before_later_operations', async () => {
+test('ordinary_business_failure_text_does_not_revoke_provider_capability', async () => {
   const adapter = createCodexAdapter({
     binary: '/fixture/codex',
     profile: profile({ version: '0.176.0-alpha.10' }),
@@ -459,26 +459,246 @@ test('provider_auth_failure_revokes_capability_before_later_operations', async (
       exitCode: 1,
       signal: null,
       stdout: '',
-      stderr: 'login required: authentication expired',
+      stderr: [
+        'business validation failed',
+        'authentication/login/auth are ordinary words in the attempted change',
+        'no model configured and no providers configured are fixture document text',
+      ].join('\n'),
     }),
   });
-  const { session } = await openFixtureSession(adapter);
+  const { cwd, session } = await openFixtureSession(adapter);
   const failed = await adapter.startTurn(session, inputFor('turn-auth-expired'));
 
   assert.equal(failed.ok, false);
-  assert.equal(failed.status, 'capability_unavailable');
-  assert.equal(adapter.getCapability().verified, false);
-  assert.deepEqual(adapter.getCapability().operations, ['probe']);
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.code, 'turn_failed');
+  assert.equal(adapter.getCapability().verified, true);
+  assert.equal(adapter.getCapability().operations.includes('openSession'), true);
 
-  const blocked = await adapter.resumeSession(session, {
-    cwd: session.cwd,
+  const reopened = await adapter.openSession({
+    cwd,
     participantId: 'participant-1',
     role: 'backend',
     model: 'fixture-model',
     effort: 'low',
+    writeScope: ['src/**'],
+    executionFence: executionFence(cwd, ['src/**']),
   });
-  assert.equal(blocked.ok, false);
-  assert.equal(blocked.status, 'capability_unavailable');
+  assert.equal(reopened.ok, true, reopened.message);
+});
+
+test('current_turn_health_and_success_are_not_polluted_by_stale_auth_stderr', async () => {
+  const staleAuthStderr = '{"type":"error","error":{"type":"authentication_error"}}\nlogin required';
+  const unhealthy = createCodexAdapter({
+    binary: '/fixture/codex',
+    profile: profile({ version: '0.176.0-alpha.10' }),
+    runCommand: async () => ({
+      exitCode: 1,
+      signal: null,
+      stdout: jsonl([
+        { type: 'thread.started', thread_id: 'healthy-current-turn' },
+        { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } },
+      ]),
+      stderr: staleAuthStderr,
+    }),
+  });
+  const failed = await openFixtureSession(unhealthy);
+  const failedTurn = await unhealthy.startTurn(
+    failed.session,
+    inputFor('turn-healthy-stale-stderr'),
+  );
+
+  assert.equal(failedTurn.ok, false);
+  assert.equal(failedTurn.status, 'error');
+  assert.equal(failedTurn.code, 'turn_failed');
+  assert.equal(unhealthy.getCapability().verified, true);
+
+  const successful = createCodexAdapter({
+    binary: '/fixture/codex',
+    profile: profile({ version: '0.176.0-alpha.10' }),
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(CODEX_EVENTS('successful-current-turn')),
+      stderr: staleAuthStderr,
+    }),
+  });
+  const completed = await openFixtureSession(successful);
+  const completedTurn = await successful.startTurn(
+    completed.session,
+    inputFor('turn-success-stale-stderr'),
+  );
+
+  assert.equal(completedTurn.ok, true, completedTurn.message);
+  assert.equal(completedTurn.status, 'completed');
+  assert.equal(successful.getCapability().verified, true);
+});
+
+test('official_structured_auth_and_model_configuration_failures_revoke_capability', async () => {
+  const cases = [
+    {
+      name: 'claude-auth',
+      effort: 'low',
+      sessionId: CLAUDE_SESSION_ID,
+      create: (event) => createClaudeAdapter({
+        binary: '/fixture/claude',
+        profile: profile({ models: ['fixture-model'] }),
+        runCommand: async () => ({
+          exitCode: 1,
+          signal: null,
+          stdout: jsonl([event]),
+          stderr: '',
+        }),
+      }),
+      event: {
+        type: 'error',
+        error: {
+          type: 'authentication_error',
+          message: 'invalid x-api-key',
+        },
+      },
+    },
+    {
+      name: 'kimi-auth',
+      effort: null,
+      sessionId: 'fixture-session-kimi-auth',
+      create: (event) => createKimiAdapter({
+        binary: '/fixture/kimi',
+        profile: profile({
+          models: ['fixture-model'],
+          supportsEffort: false,
+          efforts: undefined,
+        }),
+        runCommand: async () => ({
+          exitCode: 1,
+          signal: null,
+          stdout: jsonl([event]),
+          stderr: '',
+        }),
+      }),
+      event: {
+        type: 'error',
+        code: 'auth.login_required',
+        message: 'run login',
+      },
+    },
+    {
+      name: 'kimi-model-config',
+      effort: null,
+      sessionId: 'fixture-session-kimi-model-config',
+      create: (event) => createKimiAdapter({
+        binary: '/fixture/kimi',
+        profile: profile({
+          models: ['fixture-model'],
+          supportsEffort: false,
+          efforts: undefined,
+        }),
+        runCommand: async () => ({
+          exitCode: 1,
+          signal: null,
+          stdout: jsonl([event]),
+          stderr: '',
+        }),
+      }),
+      event: {
+        type: 'turn.ended',
+        turnId: 1,
+        reason: 'failed',
+        error: {
+          code: 'auth.model_not_resolved',
+          message: 'default model was not configured',
+        },
+      },
+    },
+  ];
+
+  for (const entry of cases) {
+    const adapter = entry.create(entry.event);
+    const { cwd, session } = await openFixtureSession(adapter, entry.sessionId, {
+      effort: entry.effort,
+    });
+    const failed = await adapter.startTurn(session, inputFor(`turn-${entry.name}`));
+
+    assert.equal(failed.ok, false, entry.name);
+    assert.equal(failed.status, 'capability_unavailable', entry.name);
+    assert.equal(adapter.getCapability().verified, false, entry.name);
+    assert.deepEqual(adapter.getCapability().operations, ['probe'], entry.name);
+
+    const blockedOpen = await adapter.openSession({
+      cwd,
+      participantId: 'participant-1',
+      role: 'backend',
+      model: 'fixture-model',
+      effort: entry.effort,
+      writeScope: ['src/**'],
+      executionFence: executionFence(cwd, ['src/**']),
+    });
+    assert.equal(blockedOpen.ok, false, entry.name);
+    assert.equal(blockedOpen.status, 'capability_unavailable', entry.name);
+
+    const blockedResume = await adapter.resumeSession(session, {
+      cwd,
+      participantId: 'participant-1',
+      role: 'backend',
+      model: 'fixture-model',
+      effort: entry.effort,
+    });
+    assert.equal(blockedResume.ok, false, entry.name);
+    assert.equal(blockedResume.status, 'capability_unavailable', entry.name);
+  }
+});
+
+test('code_less_and_nested_auth_shapes_do_not_revoke_capability', async () => {
+  const nestedAuth = {
+    type: 'turn.failed',
+    error: {
+      code: 'authentication_error',
+      message: 'auth.login_required no providers configured',
+    },
+  };
+  const adapter = createCodexAdapter({
+    binary: '/fixture/codex',
+    profile: profile({ version: '0.176.0-alpha.10' }),
+    runCommand: async () => ({
+      exitCode: 1,
+      signal: null,
+      stdout: jsonl([
+        { type: 'thread.started', thread_id: 'nested-auth-envelope' },
+        {
+          type: 'item.completed',
+          item: {
+            id: 'message-nested-auth',
+            type: 'agent_message',
+            text: JSON.stringify(nestedAuth),
+          },
+        },
+        {
+          type: 'result',
+          subtype: 'error',
+          is_error: true,
+          result: `fixture prompt/result text: ${JSON.stringify(nestedAuth)}`,
+        },
+        {
+          type: 'turn.failed',
+          error: {
+            message: 'business failure while discussing authentication and login behavior',
+          },
+        },
+      ]),
+      stderr: [
+        'stale diagnostic text: authentication login',
+        JSON.stringify({ type: 'error', error: nestedAuth.error }),
+      ].join('\n'),
+    }),
+  });
+  const { session } = await openFixtureSession(adapter);
+  const failed = await adapter.startTurn(session, inputFor('turn-nested-auth'));
+
+  assert.equal(failed.ok, false);
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.code, 'turn_failed');
+  assert.equal(adapter.getCapability().verified, true);
+  assert.equal(adapter.getCapability().operations.includes('openSession'), true);
 });
 
 test('codex_app_server_evidence_does_not_verify_the_exec_transport', async () => {

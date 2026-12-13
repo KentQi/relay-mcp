@@ -685,13 +685,161 @@ const unsupported = (adapterId, operation, message = 'operation is not supported
 const permissionDigest = (request) =>
   collabConstraintsDigest(request?.data?.action ?? request?.data ?? request);
 
+const AUTH_CAPABILITY_CODES = new Set([
+  'authentication_error',
+  'auth.login_required',
+  'auth.token_missing',
+  'auth.token_unauthorized',
+  'invalid_api_key',
+  'login_required',
+  'not_logged_in',
+]);
+
+const MODEL_CONFIGURATION_CAPABILITY_CODES = new Set([
+  'auth.model_not_resolved',
+  'auth.provisioning_required',
+  'model_configuration_unavailable',
+  'model_not_configured',
+  'model_not_found',
+  'no_default_model',
+  'no_provider_configured',
+  'provider_not_configured',
+]);
+
+const machineValue = (value) =>
+  typeof value === 'string' && value.trim() !== ''
+    ? value.trim().toLowerCase()
+    : null;
+
+const firstMachineValue = (...values) => {
+  for (const value of values) {
+    const normalized = machineValue(value);
+    if (normalized) return normalized;
+  }
+  return null;
+};
+
+const terminalEventEvidence = (adapterId, raw) => {
+  const type = String(raw?.type || '').toLowerCase();
+  const subtype = String(raw?.subtype || '').toLowerCase();
+  const reason = String(raw?.reason || '').toLowerCase();
+  const resultFailure =
+    type === 'result'
+    && (raw?.is_error === true || subtype === 'error');
+  const resultSuccess =
+    type === 'result'
+    && raw?.is_error !== true
+    && subtype !== 'error';
+  const turnEndedFailure =
+    type === 'turn.ended'
+    && ['failed', 'error'].includes(reason);
+  const turnEndedSuccess =
+    type === 'turn.ended'
+    && ['completed', 'success'].includes(reason);
+
+  if (type === 'turn.completed' || resultSuccess || turnEndedSuccess) {
+    return { terminal: true, success: true, code: null, source: type };
+  }
+
+  if (adapterId === 'codex') {
+    if (type === 'turn.failed') {
+      return {
+        terminal: true,
+        success: false,
+        code: firstMachineValue(raw?.error?.code, raw?.error?.type),
+        source: 'turn.failed.error',
+      };
+    }
+    if (type === 'error') {
+      return {
+        terminal: true,
+        success: false,
+        code: firstMachineValue(raw?.error?.code, raw?.error?.type, raw?.code),
+        source: 'error',
+      };
+    }
+  }
+
+  if (adapterId === 'claude-code') {
+    if (type === 'error') {
+      return {
+        terminal: true,
+        success: false,
+        code: firstMachineValue(raw?.error?.type, raw?.error?.code, raw?.code),
+        source: 'error.error',
+      };
+    }
+    if (resultFailure) {
+      return {
+        terminal: true,
+        success: false,
+        code: firstMachineValue(
+          raw?.api_error_type,
+          raw?.api_error_code,
+          raw?.error?.type,
+          raw?.error?.code,
+          raw?.code,
+        ),
+        source: 'result',
+      };
+    }
+  }
+
+  if (adapterId === 'kimi-code') {
+    if (type === 'error') {
+      return {
+        terminal: true,
+        success: false,
+        code: firstMachineValue(raw?.code, raw?.error?.code, raw?.error?.type),
+        source: 'error',
+      };
+    }
+    if (turnEndedFailure) {
+      return {
+        terminal: true,
+        success: false,
+        code: firstMachineValue(raw?.error?.code, raw?.error?.type, raw?.code),
+        source: 'turn.ended.error',
+      };
+    }
+  }
+
+  return null;
+};
+
+const currentStructuredCapabilityFailure = (adapterId, parsed) => {
+  let current = null;
+  for (const entry of parsed?.events || []) {
+    const evidence = terminalEventEvidence(adapterId, entry.raw);
+    if (!evidence?.terminal) continue;
+    if (evidence.success) {
+      current = null;
+      continue;
+    }
+    if (!evidence.code) {
+      current = null;
+      continue;
+    }
+    const category = AUTH_CAPABILITY_CODES.has(evidence.code)
+      ? 'authentication'
+      : MODEL_CONFIGURATION_CAPABILITY_CODES.has(evidence.code)
+        ? 'model_configuration'
+        : null;
+    current = category
+      ? {
+          category,
+          code: evidence.code,
+          source: evidence.source,
+        }
+      : null;
+  }
+  return current;
+};
+
 const adapterFailureFromProcess = (adapterId, invocation, response) => {
   const text = `${response.stderr || ''}\n${response.stdout || ''}`;
   if (/429|rate.?limit|quota|token plan exhaustion/i.test(text)) {
     return capabilityFailure(adapterId, 'official provider reported a rate limit or exhausted quota');
-  }
-  if (/auth|unauthorized|login|no model configured|no providers configured/i.test(text)) {
-    return capabilityFailure(adapterId, 'official provider authentication or model configuration is unavailable');
   }
   return failure(
     'error',
@@ -1688,11 +1836,30 @@ export const createCliAdapter = (spec) => {
           audit,
         });
       }
+      const structuredCapabilityFailure =
+        currentStructuredCapabilityFailure(adapterId, parsed);
+      if (structuredCapabilityFailure) {
+        const failed = capabilityFailure(
+          adapterId,
+          structuredCapabilityFailure.category === 'authentication'
+            ? `official provider authentication is unavailable (${structuredCapabilityFailure.code})`
+            : `official provider model configuration is unavailable (${structuredCapabilityFailure.code})`,
+        );
+        revokeCapability(failed.message);
+        turn.status = failed.status;
+        session.activeTurn = null;
+        session.turns.push(turn);
+        return {
+          ...failed,
+          ...(capability ? { capability } : {}),
+          structuredFailure: structuredCapabilityFailure,
+          turn,
+          events: turn.events,
+          audit,
+        };
+      }
       if (response.exitCode !== 0) {
         const processFailure = adapterFailureFromProcess(adapterId, { audit }, response);
-        if (processFailure.status === 'capability_unavailable') {
-          revokeCapability(processFailure.message);
-        }
         turn.status = processFailure.status;
         session.activeTurn = null;
         session.turns.push(turn);
