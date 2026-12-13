@@ -6013,6 +6013,81 @@ test('writer_inventory_uses_node_executable_and_real_script_paths', {
   }
 });
 
+test('writer_inventory_fails_closed_when_live_node_executable_probe_is_unavailable', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async (t) => {
+  for (const probeCode of ['EACCES', 'ENOENT']) {
+    await t.test(probeCode, async () => {
+      const root = await makeRoot('relay writer executable probe ');
+      let child = null;
+      let handle = null;
+      try {
+        const entry = path.join(root, 'src', 'index.mjs');
+        await mkdir(path.dirname(entry), { recursive: true });
+        await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+        child = spawn(process.execPath, [entry], {
+          cwd: root,
+          stdio: 'ignore',
+        });
+        await new Promise((resolve, reject) => {
+          child.once('spawn', resolve);
+          child.once('error', reject);
+        });
+        await sleep(50);
+        assert.equal(child.exitCode, null, `${probeCode}: writer child exited before inventory`);
+
+        const startedAt = await execFile('ps', [
+          '-o',
+          'lstart=',
+          '-p',
+          String(child.pid),
+        ]);
+        const {
+          discoverLegacyWriterInventory,
+          startCoordinator,
+        } = await load(COORDINATOR_MODULE);
+        const { registerLegacyWriter } = await load(STORE_MODULE);
+        await registerLegacyWriter(root, {
+          pid: child.pid,
+          startToken: startedAt.stdout.trim(),
+        });
+
+        const writerInventory = async (options) => discoverLegacyWriterInventory({
+          ...options,
+          executableProbe: async (pid) => (
+            pid === child.pid
+              ? { ok: false, code: probeCode }
+              : { ok: true, executable: '/bin/sh' }
+          ),
+        });
+        const started = await startCoordinator({
+          controlRoot: root,
+          writerInventory,
+          brokers: [initiatorBroker()],
+        }).catch((error) => error);
+        if (started && typeof started.close === 'function') {
+          handle = started;
+        }
+        assert.equal(
+          started?.code,
+          'writer_coverage_unknown',
+          `${probeCode}: coordinator must fail closed when the live writer executable is unknown`,
+        );
+      } finally {
+        if (handle) await handle.close().catch(() => {});
+        if (child && child.exitCode == null) {
+          child.kill('SIGTERM');
+          await new Promise((resolve) => child.once('exit', resolve));
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
 test('default_runtime_inventory_detects_an_unregistered_same_repo_writer', async () => {
   const root = await makeRoot();
   let child = null;

@@ -559,14 +559,64 @@ const macExecutableMap = async (pids) => {
   }
 };
 
-const processExecutableInventory = async (pids) => {
+const psExecutableMap = async (pids) => {
   const executables = new Map();
+  if (pids.length === 0) return { executables, trusted: true };
+  const result = await spawnCapture('ps', ['-axo', 'pid=,comm=']);
+  if (!result.ok) return { executables, trusted: false };
+  const requested = new Set(pids);
+  for (const line of result.output.split('\n')) {
+    const match = line.match(/^\s*(\d+)\s+(.+)$/);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (requested.has(pid)) executables.set(pid, match[2].trim());
+  }
+  return { executables, trusted: true };
+};
+
+const controlledExecutableInventory = async (pids, executableProbe) => {
+  const executables = new Map();
+  const misses = new Map();
+  await Promise.all(pids.map(async (pid) => {
+    try {
+      const observed = await executableProbe(pid);
+      if (typeof observed === 'string' && observed.trim()) {
+        executables.set(pid, observed.trim());
+      } else if (
+        observed?.ok === true
+        && typeof observed.executable === 'string'
+        && observed.executable.trim()
+      ) {
+        executables.set(pid, observed.executable.trim());
+      } else {
+        misses.set(pid, observed?.code || 'executable_probe_miss');
+      }
+    } catch (error) {
+      misses.set(pid, error?.code || 'executable_probe_error');
+    }
+  }));
+  return {
+    executables,
+    misses,
+    trusted: typeof executableProbe === 'function',
+  };
+};
+
+const processExecutableInventory = async (pids, { executableProbe = null } = {}) => {
+  if (executableProbe) return controlledExecutableInventory(pids, executableProbe);
+  const executables = new Map();
+  const misses = new Map();
   if (process.platform === 'linux') {
     await Promise.all(pids.map(async (pid) => {
-      const executable = await readlink(`/proc/${pid}/exe`).catch(() => null);
-      if (executable) executables.set(pid, executable);
+      try {
+        const executable = await readlink(`/proc/${pid}/exe`);
+        if (executable) executables.set(pid, executable);
+        else misses.set(pid, 'proc_exe_empty');
+      } catch (error) {
+        misses.set(pid, error?.code || 'proc_exe_unreadable');
+      }
     }));
-    return { executables, trusted: true };
+    return { executables, misses, trusted: true };
   }
   if (process.platform === 'darwin') {
     for (let offset = 0; offset < pids.length; offset += 128) {
@@ -590,15 +640,28 @@ const processExecutableInventory = async (pids) => {
     for (const [pid, executable] of fallback.executables) {
       executables.set(pid, executable);
     }
-    return { executables, trusted: fallback.trusted };
+    const stillMissing = pids.filter((pid) => !executables.has(pid));
+    const psFallback = await psExecutableMap(stillMissing);
+    for (const [pid, executable] of psFallback.executables) {
+      executables.set(pid, executable);
+    }
+    for (const pid of pids) {
+      if (!executables.has(pid)) misses.set(pid, 'proc_pidpath_miss');
+    }
+    return {
+      executables,
+      misses,
+      trusted: fallback.trusted && psFallback.trusted,
+    };
   }
-  const result = await spawnCapture('ps', ['-axo', 'pid=,comm=']);
-  if (!result.ok) return { executables, trusted: false };
-  for (const line of result.output.split('\n')) {
-    const match = line.match(/^\s*(\d+)\s+(.+)$/);
-    if (match) executables.set(Number(match[1]), match[2].trim());
+  const psInventory = await psExecutableMap(pids);
+  for (const [pid, executable] of psInventory.executables) {
+    executables.set(pid, executable);
   }
-  return { executables, trusted: true };
+  for (const pid of pids) {
+    if (!executables.has(pid)) misses.set(pid, 'ps_comm_miss');
+  }
+  return { executables, misses, trusted: psInventory.trusted };
 };
 
 const processCwdInventory = async (pids) => {
@@ -757,7 +820,10 @@ const isDirectRelayEntryExecution = async (command, {
   }
 };
 
-export const discoverLegacyWriterInventory = async ({ controlRoot = null } = {}) => {
+export const discoverLegacyWriterInventory = async ({
+  controlRoot = null,
+  executableProbe = null,
+} = {}) => {
   const result = await spawnCapture('ps', ['-axo', 'pid=,command=']);
   if (!result.ok) {
     coordinatorFailure(
@@ -772,13 +838,43 @@ export const discoverLegacyWriterInventory = async ({ controlRoot = null } = {})
     if (!match) continue;
     processes.push({ pid: Number(match[1]), command: match[2] });
   }
-  const executableInventory = await processExecutableInventory(
-    processes.filter(({ pid }) => pid !== process.pid).map(({ pid }) => pid),
-  );
-  if (!executableInventory.trusted || executableInventory.executables.size === 0) {
+  const inventoriedPids = processes
+    .filter(({ pid }) => pid !== process.pid)
+    .map(({ pid }) => pid);
+  const executableInventory = await processExecutableInventory(inventoriedPids, {
+    executableProbe,
+  });
+  if (!executableInventory.trusted) {
     coordinatorFailure(
       'writer_coverage_unknown',
       'process executable inventory is unavailable; active Relay writers cannot be excluded',
+      { retryable: false },
+    );
+  }
+  const unresolved = [];
+  for (const pid of inventoriedPids) {
+    if (executableInventory.executables.has(pid)) continue;
+    if (!processAlive(pid)) continue;
+    unresolved.push({
+      pid,
+      reason: executableInventory.misses.get(pid) || 'executable_identity_unknown',
+    });
+  }
+  if (unresolved.length > 0) {
+    const detail = unresolved
+      .slice(0, 20)
+      .map(({ pid, reason }) => `${pid}:${reason}`)
+      .join(', ');
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      `process executable identity is unavailable for live pids: ${detail}`,
+      { retryable: false, unresolved },
+    );
+  }
+  if (executableInventory.executables.size === 0) {
+    coordinatorFailure(
+      'writer_coverage_unknown',
+      'process executable inventory is empty; active Relay writers cannot be excluded',
       { retryable: false },
     );
   }
