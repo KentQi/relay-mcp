@@ -55,7 +55,17 @@
         "init_rejects_a_symlink_ledger_without_truncating_its_target",
         "init_refuses_an_empty_ledger_linked_to_another_file",
         "unverifiable_legacy_lock_is_preserved_after_aging",
-        "aged_lock_does_not_evict_a_live_owner",
+        "lock_owner_publication_is_complete_and_rejects_nonregular_inputs",
+        "unverifiable_reclaimer_identity_is_preserved_and_fails_closed",
+        "dead_reclaimer_with_reused_pid_is_recovered_by_start_identity",
+        "aged_lock_does_not_evict_live_owner_with_matching_start_identity",
+        "live_owner_keeps_lock_across_competing_process_timezone_and_locale",
+        "live_legacy_owner_identity_is_preserved_fail_closed",
+        "local_process_start_identity_is_cached_across_locks",
+        "reused_stale_owner_pid_is_reclaimed_by_process_start_identity",
+        "owner_without_process_start_identity_is_preserved_fail_closed",
+        "late_owner_cannot_append_after_lock_generation_changes",
+        "release_failure_preserves_committed_result_and_owner_record",
         "two_processes_cannot_both_acquire_stale_lock",
         "managed_binding_guards_legacy_writers_even_when_coordinator_is_offline",
         "coordinator_persists_accepted_commands_before_disconnect_and_control_plane_stays_responsive",
@@ -88,12 +98,8 @@
         "missing_binding_ledger_fails_closed_once_collaboration_store_exists",
         "legacy_guard_recovers_valid_single_init_record_without_boundary",
         "legacy_guard_allows_pure_root_move_with_stable_identity_and_keeps_forged_identity_blocked",
-        "empty_collab_directory_and_verified_result_runs_keep_legacy_writer_usable",
-        "legacy_writer_guard_version_has_trusted_producer",
-        "cancel_without_finalize_releases_only_own_binding",
-        "different_task_can_claim_during_active_run",
-        "lock_owner_publication_is_complete_and_rejects_nonregular_inputs",
-        "interrupted_stale_lock_recovery_marker_is_preserved",
+        "legacy_guard_rejects_identityless_run_when_stored_root_is_live",
+        "explicit_null_root_identity_preserves_legacy_move_rules",
         "public_result_start_and_control_ledger_coexist_with_actual_legacy_write_without_mutating_authority",
         "legacy_guard_rejects_ambiguous_durable_worktree_authority_even_when_binding_claims_result_mode",
         "legacy_guard_keeps_unbound_durable_worktree_fail_closed_without_mutating_authority",
@@ -102,8 +108,10 @@
         "legacy_guard_requires_verified_control_state_shape_at_reserved_run_id",
         "legacy_guard_rejects_committed_result_row_that_overrides_worktree_run_authority",
         "legacy_guard_uses_boundary_snapshot_while_live_result_writer_has_an_uncommitted_mode_tail",
-        "legacy_guard_rejects_identityless_run_when_stored_root_is_live",
-        "explicit_null_root_identity_preserves_legacy_move_rules"
+        "empty_collab_directory_and_verified_result_runs_keep_legacy_writer_usable",
+        "legacy_writer_guard_version_has_trusted_producer",
+        "cancel_without_finalize_releases_only_own_binding",
+        "different_task_can_claim_during_active_run"
       ]
     },
     {
@@ -163,7 +171,13 @@
         "staged_node_cancel_requires_the_original_request_id",
         "run_cancel_accepts_probe_terminal_evidence_for_a_persisted_turn",
         "probe_rejects_wrong_call_or_turn_until_exact_cancel_retry_recovers",
-        "completed_probe_without_captured_result_never_redispatches"
+        "completed_probe_without_captured_result_never_redispatches",
+        "orphaned_dispatch_without_any_observed_call_ref_never_invents_one",
+        "live_turn_id_cannot_substitute_for_an_unobserved_call_ref",
+        "unrelated_replan_preserves_active_turn_report_compatibility",
+        "dispatch_transaction_rechecks_readiness_after_adapter_selection",
+        "removed_effect_unknown_node_remains_probeable_until_resolved",
+        "plan_replay_preserves_active_node_cancel_and_prior_receipt"
       ]
     },
     {
@@ -384,7 +398,10 @@
         "gate_offline_evidence_status_matches_diagnostic_and_strict_outcomes",
         "gate_runner_negative_evidence_rejects_nonterminal_case_status",
         "gate_production_runner_negative_evidence_is_mandatory",
-        "timed_out_suite_reaps_descendants"
+        "timed_out_suite_reaps_descendants",
+        "gate_rejects_residual_suite_cleanup",
+        "gate_rejects_platform_limitation_suite_cleanup",
+        "offline_canaries_are_observed_from_child"
       ]
     },
     {
@@ -400,7 +417,7 @@
         "runtime_validates_context_root_and_write_scope_before_adapter_invocation",
         "live_and_observation_fence_validators_require_external_bindings",
         "workspace_manager_must_supply_the_expected_result_write_scope",
-        "persisted_official_receipt_without_live_handle_resumes_after_observation_validation",
+        "runtime_resume_passes_verified_live_fence_to_persisted_adapter_session",
         "start_turn_does_not_confer_custody_on_an_adapter_fence_observation",
         "runtime_resume_rejects_a_persisted_fence_before_adapter_invocation",
         "scheduler_binds_p4_receipts_to_a_p5_workspace_and_fixture_fence",
@@ -497,7 +514,9 @@
         "runtime_codex_second_permission_uses_unique_official_request_evidence",
         "turn_timeout_clears_active_turn_and_closes_the_session_transport",
         "legacy_read_only_access_and_caller_sandbox_fields_are_rejected_before_thread_start",
-        "runtime_session_fence_contract_is_persisted_and_revalidated_before_each_turn"
+        "runtime_session_fence_contract_is_persisted_and_revalidated_before_each_turn",
+        "codex_resume_uses_live_runtime_fence_without_injected_transport",
+        "codex_resume_rejects_a_live_fence_that_does_not_match_the_persisted_binding"
       ]
     },
     {
@@ -550,7 +569,13 @@
         "runtime_errors_map_to_provider_unavailable_and_effect_unknown",
         "permission_reply_is_bound_to_session_turn_request_and_exact_option",
         "runtime_kimi_open_and_resume_route_updates_to_the_bound_session",
-        "failed_kimi_restore_keeps_the_previous_session_callback_binding"
+        "failed_kimi_restore_keeps_the_previous_session_callback_binding",
+        "transport_reuse_is_bound_to_the_validated_live_fence",
+        "resume_uses_the_controller_live_fence_and_ignores_adapter_options",
+        "resume_rejects_an_invalid_controller_fence_without_fallback",
+        "cancel_timeout_clears_stale_transport_generation",
+        "resume_model_selection_receipt_rolls_back_previous_binding",
+        "resume_model_selection_throw_rolls_back_previous_binding"
       ]
     },
     {
@@ -592,6 +617,19 @@
         "file_write_requires_current_fence_and_exact_content_before_effect",
         "_actual_result_fence_denies_unapproved_reads_or_reports_absent_backend",
         "_actual_fence_blocks_profile_reads_and_network_or_reports_absent_backend"
+      ]
+    },
+    "posix-process-tree": {
+      "platforms": [
+        "darwin",
+        "linux"
+      ],
+      "strictBlocking": true,
+      "positiveCases": [
+        "timed_out_suite_reaps_descendants"
+      ],
+      "negativeCases": [
+        "gate_fails_on_timeout_signal_or_missing_output"
       ]
     }
   }

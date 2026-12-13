@@ -12,7 +12,6 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 
 export const COLLAB_GATE_SUITES = Object.freeze([
   Object.freeze({ label: 'P1 contract', path: 'scripts/smoke-collab-contract.mjs' }),
@@ -37,12 +36,6 @@ const CASE_MANIFEST_RELATIVE_PATH = path.join(
   'fixtures',
   'collab',
   'collab-gate-cases-v1.json',
-);
-const CAPABILITY_SUPPLEMENT_RELATIVE_PATH = path.join(
-  'scripts',
-  'fixtures',
-  'collab',
-  'process-tree-capability-v1.json',
 );
 
 const sha256Value = (value) => createHash('sha256')
@@ -150,40 +143,17 @@ export const loadCaseInventory = ({
   statFile = statSync,
 } = {}) => {
   const manifestPath = path.join(root, CASE_MANIFEST_RELATIVE_PATH);
-  const capabilitySupplementPath = path.join(root, CAPABILITY_SUPPLEMENT_RELATIVE_PATH);
   if (!fileExists(manifestPath) || !statFile(manifestPath).isFile()) {
     throw new Error(`collaboration case inventory is missing: ${CASE_MANIFEST_RELATIVE_PATH}`);
   }
-  if (!fileExists(capabilitySupplementPath) || !statFile(capabilitySupplementPath).isFile()) {
-    throw new Error(
-      `collaboration capability supplement is missing: ${CAPABILITY_SUPPLEMENT_RELATIVE_PATH}`,
-    );
-  }
   let manifest;
-  let capabilitySupplement;
   try {
     manifest = JSON.parse(readFile(manifestPath, 'utf8'));
   } catch (error) {
     throw new Error(`collaboration case inventory is invalid JSON: ${error?.message || error}`);
   }
-  try {
-    capabilitySupplement = JSON.parse(readFile(capabilitySupplementPath, 'utf8'));
-  } catch (error) {
-    throw new Error(
-      `collaboration capability supplement is invalid JSON: ${error?.message || error}`,
-    );
-  }
   if (manifest?.schemaVersion !== 1 || manifest?.contract !== 'relay-collab-case-inventory-v1') {
     throw new Error('collaboration case inventory has an unsupported contract');
-  }
-  if (
-    capabilitySupplement?.schemaVersion !== 1
-    || capabilitySupplement?.contract !== 'relay-collab-capability-supplement-v1'
-    || !capabilitySupplement?.capabilities
-    || typeof capabilitySupplement.capabilities !== 'object'
-    || Array.isArray(capabilitySupplement.capabilities)
-  ) {
-    throw new Error('collaboration capability supplement has an unsupported contract');
   }
   if (!Array.isArray(manifest.suites) || manifest.suites.length !== COLLAB_GATE_SUITES.length) {
     throw new Error('collaboration case inventory must declare exactly 15 suites');
@@ -209,19 +179,7 @@ export const loadCaseInventory = ({
     allCases.push(...suite.cases);
   }
   const knownCases = new Set(allCases);
-  const capabilities = {
-    ...(manifest.capabilities || {}),
-  };
-  for (const [name, capability] of Object.entries(capabilitySupplement.capabilities)) {
-    if (
-      capabilities[name] !== undefined
-      && !isDeepStrictEqual(capabilities[name], capability)
-    ) {
-      throw new Error(`collaboration capability supplement conflicts with inventory: ${name}`);
-    }
-    capabilities[name] = capability;
-  }
-  for (const [name, capability] of Object.entries(capabilities)) {
+  for (const [name, capability] of Object.entries(manifest.capabilities || {})) {
     if (
       !Array.isArray(capability?.platforms)
       || !Array.isArray(capability?.positiveCases)
@@ -237,10 +195,7 @@ export const loadCaseInventory = ({
       }
     }
   }
-  const canonical = canonicalManifest({
-    ...manifest,
-    capabilities,
-  });
+  const canonical = canonicalManifest(manifest);
   return {
     ...canonical,
     manifestPath,
@@ -272,7 +227,6 @@ export const capabilityStatusesForPlatform = (inventory, {
         : !executableSupported
           ? `missing ${capability.executable}`
           : null,
-      platforms: capability.platforms,
       positiveCases: capability.positiveCases,
       negativeCases: capability.negativeCases,
     }];
