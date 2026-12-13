@@ -2,7 +2,6 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import {
-  chmod,
   link,
   lstat,
   open,
@@ -725,29 +724,38 @@ const normalizeConfig = (value) => {
   };
 };
 
-const ensureHostKey = async (configPath) => {
-  const keyPath = `${configPath}${COLLAB_HOST_KEY_SUFFIX}`;
+const publishFirstHostKey = async (keyPath) => {
   const temporaryKeyPath = path.join(
     path.dirname(keyPath),
     `.${path.basename(keyPath)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`,
   );
-  let handle = null;
+  const handle = await open(temporaryKeyPath, 'wx', PRIVATE_FILE_MODE);
   try {
-    handle = await open(temporaryKeyPath, 'wx', PRIVATE_FILE_MODE);
+    await handle.chmod(PRIVATE_FILE_MODE);
     const key = randomBytes(COLLAB_HOST_KEY_BYTES);
     await handle.writeFile(key.toString('hex'), 'utf8');
     await handle.sync();
-    await handle.close();
-    handle = null;
-    await chmod(temporaryKeyPath, PRIVATE_FILE_MODE);
     try {
       await link(temporaryKeyPath, keyPath);
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
     }
   } finally {
-    await handle?.close().catch(() => {});
-    await rm(temporaryKeyPath, { force: true });
+    try {
+      await handle.close();
+    } finally {
+      await rm(temporaryKeyPath, { force: true });
+    }
+  }
+};
+
+const ensureHostKey = async (configPath) => {
+  const keyPath = `${configPath}${COLLAB_HOST_KEY_SUFFIX}`;
+  try {
+    await lstat(keyPath);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+    await publishFirstHostKey(keyPath);
   }
   const before = await assertPrivateFile(keyPath, 'host key');
   let readHandle = null;

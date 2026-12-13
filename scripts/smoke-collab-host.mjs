@@ -826,6 +826,13 @@ test('first_host_key_is_atomic', async () => {
     const rotated = await load();
     assert.notEqual(rotated.hostConfigGeneration, concurrent[0].hostConfigGeneration);
     assert.equal(await readFile(keyPath, 'utf8'), initialKey);
+    const originalMode = (await stat(fixture.home)).mode & 0o777;
+    try {
+      await chmod(fixture.home, 0o500);
+      assert.equal((await load()).hostConfigGeneration, rotated.hostConfigGeneration);
+    } finally {
+      await chmod(fixture.home, originalMode);
+    }
 
     await writeFile(keyPath, 'incomplete', { mode: 0o600 });
     await chmod(keyPath, 0o600);

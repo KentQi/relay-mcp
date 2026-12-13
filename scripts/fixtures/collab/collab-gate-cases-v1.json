@@ -486,6 +486,7 @@
       "label": "host boundary",
       "cases": [
         "installed host config survives daemon restart and rejects unbound starts",
+        "first_host_key_is_atomic",
         "host config requires the exact private 0600 file mode",
         "host profile rejects secret-like metadata and non-official evidence",
         "host permits executable symlinks after canonical validation and rejects non-executable targets",
