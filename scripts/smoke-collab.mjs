@@ -10,6 +10,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   COLLAB_GATE_SUITES,
+  NODE_TEST_RUNNER_CONTRACT,
+  NODE_TEST_RUNNER_RELATIVE_PATH,
   SOURCE_BINDING_CONTRACT,
   capabilityStatusesForPlatform,
   createOfflineExecutionEnvironment,
@@ -17,6 +19,8 @@ import {
   evaluateSuiteRun,
   isFullGitObjectId,
   loadCaseInventory,
+  offlineGateStatus,
+  strictBlockingCapabilities,
 } from './collab-gate-evidence.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,13 +35,14 @@ const requiredSuites = COLLAB_GATE_SUITES.map(({ label, path: relativePath }) =>
 if (argv.includes('--help') || argv.includes('-h')) {
   console.log([
     'Usage:',
-    '  node scripts/smoke-collab.mjs [--plan|--self-test]',
-    '  node scripts/smoke-collab.mjs --real --profiles <file>',
+    '  node scripts/smoke-collab.mjs [--plan|--self-test] [--strict]',
+    '  node scripts/smoke-collab.mjs --real --profiles <file> [--strict]',
     '',
     'Runs the mandatory P1-P7 collaboration suites sequentially.',
     'A missing suite, failed suite, timeout, signal, or nonzero exit fails the gate.',
     '--plan prints the strict suite manifest without starting child processes.',
     '--self-test checks the gate contract using local test fixtures.',
+    '--strict fails when any required collaboration case does not run.',
     'Real acceptance is currently unavailable pending verified execution and network containment.',
     '--real and --profiles are reserved for the gated P8 workflow.',
     '',
@@ -48,7 +53,7 @@ if (argv.includes('--help') || argv.includes('-h')) {
   process.exit(0);
 }
 
-const supported = new Set(['--plan', '--self-test', '--real']);
+const supported = new Set(['--plan', '--self-test', '--strict', '--real']);
 const unsupported = [];
 let profilesPath = null;
 for (let index = 0; index < argv.length; index += 1) {
@@ -93,6 +98,7 @@ const suiteManifest = requiredSuites.map(([label, relativePath]) => ({
 const planOutput = () => ({
   schemaVersion: 1,
   mode: 'plan',
+  strictRequested: argv.includes('--strict'),
   providerRunsStarted: false,
   childProcessesStarted: false,
   realRequiresFlag: '--real',
@@ -152,7 +158,7 @@ const runFixtureSuite = async (
   mode,
   requiredCases,
   {
-    runnerPath = path.join(ROOT, 'scripts', 'collab-gate-node-test-runner.mjs'),
+    runnerPath = path.join(ROOT, NODE_TEST_RUNNER_RELATIVE_PATH),
     timeoutMs = 10_000,
     caseTimeoutMs = null,
   } = {},
@@ -235,6 +241,7 @@ const runFixtureSuite = async (
   await rm(root, { recursive: true, force: true });
   return {
     ...evaluation,
+    runnerPath: path.relative(ROOT, runnerPath).replaceAll(path.sep, '/'),
     providerLaunchAttempts,
     environmentPolicy: offlineEnvironment.environmentPolicy,
     temporaryHome: offlineEnvironment.temporaryHome,
@@ -340,6 +347,31 @@ const runGateSelfTest = async () => {
     signal: 'suite_signal',
     missingOutput: 'structured_evidence_missing',
   };
+  const productionNegativeEvidence = [
+    'empty',
+    'skipped',
+    'duplicate',
+    'timeout',
+    'caseTimeout',
+    'signal',
+  ];
+  const runnerIntegrity = {
+    contract: NODE_TEST_RUNNER_CONTRACT,
+    path: NODE_TEST_RUNNER_RELATIVE_PATH,
+    mandatory: true,
+    negativeEvidence: Object.fromEntries([
+      ...productionNegativeEvidence,
+      'missingOutput',
+    ].map((name) => [
+      name,
+      {
+        path: 'scripts/fixtures/collab/gate-runner-cases.mjs',
+        runnerPath: controlEvidence[name].runnerPath,
+        status: controlEvidence[name].ok ? 'accepted' : 'rejected',
+        code: controlEvidence[name].code,
+      },
+    ])),
+  };
   if (
     !kimiStdioRequired
     || missingFixture.ok !== false
@@ -360,6 +392,10 @@ const runGateSelfTest = async () => {
     || sourceEligibility.invalid?.code !== 'offline_gate_source_binding_invalid'
     || Object.values(controlEvidence).some(({ providerLaunchAttempts }) => (
       providerLaunchAttempts > 0
+    ))
+    || productionNegativeEvidence.some((name) => (
+      controlEvidence[name].runnerPath !== NODE_TEST_RUNNER_RELATIVE_PATH
+      || controlEvidence[name].ok !== false
     ))
   ) {
     throw new Error(
@@ -382,6 +418,7 @@ const runGateSelfTest = async () => {
     missingSuiteFailureClosed: missingFixture.ok === false,
     duplicateSuiteFailureClosed: duplicateFixture.ok === false,
     offlineEvidenceContract: 'relay-collab-offline-gate-v2',
+    runnerIntegrity,
     gateNonceBinding: true,
     realDelegatesToE2e: true,
     fixtureProcessesStarted: Object.keys(controlEvidence).length,
@@ -599,7 +636,7 @@ const runNodeTest = async (label, relativePath, offlineEnvironment) => {
   const startedAt = new Date().toISOString();
   const evidenceRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-suite-evidence-'));
   const evidencePath = path.join(evidenceRoot, 'evidence.json');
-  const runnerPath = path.join(ROOT, 'scripts', 'collab-gate-node-test-runner.mjs');
+  const runnerPath = path.join(ROOT, NODE_TEST_RUNNER_RELATIVE_PATH);
   const result = await runChild(
     label,
     process.execPath,
@@ -726,6 +763,7 @@ const buildOfflineEvidence = async (
     gateStartedAt,
     launchAccounting,
     sourceStart,
+    strict = false,
   },
 ) => {
   const suites = [];
@@ -772,6 +810,9 @@ const buildOfflineEvidence = async (
     label: suite.label,
     fileSha256: suite.fileSha256,
   }))));
+  const strictReady = suites.every((suite) => suite.caseEvidence.strictReady === true);
+  const strictBlocking = strictBlockingCapabilities(capabilityStatuses);
+  const gateStatus = offlineGateStatus({ strict, strictReady, strictBlocking });
   return {
     schemaVersion: 2,
     contract: 'relay-collab-offline-gate-v2',
@@ -798,7 +839,8 @@ const buildOfflineEvidence = async (
       arch: process.arch,
       git: execFileSync('git', ['--version'], { encoding: 'utf8' }).trim(),
     },
-    status: 'passed',
+    mode: gateStatus.mode,
+    status: gateStatus.status,
     providerRunsStarted: false,
     realAcceptanceStarted: false,
     capabilities: capabilityStatuses,
@@ -818,7 +860,9 @@ const buildOfflineEvidence = async (
         (total, suite) => total + suite.caseEvidence.notRunCases.length,
         0,
       ),
-      strictReady: suites.every((suite) => suite.caseEvidence.strictReady === true),
+      strictReady,
+      strictBlocking,
+      notRunCaseIds: suites.flatMap((suite) => suite.caseEvidence.notRunCases),
     },
     launchAccounting,
     suiteManifestDigest,
@@ -835,7 +879,7 @@ const writeOfflineEvidence = async (target, evidence) => {
   await chmod(target, 0o600);
 };
 
-const executeOfflineGate = async () => {
+const executeOfflineGate = async ({ strict = false } = {}) => {
   const requestedGateNonce = String(process.env.RELAY_COLLAB_OFFLINE_NONCE || '').trim();
   if (requestedGateNonce && !/^[a-f0-9]{32,128}$/i.test(requestedGateNonce)) {
     return {
@@ -906,10 +950,36 @@ const executeOfflineGate = async () => {
       gateStartedAt,
       launchAccounting,
       sourceStart,
+      strict,
     });
     const requestedEvidencePath = process.env.RELAY_COLLAB_OFFLINE_EVIDENCE_OUTPUT;
     if (requestedEvidencePath) {
       await writeOfflineEvidence(path.resolve(requestedEvidencePath), offlineEvidence);
+    }
+    const gateStatus = offlineGateStatus({
+      strict,
+      strictReady: offlineEvidence.summary.strictReady,
+      strictBlocking: offlineEvidence.summary.strictBlocking,
+    });
+    if (!gateStatus.ok) {
+      console.error('\nCollaboration P1-P7 strict gate failed.');
+      for (const blocker of offlineEvidence.summary.strictBlocking) {
+        console.error(
+          `- ${blocker.capability} is ${blocker.reasonCode || 'blocked'}: ${blocker.cases.join(', ')}`,
+        );
+      }
+      if (offlineEvidence.summary.notRunCaseIds.length > 0) {
+        console.error(
+          `Required cases that did not run: ${offlineEvidence.summary.notRunCaseIds.join(', ')}`,
+        );
+      }
+      return {
+        ok: false,
+        exitCode: gateStatus.exitCode,
+        evidence: offlineEvidence,
+        suiteResults,
+        message: 'one or more required collaboration cases did not run in strict mode',
+      };
     }
     if (offlineEvidence.summary.strictReady) {
       console.log('\nCollaboration P1-P7 offline gate passed.');
@@ -1058,7 +1128,8 @@ if (nodeTestMode) {
     }
   });
 } else {
-  const offline = await executeOfflineGate();
+  const strict = argv.includes('--strict');
+  const offline = await executeOfflineGate({ strict });
   if (!offline.ok) {
     process.exit(offline.exitCode);
   }

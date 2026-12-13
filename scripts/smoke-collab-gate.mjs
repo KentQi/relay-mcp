@@ -79,6 +79,16 @@ test('gate_plan_is_inert_and_lists_the_strict_required_suites', () => {
   assert.ok(plan.requiredSuites.some((item) => item.label === 'managed initiator'));
 });
 
+test('gate_strict_plan_is_inert_and_declares_release_policy', () => {
+  const result = run([GATE, '--plan', '--strict']);
+  assert.equal(result.status, 0, result.stderr);
+  const plan = JSON.parse(result.stdout);
+  assert.equal(plan.mode, 'plan');
+  assert.equal(plan.strictRequested, true);
+  assert.equal(plan.providerRunsStarted, false);
+  assert.equal(plan.childProcessesStarted, false);
+});
+
 test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   const result = run([GATE, '--plan']);
   assert.equal(result.status, 0, result.stderr);
@@ -133,6 +143,41 @@ test('gate_distinguishes_capability_unavailable_reasons', () => {
   assert.equal(missingExecutable.status, 'blocked');
   assert.equal(missingExecutable.reasonCode, 'missing_executable');
   assert.notEqual(unsupported.reasonCode, missingExecutable.reasonCode);
+});
+
+test('gate_strict_policy_consumes_strict_blocking_capabilities', () => {
+  const inventory = {
+    capabilities: {
+      mandatory: {
+        platforms: ['darwin'],
+        strictBlocking: true,
+        positiveCases: ['mandatory_positive'],
+        negativeCases: ['mandatory_negative'],
+      },
+      diagnostic: {
+        platforms: ['darwin'],
+        strictBlocking: false,
+        positiveCases: ['diagnostic_positive'],
+        negativeCases: ['diagnostic_negative'],
+      },
+    },
+  };
+  const statuses = capabilityStatusesForPlatform(inventory, {
+    platform: 'linux',
+    executableExists: () => true,
+  });
+  assert.equal(statuses.mandatory.strictBlocking, true);
+  assert.equal(statuses.diagnostic.strictBlocking, false);
+  assert.equal(
+    typeof gateEvidenceApi.strictBlockingCapabilities,
+    'function',
+    'strict blocking capability evaluator is missing',
+  );
+  assert.deepEqual(gateEvidenceApi.strictBlockingCapabilities(statuses), [{
+    capability: 'mandatory',
+    reasonCode: 'unsupported_platform',
+    cases: ['mandatory_positive'],
+  }]);
 });
 
 test('gate_provider_tripwire_uses_argv_and_observes_every_provider', async () => {
@@ -410,6 +455,110 @@ test('gate_normalizes_node22_runner_diagnostics_and_string_skips', () => {
   }).code, 'required_case_missing');
 });
 
+test('gate_offline_evidence_status_matches_diagnostic_and_strict_outcomes', () => {
+  assert.equal(
+    typeof gateEvidenceApi.offlineGateStatus,
+    'function',
+    'offline gate status policy is missing',
+  );
+  assert.deepEqual(
+    gateEvidenceApi.offlineGateStatus({ strict: false, strictReady: false }),
+    {
+      mode: 'diagnostic',
+      status: 'passed',
+      strictReady: false,
+      ok: true,
+      exitCode: 0,
+    },
+  );
+  assert.deepEqual(
+    gateEvidenceApi.offlineGateStatus({ strict: true, strictReady: false }),
+    {
+      mode: 'strict',
+      status: 'blocked',
+      strictReady: false,
+      ok: false,
+      exitCode: 1,
+    },
+  );
+  assert.deepEqual(
+    gateEvidenceApi.offlineGateStatus({ strict: true, strictReady: true }),
+    {
+      mode: 'strict',
+      status: 'passed',
+      strictReady: true,
+      ok: true,
+      exitCode: 0,
+    },
+  );
+  assert.deepEqual(
+    gateEvidenceApi.offlineGateStatus({
+      strict: true,
+      strictReady: true,
+      strictBlocking: [{
+        capability: 'mandatory',
+        reasonCode: 'unsupported_platform',
+        cases: ['mandatory_positive'],
+      }],
+    }),
+    {
+      mode: 'strict',
+      status: 'blocked',
+      strictReady: true,
+      ok: false,
+      exitCode: 1,
+    },
+  );
+});
+
+test('gate_runner_negative_evidence_rejects_nonterminal_case_status', () => {
+  const suitePath = 'scripts/fixtures/collab/gate-runner-cases.mjs';
+  const evidence = {
+    schemaVersion: 1,
+    contract: 'relay-collab-node-test-runner-v1',
+    suitePath,
+    enqueued: [{
+      name: 'gate_fixture_required_pass',
+      caseId: 'gate_fixture_required_pass',
+      status: 'enqueued',
+      skip: false,
+      todo: false,
+    }],
+    cases: [{
+      name: 'gate_fixture_required_pass',
+      caseId: 'gate_fixture_required_pass',
+      status: 'enqueued',
+      skip: false,
+      todo: false,
+      signal: null,
+    }],
+    runnerFailures: [],
+    missingTerminal: [],
+    duplicates: [],
+    summary: {
+      success: true,
+      counts: {
+        tests: 1,
+        suites: 0,
+        passed: 1,
+        failed: 0,
+        cancelled: 0,
+        skipped: 0,
+        todo: 0,
+        topLevel: 1,
+      },
+    },
+  };
+  const result = evaluateSuiteRun({
+    suitePath,
+    requiredCases: ['gate_fixture_required_pass'],
+    processResult: { exitCode: 0, signal: null, timedOut: false },
+    evidence,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'case_terminal_missing');
+});
+
 test('gate_node22_diagnostic_fallback_remains_failed_on_nonzero_exit_counts', () => {
   const accumulator = createNodeTestEvidenceAccumulator({
     suitePath: 'scripts/fixtures/collab/gate-runner-cases.mjs',
@@ -498,6 +647,7 @@ test('gate_help_is_inert', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /--plan/);
   assert.match(result.stdout, /--self-test/);
+  assert.match(result.stdout, /--strict/);
   assert.match(
     result.stdout,
     /node scripts\/smoke-collab\.mjs --real --profiles <file>/,
@@ -550,6 +700,54 @@ test('gate_self_test_rejects_missing_or_duplicate_suites_with_fixture_only_child
   assert.equal(
     summary.sourceBindingControls.invalid.code,
     'offline_gate_source_binding_invalid',
+  );
+});
+
+test('gate_production_runner_negative_evidence_is_mandatory', () => {
+  const result = run([GATE, '--self-test']);
+  assert.equal(result.status, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.runnerIntegrity?.mandatory, true);
+  assert.equal(
+    summary.runnerIntegrity?.path,
+    'scripts/collab-gate-node-test-runner.mjs',
+  );
+  assert.equal(
+    summary.runnerIntegrity?.contract,
+    'relay-collab-node-test-runner-v1',
+  );
+  for (const [name, expectedCode] of Object.entries({
+    empty: 'case_set_empty',
+    skipped: 'case_skipped',
+    duplicate: 'duplicate_case',
+    timeout: 'suite_timeout',
+    caseTimeout: 'suite_exit_nonzero',
+    signal: 'suite_signal',
+  })) {
+    assert.equal(
+      summary.runnerIntegrity?.negativeEvidence?.[name]?.path,
+      'scripts/fixtures/collab/gate-runner-cases.mjs',
+    );
+    assert.equal(
+      summary.runnerIntegrity.negativeEvidence[name].runnerPath,
+      'scripts/collab-gate-node-test-runner.mjs',
+    );
+    assert.equal(
+      summary.runnerIntegrity.negativeEvidence[name].status,
+      'rejected',
+    );
+    assert.equal(
+      summary.runnerIntegrity.negativeEvidence[name].code,
+      expectedCode,
+    );
+  }
+  assert.equal(
+    summary.runnerIntegrity.negativeEvidence.missingOutput.status,
+    'rejected',
+  );
+  assert.equal(
+    summary.runnerIntegrity.negativeEvidence.missingOutput.code,
+    'structured_evidence_missing',
   );
 });
 
