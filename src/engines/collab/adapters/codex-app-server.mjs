@@ -6,6 +6,10 @@ import {
   OBSERVABLE_ADAPTER_OPERATIONS,
   collabConstraintsDigest,
 } from '../contract.mjs';
+import {
+  isTrustedCollabExecutionFence,
+  validateCollabExecutionFenceHandle,
+} from '../execution-fence.mjs';
 import { spawnJsonlRpc } from './jsonl-rpc.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 import {
@@ -297,13 +301,13 @@ const normalizedResultText = (text) => {
 
 const runVersionProbe = ({
   binary,
+  args = ['--version'],
   cwd,
   env,
   timeoutMs,
   terminationGraceMs,
 }) =>
   new Promise((resolve) => {
-    const args = ['--version'];
     const child = spawn(binary, args, {
       cwd,
       env,
@@ -480,6 +484,12 @@ const verifyThreadResponse = (result, session) => {
 
 export const createCodexAppServerAdapter = (options = {}) => {
   const profile = options.profile || {};
+  const transportFactory = typeof options.transportFactory === 'function'
+    ? options.transportFactory
+    : null;
+  const versionProbeRunner = typeof options.versionProbe === 'function'
+    ? options.versionProbe
+    : null;
   if (profile.transport !== undefined && profile.transport !== CODEX_APP_SERVER_TRANSPORT) {
     throw new Error(
       `Codex app-server factory requires transport ${CODEX_APP_SERVER_TRANSPORT}; received ${profile.transport}`,
@@ -510,6 +520,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
     sessions: new WeakMap(),
   };
   const runtimeMap = state.sessions;
+  const executionFenceHandles = new WeakMap();
   const requestTimeoutMs = boundedTimeout(options.requestTimeoutMs, 30_000);
   const turnTimeoutMs = boundedTimeout(options.turnTimeoutMs, 10 * 60_000);
   const continuationTimeoutMs = boundedTimeout(
@@ -539,18 +550,55 @@ export const createCodexAppServerAdapter = (options = {}) => {
     return success('ready', { result: state.verifiedProfile });
   };
 
-  const validateContextExecutionFence = async (context, cwd) => {
-    if (context.executionFence === undefined || context.executionFence === null) {
-      return success('verified', { record: null });
+  const validateLaunchFence = async (candidate, {
+    workspaceRoot,
+    writeScope,
+    userId,
+    grantVersion,
+    allowInjectedOmission = false,
+  }) => {
+    if (!candidate && transportFactory && allowInjectedOmission) {
+      return success('ready', { handle: null, record: null });
     }
-    const record = executionFenceRecord(context.executionFence);
+    if (!candidate) {
+      return failure(
+        'capability_unavailable',
+        'execution_fence_required',
+        'a trusted execution fence is required before provider launch',
+      );
+    }
+    if (!transportFactory) {
+      if (!isTrustedCollabExecutionFence(candidate)) {
+        return failure(
+          'capability_unavailable',
+          'execution_fence_required',
+          'a trusted execution fence is required before provider launch',
+        );
+      }
+      const checked = await validateCollabExecutionFenceHandle(candidate, {
+        workspaceRoot,
+        writeScope,
+        userId,
+        grantVersion,
+      });
+      if (!checked.ok) {
+        return failure(
+          checked.status || 'capability_unavailable',
+          checked.code || 'execution_fence_required',
+          checked.message || 'execution fence validation failed',
+        );
+      }
+      return success('ready', {
+        handle: candidate,
+        record: executionFenceRecord(candidate),
+      });
+    }
     if (
-      !record
-      || record.verified !== true
-      || typeof record.backend !== 'string'
-      || record.backend.trim() === ''
-      || typeof record.workspaceRoot !== 'string'
-      || !Array.isArray(record.writeScope)
+      candidate.verified !== true
+      || typeof candidate.backend !== 'string'
+      || candidate.backend.trim() === ''
+      || typeof candidate.workspaceRoot !== 'string'
+      || !Array.isArray(candidate.writeScope)
     ) {
       return failure(
         'capability_unavailable',
@@ -558,8 +606,8 @@ export const createCodexAppServerAdapter = (options = {}) => {
         'verified execution fence with backend, workspaceRoot, and writeScope is required',
       );
     }
-    const fenceRoot = await realpath(record.workspaceRoot).catch(() => null);
-    if (fenceRoot !== cwd) {
+    const fenceRoot = await realpath(candidate.workspaceRoot).catch(() => null);
+    if (fenceRoot !== workspaceRoot) {
       return failure(
         'capability_unavailable',
         'execution_fence_mismatch',
@@ -567,8 +615,8 @@ export const createCodexAppServerAdapter = (options = {}) => {
       );
     }
     if (
-      collabConstraintsDigest(record.writeScope)
-      !== collabConstraintsDigest(context.writeScope || [])
+      collabConstraintsDigest(candidate.writeScope)
+      !== collabConstraintsDigest(writeScope || [])
     ) {
       return failure(
         'invalid_request',
@@ -577,9 +625,9 @@ export const createCodexAppServerAdapter = (options = {}) => {
       );
     }
     if (
-      context.userId !== undefined
-      && record.userId !== undefined
-      && context.userId !== record.userId
+      userId !== undefined
+      && candidate.userId !== undefined
+      && userId !== candidate.userId
     ) {
       return failure(
         'user_constraint_violation',
@@ -588,9 +636,9 @@ export const createCodexAppServerAdapter = (options = {}) => {
       );
     }
     if (
-      context.grantVersion !== undefined
-      && record.grantVersion !== undefined
-      && context.grantVersion !== record.grantVersion
+      grantVersion !== undefined
+      && candidate.grantVersion !== undefined
+      && grantVersion !== candidate.grantVersion
     ) {
       return failure(
         'capability_unavailable',
@@ -598,14 +646,38 @@ export const createCodexAppServerAdapter = (options = {}) => {
         'execution fence grantVersion does not match the managed session',
       );
     }
-    record.workspaceRoot = fenceRoot;
+    return success('ready', {
+      handle: candidate,
+      record: executionFenceRecord(candidate),
+    });
+  };
+
+  const validateContextExecutionFence = async (context, cwd) => {
+    const candidate = context.executionFence || options.executionFence || null;
+    const checked = await validateLaunchFence(candidate, {
+      workspaceRoot: cwd,
+      writeScope: context.writeScope || [],
+      userId: context.userId,
+      grantVersion: context.grantVersion,
+      allowInjectedOmission: true,
+    });
+    if (!checked.ok) return checked;
+    const record = checked.record;
+    if (!record) {
+      return success('verified', {
+        record: null,
+        handle: checked.handle,
+        binding: null,
+      });
+    }
     return success('verified', {
       record,
+      handle: checked.handle,
       binding: {
         digest: collabConstraintsDigest(record),
         writeScopeDigest: collabConstraintsDigest(record.writeScope),
         backend: record.backend,
-        workspaceRoot: fenceRoot,
+        workspaceRoot: await realpath(record.workspaceRoot),
         userId: record.userId ?? null,
         grantVersion: record.grantVersion ?? null,
       },
@@ -684,7 +756,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
     return null;
   };
 
-  const startRuntime = async (session, handlers = {}) => {
+  const startRuntime = async (session, handlers = {}, executionFence = null) => {
     const args = appServerArgs({
       workspaceRoot: session.cwd,
       permissionProfile: session.permissionProfile,
@@ -692,6 +764,17 @@ export const createCodexAppServerAdapter = (options = {}) => {
       supportsEffort: state.currentCapability.supportsEffort === true,
     });
     const env = minimalAdapterEnvironment(options.env);
+    const fenceCheck = await validateLaunchFence(
+      executionFence || options.executionFence || null,
+      {
+        workspaceRoot: session.cwd,
+        writeScope: session.writeScope || [],
+        userId: session.userId,
+        grantVersion: session.grantVersion,
+        allowInjectedOmission: true,
+      },
+    );
+    if (!fenceCheck.ok) return fenceCheck;
     const runtime = {
       rpc: null,
       initialized: null,
@@ -708,7 +791,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
       envKeys: Object.keys(env).sort(),
       argv: [binary, ...args],
     };
-    runtime.rpc = spawnJsonlRpc({
+    const transportOptions = {
       command: binary,
       args,
       cwd: session.cwd,
@@ -731,7 +814,19 @@ export const createCodexAppServerAdapter = (options = {}) => {
           message: safeMessage(error),
         };
       },
-    });
+    };
+    runtime.rpc = transportFactory
+      ? transportFactory(transportOptions)
+      : spawnJsonlRpc({
+          ...transportOptions,
+          executionFence: fenceCheck.handle,
+        });
+    if (runtime.rpc?.command) {
+      runtime.argv = [
+        runtime.rpc.command,
+        ...(Array.isArray(runtime.rpc.args) ? runtime.rpc.args : []),
+      ];
+    }
     try {
       runtime.initialized = await runtime.rpc.request('initialize', {
         clientInfo: CLIENT_INFO,
@@ -1146,13 +1241,39 @@ export const createCodexAppServerAdapter = (options = {}) => {
         return capabilityFailure(safeMessage(error));
       }
       const env = minimalAdapterEnvironment(options.env);
-      const version = await runVersionProbe({
-        binary,
-        cwd: workspace,
-        env,
-        timeoutMs: versionTimeoutMs,
-        terminationGraceMs,
+      const probeFence = input.executionFence || options.executionFence || null;
+      const fenceCheck = await validateLaunchFence(probeFence, {
+        workspaceRoot: workspace,
+        writeScope: probeFence?.writeScope || [],
+        userId: input.userId,
+        grantVersion: input.grantVersion,
+        allowInjectedOmission: Boolean(transportFactory && versionProbeRunner),
       });
+      if (!fenceCheck.ok) return fenceCheck;
+      const version = versionProbeRunner
+        ? await versionProbeRunner({
+            binary,
+            args: ['--version'],
+            cwd: workspace,
+            env,
+            timeoutMs: versionTimeoutMs,
+            terminationGraceMs,
+          })
+        : await (() => {
+            const invocation = fenceCheck.handle.wrapInvocation({
+              binary,
+              args: ['--version'],
+              cwd: workspace,
+            });
+            return runVersionProbe({
+              binary: invocation.binary,
+              args: invocation.args,
+              cwd: workspace,
+              env,
+              timeoutMs: versionTimeoutMs,
+              terminationGraceMs,
+            });
+          })();
       const actualVersion = extractCodexVersion(version.stdout);
       if (
         version.exitCode !== 0
@@ -1177,13 +1298,16 @@ export const createCodexAppServerAdapter = (options = {}) => {
 
       const probeSession = {
         cwd: workspace,
+        writeScope: [...(probeFence?.writeScope || [])],
         model: profile.defaultModel || null,
         effort: profile.defaultEffort || null,
         permissionProfile,
         role: 'probe',
         participantId: 'relay-probe',
+        userId: input.userId ?? probeFence?.userId,
+        grantVersion: input.grantVersion ?? probeFence?.grantVersion,
       };
-      const started = await startRuntime(probeSession);
+      const started = await startRuntime(probeSession, {}, fenceCheck.handle);
       if (!started.ok) return started;
       let permissionProfiles;
       try {
@@ -1365,6 +1489,9 @@ export const createCodexAppServerAdapter = (options = {}) => {
         events: [],
         audit: [],
       };
+      if (executionFence.handle) {
+        executionFenceHandles.set(session, executionFence.handle);
+      }
       defineRuntimeField(
         session,
         'permissionApprovalConsumer',
@@ -1375,7 +1502,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
       const started = await startRuntime(session, {
         onNotification: (message) => handleNotification(session, message),
         onRequest: (message) => handleServerRequest(session, message),
-      });
+      }, executionFence.handle);
       if (!started.ok) return started;
       const runtime = started.runtime;
       runtimeMap.set(session, runtime);
@@ -1437,6 +1564,20 @@ export const createCodexAppServerAdapter = (options = {}) => {
     async resumeSession(session, expected = {}) {
       const verifiedSession = await verifySession(session, expected);
       if (!verifiedSession.ok) return verifiedSession;
+      const launchFence = await validateLaunchFence(
+        executionFenceHandles.get(session) || options.executionFence || null,
+        {
+          workspaceRoot: session.cwd,
+          writeScope: session.writeScope || [],
+          userId: session.userId,
+          grantVersion: session.grantVersion,
+          allowInjectedOmission: true,
+        },
+      );
+      if (!launchFence.ok) return launchFence;
+      if (launchFence.handle && !executionFenceHandles.has(session)) {
+        executionFenceHandles.set(session, launchFence.handle);
+      }
       if (!session.officialRef) {
         session.historyRefs ||= [];
         session.rebuiltFrom ||= session.historyRefs.at(-1) || null;
@@ -1467,7 +1608,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
       const started = await startRuntime(session, {
         onNotification: (message) => handleNotification(session, message),
         onRequest: (message) => handleServerRequest(session, message),
-      });
+      }, launchFence.handle);
       if (!started.ok) return started;
       runtime = started.runtime;
       runtimeMap.set(session, runtime);
