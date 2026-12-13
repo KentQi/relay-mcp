@@ -2110,7 +2110,7 @@ export const createKimiAcpAdapter = (options = {}) => {
       }
     },
 
-    async readEvents(turn, cursor = 0) {
+    async readEvents(turn, cursor = 0, recovery = null) {
       if (!turn || turn.adapterId !== KIMI_ACP_ADAPTER_ID || !Array.isArray(turn.events)) {
         return failure(
           'invalid_request',
@@ -2118,7 +2118,7 @@ export const createKimiAcpAdapter = (options = {}) => {
           'turn belongs to another adapter',
         );
       }
-      const events = recoveryEventWindow(turn.events, cursor);
+      const events = recoveryEventWindow(turn.events, cursor, recovery);
       return success('events', {
         turn,
         result: {

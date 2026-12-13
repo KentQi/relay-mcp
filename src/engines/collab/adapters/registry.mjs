@@ -1809,11 +1809,11 @@ export const createCliAdapter = (spec) => {
       });
     },
 
-    async readEvents(turn, cursor = 0) {
+    async readEvents(turn, cursor = 0, recovery = null) {
       if (!turn || !Array.isArray(turn.events)) {
         return failure('invalid_request', 'invalid_request', 'turn is missing its event log');
       }
-      const events = recoveryEventWindow(turn.events, cursor);
+      const events = recoveryEventWindow(turn.events, cursor, recovery);
       return success('events', {
         events,
         nextCursor: recoveryNextCursor(events, cursor),

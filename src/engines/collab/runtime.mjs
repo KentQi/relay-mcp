@@ -2,6 +2,7 @@ import { realpath } from 'node:fs/promises';
 import {
   collabConstraintsDigest,
   collabWriteScopeAllows,
+  normalizeCollabWriteScope,
 } from './contract.mjs';
 import {
   isTrustedCollabExecutionFence,
@@ -15,6 +16,7 @@ import {
   executionPolicyForProfile,
   validateExecutionAction,
 } from './permissions.mjs';
+import { recoveryCursor } from './adapters/recovery-window.mjs';
 
 const clone = (value) => structuredClone(value);
 
@@ -173,6 +175,10 @@ const nonEmptyString = (value) => (
 );
 
 const trustedNodeProjection = (node) => {
+  const scope = normalizeCollabWriteScope(
+    node?.writeScope,
+    'trustedNode.writeScope',
+  );
   if (
     !node
     || typeof node !== 'object'
@@ -182,8 +188,7 @@ const trustedNodeProjection = (node) => {
     || node.nodeRevision < 1
     || !Number.isInteger(node.grantVersion)
     || node.grantVersion < 1
-    || !Array.isArray(node.writeScope)
-    || node.writeScope.some((scope) => typeof scope !== 'string')
+    || !scope.ok
   ) {
     return null;
   }
@@ -192,7 +197,7 @@ const trustedNodeProjection = (node) => {
     participantId: node.participantId,
     nodeRevision: node.nodeRevision,
     grantVersion: node.grantVersion,
-    writeScope: [...node.writeScope],
+    writeScope: scope.value,
   };
 };
 
@@ -528,10 +533,18 @@ export class CollabRuntime {
       return failure('invalid_request', 'invalid_request', 'run state is required');
     }
     const runId = state.run.runId;
+    const invalidateTrustedState = () => {
+      this.trustedStates.delete(runId);
+      this.startGrants.delete(runId);
+      for (const key of this.approvalStores.keys()) {
+        if (key.startsWith(`${runId}\0`)) this.approvalStores.delete(key);
+      }
+    };
     const projectedNodes = Array.isArray(state.run.nodes)
       ? state.run.nodes.map(trustedNodeProjection)
       : [];
     if (projectedNodes.some((node) => node === null)) {
+      invalidateTrustedState();
       return failure(
         'runtime_state_corrupt',
         'runtime_state_corrupt',
@@ -546,6 +559,7 @@ export class CollabRuntime {
         !projectedManagedNode
         || projectedManagedNode.participantId !== managedParticipantId
       ) {
+        invalidateTrustedState();
         return failure(
           'runtime_state_corrupt',
           'runtime_state_corrupt',
@@ -703,6 +717,23 @@ export class CollabRuntime {
     const authorizedNode = authorizedNodes
       ? authorizedNodes.find((candidate) => candidate?.nodeId === node?.nodeId)
       : null;
+    const nodeScope = normalizeCollabWriteScope(
+      node?.writeScope ?? [],
+      'node.writeScope',
+    );
+    const authorizedNodeScope = authorizedNode
+      ? normalizeCollabWriteScope(
+          authorizedNode.writeScope ?? [],
+          'trustedNode.writeScope',
+        )
+      : null;
+    if (!nodeScope.ok || (authorizedNode && !authorizedNodeScope?.ok)) {
+      return normalizedFailure(
+        !nodeScope.ok ? nodeScope : authorizedNodeScope,
+        'prepareWorkspace',
+        'invalid_request',
+      );
+    }
     if (run.mode === 'result' && authorizedNodes) {
       if (!authorizedNode) {
         return failure(
@@ -724,8 +755,8 @@ export class CollabRuntime {
         );
       }
       if (
-        collabConstraintsDigest(node?.writeScope || [])
-        !== collabConstraintsDigest(authorizedNode.writeScope || [])
+        collabConstraintsDigest(nodeScope.value)
+        !== collabConstraintsDigest(authorizedNodeScope.value)
       ) {
         return failure(
           'paused',
@@ -735,8 +766,8 @@ export class CollabRuntime {
       }
     }
     const resultWriteScope = run.mode === 'result'
-      ? [...(authorizedNode?.writeScope || [])]
-      : [...(node?.writeScope || [])];
+      ? [...authorizedNodeScope.value]
+      : [...nodeScope.value];
     const startGrant = this.startGrantFor(run.runId);
     const common = {
       runId: run.runId,
@@ -760,7 +791,7 @@ export class CollabRuntime {
           ...common,
           expectedBranch: run.branch || null,
           expectedHead: run.expectedHead || null,
-          writeScope: node.writeScope || [],
+          writeScope: nodeScope.value,
           gitInputs: run.gitInputs || [],
           acceptedArtifacts: requestedArtifacts,
         })
@@ -789,7 +820,7 @@ export class CollabRuntime {
     // Only the injected workspace manager reaches this branch. Persisted
     // sessions and adapter output are checked later as observations.
     const expectedWriteScope = run.mode === 'worktree'
-      ? node.writeScope
+      ? nodeScope.value
       : resultWriteScope;
     if (
       run.mode === 'result'
@@ -2077,7 +2108,7 @@ export class CollabRuntime {
     };
   }
 
-  async readEvents(adapter, turn, cursor = 0) {
+  async readEvents(adapter, turn, cursor = 0, recovery = null) {
     if (typeof adapter?.readEvents !== 'function') {
       return failure(
         'capability_unavailable',
@@ -2086,7 +2117,7 @@ export class CollabRuntime {
       );
     }
     try {
-      return await adapter.readEvents(turn, cursor);
+      return await adapter.readEvents(turn, cursor, recovery);
     } catch (error) {
       return failure(
         'error',
@@ -2660,7 +2691,25 @@ export class CollabRuntime {
       adapterId: pendingApproval.adapterId,
       events: [],
     };
-    const read = await this.readEvents(adapter, officialTurn, cursor);
+    const approvalDigest = collabConstraintsDigest({
+      approvalId: pendingApproval?.approvalId,
+      officialRequestId: pendingApproval?.officialRequestId,
+      runId: pendingApproval?.runId,
+      nodeId: pendingApproval?.nodeId,
+      turnId: pendingApproval?.turnId,
+      participantId: pendingApproval?.participantId,
+      decision: pendingApproval?.decision,
+      actionDigest: pendingApproval?.actionDigest,
+      providerActionDigest: pendingApproval?.providerActionDigest,
+      grantVersion: pendingApproval?.grantVersion,
+      expiresAt: pendingApproval?.expiresAt,
+    });
+    const read = await this.readEvents(adapter, officialTurn, cursor, {
+      officialRequestId: pendingApproval?.officialRequestId,
+      approvalId: pendingApproval?.approvalId,
+      approvalDigest,
+      turnId: pendingApproval?.turnId,
+    });
     if (!read?.ok) return normalizedFailure(read, 'readEvents');
     const events = Array.isArray(read.events)
       ? sanitize(read.events)
@@ -2758,11 +2807,9 @@ export class CollabRuntime {
     ) || null;
     const termination = terminationEntry?.data
       ?? terminationEvidenceOf({ turn: officialTurn });
-    const acknowledgedRequestIds = new Set(
-      acknowledgements
-        .map((event) => event?.data?.officialRequestId)
-        .filter((officialRequestId) => typeof officialRequestId === 'string' && officialRequestId),
-    );
+    const acknowledgedRequestIds = new Set([
+      exactAcknowledgement.data.officialRequestId,
+    ]);
     const permissionEvents = events.filter((event) => (
       event?.type === 'permission_request'
       && Number.isSafeInteger(event.seq)
@@ -2847,7 +2894,7 @@ export class CollabRuntime {
           acknowledgement: clone(exactAcknowledgement),
         },
         termination: clone(terminationEntry?.data || null),
-        cursor: events.at(-1)?.seq ?? cursor,
+        cursor: recoveryCursor(read, events, cursor),
       });
     }
     if (!termination) {
@@ -2858,7 +2905,7 @@ export class CollabRuntime {
           events: clone(events),
           acknowledgement: clone(exactAcknowledgement),
         },
-        cursor: events.at(-1)?.seq ?? cursor,
+        cursor: recoveryCursor(read, events, cursor),
       });
     }
     if (pendingApproval.decision === 'deny') {
@@ -2870,7 +2917,7 @@ export class CollabRuntime {
           acknowledgement: clone(exactAcknowledgement),
         },
         termination: clone(termination),
-        cursor: events.at(-1)?.seq ?? cursor,
+        cursor: recoveryCursor(read, events, cursor),
       });
     }
     if (!resultEntry) {
@@ -2906,7 +2953,7 @@ export class CollabRuntime {
         acknowledgement: clone(exactAcknowledgement),
       },
       termination: clone(termination),
-      cursor: events.at(-1)?.seq ?? cursor,
+      cursor: recoveryCursor(read, events, cursor),
     });
   }
 

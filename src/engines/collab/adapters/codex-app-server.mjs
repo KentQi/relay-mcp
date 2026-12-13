@@ -1874,11 +1874,11 @@ export const createCodexAppServerAdapter = (options = {}) => {
       return completeTurn(session, turn);
     },
 
-    async readEvents(turn, cursor = 0) {
+    async readEvents(turn, cursor = 0, recovery = null) {
       if (!turn || !Array.isArray(turn.events)) {
         return failure('invalid_request', 'invalid_request', 'turn is missing its event log');
       }
-      const events = recoveryEventWindow(turn.events, cursor);
+      const events = recoveryEventWindow(turn.events, cursor, recovery);
       const nextCursor = recoveryNextCursor(events, cursor);
       return success('events', {
         result: { events, nextCursor },

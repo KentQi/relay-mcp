@@ -28,6 +28,7 @@ import {
   writeFileAtomic,
 } from '../../util.mjs';
 import { ensureGitignoreBaseline } from '../../config.mjs';
+import { normalizeCollabWriteScope } from './contract.mjs';
 import {
   isGitObjectId,
   readGitObjectFormat,
@@ -2339,6 +2340,15 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
     if (!Array.isArray(writeScope) || writeScope.some((item) => typeof item !== 'string')) {
       return failure('invalid_request', 'invalid_request', 'writeScope must be an array of paths');
     }
+    const normalizedWriteScope = normalizeCollabWriteScope(writeScope);
+    if (!normalizedWriteScope.ok) {
+      return failure(
+        'invalid_request',
+        'invalid_request',
+        normalizedWriteScope.message || 'writeScope is invalid',
+      );
+    }
+    writeScope = normalizedWriteScope.value;
     if (userId !== null && (typeof userId !== 'string' || userId.trim() === '')) {
       return failure('invalid_request', 'invalid_request', 'userId must be a non-empty string');
     }
@@ -2711,6 +2721,15 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
     if (!Array.isArray(writeScope) || writeScope.some((item) => typeof item !== 'string')) {
       return failure('invalid_request', 'invalid_request', 'writeScope must be an array of paths');
     }
+    const normalizedWriteScope = normalizeCollabWriteScope(writeScope);
+    if (!normalizedWriteScope.ok) {
+      return failure(
+        'invalid_request',
+        'invalid_request',
+        normalizedWriteScope.message || 'writeScope is invalid',
+      );
+    }
+    writeScope = normalizedWriteScope.value;
     const root = await resolveRoot();
     const objectFormat = await readGitObjectFormat(root);
     if (!objectFormat) {
@@ -2863,7 +2882,10 @@ export const createCollabWorktreeManager = ({ controlRoot, captureAuthority = nu
         });
         if (!restored.ok) return restored;
         return success('ready', {
-          workspace: publicWorktree(previous, restored.fence),
+          workspace: publicWorktree({
+            ...previous,
+            writeScope,
+          }, restored.fence),
           reused: true,
         });
       }

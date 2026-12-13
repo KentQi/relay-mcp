@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import {
   collabConstraintsDigest,
   normalizeCollabRequest,
+  normalizeCollabWriteScope,
 } from './contract.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -137,10 +138,19 @@ export const validateCollabExecutionFenceHandle = async (
   ) {
     return sessionFenceMismatch('a live trusted execution fence is required');
   }
+  const liveScope = normalizeCollabWriteScope(
+    value.writeScope,
+    'executionFence.writeScope',
+  );
+  const expectedScope = normalizeCollabWriteScope(
+    writeScope,
+    'expectedWriteScope',
+  );
   if (
-    !Array.isArray(writeScope)
-    || collabConstraintsDigest(value.writeScope)
-      !== collabConstraintsDigest(writeScope)
+    !liveScope.ok
+    || !expectedScope.ok
+    || collabConstraintsDigest(liveScope.value)
+      !== collabConstraintsDigest(expectedScope.value)
   ) {
     return sessionFenceMismatch('execution fence writeScope changed');
   }
@@ -218,7 +228,7 @@ export const validateCollabExecutionFenceHandle = async (
     executable,
     factoryIssued: !brandedFence,
     workspaceRoot: liveRoot,
-    scopeDigest: collabConstraintsDigest(value.writeScope),
+    scopeDigest: collabConstraintsDigest(liveScope.value),
     filesystemIdentity,
   });
 };
@@ -260,9 +270,19 @@ export const validateCollabExecutionFenceObservation = async (
   ) {
     return sessionFenceMismatch('session execution fence bindings are missing');
   }
+  const liveScope = normalizeCollabWriteScope(
+    value.writeScope,
+    'executionFence.writeScope',
+  );
+  const expectedScope = normalizeCollabWriteScope(
+    writeScope,
+    'expectedWriteScope',
+  );
   if (
-    collabConstraintsDigest(value.writeScope)
-    !== collabConstraintsDigest(writeScope)
+    !liveScope.ok
+    || !expectedScope.ok
+    || collabConstraintsDigest(liveScope.value)
+      !== collabConstraintsDigest(expectedScope.value)
   ) {
     return sessionFenceMismatch('session execution fence writeScope changed');
   }
@@ -289,7 +309,7 @@ export const validateCollabExecutionFenceObservation = async (
     live: false,
     executable: false,
     workspaceRoot: liveRoot,
-    scopeDigest: collabConstraintsDigest(value.writeScope),
+    scopeDigest: collabConstraintsDigest(liveScope.value),
   });
 };
 

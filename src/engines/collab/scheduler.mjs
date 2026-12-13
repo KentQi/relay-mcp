@@ -1528,7 +1528,16 @@ export class CollabScheduler {
 
   async #authorize(request, { identity: suppliedIdentity = null } = {}) {
     const recovered = await this.store.recover(request.runId);
-    this.runtime.captureTrustedState(recovered.state);
+    const captured = this.runtime.captureTrustedState(recovered.state);
+    if (!captured?.ok) {
+      await this.#blockTrustedStateFailure(request.runId, captured);
+      return rejected(
+        'authorize',
+        captured?.code || 'runtime_state_corrupt',
+        captured?.message || 'trusted collaboration state could not be captured',
+        request?.requestId,
+      );
+    }
     const identity = suppliedIdentity;
     const validated = validateCollabRequest(
       request,
@@ -3144,7 +3153,15 @@ export class CollabScheduler {
           return blockedResult(blocked);
         }
       }
-      await Promise.all(ready.map((node) => this.#dispatchNode(runId, node.nodeId)));
+      const dispatchResults = await Promise.all(
+        ready.map((node) => this.#dispatchNode(runId, node.nodeId)),
+      );
+      const trustedStateFailure = dispatchResults.find(
+        (result) => result?.trustedStateBlocked,
+      );
+      if (trustedStateFailure) {
+        return blockedResult(trustedStateFailure.trustedStateBlocked);
+      }
     }
     const recovered = await this.store.recover(runId);
     const blocked = setBlocked(
@@ -5937,6 +5954,43 @@ export class CollabScheduler {
     return blocked;
   }
 
+  async #blockTrustedStateFailure(runId, failure, prepared = null) {
+    let blocked = null;
+    await this.store.transact(runId, {}, (state) => {
+      const run = state.run;
+      const scheduler = ensureSchedulerState(run);
+      const turn = prepared
+        ? run.turns.find((item) => item.turnId === prepared.turn.turnId)
+        : null;
+      const node = prepared ? nodeOf(run, prepared.node.nodeId) : null;
+      if (turn) {
+        turn.status = 'stale';
+        releaseTurnSlot(run, turn);
+      }
+      if (node) node.status = 'pending';
+      blocked = setBlocked(
+        run,
+        failure?.code || 'runtime_state_corrupt',
+        failure?.message || 'trusted collaboration state could not be captured',
+        {
+          continueCondition: 'repair the persisted run authorization and resume with a freshly validated trusted snapshot',
+          now: this.now(),
+        },
+      );
+      scheduler.blocked = clone(blocked);
+      return {
+        state,
+        events: [{
+          type: 'trusted_state_capture_blocked',
+          turnId: turn?.turnId || null,
+          nodeId: node?.nodeId || null,
+          code: blocked.code,
+        }],
+      };
+    });
+    return blocked;
+  }
+
   async #markBindingGuardFailure(runId, prepared, error) {
     await this.store.transact(runId, {}, (state) => {
       const run = state.run;
@@ -6106,7 +6160,15 @@ export class CollabScheduler {
       if (!guarded) return null;
       guardedRun = guarded.run;
       adapterSelection = guarded.adapterSelection;
-      this.runtime.captureTrustedState(guarded.state);
+      const captured = this.runtime.captureTrustedState(guarded.state);
+      if (!captured?.ok) {
+        const blocked = await this.#blockTrustedStateFailure(
+          runId,
+          captured,
+          prepared,
+        );
+        return { trustedStateBlocked: blocked };
+      }
     } catch (error) {
       await this.#markBindingGuardFailure(runId, prepared, error);
       return null;

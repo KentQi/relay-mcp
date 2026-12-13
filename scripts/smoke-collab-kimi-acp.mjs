@@ -774,7 +774,7 @@ test('runtime_kimi_open_and_resume_route_updates_to_the_bound_session', async (t
   );
 });
 
-test('kimi_read_events_preserves_unconsumed_permission_before_cursor', async (t) => {
+test('kimi_read_events_preserves_all_pre_cursor_permissions_without_adapter_ack_filtering', async (t) => {
   const { createKimiAcpAdapter } = await loadAdapterModule();
   const adapter = createKimiAcpAdapter({
     binary: '/fixture/kimi',
@@ -791,38 +791,79 @@ test('kimi_read_events_preserves_unconsumed_permission_before_cursor', async (t)
       supportsEffort: false,
     },
   });
+  const turnId = 'turn-kimi-recovery-window';
   const turn = {
     adapterId: 'kimi-code',
-    turnId: 'turn-kimi-recovery-window',
+    turnId,
     events: [
       {
+        seq: 4,
+        turnId,
+        type: 'authorization_ack',
+        data: { officialRequestId: 'permission-kimi-unconsumed' },
+      },
+      {
         seq: 5,
-        turnId: 'turn-kimi-recovery-window',
+        turnId,
         type: 'permission_request',
         data: { officialRequestId: 'permission-kimi-unconsumed' },
       },
       {
         seq: 7,
-        turnId: 'turn-kimi-recovery-window',
+        turnId,
         type: 'permission_request',
         data: { officialRequestId: 'permission-kimi-consumed' },
       },
       {
-        seq: 10,
-        turnId: 'turn-kimi-recovery-window',
+        seq: 8,
+        turnId,
         type: 'authorization_ack',
-        data: { officialRequestId: 'permission-kimi-consumed' },
+        data: {
+          officialRequestId: 'permission-kimi-unrelated',
+          approvalId: 'approval-kimi-unrelated',
+          turnId,
+        },
+      },
+      {
+        seq: 9,
+        turnId: 'turn-kimi-foreign',
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: 'permission-kimi-consumed',
+          approvalId: 'approval-kimi-consumed',
+          turnId: 'turn-kimi-foreign',
+        },
+      },
+      {
+        seq: 10,
+        turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: 'permission-kimi-consumed',
+          approvalId: 'approval-kimi-consumed',
+          turnId,
+        },
       },
     ],
   };
 
-  const read = await adapter.readEvents(turn, 10);
+  const read = await adapter.readEvents(turn, 10, {
+    officialRequestId: 'permission-kimi-consumed',
+    approvalId: 'approval-kimi-consumed',
+    turnId,
+  });
   assert.equal(read.ok, true, JSON.stringify(read));
   assert.deepEqual(
     read.result.events
       .filter((event) => event.type === 'permission_request')
       .map((event) => event.data.officialRequestId),
-    ['permission-kimi-unconsumed'],
+    ['permission-kimi-unconsumed', 'permission-kimi-consumed'],
+  );
+  assert.deepEqual(
+    read.result.events
+      .filter((event) => event.type === 'authorization_ack')
+      .map((event) => event.seq),
+    [10],
   );
   assert.equal(read.result.nextCursor, 10);
 });

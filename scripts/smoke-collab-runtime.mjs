@@ -1321,6 +1321,91 @@ test('result_mode_trusted_scope_reaches_a_production_shaped_manager', async () =
   }
 });
 
+test('result_workspace_reuses_reordered_scopes_through_runtime', async () => {
+  const fixture = await makeRuntimeRoot();
+  const managerReceipt = await createSyntheticFencedCollabWorktreeManager({
+    controlRoot: fixture.root,
+  });
+  assert.equal(managerReceipt.ok, true, JSON.stringify(managerReceipt));
+  const runtime = new CollabRuntime({
+    worktreeManager: managerReceipt.manager,
+  });
+  const firstScope = ['src/**', 'docs/**'];
+  const reorderedScope = ['docs/**', 'src/**'];
+  const canonicalScope = ['docs/**', 'src/**'];
+  const participant = {
+    participantId: 'worker-a',
+    adapterId: 'synthetic',
+    role: 'worker',
+    writeScope: firstScope,
+  };
+  const run = {
+    runId: 'run-result-runtime-reordered-scope',
+    controlRoot: fixture.root,
+    mode: 'result',
+    userId: 'user-1',
+    grantVersion: 1,
+    baseSha: fixture.head,
+    gitInputs: [],
+    nodes: [{
+      nodeId: 'node-a',
+      participantId: participant.participantId,
+      role: participant.role,
+      nodeRevision: 1,
+      grantVersion: 1,
+      writeScope: firstScope,
+    }],
+    constraints: constraintsFor(participant, 'result'),
+  };
+  try {
+    const capturedFirst = runtime.captureTrustedState({
+      run,
+      userId: 'user-1',
+    });
+    assert.equal(capturedFirst.ok, true, JSON.stringify(capturedFirst));
+    const first = await runtime.prepareWorkspace({
+      run,
+      node: run.nodes[0],
+      participant,
+      turn: {
+        turnId: 'turn-result-runtime-reordered-scope-first',
+        inputSnapshot: { dependencyVersions: [] },
+      },
+    });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.deepEqual(first.workspace.writeScope, canonicalScope);
+    assert.deepEqual(first.executionFence.writeScope, canonicalScope);
+
+    run.nodes[0].writeScope = reorderedScope;
+    const capturedSecond = runtime.captureTrustedState({
+      run,
+      userId: 'user-1',
+    });
+    assert.equal(capturedSecond.ok, true, JSON.stringify(capturedSecond));
+    const reused = await runtime.prepareWorkspace({
+      run,
+      node: {
+        ...run.nodes[0],
+        writeScope: reorderedScope,
+      },
+      participant: {
+        ...participant,
+        writeScope: reorderedScope,
+      },
+      turn: {
+        turnId: 'turn-result-runtime-reordered-scope-second',
+        inputSnapshot: { dependencyVersions: [] },
+      },
+    });
+    assert.equal(reused.ok, true, JSON.stringify(reused));
+    assert.equal(reused.reused, true);
+    assert.deepEqual(reused.workspace.writeScope, canonicalScope);
+    assert.deepEqual(reused.executionFence.writeScope, canonicalScope);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('result_mode_os_fence_uses_the_trusted_run_node_write_scope_on_macos', async (t) => {
   if (process.platform !== 'darwin' || !await pathExists('/usr/bin/sandbox-exec')) {
     t.skip('requires the macOS sandbox-exec branded factory');
@@ -6302,6 +6387,213 @@ test('kimi_recovery_with_production_cursor_delivers_unconsumed_sibling', async (
     recovered.permissionRequests.map((request) => request.officialRequestId),
     [siblingRequest.officialRequestId],
   );
+});
+
+test('recovery_ignores_malformed_and_unrelated_ack_without_losing_sibling', async () => {
+  const cases = [
+    {
+      adapter: createCodexAppServerAdapter(),
+      sessionId: 'session-codex-malformed-ack',
+      siblingId: 'official-codex-malformed-sibling',
+      consumedId: 'official-codex-malformed-consumed',
+    },
+    {
+      adapter: createKimiAcpAdapter({
+        binary: '/fixture/kimi',
+        profile: {
+          version: '2.9.1',
+          verified: true,
+          evidenceRef: 'fixture://kimi-runtime-malformed-ack',
+          transport: 'kimi-acp-jsonl',
+          authentication: {
+            status: 'authenticated',
+            evidenceRef: 'fixture://kimi-runtime-malformed-ack-auth',
+          },
+          operations: ['probe', 'openSession', 'startTurn', 'readEvents', 'respondPermission'],
+          supportsEffort: false,
+        },
+      }),
+      sessionId: 'session-kimi-malformed-ack',
+      siblingId: 'official-kimi-malformed-sibling',
+      consumedId: 'official-kimi-malformed-consumed',
+    },
+  ];
+
+  for (const {
+    adapter,
+    sessionId,
+    siblingId,
+    consumedId,
+  } of cases) {
+    const fixture = await createPermissionRecoveryFixture({
+      adapter,
+      sessionId,
+      siblingId,
+      consumedId,
+    });
+    fixture.turn.events.push(
+      {
+        seq: 12,
+        turnId: fixture.turn.turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: siblingId,
+        },
+      },
+      {
+        seq: 13,
+        turnId: fixture.turn.turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: consumedId,
+          approvalId: 'approval-unrelated',
+          turnId: fixture.turn.turnId,
+        },
+      },
+      {
+        seq: 14,
+        turnId: 'turn-foreign-recovery',
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: consumedId,
+          approvalId: fixture.approval.approvalId,
+          turnId: 'turn-foreign-recovery',
+        },
+      },
+    );
+    const recovered = await fixture.runtime.reconcilePermissionDecision({
+      run: fixture.run,
+      pendingApproval: fixture.approval,
+      adapter,
+      session: fixture.session,
+      cursor: fixture.approval.providerEventSeq,
+    });
+    assert.equal(recovered.ok, true, JSON.stringify(recovered));
+    assert.equal(recovered.status, 'permission_required');
+    assert.deepEqual(
+      recovered.permissionRequests.map((request) => request.officialRequestId),
+      [siblingId],
+    );
+    assert.deepEqual(
+      recovered.evidence.events
+        .filter((event) => event.type === 'authorization_ack')
+        .map((event) => event.data.approvalId),
+      [fixture.approval.approvalId],
+    );
+  }
+});
+
+test('recovery_uses_a_monotonic_cursor_for_out_of_order_permission_evidence', async () => {
+  const adapter = createCodexAppServerAdapter();
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-codex-out-of-order-cursor',
+    siblingId: 'official-codex-out-of-order-sibling',
+    consumedId: 'official-codex-out-of-order-consumed',
+    includeTermination: false,
+  });
+  const sibling = fixture.turn.events.find(
+    (event) => event.data?.officialRequestId === fixture.siblingRequest.officialRequestId,
+  );
+  const consumed = fixture.turn.events.find(
+    (event) => event.data?.officialRequestId === fixture.consumedRequest.officialRequestId,
+  );
+  const acknowledgement = fixture.turn.events.find(
+    (event) => event.type === 'authorization_ack',
+  );
+  fixture.turn.events.splice(
+    0,
+    fixture.turn.events.length,
+    consumed,
+    acknowledgement,
+    sibling,
+  );
+
+  const recovered = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter,
+    session: fixture.session,
+    cursor: fixture.approval.providerEventSeq,
+  });
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'permission_required');
+  assert.deepEqual(
+    recovered.permissionRequests.map((request) => request.officialRequestId),
+    [fixture.siblingRequest.officialRequestId],
+  );
+  assert.equal(recovered.cursor, 10);
+});
+
+test('recovery_bounds_ack_evidence_and_ignores_unrelated_malicious_ack', async () => {
+  const adapter = createCodexAppServerAdapter();
+  const fixture = await createPermissionRecoveryFixture({
+    adapter,
+    sessionId: 'session-codex-bounded-runtime-ack',
+    siblingId: 'official-codex-bounded-runtime-sibling',
+    consumedId: 'official-codex-bounded-runtime-consumed',
+    includeSibling: false,
+  });
+  const exactAck = fixture.turn.events.find(
+    (event) => event.type === 'authorization_ack',
+  );
+  fixture.turn.events.push(
+    ...Array.from({ length: 1000 }, (_, index) => ({
+      seq: 100 + index,
+      turnId: fixture.turn.turnId,
+      type: 'authorization_ack',
+      data: {
+        officialRequestId: `official-unrelated-${index}`,
+        approvalId: `approval-unrelated-${index}`,
+        turnId: fixture.turn.turnId,
+      },
+    })),
+    {
+      seq: 1101,
+      turnId: fixture.turn.turnId,
+      type: 'authorization_ack',
+      data: {
+        officialRequestId: fixture.approval.officialRequestId,
+        approvalId: 'approval-malicious-unrelated',
+        turnId: fixture.turn.turnId,
+      },
+    },
+    {
+      seq: 1102,
+      turnId: 'turn-codex-bounded-foreign',
+      type: 'authorization_ack',
+      data: {
+        officialRequestId: fixture.approval.officialRequestId,
+        approvalId: fixture.approval.approvalId,
+        turnId: 'turn-codex-bounded-foreign',
+      },
+    },
+    ...[1103, 1104].map((seq) => ({
+      ...structuredClone(exactAck),
+      seq,
+    })),
+  );
+
+  const recovered = await fixture.runtime.reconcilePermissionDecision({
+    run: fixture.run,
+    pendingApproval: fixture.approval,
+    adapter,
+    session: fixture.session,
+    cursor: fixture.approval.providerEventSeq,
+  });
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(recovered.status, 'denied');
+  const acknowledgements = recovered.evidence.events.filter(
+    (event) => event.type === 'authorization_ack',
+  );
+  assert.equal(acknowledgements.length <= 2, true);
+  assert.equal(
+    acknowledgements.every(
+      (event) => event.data.approvalId === fixture.approval.approvalId,
+    ),
+    true,
+  );
+  assert.equal(recovered.evidence.events.length <= 4, true);
 });
 
 test('recovery_after_ack_cursor_survives_until_delayed_result_and_termination', async () => {

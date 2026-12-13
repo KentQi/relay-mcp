@@ -372,8 +372,11 @@ const normalizeScopeArray = (value, label) => {
     if (!scope.ok) return scope;
     if (!normalized.includes(scope.value)) normalized.push(scope.value);
   }
-  return { ok: true, value: normalized };
+  return { ok: true, value: normalized.sort() };
 };
+
+export const normalizeCollabWriteScope = (value, label = 'writeScope') =>
+  normalizeScopeArray(value, label);
 
 const normalizeParticipant = (value, label, { roleRequired = true } = {}) => {
   if (!isObject(value)) {

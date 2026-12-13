@@ -219,43 +219,84 @@ test('registry_rejects_incomplete_capability_with_p1_receipt', () => {
   assert.match(registered.message, /readEvents|closeSession/);
 });
 
-test('generic_registry_read_events_preserves_unconsumed_permission_before_cursor', async () => {
+test('generic_registry_read_events_preserves_all_pre_cursor_permissions_without_adapter_ack_filtering', async () => {
   const adapter = createCliAdapter({
     adapterId: 'generic-registry-recovery',
     binary: '/fixture/generic-registry',
   });
+  const turnId = 'turn-generic-registry-recovery';
   const turn = {
     adapterId: 'generic-registry-recovery',
-    turnId: 'turn-generic-registry-recovery',
+    turnId,
     events: [
       {
+        seq: 4,
+        turnId,
+        type: 'authorization_ack',
+        data: { officialRequestId: 'permission-generic-unconsumed' },
+      },
+      {
         seq: 5,
-        turnId: 'turn-generic-registry-recovery',
+        turnId,
         type: 'permission_request',
         data: { officialRequestId: 'permission-generic-unconsumed' },
       },
       {
         seq: 7,
-        turnId: 'turn-generic-registry-recovery',
+        turnId,
         type: 'permission_request',
         data: { officialRequestId: 'permission-generic-consumed' },
       },
       {
-        seq: 10,
-        turnId: 'turn-generic-registry-recovery',
+        seq: 8,
+        turnId,
         type: 'authorization_ack',
-        data: { officialRequestId: 'permission-generic-consumed' },
+        data: {
+          officialRequestId: 'permission-generic-unrelated',
+          approvalId: 'approval-generic-unrelated',
+          turnId,
+        },
+      },
+      {
+        seq: 9,
+        turnId: 'turn-generic-foreign',
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: 'permission-generic-consumed',
+          approvalId: 'approval-generic-consumed',
+          turnId: 'turn-generic-foreign',
+        },
+      },
+      {
+        seq: 10,
+        turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: 'permission-generic-consumed',
+          approvalId: 'approval-generic-consumed',
+          turnId,
+        },
       },
     ],
   };
 
-  const read = await adapter.readEvents(turn, 10);
+  const read = await adapter.readEvents(turn, 10, {
+    officialRequestId: 'permission-generic-consumed',
+    approvalId: 'approval-generic-consumed',
+    turnId,
+  });
   assert.equal(read.ok, true, JSON.stringify(read));
   assert.deepEqual(
     read.events
       .filter((event) => event.type === 'permission_request')
       .map((event) => event.data.officialRequestId),
-    ['permission-generic-unconsumed'],
+    ['permission-generic-unconsumed', 'permission-generic-consumed'],
+  );
+  assert.deepEqual(
+    read.events
+      .filter((event) => event.type === 'authorization_ack')
+      .map((event) => event.seq),
+    [10],
   );
   assert.equal(read.nextCursor, 10);
 });

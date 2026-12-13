@@ -921,16 +921,25 @@ test('probe_open_turns_and_native_resume_use_exact_profile_without_sandbox_polic
   assert.equal(log.some((entry) => entry.kind === 'unsafe_config'), false);
 });
 
-test('read_events_keeps_unconsumed_permission_before_cursor_without_replaying_consumed_request', async (t) => {
+test('read_events_preserves_all_pre_cursor_permissions_without_adapter_ack_filtering', async (t) => {
   const fixture = makeAppServerFixture(t);
   const adapter = await fixture.createAdapter();
+  const turnId = 'turn-codex-prior-permission-cursor';
   const turn = {
     adapterId: 'codex',
-    turnId: 'turn-codex-prior-permission-cursor',
+    turnId,
     events: [
       {
+        seq: 4,
+        turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: 'permission-request-unconsumed',
+        },
+      },
+      {
         seq: 5,
-        turnId: 'turn-codex-prior-permission-cursor',
+        turnId,
         type: 'permission_request',
         data: {
           officialRequestId: 'permission-request-unconsumed',
@@ -938,32 +947,127 @@ test('read_events_keeps_unconsumed_permission_before_cursor_without_replaying_co
       },
       {
         seq: 7,
-        turnId: 'turn-codex-prior-permission-cursor',
+        turnId,
         type: 'permission_request',
         data: {
           officialRequestId: 'permission-request-consumed',
         },
       },
       {
-        seq: 10,
-        turnId: 'turn-codex-prior-permission-cursor',
+        seq: 8,
+        turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: 'permission-unrelated',
+          approvalId: 'approval-unrelated',
+          turnId,
+        },
+      },
+      {
+        seq: 9,
+        turnId: 'turn-codex-foreign',
         type: 'authorization_ack',
         data: {
           officialRequestId: 'permission-request-consumed',
+          approvalId: 'approval-permission-request-consumed',
+          turnId: 'turn-codex-foreign',
+        },
+      },
+      {
+        seq: 10,
+        turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: 'permission-request-consumed',
+          approvalId: 'approval-permission-request-consumed',
+          turnId,
         },
       },
     ],
   };
 
-  const read = await adapter.readEvents(turn, 10);
+  const read = await adapter.readEvents(turn, 10, {
+    officialRequestId: 'permission-request-consumed',
+    approvalId: 'approval-permission-request-consumed',
+    turnId,
+  });
   assert.equal(read.ok, true, JSON.stringify(read));
   assert.deepEqual(
     read.events
       .filter((event) => event.type === 'permission_request')
       .map((event) => event.data.officialRequestId),
-    ['permission-request-unconsumed'],
+    ['permission-request-unconsumed', 'permission-request-consumed'],
+  );
+  assert.deepEqual(
+    read.events
+      .filter((event) => event.type === 'authorization_ack')
+      .map((event) => event.seq),
+    [10],
   );
   assert.equal(read.nextCursor, 10);
+});
+
+test('read_events_bounds_recovery_ack_evidence_to_the_current_binding', async (t) => {
+  const fixture = makeAppServerFixture(t);
+  const adapter = await fixture.createAdapter();
+  const turnId = 'turn-codex-bounded-ack-evidence';
+  const unrelatedAcks = Array.from({ length: 1000 }, (_, index) => ({
+    seq: index + 1,
+    turnId,
+    type: 'authorization_ack',
+    data: {
+      officialRequestId: `permission-unrelated-${index}`,
+      approvalId: `approval-unrelated-${index}`,
+      turnId,
+    },
+  }));
+  const turn = {
+    adapterId: 'codex',
+    turnId,
+    events: [
+      ...unrelatedAcks,
+      ...[1001, 1002, 1003].map((seq) => ({
+        seq,
+        turnId,
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: 'permission-current',
+          approvalId: 'approval-current',
+          turnId,
+        },
+      })),
+      {
+        seq: 1004,
+        turnId: 'turn-codex-foreign',
+        type: 'authorization_ack',
+        data: {
+          officialRequestId: 'permission-current',
+          approvalId: 'approval-current',
+          turnId: 'turn-codex-foreign',
+        },
+      },
+    ],
+  };
+
+  const read = await adapter.readEvents(turn, 1004, {
+    officialRequestId: 'permission-current',
+    approvalId: 'approval-current',
+    turnId,
+  });
+  assert.equal(read.ok, true, JSON.stringify(read));
+  const acknowledgements = read.events.filter(
+    (event) => event.type === 'authorization_ack',
+  );
+  assert.equal(acknowledgements.length, 2);
+  assert.deepEqual(
+    acknowledgements.map((event) => event.seq),
+    [1002, 1003],
+  );
+  assert.equal(
+    acknowledgements.every((event) => event.turnId === turnId),
+    true,
+  );
+  assert.equal(read.nextCursor, 1004);
 });
 
 test('runtime_open_preserves_codex_session_identity_for_turn_and_events', async (t) => {
