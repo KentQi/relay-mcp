@@ -413,6 +413,7 @@ const createManualResultArtifactFixture = async ({
   const created = await live.manager.createResultWorkspace({
     runId,
     nodeId,
+    writeScope: ['**'],
     baseSha,
     inputRefs: [],
     dependencies: [],
@@ -495,6 +496,7 @@ const createBareResultWorkspaceFixture = async ({
   const created = await live.manager.createResultWorkspace({
     runId,
     nodeId,
+    writeScope: ['**'],
     baseSha,
     inputRefs: [],
     dependencies: [],
@@ -4349,6 +4351,7 @@ test('result_workspace_release_rejects_same_size_artifact_tampering_before_relea
     const created = await live.manager.createResultWorkspace({
       runId,
       nodeId,
+      writeScope: ['**'],
       baseSha,
       inputRefs: [],
       dependencies: [],
@@ -4663,6 +4666,7 @@ test('result_workspace_release_recreation_clears_terminal_release_metadata', asy
   const recreated = await fixture.live.manager.createResultWorkspace({
     runId: fixture.runId,
     nodeId: fixture.nodeId,
+    writeScope: ['**'],
     baseSha: fixture.baseSha,
     inputRefs: [],
     dependencies: [],
