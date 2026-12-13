@@ -673,10 +673,15 @@ test('claude_host_disconnect_before_authorization_records_no_ack', async (t) => 
   settleRun({
     exitCode: 1,
     signal: null,
-    stdout: '',
+    stdout: jsonl([{
+      type: 'system',
+      subtype: 'init',
+      session_id: HOST_SESSION_ID,
+    }]),
     stderr: 'provider socket closed before authorization',
   });
   const failed = await authorization;
+  assert.equal(failed.status, 'error', JSON.stringify(failed));
   const ack = failed.turn.events.find((event) => event.type === 'authorization_ack');
   assert.equal(
     ack,

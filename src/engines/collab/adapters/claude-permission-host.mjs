@@ -1632,13 +1632,16 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       notifyTurn(pending.turn);
       const continued = await waitForTurnState(pending.session, pending.turn);
       const continuationEvents = pending.turn.events.slice(eventCursor);
-      const providerAccepted = continuationEvents.some((event) => (
-        event.type !== 'permission_request'
-        && event.type !== 'authorization_ack'
-      )) || continuationEvents.some((event) => (
-        event.type === 'permission_request'
-        && event.data?.permissionRequestId !== pending.request.permissionRequestId
-      ));
+      const providerAccepted = continued.ok === true && (
+        continued.status === 'completed'
+        || (
+          continued.status === 'permission_required'
+          && continuationEvents.some((event) => (
+            event.type === 'permission_request'
+            && event.data?.permissionRequestId !== pending.request.permissionRequestId
+          ))
+        )
+      );
       if (providerAccepted) {
         recordAuthorizationAck(pending, decision);
       }
