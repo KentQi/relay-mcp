@@ -498,7 +498,11 @@ const windowsTreeProbe = async (record) => {
   }
   if (token === undefined) return { state: 'unconfirmable', reason: 'identity_probe_unavailable' };
   if (!record.leaderStartToken) return { state: 'unconfirmable', reason: 'recorded_identity_missing' };
-  if (token !== record.leaderStartToken) return { state: 'reused', reason: 'start_identity_changed' };
+  if (token !== record.leaderStartToken) {
+    return record.exitObservedAt
+      ? { state: 'reused', reason: 'start_identity_changed' }
+      : { state: 'unconfirmable', reason: 'reused_leader_descendants_unknown' };
+  }
   return { state: 'alive', reason: 'start_identity_matches' };
 };
 
@@ -518,7 +522,14 @@ export const inspectProcessTree = async (record) => {
       return { state: 'unconfirmable', reason: 'identity_unavailable' };
     }
     if (record.leaderStartToken !== currentStartToken) {
-      return { state: 'reused', reason: 'start_identity_changed' };
+      const groupState = processProbe(record.processGroupId, { processGroup: true });
+      if (groupState === 'dead') {
+        return { state: 'reused', reason: 'start_identity_changed' };
+      }
+      if (groupState === 'unknown') {
+        return { state: 'unconfirmable', reason: 'group_probe_unavailable' };
+      }
+      return { state: 'unconfirmable', reason: 'reused_leader_group_survived' };
     }
     return { state: 'alive', reason: 'start_identity_matches' };
   }

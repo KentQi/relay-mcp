@@ -5,8 +5,10 @@ import { realpathSync } from 'node:fs';
 import {
   access,
   chmod,
+  mkdir,
   mkdtemp,
   readFile,
+  rename,
   rm,
   stat,
   writeFile,
@@ -863,6 +865,45 @@ test('claude_host_uses_per_turn_private_broker_state_without_leaking_tokens', as
   assert.notEqual(first.token, second.token);
   assert.notEqual(first.socketPath, second.socketPath);
   assert.notEqual(first.directory, second.directory);
+
+  {
+    const broker = await createPermissionBroker({
+      identity: {
+        serverName: 'relay_permission',
+        toolName: 'decide',
+        runId: 'replacement-run',
+        nodeId: 'replacement-node',
+        sessionId: HOST_SESSION_ID,
+        turnId: 'replacement-turn',
+        allowedTools: ['Read'],
+      },
+      token: 'synthetic-replacement-token',
+      onPermission: async () => ({ behavior: 'allow' }),
+    });
+    const originalDirectory = `${broker.directory}.original`;
+    const replacementSentinel = path.join(broker.directory, 'replacement-sentinel');
+    try {
+      await rename(broker.directory, originalDirectory);
+      await mkdir(broker.directory, { recursive: true });
+      await writeFile(replacementSentinel, 'preserve replacement');
+      await assert.rejects(
+        broker.close(),
+        (error) => error?.code === 'permission_broker_cleanup_identity_mismatch',
+      );
+      assert.equal(
+        await access(replacementSentinel).then(() => true, () => false),
+        true,
+      );
+      assert.equal(
+        await access(originalDirectory).then(() => true, () => false),
+        true,
+      );
+    } finally {
+      await broker.close().catch(() => {});
+      await rm(originalDirectory, { recursive: true, force: true });
+      await rm(broker.directory, { recursive: true, force: true });
+    }
+  }
 });
 
 test('claude_permission_broker_denies_wrong_token_tool_turn_and_late_socket_calls', async (t) => {

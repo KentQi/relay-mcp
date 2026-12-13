@@ -27,6 +27,10 @@ import {
   createSyntheticAdapter,
   deferred,
 } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
+import {
+  createCliAdapter,
+  defaultCommandRunner,
+} from '../src/engines/collab/adapters/registry.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const STORE_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs');
@@ -1047,6 +1051,99 @@ test('process_tree_ownership_survives_controller_restart', {
     );
     assert.ok(ownedLeaderPid > 0);
     assert.match(unrelatedStartToken, /^relay-process-start-v1:/);
+
+    {
+      const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-live-tree-'));
+      const liveLedger = await mkdtemp(path.join(os.tmpdir(), 'relay-live-ledger-'));
+      const scriptPath = path.join(fixtureRoot, 'leader.mjs');
+      const leaderPids = [];
+      const environmentKeys = [
+        'RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR',
+        'RELAY_COLLAB_PROCESS_TREE_ROOT',
+        'RELAY_COLLAB_PROCESS_TREE_CONTROLLER_GENERATION',
+      ];
+      const previousEnvironment = new Map(
+        environmentKeys.map((key) => [key, process.env[key]]),
+      );
+      await writeFile(scriptPath, [
+        "import { spawn } from 'node:child_process';",
+        'const descendant = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {',
+        '  stdio: "ignore",',
+        '});',
+        'descendant.unref();',
+        'console.log(JSON.stringify({ type: "result", result: "done" }));',
+        'console.log(JSON.stringify({ type: "turn.completed" }));',
+      ].join('\n'));
+      process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR = liveLedger;
+      process.env.RELAY_COLLAB_PROCESS_TREE_ROOT = await realpath(fixtureRoot);
+      process.env.RELAY_COLLAB_PROCESS_TREE_CONTROLLER_GENERATION = 'live-tree-controller';
+      try {
+        const direct = await defaultCommandRunner({
+          binary: process.execPath,
+          args: [scriptPath],
+          cwd: fixtureRoot,
+          env: process.env,
+          input: null,
+          signal: null,
+        });
+        leaderPids.push(direct.termination.processTree.leaderPid);
+        assert.equal(direct.termination.exited, false);
+        assert.equal(direct.termination.effect, 'effect_unknown');
+
+        const adapter = createCliAdapter({
+          runCommand: defaultCommandRunner,
+          adapterId: 'synthetic',
+          binary: process.execPath,
+          version: 'fixture-1',
+          profile: {
+            status: 'ready',
+            verified: true,
+            models: ['fixture-model'],
+            supportsEffort: true,
+            efforts: ['low'],
+          },
+          evidenceRef: 'fixture://live-descendant',
+          requiresExecutionFence: false,
+          buildStartArgs() {
+            return [scriptPath];
+          },
+        });
+        const opened = await adapter.openSession({
+          cwd: fixtureRoot,
+          participantId: 'participant-1',
+          role: 'backend',
+          model: 'fixture-model',
+          effort: 'low',
+          writeScope: ['**'],
+        });
+        assert.equal(opened.ok, true, opened.message);
+        const turn = await adapter.startTurn(opened.session, {
+          turnId: 'turn-live-descendant',
+          messages: [],
+          inputRefs: [],
+        });
+        leaderPids.push(turn.turn.processEvidence.processTree.leaderPid);
+        assert.equal(turn.status, 'effect_unknown');
+        assert.equal(turn.turn.processEvidence.exited, false);
+        assert.equal(turn.turn.processEvidence.effect, 'effect_unknown');
+
+        const records = await readdir(liveLedger);
+        assert.equal(records.filter((name) => name.endsWith('.json')).length, 2);
+        for (const leaderPid of leaderPids) {
+          assert.doesNotThrow(() => process.kill(-leaderPid, 0));
+        }
+      } finally {
+        for (const leaderPid of leaderPids) {
+          try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* already exited */ }
+        }
+        for (const [key, value] of previousEnvironment) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+        await rm(liveLedger, { recursive: true, force: true });
+        await rm(fixtureRoot, { recursive: true, force: true });
+      }
+    }
   } finally {
     if (unrelated && unrelated.exitCode == null) unrelated.kill('SIGKILL');
     if (ownedLeaderPid) {
