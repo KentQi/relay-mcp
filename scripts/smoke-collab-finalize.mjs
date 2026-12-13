@@ -585,6 +585,7 @@ test('node_scoped_cancel_does_not_cancel_the_whole_run_finalize', async () => {
       participantId: 'worker',
       attempt: 1,
       status: 'active',
+      callRef: 'fixture-call',
       inputSnapshot: {
         planRevision: 1,
         nodeRevision: 1,

@@ -876,6 +876,7 @@ test('permission_required_turn_is_included_in_cancel_termination', async () => {
         },
         status: 'permission_required',
         startedAt: new Date().toISOString(),
+        callRef: 'call-permission-required',
       });
       scheduler.executionSlots[currentNode.participantId] = turnId;
       scheduler.blocked = {
@@ -3528,6 +3529,31 @@ test('late_unknown_cancel_replays_the_retry_that_already_committed', async () =>
   } finally {
     releaseFirstCancel.resolve();
     await first?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('orphaned_dispatch_without_any_observed_call_ref_never_invents_one', async () => {
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  const fixture = await setupRun({
+    runId: 'unobserved-call', participants: [participant('a')],
+    nodes: [node('n1', 'a')], adapters: { a: adapter },
+  });
+  try {
+    await seedActiveCancelTurns(fixture, [{ turnId: 'orphan', nodeId: 'n1', participantId: 'a' }]);
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      state.run.turns[0].callRef = null;
+      state.run.scheduler.dispatchIntents[0].callRef = null;
+      return { state };
+    });
+    const result = await fixture.scheduler.cancel(fixture.runId, { requestId: 'unknown-call' });
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.blocked.code, 'effect_unknown');
+    assert.equal(adapter.events.some(({ type }) => ['cancelTurn', 'probeTurn'].includes(type)), false);
+    const { run } = await fixture.scheduler.status(fixture.runId);
+    assert.equal(run.turns[0].callRef, null);
+    assert.equal(run.scheduler.dispatchIntents[0].callRef, null);
+  } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
