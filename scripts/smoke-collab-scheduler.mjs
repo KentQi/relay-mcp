@@ -3132,6 +3132,55 @@ test('terminal_intents_are_compacted_without_losing_replay', async () => {
   }
 });
 
+test('cancel_compaction_and_receipt_share_the_final_commit_boundary', async () => {
+  const { CollabScheduler } = await load(SCHEDULER_MODULE);
+  for (const fault of ['afterLedgerSync', 'afterBoundaryBeforeAck']) {
+    const adapter = createSyntheticAdapter({ adapterId: 'a' });
+    const fixture = await setupRun({
+      runId: 'run-cancel-commit-fault',
+      participants: [participant('a')],
+      nodes: [node('n1', 'a')],
+      adapters: { a: adapter },
+    });
+    try {
+      await seedActiveCancelTurns(fixture, [
+        { turnId: 'turn-n1', nodeId: 'n1', participantId: 'a' },
+      ]);
+      const transact = fixture.store.transact.bind(fixture.store);
+      fixture.store.transact = (id, options, update) => transact(id, options, async (state) => {
+        const change = await update(state);
+        if (change.events?.some((event) => event.type === 'cancel_committed')) {
+          fixture.store.faults = { nextFault: () => fault };
+        }
+        return change;
+      });
+      const options = { requestId: 'final-boundary-retry' };
+      const published = fault === 'afterBoundaryBeforeAck';
+      await assert.rejects(fixture.scheduler.cancel(fixture.runId, options), {
+        code: published ? 'ack_delivery_failed' : 'boundary_publish_failed',
+      });
+      const store = new fixture.store.constructor({ controlRoot: fixture.root });
+      const restarted = new CollabScheduler({ store, adapters: { a: adapter } });
+      const snapshot = await store.recover(fixture.runId);
+      const hasReceipt = [...snapshot.receipts.values()].some(
+        ({ receipt }) => receipt.requestId === options.requestId,
+      );
+      assert.equal(hasReceipt, published);
+      assert.equal(Object.keys(snapshot.state.run.scheduler.cancelIntents).length, published ? 0 : 1);
+      const retried = await restarted.cancel(fixture.runId, options);
+      assert.equal(retried.status, 'completed');
+      const after = await store.recover(fixture.runId);
+      assert.deepEqual(after.state.run.scheduler.cancelIntents, {});
+      if (published) {
+        assert.deepEqual(after.boundary, snapshot.boundary);
+        assert.equal(adapter.events.filter((event) => event.type === 'cancelTurn').length, 1);
+      }
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  }
+});
+
 test('cancel_replay_after_commit_does_not_call_adapter_again_or_rewrite_state', async () => {
   const adapter = createSyntheticAdapter({ adapterId: 'a' });
   const fixture = await setupRun({

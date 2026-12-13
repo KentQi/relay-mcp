@@ -5571,11 +5571,13 @@ test('legacy_guard_allows_pure_root_move_with_stable_identity_and_keeps_forged_i
         controlRoot: await realpath(root),
         mode: 'worktree',
         task: 'T960',
-        status: 'active',
+        status: 'completed',
       },
       acceptedCommands: {},
       cancelled: false,
     });
+    const guard = (operation) => checkLegacyWriter({ controlRoot: root, task: 'T960', operation });
+    assert.equal((await guard('claim')).code, 'binding_store_missing_durable_run');
     await publishRootBinding({
       controlRoot: root,
       runId,
@@ -5587,6 +5589,7 @@ test('legacy_guard_allows_pure_root_move_with_stable_identity_and_keeps_forged_i
       baseSha: managed.baseline,
       claimGeneration: await readClaimGeneration(root, 'T960'),
     });
+    assert.equal((await guard('claim')).code, 'managed_binding_active');
     await settleRootBinding({
       controlRoot: root,
       runId,
@@ -5594,6 +5597,8 @@ test('legacy_guard_allows_pure_root_move_with_stable_identity_and_keeps_forged_i
       reason: 'fixture settled before root move',
       requireCurrentGeneration: true,
     });
+    assert.equal((await guard('claim')).allowed, true);
+    assert.equal((await guard('unknown_write')).allowed, false);
 
     await rename(root, movedRoot);
     cleanupRoot = movedRoot;

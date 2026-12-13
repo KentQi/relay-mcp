@@ -191,7 +191,8 @@
         "dispatch_transaction_rechecks_readiness_after_adapter_selection",
         "removed_effect_unknown_node_remains_probeable_until_resolved",
         "plan_replay_preserves_active_node_cancel_and_prior_receipt",
-        "terminal_intents_are_compacted_without_losing_replay"
+        "terminal_intents_are_compacted_without_losing_replay",
+        "cancel_compaction_and_receipt_share_the_final_commit_boundary"
       ]
     },
     {
