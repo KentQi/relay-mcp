@@ -754,6 +754,27 @@ test(IPC_CASE, { timeout: 60_000 }, async (t) => {
     const startedAt = Date.now();
     const response = await localIpcRoundTrip(address);
     assert.equal(response, 'local-pipe\r\n');
+    const sampleSid = 'S-1-5-21-305700462-3032579219-2959144209-500';
+    const utf16Bom = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from('private acl 中文\r\nD:PAI(A;OICI;FA;;;LA)\r\n', 'utf16le'),
+    ]);
+    assert.equal(
+      assertProtectedSinglePrincipalSddl(decodeIcaclsSave(utf16Bom), sampleSid).trustee,
+      'LA',
+    );
+    const nonAdminSid = 'S-1-5-21-305700462-3032579219-2959144209-1001';
+    assert.equal(
+      assertProtectedSinglePrincipalSddl(
+        `private acl\r\nD:P(A;OICI;FA;;;${nonAdminSid})\r\n`,
+        nonAdminSid,
+      ).trustee,
+      nonAdminSid,
+    );
+    assert.throws(
+      () => assertProtectedSinglePrincipalSddl('private acl\r\nD:(A;OICI;FA;;;WD)\r\n', nonAdminSid),
+      /protected DACL/,
+    );
     report.windowsProbes.localIpc = {
       addressKind: WINDOWS ? 'named-pipe' : 'unix-socket',
       roundTripMs: Date.now() - startedAt,
@@ -765,6 +786,36 @@ test(IPC_CASE, { timeout: 60_000 }, async (t) => {
     await finishFixture(t, report, { root }, failure, 'local-ipc-round-trip-passed');
   }
 });
+
+const decodeIcaclsSave = (bytes) => {
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return bytes.subarray(2).toString('utf16le');
+  }
+  return bytes.includes(0) ? bytes.toString('utf16le') : bytes.toString('utf8');
+};
+
+const assertProtectedSinglePrincipalSddl = (sddlText, principalSid) => {
+  const lines = String(sddlText || '')
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const daclLine = lines.find((line) => /^D:P/i.test(line));
+  assert.ok(daclLine, `icacls /save did not record a protected DACL: ${clip(sddlText)}`);
+  const aces = [...daclLine.matchAll(/\(([^)]+)\)/g)].map((match) => match[1]);
+  assert.equal(aces.length, 1, `expected one explicit ACE after /inheritance:r /grant:r: ${clip(daclLine)}`);
+  const [aceType, flags, rights, , , trustee = ''] = aces[0].split(';');
+  assert.equal(aceType, 'A', `unexpected ACE type: ${aces[0]}`);
+  assert.match(flags || '', /OI/, `missing OI flag: ${aces[0]}`);
+  assert.match(flags || '', /CI/, `missing CI flag: ${aces[0]}`);
+  assert.equal(rights, 'FA', `expected full access (FA): ${aces[0]}`);
+  const allowedTrustees = principalSid.endsWith('-500') ? [principalSid, 'LA'] : [principalSid];
+  assert.ok(
+    allowedTrustees.includes(trustee),
+    `unexpected ACE trustee ${trustee} for principal ${principalSid}: ${clip(daclLine)}`,
+  );
+  return { daclLine, trustee };
+};
 
 test(WINDOWS_CASE, {
   skip: NATIVE_TARGET || REQUIRE_NATIVE ? false : NATIVE_REQUIREMENT,
@@ -824,40 +875,39 @@ test(WINDOWS_CASE, {
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const powershell = path.join(
-      realpathSync.native(systemRoot),
-      'System32',
-      'WindowsPowerShell',
-      'v1.0',
-      'powershell.exe',
-    );
-    const aclOutput = execFileSync(powershell, [
-      '-NoLogo',
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      '$a = Get-Acl -LiteralPath $env:RELAY_ACL_PATH; '
-        + '[Console]::WriteLine((@($a.Access) | ForEach-Object { '
-        + '$_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value '
-        + '+ ":" + $_.FileSystemRights }) -join "|")',
-    ], {
-      env: {
-        ...env,
-        RELAY_ACL_PATH: aclDirectory,
-      },
+    // Read back with native icacls instead of WindowsPowerShell Get-Acl, which
+    // cold-starts .NET 4.8 and can exceed 30s on Windows Server CI runners.
+    const aclOutput = execFileSync(icacls, [aclDirectory], {
+      env,
       encoding: 'utf8',
-      timeout: 30_000,
+      timeout: 15_000,
       killSignal: 'SIGKILL',
       windowsHide: true,
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    assert.match(aclOutput, new RegExp(principalSid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.match(aclOutput, /\(OI\)\(CI\)\(F\)/);
+    assert.doesNotMatch(aclOutput, /\(I\)/);
+    const aclSavePath = path.join(root, 'private-acl.sddl');
+    execFileSync(icacls, [aclDirectory, '/save', aclSavePath], {
+      env,
+      encoding: 'utf8',
+      timeout: 15_000,
+      killSignal: 'SIGKILL',
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const sddl = assertProtectedSinglePrincipalSddl(
+      decodeIcaclsSave(readFileSync(aclSavePath)),
+      principalSid,
+    );
     report.windowsProbes.privateIpc = {
       localNamedPipe: true,
       principalSid,
       inheritanceRemoved: true,
       principalAclObserved: true,
+      sddlTrustee: sddl.trustee,
       pipeAclEvidence: 'libuv-default-not-claimed',
     };
     setStage(report, 'mcp-handshake', 'core');
