@@ -1319,7 +1319,8 @@ test('runtime_errors_map_to_provider_unavailable_and_effect_unknown', async (t) 
   assert.equal(timedOut.turn.status, 'effect_unknown');
 });
 
-const assertKimiFollowUp = async (t, delayDelivery) => {
+const assertKimiFollowUp = async (t, delayDelivery, queued = false) => {
+  let requestSecond;
   const adapterModule = await loadAdapterModule();
   const cwd = await tempWorkspace(t);
   let permissionReply = null;
@@ -1370,8 +1371,7 @@ const assertKimiFollowUp = async (t, delayDelivery) => {
           ],
         },
       });
-      permissionReplyPromise.then(async (reply) => {
-        permissionReply = reply;
+      requestSecond = async () => {
         secondPermissionReplyPromise = context.dispatchRequest({
           id: 'permission-rpc-8',
           method: 'session/request_permission',
@@ -1414,6 +1414,10 @@ const assertKimiFollowUp = async (t, delayDelivery) => {
           },
         });
         resolvePrompt({ stopReason: 'end_turn' });
+      };
+      permissionReplyPromise.then((reply) => {
+        permissionReply = reply;
+        if (!queued) void requestSecond();
       });
       return promptResult;
     },
@@ -1449,6 +1453,11 @@ const assertKimiFollowUp = async (t, delayDelivery) => {
   assert.equal(request.data.officialRequestId, 'permission-rpc-7');
   assert.equal(request.data.toolCall.toolCallId, 'tool-call-exact');
   assert.equal(typeof request.actionDigest, 'string');
+
+  if (queued) {
+    void requestSecond();
+    await waitFor(() => started.turn.permissionRequests.length === 2);
+  }
 
   const untrusted = await adapter.respondPermission(request, {
     decision: 'allow',
@@ -1513,6 +1522,9 @@ const assertKimiFollowUp = async (t, delayDelivery) => {
   assert.equal(resumed.ok, true, resumed.message);
   assert.equal(resumed.status, 'permission_required');
   assert.equal(resumed.turn.permissionRequests.length, 2);
+  assert.deepEqual(resumed.permissionRequests.map((item) => item.officialRequestId), ['permission-rpc-8']);
+  assert.ok(resumed.events.some((event) => event.type === 'permission_request'
+    && event.data.officialRequestId === 'permission-rpc-8'));
   assert.deepEqual(permissionReply, {
     outcome: 'selected',
     optionId: 'allow-once-exact',
@@ -1566,6 +1578,7 @@ const assertKimiFollowUp = async (t, delayDelivery) => {
 };
 
 test('permission_reply_is_bound_to_session_turn_request_and_exact_option', (t) => assertKimiFollowUp(t, false));
+test('kimi_preserves_already_queued_permission', { timeout: 3000 }, (t) => assertKimiFollowUp(t, false, true));
 test('kimi_preserves_second_request_during_permission_write', (t) => assertKimiFollowUp(t, true));
 
 test('kimi_acp_disconnect_before_authorization_records_no_ack', async (t) => {
@@ -1798,7 +1811,7 @@ test('kimi_acp_permission_response_write_failure_records_no_ack', async (t) => {
   resolvePrompt({ stopReason: 'end_turn' });
 });
 
-test('kimi_acp_records_ack_after_provider_accepts_allow_continuation', async (t) => {
+const assertKimiAllowOutcome = async (t, failAfterWrite) => {
   const adapterModule = await loadAdapterModule();
   const cwd = await tempWorkspace(t);
   let resolveProviderAccepted;
@@ -1842,6 +1855,10 @@ test('kimi_acp_records_ack_after_provider_accepts_allow_continuation', async (t)
         permissionReply = reply;
         resolveProviderAccepted();
         await acceptanceGate;
+        if (failAfterWrite) {
+          resolvePrompt({ stopReason: 'refusal' });
+          return;
+        }
         await context.dispatchNotification({
           method: 'session/update',
           params: {
@@ -1884,6 +1901,12 @@ test('kimi_acp_records_ack_after_provider_accepts_allow_continuation', async (t)
   );
   releaseAcceptance();
   const completed = await authorization;
+  if (failAfterWrite) {
+    assert.equal(completed.ok, false);
+    assert.equal(completed.status, 'effect_unknown');
+    assert.equal(completed.code, 'official_result_error');
+    return;
+  }
   assert.equal(completed.ok, true, JSON.stringify(completed));
   assert.equal(completed.status, 'resumed');
   assert.equal(completed.result.text, 'allow continuation accepted');
@@ -1891,4 +1914,7 @@ test('kimi_acp_records_ack_after_provider_accepts_allow_continuation', async (t)
   const ack = completed.turn.events.find((event) => event.type === 'authorization_ack');
   assert.ok(ack, JSON.stringify(completed.turn.events));
   assert.equal(ack.data.decision, 'allow');
-});
+};
+
+test('kimi_acp_records_ack_after_provider_accepts_allow_continuation', (t) => assertKimiAllowOutcome(t, false));
+test('kimi_failed_after_allow_cannot_retry_as_pre_dispatch', (t) => assertKimiAllowOutcome(t, true));

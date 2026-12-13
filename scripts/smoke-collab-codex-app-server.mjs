@@ -255,6 +255,23 @@ const emitInterrupted = () => {
   });
 };
 
+const requestSecond = () => {
+  const requestId = 'permission-request-2';
+  permissions.set(requestId, activeTurn.id);
+  send({
+    id: requestId,
+    method: 'item/commandExecution/requestApproval',
+    params: {
+      itemId: 'command-2',
+      threadId,
+      turnId: activeTurn.id,
+      command: 'touch second.txt',
+      cwd,
+      availableDecisions: ['accept', 'decline', 'cancel'],
+    },
+  });
+};
+
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   const message = JSON.parse(line);
@@ -377,7 +394,7 @@ rl.on('line', (line) => {
       turn: { id: activeTurn.id, status: 'inProgress', items: [], error: null },
     });
     setTimeout(() => {
-      if (['permission', 'double-permission', 'precompleted-permission'].includes(scenario)) {
+      if (['permission', 'double-permission', 'queued-permission', 'failed-after-allow', 'precompleted-permission'].includes(scenario)) {
         const requestId = 'permission-request-' + turnNumber;
         permissions.set(String(requestId), activeTurn.id);
         send({
@@ -394,6 +411,7 @@ rl.on('line', (line) => {
             availableDecisions: ['accept', 'decline', 'cancel'],
           },
         });
+        if (scenario === 'queued-permission') requestSecond();
         if (scenario === 'precompleted-permission') {
           setTimeout(emitSuccess, 50);
         }
@@ -429,22 +447,11 @@ rl.on('line', (line) => {
       });
       if (scenario === 'double-permission' && String(message.id) === 'permission-request-1') {
         setTimeout(() => {
-          const requestId = 'permission-request-2';
-          permissions.set(requestId, activeTurn.id);
-          send({
-            id: requestId,
-            method: 'item/commandExecution/requestApproval',
-            params: {
-              itemId: 'command-2',
-              threadId,
-              turnId: activeTurn.id,
-              command: 'touch second.txt',
-              cwd,
-              availableDecisions: ['accept', 'decline', 'cancel'],
-            },
-          });
+          requestSecond();
         }, 5);
-      } else if (scenario !== 'precompleted-permission') {
+      } else if (scenario === 'failed-after-allow') {
+        setTimeout(emitFailure, 5);
+      } else if (scenario !== 'precompleted-permission' && permissions.size === 0) {
         setTimeout(emitSuccess, 5);
       }
       return;
@@ -1361,8 +1368,9 @@ test('cancel_interrupts_the_current_official_turn_and_returns_terminal_evidence'
   });
 });
 
-const assertCodexFollowUp = async (t, delayDelivery) => {
-  const fixture = makeAppServerFixture(t, 'double-permission');
+const assertCodexFollowUp = async (t, { delayDelivery, queued, failAfterWrite } = {}) => {
+  const scenario = queued ? 'queued-permission' : 'double-permission';
+  const fixture = makeAppServerFixture(t, failAfterWrite ? 'failed-after-allow' : scenario);
   fixture.adapterOptions.continuationTimeoutMs = 100;
   const adapter = await fixture.createAdapter(null, delayDelivery ? {
     transportFactory: (options) => {
@@ -1415,12 +1423,20 @@ const assertCodexFollowUp = async (t, delayDelivery) => {
     expiresAt: approval.expiresAt,
     decision,
   });
+  if (queued) await waitFor(() => pending.turn.permissionRequests.length === 2);
   const firstApproval = approvalFor(first, 'approval-double-1');
   session.permissionApprovals.push(firstApproval);
   const next = await adapter.respondPermission(
     first,
     decisionFor(first, firstApproval, 'allow'),
   );
+  if (failAfterWrite) {
+    await adapter.closeSession(session);
+    assert.equal(next.ok, false);
+    assert.equal(next.status, 'effect_unknown');
+    assert.equal(next.code, 'turn_failed');
+    return;
+  }
   assert.equal(next.ok, true, JSON.stringify(next));
   assert.equal(next.status, 'permission_required');
   const second = next.permissionRequests[0];
@@ -1436,11 +1452,13 @@ const assertCodexFollowUp = async (t, delayDelivery) => {
   await adapter.closeSession(session);
 };
 
-test('second_permission_request_is_returned_for_authorization', (t) => assertCodexFollowUp(t, false));
-test('codex_preserves_second_request_during_permission_write', (t) => assertCodexFollowUp(t, true));
+test('second_permission_request_is_returned_for_authorization', (t) => assertCodexFollowUp(t));
+test('codex_failed_after_allow_cannot_retry_as_pre_dispatch', (t) => assertCodexFollowUp(t, { failAfterWrite: true }));
+test('codex_preserves_already_queued_permission', (t) => assertCodexFollowUp(t, { queued: true }));
+test('codex_preserves_second_request_during_permission_write', (t) => assertCodexFollowUp(t, { delayDelivery: true }));
 
-test('runtime_codex_second_permission_uses_unique_official_request_evidence', async (t) => {
-  const fixture = makeAppServerFixture(t, 'double-permission');
+const assertCodexRuntimeFollowUp = async (t, scenario) => {
+  const fixture = makeAppServerFixture(t, scenario);
   const adapter = await fixture.createAdapter();
   const probed = await adapter.probe({ runVerification: true });
   assert.equal(probed.ok, true, probed.message);
@@ -1573,7 +1591,10 @@ test('runtime_codex_second_permission_uses_unique_official_request_evidence', as
   } finally {
     await adapter.closeSession(session).catch(() => null);
   }
-});
+};
+
+test('runtime_codex_second_permission_uses_unique_official_request_evidence', (t) => assertCodexRuntimeFollowUp(t, 'double-permission'));
+test('runtime_codex_drains_prequeued_permissions_once', (t) => assertCodexRuntimeFollowUp(t, 'queued-permission'));
 
 test('turn_timeout_clears_active_turn_and_closes_the_session_transport', async (t) => {
   const fixture = makeAppServerFixture(t, 'hang');

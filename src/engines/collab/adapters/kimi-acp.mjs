@@ -1133,7 +1133,7 @@ export const createKimiAcpAdapter = (options = {}) => {
     }
     const session = sessions.get(params.sessionId);
     const turn = session?.activeTurn;
-    if (!session || !turn || turn.status !== 'running') {
+    if (!session || !turn || !['running', 'permission_required'].includes(turn.status)) {
       throw rpcError(
         -32602,
         'permission request is not bound to an active managed prompt turn',
@@ -1421,9 +1421,12 @@ export const createKimiAcpAdapter = (options = {}) => {
     return runtime.finalReceipt;
   };
 
-  const waitForTurnProgress = async (runtime, seenPermissions) => {
+  // Expose each request exactly once, even if ACP queues several before the first decision.
+  const nextPermission = (turn) => turn.permissionRequests.find((item) => !item.respondedAt);
+
+  const waitForTurnProgress = async (runtime) => {
     while (true) {
-      if (runtime.turn.permissionRequests.length > seenPermissions) {
+      if (nextPermission(runtime.turn)) {
         return {
           type: 'permission',
         };
@@ -2037,14 +2040,14 @@ export const createKimiAcpAdapter = (options = {}) => {
             return finalizeTurn(runtime);
           },
         );
-        const progress = await waitForTurnProgress(runtime, 0);
+        const progress = await waitForTurnProgress(runtime);
         if (progress.type === 'permission') {
           turn.status = 'permission_required';
           return success('permission_required', {
             result: null,
             session,
             turn,
-            permissionRequests: clone(turn.permissionRequests),
+            permissionRequests: [clone(nextPermission(turn))],
           });
         }
         return progress.receipt;
@@ -2240,7 +2243,6 @@ export const createKimiAcpAdapter = (options = {}) => {
       const approval = pending.session.permissionApprovals?.find(
         (item) => item.approvalId === decision.approvalId,
       );
-      const seenPermissions = pending.turn.permissionRequests.length;
       try {
         await pending.rpc.respond(pending.rpcId, {
           outcome: 'selected',
@@ -2268,9 +2270,9 @@ export const createKimiAcpAdapter = (options = {}) => {
           { session: pending.session, turn: pending.turn, sideEffect: 'unknown' },
         );
       }
-      const progress = await waitForTurnProgress(runtime, seenPermissions);
+      const progress = await waitForTurnProgress(runtime);
       if (progress.type === 'final' && !progress.receipt.ok) {
-        return progress.receipt;
+        return { ...progress.receipt, status: 'effect_unknown', sideEffect: 'unknown' };
       }
       recordEvent(pending.session, pending.turn, 'authorization_ack', {
         officialRequestId: pending.request.officialRequestId,
@@ -2291,7 +2293,8 @@ export const createKimiAcpAdapter = (options = {}) => {
         return success('permission_required', {
           session: pending.session,
           turn: pending.turn,
-          permissionRequests: clone(pending.turn.permissionRequests),
+          events: clone(pending.turn.events),
+          permissionRequests: [clone(nextPermission(pending.turn))],
         });
       }
       pending.turn.continuationRequestId = pending.request.officialRequestId;

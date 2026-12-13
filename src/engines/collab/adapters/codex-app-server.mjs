@@ -1808,7 +1808,8 @@ export const createCodexAppServerAdapter = (options = {}) => {
           session,
           turn,
           events: turn.events,
-          permissionRequests: turn.permissionRequests,
+          // Keep all events, but issue only the head of the approval queue.
+          permissionRequests: turn.permissionRequests.slice(0, 1),
           callRef: turn.callRef,
           audit: turn.audit,
         });
@@ -1837,7 +1838,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
           session,
           turn,
           events: turn.events,
-          permissionRequests: turn.permissionRequests,
+          permissionRequests: turn.permissionRequests.slice(0, 1),
           callRef: turn.callRef,
           audit: turn.audit,
         });
@@ -2051,11 +2052,14 @@ export const createCodexAppServerAdapter = (options = {}) => {
         );
       }
       located.respondedAt = nowIso();
+      located.event.respondedAt = located.respondedAt;
       request.respondedAt = located.respondedAt;
       request.decision = decision.decision;
       const offset = turn.events.length;
       // The peer can issue its next request before the local write callback.
       turn.permissionGate = deferred();
+      const queued = turn.permissionRequests.find((item) => !item.respondedAt);
+      if (queued) turn.permissionGate.resolve(queued);
       try {
         await runtime.rpc.respond(
           located.officialRequestRawId,
@@ -2119,7 +2123,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
           session,
           turn,
           events: turn.events,
-          permissionRequests: turn.permissionRequests.filter((item) => !item.respondedAt),
+          permissionRequests: [signal.permission],
           callRef: turn.callRef,
           audit: turn.audit,
         });
@@ -2135,7 +2139,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
       const continuedEvents = turn.events.slice(offset);
       return {
         ...receipt,
-        status: decision.decision === 'deny' ? 'denied' : 'resumed',
+        status: !receipt.ok ? 'effect_unknown' : decision.decision === 'deny' ? 'denied' : 'resumed',
         officialRequestId,
         decision: decision.decision,
         termination: {

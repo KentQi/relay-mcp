@@ -5878,7 +5878,7 @@ test('native_claude_serialized_session_recovers_exact_authorization', async (t) 
   }
 });
 
-test('native_kimi_serialized_session_recovers_exact_authorization', async (t) => {
+const exerciseNativeKimi = async (queued) => {
   const runId = 'run-native-kimi-serialized-recovery';
   const handlers = { current: null };
   const deferredRequests = new Map();
@@ -5928,13 +5928,13 @@ test('native_kimi_serialized_session_recovers_exact_authorization', async (t) =>
         };
       }
       if (method === 'session/prompt') {
-        context.dispatchRequest({
-          id: 'permission-kimi-serialized',
+        const request = (suffix) => context.dispatchRequest({
+          id: 'permission-kimi-serialized' + suffix,
           method: 'session/request_permission',
           params: {
             sessionId: params.sessionId,
             toolCall: {
-              toolCallId: 'tool-call-kimi-serialized',
+              toolCallId: 'tool-call-kimi-serialized' + suffix,
               title: 'Run serialized native command',
               kind: 'execute',
               status: 'pending',
@@ -5945,7 +5945,8 @@ test('native_kimi_serialized_session_recovers_exact_authorization', async (t) =>
               { optionId: 'deny-native', name: 'Deny', kind: 'reject_once' },
             ],
           },
-        }).then(async () => {
+        });
+        Promise.all(queued ? [request(''), request('-second')] : [request('')]).then(async () => {
           await context.dispatchNotification({
             method: 'session/update',
             params: {
@@ -6031,6 +6032,20 @@ test('native_kimi_serialized_session_recovers_exact_authorization', async (t) =>
     );
     assert.notEqual(approval.providerActionDigest, approval.actionDigest);
 
+    if (queued) {
+      for (const suffix of ['', '-second']) {
+        const current = await harness.store.recover(runId);
+        const waiting = Object.values(current.state.run.pendingApprovals).filter((item) => item.status === 'pending');
+        assert.deepEqual(waiting.map((item) => item.officialRequestId), ['permission-kimi-serialized' + suffix]);
+        const response = await harness.scheduler.authorize({
+          root: harness.root, action: 'authorize', runId, decision: 'deny',
+          approvalId: waiting[0].approvalId, requestId: 'deny-queued-kimi' + suffix,
+        }, { identity: { kind: 'user', id: 'user-1', authenticated: true } });
+        assert.equal(response.status, 'completed', JSON.stringify(response));
+      }
+      assert.equal(deferredRequests.size, 0);
+      return;
+    }
     const authorized = await harness.scheduler.runtime.authorizePendingApproval({
       run: pending.state.run,
       pendingApproval: approval,
@@ -6063,4 +6078,7 @@ test('native_kimi_serialized_session_recovers_exact_authorization', async (t) =>
   } finally {
     await harness.cleanup();
   }
-});
+};
+
+test('native_kimi_serialized_session_recovers_exact_authorization', () => exerciseNativeKimi(false));
+test('native_kimi_scheduler_drains_prequeued_permissions_once', { timeout: 10000 }, () => exerciseNativeKimi(true));
