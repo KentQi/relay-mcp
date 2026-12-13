@@ -1023,9 +1023,7 @@ const readStableRunFile = async (target, {
   }
 };
 
-const readCommittedRun = async (controlRoot, runId, {
-  truncateUncommitted = false,
-} = {}) => {
+const readCommittedRange = async (controlRoot, runId) => {
   const id = ensureRunId(runId);
   const root = await canonicalRoot(controlRoot);
   const dir = path.join(root, COLLAB_REL, id);
@@ -1059,6 +1057,10 @@ const readCommittedRun = async (controlRoot, runId, {
     fail('committed_history_corrupt', 'committed ledger range is incomplete or does not end at a record boundary');
   }
 
+  return { id, boundary, committedBytes, ledgerPath, tailBytes: ledgerInfo.size - boundary.offset };
+};
+
+const replayCommittedRange = ({ id, boundary, committedBytes }) => {
   const lines = committedBytes.toString('utf8').split('\n');
   if (lines.at(-1) !== '') {
     fail('committed_history_corrupt', 'committed ledger does not end with a newline');
@@ -1095,8 +1097,15 @@ const readCommittedRun = async (controlRoot, runId, {
   if (records.length > MAX_REPLAY_RECORDS) {
     fail('replay_limit_exceeded', `ledger exceeds the ${MAX_REPLAY_RECORDS}-record bounded replay limit`);
   }
-  const reduced = reduceRecords(records);
-  const tailBytes = ledgerInfo.size - boundary.offset;
+  return reduceRecords(records);
+};
+
+const readCommittedRun = async (controlRoot, runId, {
+  truncateUncommitted = false,
+} = {}) => {
+  const range = await readCommittedRange(controlRoot, runId);
+  const { boundary, ledgerPath, tailBytes } = range;
+  const reduced = replayCommittedRange(range);
   if (tailBytes > 0 && truncateUncommitted) {
     await truncate(ledgerPath, boundary.offset);
     const handle = await open(ledgerPath, 'r');
@@ -1155,6 +1164,33 @@ const readRepairableInitialization = async (root, runId) => {
     state: reduced.state,
     initializationOffset: bytes.length,
   };
+};
+
+// Cache only the small terminal authority projection. Always reopen both files,
+// hash the committed bytes, and check live bindings on every legacy write.
+const terminalAuthorities = new Map();
+const MAX_TERMINAL_AUTHORITIES = 2048;
+
+const readLegacyAuthority = async (root, runId, currentRootIdentity) => {
+  const range = await readCommittedRange(root, runId);
+  const { seq, offset, headDigest } = range.boundary;
+  const key = digestOf({
+    root, runId, currentRootIdentity, seq, offset, headDigest,
+    bytes: createHash('sha256').update(range.committedBytes).digest('hex'),
+  });
+  if (terminalAuthorities.has(key)) return terminalAuthorities.get(key);
+  const { state } = replayCommittedRange(range);
+  const result = await classifyDurableRunState({ state, runId, root, currentRootIdentity });
+  // Relocated identity-less roots require a fresh check of the old path.
+  if (currentRootIdentity && state.run?.controlRoot === root
+    && ['completed', 'cancelled'].includes(result.status)
+    && (result.task === null || (typeof result.task === 'string' && result.task.length <= 128))) {
+    if (terminalAuthorities.size >= MAX_TERMINAL_AUTHORITIES) {
+      terminalAuthorities.delete(terminalAuthorities.keys().next().value);
+    }
+    terminalAuthorities.set(key, result);
+  }
+  return result;
 };
 
 const findDurableRunEvidence = async (root) => {
@@ -1246,18 +1282,14 @@ const findDurableRunEvidence = async (root) => {
         && ledgerInfo.size > 0
         && !boundaryInfo
         ? await readRepairableInitialization(root, entry.name)
-        : await readCommittedRun(root, entry.name, {
-            truncateUncommitted: false,
-          });
+        : null;
+      const authority = recovered
+        ? await classifyDurableRunState({ state: recovered.state, runId: entry.name, root, currentRootIdentity })
+        : await readLegacyAuthority(root, entry.name, currentRootIdentity);
       evidence.push({
         runId: entry.name,
-        ...await classifyDurableRunState({
-          state: recovered.state,
-          runId: entry.name,
-          root,
-          currentRootIdentity,
-        }),
-        ...(recovered.initializationOffset
+        ...authority,
+        ...(recovered?.initializationOffset
           ? { initializationOffset: recovered.initializationOffset }
           : {}),
         ...fileEvidence,

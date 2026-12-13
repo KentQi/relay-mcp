@@ -5344,6 +5344,66 @@ test('missing_binding_ledger_fails_closed_once_collaboration_store_exists', asyn
   }
 });
 
+test('legacy_guard_replay_cost_is_bounded', async (t) => {
+  const root = await makeRoot();
+  const { checkLegacyWriter, collabStoreInternals, ensureBindingLedger } = await load(STORE_MODULE);
+  const canonical = await realpath(root);
+  const guard = () => checkLegacyWriter({ controlRoot: root, task: 'T943', operation: 'claim' });
+  const dir = (i) => path.join(root, '.relay', 'collab', `history-${i}`);
+  let ledgerBytes = 0;
+  const writeRun = async (i, mode = 'result') => {
+    const runId = `history-${i}`;
+    const run = { runId, controlRoot: canonical, mode, task: 'T943', status: 'completed' };
+    const record = {
+      version: 1, runId, seq: 1, at: new Date().toISOString(), kind: 'run_initialized',
+      data: { state: { run }, event: { type: 'run_initialized' } }, prevDigest: '',
+    };
+    record.digest = collabStoreInternals.recordDigest(record);
+    const bytes = Buffer.from(JSON.stringify(record) + '\n');
+    ledgerBytes += bytes.length;
+    await mkdir(dir(i), { recursive: true });
+    await writeFile(path.join(dir(i), 'ledger.log'), bytes);
+    await writeFile(path.join(dir(i), 'boundary.json'), JSON.stringify({
+      version: 1, runId, seq: 1, offset: bytes.length, headDigest: record.digest,
+    }));
+  };
+  try {
+    await ensureBindingLedger(root);
+    const parse = JSON.parse;
+    let replayed = 0;
+    t.mock.method(JSON, 'parse', (...args) => {
+      const value = parse(...args);
+      if (value?.kind === 'run_initialized') replayed++;
+      return value;
+    });
+    let count = 0;
+    for (const size of [0, 100, 1000]) {
+      const added = size - count;
+      while (count < size) {
+        await Promise.all(Array.from({ length: 20 }, () => writeRun(count++)));
+      }
+      for (const pass of ['first', 'repeat']) {
+        replayed = 0;
+        const start = performance.now();
+        const result = await guard();
+        t.diagnostic(JSON.stringify({ size, pass, ledgerBytes, replayed, ms: performance.now() - start }));
+        assert.equal(result.allowed, true, JSON.stringify(result));
+        assert.equal(replayed, pass === 'first' ? added : 0);
+      }
+    }
+    const file = path.join(dir(0), 'ledger.log');
+    const before = await stat(file);
+    const original = await readFile(file, 'utf8');
+    await writeFile(file, original.replace('completed', 'corrupted'));
+    await utimes(file, before.atime, before.mtime);
+    assert.equal((await guard()).code, 'durable_run_authority_ambiguous');
+    await writeRun(0, 'worktree');
+    assert.equal((await guard()).code, 'binding_store_missing_durable_run');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('legacy_guard_recovers_valid_single_init_record_without_boundary', async () => {
   const root = await makeRoot();
   try {
