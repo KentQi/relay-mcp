@@ -5056,8 +5056,19 @@ const auditE1Schedule = (snapshot) => {
   const attemptStarts = new Map(expectedNodes.map((item) => [item.nodeId, []]));
   const completedTurns = new Map(expectedNodes.map((item) => [item.nodeId, []]));
   const evidenceProblems = [];
+  const turnIds = new Set();
+  const calls = new Set();
   for (const turn of turns) {
     if (!expectedById.has(turn?.nodeId)) continue;
+    if (
+      turn.participantId !== expectedById.get(turn.nodeId).participantId
+      || typeof turn.turnId !== 'string' || !turn.turnId.trim()
+      || turnIds.has(turn.turnId)
+    ) {
+      evidenceProblems.push(`${turn.nodeId} has mismatched or duplicated turn identity`);
+      continue;
+    }
+    turnIds.add(turn.turnId);
     const startedMs = Date.parse(turn?.startedAt);
     if (Number.isFinite(startedMs)) {
       attemptStarts.get(turn.nodeId).push(startedMs);
@@ -5071,6 +5082,13 @@ const auditE1Schedule = (snapshot) => {
     ) {
       continue;
     }
+    const ref = turn.officialTurnRef || turn.providerTurnId || turn.callRef;
+    const key = JSON.stringify([turn.participantId, ref]);
+    if (typeof ref !== 'string' || !ref.trim() || calls.has(key)) {
+      evidenceProblems.push(`${turn.nodeId} has invalid or reused call evidence`);
+      continue;
+    }
+    calls.add(key);
     const finishedMs = Date.parse(turn.finishedAt);
     if (!Number.isFinite(startedMs) || !Number.isFinite(finishedMs) || finishedMs < startedMs) {
       evidenceProblems.push(`${turn.nodeId} has invalid completion timing`);
@@ -6579,6 +6597,14 @@ const selfTest = async () => {
   assert.equal(parallelSchedule.e1ScheduleAudit?.status, 'verified');
   assert.equal(parallelSchedule.parallelism.status, 'verified');
   assert.equal(parallelSchedule.parallelism.observedMaximum, 3);
+
+  for (const field of ['participantId', 'turnId', 'officialTurnRef']) {
+    const wrongIdentity = structuredClone(parallelSchedule.runs.E1.latestSnapshot);
+    const [plan, backend, frontend, audit] = wrongIdentity.turns;
+    if (field === 'officialTurnRef') audit[field] = plan[field];
+    else frontend[field] = backend[field];
+    assert.equal(auditE1Schedule(wrongIdentity).code, 'e1_schedule_evidence_missing', field);
+  }
 
   const serialSchedule = makeE1ScheduleReport({
     'e1-claude-plan': {
