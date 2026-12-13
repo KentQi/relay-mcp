@@ -20,6 +20,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { release as osRelease, tmpdir } from 'node:os';
@@ -41,6 +42,7 @@ const NATIVE_REQUIREMENT = `native Windows x64 required; current platform=${proc
 const PREFIX_CASE = 'windows_core_feasibility_platform_independent_prefix';
 const CLEAN_CHECKOUT_CASE = 'native_core_from_clean_checkout';
 const IPC_CASE = 'local_ipc_round_trip_is_bounded_on_every_platform';
+const SOURCE_STATUS_CASE = 'source_worktree_status_follows_the_ambient_checkout_configuration';
 const WINDOWS_CASE = 'windows_native_core_claim_exit_cleanup_rescue';
 const REPORT_TAG = 'WINDOWS_CORE_FEASIBILITY';
 
@@ -72,8 +74,10 @@ const gitBytes = (env, cwd, ...args) => execFileSync('git', ['-C', cwd, ...args]
 });
 
 const git = (env, cwd, ...args) => gitBytes(env, cwd, ...args).toString('utf8').trim();
-const gitStatus = (env, cwd) => git(env, cwd,
-  '--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '--untracked-files=all');
+const gitStatus = (env, cwd) => gitBytes(env, cwd,
+  '--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '--untracked-files=all')
+  .toString('utf8')
+  .trimEnd();
 
 const fixtureEnvironment = (root) => {
   const home = path.join(root, 'home');
@@ -323,7 +327,9 @@ const assertRuntime = (report, env) => {
   assert.match(report.runtime.git, /^git version /);
   report.sourceSha = git(env, RELAY, 'rev-parse', 'HEAD');
   report.sourceTree = git(env, RELAY, 'rev-parse', `${report.sourceSha}^{tree}`);
-  report.sourceWorktree = gitStatus(env, RELAY) ? 'dirty' : 'clean';
+  const sourceStatus = sourceWorktreeStatus(RELAY);
+  report.sourceWorktree = sourceStatus.status;
+  report.sourceWorktreeChanges = sourceStatus.changes;
 };
 
 const recordFailure = (report, error, cleanup = false) => {
@@ -812,6 +818,73 @@ const decodeIcaclsSave = (bytes) => {
     return bytes.subarray(2).toString('utf16le');
   }
   return bytes.includes(0) ? bytes.toString('utf16le') : bytes.toString('utf8');
+};
+
+test(SOURCE_STATUS_CASE, { timeout: 60_000 }, async (t) => {
+  const report = baseReport(SOURCE_STATUS_CASE);
+  const savedEnvironment = {
+    GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+    GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
+  };
+  let root;
+  let failure;
+  try {
+    root = tempRoot('source status');
+    const env = fixtureEnvironment(root);
+    const repo = path.join(root, 'source repo 中文');
+    const autocrlfConfig = path.join(root, 'autocrlf.gitconfig');
+    const plainConfig = path.join(root, 'plain.gitconfig');
+    mkdirSync(repo);
+    writeFileSync(autocrlfConfig, '[core]\n\tautocrlf = true\n');
+    writeFileSync(plainConfig, '');
+    const checkoutEnv = { ...env, GIT_CONFIG_GLOBAL: autocrlfConfig };
+    writeFileSync(path.join(repo, 'line-endings.txt'), 'alpha\r\nbeta\r\n');
+    git(checkoutEnv, repo, 'init', '-q');
+    git(checkoutEnv, repo, 'config', 'user.name', 'Relay Source Status');
+    git(checkoutEnv, repo, 'config', 'user.email', 'relay@example.invalid');
+    git(checkoutEnv, repo, 'add', '.');
+    git(checkoutEnv, repo, 'commit', '-qm', 'source status baseline');
+    // Force a content comparison, as happens for index entries whose cached
+    // stat data no longer matches the file.
+    const touched = new Date(Date.now() + 2_000);
+    utimesSync(path.join(repo, 'line-endings.txt'), touched, touched);
+    assert.equal(gitStatus(checkoutEnv, repo), '');
+    assert.match(
+      gitStatus(env, repo),
+      /^ M line-endings\.txt$/m,
+      'a scrubbed Git environment reports an autocrlf checkout as modified',
+    );
+
+    process.env.GIT_CONFIG_GLOBAL = autocrlfConfig;
+    process.env.GIT_CONFIG_NOSYSTEM = '1';
+    assert.deepEqual(sourceWorktreeStatus(repo), { status: 'clean', changes: [] });
+    process.env.GIT_CONFIG_GLOBAL = plainConfig;
+    assert.deepEqual(sourceWorktreeStatus(repo), {
+      status: 'dirty',
+      changes: [' M line-endings.txt'],
+    });
+  } catch (error) {
+    failure = error;
+    recordFailure(report, error);
+  } finally {
+    for (const [key, value] of Object.entries(savedEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await finishFixture(t, report, { root }, failure, 'source-status-follows-checkout-config');
+  }
+});
+
+// Read the source checkout with the configuration that produced it. The
+// scrubbed fixture environment drops the runner's Git configuration, so a
+// line-ending conversion made at checkout time would be reported as a
+// modification of every text file.
+const sourceWorktreeStatus = (cwd, { env = process.env } = {}) => {
+  const changes = gitStatus(env, cwd).split(/\r?\n/).filter(Boolean);
+  return {
+    status: changes.length > 0 ? 'dirty' : 'clean',
+    changes: changes.slice(0, 8),
+  };
 };
 
 // icacls /save abbreviates well-known SIDs. LA is the built-in Administrator
