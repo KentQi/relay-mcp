@@ -241,9 +241,8 @@ try {
     assert.equal(init.status, 0, out(init));
     const args = { root, model: 'retry-git', done_task: 'T003', summary: 'Git 拒绝提交时保留认领' };
     assert.equal(run('relay_claim', { root, task: 'T003', model: args.model, worktree: false }).status, 0);
-    const hook = path.join(root, '.git', 'hooks', 'pre-commit');
-    git(root, 'config', 'core.hooksPath', '.git/hooks');
-    writeFileSync(hook, '#!/bin/sh\nexit 42\n', { mode: 0o755 });
+    const indexLock = path.join(root, '.git', 'index.lock');
+    writeFileSync(indexLock, 'fixture-held Git index lock\n');
     const before = git(root, 'rev-parse', 'HEAD');
     const r = run('relay_session_end', args);
     assert.equal(r.status, 1, out(r));
@@ -251,7 +250,7 @@ try {
     assert.equal(git(root, 'rev-parse', 'HEAD'), before);
     const claimFile = path.join(root, '.relay', 'claims', 'T003.lock');
     assert.ok(existsSync(claimFile));
-    rmSync(hook);
+    rmSync(indexLock);
     const retry = run('relay_session_end', args);
     assert.equal(retry.status, 0, out(retry));
     assert.notEqual(git(root, 'rev-parse', 'HEAD'), before);
