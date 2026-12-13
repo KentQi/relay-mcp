@@ -2113,8 +2113,10 @@ test('unavailable_candidate_command_blocks_publication', async () => {
 });
 
 test('candidate_output_cannot_override_acceptance_failure_code', async () => {
+  // Run the fixture directly so TAP diagnostics cannot truncate the marker.
+  const command = 'node scripts/candidate-code-spoof.mjs --fixture';
   const fixture = await setupManagedRun('candidate-output-code-spoof', {
-    acceptance: 'test:scripts/candidate-code-spoof.mjs',
+    acceptance: `test:${command}`,
     files: {
       'src/result.txt': 'candidate output must not choose the protocol code\n',
       'scripts/candidate-code-spoof.mjs': [
@@ -2124,6 +2126,10 @@ test('candidate_output_cannot_override_acceptance_failure_code', async () => {
       ].join('\n'),
     },
   });
+  const manifestPath = path.join(fixture.controlRoot, '.relay', 'manifest.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  manifest.acceptance = { ...manifest.acceptance, commands: [command] };
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   const finalizer = new CollabFinalizer({
     controlRoot: fixture.controlRoot,
     store: fixture.store,
