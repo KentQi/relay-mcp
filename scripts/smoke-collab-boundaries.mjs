@@ -53,6 +53,9 @@ import {
   normalizeWindowsPrivateDirectory,
 } from './fixtures/collab/windows-private-mode-fs-promises.mjs';
 import * as windowsStructuralFixture from './fixtures/collab/windows-private-mode-fs-promises.mjs';
+import {
+  setSyntheticExecutionFenceHook,
+} from './fixtures/collab/synthetic-execution-fence.mjs';
 
 const WORKTREES_URL = new URL(
   '../src/engines/collab/worktrees.mjs',
@@ -3811,6 +3814,55 @@ test('writer_workspace_reuse_adopts_precanonical_write_scope_order', async () =>
       ['docs/**', 'src/**'],
     );
   } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('writer_legacy_scope_adoption_fails_closed_on_state_cas_conflict', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const request = {
+    runId: 'run-writer-legacy-scope-cas',
+    nodeId: 'node-writer-legacy-scope-cas',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/**', 'docs/**'],
+  };
+  try {
+    const created = await manager.manager.createWriterWorktree(request);
+    assert.equal(created.ok, true, created.message);
+    const statePath = path.join(
+      repo.root,
+      '.relay',
+      'collab',
+      request.runId,
+      'worktrees.json',
+    );
+    const legacy = JSON.parse(readFileSync(statePath, 'utf8'));
+    legacy.worktrees[0].writeScope = ['src/**', 'docs/**'];
+    legacy.worktrees[0].executionFence.writeScope = ['src/**', 'docs/**'];
+    writeFileSync(statePath, `${JSON.stringify(legacy, null, 2)}\n`);
+
+    setSyntheticExecutionFenceHook(() => {
+      const concurrent = JSON.parse(readFileSync(statePath, 'utf8'));
+      concurrent.concurrentWriter = 'preserved';
+      writeFileSync(statePath, `${JSON.stringify(concurrent, null, 2)}\n`);
+    });
+    const conflicted = await manager.manager.createWriterWorktree(request);
+    setSyntheticExecutionFenceHook(null);
+
+    assert.equal(conflicted.ok, false, JSON.stringify(conflicted));
+    assert.equal(conflicted.code, 'worktree_state_write_failed');
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(persisted.concurrentWriter, 'preserved');
+    assert.deepEqual(
+      persisted.worktrees[0].writeScope,
+      ['src/**', 'docs/**'],
+      'the losing writer must not overwrite the concurrent state',
+    );
+  } finally {
+    setSyntheticExecutionFenceHook(null);
     rmSync(repo.root, { recursive: true, force: true });
   }
 });

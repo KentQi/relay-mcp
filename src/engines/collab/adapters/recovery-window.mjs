@@ -13,11 +13,22 @@ const nonEmptyString = (value) =>
 const exactDigest = (value) =>
   typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value);
 
-const sessionIdentityOf = (data = {}) => [
-  data.officialRef,
-  data.officialSessionId,
-  data.sessionId,
-].find(nonEmptyString) || null;
+const SESSION_IDENTITY_KEYS = [
+  'officialRef',
+  'officialSessionId',
+  'sessionId',
+];
+
+const sessionIdentityValues = (data = {}) => SESSION_IDENTITY_KEYS
+  .filter((key) => Object.hasOwn(data, key))
+  .map((key) => data[key])
+  .filter(nonEmptyString);
+
+const validSessionIdentityFields = (data = {}) => SESSION_IDENTITY_KEYS.every(
+  (key) => !Object.hasOwn(data, key)
+    || data[key] === null
+    || nonEmptyString(data[key]),
+);
 
 export const completeRecoveryAcknowledgement = (event) => {
   if (
@@ -36,7 +47,6 @@ export const completeRecoveryAcknowledgement = (event) => {
     || Object.hasOwn(data, 'officialSessionId')
     || Object.hasOwn(data, 'sessionId')
   );
-  const sessionId = sessionIdentityOf(data);
   if (
     !nonEmptyString(data.officialRequestId)
     || !nonEmptyString(data.approvalId)
@@ -46,7 +56,7 @@ export const completeRecoveryAcknowledgement = (event) => {
     || data.turnId !== event.turnId
     || !nonEmptyString(data.participantId)
     || !hasSessionField
-    || (sessionId === null && data.sessionId !== null)
+    || !validSessionIdentityFields(data)
     || !['allow', 'deny'].includes(data.decision)
     || !exactDigest(data.actionDigest)
     || !Number.isInteger(data.grantVersion)
@@ -76,17 +86,14 @@ export const recoveryAcknowledgementMatches = (event, recovery) => {
     ...(Array.isArray(recovery.sessionIds) ? recovery.sessionIds : []),
   ].filter(nonEmptyString));
   if (sessionIds.size === 0) return false;
-  const acknowledgementSessionId = sessionIdentityOf(event.data);
+  const acknowledgementSessionIds = sessionIdentityValues(event.data);
   return (
     event.data.officialRequestId === recovery.officialRequestId
     && event.data.approvalId === recovery.approvalId
     && event.data.runId === recovery.runId
     && event.data.nodeId === recovery.nodeId
     && event.data.turnId === recovery.turnId
-    && (
-      acknowledgementSessionId === null
-      || sessionIds.has(acknowledgementSessionId)
-    )
+    && acknowledgementSessionIds.every((sessionId) => sessionIds.has(sessionId))
     && event.data.participantId === recovery.participantId
     && event.data.decision === recovery.decision
     && event.data.actionDigest === recovery.actionDigest
@@ -105,6 +112,14 @@ export const recoveryAcknowledgementMatches = (event, recovery) => {
 
 export const recoveryEventWindow = (events, cursor = 0, recovery = null) => {
   const last = Number.isInteger(cursor) && cursor >= 0 ? cursor : 0;
+  const cursorIndex = events.reduce(
+    (found, event, index) => (
+      Number.isSafeInteger(event?.seq) && event.seq <= last
+        ? index
+        : found
+    ),
+    -1,
+  );
   const currentAcks = recovery
     ? events
         .filter((event) => recoveryAcknowledgementMatches(event, recovery))
@@ -126,18 +141,30 @@ export const recoveryEventWindow = (events, cursor = 0, recovery = null) => {
     ...currentAcks,
     ...conflictingAcks,
   ]);
-  return events.filter((event) => (
-    (
-      authorizationAck(event)
-        ? (recovery ? currentAckEvidence.has(event) : event?.seq > last)
-        : event?.seq > last
-    )
-    || (
-      event?.type === 'permission_request'
-      && !event.respondedAt
-      && !event.data?.respondedAt
-    )
-  ));
+  return events.filter((event, index) => {
+    const afterCursor = Number.isSafeInteger(event?.seq)
+      ? event.seq > last
+      : index > cursorIndex;
+    if (authorizationAck(event)) {
+      return recovery ? currentAckEvidence.has(event) : afterCursor;
+    }
+    if (event?.type === 'permission_request') {
+      const consumedCandidate = (
+        recovery
+        && Number.isSafeInteger(recovery.providerEventSeq)
+        && event.seq === recovery.providerEventSeq
+      );
+      return (
+        afterCursor
+        || consumedCandidate
+        || (
+          !event.respondedAt
+          && !event.data?.respondedAt
+        )
+      );
+    }
+    return afterCursor;
+  });
 };
 
 export const recoveryCursor = (

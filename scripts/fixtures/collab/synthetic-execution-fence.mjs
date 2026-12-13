@@ -19,6 +19,12 @@ const success = (status, details = {}) => ({
   ...details,
 });
 
+let afterFenceCreation = null;
+
+export const setSyntheticExecutionFenceHook = (hook) => {
+  afterFenceCreation = typeof hook === 'function' ? hook : null;
+};
+
 const normalizeScopes = (workspaceRoot, writeScope) => {
   const normalized = normalizeCollabRequest({
     root: workspaceRoot,
@@ -229,5 +235,12 @@ export const createCollabExecutionFence = async ({
       };
     },
   };
+  if (afterFenceCreation) {
+    await afterFenceCreation({
+      workspaceRoot: root,
+      tempRoot: tempReal,
+      writeScope: profileCheck.writeScope,
+    });
+  }
   return success('ready', { fence });
 };

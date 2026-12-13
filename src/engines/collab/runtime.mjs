@@ -430,6 +430,79 @@ const permissionBindingMatches = (value, expected) => {
   return true;
 };
 
+const permissionEventIdentity = (event, approval) => {
+  const data = event?.data && typeof event.data === 'object'
+    ? event.data
+    : event;
+  const actionDigest = data?.action
+    ? collabConstraintsDigest(data.action)
+    : data?.actionDigest;
+  const providerEvidence = collabProviderEvidenceDigest({
+    ...(data?.providerAction !== undefined
+      ? { providerAction: data.providerAction }
+      : {}),
+    ...(data?.providerActionDigest !== undefined
+      ? { providerActionDigest: data.providerActionDigest }
+      : {}),
+  });
+  return {
+    seq: event?.seq ?? null,
+    officialRequestId: data?.officialRequestId ?? null,
+    actionDigest: actionDigest ?? null,
+    providerActionDigest: providerEvidence?.digest ?? null,
+    turnId: event?.turnId ?? data?.turnId ?? null,
+    nodeId: event?.nodeId ?? data?.nodeId ?? approval?.nodeId ?? null,
+    participantId:
+      event?.participantId
+      ?? data?.participantId
+      ?? approval?.participantId
+      ?? null,
+    adapterId:
+      event?.adapterId
+      ?? data?.adapterId
+      ?? approval?.adapterId
+      ?? null,
+  };
+};
+
+const permissionEventMatchesApproval = (event, approval) => {
+  if (
+    event?.type !== 'permission_request'
+    || !Number.isSafeInteger(event.seq)
+    || event.seq !== approval?.providerEventSeq
+  ) {
+    return false;
+  }
+  const expected = approval?.providerEventIdentity || {
+    seq: approval?.providerEventSeq ?? null,
+    officialRequestId: approval?.officialRequestId ?? null,
+    actionDigest: approval?.actionDigest ?? null,
+    providerActionDigest: approval?.providerActionDigest ?? null,
+    turnId: approval?.turnId ?? null,
+    nodeId: approval?.nodeId ?? null,
+    participantId: approval?.participantId ?? null,
+    adapterId: approval?.adapterId ?? null,
+  };
+  const actual = permissionEventIdentity(event, approval);
+  if (event?.permissionIdentity && typeof event.permissionIdentity === 'object') {
+    Object.assign(actual, clone(event.permissionIdentity));
+  }
+  return [
+    'seq',
+    'officialRequestId',
+    'actionDigest',
+    'providerActionDigest',
+    'turnId',
+    'nodeId',
+    'participantId',
+    'adapterId',
+  ].every((key) => (
+    !Object.hasOwn(expected, key)
+    || expected[key] === null
+    || expected[key] === actual[key]
+  ));
+};
+
 const nextPermissionRequestsFromEvidence = (receipt, expected) => {
   const listed = Array.isArray(receipt?.permissionRequests)
     ? receipt.permissionRequests
@@ -2215,6 +2288,19 @@ export class CollabRuntime {
       if (expiresAt <= now) {
         return failure('paused', 'approval_expired', 'official permission request has expired');
       }
+      const providerEventSeq = Number.isSafeInteger(live.event.seq)
+        ? live.event.seq
+        : null;
+      const providerEventIdentity = {
+        seq: providerEventSeq,
+        officialRequestId,
+        actionDigest: collabConstraintsDigest(request.action),
+        providerActionDigest: providerEvidence.digest,
+        turnId: turn.turnId,
+        nodeId: node.nodeId,
+        participantId: participant.participantId,
+        adapterId: participant.adapterId,
+      };
       const requested = await storeReceipt.store.requestApproval({
         trustedChannel: true,
         actor: {
@@ -2237,9 +2323,7 @@ export class CollabRuntime {
         workspaceHandle,
         ...(providerAction !== undefined ? { providerAction } : {}),
         providerActionDigest: providerEvidence.digest,
-        providerEventSeq: Number.isSafeInteger(live.event.seq)
-          ? live.event.seq
-          : null,
+        providerEventSeq,
         action: request.action,
         expiresAt,
       });
@@ -2262,6 +2346,10 @@ export class CollabRuntime {
       live.approvalId = approval.approvalId;
       live.expiresAt = approval.expiresAt;
       live.sessionKey = approval.sessionKey;
+      live.providerEventIdentity = clone(
+        approval.providerEventIdentity || providerEventIdentity,
+      );
+      live.event.permissionIdentity = clone(live.providerEventIdentity);
       this.approvalBindings.set(approval.approvalId, {
         runId: run.runId,
         nodeId: node.nodeId,
@@ -2269,6 +2357,8 @@ export class CollabRuntime {
         participantId: participant.participantId,
         adapterId: participant.adapterId,
         officialRequestId,
+        providerEventSeq,
+        providerEventIdentity: clone(live.providerEventIdentity),
         sessionKey: approval.sessionKey,
         actionDigest: approval.actionDigest,
         providerActionDigest: approval.providerActionDigest,
@@ -2703,6 +2793,9 @@ export class CollabRuntime {
       session?.officialSessionId,
       session?.relaySessionId,
     ].filter(nonEmptyString));
+    if (nonEmptyString(pendingApproval?.sessionKey)) {
+      durableSessionIds.add(pendingApproval.sessionKey);
+    }
     const recoveryBinding = {
       officialRequestId: pendingApproval?.officialRequestId,
       approvalId: pendingApproval?.approvalId,
@@ -2713,6 +2806,10 @@ export class CollabRuntime {
       decision: pendingApproval?.decision,
       actionDigest: pendingApproval?.actionDigest,
       providerActionDigest: pendingApproval?.providerActionDigest,
+      providerEventSeq: pendingApproval?.providerEventSeq,
+      providerEventIdentity: clone(
+        pendingApproval?.providerEventIdentity || null,
+      ),
       grantVersion: pendingApproval?.grantVersion,
       expiresAt: pendingApproval?.expiresAt,
       sessionIds: [...durableSessionIds],
@@ -2795,11 +2892,46 @@ export class CollabRuntime {
     ) || null;
     const termination = terminationEntry?.data
       ?? terminationEvidenceOf({ turn: officialTurn });
-    const permissionEvents = events.filter((event) => (
-      event?.type === 'permission_request'
-      && Number.isSafeInteger(event.seq)
-      && event.seq !== pendingApproval.providerEventSeq
-    ));
+    if (!Number.isSafeInteger(pendingApproval.providerEventSeq)) {
+      return failure(
+        'effect_unknown',
+        'runtime_state_corrupt',
+        'durable permission approval has no exact provider event sequence',
+      );
+    }
+    const allPermissionEvents = events.filter(
+      (event) => event?.type === 'permission_request',
+    );
+    const permissionSequenceCounts = new Map();
+    for (const event of allPermissionEvents) {
+      if (!Number.isSafeInteger(event.seq)) continue;
+      permissionSequenceCounts.set(
+        event.seq,
+        (permissionSequenceCounts.get(event.seq) || 0) + 1,
+      );
+    }
+    if ([...permissionSequenceCounts.values()].some((count) => count > 1)) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        'official permission events reused a provider sequence and cannot be consumed exactly',
+      );
+    }
+    const consumedPermissionEvents = allPermissionEvents.filter((event) =>
+      permissionEventMatchesApproval(event, pendingApproval));
+    if (consumedPermissionEvents.length !== 1) {
+      return failure(
+        'effect_unknown',
+        'effect_unknown',
+        consumedPermissionEvents.length === 0
+          ? 'official permission event matching the durable approval is missing'
+          : 'official permission event identity is ambiguous',
+      );
+    }
+    const consumedPermissionEvent = consumedPermissionEvents[0];
+    const permissionEvents = allPermissionEvents.filter(
+      (event) => event !== consumedPermissionEvent,
+    );
     if (permissionEvents.length > 0) {
       const permissionRequests = permissionEvents.map((event) => event.data);
       const validated = nextPermissionRequestsFromEvidence({
@@ -2914,7 +3046,9 @@ export class CollabRuntime {
     }
     const result = resultEntry.data?.result
       ?? resultEntry.data?.text
-      ?? resultEntry.data;
+      ?? resultEntry.data
+      ?? resultEntry.result
+      ?? resultEntry.text;
     const payload = parseStructuredResult(result, {
       adapterId: pendingApproval.adapterId,
     });

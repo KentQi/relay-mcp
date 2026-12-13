@@ -113,8 +113,31 @@ const ensureSchedulerState = (run) => {
   return scheduler;
 };
 
-const persistAuthorizationAcknowledgement = (intent, observed) => {
-  const acknowledgement = observed?.evidence?.acknowledgement;
+const authorizationAcknowledgementOf = (...sources) => {
+  for (const source of sources) {
+    const acknowledgement = (
+      source?.evidence?.acknowledgement
+      || source?.acknowledgement
+      || [...(Array.isArray(source?.evidence?.events) ? source.evidence.events : [])]
+        .reverse()
+        .find((event) => (
+          event?.type === 'authorization_ack'
+          || event?.type === 'authorization.ack'
+        ))
+      || [...(Array.isArray(source?.events) ? source.events : [])]
+        .reverse()
+        .find((event) => (
+          event?.type === 'authorization_ack'
+          || event?.type === 'authorization.ack'
+        ))
+    );
+    if (acknowledgement) return acknowledgement;
+  }
+  return null;
+};
+
+const persistAuthorizationAcknowledgement = (intent, ...sources) => {
+  const acknowledgement = authorizationAcknowledgementOf(...sources);
   if (intent && acknowledgement) {
     intent.acknowledgement = clone(acknowledgement);
   }
@@ -474,6 +497,7 @@ const siblingContinuationConflict = ({
   intent.unknownReason = receipt.error.message;
   intent.failedAt = decidedAt;
   intent.continuation = clone(authorized.evidence || null);
+  persistAuthorizationAcknowledgement(intent, authorized);
   intent.eventCursor = currentPending.providerEventSeq ?? 0;
   currentPending.status = 'consumed';
   currentPending.authorizationStatus = 'effect_unknown';
@@ -1525,6 +1549,10 @@ export class CollabScheduler {
     const session = scheduler.sessionHandles?.[
       turn.sessionHandleKey || turn.sessionKey
     ] || null;
+    const durableAcknowledgement = authorizationAcknowledgementOf(
+      intent,
+      intent.continuation,
+    );
     const observed = await this.runtime.reconcilePermissionDecision({
       run,
       pendingApproval: {
@@ -1534,8 +1562,8 @@ export class CollabScheduler {
       adapter: selection.adapter,
       session,
       cursor: intent.eventCursor ?? pendingApproval.providerEventSeq ?? 0,
-      durableAcknowledgements: intent.acknowledgement
-        ? [clone(intent.acknowledgement)]
+      durableAcknowledgements: durableAcknowledgement
+        ? [clone(durableAcknowledgement)]
         : [],
     });
     return {
@@ -2037,6 +2065,7 @@ export class CollabScheduler {
               intent.unknownReason =
                 authorized?.message || 'permission continuation outcome is unknown';
               intent.failedAt = new Date(this.now()).toISOString();
+              persistAuthorizationAcknowledgement(intent, authorized);
             }
             const events = [{
               type: 'authorization_effect_unknown',
@@ -2239,6 +2268,7 @@ export class CollabScheduler {
           if (intent) {
             intent.status = 'effect_unknown';
             intent.receipt = clone(receipt);
+            persistAuthorizationAcknowledgement(intent, authorized);
           }
           return { state, events: [], receipt };
         }
@@ -2256,6 +2286,7 @@ export class CollabScheduler {
           intent.receipt = clone(receipt);
           intent.unknownReason = message;
           intent.failedAt = new Date(this.now()).toISOString();
+          persistAuthorizationAcknowledgement(intent, authorized);
           const currentPending = run.pendingApprovals?.[normalized.approvalId];
           const currentTurn = run.turns.find(
             (item) => item.turnId === intent.turnId,
@@ -2361,6 +2392,7 @@ export class CollabScheduler {
           intent.receipt = clone(receipt);
           intent.unknownReason = receipt.error.message;
           intent.failedAt = new Date(this.now()).toISOString();
+          persistAuthorizationAcknowledgement(intent, authorized);
           currentPending.authorizationStatus = 'effect_unknown';
           return {
             state,
@@ -2424,6 +2456,7 @@ export class CollabScheduler {
         intent.completedAt = new Date(this.now()).toISOString();
         intent.termination = clone(authorized.termination || null);
         intent.permissionDenials = clone(authorized.permissionDenials || []);
+        persistAuthorizationAcknowledgement(intent, authorized);
         currentPending.status = 'consumed';
         currentPending.authorizationStatus = 'completed';
         currentPending.usedAt = new Date(this.now()).toISOString();
@@ -2587,39 +2620,48 @@ export class CollabScheduler {
       const scheduler = ensureSchedulerState(run);
       const currentPending = run.pendingApprovals?.[normalized.approvalId];
       const intent = scheduler.authorizationIntents[normalized.approvalId];
+      const rejectAfterProvider = (message, details = null) => {
+        const receipt = effectUnknown(
+          'authorize',
+          normalized.requestId,
+          message,
+          details,
+        );
+        if (intent) {
+          intent.status = 'effect_unknown';
+          intent.receipt = clone(receipt);
+          intent.unknownReason = message;
+          intent.failedAt = new Date(this.now()).toISOString();
+          persistAuthorizationAcknowledgement(intent, authorized);
+        }
+        return {
+          state,
+          events: [{
+            type: 'authorization_effect_unknown_after_provider',
+            approvalId: normalized.approvalId,
+            turnId: intent?.turnId || null,
+          }],
+          result: {
+            ok: false,
+            receipt,
+          },
+        };
+      };
       if (
         !intent
         || intent.status !== 'dispatching'
         || intent.requestDigest !== authorizationDigest
       ) {
-        return {
-          state,
-          events: [],
-          result: {
-            ok: false,
-            receipt: effectUnknown(
-              'authorize',
-              normalized.requestId,
-              'provider continuation completed without the expected durable authorization intent',
-              { approvalId: normalized.approvalId },
-            ),
-          },
-        };
+        return rejectAfterProvider(
+          'provider continuation completed without the expected durable authorization intent',
+          { approvalId: normalized.approvalId },
+        );
       }
       if (!currentPending || currentPending.status === 'consumed') {
-        return {
-          state,
-          events: [],
-          result: {
-            ok: false,
-            receipt: effectUnknown(
-              'authorize',
-              normalized.requestId,
-              'permission approval changed after the provider continuation completed',
-              { approvalId: normalized.approvalId, turnId: intent.turnId },
-            ),
-          },
-        };
+        return rejectAfterProvider(
+          'permission approval changed after the provider continuation completed',
+          { approvalId: normalized.approvalId, turnId: intent.turnId },
+        );
       }
       const turn = run.turns.find((item) => item.turnId === currentPending.turnId);
       const node = turn ? nodeOf(run, turn.nodeId) : null;
@@ -2631,19 +2673,10 @@ export class CollabScheduler {
         || node.nodeRevision !== currentPending.nodeRevision
         || currentPending.grantVersion !== (node.grantVersion || 1)
       ) {
-        return {
-          state,
-          events: [],
-          result: {
-            ok: false,
-            receipt: effectUnknown(
-              'authorize',
-              normalized.requestId,
-              'permission approval no longer matches the current turn, node, or grant after the provider effect',
-              { approvalId: normalized.approvalId, turnId: intent.turnId },
-            ),
-          },
-        };
+        return rejectAfterProvider(
+          'permission approval no longer matches the current turn, node, or grant after the provider effect',
+          { approvalId: normalized.approvalId, turnId: intent.turnId },
+        );
       }
 
       const pendingSiblings = pendingApprovalsForTurn(run, turn.turnId).filter(
@@ -2669,6 +2702,7 @@ export class CollabScheduler {
       intent.completedAt = decidedAt;
       intent.termination = clone(authorized.termination || null);
       intent.permissionDenials = clone(authorized.permissionDenials || []);
+      persistAuthorizationAcknowledgement(intent, authorized);
       releaseTurnSlot(run, turn);
       currentPending.status = 'consumed';
       currentPending.authorizationStatus = 'completed';
