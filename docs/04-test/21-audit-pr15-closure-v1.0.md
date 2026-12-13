@@ -237,3 +237,14 @@ created: 2026-12-13
 | Linux 生产隔离后端未实测 | macOS 有 `sandbox-exec` 实进程负向。Linux 完整离线门/进程组门通过，但未实测 bubblewrap 或等价生产文件/网络隔离。 | Linux 候选验收和真实 provider writer 保持 blocked。合成门只作协议回归。 | 在 Ubuntu 24.04 普通账户用同一假凭据和本机假服务跑 F-01 三项负向、正常发布和 provider egress，记录 backend identity/capability/cleanup。 |
 | Windows 11 实机证据 | 历史提交 `a084ad3` 在 Windows Server 2025 CI 的 13/13 和原生 core 有证据。Windows 11 x64 普通用户没有同 SHA 证据。 | 只声明 Server 2025 CI 覆盖。Windows 11 保持未验证。 | Windows 11 普通用户登录，以同一源码 SHA 跑 native core、process tree、junction、named pipe、ACL、取消/恢复与离线协作门。结果单独保存。 |
 | P8 三端真实验收未授权 | 禁止真实 provider、`--real`、凭据、私有 profile，本轮只做合成/离线验证。E1–E3、P1、C1 和六向派发/对话矩阵没有真实证据。 | T088 不声称真实三端可用。真实策略保持阻断。 | 用户逐端授权隔离验收根、账号/profile 逻辑名、目的地、模型/effort、预算、超时和取消范围后，运行 E1–E3/P1/C1，并保存脱敏官方事件、实际消费、恢复/取消与成对 Git 证据。 |
+
+## 本轮补充（v4 之后，PR CI 红灯）
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 候选 `66c7b89` 的 push CI 49108409039 为 15/15；PR CI 49108415226 的 `relay-core-macos-arm64-node24` 失败，断言为 `scripts/smoke-autoupdate.mjs` 第 11 节「git 孙进程没有在 wrapper 退出后继续运行」。同一 SHA 在 push run 的 macOS 核心作业通过。 |
+| 判断 | 夹具时序，不是 wrapper 的整组终止能力缺失。shim 先写 pid 文件再 spawn 孙进程，测试见到 pid 文件即发 SIGTERM；孙进程可能尚未出生，或仍在 fork/exec 窗口内信号处置尚未定型，于是这条用例测到的是时序。 |
+| 修复 | 就绪信号改由孙进程启动后自己写出（`AU_READY_FILE`），测试等就绪后才发 SIGTERM；最终断言附带孙进程 pid 与存活状态，便于下次定位。wrapper 未改动。 |
+| 红灯见证 | 临时把 wrapper 的 `KILLS_PROCESS_GROUP` 置为 `false` 后，第 7 与第 11 节同时稳定失败（`grandchildPid=30157 alive=false`），说明新夹具确实在测整组终止。 |
+| 绿灯见证 | 恢复 wrapper 后本机 Node 26.12.1 连续 8 次 `node scripts/smoke-autoupdate.mjs` 全部 126/126。 |
+| 待确认 | 修复后的 PR CI 需复跑确认 macOS 核心作业转绿；若仍红，则按环境差异重新调查 wrapper 的进程组终止。 |
