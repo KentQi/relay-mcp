@@ -627,6 +627,8 @@ test('runtime_kimi_open_and_resume_route_updates_to_the_bound_session', async (t
     toolIsolation: fixtureToolIsolation,
     profile: measuredProfile(),
   });
+  const adapterAuthority =
+    adapterModule.registeredKimiAcpAdapterAuthority(adapter);
   await adapter.probe({});
 
   const tempRoot = path.join(cwd, 'runtime-fence-tmp');
@@ -717,6 +719,7 @@ test('runtime_kimi_open_and_resume_route_updates_to_the_bound_session', async (t
     userId: 'user-1',
     grantVersion: 1,
     executionFence: prepared.executionFence,
+    expectedAdapterAuthority: adapterAuthority,
     sessionId: 'relay-kimi-runtime',
   });
   assert.equal(opened.ok, true, JSON.stringify(opened));
@@ -746,6 +749,7 @@ test('runtime_kimi_open_and_resume_route_updates_to_the_bound_session', async (t
     userId: 'user-1',
     grantVersion: 1,
     executionFence: prepared.executionFence,
+    expectedAdapterAuthority: adapterAuthority,
   });
   assert.equal(resumed.ok, true, JSON.stringify(resumed));
   managedSession = resumed.session;

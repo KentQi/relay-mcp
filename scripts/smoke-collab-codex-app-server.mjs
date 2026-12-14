@@ -38,6 +38,11 @@ const loadAdapterModule = async () => {
   }
 };
 
+const expectedCodexAuthority = async (adapter) => (
+  (await loadAdapterModule()).registeredCodexAppServerAdapterAuthority?.(adapter)
+  || null
+);
+
 const measuredProfile = () => ({
   ok: true,
   status: 'ready',
@@ -1136,15 +1141,7 @@ test('runtime_open_preserves_codex_session_identity_for_turn_and_events', async 
   const adapter = await fixture.createAdapter();
   const probed = await adapter.probe({ runVerification: true });
   assert.equal(probed.ok, true, probed.message);
-  let adapterSession = null;
-  const runtimeAdapter = {
-    ...adapter,
-    async openSession(context) {
-      const receipt = await adapter.openSession(context);
-      adapterSession = receipt.session || null;
-      return receipt;
-    },
-  };
+  const adapterAuthority = await expectedCodexAuthority(adapter);
 
   const tempRoot = path.join(fixture.directory, 'runtime-fence-tmp');
   mkdirSync(tempRoot);
@@ -1223,7 +1220,7 @@ test('runtime_open_preserves_codex_session_identity_for_turn_and_events', async 
   });
   assert.equal(prepared.ok, true, JSON.stringify(prepared));
 
-  const opened = await runtime.openSession(runtimeAdapter, {
+  const opened = await runtime.openSession(adapter, {
     runId,
     participantId: 'participant-1',
     role: 'backend',
@@ -1234,17 +1231,21 @@ test('runtime_open_preserves_codex_session_identity_for_turn_and_events', async 
     userId: 'user-1',
     grantVersion: 1,
     executionFence: prepared.executionFence,
+    expectedAdapterAuthority: adapterAuthority,
     sessionId: 'session-codex-runtime-identity',
   });
   assert.equal(opened.ok, true, JSON.stringify(opened));
-  assert.equal(opened.session, adapterSession);
+  assert.equal(
+    runtime.liveSessions.get(`${runId}\0participant-1`),
+    opened.session,
+  );
   t.after(() => (
-    adapterSession
-      ? adapter.closeSession(adapterSession).catch(() => null)
+    opened.session
+      ? adapter.closeSession(opened.session).catch(() => null)
       : null
   ));
 
-  const started = await runtime.startTurn(runtimeAdapter, opened.session, {
+  const started = await runtime.startTurn(adapter, opened.session, {
     ...inputFor('turn-codex-runtime-identity'),
     runId,
     participantId: 'participant-1',
@@ -1259,7 +1260,7 @@ test('runtime_open_preserves_codex_session_identity_for_turn_and_events', async 
     '{"outcome":"propose","turn":1}',
   );
 
-  const replayed = await runtime.readEvents(runtimeAdapter, started.evidence.turn, 0);
+  const replayed = await runtime.readEvents(adapter, started.evidence.turn, 0);
   assert.equal(replayed.ok, true, JSON.stringify(replayed));
   assert.equal(
     replayed.events.some((event) =>
@@ -1716,6 +1717,7 @@ const assertCodexRuntimeFollowUp = async (t, scenario) => {
   const adapter = await fixture.createAdapter();
   const probed = await adapter.probe({ runVerification: true });
   assert.equal(probed.ok, true, probed.message);
+  const adapterAuthority = await expectedCodexAuthority(adapter);
 
   const runId = 'run-codex-runtime-double-permission';
   const controlRoot = realpathSync(fixture.directory);
@@ -1781,6 +1783,7 @@ const assertCodexRuntimeFollowUp = async (t, scenario) => {
     writeScope: [],
     userId: 'user-1',
     grantVersion: 1,
+    expectedAdapterAuthority: adapterAuthority,
     sessionId: 'session-codex-runtime-double-permission',
   });
   assert.equal(opened.ok, true, JSON.stringify(opened));
@@ -2160,6 +2163,7 @@ test('native_codex_serialized_session_recovers_exact_authorization', async (t) =
   const adapter = await fixture.createAdapter();
   const probed = await adapter.probe({ runVerification: true });
   assert.equal(probed.ok, true, probed.message);
+  const adapterAuthority = await expectedCodexAuthority(adapter);
 
   const runId = 'run-native-codex-serialized-recovery';
   const controlRoot = realpathSync(fixture.directory);
@@ -2219,6 +2223,7 @@ test('native_codex_serialized_session_recovers_exact_authorization', async (t) =
     writeScope: [],
     userId: 'user-1',
     grantVersion: 1,
+    expectedAdapterAuthority: adapterAuthority,
   });
   assert.equal(opened.ok, true, JSON.stringify(opened));
   assert.equal(opened.session.relaySessionId, null);

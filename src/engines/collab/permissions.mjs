@@ -1221,7 +1221,10 @@ export const createApprovalStore = async ({
     ) {
       return failure('paused', 'action_changed', 'provider action changed after approval');
     }
-    const policyCheck = validateExecutionAction(adapterId, normalizedBinding.action);
+    const policyCheck = validateExecutionAction(
+      adapterId,
+      normalizedBinding.action,
+    );
     if (!policyCheck.ok) return policyCheck;
     if (normalizedBinding.action.kind === 'file_write') {
       return executeFencedFileWrite({

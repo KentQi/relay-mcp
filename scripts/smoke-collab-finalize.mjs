@@ -64,6 +64,7 @@ import {
 import { deriveManagedWorktreeBinding } from '../src/engines/worktree.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
+import { FixtureSchedulerRuntime } from './fixtures/collab/fixture-scheduler-runtime.mjs';
 import {
   createCollabExecutionFence as createSyntheticExecutionFence,
 } from './fixtures/collab/synthetic-execution-fence.mjs';
@@ -5200,6 +5201,7 @@ const startCapturedIntegration = async (t, tag, integrationFiles, { includeRevie
   const coordinator = await startCoordinator({
     controlRoot,
     store,
+    runtimeFactory: (runtimeOptions) => new FixtureSchedulerRuntime(runtimeOptions),
     adapters: {
       worker: capturedWriter({ 'src/upstream.txt': 'upstream verified' }),
       ...(includeReview ? { reviewer: capturedWriter({}, { review: 'approved' }) } : {}),
@@ -5955,6 +5957,10 @@ test('result_mode_writes_only_one_replayable_maintenance_summary', async () => {
   });
   const scheduler = new CollabScheduler({
     store: fixture.store,
+    runtime: new FixtureSchedulerRuntime({
+      controlRoot: fixture.controlRoot,
+      store: fixture.store,
+    }),
     adapters: {
       analyst: createSyntheticAdapter({
         adapterId: 'synthetic',

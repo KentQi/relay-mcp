@@ -1,10 +1,13 @@
 import { ADAPTER_OPERATIONS } from '../contract.mjs';
-import { createCliAdapter, resolveAdapterBinary } from './registry.mjs';
+import {
+  createOfficialCodexCliAdapter,
+  resolveAdapterBinary,
+} from './registry.mjs';
 
 export const CODEX_DEFAULT_BINARY = 'codex';
 
 export const createCodexAdapter = (options = {}) =>
-  createCliAdapter({
+  createOfficialCodexCliAdapter({
     adapterId: 'codex',
     binary: resolveAdapterBinary({
       binary: options.binary,
@@ -18,9 +21,15 @@ export const createCodexAdapter = (options = {}) =>
     efforts: ['low'],
     operations: ADAPTER_OPERATIONS.filter((operation) => operation !== 'respondPermission'),
     promptViaStdin: true,
-    nativeResumeAvailable: true,
+    nativeResumeAvailable: options.nativeResumeAvailable ?? true,
+    terminationGraceMs: options.terminationGraceMs,
     probeVerifier: options.probeVerifier,
     runCommand: options.runCommand,
+    respondPermission: options.respondPermission,
+    permissionResponder: options.permissionResponder,
+    readEvents: options.readEvents,
+    cancelTurn: options.cancelTurn,
+    closeSession: options.closeSession,
     env: options.env,
     cwd: options.cwd,
     profile: {
