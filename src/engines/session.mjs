@@ -2265,6 +2265,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
     }, callback);
 
   try {
+    return await withSessionStoreAdmission(async () => {
   const fenceAtStart = await exitLock.check();
   if (!fenceAtStart.held) {
     out.push('## 并发出场:被拒 — 未提交', '', `仓库写锁在出场前被接管(${fenceAtStart.warning || '锁已不属于当前会话'}),未做任何写入;请重试。`);
@@ -3248,6 +3249,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
     };
   }
   return success;
+    });
   } catch (e) {
     // 临界区异常不得把 JS 栈/绝对路径泄给调用方;finally 仍释放锁,原模型可幂等重跑补交。
     out.push('## 出场异常 — 未完成提交', '',

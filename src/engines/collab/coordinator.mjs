@@ -3349,6 +3349,7 @@ export const startCoordinator = async ({
   adapters = {},
   finalizer = null,
   worktreeManager: suppliedWorktreeManager = null,
+  runtimeFactory = null,
   schedulerLimits = {},
   writerInventory = discoverLegacyWriterInventory,
 } = {}) => {
@@ -3516,11 +3517,19 @@ export const startCoordinator = async ({
     pendingWork.add(operation);
     operation.finally(() => pendingWork.delete(operation)).catch(() => {});
   };
+  const schedulerRuntime = typeof runtimeFactory === 'function'
+    ? runtimeFactory({
+        controlRoot: paths.controlRoot,
+        store: collabStore,
+        worktreeManager,
+      })
+    : null;
   const scheduler = new CollabScheduler({
     store: collabStore,
     adapters,
     limits: schedulerLimits,
     worktreeManager,
+    runtime: schedulerRuntime,
     invokeInitiatorAction: (request, identity) => invokeReceipt({
       store: collabStore,
       scheduler,
