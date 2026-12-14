@@ -6782,3 +6782,133 @@ test('session_end_admission_fails_closed_when_lock_is_lost_mid_callback', async 
     await removeTemporaryRoot(root);
   }
 });
+
+test('session_end_admission_rejects_caller_authored_lock_handle', async () => {
+  const root = await initRepository('session-end-caller-authored-lock');
+  try {
+    const controlRoot = await realpath(root);
+    const runId = 'run-session-end-caller-authored-lock';
+    const store = new CollabStore({ controlRoot });
+    await ensureBindingLedger(controlRoot);
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot, planRevision: 0 },
+      value: 0,
+    });
+    const holder = 'session-end:model-a';
+    const lockPath = path.join(controlRoot, '.relay', 'relay.lock');
+    const fakeCheck = async () => ({ ok: true, held: true, holder });
+    const fabricatedData = {
+      ok: true,
+      token: 'caller-authored-token',
+      holder,
+      relPath: path.join('.relay', 'relay.lock'),
+      file: lockPath,
+    };
+    const fabricated = {
+      ...fabricatedData,
+      check: fakeCheck,
+    };
+    const variants = [
+      ['plain', fabricated],
+      ['clone', { ...structuredClone(fabricatedData), check: fakeCheck }],
+      ['json', { ...JSON.parse(JSON.stringify(fabricatedData)), check: fakeCheck }],
+    ];
+
+    for (const [kind, untrusted] of variants) {
+      const failure = await store.withSessionEndAdmission({
+        controlRoot,
+        lock: untrusted,
+      }, async () => store.transact(runId, {}, (state) => {
+        state.value = 1;
+        return { state };
+      })).catch((error) => error);
+
+      assert.equal(
+        failure?.code,
+        'collab_admission_busy',
+        `${kind}: ${JSON.stringify(failure)}`,
+      );
+      const recovered = await store.recover(runId);
+      assert.equal(recovered.state.value, 0, kind);
+    }
+    assert.equal(existsSync(lockPath), false);
+  } finally {
+    await removeTemporaryRoot(root);
+  }
+});
+
+test('session_end_admission_rejects_token_identical_inode_replacement', async () => {
+  const root = await initRepository('session-end-replaced-inode');
+  let lock = null;
+  try {
+    const controlRoot = await realpath(root);
+    const runId = 'run-session-end-replaced-inode';
+    const store = new CollabStore({ controlRoot });
+    await ensureBindingLedger(controlRoot);
+    await store.initializeRun(runId, {
+      run: { runId, controlRoot, planRevision: 0 },
+      value: 0,
+    });
+    lock = await acquireRepoLock(controlRoot, 'session-end:model-a');
+    assert.equal(lock.ok, true, lock.warning);
+    const lockPath = path.join(controlRoot, '.relay', 'relay.lock');
+    const originalBytes = readFileSync(lockPath);
+    const original = statSync(lockPath);
+    const replacementPath = path.join(controlRoot, '.relay', 'relay.lock.replacement');
+    writeFileSync(replacementPath, originalBytes, { mode: 0o600 });
+    await unlinkPromise(lockPath);
+    renameSync(replacementPath, lockPath);
+    const replacement = statSync(lockPath);
+    assert.notEqual(
+      `${replacement.dev}:${replacement.ino}`,
+      `${original.dev}:${original.ino}`,
+    );
+    assert.equal((await lock.check()).held, false);
+
+    const failure = await store.withSessionEndAdmission({
+      controlRoot,
+      lock,
+    }, async () => store.transact(runId, {}, (state) => {
+      state.value = 1;
+      return { state };
+    })).catch((error) => error);
+
+    assert.equal(failure?.code, 'collab_admission_busy', JSON.stringify(failure));
+    const recovered = await store.recover(runId);
+    assert.equal(recovered.state.value, 0);
+    assert.deepEqual(readFileSync(lockPath), originalBytes);
+  } finally {
+    if (lock?.ok) await lock.release().catch(() => {});
+    await removeTemporaryRoot(root);
+  }
+});
+
+test('session_end_lock_release_preserves_token_identical_inode_replacement', async () => {
+  const root = await initRepository('session-end-preserve-replacement');
+  let lock = null;
+  try {
+    const controlRoot = await realpath(root);
+    lock = await acquireRepoLock(controlRoot, 'session-end:model-a');
+    assert.equal(lock.ok, true, lock.warning);
+    const lockPath = path.join(controlRoot, '.relay', 'relay.lock');
+    const replacementBytes = readFileSync(lockPath);
+    const original = statSync(lockPath);
+    const replacementPath = path.join(controlRoot, '.relay', 'relay.lock.replacement');
+    writeFileSync(replacementPath, replacementBytes, { mode: 0o600 });
+    await unlinkPromise(lockPath);
+    renameSync(replacementPath, lockPath);
+    const replacement = statSync(lockPath);
+    assert.notEqual(
+      `${replacement.dev}:${replacement.ino}`,
+      `${original.dev}:${original.ino}`,
+    );
+
+    const release = await lock.release();
+
+    assert.equal(release.ok, false, JSON.stringify(release));
+    assert.equal(release.released, false, JSON.stringify(release));
+    assert.deepEqual(readFileSync(lockPath), replacementBytes);
+  } finally {
+    await removeTemporaryRoot(root);
+  }
+});

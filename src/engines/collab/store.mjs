@@ -18,12 +18,12 @@ import {
 import path from 'node:path';
 import { DEFAULT_LEGACY_WRITER_GUARD_VERSION, readManifestConfig } from '../../config.mjs';
 import {
-  REPO_LOCK_REL,
   acquireRepoLock,
   assertNoSymlinkComponents,
   assertNotSymlinkFile,
   gitRun,
   nowIso,
+  verifyRepoLockHandle,
 } from '../../util.mjs';
 import { createCollabTurnCaptureAuthority } from './worktrees.mjs';
 import {
@@ -205,26 +205,11 @@ const isSessionEndAdmissionHolder = (holder) => (
 );
 
 const verifySessionEndAdmission = async (root, lock) => {
-  const expectedFile = path.join(root, REPO_LOCK_REL);
-  if (
-    !lock
-    || lock.ok !== true
-    || typeof lock.check !== 'function'
-    || typeof lock.token !== 'string'
-    || lock.token === ''
-    || lock.relPath !== REPO_LOCK_REL
-    || path.resolve(String(lock.file || '')) !== expectedFile
-    || !isSessionEndAdmissionHolder(lock.holder)
-  ) {
-    fail(
-      'collab_admission_busy',
-      'session-end reentrant admission requires the exact held repository lock handle',
-      { retryable: true },
-    );
-  }
   let current;
   try {
-    current = await lock.check();
+    current = await verifyRepoLockHandle(root, lock, {
+      holderPrefix: 'session-end:',
+    });
   } catch (error) {
     fail(
       'collab_admission_busy',
@@ -235,7 +220,6 @@ const verifySessionEndAdmission = async (root, lock) => {
   if (
     !current?.ok
     || !current?.held
-    || current.holder !== lock.holder
     || !isSessionEndAdmissionHolder(current.holder)
   ) {
     fail(
