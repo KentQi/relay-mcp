@@ -229,34 +229,43 @@ const canonicalRoot = async (controlRoot) => {
 
 const collabAdmissionContext = new AsyncLocalStorage();
 const collabAdmissionQueues = new Map();
+const COLLAB_COORDINATOR_ADMISSION_PREFIX = 'collab-coordinator-admission:';
+const COLLAB_SESSION_END_ADMISSION_PREFIX = 'session-end:';
 
-const isSessionEndAdmissionHolder = (holder) => (
-  typeof holder === 'string'
-  && holder.startsWith('session-end:')
-  && holder.length > 'session-end:'.length
+const holderPrefixMatches = (holder, holderPrefix) => (
+  !holderPrefix
+  || (
+    typeof holder === 'string'
+    && holder.startsWith(holderPrefix)
+    && (
+      !holderPrefix.endsWith(':')
+      || holder.length > holderPrefix.length
+    )
+  )
 );
 
-const verifySessionEndAdmission = async (root, lock) => {
+const verifyRepositoryAdmission = async (root, lock, {
+  label = 'repository',
+  holderPrefix = '',
+} = {}) => {
   let current;
   try {
-    current = await verifyRepoLockHandle(root, lock, {
-      holderPrefix: 'session-end:',
-    });
+    current = await verifyRepoLockHandle(root, lock, { holderPrefix });
   } catch (error) {
     fail(
       'collab_admission_busy',
-      `session-end admission cannot be verified: ${error?.message || String(error)}`,
+      `${label} admission cannot be verified: ${error?.message || String(error)}`,
       { retryable: true, cause: error },
     );
   }
   if (
     !current?.ok
     || !current?.held
-    || !isSessionEndAdmissionHolder(current.holder)
+    || !holderPrefixMatches(current.holder, holderPrefix)
   ) {
     fail(
       'collab_admission_busy',
-      `session-end admission was lost before the store write: ${
+      `${label} admission was lost before the guarded operation: ${
         current?.warning || 'lock ownership is unavailable'
       }`,
       { retryable: true, holder: current?.holder || null },
@@ -265,38 +274,67 @@ const verifySessionEndAdmission = async (root, lock) => {
   return current;
 };
 
+const verifySessionEndAdmission = async (root, lock) => verifyRepositoryAdmission(
+  root,
+  lock,
+  {
+    label: 'session-end',
+    holderPrefix: COLLAB_SESSION_END_ADMISSION_PREFIX,
+  },
+);
+
+const verifyAdmission = async (admission, label = 'collaboration write') => {
+  if (!admission || typeof admission.verify !== 'function') {
+    fail('collab_admission_busy', `${label} admission handle is unavailable`);
+  }
+  let current;
+  try {
+    current = await admission.verify();
+  } catch (error) {
+    fail(
+      'collab_admission_busy',
+      `${label} admission cannot be verified: ${error?.message || String(error)}`,
+      { retryable: true, cause: error },
+    );
+  }
+  if (!current?.ok || !current?.held) {
+    fail(
+      'collab_admission_busy',
+      `${label} admission was lost before the guarded operation: ${
+        current?.warning || 'lock ownership is unavailable'
+      }`,
+      { retryable: true, holder: current?.holder || null },
+    );
+  }
+  return current;
+};
+
+const assertCurrentCollabAdmission = async (root, label = 'collaboration write') => {
+  const inherited = collabAdmissionContext.getStore();
+  if (!inherited || inherited.root !== root || !inherited.lock) {
+    fail('collab_admission_busy', `${label} requires verified repository admission`);
+  }
+  if (typeof inherited.verify === 'function') {
+    return verifyAdmission(inherited, label);
+  }
+  return verifyRepositoryAdmission(root, inherited.lock, { label });
+};
+
 const acquireCollabWriteAdmission = async (root, holder) => {
   const inherited = collabAdmissionContext.getStore();
   if (inherited?.root === root && inherited.lock) {
-    let current;
-    try {
-      current = await (
-        typeof inherited.verify === 'function'
-          ? inherited.verify()
-          : inherited.lock.check()
-      );
-    } catch (error) {
-      fail(
-        'collab_admission_busy',
-        `coordinator write admission cannot be verified: ${error?.message || String(error)}`,
-        { retryable: true, cause: error },
-      );
-    }
-    if (!current?.ok || !current?.held) {
-      fail(
-        'collab_admission_busy',
-        `coordinator write admission was lost before the store write: ${
-          current?.warning || 'lock ownership is unavailable'
-        }`,
-        { retryable: true, holder: current?.holder || null },
-      );
-    }
+    const verify = typeof inherited.verify === 'function'
+      ? inherited.verify
+      : () => verifyRepositoryAdmission(root, inherited.lock, {
+          label: 'coordinator write',
+        });
+    const current = await verifyAdmission({ verify }, 'coordinator write');
     return {
       root,
-      holder: inherited.lock.holder,
+      holder: inherited.lock.holder || current.holder || null,
       reentrant: true,
-      check: () => inherited.lock.check(),
-      verify: inherited.verify,
+      check: verify,
+      verify,
       release: async () => {},
     };
   }
@@ -319,23 +357,49 @@ const acquireCollabWriteAdmission = async (root, holder) => {
     );
   }
   let released = false;
+  const verify = () => {
+    if (released) {
+      return Promise.resolve({
+        ok: false,
+        held: false,
+        warning: 'collaboration write admission has already been released',
+      });
+    }
+    return verifyRepoLockHandle(root, lock);
+  };
   return {
     root,
     holder: lock.holder,
     reentrant: false,
-    check: () => {
-      if (released) {
-        return Promise.resolve({
-          ok: false,
-          held: false,
-          warning: 'collaboration write admission has already been released',
-        });
-      }
-      return lock.check();
-    },
-    verify: () => lock.check(),
+    check: verify,
+    verify,
     release: async () => {
       if (released) return;
+      let current;
+      try {
+        current = await verify();
+      } catch (error) {
+        released = true;
+        lock.stopHeartbeat?.();
+        fail(
+          'collab_admission_busy',
+          `collaboration write admission could not be released safely: ${
+            error?.message || String(error)
+          }`,
+          { retryable: true, cause: error },
+        );
+      }
+      if (!current?.ok || !current?.held) {
+        released = true;
+        lock.stopHeartbeat?.();
+        fail(
+          'collab_admission_busy',
+          `collaboration write admission could not be released safely: ${
+            current?.warning || 'lock ownership is unavailable'
+          }`,
+          { retryable: true, holder: current?.holder || null },
+        );
+      }
       released = true;
       let release;
       try {
@@ -386,7 +450,7 @@ const withCollabWriteAdmission = async (root, holder, callback) => {
       return await collabAdmissionContext.run({
         root,
         lock: admission,
-        verify: admission.verify || (() => admission.check()),
+        verify: admission.verify,
       }, () => callback(admission));
     } catch (error) {
       callbackFailure = error;
@@ -408,26 +472,11 @@ const withCollabWriteAdmission = async (root, holder, callback) => {
 };
 
 const withAdoptedRepoAdmission = async (root, lock, callback) => {
-  let current;
-  try {
-    current = await lock.check();
-  } catch (error) {
-    fail(
-      'collab_admission_busy',
-      `repository admission cannot be verified: ${error?.message || String(error)}`,
-      { retryable: true, cause: error },
-    );
-  }
-  if (!current?.ok || !current?.held) {
-    fail(
-      'collab_admission_busy',
-      `repository admission was lost before the guarded write: ${
-        current?.warning || 'lock ownership is unavailable'
-      }`,
-      { retryable: true, holder: current?.holder || null },
-    );
-  }
-  return collabAdmissionContext.run({ root, lock }, callback);
+  const verify = () => verifyRepositoryAdmission(root, lock, {
+    label: 'repository',
+  });
+  await verify();
+  return collabAdmissionContext.run({ root, lock, verify }, callback);
 };
 
 const withRepositoryAdmission = async (
@@ -435,34 +484,18 @@ const withRepositoryAdmission = async (
   lock,
   callback,
   label = 'repository',
+  holderPrefix = '',
 ) => {
   if (typeof callback !== 'function') {
     fail('invalid_transaction', `${label} admission callback must be a function`);
   }
-  if (!lock || typeof lock.check !== 'function') {
-    fail('collab_admission_busy', `${label} admission lock handle is unavailable`);
-  }
   const root = await canonicalRoot(controlRoot);
-  let current;
-  try {
-    current = await lock.check();
-  } catch (error) {
-    fail(
-      'collab_admission_busy',
-      `${label} admission cannot be verified: ${error?.message || String(error)}`,
-      { retryable: true, cause: error },
-    );
-  }
-  if (!current?.ok || !current?.held) {
-    fail(
-      'collab_admission_busy',
-      `${label} admission was lost before publication: ${
-        current?.warning || 'lock ownership is unavailable'
-      }`,
-      { retryable: true, holder: current?.holder || null },
-    );
-  }
-  return collabAdmissionContext.run({ root, lock }, callback);
+  const verify = () => verifyRepositoryAdmission(root, lock, {
+    label,
+    holderPrefix,
+  });
+  await verify();
+  return collabAdmissionContext.run({ root, lock, verify }, callback);
 };
 
 export const withCollabRepositoryAdmission = (
@@ -548,6 +581,7 @@ const quarantineOwnedPath = async ({
   identity,
   label,
   faults = null,
+  assertAdmission = null,
 }) => {
   const current = await readPathFileIdentity(target, { allowMultilink: true }).catch((error) => ({
     error: {
@@ -573,6 +607,7 @@ const quarantineOwnedPath = async ({
   if (!preQuarantine) return null;
   const quarantineDir = path.join(path.dirname(target), '.quarantine');
   try {
+    await assertAdmission?.();
     await ensurePrivateDirectory(quarantineDir, 'owned path quarantine');
   } catch (error) {
     return {
@@ -587,6 +622,7 @@ const quarantineOwnedPath = async ({
     `.${path.basename(target)}.${process.pid}.${randomUUID()}.quarantine`,
   );
   try {
+    await assertAdmission?.();
     await rename(target, quarantinePath);
   } catch (error) {
     if (error?.code === 'ENOENT') return null;
@@ -714,7 +750,12 @@ const verifyPublishedIdentity = async (
   }
 };
 
-const writePrivateFileAtomic = async (target, content, label) => {
+const writePrivateFileAtomic = async (
+  target,
+  content,
+  label,
+  { assertAdmission = null } = {},
+) => {
   const dir = path.dirname(target);
   const temp = path.join(dir, `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`);
   let handle = null;
@@ -722,6 +763,7 @@ const writePrivateFileAtomic = async (target, content, label) => {
   let primaryError = null;
   const cleanupFailures = [];
   try {
+    await assertAdmission?.();
     handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
     identity = fileIdentity(await handle.stat({ bigint: true }));
     await handle.chmod(PRIVATE_FILE_MODE);
@@ -732,6 +774,7 @@ const writePrivateFileAtomic = async (target, content, label) => {
     }
     await handle.close();
     handle = null;
+    await assertAdmission?.();
     await rename(temp, target);
     await verifyPublishedIdentity(target, identity, label);
     await syncDirectory(dir);
@@ -768,7 +811,10 @@ const writePrivateFileAtomic = async (target, content, label) => {
   }
 };
 
-const writeBoundary = async (target, boundary, { faults = null } = {}) => {
+const writeBoundary = async (target, boundary, {
+  faults = null,
+  assertAdmission = null,
+} = {}) => {
   const dir = path.dirname(target);
   const temp = path.join(dir, `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`);
   let handle = null;
@@ -776,6 +822,7 @@ const writeBoundary = async (target, boundary, { faults = null } = {}) => {
   let primaryError = null;
   const cleanupFailures = [];
   try {
+    await assertAdmission?.();
     handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
     identity = fileIdentity(await handle.stat({ bigint: true }));
     await handle.chmod(PRIVATE_FILE_MODE);
@@ -787,6 +834,7 @@ const writeBoundary = async (target, boundary, { faults = null } = {}) => {
     }
     await handle.close();
     handle = null;
+    await assertAdmission?.();
     await rename(temp, target);
     await verifyPublishedIdentity(target, identity, 'committed boundary');
     await syncDirectory(dir);
@@ -1075,6 +1123,7 @@ const publishPrivateExclusiveRecord = async ({
   content,
   failureCode,
   label,
+  assertAdmission = null,
 }) => {
   const temp = path.join(
     directory,
@@ -1085,6 +1134,7 @@ const publishPrivateExclusiveRecord = async ({
   let primaryError = null;
   const cleanupFailures = [];
   try {
+    await assertAdmission?.();
     handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
     identity = fileIdentity(await handle.stat({ bigint: true }));
     await handle.chmod(PRIVATE_FILE_MODE);
@@ -1097,6 +1147,7 @@ const publishPrivateExclusiveRecord = async ({
     handle = null;
     let linkFailure = null;
     try {
+      await assertAdmission?.();
       await link(temp, target);
       await verifyPublishedIdentity(target, identity, label, { allowMultilink: true });
       await syncDirectory(directory);
@@ -1253,7 +1304,12 @@ const assertReclaimerProgress = async (identity, runId, reclaimPath) => {
   return ownerState;
 };
 
-const acquireStaleReclaimer = async (reclaimPath, runId, startToken) => {
+const acquireStaleReclaimer = async (
+  reclaimPath,
+  runId,
+  startToken,
+  assertAdmission = null,
+) => {
   const generation = randomUUID();
   const published = await publishPrivateExclusiveRecord({
     directory: path.dirname(reclaimPath),
@@ -1270,6 +1326,7 @@ const acquireStaleReclaimer = async (reclaimPath, runId, startToken) => {
     })}\n`,
     failureCode: 'run_recovery_incomplete',
     label: `stale-lock reclaimer for ${runId}`,
+    assertAdmission,
   });
   if (!published) return null;
   const identity = await readRunLockIdentity(reclaimPath);
@@ -1296,6 +1353,7 @@ const releaseStaleReclaimer = async (
   marker,
   runId,
   faults = null,
+  assertAdmission = null,
 ) => {
   const current = await readRunLockIdentity(reclaimPath);
   if (!current) return;
@@ -1333,6 +1391,7 @@ const releaseStaleReclaimer = async (
     },
     label: `stale-lock reclaimer for ${runId}`,
     faults,
+    assertAdmission,
   });
   if (!quarantined) return;
   if (
@@ -1360,6 +1419,7 @@ const recoverInterruptedReclaimer = async ({
   runId,
   startToken,
   faults = null,
+  assertAdmission = null,
 }) => {
   const record = parseRunLockRecord(identity);
   const markerIdentity = createHash('sha256')
@@ -1388,6 +1448,7 @@ const recoverInterruptedReclaimer = async ({
       },
       label: `interrupted cleanup marker for ${runId}`,
       faults,
+      assertAdmission,
     });
     if (
       !clearedCleanup
@@ -1421,6 +1482,7 @@ const recoverInterruptedReclaimer = async ({
     })}\n`,
     failureCode: 'run_recovery_incomplete',
     label: `interrupted stale-lock reclaimer cleanup for ${runId}`,
+    assertAdmission,
   });
   if (!published) return false;
   const cleanupMarker = {
@@ -1455,6 +1517,7 @@ const recoverInterruptedReclaimer = async ({
       },
       label: `interrupted stale-lock reclaimer for ${runId}`,
       faults,
+      assertAdmission,
     });
     if (!cleared || cleared.code !== 'owned_path_quarantined') {
       fail(
@@ -1468,7 +1531,13 @@ const recoverInterruptedReclaimer = async ({
     }
     return true;
   } finally {
-    await releaseStaleReclaimer(cleanupPath, cleanupMarker, runId, faults);
+    await releaseStaleReclaimer(
+      cleanupPath,
+      cleanupMarker,
+      runId,
+      faults,
+      assertAdmission,
+    );
   }
 };
 
@@ -1489,8 +1558,10 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
       root,
       `collab-store-${label}:${runId}:${process.pid}`,
     );
+    const verify = () => verifyAdmission(admission, label);
     try {
-      return await operation();
+      await verify();
+      return await operation(verify);
     } finally {
       await admission.release();
     }
@@ -1510,9 +1581,11 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
     inspectDirectory(lockDir, 'collaboration lock directory'),
   ]);
   if (!collabDirExists || !lockDirExists) {
-    await withMutationAdmission('run-lock-directory', async () => {
+    await withMutationAdmission('run-lock-directory', async (verify) => {
       await assertNoSymlinkComponents(root, COLLAB_REL, '协作记录目录');
+      await verify();
       await ensurePrivateDirectory(collabDir, 'collaboration record directory');
+      await verify();
       await ensurePrivateDirectory(lockDir, 'collaboration lock directory');
     });
   }
@@ -1535,7 +1608,7 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
     if (observedReclaim) {
       const reclaimerState = await assertReclaimerProgress(observedReclaim, runId, reclaimPath);
       if (reclaimerState === 'dead' || reclaimerState === 'reused') {
-        const recovered = await withMutationAdmission('run-reclaimer-recovery', async () => {
+        const recovered = await withMutationAdmission('run-reclaimer-recovery', async (verify) => {
           const current = await readRunLockIdentity(reclaimPath);
           if (!sameRunLockIdentity(observedReclaim, current)) return false;
           const currentState = await assertReclaimerProgress(current, runId, reclaimPath);
@@ -1546,6 +1619,7 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
             runId,
             startToken: processStartToken,
             faults: lifecycle?.faults || null,
+            assertAdmission: verify,
           });
         });
         if (recovered) {
@@ -1580,6 +1654,10 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
         })}\n`,
         failureCode: 'run_lock_publish_failed',
         label: `run lock for ${runId}`,
+        assertAdmission: () => verifyAdmission(
+          runLockLifecycle.admission,
+          'run lock publish',
+        ),
       });
       if (published) {
         const publishedIdentity = await readRunLockIdentity(lockPath);
@@ -1608,7 +1686,7 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
       );
     }
     if (ownerState === 'dead' || ownerState === 'reused') {
-      const reclaimed = await withMutationAdmission('run-lock-reclaim', async () => {
+      const reclaimed = await withMutationAdmission('run-lock-reclaim', async (verify) => {
         const current = await readRunLockIdentity(lockPath);
         if (!sameRunLockIdentity(observed, current)) return null;
         const currentOwnerState = await runLockOwnerState(parseRunLockRecord(current));
@@ -1617,6 +1695,7 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
           reclaimPath,
           runId,
           processStartToken,
+          verify,
         );
         if (!reclaimMarker) return false;
         try {
@@ -1630,6 +1709,7 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
             },
             label: `stale run lock for ${runId}`,
             faults: lifecycle?.faults || null,
+            assertAdmission: verify,
           });
           if (!cleared || cleared.code !== 'owned_path_quarantined') {
             fail(
@@ -1648,6 +1728,7 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
             reclaimMarker,
             runId,
             lifecycle?.faults || null,
+            verify,
           );
         }
       });
@@ -1731,6 +1812,10 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
             },
             label: `run lock for ${runId}`,
             faults: lifecycle?.faults || null,
+            assertAdmission: () => verifyAdmission(
+              runLockLifecycle.admission,
+              'run lock release',
+            ),
           });
           if (quarantined && quarantined.code !== 'owned_path_quarantined') {
             fail(
@@ -1751,6 +1836,10 @@ const withRunLock = async (root, runId, callback, lifecycle = null) => {
           root,
           runId,
           ...releaseFailure,
+          assertAdmission: () => verifyAdmission(
+            runLockLifecycle.admission,
+            'collaboration recovery diagnostic',
+          ),
         });
       } catch (diagnosticError) {
         fail(
@@ -2824,11 +2913,19 @@ const replayCommittedRange = ({ id, boundary, committedBytes }) => {
 
 const readCommittedRun = async (controlRoot, runId, {
   truncateUncommitted = false,
+  assertAdmission = null,
 } = {}) => {
   const range = await readCommittedRange(controlRoot, runId);
   const { boundary, ledgerPath, tailBytes } = range;
   const reduced = replayCommittedRange(range);
   if (tailBytes > 0 && truncateUncommitted) {
+    if (typeof assertAdmission !== 'function') {
+      fail(
+        'collab_admission_busy',
+        'collaboration ledger recovery requires verified repository admission',
+      );
+    }
+    await assertAdmission();
     await truncate(ledgerPath, boundary.offset);
     const handle = await open(ledgerPath, 'r');
     try {
@@ -2851,12 +2948,15 @@ const TRANSIENT_COMMITTED_READ_CONFLICT = /changed (?:while|after) it was (?:bei
 const readCommittedRunForRecovery = async (
   controlRoot,
   runId,
-  { truncateUncommitted = false } = {},
+  { truncateUncommitted = false, assertAdmission = null } = {},
 ) => {
   const attempts = truncateUncommitted ? 1 : 8;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await readCommittedRun(controlRoot, runId, { truncateUncommitted });
+      return await readCommittedRun(controlRoot, runId, {
+        truncateUncommitted,
+        assertAdmission,
+      });
     } catch (error) {
       const transient = (
         error?.code === 'committed_history_corrupt'
@@ -2986,7 +3086,11 @@ const recordRecoveryDiagnostic = async ({
   code,
   message,
   causeCode = null,
+  assertAdmission = null,
 }) => {
+  const verify = assertAdmission
+    || (() => assertCurrentCollabAdmission(root, 'collaboration recovery diagnostic'));
+  await verify();
   const dir = path.dirname(recoveryDiagnosticPath(root, runId));
   await ensurePrivateDirectory(dir, 'collaboration recovery diagnostics');
   const diagnostic = {
@@ -3001,6 +3105,7 @@ const recordRecoveryDiagnostic = async ({
     recoveryDiagnosticPath(root, runId),
     `${JSON.stringify(diagnostic, null, 2)}\n`,
     `collaboration recovery diagnostic for ${runId}`,
+    { assertAdmission: verify },
   );
   return diagnostic;
 };
@@ -3022,9 +3127,13 @@ const authoritySnapshot = (state) => {
 
 const writeAuthorityCache = async (root, runId, state, boundary, {
   initializationOffset = null,
+  assertAdmission = null,
 } = {}) => {
   const snapshot = authoritySnapshot(state);
   if (!snapshot || !boundary) return;
+  const verify = assertAdmission
+    || (() => assertCurrentCollabAdmission(root, 'collaboration authority cache'));
+  await verify();
   const ledgerIdentity = await authorityLedgerIdentity(root, runId);
   const dir = path.dirname(authorityCachePath(root, runId));
   await ensurePrivateDirectory(dir, 'collaboration authority cache');
@@ -3040,6 +3149,7 @@ const writeAuthorityCache = async (root, runId, state, boundary, {
       state: snapshot,
     }, null, 2)}\n`,
     'collaboration authority cache',
+    { assertAdmission: verify },
   );
 };
 
@@ -3133,20 +3243,12 @@ const readLegacyAuthority = async (
   }
   const range = await readCommittedRange(root, runId, { budget });
   const { state } = replayCommittedRange(range);
-  let cacheFailure = null;
-  try {
-    await writeAuthorityCache(root, runId, state, range.boundary);
-  } catch (error) {
-    cacheFailure = {
-      code: error?.code || 'authority_cache_write_failed',
-      message: error?.message || String(error),
-      runId,
-    };
-  }
-  return {
-    ...await classifyDurableRunState({ state, runId, root, currentRootIdentity }),
-    ...(cacheFailure ? { cacheFailure } : {}),
-  };
+  return classifyDurableRunState({
+    state,
+    runId,
+    root,
+    currentRootIdentity,
+  });
 };
 
 const findDurableRunEvidence = async (root) => {
@@ -3389,6 +3491,11 @@ const readBindings = async (controlRoot, { missing = 'empty' } = {}) => {
 const writeBindings = async (controlRoot, bindings) => {
   const root = await canonicalRoot(controlRoot);
   const collabDir = path.join(root, COLLAB_REL);
+  const assertAdmission = () => assertCurrentCollabAdmission(
+    root,
+    'collaboration binding ledger',
+  );
+  await assertAdmission();
   await assertNoSymlinkComponents(root, COLLAB_REL, '协作绑定目录');
   await ensurePrivateDirectory(collabDir, 'collaboration record directory');
   const target = path.join(root, COLLAB_BINDING_REL);
@@ -3419,6 +3526,7 @@ const writeBindings = async (controlRoot, bindings) => {
     target,
     payload,
     'collaboration binding ledger',
+    { assertAdmission },
   );
   return {
     controlRoot: root,
@@ -3516,6 +3624,11 @@ const readClaimRefreshJournal = async (root, runId) => {
 const writeClaimRefreshJournal = async (root, journal) => {
   const target = claimRefreshJournalPath(root, journal.runId);
   const directory = path.dirname(target);
+  const assertAdmission = () => assertCurrentCollabAdmission(
+    root,
+    'collaboration claim refresh journal',
+  );
+  await assertAdmission();
   const content = `${JSON.stringify(journal, null, 2)}\n`;
   if (Buffer.byteLength(content) > MAX_CLAIM_REFRESH_JOURNAL_BYTES) {
     fail(
@@ -3540,6 +3653,7 @@ const writeClaimRefreshJournal = async (root, journal) => {
     target,
     content,
     `collaboration claim refresh journal for ${journal.runId}`,
+    { assertAdmission },
   );
 };
 
@@ -3547,6 +3661,10 @@ const clearClaimRefreshJournal = async (root, runId) => {
   const journal = await readClaimRefreshJournal(root, runId);
   if (!journal) return;
   const target = claimRefreshJournalPath(root, runId);
+  await assertCurrentCollabAdmission(
+    root,
+    'collaboration claim refresh journal cleanup',
+  );
   await unlink(target);
   await syncDirectory(path.dirname(target));
 };
@@ -3784,6 +3902,11 @@ const writeSettlementIndex = async (root, entries) => {
     );
   }
   const collabDir = path.join(root, COLLAB_REL);
+  const assertAdmission = () => assertCurrentCollabAdmission(
+    root,
+    'collaboration settlement index',
+  );
+  await assertAdmission();
   await ensurePrivateDirectory(collabDir, 'collaboration record directory');
   await writePrivateFileAtomic(
     path.join(root, COLLAB_SETTLEMENT_INDEX_REL),
@@ -3793,6 +3916,7 @@ const writeSettlementIndex = async (root, entries) => {
       entries,
     }, null, 2)}\n`,
     'collaboration settlement index',
+    { assertAdmission },
   );
 };
 
@@ -3810,30 +3934,32 @@ export const recordSettlementIndexEntry = async ({
     fail('settlement_index_busy', `repository write lock is held by ${lock.holder || 'another writer'}`);
   }
   try {
-    const current = await readSettlementIndex(root);
-    const existing = current.entries.find((entry) => entry.runId === id) || null;
-    if (existing && existing.requestDigest !== requestDigest) {
-      return { conflict: true, current: clone(existing) };
-    }
-    const at = nowIso();
-    const nextEntry = {
-      version: 1,
-      runId: id,
-      requestId: request.requestId || existing?.requestId || null,
-      requestDigest,
-      status,
-      attempts: (existing?.attempts || 0) + 1,
-      updatedAt: at,
-      request: clone(request),
-    };
-    if (!nextEntry.requestId) {
-      fail('invalid_request', 'settlement index requires a requestId');
-    }
-    const entries = existing
-      ? current.entries.map((entry) => entry.runId === id ? nextEntry : entry)
-      : [...current.entries, nextEntry];
-    await writeSettlementIndex(root, entries);
-    return { conflict: false, entry: clone(nextEntry) };
+    return await withAdoptedRepoAdmission(root, lock, async () => {
+      const current = await readSettlementIndex(root);
+      const existing = current.entries.find((entry) => entry.runId === id) || null;
+      if (existing && existing.requestDigest !== requestDigest) {
+        return { conflict: true, current: clone(existing) };
+      }
+      const at = nowIso();
+      const nextEntry = {
+        version: 1,
+        runId: id,
+        requestId: request.requestId || existing?.requestId || null,
+        requestDigest,
+        status,
+        attempts: (existing?.attempts || 0) + 1,
+        updatedAt: at,
+        request: clone(request),
+      };
+      if (!nextEntry.requestId) {
+        fail('invalid_request', 'settlement index requires a requestId');
+      }
+      const entries = existing
+        ? current.entries.map((entry) => entry.runId === id ? nextEntry : entry)
+        : [...current.entries, nextEntry];
+      await writeSettlementIndex(root, entries);
+      return { conflict: false, entry: clone(nextEntry) };
+    });
   } finally {
     await lock.release();
   }
@@ -3855,25 +3981,27 @@ export const updateSettlementIndexEntry = async ({
     fail('settlement_index_busy', `repository write lock is held by ${lock.holder || 'another writer'}`);
   }
   try {
-    const current = await readSettlementIndex(root);
-    const existing = current.entries.find((entry) => entry.runId === id) || null;
-    if (!existing) return { missing: true };
-    const nextEntry = {
-      ...existing,
-      status,
-      updatedAt: nowIso(),
-      lastError: lastError
-        ? {
-            code: lastError.code || 'cancel_settlement_waiting',
-            message: String(lastError.message || lastError).slice(0, 2_000),
-          }
-        : null,
-    };
-    await writeSettlementIndex(
-      root,
-      current.entries.map((entry) => entry.runId === id ? nextEntry : entry),
-    );
-    return { entry: clone(nextEntry) };
+    return await withAdoptedRepoAdmission(root, lock, async () => {
+      const current = await readSettlementIndex(root);
+      const existing = current.entries.find((entry) => entry.runId === id) || null;
+      if (!existing) return { missing: true };
+      const nextEntry = {
+        ...existing,
+        status,
+        updatedAt: nowIso(),
+        lastError: lastError
+          ? {
+              code: lastError.code || 'cancel_settlement_waiting',
+              message: String(lastError.message || lastError).slice(0, 2_000),
+            }
+          : null,
+      };
+      await writeSettlementIndex(
+        root,
+        current.entries.map((entry) => entry.runId === id ? nextEntry : entry),
+      );
+      return { entry: clone(nextEntry) };
+    });
   } finally {
     await lock.release();
   }
@@ -3887,11 +4015,13 @@ export const removeSettlementIndexEntry = async ({ controlRoot, runId }) => {
     fail('settlement_index_busy', `repository write lock is held by ${lock.holder || 'another writer'}`);
   }
   try {
-    const current = await readSettlementIndex(root);
-    const entries = current.entries.filter((entry) => entry.runId !== id);
-    if (entries.length === current.entries.length) return { removed: false };
-    await writeSettlementIndex(root, entries);
-    return { removed: true };
+    return await withAdoptedRepoAdmission(root, lock, async () => {
+      const current = await readSettlementIndex(root);
+      const entries = current.entries.filter((entry) => entry.runId !== id);
+      if (entries.length === current.entries.length) return { removed: false };
+      await writeSettlementIndex(root, entries);
+      return { removed: true };
+    });
   } finally {
     await lock.release();
   }
@@ -4321,6 +4451,11 @@ const readWriterRegistry = async (controlRoot) => {
 const writeWriterRegistry = async (controlRoot, writers) => {
   const root = await canonicalRoot(controlRoot);
   const collabDir = path.join(root, COLLAB_REL);
+  const assertAdmission = () => assertCurrentCollabAdmission(
+    root,
+    'collaboration writer registry',
+  );
+  await assertAdmission();
   await assertNoSymlinkComponents(root, COLLAB_REL, '协作 writer registry 目录');
   await ensurePrivateDirectory(collabDir, 'collaboration record directory');
   const target = path.join(root, COLLAB_WRITERS_REL);
@@ -4331,6 +4466,7 @@ const writeWriterRegistry = async (controlRoot, writers) => {
       writers,
     }, null, 2)}\n`,
     'collaboration writer registry',
+    { assertAdmission },
   );
   return {
     controlRoot: root,
@@ -4468,17 +4604,19 @@ export const registerLegacyWriter = async (controlRoot, {
     fail('writer_registry_busy', `repository write lock is held by ${lock.holder || 'another writer'}`);
   }
   try {
-    const current = await readWriterRegistry(root);
-    const record = {
-      pid,
-      startToken,
-      guardVersion: LEGACY_WRITER_GUARD_VERSION,
-      registeredAt: nowIso(),
-    };
-    const writers = current.writers.filter((writer) => writer.pid !== pid);
-    writers.push(record);
-    await writeWriterRegistry(root, writers);
-    return clone(record);
+    return await withAdoptedRepoAdmission(root, lock, async () => {
+      const current = await readWriterRegistry(root);
+      const record = {
+        pid,
+        startToken,
+        guardVersion: LEGACY_WRITER_GUARD_VERSION,
+        registeredAt: nowIso(),
+      };
+      const writers = current.writers.filter((writer) => writer.pid !== pid);
+      writers.push(record);
+      await writeWriterRegistry(root, writers);
+      return clone(record);
+    });
   } finally {
     await lock.release();
   }
@@ -4491,30 +4629,36 @@ export const ensureBindingLedger = async (controlRoot) => {
     fail('binding_busy', `repository write lock is held by ${lock.holder || 'another writer'}`);
   }
   try {
-    const collabDir = path.join(root, COLLAB_REL);
-    await assertNoSymlinkComponents(root, COLLAB_REL, '协作绑定目录');
-    await ensurePrivateDirectory(collabDir, 'collaboration record directory');
-    const current = await readBindings(root);
-    const target = path.join(root, COLLAB_BINDING_REL);
-    const exists = await lstat(target).then(() => true).catch((error) => {
-      if (error?.code === 'ENOENT') return false;
-      throw error;
-    });
-    if (!exists) {
-      const durableEvidence = await findDurableRunEvidence(root);
-      const bindingEvidence = durableEvidence.filter(
-        (evidence) => !['control', 'result'].includes(evidence.authority),
-      );
-      if (bindingEvidence.length > 0) {
-        fail(
-          'binding_store_missing',
-          `collaboration binding ledger is missing while binding-requiring durable run evidence exists: ${bindingEvidence.map((item) => item.runId).join(', ')}`,
-          { durableEvidence, bindingEvidence },
+    return await withAdoptedRepoAdmission(root, lock, async () => {
+      const collabDir = path.join(root, COLLAB_REL);
+      await assertNoSymlinkComponents(root, COLLAB_REL, '协作绑定目录');
+      await ensurePrivateDirectory(collabDir, 'collaboration record directory');
+      const current = await readBindings(root);
+      const target = path.join(root, COLLAB_BINDING_REL);
+      const exists = await lstat(target).then(() => true).catch((error) => {
+        if (error?.code === 'ENOENT') return false;
+        throw error;
+      });
+      if (!exists) {
+        const durableEvidence = await findDurableRunEvidence(root);
+        const bindingEvidence = durableEvidence.filter(
+          (evidence) => !['control', 'result'].includes(evidence.authority),
         );
+        if (bindingEvidence.length > 0) {
+          fail(
+            'binding_store_missing',
+            `collaboration binding ledger is missing while binding-requiring durable run evidence exists: ${bindingEvidence.map((item) => item.runId).join(', ')}`,
+            { durableEvidence, bindingEvidence },
+          );
+        }
+        await writeBindings(root, current.bindings);
       }
-      await writeBindings(root, current.bindings);
-    }
-    return { controlRoot: root, version: COLLAB_BINDING_VERSION, bindings: current.bindings };
+      return {
+        controlRoot: root,
+        version: COLLAB_BINDING_VERSION,
+        bindings: current.bindings,
+      };
+    });
   } finally {
     await lock.release();
   }
@@ -5693,7 +5837,13 @@ export class CollabStore {
     controlRoot = this.controlRoot,
     lock,
   } = {}, callback) {
-    return withRepositoryAdmission(controlRoot, lock, callback, 'coordinator');
+    return withRepositoryAdmission(
+      controlRoot,
+      lock,
+      callback,
+      'coordinator',
+      COLLAB_COORDINATOR_ADMISSION_PREFIX,
+    );
   }
 
   async withSessionEndAdmission({
@@ -5799,6 +5949,7 @@ export class CollabStore {
       root,
       `collab-store-initialize:${id}:${process.pid}`,
       async () => {
+        await assertCurrentCollabAdmission(root, 'collaboration run initialization');
         await assertNoSymlinkComponents(
           root,
           COLLAB_REL,
@@ -5865,12 +6016,21 @@ export class CollabStore {
                 fail('committed_history_corrupt', 'initialization record failed its identity or digest check');
               }
               await assertOwned();
-              await writeBoundary(boundary, makeBoundary({
-                runId: id,
-                seq: 1,
-                offset: allBytes.length,
-                headDigest: record.digest,
-              }));
+              await writeBoundary(
+                boundary,
+                makeBoundary({
+                  runId: id,
+                  seq: 1,
+                  offset: allBytes.length,
+                  headDigest: record.digest,
+                }),
+                {
+                  assertAdmission: () => assertCurrentCollabAdmission(
+                    root,
+                    'committed boundary',
+                  ),
+                },
+              );
             } catch (error) {
               if (error?.code === 'ELOOP') {
                 fail('committed_history_corrupt', 'collaboration ledger must not be a symbolic link');
@@ -5916,6 +6076,7 @@ export class CollabStore {
           record.digest = recordDigest(record);
           const payload = `${JSON.stringify(record)}\n`;
           await assertOwned();
+          await assertCurrentCollabAdmission(root, 'collaboration ledger');
           const handle = await open(
             ledger,
             ledgerInfo ? fsConstants.O_WRONLY | SAFE_OPEN_FLAGS : 'wx',
@@ -5936,6 +6097,7 @@ export class CollabStore {
               fail('committed_history_corrupt', 'collaboration ledger changed during initialization');
             }
             await handle.chmod(PRIVATE_FILE_MODE);
+            await assertCurrentCollabAdmission(root, 'collaboration ledger');
             await handle.writeFile(payload, 'utf8');
             await handle.sync();
           } finally {
@@ -5943,12 +6105,21 @@ export class CollabStore {
           }
           await assertOwned();
           await syncDirectory(dir);
-          await writeBoundary(boundary, makeBoundary({
-            runId: id,
-            seq: 1,
-            offset: Buffer.byteLength(payload),
-            headDigest: record.digest,
-          }));
+          await writeBoundary(
+            boundary,
+            makeBoundary({
+              runId: id,
+              seq: 1,
+              offset: Buffer.byteLength(payload),
+              headDigest: record.digest,
+            }),
+            {
+              assertAdmission: () => assertCurrentCollabAdmission(
+                root,
+                'committed boundary',
+              ),
+            },
+          );
           const committedBoundary = await parseBoundary(boundary, id);
           await writeAuthorityCache(root, id, persistedState, committedBoundary);
           return {
@@ -5991,7 +6162,13 @@ export class CollabStore {
         }
         let recovered;
         try {
-          recovered = await this.#recoverUnlocked(id, { truncateUncommitted: true });
+          recovered = await this.#recoverUnlocked(id, {
+            truncateUncommitted: true,
+            assertAdmission: () => verifyAdmission(
+              lockLifecycle.admission,
+              'collaboration ledger recovery',
+            ),
+          });
         } catch (error) {
           this.halted.set(id, error);
           throw error;
@@ -6102,14 +6279,20 @@ export class CollabStore {
           throw error;
         }
         lockLifecycle.admission = commitAdmission;
+        const assertCommitAdmission = (label) => verifyAdmission(
+          commitAdmission,
+          label,
+        );
 
         if (effectiveFault === 'beforeLedgerWrite') {
           fail('ledger_write_failed', 'fault injection stopped the ledger before the append', {
             boundaryCommitted: false,
           });
         }
+        await assertCommitAdmission('collaboration ledger');
         const handle = await open(ledger, 'a', PRIVATE_FILE_MODE);
         try {
+          await assertCommitAdmission('collaboration ledger');
           await handle.writeFile(payload, 'utf8');
         } catch (error) {
           this.halted.set(id, error);
@@ -6151,7 +6334,10 @@ export class CollabStore {
           headDigest: prevDigest,
         });
         try {
-          await writeBoundary(boundaryPath, boundary, { faults: this.faults });
+          await writeBoundary(boundaryPath, boundary, {
+            faults: this.faults,
+            assertAdmission: () => assertCommitAdmission('committed boundary'),
+          });
         } catch (error) {
           this.halted.set(id, error);
           fail(
@@ -6179,7 +6365,11 @@ export class CollabStore {
           // They must not be laundered into the trusted authority cache.
         }
         if (cacheState) {
-          await writeAuthorityCache(root, id, cacheState, boundary);
+          await writeAuthorityCache(root, id, cacheState, boundary, {
+            assertAdmission: () => assertCommitAdmission(
+              'collaboration authority cache',
+            ),
+          });
         }
         if (effectiveFault === 'beforeLockRelease') {
           lockLifecycle.skipRelease = true;
@@ -6228,7 +6418,15 @@ export class CollabStore {
     return await withRunLock(root, id, async ({ assertOwned }) => {
       await assertOwned();
       try {
-        const recovered = await this.#recoverUnlocked(id, options);
+        const recovered = await this.#recoverUnlocked(id, {
+          ...options,
+          assertAdmission: options?.truncateUncommitted === true
+            ? () => verifyAdmission(
+                lockLifecycle.admission,
+                'collaboration ledger recovery',
+              )
+            : null,
+        });
         const recoveryDiagnostic = await readRecoveryDiagnostic(root, id);
         return {
           ...recovered,
@@ -6250,13 +6448,26 @@ export class CollabStore {
     if (this.halted.has(id)) {
       fail('store_halted', `collaboration store for ${id} is halted after an ambiguous history error`);
     }
+    const lockLifecycle = {
+      admission: null,
+      acquireAdmission: () => acquireCollabWriteAdmission(
+        root,
+        `collab-store-run-effect:${id}:${process.pid}`,
+      ),
+    };
     return withRunLock(root, id, async ({ assertOwned }) => {
       if (this.halted.has(id)) {
         fail('store_halted', `collaboration store for ${id} is halted after an ambiguous history error`);
       }
       let recovered;
       try {
-        recovered = await this.#recoverUnlocked(id, { truncateUncommitted: true });
+        recovered = await this.#recoverUnlocked(id, {
+          truncateUncommitted: true,
+          assertAdmission: () => verifyAdmission(
+            lockLifecycle.admission,
+            'collaboration ledger recovery',
+          ),
+        });
       } catch (error) {
         this.halted.set(id, error);
         throw error;
@@ -6269,7 +6480,7 @@ export class CollabStore {
         boundary: clone(recovered.boundary),
         assertOwned,
       });
-    });
+    }, lockLifecycle);
   }
 
   async readBoundary(runId) {
@@ -6296,6 +6507,11 @@ export class CollabStore {
       root,
       `collab-store-artifact:${id}:${process.pid}`,
       async () => {
+        const assertArtifactAdmission = () => assertCurrentCollabAdmission(
+          root,
+          'collaboration artifact',
+        );
+        await assertArtifactAdmission();
         await ensurePrivateDirectory(dir, `collaboration artifacts ${id}`);
         const target = path.join(dir, digest.slice('sha256:'.length));
         const temp = path.join(dir, `.${digest.slice(7)}.${process.pid}.${randomUUID()}.tmp`);
@@ -6304,6 +6520,7 @@ export class CollabStore {
         let primaryError = null;
         const cleanupFailures = [];
         try {
+          await assertArtifactAdmission();
           handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
           identity = fileIdentity(await handle.stat({ bigint: true }));
           await handle.chmod(PRIVATE_FILE_MODE);
@@ -6315,6 +6532,7 @@ export class CollabStore {
           }
           await handle.close();
           handle = null;
+          await assertArtifactAdmission();
           await rename(temp, target);
           await verifyPublishedIdentity(target, identity, 'collaboration artifact');
           await syncDirectory(dir);
@@ -6365,11 +6583,14 @@ export class CollabStore {
     );
   }
 
-  async #recoverUnlocked(runId, { truncateUncommitted = false } = {}) {
+  async #recoverUnlocked(runId, {
+    truncateUncommitted = false,
+    assertAdmission = null,
+  } = {}) {
     return readCommittedRunForRecovery(
       this.controlRoot,
       runId,
-      { truncateUncommitted },
+      { truncateUncommitted, assertAdmission },
     );
   }
 }

@@ -45,6 +45,12 @@ import {
   readLinuxProcessStartToken,
   readProcessStartToken,
 } from '../src/engines/collab/platform.mjs';
+import {
+  acquireRepoLock,
+  releaseFileLock,
+  releaseRepoLock,
+  REPO_LOCK_REL,
+} from '../src/util.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const STORE_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs');
@@ -11186,7 +11192,6 @@ test('collab_store_does_not_create_run_lock_directory_during_coordinator_admissi
   let lock = null;
   try {
     const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
-    const { acquireRepoLock } = await load(path.join(ROOT, 'src', 'util.mjs'));
     const store = new CollabStore({ controlRoot: root });
     await ensureBindingLedger(root);
     await store.initializeRun(runId, {
@@ -11240,7 +11245,6 @@ test('collab_store_does_not_reclaim_stale_run_lock_during_coordinator_admission'
   let lock = null;
   try {
     const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
-    const { acquireRepoLock } = await load(path.join(ROOT, 'src', 'util.mjs'));
     const store = new CollabStore({ controlRoot: root });
     await ensureBindingLedger(root);
     await store.initializeRun(runId, {
@@ -11303,7 +11307,6 @@ test('coordinator_owned_admission_is_reentrant_for_store_writes', {
   let lock = null;
   try {
     const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
-    const { acquireRepoLock } = await load(path.join(ROOT, 'src', 'util.mjs'));
     const store = new CollabStore({ controlRoot: root });
     await ensureBindingLedger(root);
     await store.initializeRun(runId, {
@@ -11335,6 +11338,294 @@ test('coordinator_owned_admission_is_reentrant_for_store_writes', {
     assert.equal(released?.ok, true, JSON.stringify(released));
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('coordinator_admission_rejects_untrusted_lock_handles_and_wrong_prefixes', async (t) => {
+  const createFixture = async (tag) => {
+    const root = await makeRoot(`relay coordinator admission ${tag} `);
+    const controlRoot = await realpath(root);
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot });
+    await ensureBindingLedger(controlRoot);
+    const runId = `run-coordinator-admission-${tag}`;
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot,
+        planRevision: 0,
+      },
+      value: 0,
+    });
+    return {
+      root,
+      controlRoot,
+      store,
+      runId,
+      lockPath: path.join(controlRoot, '.relay', 'relay.lock'),
+    };
+  };
+  const attemptWrite = (fixture, admit) => admit(() => fixture.store.transact(
+    fixture.runId,
+    {},
+    (state) => {
+      state.value = 1;
+      return { state };
+    },
+  )).then(
+    (value) => ({ ok: true, value }),
+    (error) => ({ ok: false, error }),
+  );
+  const assertNoDurableWrite = async (fixture, outcome, label) => {
+    assert.equal(outcome.ok, false, `${label}: ${JSON.stringify(outcome)}`);
+    assert.equal(
+      outcome.error?.code,
+      'collab_admission_busy',
+      `${label}: ${JSON.stringify(outcome)}`,
+    );
+    const recovered = await fixture.store.recover(fixture.runId);
+    assert.equal(recovered.state.value, 0, label);
+  };
+
+  await t.test('forged_check_under_foreign_lock', async () => {
+    const fixture = await createFixture('forged-check');
+    const foreign = await acquireRepoLock(fixture.controlRoot, 'foreign-writer');
+    assert.equal(foreign.ok, true, foreign.warning);
+    try {
+      const foreignBytes = await readFile(fixture.lockPath);
+      const foreignStat = await stat(fixture.lockPath);
+      const holder = 'collab-coordinator-admission:forged';
+      const forged = {
+        ok: true,
+        token: 'forged-token',
+        holder,
+        relPath: path.join('.relay', 'relay.lock'),
+        file: fixture.lockPath,
+        check: async () => ({ ok: true, held: true, holder }),
+      };
+      const outcome = await attemptWrite(
+        fixture,
+        (callback) => fixture.store.withCoordinatorAdmission({
+          controlRoot: fixture.controlRoot,
+          lock: forged,
+        }, callback),
+      );
+      await assertNoDurableWrite(fixture, outcome, 'forged check');
+      const preserved = await stat(fixture.lockPath);
+      assert.equal(
+        `${preserved.dev}:${preserved.ino}`,
+        `${foreignStat.dev}:${foreignStat.ino}`,
+        'foreign lock identity changed',
+      );
+      assert.deepEqual(await readFile(fixture.lockPath), foreignBytes);
+      assert.equal((await foreign.check()).held, true);
+    } finally {
+      await foreign.release().catch(() => {});
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('copied_live_handle', async () => {
+    const fixture = await createFixture('copied-handle');
+    const real = await acquireRepoLock(
+      fixture.controlRoot,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(real.ok, true, real.warning);
+    try {
+      const variants = [
+        ['spread', { ...real }],
+        ['prototype', Object.create(real)],
+      ];
+      for (const [kind, copied] of variants) {
+        const outcome = await attemptWrite(
+          fixture,
+          (callback) => fixture.store.withCoordinatorAdmission({
+            controlRoot: fixture.controlRoot,
+            lock: copied,
+          }, callback),
+        );
+        await assertNoDurableWrite(fixture, outcome, kind);
+      }
+      assert.equal((await real.check()).held, true);
+    } finally {
+      await real.release().catch(() => {});
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('json_roundtrip_and_clone', async () => {
+    const fixture = await createFixture('serialized-handle');
+    const real = await acquireRepoLock(
+      fixture.controlRoot,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(real.ok, true, real.warning);
+    try {
+      const serialized = JSON.parse(JSON.stringify(real));
+      const variants = [
+        ['json', { ...serialized, check: real.check, release: real.release }],
+        ['structuredClone', {
+          ...structuredClone(serialized),
+          check: real.check,
+          release: real.release,
+        }],
+      ];
+      for (const [kind, clone] of variants) {
+        const outcome = await attemptWrite(
+          fixture,
+          (callback) => fixture.store.withCoordinatorAdmission({
+            controlRoot: fixture.controlRoot,
+            lock: clone,
+          }, callback),
+        );
+        await assertNoDurableWrite(fixture, outcome, kind);
+      }
+      assert.equal((await real.check()).held, true);
+    } finally {
+      await real.release().catch(() => {});
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('path_replacement', async () => {
+    const fixture = await createFixture('path-replacement');
+    const real = await acquireRepoLock(
+      fixture.controlRoot,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(real.ok, true, real.warning);
+    try {
+      const originalBytes = await readFile(fixture.lockPath);
+      const original = await stat(fixture.lockPath);
+      const replacementPath = `${fixture.lockPath}.replacement`;
+      await writeFile(replacementPath, originalBytes, { mode: 0o600 });
+      await rm(fixture.lockPath, { force: true });
+      await rename(replacementPath, fixture.lockPath);
+      const replacement = await stat(fixture.lockPath);
+      assert.notEqual(
+        `${replacement.dev}:${replacement.ino}`,
+        `${original.dev}:${original.ino}`,
+        'path replacement must use a fresh inode',
+      );
+      const outcome = await attemptWrite(
+        fixture,
+        (callback) => fixture.store.withCoordinatorAdmission({
+          controlRoot: fixture.controlRoot,
+          lock: real,
+        }, callback),
+      );
+      await assertNoDurableWrite(fixture, outcome, 'path replacement');
+      assert.deepEqual(await readFile(fixture.lockPath), originalBytes);
+    } finally {
+      await real.release().catch(() => {});
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('holder_prefix_mismatch', async () => {
+    const fixture = await createFixture('holder-prefix');
+    const sessionLock = await acquireRepoLock(
+      fixture.controlRoot,
+      'session-end:model-a',
+    );
+    assert.equal(sessionLock.ok, true, sessionLock.warning);
+    try {
+      const outcome = await attemptWrite(
+        fixture,
+        (callback) => fixture.store.withCoordinatorAdmission({
+          controlRoot: fixture.controlRoot,
+          lock: sessionLock,
+        }, callback),
+      );
+      await assertNoDurableWrite(fixture, outcome, 'session lock for coordinator');
+      assert.equal((await sessionLock.check()).held, true);
+    } finally {
+      await sessionLock.release().catch(() => {});
+    }
+
+    const coordinatorLock = await acquireRepoLock(
+      fixture.controlRoot,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(coordinatorLock.ok, true, coordinatorLock.warning);
+    try {
+      const outcome = await attemptWrite(
+        fixture,
+        (callback) => fixture.store.withSessionEndAdmission({
+          controlRoot: fixture.controlRoot,
+          lock: coordinatorLock,
+        }, callback),
+      );
+      await assertNoDurableWrite(fixture, outcome, 'coordinator lock for session end');
+      assert.equal((await coordinatorLock.check()).held, true);
+    } finally {
+      await coordinatorLock.release().catch(() => {});
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('handle_bound_to_another_root', async () => {
+    const first = await createFixture('root-a');
+    const second = await createFixture('root-b');
+    const firstLock = await acquireRepoLock(
+      first.controlRoot,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    const secondForeign = await acquireRepoLock(second.controlRoot, 'foreign-writer');
+    assert.equal(firstLock.ok, true, firstLock.warning);
+    assert.equal(secondForeign.ok, true, secondForeign.warning);
+    try {
+      const outcome = await attemptWrite(
+        second,
+        (callback) => second.store.withCoordinatorAdmission({
+          controlRoot: second.controlRoot,
+          lock: firstLock,
+        }, callback),
+      );
+      await assertNoDurableWrite(second, outcome, 'other-root handle');
+      assert.equal((await secondForeign.check()).held, true);
+    } finally {
+      await firstLock.release().catch(() => {});
+      await secondForeign.release().catch(() => {});
+      await rm(first.root, { recursive: true, force: true });
+      await rm(second.root, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('token_or_path_only_release', async () => {
+    const fixture = await createFixture('release-proof');
+    const real = await acquireRepoLock(
+      fixture.controlRoot,
+      `collab-coordinator-admission:${process.pid}`,
+    );
+    assert.equal(real.ok, true, real.warning);
+    try {
+      const originalBytes = await readFile(fixture.lockPath);
+      const tokenOnly = await releaseRepoLock(fixture.controlRoot, real.token);
+      assert.equal(tokenOnly.ok, false, JSON.stringify(tokenOnly));
+      assert.equal(tokenOnly.released, false, JSON.stringify(tokenOnly));
+      const forgedPath = await releaseRepoLock(fixture.controlRoot, {
+        holder: real.holder,
+        token: real.token,
+        relPath: REPO_LOCK_REL,
+        file: fixture.lockPath,
+      });
+      assert.equal(forgedPath.ok, false, JSON.stringify(forgedPath));
+      assert.equal(forgedPath.released, false, JSON.stringify(forgedPath));
+      const lowLevel = await releaseFileLock(
+        fixture.controlRoot,
+        REPO_LOCK_REL,
+        real.token,
+      );
+      assert.equal(lowLevel.ok, false, JSON.stringify(lowLevel));
+      assert.equal(lowLevel.released, false, JSON.stringify(lowLevel));
+      assert.deepEqual(await readFile(fixture.lockPath), originalBytes);
+      assert.equal((await real.check()).held, true);
+    } finally {
+      await real.release().catch(() => {});
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
 });
 
 test('writer_inventory_fails_closed_when_node_cwd_observation_is_missing_or_unsupported', {
@@ -12092,7 +12383,6 @@ test('legacy_guard_replay_cost_is_bounded', async (t) => {
       return value;
     });
     let count = 0;
-    let priorSize = 0;
     for (const size of [0, 120, 500]) {
       while (count < size) {
         await Promise.all(Array.from({ length: 20 }, () => writeRun(count++)));
@@ -12118,9 +12408,8 @@ test('legacy_guard_replay_cost_is_bounded', async (t) => {
           ms: performance.now() - start,
         }));
         assert.equal(result.allowed, true, JSON.stringify(result));
-        assert.equal(replayed, pass === 'first' ? size - priorSize : 0);
+        assert.equal(replayed, size);
       }
-      priorSize = size;
     }
     const file = path.join(dir(0), 'ledger.log');
     const before = await stat(file);
@@ -12217,6 +12506,109 @@ test('legacy_guard_reuses_boundary_commits_without_replaying_ledger_bytes', asyn
     assert.equal(corrupted.allowed, false, JSON.stringify(corrupted));
     assert.equal(corrupted.code, 'durable_run_authority_ambiguous');
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy_guard_read_does_not_create_authority_cache_under_foreign_lock', async () => {
+  const root = await makeRoot('relay legacy guard no cache ');
+  let lock = null;
+  try {
+    const { CollabStore, checkLegacyWriter, ensureBindingLedger } = await load(STORE_MODULE);
+    const controlRoot = await realpath(root);
+    const store = new CollabStore({ controlRoot });
+    await ensureBindingLedger(controlRoot);
+    const collabDir = path.join(controlRoot, '.relay', 'collab');
+    const cacheDir = path.join(collabDir, '.authority');
+    const snapshotCollabTree = async (dir, base = dir) => {
+      const entries = await readdir(dir, { withFileTypes: true }).catch((error) => {
+        if (error?.code === 'ENOENT') return [];
+        throw error;
+      });
+      const rows = [];
+      for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+        const target = path.join(dir, entry.name);
+        const info = await lstat(target);
+        rows.push({
+          path: path.relative(base, target),
+          dev: String(info.dev),
+          ino: String(info.ino),
+          size: info.size,
+          mtimeMs: info.mtimeMs,
+          kind: entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'other',
+        });
+        if (entry.isDirectory()) rows.push(...await snapshotCollabTree(target, base));
+      }
+      return rows;
+    };
+
+    const allowedRunId = 'run-legacy-guard-allowed-no-cache';
+    await store.initializeRun(allowedRunId, {
+      run: {
+        runId: allowedRunId,
+        controlRoot,
+        mode: 'result',
+        task: null,
+        status: 'completed',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    await rm(cacheDir, { recursive: true, force: true });
+    lock = await acquireRepoLock(controlRoot, 'foreign-legacy-guard-writer');
+    assert.equal(lock.ok, true, lock.warning);
+    const beforeAllowed = await snapshotCollabTree(collabDir);
+    const allowed = await checkLegacyWriter({
+      controlRoot,
+      task: 'T966',
+      operation: 'claim',
+    });
+    assert.equal(allowed.allowed, true, JSON.stringify(allowed));
+    assert.equal(allowed.code, null, JSON.stringify(allowed));
+    assert.deepEqual(
+      await snapshotCollabTree(collabDir),
+      beforeAllowed,
+      'lock-free legacy guard must not create authority cache or temporary files',
+    );
+    assert.equal((await lock.check()).held, true);
+    await lock.release();
+    lock = null;
+
+    const deniedRunId = 'run-legacy-guard-denied-no-cache';
+    await store.initializeRun(deniedRunId, {
+      run: {
+        runId: deniedRunId,
+        controlRoot,
+        mode: 'worktree',
+        task: 'T966',
+        status: 'completed',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    });
+    await rm(cacheDir, { recursive: true, force: true });
+    lock = await acquireRepoLock(controlRoot, 'foreign-legacy-guard-writer');
+    assert.equal(lock.ok, true, lock.warning);
+    const beforeDenied = await snapshotCollabTree(collabDir);
+    const denied = await checkLegacyWriter({
+      controlRoot,
+      task: 'T966',
+      operation: 'claim',
+    });
+    assert.equal(denied.allowed, false, JSON.stringify(denied));
+    assert.equal(
+      denied.code,
+      'binding_store_missing_durable_run',
+      JSON.stringify(denied),
+    );
+    assert.deepEqual(
+      await snapshotCollabTree(collabDir),
+      beforeDenied,
+      'denied lock-free legacy guard must also remain read-only',
+    );
+    assert.equal((await lock.check()).held, true);
+  } finally {
+    if (lock?.ok) await lock.release().catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
 });

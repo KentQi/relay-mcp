@@ -2904,10 +2904,6 @@ export class CollabFinalizer {
           }),
           preflight,
           precommitCheck: preflight,
-          withExitLockAdmission: (lock, callback) => this.store.withCoordinatorAdmission({
-            controlRoot: this.controlRoot,
-            lock,
-          }, callback),
           onAcceptance: async (acceptance) => {
             await this.#recordAcceptance(runId, finalizeId, acceptance);
             acceptanceReached = true;
