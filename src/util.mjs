@@ -709,7 +709,14 @@ export const assertNotSymlinkFile = async (p, label = '') => {
 export const writeFileAtomic = async (
   target,
   content,
-  { fencing = null, label = '', createOnly = false, expectedHash = null, mode = null } = {},
+  {
+    fencing = null,
+    label = '',
+    createOnly = false,
+    expectedHash = null,
+    mode = null,
+    returnIdentity = false,
+  } = {},
 ) => {
   await assertNotSymlinkFile(target, label);
   const dir = path.dirname(target);
@@ -732,6 +739,17 @@ export const writeFileAtomic = async (
   const tmp = path.join(dir, `.${path.basename(target)}.relay-tmp-${process.pid}-${randomUUID()}`);
   try {
     await writeFile(tmp, content, { encoding: 'utf8', ...(mode == null ? {} : { mode }) });
+    let publishedIdentity = null;
+    if (returnIdentity) {
+      const tempStat = await lstat(tmp);
+      if (!tempStat.isFile() || tempStat.isSymbolicLink()) {
+        throw new Error(`${label || target}临时发布 inode 不是稳定普通文件`);
+      }
+      publishedIdentity = portableFileIdentity(tempStat);
+      if (!publishedIdentity) {
+        throw new Error(`${label || target}临时发布 inode 无法证明稳定的 dev/inode 身份`);
+      }
+    }
     if (fencing) {
       const verdict = await fencing();
       if (!verdict || verdict.ok !== true) {
@@ -769,7 +787,7 @@ export const writeFileAtomic = async (
       try { await link(tmp, target); }
       catch (e) { if (e?.code === 'EEXIST') return false; throw e; }
     }
-    return true;
+    return returnIdentity ? Object.freeze({ identity: publishedIdentity }) : true;
   } finally {
     await unlink(tmp).catch(() => { /* 已 rename 或写失败 */ });
   }
@@ -842,6 +860,7 @@ export const REPO_LOCK_REL = '.relay/relay.lock';
 export const STALE_REPO_LOCK_MS = 120_000;
 export const LOCK_VERSION = 2;
 const frameworkLockHandles = new WeakMap();
+const frameworkReleaseProofs = new WeakSet();
 const repoAdmissionMint = Symbol('repo-admission-mint');
 // 心跳:持锁期间定期刷新锁文件 mtime,长任务(cleanup 逐 worktree git status 等)不会被 120s 判死;
 // 空/半初始化锁的接管宽限:远大于 open→write 的窗口,避免把「刚创建还没写完」的锁误判为崩溃残留。
@@ -1108,20 +1127,33 @@ const acquireFileLockInternal = async (root, relPath, holder, {
     if (sameHolder && sameHolder(snap.info.holder)) {
       // 同持有者幂等:沿用既有 token;旧格式缺 token 时原子补写(不再用非原子 writeFile)
       let adoptToken = snap.info.token;
-      let adoptedSnapshot = snap;
+      let sourceIdentity = portableFileIdentity(snap);
+      let sourceRaw = snap.raw;
       if (!adoptToken) {
         adoptToken = token;
-        await writeFileAtomic(file, serializeLock({
+        sourceRaw = serializeLock({
           holder: lockHolder, token: adoptToken, acquiredAt: snap.info.acquiredAt || acquiredAt, ttlMinutes: newLockTtl,
-        }), { label, expectedHash: sha256Hex(snap.raw), mode });
-        adoptedSnapshot = await readLockSnapshot(file);
+        });
+        const publication = await writeFileAtomic(file, sourceRaw, {
+          label,
+          expectedHash: sha256Hex(snap.raw),
+          mode,
+          returnIdentity: true,
+        });
+        sourceIdentity = publication?.identity || null;
         if (
-          !adoptedSnapshot
-          || adoptedSnapshot.unsafe
-          || adoptedSnapshot.info.token !== adoptToken
-          || adoptedSnapshot.info.holder !== lockHolder
+          process.env.RELAY_TEST_HOOKS === '1'
+          && process.env.RELAY_TEST_LOCK_ADOPT_SIGNAL
         ) {
-          throw new Error(`${label}在补写 token 后无法建立稳定归属`);
+          await writeFile(process.env.RELAY_TEST_LOCK_ADOPT_SIGNAL, '', 'utf8');
+          const waitUntil = Date.now() + 10_000;
+          while (Date.now() < waitUntil) {
+            if (
+              process.env.RELAY_TEST_LOCK_ADOPT_GO
+              && await pathExists(process.env.RELAY_TEST_LOCK_ADOPT_GO)
+            ) break;
+            await new Promise((done) => setTimeout(done, 10));
+          }
         }
       }
       return await makeLockHandle({
@@ -1135,8 +1167,8 @@ const acquireFileLockInternal = async (root, relPath, holder, {
         label,
         heartbeat,
         repoAdmissionMinted: mint === repoAdmissionMint,
-        sourceIdentity: portableFileIdentity(adoptedSnapshot),
-        sourceRaw: adoptedSnapshot.raw,
+        sourceIdentity,
+        sourceRaw,
       });
     }
     const halfInitialized = !snap.info.token;
@@ -1216,6 +1248,12 @@ const makeLockHandle = async ({
     throw new Error(`${label}所在平台无法证明稳定的 dev/inode 身份`);
   }
   const acquiredContent = initialSnapshot.raw;
+  const releaseProof = Object.freeze({
+    identity,
+    raw: acquiredContent,
+    holder,
+  });
+  frameworkReleaseProofs.add(releaseProof);
   let lost = false;
   let heartbeatTimer = null;
   let heartbeatInFlight = null;
@@ -1269,11 +1307,7 @@ const makeLockHandle = async ({
     stopHeartbeat();
     // 等已在途的心跳结算,避免 release 首个快照后又发生 utimes,把自家的正常释放误判为替换。
     if (heartbeatInFlight) await heartbeatInFlight;
-    return releaseFileLock(root, relPath, token, label, {
-      identity,
-      raw: acquiredContent,
-      holder,
-    });
+    return releaseFileLock(root, relPath, token, label, releaseProof);
   };
   const handle = {
     ok: true, created, tookOver, token, holder, label, file, relPath,
@@ -1301,15 +1335,20 @@ export const releaseFileLock = async (
   expected = null,
 ) => {
   if (!token) return { ok: false, released: false, warning: `${label}释放缺少 token,拒绝按归属不明删除` };
-  const file = path.isAbsolute(relPath) ? relPath : path.join(path.resolve(root), relPath);
+  const rootAbs = path.resolve(root);
+  const file = path.isAbsolute(relPath)
+    ? path.resolve(relPath)
+    : path.resolve(rootAbs, relPath);
+  const isRepoLockTarget = file === path.resolve(rootAbs, REPO_LOCK_REL);
   const snap = await readLockSnapshot(file).catch((e) => ({ error: e }));
   if (snap && snap.error) return { ok: false, released: false, warning: `${label}释放失败:${snap.error?.message || String(snap.error)}` };
   if (!snap) return { ok: true, released: false, warning: '' };
   if (snap.unsafe) return { ok: false, released: false, warning: `${label}路径在读取期间变为${lockUnsafeReason(snap.unsafe)},拒绝释放:${file}` };
   if (
-    relPath === REPO_LOCK_REL
+    isRepoLockTarget
     && (
-      !expected?.identity
+      !frameworkReleaseProofs.has(expected)
+      || !expected?.identity
       || typeof expected.raw !== 'string'
       || typeof expected.holder !== 'string'
     )

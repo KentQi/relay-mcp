@@ -65,7 +65,7 @@ import { deriveManagedWorktreeBinding } from '../src/engines/worktree.mjs';
 import {
   acquireFileLock,
   acquireRepoLock,
-  releaseRepoLock,
+  releaseFileLock,
   REPO_LOCK_REL,
 } from '../src/util.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
@@ -7026,33 +7026,150 @@ test('repo_lock_acquisition_rejects_close_to_mint_replacement', async () => {
   }
 });
 
-test('repo_release_token_only_preserves_token_identical_replacement', async () => {
-  const root = await initRepository('repo-release-token-only');
-  let lock = null;
+test('repo_lock_tokenless_same_holder_adoption_rejects_publication_replacement', async () => {
+  const root = await initRepository('repo-tokenless-adoption-replacement');
+  const controlRoot = await realpath(root);
+  const lockPath = path.join(controlRoot, REPO_LOCK_REL);
+  const signalPath = path.join(controlRoot, '.relay', 'adopt.signal');
+  const goPath = path.join(controlRoot, '.relay', 'adopt.go');
+  const holder = 'legacy-adopter';
+  writeFileSync(
+    lockPath,
+    `${holder}\n${new Date().toISOString()}\n`,
+    { mode: 0o600 },
+  );
+  const utilUrl = new URL('../src/util.mjs', import.meta.url).href;
+  const childSource = `
+    const { acquireFileLock } = await import(${JSON.stringify(utilUrl)});
+    const holder = ${JSON.stringify(holder)};
+    try {
+      const lock = await acquireFileLock(
+        ${JSON.stringify(controlRoot)},
+        '.relay/relay.lock',
+        holder,
+        {
+          sameHolder: (current) => current === holder,
+          heartbeat: false,
+        },
+      );
+      const verdict = await lock.check();
+      const release = await lock.release();
+      process.stdout.write(JSON.stringify({
+        ok: true,
+        held: verdict.held,
+        token: lock.token,
+        release,
+      }));
+    } catch (error) {
+      process.stdout.write(JSON.stringify({
+        ok: false,
+        code: error?.code || null,
+        message: error?.message || String(error),
+      }));
+    }
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', childSource], {
+    env: {
+      ...process.env,
+      RELAY_TEST_HOOKS: '1',
+      RELAY_TEST_LOCK_ADOPT_SIGNAL: signalPath,
+      RELAY_TEST_LOCK_ADOPT_GO: goPath,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+
   try {
-    const controlRoot = await realpath(root);
-    lock = await acquireRepoLock(controlRoot, 'session-end:model-a');
-    assert.equal(lock.ok, true, lock.warning);
-    const lockPath = path.join(controlRoot, REPO_LOCK_REL);
-    const replacementBytes = readFileSync(lockPath);
-    const original = statSync(lockPath);
-    const replacementPath = path.join(controlRoot, '.relay', 'release.replacement');
-    writeFileSync(replacementPath, replacementBytes, { mode: 0o600 });
+    await waitFor(() => existsSync(signalPath), { timeoutMs: 3_000 });
+    const publishedBytes = readFileSync(lockPath);
+    const publishedLock = JSON.parse(publishedBytes.toString('utf8'));
+    assert.equal(publishedLock.holder, holder);
+    assert.equal(typeof publishedLock.token, 'string');
+    assert.notEqual(publishedLock.token, '');
+    const published = statSync(lockPath);
+    const replacementPath = path.join(controlRoot, '.relay', 'adopt.replacement');
+    writeFileSync(replacementPath, publishedBytes, { mode: 0o600 });
     await unlinkPromise(lockPath);
     renameSync(replacementPath, lockPath);
     const replacement = statSync(lockPath);
     assert.notEqual(
       `${replacement.dev}:${replacement.ino}`,
-      `${original.dev}:${original.ino}`,
+      `${published.dev}:${published.ino}`,
     );
 
-    const release = await releaseRepoLock(controlRoot, lock.token);
-
-    assert.equal(release.ok, false, JSON.stringify(release));
-    assert.equal(release.released, false, JSON.stringify(release));
-    assert.deepEqual(readFileSync(lockPath), replacementBytes);
+    writeFileSync(goPath, 'go\n');
+    const code = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    assert.equal(stderr, '');
+    const result = JSON.parse(stdout);
+    assert.equal(result.ok, false, `${JSON.stringify(result)} exit=${code}`);
+    assert.match(result.message, /身份|变化|inode|identity/i);
+    assert.equal(existsSync(lockPath), true);
+    assert.deepEqual(readFileSync(lockPath), publishedBytes);
+    const preserved = statSync(lockPath);
+    assert.equal(
+      `${preserved.dev}:${preserved.ino}`,
+      `${replacement.dev}:${replacement.ino}`,
+    );
   } finally {
-    if (lock?.ok) await lock.release().catch(() => {});
+    if (child.exitCode == null) child.kill('SIGKILL');
+    await removeTemporaryRoot(root);
+  }
+});
+
+test('repo_release_file_lock_token_only_aliases_preserve_replacements', async () => {
+  const root = await initRepository('repo-release-token-only');
+  try {
+    const controlRoot = await realpath(root);
+    const lockPath = path.join(controlRoot, REPO_LOCK_REL);
+    const spellings = [
+      ['relative', REPO_LOCK_REL],
+      ['absolute', lockPath],
+      ['dot-prefixed', `./${REPO_LOCK_REL}`],
+      ['normalized', `x/../${REPO_LOCK_REL}`],
+    ];
+
+    for (const [kind, spelling] of spellings) {
+      const lock = await acquireRepoLock(controlRoot, 'session-end:model-a');
+      assert.equal(lock.ok, true, lock.warning);
+      try {
+        const replacementBytes = readFileSync(lockPath);
+        const original = statSync(lockPath);
+        const replacementPath = path.join(controlRoot, '.relay', `release-${kind}.replacement`);
+        writeFileSync(replacementPath, replacementBytes, { mode: 0o600 });
+        await unlinkPromise(lockPath);
+        renameSync(replacementPath, lockPath);
+        const replacement = statSync(lockPath);
+        assert.notEqual(
+          `${replacement.dev}:${replacement.ino}`,
+          `${original.dev}:${original.ino}`,
+        );
+
+        const release = await releaseFileLock(controlRoot, spelling, lock.token);
+
+        assert.equal(release.ok, false, `${kind}: ${JSON.stringify(release)}`);
+        assert.equal(release.released, false, `${kind}: ${JSON.stringify(release)}`);
+        assert.equal(existsSync(lockPath), true, kind);
+        assert.deepEqual(readFileSync(lockPath), replacementBytes, kind);
+        const preserved = statSync(lockPath);
+        assert.equal(
+          `${preserved.dev}:${preserved.ino}`,
+          `${replacement.dev}:${replacement.ino}`,
+          kind,
+        );
+      } finally {
+        lock.stopHeartbeat();
+        await unlinkPromise(lockPath).catch(() => {});
+      }
+    }
+  } finally {
     await removeTemporaryRoot(root);
   }
 });
