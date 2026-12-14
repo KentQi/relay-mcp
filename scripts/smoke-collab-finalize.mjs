@@ -7,6 +7,7 @@ import {
   chmodSync,
   constants,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -7170,6 +7171,244 @@ test('repo_release_file_lock_token_only_aliases_preserve_replacements', async ()
       }
     }
   } finally {
+    await removeTemporaryRoot(root);
+  }
+});
+
+const replaceRepoLockForAliasWitness = async (controlRoot, tag) => {
+  const lockPath = path.join(controlRoot, REPO_LOCK_REL);
+  const replacementBytes = readFileSync(lockPath);
+  const original = statSync(lockPath);
+  const replacementPath = path.join(controlRoot, '.relay', `alias-${tag}.replacement`);
+  writeFileSync(replacementPath, replacementBytes, { mode: 0o600 });
+  await unlinkPromise(lockPath);
+  renameSync(replacementPath, lockPath);
+  const replacement = statSync(lockPath);
+  assert.notEqual(
+    `${replacement.dev}:${replacement.ino}`,
+    `${original.dev}:${original.ino}`,
+    `${tag}: replacement must use a fresh inode`,
+  );
+  return { lockPath, replacementBytes, replacement };
+};
+
+const assertRepoLockReplacementPreserved = ({
+  release,
+  lockPath,
+  replacementBytes,
+  replacement,
+  label,
+}) => {
+  assert.equal(release.ok, false, `${label}: ${JSON.stringify(release)}`);
+  assert.equal(release.released, false, `${label}: ${JSON.stringify(release)}`);
+  assert.equal(existsSync(lockPath), true, `${label}: lock path missing`);
+  assert.deepEqual(readFileSync(lockPath), replacementBytes, `${label}: bytes changed`);
+  const preserved = statSync(lockPath);
+  assert.equal(
+    `${preserved.dev}:${preserved.ino}`,
+    `${replacement.dev}:${replacement.ino}`,
+    `${label}: inode changed`,
+  );
+};
+
+const createDirectoryAlias = (target, alias) => {
+  symlinkSync(target, alias, process.platform === 'win32' ? 'junction' : 'dir');
+};
+
+const isAliasUnavailableError = (error) =>
+  ['EPERM', 'EACCES', 'ENOTSUP', 'EINVAL', 'EXDEV'].includes(error?.code);
+
+test('repo_release_file_lock_symlink_parent_preserves_replacement', async (t) => {
+  const root = await initRepository('repo-release-symlink-parent');
+  const controlRoot = await realpath(root);
+  const aliasParent = path.join(controlRoot, 'relay-alias');
+  try {
+    try {
+      createDirectoryAlias(path.join(controlRoot, '.relay'), aliasParent);
+    } catch (error) {
+      if (isAliasUnavailableError(error)) {
+        t.skip(`本机无法创建符号链接父目录 (${error.code})`);
+        return;
+      }
+      throw error;
+    }
+    const lock = await acquireRepoLock(controlRoot, 'session-end:model-a');
+    assert.equal(lock.ok, true, lock.warning);
+    try {
+      const { lockPath, replacementBytes, replacement } =
+        await replaceRepoLockForAliasWitness(controlRoot, 'symlink-parent');
+      const release = await releaseFileLock(controlRoot, 'relay-alias/relay.lock', lock.token);
+      assertRepoLockReplacementPreserved({
+        release,
+        lockPath,
+        replacementBytes,
+        replacement,
+        label: 'symlink-parent',
+      });
+    } finally {
+      lock.stopHeartbeat();
+      await unlinkPromise(path.join(controlRoot, REPO_LOCK_REL)).catch(() => {});
+    }
+  } finally {
+    await unlinkPromise(aliasParent).catch(() => {});
+    await removeTemporaryRoot(root);
+  }
+});
+
+test('repo_release_file_lock_symlink_root_preserves_replacement', async (t) => {
+  const root = await initRepository('repo-release-symlink-root');
+  const controlRoot = await realpath(root);
+  const linkParent = tempRoot('repo-release-symlink-root-holder');
+  const rootAlias = path.join(linkParent, 'repo-link');
+  try {
+    try {
+      createDirectoryAlias(controlRoot, rootAlias);
+    } catch (error) {
+      if (isAliasUnavailableError(error)) {
+        t.skip(`本机无法创建符号链接仓库根 (${error.code})`);
+        return;
+      }
+      throw error;
+    }
+    const cases = [
+      ['symlink-root-absolute', controlRoot, path.join(rootAlias, REPO_LOCK_REL)],
+      ['symlink-root-param', rootAlias, path.join(controlRoot, REPO_LOCK_REL)],
+    ];
+    for (const [label, releaseRoot, relPath] of cases) {
+      const lock = await acquireRepoLock(controlRoot, 'session-end:model-a');
+      assert.equal(lock.ok, true, lock.warning);
+      try {
+        const { lockPath, replacementBytes, replacement } =
+          await replaceRepoLockForAliasWitness(controlRoot, label);
+        const release = await releaseFileLock(releaseRoot, relPath, lock.token);
+        assertRepoLockReplacementPreserved({
+          release,
+          lockPath,
+          replacementBytes,
+          replacement,
+          label,
+        });
+      } finally {
+        lock.stopHeartbeat();
+        await unlinkPromise(path.join(controlRoot, REPO_LOCK_REL)).catch(() => {});
+      }
+    }
+  } finally {
+    await unlinkPromise(rootAlias).catch(() => {});
+    await removeTemporaryRoot(linkParent);
+    await removeTemporaryRoot(root);
+  }
+});
+
+test('repo_release_file_lock_case_variant_preserves_replacement', async (t) => {
+  const root = await initRepository('repo-release-case-variant');
+  const controlRoot = await realpath(root);
+  let lock = null;
+  try {
+    lock = await acquireRepoLock(controlRoot, 'session-end:model-a');
+    assert.equal(lock.ok, true, lock.warning);
+    if (!existsSync(path.join(controlRoot, '.RELAY', 'RELAY.LOCK'))) {
+      t.skip('宿主文件系统区分大小写,无法构造大小写折叠别名');
+      return;
+    }
+    const { lockPath, replacementBytes, replacement } =
+      await replaceRepoLockForAliasWitness(controlRoot, 'case-variant');
+    const release = await releaseFileLock(controlRoot, '.RELAY/RELAY.LOCK', lock.token);
+    assertRepoLockReplacementPreserved({
+      release,
+      lockPath,
+      replacementBytes,
+      replacement,
+      label: 'case-variant',
+    });
+  } finally {
+    lock?.stopHeartbeat?.();
+    await unlinkPromise(path.join(controlRoot, REPO_LOCK_REL)).catch(() => {});
+    await removeTemporaryRoot(root);
+  }
+});
+
+test('repo_release_file_lock_hardlink_identity_alias_preserves_lock', async (t) => {
+  const root = await initRepository('repo-release-hardlink-alias');
+  const controlRoot = await realpath(root);
+  const lockPath = path.join(controlRoot, REPO_LOCK_REL);
+  const aliasRel = path.join('.relay', 'relay.lock.hardlink');
+  const aliasPath = path.join(controlRoot, aliasRel);
+  let lock = null;
+  try {
+    lock = await acquireRepoLock(controlRoot, 'session-end:model-a');
+    assert.equal(lock.ok, true, lock.warning);
+    const { replacementBytes, replacement } =
+      await replaceRepoLockForAliasWitness(controlRoot, 'hardlink-alias');
+    try {
+      linkSync(lockPath, aliasPath);
+    } catch (error) {
+      if (isAliasUnavailableError(error)) {
+        t.skip(`本机无法创建硬链接物理别名 (${error.code})`);
+        return;
+      }
+      throw error;
+    }
+    const aliasBefore = statSync(aliasPath);
+    assert.equal(
+      `${aliasBefore.dev}:${aliasBefore.ino}`,
+      `${replacement.dev}:${replacement.ino}`,
+    );
+    const release = await releaseFileLock(controlRoot, aliasRel, lock.token);
+    assertRepoLockReplacementPreserved({
+      release,
+      lockPath,
+      replacementBytes,
+      replacement,
+      label: 'hardlink-alias',
+    });
+    assert.equal(existsSync(aliasPath), true, 'hardlink-alias: alias removed');
+    assert.deepEqual(readFileSync(aliasPath), replacementBytes, 'hardlink-alias: alias bytes changed');
+  } finally {
+    lock?.stopHeartbeat?.();
+    await unlinkPromise(aliasPath).catch(() => {});
+    await unlinkPromise(lockPath).catch(() => {});
+    await removeTemporaryRoot(root);
+  }
+});
+
+test('claim_lock_token_only_release_remains_available_beside_repo_lock', async () => {
+  const root = await initRepository('claim-release-beside-repo-lock');
+  const controlRoot = await realpath(root);
+  const repoLockPath = path.join(controlRoot, REPO_LOCK_REL);
+  const claimRel = path.join('.relay', 'claims', 'T088.lock');
+  const claimPath = path.join(controlRoot, claimRel);
+  let repoLock = null;
+  try {
+    repoLock = await acquireRepoLock(controlRoot, 'session-end:model-a');
+    assert.equal(repoLock.ok, true, repoLock.warning);
+    const repoStat = statSync(repoLockPath);
+    const claimLock = await acquireFileLock(controlRoot, claimRel, 'model-a', { heartbeat: false });
+    assert.equal(claimLock.ok, true, claimLock.warning);
+    const claimBytes = readFileSync(claimPath);
+    const claimReplacement = `${claimPath}.replacement`;
+    writeFileSync(claimReplacement, claimBytes, { mode: 0o600 });
+    await unlinkPromise(claimPath);
+    renameSync(claimReplacement, claimPath);
+    const replacedClaim = statSync(claimPath);
+    const release = await releaseFileLock(controlRoot, claimRel, claimLock.token, '任务 T088 认领锁');
+    assert.equal(release.ok, true, JSON.stringify(release));
+    assert.equal(release.released, true, JSON.stringify(release));
+    assert.equal(existsSync(claimPath), false, 'claim lock should be removed by token-only release');
+    const repoPreserved = statSync(repoLockPath);
+    assert.equal(
+      `${repoPreserved.dev}:${repoPreserved.ino}`,
+      `${repoStat.dev}:${repoStat.ino}`,
+      'repo lock inode must remain untouched',
+    );
+    assert.notEqual(
+      `${repoStat.dev}:${repoStat.ino}`,
+      `${replacedClaim.dev}:${replacedClaim.ino}`,
+    );
+  } finally {
+    repoLock?.stopHeartbeat?.();
+    if (repoLock?.ok) await repoLock.release().catch(() => {});
+    await unlinkPromise(claimPath).catch(() => {});
     await removeTemporaryRoot(root);
   }
 });

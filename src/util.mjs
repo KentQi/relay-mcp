@@ -1326,6 +1326,27 @@ const makeLockHandle = async ({
   return handle;
 };
 
+// 仓库锁目标按物理身份判定:realpath 归一化相同,或与 canonical 仓库锁同 dev:ino,
+// 都视为仓库锁(大小写折叠、符号链接根/父目录、junction、8.3 短名、bind 别名)。
+const isRepoLockTarget = async (rootAbs, file, snapshot) => {
+  const canonicalLock = path.resolve(rootAbs, REPO_LOCK_REL);
+  if (file === canonicalLock) return true;
+  const canonicalize = async (target) => {
+    try { return await realpath(target); } catch { return null; }
+  };
+  const [fileReal, canonicalReal] = await Promise.all([
+    canonicalize(file),
+    canonicalize(canonicalLock),
+  ]);
+  if (fileReal && canonicalReal) {
+    if (fileReal === canonicalReal) return true;
+    if (process.platform === 'win32' && fileReal.toLowerCase() === canonicalReal.toLowerCase()) return true;
+  }
+  const canonicalStat = await stat(canonicalLock).catch(() => null);
+  const canonicalIdentity = canonicalStat ? portableFileIdentity(canonicalStat) : null;
+  return !!(snapshot && canonicalIdentity && sameFileIdentity(snapshot, canonicalIdentity));
+};
+
 // 释放:token 不匹配(被接管)/锁文件异常时返回 ok:false + warning;锁不在场视为已释放(ok:true, released:false)。
 export const releaseFileLock = async (
   root,
@@ -1339,13 +1360,13 @@ export const releaseFileLock = async (
   const file = path.isAbsolute(relPath)
     ? path.resolve(relPath)
     : path.resolve(rootAbs, relPath);
-  const isRepoLockTarget = file === path.resolve(rootAbs, REPO_LOCK_REL);
   const snap = await readLockSnapshot(file).catch((e) => ({ error: e }));
   if (snap && snap.error) return { ok: false, released: false, warning: `${label}释放失败:${snap.error?.message || String(snap.error)}` };
   if (!snap) return { ok: true, released: false, warning: '' };
   if (snap.unsafe) return { ok: false, released: false, warning: `${label}路径在读取期间变为${lockUnsafeReason(snap.unsafe)},拒绝释放:${file}` };
+  const repoLockTarget = await isRepoLockTarget(rootAbs, file, snap);
   if (
-    isRepoLockTarget
+    repoLockTarget
     && (
       !frameworkReleaseProofs.has(expected)
       || !expected?.identity
