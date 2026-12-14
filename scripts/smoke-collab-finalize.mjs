@@ -5195,6 +5195,7 @@ const startCapturedIntegration = async (t, tag, integrationFiles, { includeRevie
     state.run.constraints = constraintsFor(participants);
     return { state, events: [{ type: 'fixture_constrain_plan' }] };
   });
+  const planRevision = (await store.recover(runId)).state.run.planRevision;
   const baseSha = git(executionRoot, 'rev-parse', 'HEAD');
   const controlHead = git(controlRoot, 'rev-parse', 'HEAD');
   const coordinator = await startCoordinator({
@@ -5226,7 +5227,7 @@ const startCapturedIntegration = async (t, tag, integrationFiles, { includeRevie
     root: controlRoot,
     action: 'plan',
     runId,
-    expectedPlanRevision: 1,
+    expectedPlanRevision: planRevision,
     participants,
     nodes: participants.map(({ participantId, role, writeScope }) => {
       const nodeId = participantId === 'worker'
@@ -5382,7 +5383,7 @@ test('captured integration requires the exact upstream change before freezing', 
     await t.test(name, async (subtest) => {
       const { state } = await startCapturedIntegration(subtest, name, files);
       assert.equal(state.run.blocked?.code, 'integration_dependency_not_integrated');
-      assert.equal(state.run.currentCandidateId, null);
+      assert.equal(state.run.currentCandidateId ?? null, null);
       assert.deepEqual(state.run.candidates, []);
       assert.equal(state.finalize ?? null, null);
     });

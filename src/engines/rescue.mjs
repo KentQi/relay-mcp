@@ -1083,7 +1083,10 @@ const readStateWithRaw = async (controlRoot, id) => {
 const readState = async (controlRoot, id) => (await readStateWithRaw(controlRoot, id)).state;
 
 const checkRescueCardWriter = (controlRoot, state, operation, taskHint = '') => {
-  const task = String(state.task?.id || state.task || taskHint || '').trim();
+  const cardTask = String(state.task?.id || state.task || '').trim();
+  const task = operation === 'rescue_takeover'
+    ? cardTask
+    : String(cardTask || taskHint || '').trim();
   return checkLegacyWriter({
     controlRoot,
     task,

@@ -1604,6 +1604,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
     && /^sha256:[a-f0-9]{64}$/.test(String(collabFinalize.approvalDigest || ''))
     && /^sha256:[a-f0-9]{64}$/.test(String(collabFinalize.scopeDigest || ''))
     && typeof collabFinalize.verifyAuthorization === 'function'
+    && typeof collabFinalize.withExitLockAdmission === 'function'
     && ['worktree', 'result'].includes(collabFinalize.mode)
   );
   const collabResultOnly = collabFinalizeActive && collabFinalize.mode === 'result';
@@ -3107,28 +3108,30 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
       const resultHead = collabResultOnly
         ? await gitRun(root, 'rev-parse', 'HEAD')
         : null;
-      await collabFinalize.onPublishEvidence({
-        runId: collabFinalize.runId,
-        finalizeId: collabFinalize.finalizeId,
-        candidateId: collabFinalize.candidateId,
-        mode: collabFinalize.mode,
-        task: doneTask || null,
-        marker: collabFinalize.marker,
-        authorizationDigest: collabFinalize.authorizationDigest,
-        approvalDigest: collabFinalize.approvalDigest,
-        scopeDigest: collabFinalize.scopeDigest,
-        claimGeneration: collabFinalize.claimGeneration || null,
-        codeSha,
-        codeBranch: managedCommit?.branch || null,
-        codeTreeSha,
-        controlSha: collabResultOnly
-          ? (commitSha || (resultHead?.ok ? resultHead.stdout.trim() : null))
-          : (controlCommit?.sha || null),
-        controlCommitted: collabResultOnly
-          ? !!(resultHead?.ok && commitSection)
-          : !!controlCommit,
-        registryCompleted: collabResultOnly || !!(doneTask && managedCommit),
-        acceptedAt: nowIso(),
+      await collabFinalize.withExitLockAdmission(exitLock, async () => {
+        await collabFinalize.onPublishEvidence({
+          runId: collabFinalize.runId,
+          finalizeId: collabFinalize.finalizeId,
+          candidateId: collabFinalize.candidateId,
+          mode: collabFinalize.mode,
+          task: doneTask || null,
+          marker: collabFinalize.marker,
+          authorizationDigest: collabFinalize.authorizationDigest,
+          approvalDigest: collabFinalize.approvalDigest,
+          scopeDigest: collabFinalize.scopeDigest,
+          claimGeneration: collabFinalize.claimGeneration || null,
+          codeSha,
+          codeBranch: managedCommit?.branch || null,
+          codeTreeSha,
+          controlSha: collabResultOnly
+            ? (commitSha || (resultHead?.ok ? resultHead.stdout.trim() : null))
+            : (controlCommit?.sha || null),
+          controlCommitted: collabResultOnly
+            ? !!(resultHead?.ok && commitSection)
+            : !!controlCommit,
+          registryCompleted: collabResultOnly || !!(doneTask && managedCommit),
+          acceptedAt: nowIso(),
+        });
       });
     }
     const claimTokens = doneTaskIds.length ? doneTaskIds : [];

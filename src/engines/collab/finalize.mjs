@@ -2521,6 +2521,35 @@ export class CollabFinalizer {
     });
   }
 
+  async #recordCancelSettlementFailure(runId, finalizeId, error) {
+    const at = new Date(this.now()).toISOString();
+    return this.store.transact(runId, {}, (state) => {
+      const failure = {
+        code: 'binding_settlement_failed',
+        message: `root binding settlement failed during finalizer cancellation: ${error?.message || String(error)}`,
+        cause: {
+          code: error?.code || 'binding_settlement_failed',
+          message: error?.message || String(error),
+        },
+        at,
+      };
+      if (finalizeId && state.finalize?.finalizeId === finalizeId) {
+        state.finalize.lastError = clone(failure);
+      } else {
+        state.cancelBindingError = clone(failure);
+      }
+      return {
+        state,
+        events: [{
+          type: 'finalize_cancel_binding_settlement_failed',
+          finalizeId: finalizeId || null,
+          code: failure.cause.code,
+        }],
+        result: failure,
+      };
+    });
+  }
+
   async prepare({
     runId,
     candidateId,
@@ -2875,6 +2904,10 @@ export class CollabFinalizer {
           }),
           preflight,
           precommitCheck: preflight,
+          withExitLockAdmission: (lock, callback) => this.store.withCoordinatorAdmission({
+            controlRoot: this.controlRoot,
+            lock,
+          }, callback),
           onAcceptance: async (acceptance) => {
             await this.#recordAcceptance(runId, finalizeId, acceptance);
             acceptanceReached = true;
@@ -3059,6 +3092,53 @@ export class CollabFinalizer {
           events: [{ type: 'cancel_before_finalize', reason }],
         };
       });
+      let settled = null;
+      if (settleBinding && updated.run.mode === 'worktree') {
+        try {
+          settled = await settleRootBinding({
+            controlRoot: this.controlRoot,
+            runId,
+            task: updated.run.task,
+            reason,
+            allowMissing: true,
+          });
+        } catch (error) {
+          let failure;
+          try {
+            failure = await this.#recordCancelSettlementFailure(runId, null, error);
+          } catch (recordError) {
+            failure = {
+              code: 'binding_settlement_failed',
+              message: `root binding settlement failed during finalizer cancellation: ${error?.message || String(error)}`,
+              cause: {
+                code: error?.code || 'binding_settlement_failed',
+                message: error?.message || String(error),
+              },
+              diagnosticPersistenceError: {
+                code: recordError?.code || 'cancel_settlement_diagnostic_failed',
+                message: recordError?.message || String(recordError),
+              },
+            };
+          }
+          return receipt({
+            status: COLLAB_STATUSES.EFFECT_UNKNOWN,
+            code: failure.code,
+            message: failure.message,
+            requestId,
+            details: {
+              runId,
+              cancelled: true,
+              status: 'cancelled',
+              binding: {
+                code: failure.cause.code,
+                message: failure.cause.message,
+                retryable: true,
+                diagnosticPersistenceError: failure.diagnosticPersistenceError || null,
+              },
+            },
+          });
+        }
+      }
       return receipt({
         status: COLLAB_STATUSES.COMPLETED,
         requestId,
@@ -3066,6 +3146,12 @@ export class CollabFinalizer {
           runId,
           cancelled: true,
           status: updated.run.status,
+          binding: settled
+            ? {
+                status: settled.status,
+                bindingId: settled.bindingId,
+              }
+            : null,
         },
       });
     }
@@ -3138,7 +3224,52 @@ export class CollabFinalizer {
       }
       throw error;
     }
-    if (settleBinding) await this.#settleBinding(runId, operation).catch(() => {});
+    let settled = null;
+    if (settleBinding) {
+      try {
+        settled = await this.#settleBinding(runId, operation);
+      } catch (error) {
+        let failure;
+        try {
+          failure = await this.#recordCancelSettlementFailure(
+            runId,
+            operation.finalizeId,
+            error,
+          );
+        } catch (recordError) {
+          failure = {
+            code: 'binding_settlement_failed',
+            message: `root binding settlement failed during finalizer cancellation: ${error?.message || String(error)}`,
+            cause: {
+              code: error?.code || 'binding_settlement_failed',
+              message: error?.message || String(error),
+            },
+            diagnosticPersistenceError: {
+              code: recordError?.code || 'cancel_settlement_diagnostic_failed',
+              message: recordError?.message || String(recordError),
+            },
+          };
+        }
+        return receipt({
+          status: COLLAB_STATUSES.EFFECT_UNKNOWN,
+          code: failure.code,
+          message: failure.message,
+          requestId,
+          details: {
+            runId,
+            finalizeId: operation.finalizeId,
+            cancelled: true,
+            status: 'cancelled',
+            binding: {
+              code: failure.cause.code,
+              message: failure.cause.message,
+              retryable: true,
+              diagnosticPersistenceError: failure.diagnosticPersistenceError || null,
+            },
+          },
+        });
+      }
+    }
     return receipt({
       status: COLLAB_STATUSES.COMPLETED,
       requestId,
@@ -3147,6 +3278,12 @@ export class CollabFinalizer {
         finalizeId: operation.finalizeId,
         cancelled: true,
         status: 'cancelled',
+        binding: settled
+          ? {
+              status: settled.status,
+              bindingId: settled.bindingId,
+            }
+          : null,
       },
     });
   }
