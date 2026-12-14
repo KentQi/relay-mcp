@@ -1,10 +1,13 @@
 import { ADAPTER_OPERATIONS } from '../contract.mjs';
-import { createCliAdapter, resolveAdapterBinary } from './registry.mjs';
+import {
+  createOfficialKimiCliAdapter,
+  resolveAdapterBinary,
+} from './registry.mjs';
 
 export const KIMI_DEFAULT_BINARY = 'kimi';
 
 export const createKimiAdapter = (options = {}) =>
-  createCliAdapter({
+  createOfficialKimiCliAdapter({
     adapterId: 'kimi-code',
     binary: resolveAdapterBinary({
       binary: options.binary,

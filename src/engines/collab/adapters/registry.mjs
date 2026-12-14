@@ -8,6 +8,10 @@ import {
   collabConstraintsDigest,
   normalizeAdapterCapability,
 } from '../contract.mjs';
+import {
+  adapterOwnOperation,
+  createAdapterCapabilityFacade,
+} from '../adapter-facade.mjs';
 import { validateCollabExecutionFenceHandle } from '../execution-fence.mjs';
 import {
   completeProcessTree,
@@ -36,6 +40,21 @@ const ENV_KEYS = Object.freeze([
   'KIMI_CONFIG_HOME',
   'KIMI_HOME',
 ]);
+const REGISTERED_OFFICIAL_CLI_ADAPTERS = new WeakMap();
+const OFFICIAL_CLI_AUTHORITIES = Object.freeze({
+  codex: Object.freeze({
+    kind: 'codex-cli',
+    adapterId: 'codex',
+  }),
+  claude: Object.freeze({
+    kind: 'claude-cli',
+    adapterId: 'claude-code',
+  }),
+  kimi: Object.freeze({
+    kind: 'kimi-cli',
+    adapterId: 'kimi-code',
+  }),
+});
 
 const safeMessage = (error) => error?.message || String(error);
 
@@ -1324,6 +1343,9 @@ const adapterFailureFromProcess = (adapterId, invocation, response) => {
   if (/429|rate.?limit|quota|token plan exhaustion/i.test(text)) {
     return capabilityFailure(adapterId, 'official provider reported a rate limit or exhausted quota');
   }
+  if (/(?:^|\n)\s*no (?:models?|providers?) configured\s*\.?\s*(?=\n|$)/i.test(text)) {
+    return capabilityFailure(adapterId, 'official provider authentication or model configuration is unavailable');
+  }
   return failure(
     'error',
     'turn_failed',
@@ -1381,7 +1403,7 @@ const commandInputEvidence = (response = {}) => {
   };
 };
 
-export const createCliAdapter = (spec) => {
+const createCliAdapterInternal = (spec, officialAuthority = null) => {
   if (!spec || typeof spec !== 'object') throw new TypeError('adapter spec is required');
   const adapterId = String(spec.adapterId || '');
   if (!adapterId) throw new Error('adapterId is required');
@@ -1965,6 +1987,9 @@ export const createCliAdapter = (spec) => {
           return failure('invalid_request', 'configuration_mismatch', 'cwd does not match the managed session');
         }
       }
+      if (expected.executionFence) {
+        session.executionFence = expected.executionFence;
+      }
       const bindingError = sessionBindingError(session);
       if (bindingError) {
         invalidateOfficialSession(session);
@@ -2517,6 +2542,9 @@ export const createCliAdapter = (spec) => {
     },
 
     async readEvents(turn, cursor = 0, recovery = null) {
+      if (typeof spec.readEvents === 'function') {
+        return spec.readEvents(turn, cursor, recovery);
+      }
       if (!turn || !Array.isArray(turn.events)) {
         return failure('invalid_request', 'invalid_request', 'turn is missing its event log');
       }
@@ -2528,6 +2556,9 @@ export const createCliAdapter = (spec) => {
     },
 
     async respondPermission(request, decision = {}) {
+      if (typeof spec.respondPermission === 'function') {
+        return spec.respondPermission(request, decision);
+      }
       if (!request || request.type !== 'permission_request') {
         return failure('invalid_request', 'invalid_request', 'official permission request is required');
       }
@@ -2751,6 +2782,9 @@ export const createCliAdapter = (spec) => {
     },
 
     async cancelTurn(turn) {
+      if (typeof spec.cancelTurn === 'function') {
+        return spec.cancelTurn(turn);
+      }
       if (!turn || turn.adapterId !== adapterId) {
         return failure('invalid_request', 'invalid_request', 'turn belongs to another adapter');
       }
@@ -2784,6 +2818,9 @@ export const createCliAdapter = (spec) => {
     },
 
     async closeSession(session) {
+      if (typeof spec.closeSession === 'function') {
+        return spec.closeSession(session);
+      }
       if (!session || session.adapterId !== adapterId) {
         return failure('invalid_request', 'invalid_request', 'session belongs to another adapter');
       }
@@ -2818,7 +2855,64 @@ export const createCliAdapter = (spec) => {
     },
   };
 
+  if (officialAuthority) {
+    const authority = Object.freeze({ ...officialAuthority });
+    adapter.createRestrictedFacade = (allowedOperations) => {
+      const facade = createAdapterCapabilityFacade(
+        adapter,
+        capability,
+        allowedOperations,
+      );
+      REGISTERED_OFFICIAL_CLI_ADAPTERS.set(facade, authority);
+      return facade;
+    };
+    const finalAdapter = Object.freeze(adapter);
+    REGISTERED_OFFICIAL_CLI_ADAPTERS.set(finalAdapter, authority);
+    return finalAdapter;
+  }
   return Object.freeze(adapter);
+};
+
+export const createCliAdapter = (spec) =>
+  createCliAdapterInternal(spec, null);
+
+const createOfficialCliAdapter = (definition, spec = {}) =>
+  createCliAdapterInternal({
+    ...spec,
+    adapterId: definition.adapterId,
+  }, {
+    kind: definition.kind,
+    adapterId: definition.adapterId,
+  });
+
+export const createOfficialCodexCliAdapter = (spec = {}) =>
+  createOfficialCliAdapter(OFFICIAL_CLI_AUTHORITIES.codex, spec);
+
+export const createOfficialClaudeCliAdapter = (spec = {}) =>
+  createOfficialCliAdapter(OFFICIAL_CLI_AUTHORITIES.claude, spec);
+
+export const createOfficialKimiCliAdapter = (spec = {}) =>
+  createOfficialCliAdapter(OFFICIAL_CLI_AUTHORITIES.kimi, spec);
+
+export const registeredOfficialCliAdapterAuthority = (adapter) => {
+  if (!adapter || typeof adapter !== 'object') return null;
+  const metadata = REGISTERED_OFFICIAL_CLI_ADAPTERS.get(adapter);
+  const getCapability = adapterOwnOperation(adapter, 'getCapability');
+  if (!metadata || !getCapability) return null;
+  let capability;
+  try {
+    capability = getCapability.call(adapter);
+  } catch {
+    return null;
+  }
+  const operations = Array.isArray(capability?.operations)
+    ? [...new Set(capability.operations)]
+    : [];
+  return Object.freeze({
+    kind: metadata.kind,
+    adapterId: metadata.adapterId,
+    operations: Object.freeze(operations),
+  });
 };
 
 export const createAdapterRegistry = (initialAdapters = []) => {

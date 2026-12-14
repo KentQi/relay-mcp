@@ -9,7 +9,16 @@ import { dispatch } from '../src/contract.mjs';
 import { listUnmergedTaskBranches } from '../src/engines/worktree.mjs';
 import { ensureBindingLedger, publishRootBinding, readClaimGeneration } from '../src/engines/collab/store.mjs';
 import { readGitObjectFormat } from '../src/engines/facts.mjs';
-import { acquireRepoLock, releaseRepoLock, serializeLock, writeProtocolFile, __setLockTimingForTest } from '../src/util.mjs';
+import {
+  acquireFileLock,
+  acquireRepoLock,
+  releaseFileLock,
+  releaseRepoLock,
+  REPO_LOCK_REL,
+  serializeLock,
+  writeProtocolFile,
+  __setLockTimingForTest,
+} from '../src/util.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tmpDirs = [];
@@ -155,11 +164,12 @@ try {
   {
     const root = mkTmp('repo-lock');
     const first = await acquireRepoLock(root, 'model-A', { waitMs: 0 });
-    await releaseRepoLock(root, first.token);
+    await releaseRepoLock(root, first);
     const second = await acquireRepoLock(root, 'model-B', { waitMs: 0 });
-    await releaseRepoLock(root, first.token);
+    const staleRelease = await releaseRepoLock(root, first);
+    ok(!staleRelease.ok, 'L1: 旧锁句柄不能释放新持有者的仓库锁', JSON.stringify(staleRelease));
     ok(existsSync(path.join(root, '.relay', 'relay.lock')), 'L1: 旧锁句柄不能释放新持有者的仓库锁');
-    await releaseRepoLock(root, second.token);
+    await releaseRepoLock(root, second);
   }
 
   console.log('\n== L2: worktree 安全清理矩阵 ==');
@@ -373,7 +383,7 @@ try {
     const tasksPath = path.join(root, 'TASKS.md');
     writeFileSync(tasksPath, readFileSync(tasksPath, 'utf8').replace(/\(model-A, /, '(model-B, '));
     writeFileSync(path.join(root, '.relay', 'claims', 'T003.lock'), `model-B\n${new Date().toISOString()}\nowner-B\n`);
-    await releaseRepoLock(root, waiting.token);
+    await releaseRepoLock(root, waiting);
     const ended = await pending;
     ok(ended.isError && /认领者|持有者/.test(resultText(ended))
       && /\[~\] T003 .+\(model-B, /.test(readFileSync(tasksPath, 'utf8')), 'L4: 等待仓库锁期间发生接管时必须重验完成权限', resultText(ended));
@@ -897,7 +907,10 @@ try {
     mkdirSync(path.join(legacyRoot, '.relay'), { recursive: true });
     const legacyToken = 'legacy-token-abcdef';
     writeFileSync(lockFileOf(legacyRoot), `evil\nmodel\n2026-01-01T00:00:00.000Z\n${legacyToken}\n`);
-    const legacyRel = await releaseRepoLock(legacyRoot, legacyToken);
+    const legacyLock = await acquireFileLock(legacyRoot, REPO_LOCK_REL, 'evil', {
+      sameHolder: (holder) => holder === 'evil',
+    });
+    const legacyRel = await legacyLock.release();
     ok(legacyRel.ok && legacyRel.released && !existsSync(lockFileOf(legacyRoot)),
       'L9-R04: 旧文本锁 token 取最后一行非空行,model 含换行也能正常释放', JSON.stringify(legacyRel));
 
@@ -912,7 +925,7 @@ try {
       let symErr = '';
       try { await acquireRepoLock(symRoot, 'holder-F', { waitMs: 0 }); } catch (e) { symErr = e?.message || String(e); }
       ok(/符号链接/.test(symErr), 'L9-R08: 锁文件是符号链接时拒绝接管(不跟随)', symErr);
-      const symRel = await releaseRepoLock(symRoot, 'outside-token-0001');
+      const symRel = await releaseFileLock(symRoot, REPO_LOCK_REL, 'outside-token-0001');
       ok(!symRel.ok && /符号链接/.test(symRel.warning), 'L9-R08: 符号链接锁拒绝释放', JSON.stringify(symRel));
       ok(existsSync(lockFileOf(symRoot)) && readFileSync(outsideLock, 'utf8').includes('outside'),
         'L9-R08: 符号链接锁未被删除/外部目标文件未被改写');
@@ -922,9 +935,9 @@ try {
 
     const b = await acquireRepoLock(root, 'holder-B');
     const badRel = await releaseRepoLock(root, 'not-the-token');
-    ok(!badRel.ok && /token 不匹配|接管/.test(badRel.warning) && existsSync(lockFileOf(root)),
+    ok(!badRel.ok && /handle|token/.test(badRel.warning) && existsSync(lockFileOf(root)),
       'L9-R04: release 失败返回告警(不再静默 false)', JSON.stringify(badRel));
-    await b.release();
+    await releaseRepoLock(root, b);
 
     // 空/半初始化锁(O_EXCL 后崩溃):宽限期后按内容比对安全接管;刚创建未写完的窗口不被抢占。
     const emptyRoot = mkTmp('lock-empty');
