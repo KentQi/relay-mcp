@@ -1162,14 +1162,150 @@ export const discoverLegacyWriterInventory = async ({
     }
   };
   const inventoriedPids = initialList.pids;
+  const inventoriedPidSet = new Set(inventoriedPids);
+  const currentUid = platform === 'darwin' && typeof process.getuid === 'function'
+    ? process.getuid()
+    : null;
+  const initialOwnerUids = new Map();
+  const foreignOwnerUids = new Map();
+  const isValidOwnerUid = (uid) => (
+    Number.isSafeInteger(uid) && uid >= 0 && uid <= 0xfffffffe
+  );
+  const ownershipMetadata = (identity) => {
+    const ownerUids = identity?.ownerUids;
+    const excludedPids = identity?.excludedPids;
+    if (ownerUids === undefined && excludedPids === undefined) return null;
+    return { ownerUids, excludedPids };
+  };
+  const assertOwnershipMetadataShape = (metadata, stage) => {
+    if (
+      !(metadata.ownerUids instanceof Map)
+      || !(metadata.excludedPids instanceof Set)
+      || !isValidOwnerUid(currentUid)
+    ) {
+      coordinatorFailure(
+        'writer_coverage_unknown',
+        `Darwin process owner identity metadata is malformed at ${stage}`,
+        { retryable: false, stage },
+      );
+    }
+    for (const pid of metadata.ownerUids.keys()) {
+      if (!inventoriedPidSet.has(pid)) {
+        coordinatorFailure(
+          'writer_coverage_unknown',
+          `Darwin process owner identity contains unexpected pid ${pid} at ${stage}`,
+          { retryable: false, stage, pid },
+        );
+      }
+    }
+    for (const pid of metadata.excludedPids) {
+      if (!inventoriedPidSet.has(pid)) {
+        coordinatorFailure(
+          'writer_coverage_unknown',
+          `Darwin excluded process identity contains unexpected pid ${pid} at ${stage}`,
+          { retryable: false, stage, pid },
+        );
+      }
+    }
+  };
+  const initializeOwnerBaseline = (identity) => {
+    if (platform !== 'darwin') return;
+    const metadata = ownershipMetadata(identity);
+    if (!metadata) return;
+    assertOwnershipMetadataShape(metadata, 'initial');
+    for (const pid of inventoriedPids) {
+      const uid = metadata.ownerUids.get(pid);
+      const excluded = metadata.excludedPids.has(pid);
+      if (excluded) {
+        if (!isValidOwnerUid(uid) || uid === currentUid) {
+          coordinatorFailure(
+            'writer_coverage_unknown',
+            `Darwin process ${pid} cannot be excluded without a verified foreign owner uid at initial`,
+            { retryable: false, pid },
+          );
+        }
+        foreignOwnerUids.set(pid, uid);
+        initialOwnerUids.set(pid, uid);
+      } else if (uid !== undefined) {
+        if (!isValidOwnerUid(uid) || uid !== currentUid) {
+          coordinatorFailure(
+            'writer_coverage_unknown',
+            `Darwin process owner uid is inconsistent for pid ${pid} at initial`,
+            { retryable: false, pid },
+          );
+        }
+        initialOwnerUids.set(pid, uid);
+      }
+    }
+  };
+  const assertOwnershipClosed = (identity, stage) => {
+    if (platform !== 'darwin') return;
+    const metadata = ownershipMetadata(identity);
+    if (!metadata) {
+      if (initialOwnerUids.size > 0 || foreignOwnerUids.size > 0) {
+        coordinatorFailure(
+          'writer_coverage_unknown',
+          `Darwin process owner identity metadata is unavailable at ${stage}`,
+          { retryable: false, stage },
+        );
+      }
+      return;
+    }
+    assertOwnershipMetadataShape(metadata, stage);
+    for (const pid of inventoriedPids) {
+      const uid = metadata.ownerUids.get(pid);
+      const excluded = metadata.excludedPids.has(pid);
+      if (uid !== undefined && !isValidOwnerUid(uid)) {
+        coordinatorFailure(
+          'writer_coverage_unknown',
+          `Darwin process owner uid is invalid at ${stage} for pid ${pid}`,
+          { retryable: false, stage, pid },
+        );
+      }
+      if (excluded && (!isValidOwnerUid(uid) || uid === currentUid)) {
+        coordinatorFailure(
+          'writer_coverage_unknown',
+          `Darwin process ${pid} cannot be excluded without a verified foreign owner uid at ${stage}`,
+          { retryable: false, stage, pid },
+        );
+      }
+      if (!excluded && uid !== undefined && uid !== currentUid) {
+        coordinatorFailure(
+          'writer_coverage_unknown',
+          `Darwin process owner uid is inconsistent at ${stage} for pid ${pid}`,
+          { retryable: false, stage, pid },
+        );
+      }
+      if (foreignOwnerUids.has(pid)) {
+        if (!excluded || uid !== foreignOwnerUids.get(pid)) {
+          coordinatorFailure(
+            'writer_coverage_unknown',
+            `Darwin process owner uid changed at ${stage} for pid ${pid}`,
+            { retryable: false, stage, pid },
+          );
+        }
+      } else if (initialOwnerUids.has(pid)) {
+        if (excluded || uid !== initialOwnerUids.get(pid)) {
+          coordinatorFailure(
+            'writer_coverage_unknown',
+            `Darwin process owner uid changed at ${stage} for pid ${pid}`,
+            { retryable: false, stage, pid },
+          );
+        }
+      } else if (excluded) {
+        coordinatorFailure(
+          'writer_coverage_unknown',
+          `Darwin process owner uid changed at ${stage} for pid ${pid}`,
+          { retryable: false, stage, pid },
+        );
+      }
+    }
+  };
   await fireBarrier('after-initial-inventory', {
     pids: inventoriedPids,
   });
   const initialKernelNames = await processKernelNameSnapshot();
   assertKernelNamesClosed(initialKernelNames, 'initial-kernel-identity');
-  const initialNodePids = inventoriedPids.filter((pid) => (
-    isNodeExecutablePath(initialKernelNames.names.get(pid))
-  ));
   const initialIdentity = await strongIdentityInventory(
     inventoriedPids,
     { platform },
@@ -1181,6 +1317,13 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false },
     );
   }
+  initializeOwnerBaseline(initialIdentity);
+  const strongIdentityPids = inventoriedPids.filter(
+    (pid) => !foreignOwnerUids.has(pid),
+  );
+  const initialNodePids = strongIdentityPids.filter((pid) => (
+    isNodeExecutablePath(initialKernelNames.names.get(pid))
+  ));
   const executableInventory = await processExecutableInventory(initialNodePids, {
     executableProbe,
     platform,
@@ -1213,6 +1356,7 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false },
     );
   }
+  assertOwnershipClosed(probedIdentity, 'post-executable-probe');
   const unresolved = [];
   const verifiedExecutables = new Map();
   for (const pid of inventoriedPids) {
@@ -1224,6 +1368,7 @@ export const discoverLegacyWriterInventory = async ({
         { retryable: false, pid },
       );
     }
+    if (foreignOwnerUids.has(pid)) continue;
     const executable = isNodeExecutablePath(kernelName)
       ? executableInventory.executables.get(pid)
       : kernelName;
@@ -1280,7 +1425,7 @@ export const discoverLegacyWriterInventory = async ({
     isNodeExecutablePath(verifiedExecutables.get(pid)?.executable)
   ));
   const finalIdentity = await strongIdentityInventory(
-    verifiedPids,
+    inventoriedPids,
     { platform },
   );
   if (!finalIdentity.trusted) {
@@ -1290,6 +1435,7 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false },
     );
   }
+  assertOwnershipClosed(finalIdentity, 'final');
   for (const pid of verifiedPids) {
     const record = verifiedExecutables.get(pid);
     const token = finalIdentity.tokens.get(pid);
@@ -1421,7 +1567,7 @@ export const discoverLegacyWriterInventory = async ({
   assertCommandFingerprintsClosed(finalCommands, 'before-final-decision-command');
   const decisionPids = [...verifiedExecutables.keys()];
   const decisionIdentity = await strongIdentityInventory(
-    decisionPids,
+    inventoriedPids,
     { platform },
   );
   const decisionExecutables = await processExecutableInventory(verifiedNodePids, {
@@ -1437,6 +1583,7 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false },
     );
   }
+  assertOwnershipClosed(decisionIdentity, 'before-writer-decisions');
   for (const pid of decisionPids) {
     const record = verifiedExecutables.get(pid);
     const token = decisionIdentity.tokens.get(pid);
@@ -1565,7 +1712,7 @@ export const discoverLegacyWriterInventory = async ({
   }
 
   const postDecisionIdentity = await strongIdentityInventory(
-    verifiedPids,
+    inventoriedPids,
     { platform },
   );
   if (!postDecisionIdentity.trusted) {
@@ -1575,6 +1722,7 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false },
     );
   }
+  assertOwnershipClosed(postDecisionIdentity, 'post-decision');
   const postDecisionExecutables = await processExecutableInventory(verifiedNodePids, {
     executableProbe,
     platform,
@@ -1720,7 +1868,10 @@ export const discoverLegacyWriterInventory = async ({
     closingList.processes.map(({ pid, command }) => [pid, command]),
   );
   assertCommandFingerprintsClosed(closingCommands, 'authoritative-closure-command');
-  const closingIdentity = await strongIdentityInventory(decisionPids, { platform });
+  const closingIdentity = await strongIdentityInventory(
+    inventoriedPids,
+    { platform },
+  );
   if (!closingIdentity.trusted) {
     coordinatorFailure(
       'writer_coverage_unknown',
@@ -1728,6 +1879,7 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false },
     );
   }
+  assertOwnershipClosed(closingIdentity, 'authoritative-closure');
   const closingExecutables = await processExecutableInventory(finalNodePids, {
     executableProbe,
     platform,
@@ -1839,7 +1991,10 @@ export const discoverLegacyWriterInventory = async ({
     });
   }
 
-  const terminalIdentity = await strongIdentityInventory(decisionPids, { platform });
+  const terminalIdentity = await strongIdentityInventory(
+    inventoriedPids,
+    { platform },
+  );
   if (!terminalIdentity.trusted) {
     coordinatorFailure(
       'writer_coverage_unknown',
@@ -1847,6 +2002,7 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false },
     );
   }
+  assertOwnershipClosed(terminalIdentity, 'terminal-seal');
   const terminalExecutables = await processExecutableInventory(finalNodePids, {
     executableProbe,
     platform,
@@ -1886,9 +2042,24 @@ export const discoverLegacyWriterInventory = async ({
     terminalList.processes.map(({ pid, command }) => [pid, command]),
   );
   assertCommandFingerprintsClosed(terminalCommands, 'terminal-seal-command');
+  let terminalSealIdentity = null;
+  if (platform === 'darwin') {
+    terminalSealIdentity = await strongIdentityInventory(
+      inventoriedPids,
+      { platform },
+    );
+    if (!terminalSealIdentity.trusted) {
+      coordinatorFailure(
+        'writer_coverage_unknown',
+        'terminal seal strong process identities are unavailable',
+        { retryable: false },
+      );
+    }
+    assertOwnershipClosed(terminalSealIdentity, 'terminal-seal-final');
+  }
   for (const pid of decisionPids) {
     const record = verifiedExecutables.get(pid);
-    const token = terminalIdentity.tokens.get(pid);
+    const token = (terminalSealIdentity || terminalIdentity).tokens.get(pid);
     if (
       !isStrongProcessStartToken(token, { platform })
       || token !== record.startToken

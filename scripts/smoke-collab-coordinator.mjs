@@ -228,13 +228,16 @@ const installStableProcessInventory = async (root, entries) => {
   process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
   process.env.RELAY_PROCESS_FIXTURE_LIST = listPath;
   process.env.RELAY_PROCESS_FIXTURE_NAMES = namesPath;
-  return () => {
+  const restore = () => {
     process.env.PATH = previousPath;
     if (previousList === undefined) delete process.env.RELAY_PROCESS_FIXTURE_LIST;
     else process.env.RELAY_PROCESS_FIXTURE_LIST = previousList;
     if (previousNames === undefined) delete process.env.RELAY_PROCESS_FIXTURE_NAMES;
     else process.env.RELAY_PROCESS_FIXTURE_NAMES = previousNames;
   };
+  restore.listPath = listPath;
+  restore.namesPath = namesPath;
+  return restore;
 };
 
 const installLiveProcessInventory = async (root, pids) => {
@@ -261,6 +264,40 @@ const installLiveProcessInventory = async (root, pids) => {
   process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
   return () => {
     process.env.PATH = previousPath;
+  };
+};
+
+const installDarwinProcessIdentityFixture = ({
+  foreignPid,
+  foreignUid,
+  currentUid,
+}) => {
+  const strongToken = 'relay-process-start-v1:darwin:1700000000:123456';
+  let activeForeignUid = foreignUid;
+  const calls = [];
+  return {
+    calls,
+    setForeignUid(uid) {
+      activeForeignUid = uid;
+    },
+    strongIdentityInventory: async (pids) => {
+      calls.push([...pids]);
+      return {
+        trusted: true,
+        tokens: new Map(
+          pids
+            .filter((pid) => pid !== foreignPid)
+            .map((pid) => [pid, strongToken]),
+        ),
+        ownerUids: new Map(pids.map((pid) => [
+          pid,
+          pid === foreignPid ? activeForeignUid : currentUid,
+        ])),
+        excludedPids: new Set(
+          pids.filter((pid) => pid === foreignPid),
+        ),
+      };
+    },
   };
 };
 
@@ -10352,6 +10389,123 @@ test('darwin_process_identity_rejects_malformed_or_out_of_range_native_results',
   );
 });
 
+test('darwin_process_identity_excludes_verified_foreign_eperm_processes', {
+  skip: typeof process.getuid !== 'function'
+    ? 'POSIX owner uid fixture'
+    : false,
+}, async () => {
+  const currentUid = process.getuid();
+  const foreignUid = currentUid === 0 ? 501 : 0;
+  const captureCalls = [];
+  const inventory = await readDarwinProcessStartTokens([42, 43], {
+    capture: async (command, args) => {
+      captureCalls.push({ command, args });
+      if (command === '/usr/bin/python3') {
+        return {
+          state: 'ok',
+          output: JSON.stringify({
+            42: 'unknown:1',
+            43: 'ok:1700000000:123456',
+          }),
+        };
+      }
+      if (command === 'ps') {
+        return { state: 'ok', output: `42 ${foreignUid}\n` };
+      }
+      return { state: 'unknown', output: '' };
+    },
+  });
+  assert.equal(inventory.trusted, true);
+  assert.equal(inventory.excludedPids?.has(42), true);
+  assert.equal(inventory.ownerUids?.get(42), foreignUid);
+  assert.equal(inventory.tokens.has(42), false);
+  assert.equal(
+    inventory.tokens.get(43),
+    'relay-process-start-v1:darwin:1700000000:123456',
+  );
+  assert.equal(
+    captureCalls.some(({ command }) => command === 'ps'),
+    true,
+    'foreign EPERM exclusion must verify owner uid through ps',
+  );
+});
+
+test('darwin_process_identity_excludes_readable_foreign_owner_without_strong_token', {
+  skip: typeof process.getuid !== 'function'
+    ? 'POSIX owner uid fixture'
+    : false,
+}, async () => {
+  const currentUid = process.getuid();
+  const foreignUid = currentUid === 0 ? 501 : 0;
+  const inventory = await readDarwinProcessStartTokens([42], {
+    capture: async (command) => {
+      if (command === '/usr/bin/python3') {
+        return {
+          state: 'ok',
+          output: JSON.stringify({
+            42: `ok:1700000000:123456:${foreignUid}`,
+          }),
+        };
+      }
+      throw new Error(`unexpected capture for ${command}`);
+    },
+  });
+  assert.equal(inventory.trusted, true);
+  assert.equal(inventory.excludedPids?.has(42), true);
+  assert.equal(inventory.ownerUids?.get(42), foreignUid);
+  assert.equal(inventory.tokens.has(42), false);
+});
+
+test('darwin_process_identity_fails_closed_for_unverified_or_same_user_unavailability', {
+  skip: typeof process.getuid !== 'function'
+    ? 'POSIX owner uid fixture'
+    : false,
+}, async () => {
+  const currentUid = process.getuid();
+  const foreignUid = currentUid === 0 ? 501 : 0;
+  const run = async (observation, psResult) => {
+    let psCalls = 0;
+    const result = await readDarwinProcessStartTokens([42], {
+      capture: async (command) => {
+        if (command === '/usr/bin/python3') {
+          return { state: 'ok', output: JSON.stringify({ 42: observation }) };
+        }
+        if (command === 'ps') {
+          psCalls += 1;
+          return psResult;
+        }
+        return { state: 'unknown', output: '' };
+      },
+    });
+    return { result, psCalls };
+  };
+  for (const [name, observation, psResult] of [
+    ['same-user EPERM', 'unknown:1', { state: 'ok', output: `42 ${currentUid}\n` }],
+    ['EPERM owner lookup failure', 'unknown:1', { state: 'missing', output: '' }],
+    ['EPERM missing owner row', 'unknown:1', { state: 'ok', output: '' }],
+    ['EPERM malformed owner row', 'unknown:1', { state: 'ok', output: '42 nope\n' }],
+    ['EPERM unexpected owner row', 'unknown:1', { state: 'ok', output: `43 ${foreignUid}\n` }],
+  ]) {
+    const { result } = await run(observation, psResult);
+    assert.equal(result.trusted, false, name);
+    assert.equal(result.tokens.size, 0, name);
+  }
+  for (const [name, observation] of [
+    ['EACCES', 'unknown:13'],
+    ['zero errno', 'unknown:0'],
+    ['negative errno', 'unknown:-1'],
+    ['malformed unknown', 'unknown:'],
+  ]) {
+    const { result, psCalls } = await run(observation, {
+      state: 'ok',
+      output: `42 ${foreignUid}\n`,
+    });
+    assert.equal(result.trusted, false, name);
+    assert.equal(result.tokens.size, 0, name);
+    assert.equal(psCalls, 0, `${name} must not fall back to owner uid lookup`);
+  }
+});
+
 test('darwin_process_identity_uses_libproc_subsecond_start_time', {
   skip: process.platform !== 'darwin'
     ? 'Darwin libproc identity fixture'
@@ -10604,6 +10758,156 @@ test('writer_inventory_fails_closed_without_a_strong_non_node_identity', {
       await new Promise((resolve) => sentinel.once('exit', resolve));
     }
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_excludes_verified_foreign_owner_pid_without_strong_token', {
+  skip: process.platform === 'win32' || typeof process.getuid !== 'function'
+    ? 'POSIX owner uid fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer foreign owner ');
+  const foreignPid = 424242;
+  const sameUserPid = 424243;
+  const currentUid = process.getuid();
+  const foreignUid = currentUid === 0 ? 501 : 0;
+  let restoreProcessInventory = null;
+  try {
+    restoreProcessInventory = await installStableProcessInventory(root, [
+      { pid: foreignPid, name: 'sleep', command: '/bin/sleep 30' },
+      { pid: sameUserPid, name: 'sleep', command: '/bin/sleep 30' },
+    ]);
+    const identity = installDarwinProcessIdentityFixture({
+      foreignPid,
+      foreignUid,
+      currentUid,
+    });
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const writers = await discoverLegacyWriterInventory({
+      controlRoot: root,
+      platform: 'darwin',
+      strongIdentityInventory: identity.strongIdentityInventory,
+    });
+    assert.deepEqual(writers, []);
+    assert.ok(
+      identity.calls.length >= 8,
+      `expected inventory and final ownership closures, saw ${identity.calls.length} calls`,
+    );
+    assert.equal(
+      identity.calls.every((pids) => pids.includes(foreignPid)),
+      true,
+      'ownership closure must keep probing the excluded foreign pid',
+    );
+  } finally {
+    restoreProcessInventory?.();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_fails_closed_when_excluded_foreign_owner_uid_changes', {
+  skip: process.platform === 'win32' || typeof process.getuid !== 'function'
+    ? 'POSIX owner uid fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer foreign uid change ');
+  const foreignPid = 424242;
+  const sameUserPid = 424243;
+  const currentUid = process.getuid();
+  const foreignUid = currentUid === 0 ? 501 : 0;
+  const changedForeignUid = [0, 1, 501, 1000].find(
+    (uid) => uid !== currentUid && uid !== foreignUid,
+  );
+  assert.notEqual(changedForeignUid, undefined);
+  let restoreProcessInventory = null;
+  try {
+    restoreProcessInventory = await installStableProcessInventory(root, [
+      { pid: foreignPid, name: 'sleep', command: '/bin/sleep 30' },
+      { pid: sameUserPid, name: 'sleep', command: '/bin/sleep 30' },
+    ]);
+    const identity = installDarwinProcessIdentityFixture({
+      foreignPid,
+      foreignUid,
+      currentUid,
+    });
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const failure = await discoverLegacyWriterInventory({
+      controlRoot: root,
+      platform: 'darwin',
+      strongIdentityInventory: identity.strongIdentityInventory,
+      onInventoryBarrier: async (stage) => {
+        if (stage === 'before-final-closure') {
+          identity.setForeignUid(changedForeignUid);
+        }
+      },
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.match(failure?.message || '', /owner uid/i);
+  } finally {
+    restoreProcessInventory?.();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_preserves_pid_and_kernel_closure_for_excluded_foreign_pids', {
+  skip: process.platform === 'win32' || typeof process.getuid !== 'function'
+    ? 'POSIX owner uid fixture'
+    : false,
+  timeout: 30_000,
+}, async (t) => {
+  for (const scenario of ['pid-removed', 'kernel-name-changed']) {
+    await t.test(scenario, async () => {
+      const root = await makeRoot(`relay writer foreign closure ${scenario} `);
+      const foreignPid = 424242;
+      const sameUserPid = 424243;
+      const currentUid = process.getuid();
+      const foreignUid = currentUid === 0 ? 501 : 0;
+      let restoreProcessInventory = null;
+      try {
+        restoreProcessInventory = await installStableProcessInventory(root, [
+          { pid: foreignPid, name: 'sleep', command: '/bin/sleep 30' },
+          { pid: sameUserPid, name: 'sleep', command: '/bin/sleep 30' },
+        ]);
+        const identity = installDarwinProcessIdentityFixture({
+          foreignPid,
+          foreignUid,
+          currentUid,
+        });
+        const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+        const failure = await discoverLegacyWriterInventory({
+          controlRoot: root,
+          platform: 'darwin',
+          strongIdentityInventory: identity.strongIdentityInventory,
+          onInventoryBarrier: async (stage) => {
+            if (stage !== 'before-final-closure') return;
+            if (scenario === 'pid-removed') {
+              await writeFile(
+                restoreProcessInventory.listPath,
+                `${sameUserPid} /bin/sleep 30\n`,
+                'utf8',
+              );
+            } else {
+              await writeFile(
+                restoreProcessInventory.namesPath,
+                `${foreignPid} node\n${sameUserPid} sleep\n`,
+                'utf8',
+              );
+            }
+          },
+        }).catch((error) => error);
+        assert.equal(failure?.code, 'writer_coverage_unknown');
+        assert.match(
+          failure?.message || '',
+          scenario === 'pid-removed'
+            ? /PID set is not safely closed/i
+            : /executable fingerprint changed/i,
+        );
+      } finally {
+        restoreProcessInventory?.();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
   }
 });
 
