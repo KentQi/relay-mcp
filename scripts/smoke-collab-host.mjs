@@ -24,7 +24,11 @@ import { fixtureHostOptions } from './fixtures/collab/official-host-process.mjs'
 import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
-import { deferred } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
+import {
+  createSyntheticAdapter as createSchedulerSyntheticAdapter,
+  deferred,
+} from './fixtures/collab/synthetic-scheduler-adapter.mjs';
+import { FixtureSchedulerRuntime } from './fixtures/collab/fixture-scheduler-runtime.mjs';
 import {
   createClaudeAdapter,
 } from '../src/engines/collab/adapters/claude.mjs';
@@ -1331,7 +1335,7 @@ test('hosted CLI and MCP release broker connections after preflight and invoke',
     participantAdapterId: 'synthetic',
     participantAdapter: null,
   });
-  const adapter = createSyntheticAdapter({ adapterId: 'synthetic' });
+  const adapter = createSchedulerSyntheticAdapter({ adapterId: 'synthetic' });
   let handle = null;
   try {
     const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
@@ -1340,6 +1344,7 @@ test('hosted CLI and MCP release broker connections after preflight and invoke',
       configPath: fixture.configPath,
       controlRoot: root,
       adapters: { 'worker-a': adapter },
+      runtimeFactory: (runtimeOptions) => new FixtureSchedulerRuntime(runtimeOptions),
     });
     handle = await startCoordinator({
       ...options,

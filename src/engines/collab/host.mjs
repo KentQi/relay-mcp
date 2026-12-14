@@ -930,6 +930,7 @@ export const loadConfiguredCoordinatorOptions = async ({
   adapters = {},
   transports = new Map(),
   schedulerLimits = {},
+  runtimeFactory = null,
 } = {}) => {
   const state = await loadInstalledHostState({ configPath, controlRoot });
   if (adapters instanceof Map) adapters = Object.fromEntries(adapters);
@@ -1141,6 +1142,7 @@ export const loadConfiguredCoordinatorOptions = async ({
     brokers,
     adapters: installedAdapters,
     schedulerLimits,
+    ...(typeof runtimeFactory === 'function' ? { runtimeFactory } : {}),
   };
 };
 
@@ -1151,12 +1153,14 @@ export const startConfiguredCoordinator = async ({
   schedulerLimits = {},
   runtimeBaseDir = null,
   worktreeManager = null,
+  runtimeFactory = null,
 } = {}) => {
   const options = await loadConfiguredCoordinatorOptions({
     configPath,
     controlRoot,
     adapters,
     schedulerLimits,
+    runtimeFactory,
   });
   const { startCoordinator } = await import('./coordinator.mjs');
   return startCoordinator({
