@@ -13,6 +13,7 @@ import {
   createSyntheticAdapter,
   deferred,
 } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
+import { FixtureSchedulerRuntime } from './fixtures/collab/fixture-scheduler-runtime.mjs';
 
 const worker = {
   participantId: 'reviewer',
@@ -92,6 +93,11 @@ const setup = async (t, script, options = {}) => {
   });
   const scheduler = new CollabScheduler({
     store,
+    runtime: new FixtureSchedulerRuntime({
+      controlRoot: root,
+      store,
+      worktreeManager: options.worktreeManager,
+    }),
     adapters: {
       'control-run-managed': initiator,
       reviewer: createSyntheticAdapter({
@@ -102,7 +108,7 @@ const setup = async (t, script, options = {}) => {
     },
     worktreeManager: options.worktreeManager,
   });
-  return { store, runId, scheduler, initiator };
+  return { root, store, runId, scheduler, initiator };
 };
 
 test('managed_initiator_result_workspace_uses_its_trusted_control_node', async (t) => {
@@ -434,6 +440,10 @@ test('a recovered integration result is frozen and confirmed by the managed init
   let integrations = 0;
   const recoveredScheduler = new CollabScheduler({
     store: fixture.store,
+    runtime: new FixtureSchedulerRuntime({
+      controlRoot: fixture.root,
+      store: fixture.store,
+    }),
     adapters: fixture.scheduler.adapters,
     onResultAccepted: async ({ runId, resultId }) => {
       assert.equal(resultId, before.results[0].resultId);
@@ -621,6 +631,10 @@ const setupGatedReview = async (t, { decision, offered, auditGate }) => {
   });
   const scheduler = new CollabScheduler({
     store: fixture.store,
+    runtime: new FixtureSchedulerRuntime({
+      controlRoot: fixture.root,
+      store: fixture.store,
+    }),
     adapters: fixture.scheduler.adapters,
     // Initiator actions apply between dispatch batches, so one slot makes the
     // confirm land before the review node is dispatched.
