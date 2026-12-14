@@ -7352,6 +7352,97 @@ test('repository_identity_comparison_is_version_specific', async () => {
   ), false);
 });
 
+test('repository_identity_bootstrap_is_read_only_without_admission_under_foreign_lock', async () => {
+  const root = await makeRoot('relay repository identity admission ');
+  let foreignLock = null;
+  try {
+    await execFile('git', ['init', '-q', root]);
+    await execFile('git', ['-C', root, 'config', 'user.name', 'Relay Fixture']);
+    await execFile('git', ['-C', root, 'config', 'user.email', 'relay@example.invalid']);
+    await execFile('git', ['-C', root, 'add', '.']);
+    await execFile('git', ['-C', root, 'commit', '-qm', 'repository identity admission baseline']);
+
+    const controlRoot = await realpath(root);
+    const {
+      CollabStore,
+      readRepositoryBindingEvidence,
+    } = await load(STORE_MODULE);
+    const commonDir = (await execFile('git', [
+      '-C',
+      controlRoot,
+      'rev-parse',
+      '--git-common-dir',
+    ])).stdout.trim();
+    const commonDirReal = await realpath(path.resolve(controlRoot, commonDir));
+    const identityPath = path.join(commonDirReal, 'relay-mcp-repository-identity.json');
+    const lockPath = path.join(controlRoot, '.relay', 'relay.lock');
+    const exists = (target) => lstat(target).then(
+      () => true,
+      (error) => {
+        if (error?.code === 'ENOENT') return false;
+        throw error;
+      },
+    );
+
+    assert.equal(await exists(identityPath), false);
+    foreignLock = await acquireRepoLock(controlRoot, 'foreign-repository-identity-writer');
+    assert.equal(foreignLock.ok, true, foreignLock.warning);
+    const foreignBytes = await readFile(lockPath);
+    const foreignInfo = await lstat(lockPath, { bigint: true });
+
+    const readOutcome = await readRepositoryBindingEvidence(controlRoot).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    const createdByRead = await exists(identityPath);
+    if (createdByRead) await rm(identityPath, { force: true });
+
+    const runId = 'run-repository-identity-foreign-lock';
+    const initializeOutcome = await new CollabStore({ controlRoot }).initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot,
+        mode: 'result',
+        task: null,
+        status: 'active',
+      },
+      acceptedCommands: {},
+      cancelled: false,
+    }).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    const createdByInitialize = await exists(identityPath);
+    const foreignAfter = await lstat(lockPath, { bigint: true });
+    const evidence = {
+      readCode: readOutcome.ok ? null : readOutcome.error?.code || null,
+      readSucceeded: readOutcome.ok,
+      createdByRead,
+      initializeCode: initializeOutcome.ok
+        ? null
+        : initializeOutcome.error?.code || null,
+      createdByInitialize,
+      foreignHeld: (await foreignLock.check()).held,
+      foreignBytesUnchanged: (await readFile(lockPath)).equals(foreignBytes),
+      foreignIdentityUnchanged: `${foreignAfter.dev}:${foreignAfter.ino}`
+        === `${foreignInfo.dev}:${foreignInfo.ino}`,
+    };
+    assert.deepEqual(evidence, {
+      readCode: 'repository_identity_unavailable',
+      readSucceeded: false,
+      createdByRead: false,
+      initializeCode: 'collab_admission_busy',
+      createdByInitialize: false,
+      foreignHeld: true,
+      foreignBytesUnchanged: true,
+      foreignIdentityUnchanged: true,
+    });
+  } finally {
+    if (foreignLock?.ok) await foreignLock.release().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('binding_settlement_rejects_terminal_intent_and_history_chain_corruption', async () => {
   const root = await makeRoot();
   const managed = await makeManagedWorktreeFixture(root, { task: 'T992' });
@@ -12797,6 +12888,177 @@ test('boundary_cleanup_quarantines_a_replacement_after_identity_verification', a
   }
 });
 
+test('owned_temp_cleanup_defers_quarantine_when_repository_lock_is_replaced', async (t) => {
+  const replaceLockWithForeign = async (controlRoot, holder) => {
+    const lockPath = path.join(controlRoot, '.relay', 'relay.lock');
+    await rm(lockPath, { force: true });
+    const foreign = await acquireRepoLock(controlRoot, holder);
+    assert.equal(foreign.ok, true, foreign.warning);
+    return {
+      foreign,
+      lockPath,
+      bytes: await readFile(lockPath),
+      info: await lstat(lockPath, { bigint: true }),
+    };
+  };
+  const foreignLockEvidence = async (replacement) => {
+    assert.ok(replacement, 'fault must install a foreign repository lock');
+    const after = await lstat(replacement.lockPath, { bigint: true });
+    return {
+      held: (await replacement.foreign.check()).held,
+      bytesUnchanged: (await readFile(replacement.lockPath)).equals(replacement.bytes),
+      identityUnchanged: `${after.dev}:${after.ino}`
+        === `${replacement.info.dev}:${replacement.info.ino}`,
+    };
+  };
+  const pathExists = (target) => lstat(target).then(
+    () => true,
+    (error) => {
+      if (error?.code === 'ENOENT') return false;
+      throw error;
+    },
+  );
+  const tempPreserved = (target, expectedBytes) => readFile(target).then(
+    (bytes) => bytes.equals(expectedBytes),
+    (error) => {
+      if (error?.code === 'ENOENT') return false;
+      throw error;
+    },
+  );
+  const expectedEvidence = {
+    tempRemovalHookCalls: 0,
+    tempPreserved: true,
+    quarantineExists: false,
+    foreignHeld: true,
+    foreignBytesUnchanged: true,
+    foreignIdentityUnchanged: true,
+  };
+
+  await t.test('boundary_temp_sync_replacement', async () => {
+    const root = await makeRoot('relay boundary temp foreign lock ');
+    let replacement = null;
+    try {
+      const { CollabStore } = await load(STORE_MODULE);
+      const controlRoot = await realpath(root);
+      const runId = 'run-boundary-temp-foreign-lock';
+      const initialStore = new CollabStore({ controlRoot });
+      await initialStore.initializeRun(runId, {
+        run: { runId, controlRoot, planRevision: 0 },
+        value: 0,
+      });
+      const runDir = await initialStore.runDir(runId);
+      const quarantineDir = path.join(runDir, '.quarantine');
+      let tempPath = null;
+      let tempBytes = null;
+      let tempRemovalHookCalls = 0;
+      const store = new CollabStore({
+        controlRoot,
+        faults: {
+          async afterBoundaryTempSync({ temp }) {
+            tempPath = temp;
+            tempBytes = await readFile(temp);
+            replacement = await replaceLockWithForeign(
+              controlRoot,
+              'foreign-boundary-temp-cleanup-writer',
+            );
+          },
+          async beforeOwnedPathRemoval({ path: target, label }) {
+            if (target === tempPath && label === 'committed boundary temporary file') {
+              tempRemovalHookCalls += 1;
+            }
+          },
+        },
+      });
+      const outcome = await store.transact(runId, {}, (state) => {
+        state.value = 1;
+        return { state };
+      }).then(() => null, (error) => error);
+      assert.ok(tempPath, 'boundary temp sync fault must run');
+      const foreign = await foreignLockEvidence(replacement);
+      assert.deepEqual({
+        outcomeCode: outcome?.code || null,
+        cleanupCode: store.halted.get(runId)?.cleanupFailures?.[0]?.code || null,
+        tempRemovalHookCalls,
+        tempPreserved: await tempPreserved(tempPath, tempBytes),
+        quarantineExists: await pathExists(quarantineDir),
+        foreignHeld: foreign.held,
+        foreignBytesUnchanged: foreign.bytesUnchanged,
+        foreignIdentityUnchanged: foreign.identityUnchanged,
+      }, {
+        outcomeCode: 'run_lock_release_diagnostic_failed',
+        cleanupCode: 'publication_cleanup_deferred',
+        ...expectedEvidence,
+      });
+    } finally {
+      if (replacement?.foreign.ok) await replacement.foreign.release().catch(() => {});
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('artifact_temp_sync_replacement', async () => {
+    const root = await makeRoot('relay artifact temp foreign lock ');
+    let replacement = null;
+    try {
+      const { CollabStore } = await load(STORE_MODULE);
+      const controlRoot = await realpath(root);
+      const runId = 'run-artifact-temp-foreign-lock';
+      const initialStore = new CollabStore({ controlRoot });
+      await initialStore.initializeRun(runId, {
+        run: { runId, controlRoot, planRevision: 0 },
+        value: 0,
+      });
+      const artifactDir = path.join(await initialStore.runDir(runId), 'artifacts');
+      const quarantineDir = path.join(artifactDir, '.quarantine');
+      let tempPath = null;
+      let tempBytes = null;
+      let tempRemovalHookCalls = 0;
+      const store = new CollabStore({
+        controlRoot,
+        faults: {
+          async afterArtifactTempSync({ temp }) {
+            tempPath = temp;
+            tempBytes = await readFile(temp);
+            replacement = await replaceLockWithForeign(
+              controlRoot,
+              'foreign-artifact-temp-cleanup-writer',
+            );
+          },
+          async beforeOwnedPathRemoval({ path: target, label }) {
+            if (target === tempPath && label === 'collaboration artifact temporary file') {
+              tempRemovalHookCalls += 1;
+            }
+          },
+        },
+      });
+      const outcome = await store.persistArtifact(runId, {
+        artifactRef: 'foreign-lock-artifact',
+        data: 'artifact bytes held for deferred cleanup\n',
+      }).then(() => null, (error) => error);
+      assert.ok(tempPath, 'artifact temp sync fault must run');
+      const foreign = await foreignLockEvidence(replacement);
+      assert.deepEqual({
+        outcomeCode: outcome?.code || null,
+        releaseErrorCode: outcome?.admissionReleaseError?.code || null,
+        cleanupCode: outcome?.cleanupFailures?.[0]?.code || null,
+        tempRemovalHookCalls,
+        tempPreserved: await tempPreserved(tempPath, tempBytes),
+        quarantineExists: await pathExists(quarantineDir),
+        foreignHeld: foreign.held,
+        foreignBytesUnchanged: foreign.bytesUnchanged,
+        foreignIdentityUnchanged: foreign.identityUnchanged,
+      }, {
+        outcomeCode: 'collab_admission_busy',
+        releaseErrorCode: 'collab_admission_busy',
+        cleanupCode: 'publication_cleanup_deferred',
+        ...expectedEvidence,
+      });
+    } finally {
+      if (replacement?.foreign.ok) await replacement.foreign.release().catch(() => {});
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 test('reclaimer_release_quarantines_a_replacement_after_identity_verification', async () => {
   const root = await makeRoot();
   try {
@@ -13084,6 +13346,15 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
       recursive: true,
       force: true,
     });
+    const unrelatedRead = await readRepositoryBindingEvidence(unrelatedRoot).then(
+      () => null,
+      (error) => error,
+    );
+    assert.equal(
+      unrelatedRead?.code,
+      'repository_identity_unavailable',
+      String(unrelatedRead?.stack || ''),
+    );
     const unrelated = await rebindRunRoot({
       controlRoot: unrelatedRoot,
       runId,
@@ -13091,7 +13362,8 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
       expectedRepositoryDigest: collabStoreInternals.digestOf(
         original.state.run.repositoryIdentity,
       ),
-      expectedRepositoryHeadDigest: (await readRepositoryBindingEvidence(unrelatedRoot)).headDigest,
+      // Repository identity mismatch is evaluated before repository head evidence.
+      expectedRepositoryHeadDigest: `sha256:${'0'.repeat(64)}`,
       confirm: true,
     }).then(() => null, (error) => error);
     assert.equal(unrelated?.code, 'root_rebind_repository_mismatch', unrelated?.stack);
@@ -13504,7 +13776,15 @@ test('root_rebind_rejects_a_clone_with_the_same_root_commits', async () => {
       force: true,
     });
     await rm(root, { recursive: true, force: true });
-    const cloneEvidence = await readRepositoryBindingEvidence(cloneRoot);
+    const cloneRead = await readRepositoryBindingEvidence(cloneRoot).then(
+      () => null,
+      (error) => error,
+    );
+    assert.equal(
+      cloneRead?.code,
+      'repository_identity_unavailable',
+      String(cloneRead?.stack || ''),
+    );
 
     const clone = await rebindRunRoot({
       controlRoot: cloneRoot,
@@ -13513,7 +13793,8 @@ test('root_rebind_rejects_a_clone_with_the_same_root_commits', async () => {
       expectedRepositoryDigest: collabStoreInternals.digestOf(
         original.state.run.repositoryIdentity,
       ),
-      expectedRepositoryHeadDigest: cloneEvidence.headDigest,
+      // Repository identity mismatch is evaluated before repository head evidence.
+      expectedRepositoryHeadDigest: `sha256:${'0'.repeat(64)}`,
       confirm: true,
     }).then(() => null, (error) => error);
     assert.equal(

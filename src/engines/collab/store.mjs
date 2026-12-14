@@ -476,7 +476,7 @@ const withAdoptedRepoAdmission = async (root, lock, callback) => {
     label: 'repository',
   });
   await verify();
-  return collabAdmissionContext.run({ root, lock, verify }, callback);
+  return collabAdmissionContext.run({ root, lock, verify }, () => callback(verify));
 };
 
 const withRepositoryAdmission = async (
@@ -680,6 +680,7 @@ const cleanupOwnedTemp = async ({
   identity,
   label = 'temporary file',
   faults = null,
+  assertAdmission = null,
 }) => {
   const current = await readPathFileIdentity(temp, { allowMultilink: true }).catch((error) => ({
     error: {
@@ -688,13 +689,44 @@ const cleanupOwnedTemp = async ({
     },
   }));
   if (!current) return null;
-  if (current.error || current.invalid || !sameFileIdentity(current, identity)) {
-    const quarantined = await quarantineOwnedPath({
-      target: temp,
-      identity,
-      label,
-      faults,
-    });
+  try {
+    if (typeof assertAdmission !== 'function') {
+      fail(
+        'collab_admission_busy',
+        `${label} cleanup requires verified repository admission`,
+      );
+    }
+    await assertAdmission();
+  } catch (error) {
+    return {
+      code: 'publication_cleanup_deferred',
+      path: temp,
+      reason: error?.message || String(error) || 'collaboration write admission is unavailable',
+      syscallCode: error?.code || 'collab_admission_busy',
+    };
+  }
+  const identityChanged = Boolean(
+    current.error
+    || current.invalid
+    || !sameFileIdentity(current, identity),
+  );
+  const quarantined = await quarantineOwnedPath({
+    target: temp,
+    identity,
+    label,
+    faults,
+    assertAdmission,
+  });
+  if (quarantined?.syscallCode === 'collab_admission_busy') {
+    return {
+      code: 'publication_cleanup_deferred',
+      path: temp,
+      quarantinedPath: quarantined.quarantinedPath || null,
+      reason: quarantined.reason || 'repository admission was lost during cleanup',
+      syscallCode: quarantined.syscallCode,
+    };
+  }
+  if (identityChanged) {
     return {
       code: 'publication_cleanup_preserved_foreign_file',
       path: temp,
@@ -702,12 +734,6 @@ const cleanupOwnedTemp = async ({
       reason: current.error || current.invalid || 'device/inode identity changed',
     };
   }
-  const quarantined = await quarantineOwnedPath({
-    target: temp,
-    identity,
-    label,
-    faults,
-  });
   if (quarantined && quarantined.code !== 'owned_path_quarantined') {
     return {
       code: quarantined.code,
@@ -796,7 +822,12 @@ const writePrivateFileAtomic = async (
       });
     }
     if (identity) {
-      const cleanupFailure = await cleanupOwnedTemp({ temp, identity, label });
+      const cleanupFailure = await cleanupOwnedTemp({
+        temp,
+        identity,
+        label,
+        assertAdmission,
+      });
       if (cleanupFailure) cleanupFailures.push(cleanupFailure);
     }
     if (primaryError) {
@@ -856,6 +887,7 @@ const writeBoundary = async (target, boundary, {
         identity,
         label: 'committed boundary temporary file',
         faults,
+        assertAdmission,
       });
       if (cleanupFailure) cleanupFailures.push(cleanupFailure);
     }
@@ -1123,8 +1155,14 @@ const publishPrivateExclusiveRecord = async ({
   content,
   failureCode,
   label,
-  assertAdmission = null,
+  assertAdmission,
 }) => {
+  if (typeof assertAdmission !== 'function') {
+    fail(
+      'collab_admission_busy',
+      `${label} publication requires verified repository admission`,
+    );
+  }
   const temp = path.join(
     directory,
     `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
@@ -1134,7 +1172,7 @@ const publishPrivateExclusiveRecord = async ({
   let primaryError = null;
   const cleanupFailures = [];
   try {
-    await assertAdmission?.();
+    await assertAdmission();
     handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
     identity = fileIdentity(await handle.stat({ bigint: true }));
     await handle.chmod(PRIVATE_FILE_MODE);
@@ -1147,7 +1185,7 @@ const publishPrivateExclusiveRecord = async ({
     handle = null;
     let linkFailure = null;
     try {
-      await assertAdmission?.();
+      await assertAdmission();
       await link(temp, target);
       await verifyPublishedIdentity(target, identity, label, { allowMultilink: true });
       await syncDirectory(directory);
@@ -1192,7 +1230,7 @@ const publishPrivateExclusiveRecord = async ({
       });
     }
     if (identity) {
-      const cleanupFailure = await cleanupOwnedTemp({ temp, identity });
+      const cleanupFailure = await cleanupOwnedTemp({ temp, identity, assertAdmission });
       if (cleanupFailure) cleanupFailures.push(cleanupFailure);
     }
     if (primaryError) {
@@ -2248,7 +2286,7 @@ const readRootIdentity = async (root) => {
   }
 };
 
-const readRepositoryIdentity = async (root) => {
+const repositoryIdentityLocation = async (root) => {
   const topLevel = await gitRun(root, 'rev-parse', '--show-toplevel');
   if (!topLevel.ok || !topLevel.stdout.trim()) return null;
   const topLevelReal = await realpath(topLevel.stdout.trim()).catch(() => null);
@@ -2260,60 +2298,48 @@ const readRepositoryIdentity = async (root) => {
     commonDirResult.stdout.trim(),
   )).catch(() => null);
   if (!commonDir) return null;
-  const instancePath = path.join(commonDir, 'relay-mcp-repository-identity.json');
-  const readInstance = async () => {
-    let lastError = null;
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      let raw;
+  return {
+    commonDir,
+    instancePath: path.join(commonDir, 'relay-mcp-repository-identity.json'),
+  };
+};
+
+const readRepositoryIdentityInstance = async (instancePath) => {
+  let lastError = null;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    let raw;
+    try {
+      raw = await readFile(instancePath, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null;
+      lastError = error;
+    }
+    if (raw != null) {
       try {
-        raw = await readFile(instancePath, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (
+          parsed
+          && parsed.version === 1
+          && /^[a-f0-9-]{36}$/.test(String(parsed.instanceId || ''))
+          && typeof parsed.createdAt === 'string'
+          && parsed.createdAt.trim() !== ''
+        ) {
+          return parsed;
+        }
+        lastError = new Error('repository instance identity has an invalid shape');
       } catch (error) {
-        if (error?.code === 'ENOENT') return null;
         lastError = error;
       }
-      if (raw != null) {
-        try {
-          const parsed = JSON.parse(raw);
-          if (
-            parsed
-            && parsed.version === 1
-            && /^[a-f0-9-]{36}$/.test(String(parsed.instanceId || ''))
-            && typeof parsed.createdAt === 'string'
-            && parsed.createdAt.trim() !== ''
-          ) {
-            return parsed;
-          }
-          lastError = new Error('repository instance identity has an invalid shape');
-        } catch (error) {
-          lastError = error;
-        }
-      }
-      await new Promise((resolve) => setTimeout(resolve, 5 + Math.min(attempt, 20)));
     }
-    fail(
-      'repository_identity_corrupt',
-      `repository instance identity is unreadable: ${lastError?.message || String(lastError)}`,
-    );
-  };
-  let instance = await readInstance();
-  if (!instance) {
-    const candidate = {
-      version: 1,
-      instanceId: randomUUID(),
-      createdAt: nowIso(),
-    };
-    await publishPrivateExclusiveRecord({
-      directory: commonDir,
-      target: instancePath,
-      content: `${JSON.stringify(candidate, null, 2)}\n`,
-      failureCode: 'repository_identity_unavailable',
-      label: 'repository instance identity',
-    });
-    instance = await readInstance();
+    await new Promise((resolve) => setTimeout(resolve, 5 + Math.min(attempt, 20)));
   }
-  if (!instance) {
-    fail('repository_identity_unavailable', 'repository instance identity was not persisted');
-  }
+  fail(
+    'repository_identity_corrupt',
+    `repository instance identity is unreadable: ${lastError?.message || String(lastError)}`,
+  );
+};
+
+const completeRepositoryIdentity = async (root, instance) => {
   const roots = await gitRun(root, 'rev-list', '--max-parents=0', 'HEAD');
   if (!roots.ok) return null;
   const rootCommits = [...new Set(
@@ -2339,6 +2365,47 @@ const readRepositoryIdentity = async (root) => {
     }),
     rootCommits,
   };
+};
+
+const readRepositoryIdentity = async (root) => {
+  const location = await repositoryIdentityLocation(root);
+  if (!location) return null;
+  const instance = await readRepositoryIdentityInstance(location.instancePath);
+  if (!instance) return null;
+  return completeRepositoryIdentity(root, instance);
+};
+
+const ensureRepositoryIdentity = async (root, assertAdmission) => {
+  if (typeof assertAdmission !== 'function') {
+    fail(
+      'collab_admission_busy',
+      'repository instance identity publication requires verified repository admission',
+    );
+  }
+  await assertAdmission();
+  const location = await repositoryIdentityLocation(root);
+  if (!location) return null;
+  let instance = await readRepositoryIdentityInstance(location.instancePath);
+  if (!instance) {
+    const candidate = {
+      version: 1,
+      instanceId: randomUUID(),
+      createdAt: nowIso(),
+    };
+    await publishPrivateExclusiveRecord({
+      directory: location.commonDir,
+      target: location.instancePath,
+      content: `${JSON.stringify(candidate, null, 2)}\n`,
+      failureCode: 'repository_identity_unavailable',
+      label: 'repository instance identity',
+      assertAdmission,
+    });
+    instance = await readRepositoryIdentityInstance(location.instancePath);
+  }
+  if (!instance) {
+    fail('repository_identity_unavailable', 'repository instance identity was not persisted');
+  }
+  return completeRepositoryIdentity(root, instance);
 };
 
 const readRepositoryHeadEvidence = async (root) => {
@@ -4133,9 +4200,15 @@ const migrateRootBindingSchema = async ({
   runId,
   store,
   repoLocked = false,
+  assertAdmission = null,
 }) => {
   const id = ensureRunId(runId);
   const controlRoot = await canonicalRoot(root);
+  const verifyAdmission = assertAdmission
+    || (() => assertCurrentCollabAdmission(
+      controlRoot,
+      'collaboration root binding schema migration',
+    ));
   const lock = repoLocked
     ? { release: async () => {} }
     : await acquireRepoLock(controlRoot, `collab-schema-migrate:${id}`);
@@ -4187,7 +4260,10 @@ const migrateRootBindingSchema = async ({
       }
     }
 
-    const repositoryIdentity = await readRepositoryIdentity(controlRoot);
+    const repositoryIdentity = await ensureRepositoryIdentity(
+      controlRoot,
+      verifyAdmission,
+    );
     if (!repositoryIdentity && state.run.repositoryIdentity != null) {
       fail('repository_identity_unavailable', 'current repository identity is unavailable');
     }
@@ -4803,7 +4879,7 @@ export const publishRootBinding = async ({
     fail('binding_busy', `repository write lock is held by ${lock.holder || 'another writer'}`);
   }
   try {
-    return await withAdoptedRepoAdmission(root, lock, async () => {
+    return await withAdoptedRepoAdmission(root, lock, async (assertAdmission) => {
     let store = new CollabStore({ controlRoot: root });
     let initial;
     try {
@@ -4843,6 +4919,7 @@ export const publishRootBinding = async ({
       runId,
       store,
       repoLocked: true,
+      assertAdmission,
     }) || initial;
     const taskIdentity = mode === 'worktree' ? task : null;
     const intent = initial.state.rootBindingIntent;
@@ -5092,13 +5169,14 @@ export const settleRootBinding = async ({
     fail('binding_busy', `repository write lock is held by ${lock.holder || 'another writer'}`);
   }
   try {
-    return await withAdoptedRepoAdmission(root, lock, async () => {
+    return await withAdoptedRepoAdmission(root, lock, async (assertAdmission) => {
     const store = new CollabStore({ controlRoot: root });
     const migrated = await migrateRootBindingSchema({
       root,
       runId,
       store,
       repoLocked: true,
+      assertAdmission,
     });
     const runState = migrated?.state || (await readCommittedRun(root, runId, {
       truncateUncommitted: false,
@@ -5597,7 +5675,7 @@ export const rebindRunRoot = async ({
     );
   }
   try {
-    return await withAdoptedRepoAdmission(root, repoLock, async () => {
+    return await withAdoptedRepoAdmission(root, repoLock, async (assertAdmission) => {
     const currentRootIdentity = await readRootIdentity(root);
     if (!currentRootIdentity) {
       fail('root_rebind_invalid', 'cannot read the current root filesystem identity');
@@ -5608,6 +5686,7 @@ export const rebindRunRoot = async ({
       runId: id,
       store,
       repoLocked: true,
+      assertAdmission,
     });
     const initial = await readCommittedRun(root, id, { truncateUncommitted: false });
     const authority = await classifyDurableRunState({
@@ -5651,7 +5730,7 @@ export const rebindRunRoot = async ({
       );
     }
     const [currentRepositoryIdentity, repositoryHeadEvidence] = await Promise.all([
-      readRepositoryIdentity(root),
+      ensureRepositoryIdentity(root, assertAdmission),
       readRepositoryHeadEvidence(root),
     ]);
     if (!repositoryIdentityMatches(run.repositoryIdentity, currentRepositoryIdentity)) {
@@ -5911,50 +5990,57 @@ export class CollabStore {
     const root = await canonicalRoot(this.controlRoot);
     const dir = path.join(root, COLLAB_REL, id);
     const persistedState = clone(state);
-    const [rootIdentity, repositoryIdentity] = await Promise.all([
-      readRootIdentity(root),
-      readRepositoryIdentity(root),
-    ]);
-    if (
-      persistedState?.run
-      && typeof persistedState.run === 'object'
-      && !Array.isArray(persistedState.run)
-    ) {
-      if (!Object.hasOwn(persistedState.run, 'rootIdentity')) {
-        persistedState.run.rootIdentity = rootIdentity;
-      }
-      if (!Object.hasOwn(persistedState.run, 'repositoryIdentity') && repositoryIdentity) {
-        persistedState.run.repositoryIdentity = repositoryIdentity;
-      }
-      if (
-        ['worktree', 'result'].includes(persistedState.run.mode)
-        && !Object.hasOwn(persistedState, 'rootBindingIntent')
-      ) {
-        persistedState.rootBindingIntent = {
-          version: 1,
-          bindingId: `binding-${randomUUID()}`,
-          generation: 1,
-          runId: id,
-          mode: persistedState.run.mode,
-          task: persistedState.run.mode === 'worktree'
-            ? persistedState.run.task || null
-            : null,
-          status: 'not_armed',
-          createdAt: nowIso(),
-        };
-        persistedState.rootBindingHistory = [];
-      }
-    }
     return withCollabWriteAdmission(
       root,
       `collab-store-initialize:${id}:${process.pid}`,
-      async () => {
-        await assertCurrentCollabAdmission(root, 'collaboration run initialization');
+      async (admission) => {
+        const assertAdmission = () => verifyAdmission(
+          admission,
+          'collaboration run initialization',
+        );
+        await assertAdmission();
         await assertNoSymlinkComponents(
           root,
           COLLAB_REL,
           'collaboration record directory',
         );
+        const [rootIdentity, repositoryIdentity] = await Promise.all([
+          readRootIdentity(root),
+          ensureRepositoryIdentity(root, assertAdmission),
+        ]);
+        if (
+          persistedState?.run
+          && typeof persistedState.run === 'object'
+          && !Array.isArray(persistedState.run)
+        ) {
+          if (!Object.hasOwn(persistedState.run, 'rootIdentity')) {
+            persistedState.run.rootIdentity = rootIdentity;
+          }
+          if (
+            !Object.hasOwn(persistedState.run, 'repositoryIdentity')
+            && repositoryIdentity
+          ) {
+            persistedState.run.repositoryIdentity = repositoryIdentity;
+          }
+          if (
+            ['worktree', 'result'].includes(persistedState.run.mode)
+            && !Object.hasOwn(persistedState, 'rootBindingIntent')
+          ) {
+            persistedState.rootBindingIntent = {
+              version: 1,
+              bindingId: `binding-${randomUUID()}`,
+              generation: 1,
+              runId: id,
+              mode: persistedState.run.mode,
+              task: persistedState.run.mode === 'worktree'
+                ? persistedState.run.task || null
+                : null,
+              status: 'not_armed',
+              createdAt: nowIso(),
+            };
+            persistedState.rootBindingHistory = [];
+          }
+        }
         await ensurePrivateDirectory(path.join(root, COLLAB_REL), 'collaboration record directory');
         await ensurePrivateDirectory(dir, `collaboration run ${id}`);
 
@@ -6135,6 +6221,7 @@ export class CollabStore {
           runId: id,
           store: this,
           repoLocked: true,
+          assertAdmission,
         }) || initialized;
       },
     );
@@ -6554,6 +6641,7 @@ export class CollabStore {
               identity,
               label: 'collaboration artifact temporary file',
               faults: this.faults,
+              assertAdmission: assertArtifactAdmission,
             });
             if (cleanupFailure) cleanupFailures.push(cleanupFailure);
           }
