@@ -52,8 +52,12 @@ import {
   assertLegacyWriterCoverage,
   ensureBindingLedger,
   publishRootBinding,
+  recordSettlementIndexEntry,
   registerLegacyWriter,
+  removeSettlementIndexEntry,
+  settlementRecoveryCensus,
   settleRootBinding,
+  updateSettlementIndexEntry,
 } from './store.mjs';
 import { deriveManagedWorktreeBinding } from '../worktree.mjs';
 
@@ -2749,22 +2753,43 @@ const invokeStart = async ({
 const settleCancelledRunRootBinding = async ({
   controlRoot,
   store,
+  scheduler,
   runId,
 }) => {
+  const reconciliation = await scheduler.reconcileCancelledTurns(runId);
+  if (reconciliation?.status === 'blocked') {
+    throw new CollabCoordinatorError(
+      reconciliation.blocked?.code || 'cancel_termination_unknown',
+      reconciliation.blocked?.message || `collaboration run ${runId} still has unresolved cancellation evidence`,
+      { evidence: reconciliation.blocked?.evidence || null },
+    );
+  }
   const recovered = await store.recover(runId);
   const state = recovered.state;
   if (
     state.cancelled !== true
     || state.cancelling === true
     || state.run?.status !== 'cancelled'
-    || (state.finalize && state.finalize.status !== 'cancelled')
     || state.run?.mode !== 'worktree'
   ) {
     return null;
   }
+  if (state.finalize && state.finalize.status !== 'cancelled') {
+    throw new CollabCoordinatorError(
+      'cancel_finalize_pending',
+      `collaboration run ${runId} still has finalizer status ${state.finalize.status}`,
+    );
+  }
   const unfinished = state.run.turns.find((turn) => (
     ['active', 'waiting', 'effect_unknown', 'permission_required', 'cancelling', 'capturing'].includes(turn.status)
-    || (turn.status === 'cancelled' && !['terminated', 'isolated'].includes(turn.terminationEvidence?.status))
+    || (
+      turn.status === 'cancelled'
+      && !scheduler.hasValidTerminationProof(turn.terminationEvidence, {
+        runId,
+        turnId: turn.turnId,
+        ...scheduler.terminationProofContext(state, turn.turnId),
+      })
+    )
   ));
   if (unfinished) {
     throw new CollabCoordinatorError('cancel_termination_unknown', `turn ${unfinished.turnId} has no terminal evidence`);
@@ -2775,7 +2800,450 @@ const settleCancelledRunRootBinding = async ({
     task: state.run.task,
     reason: 'coordinator verified cancellation',
     requireCurrentGeneration: true,
+    allowMissing: true,
   });
+};
+
+const beginCancelSettlement = async ({
+  store,
+  runId,
+  request,
+}) => {
+  const requestDigest = collabRequestDigest(request);
+  const recovered = await store.recover(runId);
+  const pending = recovered.state.cancelSettlement || null;
+  const pendingRequest = (
+    pending?.request
+    && typeof pending.request === 'object'
+    && !Array.isArray(pending.request)
+    && pending.request.runId === runId
+  ) ? pending.request : null;
+  const pendingDigest = pendingRequest
+    ? (pending.requestDigest || collabRequestDigest(pendingRequest))
+    : null;
+  if (pending?.status === 'settled' && pending.receipt) {
+    if (pendingDigest && pendingDigest !== requestDigest) {
+      return {
+        conflict: true,
+        current: clone(pending),
+      };
+    }
+    return {
+      intent: clone(pending),
+      receipt: clone(pending.receipt),
+    };
+  }
+  let indexed = null;
+  if (pendingRequest && pendingDigest) {
+    indexed = await recordSettlementIndexEntry({
+      controlRoot: store.controlRoot,
+      runId,
+      request: pendingRequest,
+      requestDigest: pendingDigest,
+      status: 'pending',
+    });
+    if (
+      indexed.conflict
+      && indexed.current?.requestDigest !== pendingDigest
+    ) {
+      throw new CollabCoordinatorError(
+        'cancel_settlement_index_conflict',
+        `settlement index for ${runId} conflicts with its durable pending request`,
+        {
+          runId,
+          pendingDigest,
+          indexed: indexed.current || null,
+        },
+      );
+    }
+  }
+  if (pendingDigest && pendingDigest !== requestDigest) {
+    return {
+      conflict: true,
+      current: clone(pending),
+    };
+  }
+  if (!indexed) {
+    indexed = await recordSettlementIndexEntry({
+      controlRoot: store.controlRoot,
+      runId,
+      request,
+      requestDigest,
+      status: 'pending',
+    });
+  }
+  if (indexed?.conflict) {
+    return {
+      conflict: true,
+      current: clone(indexed.current),
+    };
+  }
+  const completed = await store.transact(runId, {}, (state) => {
+    const current = state.cancelSettlement || null;
+    if (
+      current
+      && current.requestDigest !== requestDigest
+    ) {
+      return {
+        state,
+        result: {
+          conflict: true,
+          current: clone(current),
+        },
+      };
+    }
+    if (current?.status === 'settled' && current.receipt) {
+      return {
+        state,
+        result: {
+          intent: clone(current),
+          receipt: clone(current.receipt),
+        },
+      };
+    }
+    const now = new Date().toISOString();
+    const next = {
+      version: 1,
+      requestId: request.requestId || null,
+      requestDigest,
+      status: 'pending',
+      requestedAt: current?.requestedAt || now,
+      lastAttemptAt: now,
+      attempts: (current?.attempts || 0) + 1,
+      settledAt: null,
+      bindingStatus: null,
+      bindingId: null,
+      lastError: null,
+      receipt: null,
+      request: clone(request),
+    };
+    state.cancelSettlement = next;
+    return {
+      state,
+      events: [{
+        type: current ? 'cancel_settlement_retried' : 'cancel_settlement_pending',
+        requestId: next.requestId,
+        attempt: next.attempts,
+      }],
+      result: { intent: clone(next), receipt: null },
+    };
+  });
+  return completed;
+};
+
+const completeCancelSettlement = async ({
+  store,
+  runId,
+  request,
+  receipt,
+  binding,
+}) => {
+  const requestDigest = collabRequestDigest(request);
+  const settledAt = binding?.settledAt || new Date().toISOString();
+  const bindingStatus = binding?.absent === true
+    ? 'absent'
+    : binding?.replayed === true
+      ? 'replayed'
+      : 'settled';
+  const finalReceipt = clone(receipt);
+  finalReceipt.details = {
+    ...(finalReceipt.details || {}),
+    cancelSettlement: {
+      status: 'settled',
+      bindingStatus,
+      bindingId: binding?.bindingId || null,
+      settledAt,
+    },
+  };
+  return store.transact(runId, {}, (state) => {
+    const current = state.cancelSettlement || null;
+    if (
+      current
+      && current.requestDigest !== requestDigest
+    ) {
+      coordinatorFailure(
+        'cancel_settlement_conflict',
+        'cancel settlement evidence belongs to a different request',
+      );
+    }
+    if (current?.status === 'settled' && current.receipt) {
+      return { state, result: clone(current.receipt) };
+    }
+    state.cancelSettlement = {
+      ...(current || {}),
+      version: 1,
+      requestId: request.requestId || current?.requestId || null,
+      requestDigest,
+      status: 'settled',
+      settledAt,
+      bindingStatus,
+      bindingId: binding?.bindingId || null,
+      lastError: null,
+      receipt: clone(finalReceipt),
+    };
+    return {
+      state,
+      events: [{
+        type: 'cancel_settlement_completed',
+        requestId: state.cancelSettlement.requestId,
+        bindingStatus,
+        bindingId: state.cancelSettlement.bindingId,
+      }],
+      result: clone(finalReceipt),
+    };
+  });
+  await removeSettlementIndexEntry({
+    controlRoot: store.controlRoot,
+    runId,
+  });
+  return completed;
+};
+
+const markCancelSettlementWaiting = async ({
+  store,
+  runId,
+  error,
+}) => {
+  const waiting = await store.transact(runId, {}, (state) => {
+    const current = state.cancelSettlement || null;
+    if (current?.status === 'settled') {
+      return { state, result: clone(current) };
+    }
+    state.cancelSettlement = {
+      ...(current || {}),
+      version: 1,
+      status: 'pending',
+      lastAttemptAt: new Date().toISOString(),
+      lastError: {
+        code: error?.code || 'cancel_termination_unknown',
+        message: error?.message || String(error),
+      },
+    };
+    return {
+      state,
+      events: [{
+        type: 'cancel_settlement_waiting',
+        requestId: state.cancelSettlement.requestId || null,
+        code: state.cancelSettlement.lastError.code,
+      }],
+      result: clone(state.cancelSettlement),
+    };
+  });
+  const updated = await updateSettlementIndexEntry({
+    controlRoot: store.controlRoot,
+    runId,
+    status: 'waiting',
+    lastError: waiting.lastError || error,
+  });
+  if (updated.missing && waiting.request && waiting.requestDigest) {
+    await recordSettlementIndexEntry({
+      controlRoot: store.controlRoot,
+      runId,
+      request: waiting.request,
+      requestDigest: waiting.requestDigest,
+      status: 'waiting',
+    });
+  }
+  return waiting;
+};
+
+const retryPendingCancelSettlements = async ({
+  controlRoot,
+  store,
+  scheduler,
+  finalizer,
+}) => {
+  const controlDir = await store.runDir(COORDINATOR_CONTROL_RUN);
+  const controlLedger = await lstat(path.join(controlDir, 'ledger.log')).catch((error) => {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (controlLedger) await store.recover(COORDINATOR_CONTROL_RUN);
+  const census = await settlementRecoveryCensus(controlRoot);
+  const results = [];
+  for (const target of census.targets) {
+    const runId = target.runId;
+    let recovered;
+    try {
+      recovered = await store.recover(runId);
+    } catch (error) {
+      if (target.activeBinding) {
+        throw new CollabCoordinatorError(
+          'binding_recovery_census_failed',
+          `active binding ${target.activeBinding.bindingId} points to an unrecoverable run ${runId}: ${error?.message || String(error)}`,
+          { runId, binding: target.activeBinding, cause: error },
+        );
+      }
+      if (target.indexEntry) {
+        throw new CollabCoordinatorError(
+          'cancel_settlement_census_failed',
+          `cannot recover collaboration run ${runId} from the settlement index: ${error?.message || String(error)}`,
+          { runId, settlement: target.indexEntry, cause: error },
+        );
+      }
+      continue;
+    }
+    const settlement = recovered.state.cancelSettlement;
+    if (settlement == null || settlement.status !== 'pending') {
+      if (target.indexEntry) {
+        if (!target.activeBinding) {
+          await removeSettlementIndexEntry({ controlRoot, runId });
+          continue;
+        }
+        if (
+          !target.indexEntry.request
+          || typeof target.indexEntry.request !== 'object'
+          || target.indexEntry.request.runId !== runId
+          || collabRequestDigest(target.indexEntry.request)
+            !== target.indexEntry.requestDigest
+        ) {
+          throw new CollabCoordinatorError(
+            'cancel_settlement_census_failed',
+            `settlement index entry for ${runId} does not contain its exact durable request`,
+            { runId, settlement: target.indexEntry },
+          );
+        }
+        await store.transact(runId, {}, (state) => {
+          if (state.cancelSettlement) {
+            return {
+              state,
+              result: clone(state.cancelSettlement),
+            };
+          }
+          state.cancelSettlement = {
+            version: 1,
+            requestId: target.indexEntry.requestId,
+            requestDigest: target.indexEntry.requestDigest,
+            status: 'pending',
+            requestedAt: target.indexEntry.updatedAt,
+            lastAttemptAt: null,
+            attempts: target.indexEntry.attempts,
+            settledAt: null,
+            bindingStatus: null,
+            bindingId: null,
+            lastError: null,
+            receipt: null,
+            request: clone(target.indexEntry.request),
+          };
+          return {
+            state,
+            events: [{
+              type: 'cancel_settlement_seeded_from_index',
+              requestId: target.indexEntry.requestId,
+            }],
+            result: clone(state.cancelSettlement),
+          };
+        });
+        recovered = await store.recover(runId);
+      }
+      if (recovered.state.cancelSettlement?.status !== 'pending') continue;
+    }
+    const pendingSettlement = recovered.state.cancelSettlement;
+    if (
+      !pendingSettlement.request
+      || typeof pendingSettlement.request !== 'object'
+      || pendingSettlement.request.runId !== runId
+    ) {
+      throw new CollabCoordinatorError(
+        'cancel_settlement_census_failed',
+        `pending settlement for ${runId} has no valid durable cancel request`,
+        { runId, settlement: clone(pendingSettlement) },
+      );
+    }
+    if (target.indexEntry) {
+      await recordSettlementIndexEntry({
+        controlRoot,
+        runId,
+        request: pendingSettlement.request,
+        requestDigest: pendingSettlement.requestDigest || collabRequestDigest(pendingSettlement.request),
+        status: 'pending',
+      });
+    }
+    try {
+      const schedulerResult = await scheduler.cancel(runId, {
+        requestId: pendingSettlement.requestId || pendingSettlement.request.requestId || null,
+      });
+      let receipt = schedulerLifecycleReceipt('cancel', pendingSettlement.request, schedulerResult);
+      if (receipt.status !== COLLAB_STATUSES.COMPLETED) {
+        await markCancelSettlementWaiting({ store, runId, error: receipt });
+        results.push({ runId, status: 'waiting' });
+        continue;
+      }
+      const cancelledState = (await store.recover(runId)).state;
+      if (
+        cancelledState.finalize
+        && cancelledState.finalize.status !== 'cancelled'
+      ) {
+        const finalizeCancel = await finalizer.cancel(runId, {
+          requestId: pendingSettlement.requestId || pendingSettlement.request.requestId || null,
+          reason: 'coordinator resumed cancellation settlement',
+          settleBinding: false,
+        });
+        if (finalizeCancel?.status !== COLLAB_STATUSES.COMPLETED) {
+          await markCancelSettlementWaiting({
+            store,
+            runId,
+            error: {
+              code: finalizeCancel?.code || 'cancel_finalize_pending',
+              message: finalizeCancel?.message
+                || `finalizer status ${cancelledState.finalize.status} is not cancelled`,
+            },
+          });
+          results.push({ runId, status: 'waiting' });
+          continue;
+        }
+      }
+      const binding = await settleCancelledRunRootBinding({
+        controlRoot,
+        store,
+        scheduler,
+        runId,
+      });
+      if (!binding) {
+        await markCancelSettlementWaiting({
+          store,
+          runId,
+          error: {
+            code: 'cancel_binding_settlement_pending',
+            message: 'cancellation is committed but binding settlement is not complete',
+          },
+        });
+        results.push({ runId, status: 'waiting' });
+        continue;
+      }
+      receipt = await completeCancelSettlement({
+        store,
+        runId,
+        request: pendingSettlement.request,
+        receipt,
+        binding,
+      });
+      results.push({ runId, status: receipt.status });
+    } catch (error) {
+      try {
+        await markCancelSettlementWaiting({ store, runId, error });
+      } catch (persistError) {
+        throw new CollabCoordinatorError(
+          'cancel_settlement_waiting_persist_failed',
+          `cannot persist waiting cancellation settlement for ${runId}: ${persistError?.message || String(persistError)}`,
+          {
+            runId,
+            cause: persistError,
+            originalError: {
+              code: error?.code || null,
+              message: error?.message || String(error),
+            },
+          },
+        );
+      }
+      results.push({
+        runId,
+        status: 'waiting',
+        code: error?.code || 'cancel_settlement_retry_failed',
+      });
+    }
+  }
+  return results;
 };
 
 const invokeReceipt = async ({
@@ -2916,6 +3384,32 @@ const invokeReceipt = async ({
         identity,
       }));
       break;
+    case 'resolve_cancel_effect': {
+      const recovered = await store.recover(canonicalRequest.runId);
+      const validation = validateCollabRequest(canonicalRequest, {
+        trustedChannel: true,
+        identity,
+        capabilities: connection.capabilities,
+        confirmation: recovered.state.confirmation || null,
+        run: recovered.state.run,
+        now: Date.now(),
+      });
+      if (validation.status !== COLLAB_STATUSES.VALIDATED) {
+        receipt = validation;
+        break;
+      }
+      receipt = await scheduler.resolveCancelEffect(canonicalRequest.runId, {
+        turnId: canonicalRequest.turnId,
+        effectGeneration: canonicalRequest.effectGeneration,
+        resolution: canonicalRequest.resolution,
+        evidence: canonicalRequest.evidence || null,
+        evidenceIdentifier: canonicalRequest.evidenceIdentifier || null,
+        confirm: canonicalRequest.confirm,
+        publicRequest: validation.details.request,
+        idempotencyKey: validation.details.idempotencyKey,
+      });
+      break;
+    }
     case 'cancel': {
       const recovered = await store.recover(canonicalRequest.runId);
       const validation = validateCollabRequest(canonicalRequest, {
@@ -2940,6 +3434,27 @@ const invokeReceipt = async ({
           reason: 'cancel requested while finalize owns publication',
         });
         break;
+      }
+      let cancelSettlementAttempt = null;
+      if (!canonicalRequest.nodeId && recovered.state.run.mode === 'worktree') {
+        cancelSettlementAttempt = await beginCancelSettlement({
+          store,
+          runId: canonicalRequest.runId,
+          request: canonicalRequest,
+        });
+        if (cancelSettlementAttempt.conflict) {
+          receipt = receiptRejected(
+            'cancel',
+            'cancel_settlement_conflict',
+            'cancel settlement evidence belongs to a different request',
+            canonicalRequest.requestId,
+          );
+          break;
+        }
+        if (cancelSettlementAttempt.receipt) {
+          receipt = clone(cancelSettlementAttempt.receipt);
+          break;
+        }
       }
       const schedulerResult = await scheduler.cancel(canonicalRequest.runId, {
         nodeId: canonicalRequest.nodeId || null,
@@ -2982,12 +3497,59 @@ const invokeReceipt = async ({
       }
       if (!canonicalRequest.nodeId && schedulerResult?.status === COLLAB_STATUSES.COMPLETED) {
         try {
-          await settleCancelledRunRootBinding({
+          const settledBinding = await settleCancelledRunRootBinding({
             controlRoot,
             store,
+            scheduler,
             runId: canonicalRequest.runId,
           });
+          if (cancelSettlementAttempt && !settledBinding) {
+            const pendingError = {
+              code: 'cancel_binding_settlement_pending',
+              message: 'cancellation is committed but binding settlement is not complete',
+            };
+            await markCancelSettlementWaiting({
+              store,
+              runId: canonicalRequest.runId,
+              error: pendingError,
+            });
+            receipt = makeCollabReceipt({
+              action: 'cancel',
+              status: COLLAB_STATUSES.EFFECT_UNKNOWN,
+              code: pendingError.code,
+              message: pendingError.message,
+              requestId: canonicalRequest.requestId,
+              details: {
+                scheduler: receipt,
+                binding: {
+                  ...pendingError,
+                  retryable: true,
+                },
+              },
+            });
+          } else if (cancelSettlementAttempt && settledBinding) {
+            receipt = await completeCancelSettlement({
+              store,
+              runId: canonicalRequest.runId,
+              request: canonicalRequest,
+              receipt,
+              binding: settledBinding,
+            });
+          }
         } catch (error) {
+          let waitingPersistenceError = null;
+          try {
+            await markCancelSettlementWaiting({
+              store,
+              runId: canonicalRequest.runId,
+              error,
+            });
+          } catch (persistError) {
+            waitingPersistenceError = {
+              code: persistError?.code || 'cancel_settlement_waiting_persist_failed',
+              message: persistError?.message || String(persistError),
+            };
+          }
           receipt = makeCollabReceipt({
             action: 'cancel',
             status: COLLAB_STATUSES.EFFECT_UNKNOWN,
@@ -3000,6 +3562,38 @@ const invokeReceipt = async ({
                 code: error?.code || 'binding_settlement_failed',
                 message: error?.message || String(error),
                 retryable: true,
+                diagnosticPersistenceError: waitingPersistenceError,
+              },
+            },
+          });
+        }
+      }
+      if (
+        cancelSettlementAttempt
+        && schedulerResult?.status !== COLLAB_STATUSES.COMPLETED
+      ) {
+        try {
+          await markCancelSettlementWaiting({
+            store,
+            runId: canonicalRequest.runId,
+            error: {
+              code: receipt?.code || 'cancel_termination_unknown',
+              message: receipt?.message || 'cancellation is waiting for terminal evidence',
+            },
+          });
+        } catch (error) {
+          receipt = makeCollabReceipt({
+            action: 'cancel',
+            status: COLLAB_STATUSES.EFFECT_UNKNOWN,
+            code: 'cancel_settlement_waiting_persist_failed',
+            message: `cancellation is pending but its waiting state could not be persisted: ${error?.message || String(error)}`,
+            requestId: canonicalRequest.requestId,
+            details: {
+              scheduler: receipt,
+              persistence: {
+                code: error?.code || 'cancel_settlement_waiting_persist_failed',
+                message: error?.message || String(error),
+                retryable: false,
               },
             },
           });
@@ -3544,6 +4138,12 @@ export const startCoordinator = async ({
       integration: await collabFinalizer.freezeFromRun({ runId, nodeId, resultId }),
     }),
   });
+  const cancellationSettlementRecovery = await retryPendingCancelSettlements({
+    controlRoot: paths.controlRoot,
+    store: collabStore,
+    scheduler,
+    finalizer: collabFinalizer,
+  });
   const scheduleRun = (runId) => kickScheduler(
     scheduler,
     runId,
@@ -3784,6 +4384,7 @@ export const startCoordinator = async ({
     finalizer: collabFinalizer,
     brokerTokens,
     processTreeRecovery,
+    cancellationSettlementRecovery,
     createBrokerClient: (brokerId, {
       persistent = false,
       timeoutMs = DEFAULT_WAIT_MS,

@@ -5203,6 +5203,7 @@ const startCapturedIntegration = async (t, tag, integrationFiles, { includeRevie
     state.run.constraints = constraintsFor(participants);
     return { state, events: [{ type: 'fixture_constrain_plan' }] };
   });
+  const planRevision = (await store.recover(runId)).state.run.planRevision;
   const baseSha = git(executionRoot, 'rev-parse', 'HEAD');
   const controlHead = git(controlRoot, 'rev-parse', 'HEAD');
   const coordinator = await startCoordinator({
@@ -5235,7 +5236,7 @@ const startCapturedIntegration = async (t, tag, integrationFiles, { includeRevie
     root: controlRoot,
     action: 'plan',
     runId,
-    expectedPlanRevision: 1,
+    expectedPlanRevision: planRevision,
     participants,
     nodes: participants.map(({ participantId, role, writeScope }) => {
       const nodeId = participantId === 'worker'
@@ -5391,7 +5392,7 @@ test('captured integration requires the exact upstream change before freezing', 
     await t.test(name, async (subtest) => {
       const { state } = await startCapturedIntegration(subtest, name, files);
       assert.equal(state.run.blocked?.code, 'integration_dependency_not_integrated');
-      assert.equal(state.run.currentCandidateId, null);
+      assert.equal(state.run.currentCandidateId ?? null, null);
       assert.deepEqual(state.run.candidates, []);
       assert.equal(state.finalize ?? null, null);
     });
@@ -6960,6 +6961,91 @@ test('session_end_admission_rejects_low_level_file_lock_mint', async () => {
     if (lock?.ok) await lock.release().catch(() => {});
     await removeTemporaryRoot(root);
   }
+});
+
+test('session_end_admission_blocks_competing_writer_between_acceptance_and_publish_evidence', {
+  timeout: 30_000,
+}, async () => {
+  const fixture = await setupResultRun('session-end-competing-writer');
+  let releaseCompetitor;
+  const competitorGate = new Promise((resolve) => {
+    releaseCompetitor = resolve;
+  });
+  const competitorOutcome = (async () => {
+    await competitorGate;
+    try {
+      const updated = await fixture.store.transact(fixture.runId, {}, (state) => {
+        state.run.competingMutation = true;
+        return {
+          state,
+          events: [{ type: 'competing_writer_mutation' }],
+        };
+      });
+      return { ok: true, updated };
+    } catch (error) {
+      return { ok: false, error };
+    }
+  })();
+  let acceptanceRecorded = false;
+  let competitorStarted = false;
+  let competitorResult = null;
+  let publishObserved = false;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => {
+      const originalAcceptance = internal.finalize.onAcceptance;
+      const originalPreflight = internal.finalize.preflight;
+      const originalPublish = internal.finalize.onPublishEvidence;
+      internal.finalize.onAcceptance = async (acceptance) => {
+        await originalAcceptance(acceptance);
+        acceptanceRecorded = true;
+      };
+      internal.finalize.preflight = async () => {
+        await originalPreflight();
+        if (!acceptanceRecorded || competitorStarted) return;
+        competitorStarted = true;
+        releaseCompetitor();
+        competitorResult = await competitorOutcome;
+      };
+      internal.finalize.onPublishEvidence = async (evidence) => {
+        const visible = await fixture.store.recover(fixture.runId);
+        assert.equal(acceptanceRecorded, true);
+        assert.equal(competitorStarted, true);
+        assert.equal(competitorResult?.ok, false, JSON.stringify(competitorResult));
+        assert.equal(
+          competitorResult?.error?.code,
+          'collab_admission_busy',
+          JSON.stringify(competitorResult),
+        );
+        assert.equal(visible.state.run.competingMutation, undefined);
+        publishObserved = true;
+        await originalPublish(evidence);
+      };
+      return collabSessionEnd(args, internal);
+    },
+  });
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest: fixture.finalizeRequest,
+    evidenceDigest: fixture.evidenceDigest,
+    resultRefs: [{ digest: sha256('session-end competing writer result') }],
+  });
+  const result = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: fixture.evidenceDigest,
+    ...fixture.finalizeRequest,
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(publishObserved, true);
+  assert.equal(competitorResult?.ok, false, JSON.stringify(competitorResult));
+  const recovered = await fixture.store.recover(fixture.runId);
+  assert.equal(recovered.state.run.competingMutation, undefined);
+  assert.equal(recovered.state.finalize.status, 'completed', JSON.stringify(recovered.state.finalize));
 });
 
 test('repo_lock_acquisition_rejects_close_to_mint_replacement', async () => {

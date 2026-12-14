@@ -1932,9 +1932,9 @@ test('concurrent_report_and_unknown_cancel_converge_on_effect_unknown', async ()
     assert.equal(unknownTurn.terminationEvidence.status, 'unknown');
     assert.equal(paused.run.results.length, 0);
 
-    adapter.setStateProbe(() => ({
+    adapter.setStateProbe((observedCallRef) => ({
       status: 'terminated',
-      callRef: turn.callRef,
+      callRef: observedCallRef,
       evidence: {
         turnId: turn.turnId,
         terminalStatus: 'completed',
@@ -2709,13 +2709,13 @@ test('missing_live_session_does_not_prove_isolation', async () => {
       requestId: 'cancel-no-live-adapter-session',
     });
     assert.equal(cancelled.status, 'completed', JSON.stringify(cancelled));
-    assert.equal(cancelCalls, 2);
+    assert.equal(cancelCalls, 1);
     const completed = await restarted.status(fixture.runId);
     assert.equal(completed.run.status, 'cancelled');
     assert.equal(completed.run.turns[0].status, 'cancelled');
     assert.equal(completed.run.turns[0].callRef, 'call-turn-n1');
     assert.equal(completed.run.turns[0].terminationEvidence.status, 'terminated');
-    assert.equal(completed.run.turns[0].terminationEvidence.evidence.turnId, 'turn-n1');
+    assert.equal(completed.run.turns[0].terminationEvidence.turnId, 'turn-n1');
     assert.equal(adapter.calls, 0);
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) {
@@ -2812,9 +2812,277 @@ test('probe_rejects_wrong_call_or_turn_until_exact_cancel_retry_recovers', async
     assert.equal(completed.run.status, 'cancelled');
     assert.equal(completed.run.turns[0].status, 'cancelled');
     assert.equal(completed.run.turns[0].callRef, 'call-turn-n1');
-    assert.equal(completed.run.turns[0].terminationEvidence.evidence.turnId, 'turn-n1');
+    assert.equal(completed.run.turns[0].terminationEvidence.turnId, 'turn-n1');
     assert.equal(probeCalls, 3);
     assert.equal(adapter.calls, 0);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('stored_terminal_proof_with_wrong_call_ref_cannot_suppress_exact_probe', async () => {
+  const callRef = 'call-turn-n1';
+  const wrongCallRef = 'call-wrong-terminal-proof';
+  let probeCalls = 0;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.setStateProbe((observedCallRef) => {
+    probeCalls += 1;
+    return {
+      ok: true,
+      status: 'terminated',
+      callRef: observedCallRef,
+      evidence: {
+        turnId: 'turn-n1',
+        terminalStatus: 'terminated',
+        terminalSource: 'provider',
+        terminalIdentifier: `provider-effect:${observedCallRef}`,
+      },
+      termination: {
+        exited: true,
+        reason: 'fixture provider reports terminal state',
+        terminalStatus: 'terminated',
+        processIdentifier: 'process-fixture-1',
+      },
+    };
+  });
+  const fixture = await setupRun({
+    runId: 'run-wrong-stored-terminal-proof',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await seedActiveCancelTurns(fixture, [
+      { turnId: 'turn-n1', nodeId: 'n1', participantId: 'a' },
+    ]);
+    const { collabStoreInternals } = await load(STORE_MODULE);
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      const turn = state.run.turns.find((item) => item.turnId === 'turn-n1');
+      const currentNode = state.run.nodes.find((item) => item.nodeId === 'n1');
+      const wrongCore = {
+        version: 1,
+        runId: fixture.runId,
+        turnId: 'turn-n1',
+        callRef: wrongCallRef,
+        status: 'terminated',
+        reason: 'self-consistent but wrong effect',
+        termination: { exited: true },
+        isolation: null,
+      };
+      turn.status = 'cancelled';
+      turn.callRef = callRef;
+      turn.terminationEvidence = {
+        ...wrongCore,
+        digest: collabStoreInternals.digestOf(wrongCore),
+      };
+      currentNode.status = 'cancelled';
+      state.cancelled = true;
+      state.cancelling = false;
+      state.run.status = 'cancelled';
+      return {
+        state,
+        events: [{ type: 'fixture_wrong_terminal_proof_seeded' }],
+      };
+    });
+
+    const reconciled = await fixture.scheduler.reconcileCancelledTurns(fixture.runId);
+    assert.equal(reconciled.status, 'completed', JSON.stringify(reconciled));
+    assert.equal(probeCalls, 1);
+    const recovered = await fixture.store.recover(fixture.runId);
+    const proof = recovered.state.run.turns[0].terminationEvidence;
+    assert.equal(proof.callRef, callRef);
+    assert.equal(proof.terminal.source, 'provider');
+    assert.equal(proof.terminal.identifier, `provider-effect:${callRef}`);
+    assert.equal(proof.termination.processIdentifier, 'process-fixture-1');
+    assert.match(proof.digest, /^sha256:[a-f0-9]{64}$/);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('stored_terminal_proof_must_match_exact_dispatch_and_cancel_effect_context', async () => {
+  const callRef = 'call-turn-n1';
+  let probeCalls = 0;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.setStateProbe((observedCallRef) => {
+    probeCalls += 1;
+    return {
+      ok: true,
+      status: 'terminated',
+      callRef: observedCallRef,
+      evidence: {
+        turnId: 'turn-n1',
+        terminalStatus: 'terminated',
+        terminalSource: 'provider',
+        terminalIdentifier: `provider-effect:${observedCallRef}`,
+      },
+      termination: {
+        exited: true,
+        reason: 'fixture provider reports terminal state',
+        terminalStatus: 'terminated',
+      },
+    };
+  });
+  const fixture = await setupRun({
+    runId: 'run-unbound-stored-terminal-proof',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await seedActiveCancelTurns(fixture, [
+      { turnId: 'turn-n1', nodeId: 'n1', participantId: 'a' },
+    ]);
+    const { collabStoreInternals } = await load(STORE_MODULE);
+    await fixture.store.transact(fixture.runId, {}, (state) => {
+      const turn = state.run.turns.find((item) => item.turnId === 'turn-n1');
+      const currentNode = state.run.nodes.find((item) => item.nodeId === 'n1');
+      const wrongCore = {
+        version: 2,
+        runId: fixture.runId,
+        turnId: 'turn-n1',
+        callRef,
+        dispatchId: 'dispatch-from-an-unrelated-turn',
+        effectGeneration: 'effect-generation-that-was-never-claimed',
+        status: 'terminated',
+        reason: 'self-consistent terminal shape with the wrong effect context',
+        terminal: {
+          version: 1,
+          source: 'provider',
+          identifier: `provider-effect:${callRef}`,
+          terminalStatus: 'terminated',
+        },
+        termination: {
+          version: 1,
+          exited: true,
+          source: 'provider',
+          terminalStatus: 'terminated',
+          reason: 'fixture terminal state',
+        },
+        isolation: null,
+      };
+      turn.status = 'cancelled';
+      turn.terminationEvidence = {
+        ...wrongCore,
+        digest: collabStoreInternals.digestOf(wrongCore),
+      };
+      currentNode.status = 'cancelled';
+      state.cancelled = true;
+      state.cancelling = false;
+      state.run.status = 'cancelled';
+      return {
+        state,
+        events: [{ type: 'fixture_unbound_terminal_proof_seeded' }],
+      };
+    });
+
+    const reconciled = await fixture.scheduler.reconcileCancelledTurns(fixture.runId);
+    assert.equal(reconciled.status, 'completed', JSON.stringify(reconciled));
+    assert.equal(probeCalls, 1);
+    const recovered = await fixture.store.recover(fixture.runId);
+    const proof = recovered.state.run.turns[0].terminationEvidence;
+    assert.equal(proof.dispatchId, 'dispatch-turn-n1');
+    assert.equal(proof.effectGeneration, null);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('terminal_proof_rejects_unknown_fields_and_mismatched_isolation_identifier', async () => {
+  const runId = 'run-strict-terminal-proof';
+  const turnId = 'turn-strict';
+  const callRef = 'call-strict';
+  const fixture = await setupRun({
+    runId,
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: createSyntheticAdapter({ adapterId: 'a' }) },
+  });
+  try {
+    const { collabStoreInternals } = await load(STORE_MODULE);
+    const turn = {
+      turnId,
+      callRef,
+      dispatchId: null,
+    };
+    const exactCore = {
+      version: 2,
+      runId,
+      turnId,
+      callRef,
+      dispatchId: null,
+      effectGeneration: null,
+      status: 'isolated',
+      reason: 'fixture effects isolated',
+      terminal: {
+        version: 1,
+        source: 'process',
+        identifier: 'process-identity-1',
+        terminalStatus: 'interrupted',
+      },
+      termination: null,
+      isolation: {
+        version: 1,
+        isolated: true,
+        source: 'process',
+        terminalStatus: 'interrupted',
+        isolationIdentifier: 'process-identity-1',
+        reason: 'fixture effects isolated',
+      },
+    };
+    const exact = {
+      ...exactCore,
+      digest: collabStoreInternals.digestOf(exactCore),
+    };
+    assert.equal(
+      fixture.scheduler.hasValidTerminationProof(exact, {
+        runId,
+        turnId,
+        turn,
+        dispatchIntent: null,
+        cancelEffect: null,
+      }),
+      true,
+    );
+
+    const mismatchedCore = {
+      ...exactCore,
+      isolation: {
+        ...exactCore.isolation,
+        isolationIdentifier: 'process-identity-other',
+      },
+    };
+    assert.equal(
+      fixture.scheduler.hasValidTerminationProof({
+        ...mismatchedCore,
+        digest: collabStoreInternals.digestOf(mismatchedCore),
+      }, {
+        runId,
+        turnId,
+        turn,
+        dispatchIntent: null,
+        cancelEffect: null,
+      }),
+      false,
+    );
+
+    const extraCore = {
+      ...exactCore,
+      unreviewedAuthorityClaim: true,
+    };
+    assert.equal(
+      fixture.scheduler.hasValidTerminationProof({
+        ...extraCore,
+        digest: collabStoreInternals.digestOf(extraCore),
+      }, {
+        runId,
+        turnId,
+        turn,
+        dispatchIntent: null,
+        cancelEffect: null,
+      }),
+      false,
+    );
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
@@ -3344,8 +3612,25 @@ test('cancel_compaction_and_receipt_share_the_final_commit_boundary', async () =
       );
       assert.equal(hasReceipt, published);
       assert.equal(Object.keys(snapshot.state.run.scheduler.cancelIntents).length, published ? 0 : 1);
+      if (!published) {
+        const intent = Object.values(snapshot.state.run.scheduler.cancelIntents)[0];
+        const effect = intent.cancelEffects['turn-n1'];
+        const resolution = await restarted.resolveCancelEffect(fixture.runId, {
+          turnId: 'turn-n1',
+          effectGeneration: effect.generation,
+          resolution: 'terminated',
+          evidence: {
+            terminalStatus: 'terminated',
+            source: 'provider',
+            identifier: 'fixture-terminal-receipt-after-boundary-failure',
+            reason: 'adapter returned terminal evidence before the failed final commit',
+          },
+          confirm: true,
+        });
+        assert.equal(resolution.status, 'effect_unknown', JSON.stringify(resolution));
+      }
       const retried = await restarted.cancel(fixture.runId, options);
-      assert.equal(retried.status, 'completed');
+      assert.equal(retried.status, 'completed', JSON.stringify({ fault, retried }));
       const after = await store.recover(fixture.runId);
       assert.deepEqual(after.state.run.scheduler.cancelIntents, {});
       if (published) {
@@ -3753,7 +4038,7 @@ test('run_loop_reports_waiting_after_another_node_was_cancelled', async () => {
   }
 });
 
-test('late_unknown_cancel_replays_the_retry_that_already_committed', async () => {
+test('late_unknown_cancel_retry_requires_manual_resolution_and_never_reissues', async () => {
   const firstCancelStarted = deferred();
   const releaseFirstCancel = deferred();
   let cancelCalls = 0;
@@ -3793,19 +4078,123 @@ test('late_unknown_cancel_replays_the_retry_that_already_committed', async () =>
     const options = { requestId: 'cancel-with-delayed-evidence' };
     first = fixture.scheduler.cancel(fixture.runId, options);
     await firstCancelStarted.promise;
-    const committed = await fixture.scheduler.cancel(fixture.runId, options);
-    assert.equal(committed.status, 'completed');
-    const before = await fixture.store.recover(fixture.runId);
+    const concurrentRetry = await fixture.scheduler.cancel(fixture.runId, options);
+    assert.equal(concurrentRetry.status, 'blocked', JSON.stringify(concurrentRetry));
+    assert.equal(concurrentRetry.blocked.code, 'effect_unknown');
+    assert.equal(concurrentRetry.blocked.manualResolutionRequired, true);
+    assert.equal(cancelCalls, 1);
 
     releaseFirstCancel.resolve();
-    assert.deepEqual(await first, committed);
+    assert.equal((await first).status, 'blocked');
+    const pending = await fixture.store.recover(fixture.runId);
+    const pendingIntent = Object.values(
+      pending.state.run.scheduler.cancelIntents,
+    )[0];
+    const pendingEffect = pendingIntent.cancelEffects['turn-n1'];
+    const resolution = await fixture.scheduler.resolveCancelEffect(fixture.runId, {
+      turnId: 'turn-n1',
+      effectGeneration: pendingEffect.generation,
+      resolution: 'terminated',
+      evidence: {
+        terminalStatus: 'completed',
+        source: 'provider',
+        identifier: 'fixture-late-provider-terminal',
+        reason: 'operator verified the late terminal response',
+      },
+      confirm: true,
+    });
+    assert.equal(resolution.status, 'effect_unknown');
+    const completed = await fixture.scheduler.cancel(fixture.runId, options);
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+    assert.equal(cancelCalls, 1);
     const after = await fixture.store.recover(fixture.runId);
-    assert.deepEqual(after.boundary, before.boundary);
     assert.equal(after.state.run.status, 'cancelled');
     assert.equal(after.state.run.turns[0].status, 'cancelled');
   } finally {
     releaseFirstCancel.resolve();
     await first?.catch(() => {});
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('pre_entry_cancel_effect_requires_explicit_manual_resolution_before_retry', async () => {
+  let cancelCalls = 0;
+  const adapter = createSyntheticAdapter({ adapterId: 'a' });
+  adapter.cancelTurn = async (turn) => {
+    cancelCalls += 1;
+    if (cancelCalls === 1) {
+      return {
+        status: 'unknown',
+        callRef: turn.callRef,
+        message: 'fixture stopped after the durable claim',
+      };
+    }
+    return {
+      ok: true,
+      status: 'terminated',
+      callRef: turn.callRef,
+      evidence: {
+        turnId: turn.turnId,
+        terminalStatus: 'terminated',
+      },
+      termination: {
+        exited: true,
+        reason: 'fixture retried after manual not-entered resolution',
+      },
+    };
+  };
+  const fixture = await setupRun({
+    runId: 'run-cancel-manual-pre-entry',
+    participants: [participant('a')],
+    nodes: [node('n1', 'a')],
+    adapters: { a: adapter },
+  });
+  try {
+    await seedActiveCancelTurns(fixture, [
+      { turnId: 'turn-n1', nodeId: 'n1', participantId: 'a' },
+    ]);
+    const requestId = 'cancel-manual-pre-entry';
+    const blocked = await fixture.scheduler.cancel(fixture.runId, { requestId });
+    assert.equal(blocked.status, 'blocked', JSON.stringify(blocked));
+    const pending = await fixture.store.recover(fixture.runId);
+    const intent = Object.values(pending.state.run.scheduler.cancelIntents)[0];
+    const effect = intent.cancelEffects['turn-n1'];
+    assert.equal(effect.status, 'unknown');
+    assert.equal(cancelCalls, 1);
+
+    const resolved = await fixture.scheduler.resolveCancelEffect(fixture.runId, {
+      turnId: 'turn-n1',
+      effectGeneration: effect.generation,
+      resolution: 'not_entered',
+      confirm: true,
+      evidenceIdentifier: 'operator-observed-process-log',
+    });
+    assert.equal(resolved.status, 'effect_unknown', JSON.stringify(resolved));
+    const afterResolution = await fixture.store.recover(fixture.runId);
+    const resolvedIntent = Object.values(
+      afterResolution.state.run.scheduler.cancelIntents,
+    )[0];
+    assert.equal(resolvedIntent.cancelEffects['turn-n1'], undefined);
+    assert.deepEqual(
+      resolvedIntent.manualResolutions['turn-n1'].map((item) => ({
+        effectGeneration: item.effectGeneration,
+        resolution: item.resolution,
+        evidenceIdentifier: item.evidenceIdentifier,
+      })),
+      [{
+        effectGeneration: effect.generation,
+        resolution: 'not_entered',
+        evidenceIdentifier: 'operator-observed-process-log',
+      }],
+    );
+
+    const completed = await fixture.scheduler.cancel(fixture.runId, { requestId });
+    assert.equal(completed.status, 'completed', JSON.stringify(completed));
+    assert.equal(cancelCalls, 2);
+    const final = await fixture.store.recover(fixture.runId);
+    assert.equal(final.state.run.status, 'cancelled');
+    assert.equal(final.state.run.turns[0].terminationEvidence.status, 'terminated');
+  } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
