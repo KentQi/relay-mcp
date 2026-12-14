@@ -39,6 +39,10 @@ const LINUX_STRONG_START_TOKEN_RE =
 const WINDOWS_STRONG_START_TOKEN_RE =
   /^relay-process-start-v1:win32:\d{17,19}$/;
 const MAX_DARWIN_START_SECONDS = 8_640_000_000_000;
+const MAX_POSIX_UID = 0xfffffffe;
+const isPosixUid = (value) => (
+  Number.isSafeInteger(value) && value >= 0 && value <= MAX_POSIX_UID
+);
 
 export const isStrongProcessStartToken = (
   token,
@@ -614,7 +618,7 @@ const DARWIN_PROC_PIDINFO_SOURCE = [
   '  size=lib.proc_pidinfo(pid,3,0,ctypes.byref(info),ctypes.sizeof(info))',
   '  error=ctypes.get_errno()',
   '  if size==ctypes.sizeof(info) and info.pbi_pid==pid and info.pbi_status!=5:',
-  "    out[value]=f'ok:{info.pbi_start_tvsec}:{info.pbi_start_tvusec}'",
+  "    out[value]=f'ok:{info.pbi_start_tvsec}:{info.pbi_start_tvusec}:{info.pbi_uid}'",
   '  elif error in (2,3):',
   "    out[value]='missing'",
   '  else:',
@@ -622,16 +626,87 @@ const DARWIN_PROC_PIDINFO_SOURCE = [
   'print(json.dumps(out))',
 ].join('\n');
 
+const DARWIN_OWNER_UID_CHUNK_SIZE = 128;
+
+const readDarwinProcessOwnerUids = async (
+  pids,
+  { capture = runCapture } = {},
+) => {
+  const uids = new Map();
+  if (
+    !Array.isArray(pids)
+    || pids.some((pid) => (
+      !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff
+    ))
+    || new Set(pids).size !== pids.length
+  ) {
+    return { uids, trusted: false };
+  }
+  if (pids.length === 0) return { uids, trusted: true };
+  for (
+    let offset = 0;
+    offset < pids.length;
+    offset += DARWIN_OWNER_UID_CHUNK_SIZE
+  ) {
+    const chunk = pids.slice(offset, offset + DARWIN_OWNER_UID_CHUNK_SIZE);
+    let result;
+    try {
+      result = await capture('ps', [
+        '-o',
+        'pid=,uid=',
+        '-p',
+        chunk.join(','),
+      ], {
+        timeoutMs: 10_000,
+        killGraceMs: 2_000,
+      });
+    } catch {
+      return { uids: new Map(), trusted: false };
+    }
+    if (result?.state !== 'ok' || typeof result.output !== 'string') {
+      return { uids: new Map(), trusted: false };
+    }
+    const chunkSet = new Set(chunk);
+    for (const line of result.output.split('\n')) {
+      if (!line.trim()) continue;
+      const match = line.match(/^\s*(\d+)\s+(\d+)\s*$/);
+      if (!match) return { uids: new Map(), trusted: false };
+      const pid = Number(match[1]);
+      const uid = Number(match[2]);
+      if (!chunkSet.has(pid) || uids.has(pid) || !isPosixUid(uid)) {
+        return { uids: new Map(), trusted: false };
+      }
+      uids.set(pid, uid);
+    }
+    for (const pid of chunk) {
+      if (!uids.has(pid)) return { uids: new Map(), trusted: false };
+    }
+  }
+  return { uids, trusted: true };
+};
+
 export const readDarwinProcessStartTokens = async (
   pids,
   { capture = runCapture } = {},
 ) => {
-  const tokens = new Map();
-  const unavailable = { tokens: new Map(), trusted: false };
+  const unavailable = () => ({
+    tokens: new Map(),
+    ownerUids: new Map(),
+    excludedPids: new Set(),
+    trusted: false,
+  });
   if (!Array.isArray(pids) || pids.some((pid) => (
     !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff
-  )) || new Set(pids).size !== pids.length) return unavailable;
-  if (pids.length === 0) return { tokens, trusted: true };
+  )) || new Set(pids).size !== pids.length) return unavailable();
+  const tokens = new Map();
+  const ownerUids = new Map();
+  const excludedPids = new Set();
+  if (pids.length === 0) {
+    return { tokens, ownerUids, excludedPids, trusted: true };
+  }
+  const currentUid = typeof process.getuid === 'function'
+    ? process.getuid()
+    : null;
   let result;
   try {
     result = await capture('/usr/bin/python3', [
@@ -643,34 +718,71 @@ export const readDarwinProcessStartTokens = async (
       killGraceMs: 2_000,
     });
   } catch {
-    return unavailable;
+    return unavailable();
   }
-  if (result?.state !== 'ok' || typeof result.output !== 'string') return unavailable;
+  if (result?.state !== 'ok' || typeof result.output !== 'string') {
+    return unavailable();
+  }
   let parsed;
   try {
     parsed = JSON.parse(result.output);
   } catch {
-    return unavailable;
+    return unavailable();
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
-    || Object.keys(parsed).length !== pids.length) return unavailable;
+    || Object.keys(parsed).length !== pids.length) return unavailable();
+  const pendingEpermPids = [];
   for (const pid of pids) {
     const observation = parsed[String(pid)];
     if (observation === 'missing') {
       tokens.set(pid, null);
       continue;
     }
-    const match = typeof observation === 'string'
-      && observation.match(/^ok:([1-9]\d{0,15}):(0|[1-9]\d{0,5})$/);
-    const seconds = Number(match?.[1]);
-    if (
-      !match
-      || !Number.isSafeInteger(seconds)
-      || seconds > MAX_DARWIN_START_SECONDS
-    ) return unavailable;
-    tokens.set(pid, `${PROCESS_START_TOKEN_PREFIX}darwin:${match[1]}:${match[2]}`);
+    if (typeof observation !== 'string') return unavailable();
+    const okMatch = observation.match(
+      /^ok:([1-9]\d{0,15}):(0|[1-9]\d{0,5})(?::(0|[1-9]\d{0,9}))?$/,
+    );
+    if (okMatch) {
+      const seconds = Number(okMatch[1]);
+      if (!Number.isSafeInteger(seconds) || seconds > MAX_DARWIN_START_SECONDS) {
+        return unavailable();
+      }
+      if (okMatch[3] !== undefined) {
+        if (!isPosixUid(currentUid)) return unavailable();
+        const uid = Number(okMatch[3]);
+        if (!isPosixUid(uid)) return unavailable();
+        ownerUids.set(pid, uid);
+        if (uid !== currentUid) {
+          excludedPids.add(pid);
+          continue;
+        }
+      }
+      tokens.set(
+        pid,
+        `${PROCESS_START_TOKEN_PREFIX}darwin:${okMatch[1]}:${okMatch[2]}`,
+      );
+      continue;
+    }
+    const unknownMatch = observation.match(/^unknown:(0|[1-9]\d*)$/);
+    if (!unknownMatch) return unavailable();
+    const errno = Number(unknownMatch[1]);
+    if (!Number.isSafeInteger(errno) || errno !== 1) return unavailable();
+    pendingEpermPids.push(pid);
   }
-  return { tokens, trusted: true };
+  if (pendingEpermPids.length > 0) {
+    if (!isPosixUid(currentUid)) return unavailable();
+    const lookup = await readDarwinProcessOwnerUids(pendingEpermPids, {
+      capture,
+    });
+    if (!lookup.trusted) return unavailable();
+    for (const pid of pendingEpermPids) {
+      const uid = lookup.uids.get(pid);
+      if (!isPosixUid(uid) || uid === currentUid) return unavailable();
+      ownerUids.set(pid, uid);
+      excludedPids.add(pid);
+    }
+  }
+  return { tokens, ownerUids, excludedPids, trusted: true };
 };
 
 const boundedProbeOutput = (value) =>
@@ -747,6 +859,7 @@ export const readProcessStartToken = async (pid) => {
   if (process.platform !== 'darwin') return undefined;
   const inventory = await readDarwinProcessStartTokens([pid]);
   if (!inventory.trusted) return undefined;
+  if (inventory.excludedPids?.has(pid)) return undefined;
   if (!inventory.tokens.has(pid)) return undefined;
   const token = inventory.tokens.get(pid);
   // libproc also reports missing for an unreaped zombie.
