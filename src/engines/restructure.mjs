@@ -15,7 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { basename, dirname, extname, join } from 'node:path';
 import {
   acquireRepoLock, assertNoSymlinkComponents, assertNotSymlinkFile, backupFile, ensureDir, findSensitivePaths, gitStatusPaths,
-  firstLine, gitIdentityArgs, gitRun, isGitRepoAsync, pathExists, readFileSafe, releaseRepoLock, scanSecrets, sha256Hex,
+  firstLine, gitIdentityArgs, gitRun, isGitRepoAsync, pathExists, readFileSafe, scanSecrets, sha256Hex,
   stamp, toolError as err, toolOk as ok, writeFileAtomic, writeProtocolFile,
 } from '../util.mjs';
 import { resolveRelayRoots, selectRelayWriteRoot } from './worktree.mjs';
@@ -390,7 +390,7 @@ export const relayRestructure = async (args = {}) => {
     } finally {
       // 成功、提交跳过、异常都清掉本机恢复日志;清理失败不覆盖原结果。
       if (moveStarted) await import('node:fs/promises').then(({ unlink }) => unlink(cleanupJournal).catch(() => {}));
-      await releaseRepoLock(root, rLock.token);
+      await rLock.release();
     }
   } catch (e) {
     return err(`relay_restructure 执行失败:${firstLine(e && e.message) || String(e)}`);

@@ -10,7 +10,7 @@
 import { basename, join, dirname, relative, resolve } from 'node:path';
 import {
   acquireRepoLock, assertNoSymlinkComponents, assertNotSymlinkFile, backupFile, firstLine, readFileSafe,
-  releaseRepoLock, stamp, templatesDir, toolError as err, toolOk as ok, writeFileAtomic,
+  stamp, templatesDir, toolError as err, toolOk as ok, writeFileAtomic,
 } from '../util.mjs';
 import {
   ensureCollabManifestConfig,
@@ -77,7 +77,7 @@ const relaySyncCollabConfigUpgrade = async (root, initialGuard) => {
       '入口投影与其他仓库写入仍受活跃绑定保护;请在 run 结算后重跑 relay_sync 完成其余对账。',
     ].join('\n'));
   } finally {
-    await releaseRepoLock(root, sLock.token);
+    await sLock.release();
   }
 };
 
@@ -445,7 +445,7 @@ export const relaySync = async (args = {}) => {
     lines.push('', '下一步:可运行 relay_verify 复核 R1(入口文件标记)。');
     return ok(lines.join('\n'));
     } finally {
-      await releaseRepoLock(root, sLock.token);
+      await sLock.release();
     }
   } catch (e) {
     return err(`relay_sync 执行失败:${firstLine(e && e.message) || String(e)}`);

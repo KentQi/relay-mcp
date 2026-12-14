@@ -34,10 +34,10 @@ import {
   resolveRelayRoots, rollbackTaskWorktree, touchWorktree, upsertWorktreeRecord,
 } from './worktree.mjs';
 import {
+  CollabStore,
   checkLegacyWriter,
   registerCollabSessionBridge,
   verifyCollabPublishAuthorization,
-  withCollabRepositoryAdmission,
 } from './collab/store.mjs';
 import { validateCollabExecutionFenceHandle } from './collab/execution-fence.mjs';
 
@@ -2235,9 +2235,46 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
     gateExecutionRoot,
     acceptanceOptions,
   );
+  // {{evidence}} 的数据源:此刻 verify 与验收均已通过(否则已提前返回),它们就是提交信息的证据
+  const evidenceLine = evidenceSummary(controlResults, taskResults, acc);
+
+  // 2.6 仓库级写锁(H-C):TASKS/LOG 的读改写从此处到提交完成必须独占——
+  // 两个会话并发出场时,败者的更新曾基于旧快照覆写胜者(实测丢更新)。持锁期间心跳(util 锁协议)
+  // 让长临界区不再被 120s stale 规则误判;关键写点前用 fencing 复核锁仍属于本会话。
+  let exitLock;
+  try {
+    exitLock = await acquireRepoLock(root, `session-end:${model}`);
+  } catch (e) {
+    out.push('## 并发出场:被拒 — 未提交', '',
+      `获取仓库写锁失败(可能是 .relay 目录/锁路径异常):${e?.message || String(e)}`, '',
+      '修复:确认 .relay 是仓库内普通目录、锁文件不是符号链接后重试。');
+    return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+  }
+  if (!exitLock.ok) {
+    out.push('## 并发出场:被拒 — 未提交', '',
+      `另一会话(**${exitLock.holder}**)正在本仓库出场/认领(锁已持有约 ${Math.round(exitLock.ageMs / 1000)}s)。`, '',
+      '修复:等待对方出场完成后重跑 relay_session_end;若确认对方已崩溃,锁超过 2 分钟会自动可接管。');
+    return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+  }
+
+  const sessionAdmissionStore = new CollabStore({ controlRoot: root });
+  const withSessionStoreAdmission = (callback) =>
+    sessionAdmissionStore.withSessionEndAdmission({
+      controlRoot: root,
+      lock: exitLock,
+    }, callback);
+
+  try {
+    return await withSessionStoreAdmission(async () => {
+  const fenceAtStart = await exitLock.check();
+  if (!fenceAtStart.held) {
+    out.push('## 并发出场:被拒 — 未提交', '', `仓库写锁在出场前被接管(${fenceAtStart.warning || '锁已不属于当前会话'}),未做任何写入;请重试。`);
+    await exitLock.release();
+    return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
+  }
   if (collabFinalizeActive && typeof collabFinalize.onAcceptance === 'function') {
     try {
-      await collabFinalize.onAcceptance({
+      await withSessionStoreAdmission(() => collabFinalize.onAcceptance({
         candidateId: collabFinalize.candidateId,
         treeSha: collabFinalize.treeSha || null,
         acceptanceRoot: gateExecutionRoot,
@@ -2261,7 +2298,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
           })),
         })),
         acceptedAt: nowIso(),
-      });
+      }));
     } catch (error) {
       out.push('## 协作验收落账失败 — 未提交', '',
         `候选验收通过,但持久化验收证据失败:${flattenText(error?.message || String(error)).slice(0, 500)}`, '',
@@ -2277,39 +2314,9 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
       };
     }
   }
-  // {{evidence}} 的数据源:此刻 verify 与验收均已通过(否则已提前返回),它们就是提交信息的证据
-  const evidenceLine = evidenceSummary(controlResults, taskResults, acc);
-
-  // 2.6 仓库级写锁(H-C):TASKS/LOG 的读改写从此处到提交完成必须独占——
-  // 两个会话并发出场时,败者的更新曾基于旧快照覆写胜者(实测丢更新)。持锁期间心跳(util 锁协议)
-  // 让长临界区不再被 120s stale 规则误判;关键写点前用 fencing 复核锁仍属于本会话。
-  let exitLock;
-  try {
-    exitLock = await acquireRepoLock(root, `session-end:${model}`);
-  } catch (e) {
-    out.push('## 并发出场:被拒 — 未提交', '',
-      `获取仓库写锁失败(可能是 .relay 目录/锁路径异常):${e?.message || String(e)}`, '',
-      '修复:确认 .relay 是仓库内普通目录、锁文件不是符号链接后重试。');
-    return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
-  }
-  if (!exitLock.ok) {
-    out.push('## 并发出场:被拒 — 未提交', '',
-      `另一会话(**${exitLock.holder}**)正在本仓库出场/认领(锁已持有约 ${Math.round(exitLock.ageMs / 1000)}s)。`, '',
-      '修复:等待对方出场完成后重跑 relay_session_end;若确认对方已崩溃,锁超过 2 分钟会自动可接管。');
-    return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
-  }
-
-  try {
-    return await withCollabRepositoryAdmission(root, exitLock, async () => {
-  const fenceAtStart = await exitLock.check();
-  if (!fenceAtStart.held) {
-    out.push('## 并发出场:被拒 — 未提交', '', `仓库写锁在出场前被接管(${fenceAtStart.warning || '锁已不属于当前会话'}),未做任何写入;请重试。`);
-    await exitLock.release();
-    return { content: [{ type: 'text', text: out.join('\n') }], isError: true };
-  }
   if (collabFinalizeActive && typeof collabFinalize.preflight === 'function') {
     try {
-      await collabFinalize.preflight();
+      await withSessionStoreAdmission(() => collabFinalize.preflight());
     } catch (error) {
       out.push('## 协作候选校验失败 — 未提交', '',
         `获得仓库写锁后复核失败:${flattenText(error?.message || String(error)).slice(0, 500)}`, '',
@@ -2367,7 +2374,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
   }
   if (collabFinalizeActive && typeof collabFinalize.precommitCheck === 'function') {
     try {
-      await collabFinalize.precommitCheck();
+      await withSessionStoreAdmission(() => collabFinalize.precommitCheck());
     } catch (error) {
       out.push('## 协作候选校验失败 — 未提交', '',
         `正式提交前复核失败:${flattenText(error?.message || String(error)).slice(0, 500)}`, '',
@@ -3109,7 +3116,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
       const resultHead = collabResultOnly
         ? await gitRun(root, 'rev-parse', 'HEAD')
         : null;
-      await collabFinalize.onPublishEvidence({
+      await withSessionStoreAdmission(() => collabFinalize.onPublishEvidence({
         runId: collabFinalize.runId,
         finalizeId: collabFinalize.finalizeId,
         candidateId: collabFinalize.candidateId,
@@ -3131,7 +3138,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
           : !!controlCommit,
         registryCompleted: collabResultOnly || !!(doneTask && managedCommit),
         acceptedAt: nowIso(),
-      });
+      }));
     }
     const claimTokens = doneTaskIds.length ? doneTaskIds : [];
     const releasedNotes = [];
