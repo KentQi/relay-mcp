@@ -18,6 +18,39 @@ const DIRECTORY_IDENTITY_FIELDS = Object.freeze([
   'birthtimeNs',
 ]);
 const DIRECTORY_IDENTITY_CAPABILITY = 'stable_directory_identity';
+const OBSERVATION_FIELDS = Object.freeze([
+  'version',
+  'revision',
+  'verified',
+  'backend',
+  'workspaceRoot',
+  'writeScope',
+  'tempRoot',
+  'userId',
+  'grantVersion',
+  'denyReadRoots',
+  'readMode',
+  'readPaths',
+  'env',
+  'network',
+  'networkPolicy',
+  'bindingDigest',
+]);
+const OBSERVATION_AUTHORITY_FIELDS = Object.freeze([
+  'version',
+  'revision',
+  'runId',
+  'planRevision',
+  'nodeId',
+  'nodeRevision',
+  'participantId',
+  'adapterId',
+  'grantVersion',
+  'mode',
+  'task',
+  'controlRoot',
+]);
+const SHA256_RE = /^sha256:[a-f0-9]{64}$/;
 
 export const isTrustedCollabExecutionFence = (value) =>
   TRUSTED_FENCE_IDENTITY.has(value);
@@ -35,6 +68,40 @@ const success = (status, details = {}) => ({
   status,
   ...details,
 });
+
+const normalizedObservation = (value) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return Object.fromEntries(
+    OBSERVATION_FIELDS
+      .filter((field) => Object.hasOwn(value, field))
+      .map((field) => [field, structuredClone(value[field])]),
+  );
+};
+
+export const createCollabExecutionFenceObservation = (value, binding = {}) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = normalizedObservation(value);
+  if (
+    !record
+    || record.version !== 1
+    || typeof record.tempRoot !== 'string'
+    || !Number.isInteger(binding.revision)
+    || binding.revision < 1
+  ) {
+    return null;
+  }
+  const authority = Object.fromEntries(
+    OBSERVATION_AUTHORITY_FIELDS.map((field) => [field, structuredClone(binding[field])]),
+  );
+  const fence = {
+    ...record,
+    revision: binding.revision,
+  };
+  return {
+    ...fence,
+    bindingDigest: collabConstraintsDigest({ fence, authority }),
+  };
+};
 
 const sessionFenceMismatch = (message, details = null) =>
   failure(
@@ -237,6 +304,7 @@ export const validateCollabExecutionFenceObservation = async (
   value,
   {
     expected = null,
+    expectedObservation = null,
     workspaceRoot = null,
     writeScope = null,
     userId,
@@ -286,6 +354,17 @@ export const validateCollabExecutionFenceObservation = async (
   ) {
     return sessionFenceMismatch('session execution fence writeScope changed');
   }
+  if (
+    value.version !== 1
+    || !Number.isInteger(value.revision)
+    || value.revision < 1
+    || typeof value.tempRoot !== 'string'
+    || !SHA256_RE.test(String(value.bindingDigest || ''))
+  ) {
+    return sessionFenceMismatch(
+      'session execution fence observation schema or binding is invalid',
+    );
+  }
   const [liveRoot, requestedRoot] = await Promise.all([
     realpath(value.workspaceRoot).catch(() => null),
     realpath(workspaceRoot).catch(() => null),
@@ -303,6 +382,38 @@ export const validateCollabExecutionFenceObservation = async (
     && value.grantVersion !== expectedGrantVersion
   ) {
     return sessionFenceMismatch('session execution fence grant version changed');
+  }
+  if (typeof expected.tempRoot === 'string') {
+    const [observedTempRoot, expectedTempRoot] = await Promise.all([
+      realpath(value.tempRoot).catch(() => null),
+      realpath(expected.tempRoot).catch(() => null),
+    ]);
+    if (!observedTempRoot || observedTempRoot !== expectedTempRoot) {
+      return sessionFenceMismatch('session execution fence temp identity changed');
+    }
+  }
+  if (!expectedObservation) {
+    return sessionFenceMismatch(
+      'authoritative execution fence observation is required',
+    );
+  }
+  const observed = normalizedObservation(value);
+  const authoritative = normalizedObservation(expectedObservation);
+  if (
+    !authoritative
+    || authoritative.version !== 1
+    || !Number.isInteger(authoritative.revision)
+    || authoritative.revision < 1
+    || typeof authoritative.tempRoot !== 'string'
+    || !SHA256_RE.test(String(authoritative.bindingDigest || ''))
+    || !observed
+    || observed.version !== authoritative.version
+    || observed.revision !== authoritative.revision
+    || observed.tempRoot !== authoritative.tempRoot
+    || !SHA256_RE.test(String(observed.bindingDigest || ''))
+    || collabConstraintsDigest(observed) !== collabConstraintsDigest(authoritative)
+  ) {
+    return sessionFenceMismatch('session execution fence binding digest changed');
   }
   return success('observed', {
     requirement: 'executionFence',

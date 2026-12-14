@@ -312,6 +312,47 @@ const withCollabWriteAdmission = async (root, holder, callback) => {
   }
 };
 
+const withRepositoryAdmission = async (
+  controlRoot,
+  lock,
+  callback,
+  label = 'repository',
+) => {
+  if (typeof callback !== 'function') {
+    fail('invalid_transaction', `${label} admission callback must be a function`);
+  }
+  if (!lock || typeof lock.check !== 'function') {
+    fail('collab_admission_busy', `${label} admission lock handle is unavailable`);
+  }
+  const root = await canonicalRoot(controlRoot);
+  let current;
+  try {
+    current = await lock.check();
+  } catch (error) {
+    fail(
+      'collab_admission_busy',
+      `${label} admission cannot be verified: ${error?.message || String(error)}`,
+      { retryable: true, cause: error },
+    );
+  }
+  if (!current?.ok || !current?.held) {
+    fail(
+      'collab_admission_busy',
+      `${label} admission was lost before publication: ${
+        current?.warning || 'lock ownership is unavailable'
+      }`,
+      { retryable: true, holder: current?.holder || null },
+    );
+  }
+  return collabAdmissionContext.run({ root, lock }, callback);
+};
+
+export const withCollabRepositoryAdmission = (
+  controlRoot,
+  lock,
+  callback,
+) => withRepositoryAdmission(controlRoot, lock, callback);
+
 const assertPrivateDirectory = async (dir, label) => {
   const info = await lstat(dir).catch((error) => {
     fail('private_directory_unavailable', `${label} is unavailable: ${error?.message || String(error)}`);
@@ -2467,33 +2508,7 @@ export class CollabStore {
     controlRoot = this.controlRoot,
     lock,
   } = {}, callback) {
-    if (typeof callback !== 'function') {
-      fail('invalid_transaction', 'coordinator admission callback must be a function');
-    }
-    if (!lock || typeof lock.check !== 'function') {
-      fail('collab_admission_busy', 'coordinator admission lock handle is unavailable');
-    }
-    const root = await canonicalRoot(controlRoot);
-    let current;
-    try {
-      current = await lock.check();
-    } catch (error) {
-      fail(
-        'collab_admission_busy',
-        `coordinator admission cannot be verified: ${error?.message || String(error)}`,
-        { retryable: true, cause: error },
-      );
-    }
-    if (!current?.ok || !current?.held) {
-      fail(
-        'collab_admission_busy',
-        `coordinator admission was lost before publication: ${
-          current?.warning || 'lock ownership is unavailable'
-        }`,
-        { retryable: true, holder: current?.holder || null },
-      );
-    }
-    return collabAdmissionContext.run({ root, lock }, callback);
+    return withRepositoryAdmission(controlRoot, lock, callback, 'coordinator');
   }
 
   async initializeRun(runId, state) {

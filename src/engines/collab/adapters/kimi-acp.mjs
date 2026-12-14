@@ -11,6 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createTurnObservations } from './turn-observations.mjs';
+import { createAdapterCapabilityFacade } from '../adapter-facade.mjs';
 import {
   OBSERVABLE_ADAPTER_OPERATIONS,
   collabConstraintsDigest,
@@ -40,6 +41,7 @@ const DEFAULT_CONTROL_TIMEOUT_MS = 30_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000;
 const MAX_CONTROL_TIMEOUT_MS = 5 * 60_000;
 const MAX_PROMPT_TIMEOUT_MS = 4 * 60 * 60_000;
+const REGISTERED_KIMI_ADAPTERS = new WeakMap();
 
 const REVERSE_DENIED_METHODS = new Set([
   'fs/read_text_file',
@@ -558,11 +560,16 @@ export const createKimiAcpAdapter = (options = {}) => {
     identityDigest: fenceCheck.identity
       ? collabConstraintsDigest(fenceCheck.identity)
       : null,
+    expectedObservation: fenceCheck.expectedObservation || null,
+    observationDigest: fenceCheck.expectedObservation
+      ? collabConstraintsDigest(fenceCheck.expectedObservation)
+      : null,
   });
 
   const sameFenceBinding = (left, right) => (
     left?.fence === right?.fence
     && left?.identityDigest === right?.identityDigest
+    && left?.observationDigest === right?.observationDigest
   );
 
   const fenceBindingMismatch = () => capabilityError(
@@ -845,6 +852,9 @@ export const createKimiAcpAdapter = (options = {}) => {
       return success('verified', {
         fence: candidate,
         identity: checked.filesystemIdentity,
+      expectedObservation: context.executionFenceObservation
+        ? structuredClone(context.executionFenceObservation)
+        : null,
       });
     }
     if (
@@ -904,6 +914,9 @@ export const createKimiAcpAdapter = (options = {}) => {
         kind: 'injected',
         workspaceRoot: cwd,
       }),
+      expectedObservation: context.executionFenceObservation
+        ? structuredClone(context.executionFenceObservation)
+        : null,
     });
   };
 
@@ -1797,6 +1810,7 @@ export const createKimiAcpAdapter = (options = {}) => {
             writeScope: session.writeScope,
             userId: session.userId,
             grantVersion: session.grantVersion,
+            expectedObservation: transportFenceBinding.expectedObservation,
           },
         );
         if (observation.ok) launchFence = transportFenceBinding.fence;
@@ -1998,6 +2012,10 @@ export const createKimiAcpAdapter = (options = {}) => {
         writeScope: session.writeScope,
         userId: session.userId,
         grantVersion: session.grantVersion,
+        executionFenceObservation:
+          session.executionFence === transportFenceBinding?.fence
+            ? transportFenceBinding.expectedObservation
+            : null,
       }, session.cwd);
       if (!fenceCheck.ok) {
         return {
@@ -2520,7 +2538,32 @@ export const createKimiAcpAdapter = (options = {}) => {
     },
   };
 
-  return Object.freeze(adapter);
+  const authority = Object.freeze({
+    kind: 'kimi-acp',
+    adapterId: adapter.adapterId,
+    operations: Object.freeze([...(capability?.operations || [])]),
+  });
+  adapter.createRestrictedFacade = (allowedOperations) => {
+    const facade = createAdapterCapabilityFacade(
+      adapter,
+      capability,
+      allowedOperations,
+    );
+    REGISTERED_KIMI_ADAPTERS.set(facade, Object.freeze({
+      kind: authority.kind,
+      adapterId: authority.adapterId,
+      operations: Object.freeze([...new Set(allowedOperations)]),
+    }));
+    return facade;
+  };
+  const frozen = Object.freeze(adapter);
+  REGISTERED_KIMI_ADAPTERS.set(frozen, authority);
+  return frozen;
 };
+
+export const registeredKimiAcpAdapterAuthority = (adapter) =>
+  adapter && typeof adapter === 'object'
+    ? REGISTERED_KIMI_ADAPTERS.get(adapter) || null
+    : null;
 
 export const createKimiAcpAdapterFactory = createKimiAcpAdapter;

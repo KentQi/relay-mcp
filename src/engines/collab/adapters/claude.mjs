@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { ADAPTER_OPERATIONS } from '../contract.mjs';
-import { createCliAdapter, resolveAdapterBinary } from './registry.mjs';
+import {
+  createOfficialClaudeCliAdapter,
+  resolveAdapterBinary,
+} from './registry.mjs';
 
 export const CLAUDE_DEFAULT_BINARY = 'claude';
 const SESSION_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export const createClaudeAdapter = (options = {}) =>
-  createCliAdapter({
+  createOfficialClaudeCliAdapter({
     adapterId: 'claude-code',
     binary: resolveAdapterBinary({
       binary: options.binary,
@@ -22,8 +25,14 @@ export const createClaudeAdapter = (options = {}) =>
     normalizeSessionId: (value) => SESSION_UUID_RE.test(String(value || '')) ? String(value) : null,
     operations: ADAPTER_OPERATIONS.filter((operation) => operation !== 'respondPermission'),
     nativeResumeAvailable: options.nativeResumeAvailable ?? true,
+    terminationGraceMs: options.terminationGraceMs,
     probeVerifier: options.probeVerifier,
     runCommand: options.runCommand,
+    respondPermission: options.respondPermission,
+    permissionResponder: options.permissionResponder,
+    readEvents: options.readEvents,
+    cancelTurn: options.cancelTurn,
+    closeSession: options.closeSession,
     env: options.env,
     cwd: options.cwd,
     profile: {

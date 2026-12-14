@@ -30,6 +30,9 @@ import {
   deferred,
 } from './fixtures/collab/synthetic-scheduler-adapter.mjs';
 import {
+  FixtureSchedulerRuntime,
+} from './fixtures/collab/fixture-scheduler-runtime.mjs';
+import {
   createCliAdapter,
   defaultCommandRunner,
 } from '../src/engines/collab/adapters/registry.mjs';
@@ -163,7 +166,19 @@ const differentStrongProcessStartToken = async (pid) => {
   assert.fail(`no synthetic process generation fixture for ${process.platform}`);
 };
 
-const load = async (specifier) => import(`${specifier}?test=${Date.now()}-${Math.random()}`);
+const load = async (specifier) => {
+  const loaded = await import(`${specifier}?test=${Date.now()}-${Math.random()}`);
+  if (specifier !== COORDINATOR_MODULE) return loaded;
+  return {
+    ...loaded,
+    startCoordinator: (options = {}) => loaded.startCoordinator({
+      ...options,
+      runtimeFactory:
+        options.runtimeFactory
+        || ((runtimeOptions) => new FixtureSchedulerRuntime(runtimeOptions)),
+    }),
+  };
+};
 
 const installStableProcessInventory = async (root, entries) => {
   const previousPath = process.env.PATH;
