@@ -842,6 +842,7 @@ export const REPO_LOCK_REL = '.relay/relay.lock';
 export const STALE_REPO_LOCK_MS = 120_000;
 export const LOCK_VERSION = 2;
 const frameworkLockHandles = new WeakMap();
+const repoAdmissionMint = Symbol('repo-admission-mint');
 // 心跳:持锁期间定期刷新锁文件 mtime,长任务(cleanup 逐 worktree git status 等)不会被 120s 判死;
 // 空/半初始化锁的接管宽限:远大于 open→write 的窗口,避免把「刚创建还没写完」的锁误判为崩溃残留。
 const numEnv = (name, fallback, min) => {
@@ -1004,7 +1005,7 @@ const sameFileIdentity = (snapshot, identity) => !!snapshot && !!identity
 //   · 持锁心跳(默认 20s,unref,可用 heartbeat:false 关闭):长临界区不会被 120s stale 规则判死;
 //     认领锁刻意关闭心跳以保留 240min TTL 的崩溃恢复语义
 //   · check()/fencing:写前复核 token 仍是自己的,被接管时拒绝写入
-export const acquireFileLock = async (root, relPath, holder, {
+const acquireFileLockInternal = async (root, relPath, holder, {
   staleMs = STALE_REPO_LOCK_MS,
   waitMs = 0,
   sameHolder = null,
@@ -1013,7 +1014,7 @@ export const acquireFileLock = async (root, relPath, holder, {
   heartbeat = true,
   ttlMinutes = null,
   mode = null,
-} = {}) => {
+} = {}, mint = null) => {
   const rootAbs = path.resolve(root);
   const file = path.join(rootAbs, relPath);
   // 目录链(排除锁文件本身)不得含符号链接;锁文件本身若已存在必须是普通文件(不能是 symlink/目录)。
@@ -1032,12 +1033,44 @@ export const acquireFileLock = async (root, relPath, holder, {
     try {
       handle = await fsOpen2(file, 'wx', mode == null ? undefined : mode);
       opened = true;
-      await handle.writeFile(serializeLock({ holder, token, acquiredAt, ttlMinutes: newLockTtl }), 'utf8');
+      const lockContent = serializeLock({ holder, token, acquiredAt, ttlMinutes: newLockTtl });
+      await handle.writeFile(lockContent, 'utf8');
+      const descriptorIdentity = portableFileIdentity(await handle.stat());
+      if (relPath === REPO_LOCK_REL && !descriptorIdentity) {
+        throw new Error(`${label}所在平台无法证明稳定的 dev/inode 身份`);
+      }
       await handle.close();
       handle = null;
       // 内容已完整落盘:此后(含 mint 身份失败)不再按路径 unlink,避免误删已被替换的锁文件。
       opened = false;
-      return await makeLockHandle({ root: rootAbs, relPath, file, token, holder, created: true, tookOver, label, heartbeat });
+      if (
+        process.env.RELAY_TEST_HOOKS === '1'
+        && process.env.RELAY_TEST_LOCK_MINT_SIGNAL
+      ) {
+        await writeFile(process.env.RELAY_TEST_LOCK_MINT_SIGNAL, '', 'utf8');
+        const waitUntil = Date.now() + 10_000;
+        while (Date.now() < waitUntil) {
+          if (
+            process.env.RELAY_TEST_LOCK_MINT_GO
+            && await pathExists(process.env.RELAY_TEST_LOCK_MINT_GO)
+          ) break;
+          await new Promise((done) => setTimeout(done, 10));
+        }
+      }
+      return await makeLockHandle({
+        root: rootAbs,
+        relPath,
+        file,
+        token,
+        holder,
+        created: true,
+        tookOver,
+        label,
+        heartbeat,
+        repoAdmissionMinted: mint === repoAdmissionMint,
+        sourceIdentity: descriptorIdentity,
+        sourceRaw: lockContent,
+      });
     } catch (e) {
       if (handle) { await handle.close().catch(() => {}); handle = null; }
       if (!e || e.code !== 'EEXIST') {
@@ -1075,13 +1108,36 @@ export const acquireFileLock = async (root, relPath, holder, {
     if (sameHolder && sameHolder(snap.info.holder)) {
       // 同持有者幂等:沿用既有 token;旧格式缺 token 时原子补写(不再用非原子 writeFile)
       let adoptToken = snap.info.token;
+      let adoptedSnapshot = snap;
       if (!adoptToken) {
         adoptToken = token;
         await writeFileAtomic(file, serializeLock({
           holder: lockHolder, token: adoptToken, acquiredAt: snap.info.acquiredAt || acquiredAt, ttlMinutes: newLockTtl,
         }), { label, expectedHash: sha256Hex(snap.raw), mode });
+        adoptedSnapshot = await readLockSnapshot(file);
+        if (
+          !adoptedSnapshot
+          || adoptedSnapshot.unsafe
+          || adoptedSnapshot.info.token !== adoptToken
+          || adoptedSnapshot.info.holder !== lockHolder
+        ) {
+          throw new Error(`${label}在补写 token 后无法建立稳定归属`);
+        }
       }
-      return await makeLockHandle({ root: rootAbs, relPath, file, token: adoptToken, holder: lockHolder, created: false, tookOver: '', label, heartbeat });
+      return await makeLockHandle({
+        root: rootAbs,
+        relPath,
+        file,
+        token: adoptToken,
+        holder: lockHolder,
+        created: false,
+        tookOver: '',
+        label,
+        heartbeat,
+        repoAdmissionMinted: mint === repoAdmissionMint,
+        sourceIdentity: portableFileIdentity(adoptedSnapshot),
+        sourceRaw: adoptedSnapshot.raw,
+      });
     }
     const halfInitialized = !snap.info.token;
     // 空锁仍走 mtime 宽限期(acquiredAt 不存在);完整认领锁只按 acquiredAt 的精确毫秒裁决。
@@ -1126,12 +1182,36 @@ export const acquireFileLock = async (root, relPath, holder, {
   }
 };
 
-const makeLockHandle = async ({ root, relPath, file, token, holder, created, tookOver, label, heartbeat = true }) => {
+export const acquireFileLock = async (root, relPath, holder, options = {}) =>
+  acquireFileLockInternal(root, relPath, holder, options);
+
+const makeLockHandle = async ({
+  root,
+  relPath,
+  file,
+  token,
+  holder,
+  created,
+  tookOver,
+  label,
+  heartbeat = true,
+  repoAdmissionMinted = false,
+  sourceIdentity = null,
+  sourceRaw = '',
+}) => {
   const initialSnapshot = await readLockSnapshot(file);
   if (!initialSnapshot || initialSnapshot.unsafe) {
     throw new Error(`${label}在获取后无法建立稳定文件身份`);
   }
-  const identity = portableFileIdentity(initialSnapshot);
+  if (
+    initialSnapshot.raw !== sourceRaw
+    || initialSnapshot.info.token !== token
+    || initialSnapshot.info.holder !== holder
+    || (sourceIdentity && !sameFileIdentity(initialSnapshot, sourceIdentity))
+  ) {
+    throw new Error(`${label}在获取后路径身份或内容已变化`);
+  }
+  const identity = sourceIdentity || portableFileIdentity(initialSnapshot);
   if (relPath === REPO_LOCK_REL && !identity) {
     throw new Error(`${label}所在平台无法证明稳定的 dev/inode 身份`);
   }
@@ -1207,6 +1287,7 @@ const makeLockHandle = async ({ root, relPath, file, token, holder, created, too
     holder,
     identity,
     raw: acquiredContent,
+    repoAdmissionMinted,
   }));
   return handle;
 };
@@ -1225,6 +1306,20 @@ export const releaseFileLock = async (
   if (snap && snap.error) return { ok: false, released: false, warning: `${label}释放失败:${snap.error?.message || String(snap.error)}` };
   if (!snap) return { ok: true, released: false, warning: '' };
   if (snap.unsafe) return { ok: false, released: false, warning: `${label}路径在读取期间变为${lockUnsafeReason(snap.unsafe)},拒绝释放:${file}` };
+  if (
+    relPath === REPO_LOCK_REL
+    && (
+      !expected?.identity
+      || typeof expected.raw !== 'string'
+      || typeof expected.holder !== 'string'
+    )
+  ) {
+    return {
+      ok: false,
+      released: false,
+      warning: `${label}必须由已获取的 handle 携带身份凭据释放,拒绝仅凭 token 删除`,
+    };
+  }
   if (expected?.identity && !sameFileIdentity(snap, expected.identity)) {
     return {
       ok: false,
@@ -1316,6 +1411,7 @@ export const verifyRepoLockHandle = async (root, lock, { holderPrefix = '' } = {
   if (
     !provenance
     || provenance.relPath !== REPO_LOCK_REL
+    || provenance.repoAdmissionMinted !== true
     || (holderPrefix && !provenance.holder.startsWith(holderPrefix))
   ) {
     return {
@@ -1354,9 +1450,36 @@ export const verifyRepoLockHandle = async (root, lock, { holderPrefix = '' } = {
 
 // —— 仓库级写锁(H-C):序列化一切 TASKS/LOG 的读改写(session_end / claim / restructure / sync)——
 // 单任务认领锁不覆盖 TASKS.md 本体;两个会话并发读改写会互相吞更新(实测复现过)。
-export const acquireRepoLock = async (root, holder, { waitMs = 15_000 } = {}) => acquireFileLock(
-  root, REPO_LOCK_REL, holder, { staleMs: STALE_REPO_LOCK_MS, waitMs, label: '仓库写锁' },
+export const acquireRepoLock = async (root, holder, { waitMs = 15_000 } = {}) => acquireFileLockInternal(
+  root,
+  REPO_LOCK_REL,
+  holder,
+  { staleMs: STALE_REPO_LOCK_MS, waitMs, label: '仓库写锁' },
+  repoAdmissionMint,
 );
 
-// 兼容旧调用方:返回 {ok,released,warning}(原先布尔值);旧 token 不能释放新持有者的锁。
-export const releaseRepoLock = async (root, token) => releaseFileLock(root, REPO_LOCK_REL, token, '仓库写锁');
+// 仓库写锁只接受本模块铸造且身份仍匹配的 handle;token 字符串不再构成释放凭据。
+export const releaseRepoLock = async (root, lock) => {
+  const provenance = lock && typeof lock === 'object'
+    ? frameworkLockHandles.get(lock)
+    : null;
+  if (
+    !provenance
+    || provenance.relPath !== REPO_LOCK_REL
+    || provenance.repoAdmissionMinted !== true
+  ) {
+    return {
+      ok: false,
+      released: false,
+      warning: '仓库写锁释放必须传入已获取的 repository lock handle,拒绝仅凭 token 删除',
+    };
+  }
+  const current = await verifyRepoLockHandle(root, lock);
+  if (!current.ok) {
+    return { ok: false, released: false, warning: current.warning };
+  }
+  if (!current.held) {
+    return { ok: true, released: false, warning: current.warning || '' };
+  }
+  return lock.release();
+};
