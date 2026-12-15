@@ -890,6 +890,14 @@ test('native_execution_backend_observation_is_explicit', async () => {
   }
 });
 
+test('fence_treats_root_metacharacters_and_glob_scope_as_literal_paths', {
+  skip: !hasSandbox ? 'requires the sandbox-exec execution fence' : false,
+}, async () => {
+  await assertExecutionFenceRootIsLiteral();
+  await assertExecutionFenceQuotedRootIsLiteral();
+  await assertExecutionFenceGlobScopeSemantics();
+});
+
 test('fence_reports_locatable_missing_filesystem_identity_capabilities', () => {
   const parent = realpathSync.native(
     mkdtempSync(path.join(tmpdir(), 'relay-fence-capability-')),

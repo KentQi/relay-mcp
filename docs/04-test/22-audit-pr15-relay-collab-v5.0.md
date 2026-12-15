@@ -395,3 +395,23 @@ CI 事实已核：push run `49112118485` 与 PR run `49112124051` 均为 15/15 s
 - 上轮报告：`docs/04-test/20-audit-pr15-relay-collab-v4.0.md`（主仓库）。
 - 复现树：v5 `/tmp/relay-pr15-v5`；v4 `/tmp/relay-pr15-v4`；增量 diff `/tmp/relay-pr15-v5-delta.diff`。
 - 本轮未修改任何代码、未运行项目全量测试、未提交。
+
+## 11. 终态（2026-12-15）
+
+验证树：`relay/T088` @ `acc7dd2`（已合并 `7ded2c3`）。每项列出钉住该缺陷的具名用例，均已在本地通过。
+
+| 编号 | 处置 | 回归用例 | 套件 | 结果 |
+|---|---|---|---|---|
+| V5-01 | 已修 | `fence_treats_root_metacharacters_and_glob_scope_as_literal_paths` | `smoke-collab-boundaries.mjs` | 通过 |
+| V5-02 | 已修 | `committed_cancel_ignores_a_late_adapter_report` | `smoke-collab-scheduler.mjs` | 通过 |
+| V5-03 | 已修 | `result_maintenance_executes_scripts_test_from_captured_control_root`、`result_maintenance_red_scripts_test_blocks_publication_without_log_write` | `smoke-collab-finalize.mjs` | 通过 |
+| V5-04 | 已修 | `kimi_prompt_timeout_cancels_and_retires_the_stale_transport_generation` | `smoke-collab-adapters.mjs` | 通过 |
+| V5-05 | 已修 | `recovery_with_provider_cursor_delivers_unconsumed_sibling_without_replaying_consumed_request`、`kimi_recovery_with_production_cursor_delivers_unconsumed_sibling` | `smoke-collab-runtime.mjs` | 通过 |
+| V5-06 | 已修 | `runtime_resume_rebuilds_from_a_nested_claude_native_unavailable_code` | `smoke-collab-runtime.mjs` | 通过 |
+| V5-07 | 已修，待 CI 确认 | `windows_normal_close_observation_is_consumed_by_process_tree_completion` | `smoke-collab-adapters.mjs` | 通过（macOS） |
+| V5-08 | 已修 | `cancel_settlement_recovers_missing_termination_evidence_after_restart`、`cancel_settlement_rejects_absent_after_active_binding_is_deleted` | `smoke-collab-coordinator.mjs` | 通过 |
+| V5-09 | 已修 | `resume_retries_an_explicitly_failed_node_within_turn_budget` | `smoke-collab-scheduler.mjs` | 通过 |
+
+- V5-01 与 V5-17 的断言原先折叠在 `native_execution_backend_observation_is_explicit` 内，本次补了上面的具名用例，原用例不变。
+- 中危 V5-10 至 V5-33：全部由 `docs/superpowers/plans/2026-12-13-pr15-v5-remediation-plan-v1.0.md` 分派到整改任务并已合并；本轮未逐项复核，平台专属项以 CI 为准。
+- 仍未解决：hosted 启动在清单窗口内遇到 node 进程新增或退出时 fail-closed 且不可重试。这是设计内行为（见 `writer_inventory_fails_closed_on_any_complete_pid_set_change`），在 node 进程频繁变动的开发机上约十分之一的启动会失败，待设计决定后处理。
