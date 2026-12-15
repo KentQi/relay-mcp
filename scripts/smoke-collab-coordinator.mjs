@@ -257,7 +257,7 @@ const writeStableProcessInventory = async (restore, entries) => {
   );
 };
 
-const installLiveProcessInventory = async (root, pids) => {
+const installLiveProcessInventory = async (root, pids, { ucommOverride = null } = {}) => {
   const previousPath = process.env.PATH;
   const fakeBin = path.join(root, 'live-process-bin');
   const realPs = process.platform === 'darwin' ? '/bin/ps' : '/usr/bin/ps';
@@ -273,7 +273,16 @@ const installLiveProcessInventory = async (root, pids) => {
     '  exit 0',
     'fi',
     'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
-    `  exec ${realPs} -p ${pidList.replaceAll(' ', ',')} -o pid=,ucomm=`,
+    ...(ucommOverride
+      ? [
+        `  for pid in ${pidList.replaceAll(' ', ',')}; do`,
+        `    echo "$pid ${ucommOverride}"`,
+        '  done',
+        '  exit 0',
+      ]
+      : [
+        `  exec ${realPs} -p ${pidList.replaceAll(' ', ',')} -o pid=,ucomm=`,
+      ]),
     'fi',
     `exec ${realPs} "$@"`,
     '',
@@ -10143,6 +10152,46 @@ test('writer_inventory_classifies_non_ascii_node_paths_under_default_locale', {
     if (foreignNode && foreignNode.exitCode == null) {
       foreignNode.kill('SIGKILL');
       await new Promise((resolve) => foreignNode.once('exit', resolve)).catch(() => {});
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_accepts_the_linux_main_thread_rename_for_node_candidates', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer main-thread rename ');
+  let child = null;
+  let restoreProcessInventory = null;
+  try {
+    const entry = path.join(root, 'src', 'idle.mjs');
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [entry], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    await sleep(150);
+    // Linux 上的 Node 会把主线程改名为 "MainThread",ps ucomm 不再是 node;
+    // 夹具把 ucomm 固定为该值,在任何 POSIX 平台复现同一形态。
+    restoreProcessInventory = await installLiveProcessInventory(root, [child.pid], {
+      ucommOverride: 'MainThread',
+    });
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const writers = await discoverLegacyWriterInventory({ controlRoot: root });
+    assert.deepEqual(writers.map((writer) => writer.pid), []);
+  } finally {
+    restoreProcessInventory?.();
+    if (child && child.exitCode == null) {
+      child.kill('SIGKILL');
+      await new Promise((resolve) => child.once('exit', resolve)).catch(() => {});
     }
     await rm(root, { recursive: true, force: true });
   }

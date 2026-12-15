@@ -1167,6 +1167,12 @@ export const discoverLegacyWriterInventory = async ({
       continue;
     }
     if (!commandLooksLikeNode(initialCommands.get(pid))) continue;
+    // Linux 上的 Node 会把主线程改名为 "MainThread",ps ucomm 因此不叫 node;
+    // 命令行本身可解析为 node 时,该 kernel name 仍视为确认。
+    if (kernelName === 'MainThread') {
+      initialNodePids.push(pid);
+      continue;
+    }
     coordinatorFailure(
       'writer_coverage_unknown',
       `initial Node writer candidate identity is unverified for pid ${pid}: ${

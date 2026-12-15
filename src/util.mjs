@@ -724,7 +724,7 @@ export const writeFileAtomic = async (
   if (dirStat && dirStat.isSymbolicLink()) {
     throw new Error(`${label || target} 所在目录是符号链接(${dir}),拒绝写入`);
   }
-  const initialStat = expectedHash == null ? null : await lstat(target).catch((e) => {
+  const initialStat = expectedHash == null ? null : await lstat(target, lockStatOptions()).catch((e) => {
     if (e?.code === 'ENOENT') return null;
     throw e;
   });
@@ -739,9 +739,9 @@ export const writeFileAtomic = async (
   const tmp = path.join(dir, `.${path.basename(target)}.relay-tmp-${process.pid}-${randomUUID()}`);
   try {
     await writeFile(tmp, content, { encoding: 'utf8', ...(mode == null ? {} : { mode }) });
-    let publishedIdentity = null;
-    if (returnIdentity) {
-      const tempStat = await lstat(tmp);
+      let publishedIdentity = null;
+      if (returnIdentity) {
+        const tempStat = await lstat(tmp, lockStatOptions());
       if (!tempStat.isFile() || tempStat.isSymbolicLink()) {
         throw new Error(`${label || target}临时发布 inode 不是稳定普通文件`);
       }
@@ -760,7 +760,7 @@ export const writeFileAtomic = async (
       // 便携式 Node 没有原子的内容 compare-and-swap。这里在发布前重读内容、inode、
       // mtime 与 size,把 check→rename 窗口压到最小;非协作写入仍可能在最后一条指令前抢入,
       // 但正常编辑器和并发 relay 进程会在确定性测试覆盖的窗口内被拒绝。
-      const finalStat = await lstat(target).catch((e) => {
+      const finalStat = await lstat(target, lockStatOptions()).catch((e) => {
         if (e?.code === 'ENOENT') return null;
         throw e;
       });
@@ -943,7 +943,7 @@ export const claimLockExpiry = (info, { now = Date.now(), defaultTtlMinutes = DE
 const readLockSnapshot = async (file) => {
   // 锁路径必须是稳定普通文件。读取前后各取一次 lstat,把 symlink/inode 替换
   // 和边读边改写压成 fail-closed,供 acquire/check/release 共用。
-  const before = await lstat(file).catch(() => null);
+  const before = await lstat(file, lockStatOptions()).catch(() => null);
   if (!before) return null;
   if (before.isSymbolicLink()) {
     return { unsafe: 'symlink', raw: '', info: { holder: '(符号链接)', token: '', acquiredAt: '', legacy: false, empty: false, corrupt: true }, ageMs: 0 };
@@ -958,7 +958,7 @@ const readLockSnapshot = async (file) => {
     if (e && e.code === 'ENOENT') return null;
     throw e;
   }
-  const after = await lstat(file).catch(() => null);
+  const after = await lstat(file, lockStatOptions()).catch(() => null);
   if (!after || after.isSymbolicLink() || !after.isFile()) {
     return {
       unsafe: !after ? 'disappeared' : (after.isSymbolicLink() ? 'symlink' : 'not-file'),
@@ -973,10 +973,10 @@ const readLockSnapshot = async (file) => {
     return { unsafe: 'changed', raw: '', info: parseLockContent(raw), ageMs: Math.max(0, Date.now() - after.mtimeMs) };
   }
   const info = parseLockContent(raw);
-  const ageMs = Math.max(0, Date.now() - after.mtimeMs);
+  const ageMs = Math.max(0, Date.now() - Number(after.mtimeMs));
   return {
     raw, info, ageMs,
-    dev: after.dev, ino: after.ino, size: after.size, mtimeMs: after.mtimeMs,
+    dev: after.dev, ino: after.ino, size: after.size, mtimeMs: Number(after.mtimeMs),
   };
 };
 
@@ -1011,6 +1011,11 @@ const portableFileIdentity = (snapshot) => {
     ? Object.freeze({ dev, ino })
     : null;
 };
+
+// Windows 的 Number 型 stat().ino 对超出 2^53 的文件 ID 会失真(常见为 0),
+// 仓库锁身份因此无法证明。锁路径的 stat 在 win32 一律走 bigint;其余平台维持
+// Number。快照内与身份间的比较全部同源同型,不存在跨类型相等比较。
+const lockStatOptions = () => (process.platform === 'win32' ? { bigint: true } : {});
 
 const sameFileIdentity = (snapshot, identity) => !!snapshot && !!identity
   && !snapshot.unsafe
@@ -1054,7 +1059,7 @@ const acquireFileLockInternal = async (root, relPath, holder, {
       opened = true;
       const lockContent = serializeLock({ holder, token, acquiredAt, ttlMinutes: newLockTtl });
       await handle.writeFile(lockContent, 'utf8');
-      const descriptorIdentity = portableFileIdentity(await handle.stat());
+      const descriptorIdentity = portableFileIdentity(await handle.stat(lockStatOptions()));
       if (relPath === REPO_LOCK_REL && !descriptorIdentity) {
         throw new Error(`${label}所在平台无法证明稳定的 dev/inode 身份`);
       }

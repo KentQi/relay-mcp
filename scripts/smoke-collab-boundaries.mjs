@@ -489,6 +489,27 @@ const assertCallerGlobalOptionsPreserveFilterDiscovery = async () => {
   });
 };
 
+// 全局身份在多数环境可经 $HOME/.gitconfig 解析;个别 Windows runner 不认该路径,
+// 此时身份注入参数必须兜底。按 git 实际解析结果双向断言,而不是假设某一条路径。
+const assertGlobalConfigIdentityArgs = async (repo) => {
+  const resolvedUser = (await trustedGitRun(repo.root, 'config', 'user.name')).stdout.trim();
+  const identityArgs = await gitIdentityArgs(repo.root);
+  if (resolvedUser) {
+    assert.deepEqual(
+      identityArgs,
+      [],
+      'identity args must be empty when git resolves a user identity',
+    );
+  } else {
+    assert.deepEqual(identityArgs, [
+      '-c',
+      'user.name=relay-bot',
+      '-c',
+      'user.email=relay-bot@localhost',
+    ]);
+  }
+};
+
 const assertGlobalGitConfigInheritance = async () => {
   await withIsolatedGitHome(async (home) => {
     const repo = createRepository();
@@ -509,7 +530,7 @@ const assertGlobalGitConfigInheritance = async () => {
         '',
       ].join('\n'));
 
-      assert.deepEqual(await gitIdentityArgs(repo.root), []);
+      assertGlobalConfigIdentityArgs(repo);
       assert.equal(
         (await trustedGitRun(repo.root, 'config', '--get', 'gpg.format')).stdout.trim(),
         'ssh',
@@ -669,7 +690,7 @@ const assertExplicitGitConfigScopesPreserved = async () => {
 
       const repo = createRepository();
       try {
-        assert.deepEqual(await gitIdentityArgs(repo.root), []);
+        assertGlobalConfigIdentityArgs(repo);
         assert.equal(
           (await trustedGitRun(repo.root, 'config', '--get', 'user.signingkey')).stdout.trim(),
           `synthetic-${scope}-signing-key`,
