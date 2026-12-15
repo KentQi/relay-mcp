@@ -21,6 +21,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { fixtureHostOptions } from './fixtures/collab/official-host-process.mjs';
+import { canonicalClaudeFixtureStdout } from './fixtures/collab/claude-fixture-stdout.mjs';
 import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
@@ -93,7 +94,13 @@ const measuredSyntheticCapability = async () => ({
 
 const createOfficialClaudeHostFixture = (runCommand) => createClaudeAdapter({
   binary: '/fixture/official-claude',
-  runCommand,
+  runCommand: async (invocation, ...rest) => {
+    const response = await runCommand(invocation, ...rest);
+    return {
+      ...response,
+      stdout: canonicalClaudeFixtureStdout(response?.stdout, invocation),
+    };
+  },
   probeVerifier: async () => ({
     ok: true,
     status: 'ready',

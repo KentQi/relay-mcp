@@ -329,9 +329,10 @@ const processAlive = (pid) => {
   }
 };
 
-const spawnCapture = async (command, args, { timeoutMs = 5_000 } = {}) => new Promise((resolve) => {
+const spawnCapture = async (command, args, { timeoutMs = 5_000, env = process.env } = {}) => new Promise((resolve) => {
   const child = spawn(command, args, {
     stdio: ['ignore', 'pipe', 'ignore'],
+    env,
   });
   let output = '';
   let settled = false;
@@ -382,8 +383,18 @@ const strongProcessStartToken = async (
   return inventory.tokens.get(pid) ?? null;
 };
 
+// macOS `ps` renders non-ASCII paths as `M-…` escapes outside a UTF-8
+// locale, which misclassifies foreign node processes as relay writers.
+const processTableEnvironment = () => (
+  process.platform === 'darwin'
+    ? { ...process.env, LC_ALL: 'en_US.UTF-8' }
+    : process.env
+);
+
 const processListSnapshot = async () => {
-  const result = await spawnCapture('ps', ['-axo', 'pid=,command=']);
+  const result = await spawnCapture('ps', ['-axo', 'pid=,command='], {
+    env: processTableEnvironment(),
+  });
   if (!result.ok) return { ok: false, processes: [], pids: [] };
   const processes = [];
   for (const line of result.output.split('\n')) {
@@ -410,7 +421,9 @@ const processListSnapshot = async () => {
 };
 
 const processKernelNameSnapshot = async () => {
-  const result = await spawnCapture('ps', ['-axo', 'pid=,ucomm=']);
+  const result = await spawnCapture('ps', ['-axo', 'pid=,ucomm='], {
+    env: processTableEnvironment(),
+  });
   if (!result.ok) {
     return { ok: false, names: new Map(), pids: [] };
   }
@@ -739,7 +752,9 @@ const macExecutableMap = async (
 const psExecutableMap = async (pids) => {
   const executables = new Map();
   if (pids.length === 0) return { executables, trusted: true };
-  const result = await spawnCapture('ps', ['-axo', 'pid=,ucomm=']);
+  const result = await spawnCapture('ps', ['-axo', 'pid=,ucomm='], {
+    env: processTableEnvironment(),
+  });
   if (!result.ok) return { executables, trusted: false };
   const requested = new Set(pids);
   for (const line of result.output.split('\n')) {

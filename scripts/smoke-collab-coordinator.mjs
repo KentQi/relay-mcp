@@ -10081,6 +10081,56 @@ test('writer_inventory_uses_node_executable_and_real_script_paths', {
   }
 });
 
+test('writer_inventory_classifies_non_ascii_node_paths_under_default_locale', {
+  skip: process.platform !== 'darwin'
+    ? 'macOS ps renders non-ASCII command paths as M- escapes under the C locale'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer non-ascii scripts ');
+  const savedEnvironment = {
+    LC_ALL: process.env.LC_ALL,
+    LANG: process.env.LANG,
+  };
+  const restoreEnvironment = () => {
+    for (const [key, value] of Object.entries(savedEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  let restoreProcessInventory = null;
+  let foreignNode = null;
+  try {
+    const workspace = path.join(root, '工作区');
+    const idleScript = path.join(workspace, 'idle.mjs');
+    await mkdir(workspace, { recursive: true });
+    await writeFile(idleScript, 'setInterval(() => {}, 1000);\n', 'utf8');
+    foreignNode = spawn(process.execPath, [idleScript], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      foreignNode.once('spawn', resolve);
+      foreignNode.once('error', reject);
+    });
+    await sleep(150);
+    process.env.LC_ALL = 'C';
+    process.env.LANG = 'C';
+    restoreProcessInventory = await installLiveProcessInventory(root, [foreignNode.pid]);
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const writers = await discoverLegacyWriterInventory({ controlRoot: root });
+    assert.deepEqual(writers.map((writer) => writer.pid), []);
+  } finally {
+    restoreProcessInventory?.();
+    restoreEnvironment();
+    if (foreignNode && foreignNode.exitCode == null) {
+      foreignNode.kill('SIGKILL');
+      await new Promise((resolve) => foreignNode.once('exit', resolve)).catch(() => {});
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('writer_inventory_fails_closed_when_live_node_executable_probe_is_unavailable', {
   skip: process.platform === 'win32'
     ? 'POSIX process inventory fixture'
