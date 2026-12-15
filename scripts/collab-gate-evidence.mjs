@@ -31,7 +31,7 @@ export const COLLAB_GATE_SUITES = Object.freeze([
   Object.freeze({ label: 'official Kimi ACP stdio', path: 'scripts/smoke-collab-kimi-acp-stdio.mjs' }),
 ]);
 
-const CASE_MANIFEST_RELATIVE_PATH = path.join(
+export const CASE_MANIFEST_RELATIVE_PATH = path.join(
   'scripts',
   'fixtures',
   'collab',
@@ -156,7 +156,9 @@ export const loadCaseInventory = ({
     throw new Error('collaboration case inventory has an unsupported contract');
   }
   if (!Array.isArray(manifest.suites) || manifest.suites.length !== COLLAB_GATE_SUITES.length) {
-    throw new Error('collaboration case inventory must declare exactly 15 suites');
+    throw new Error(
+      `collaboration case inventory must declare exactly ${COLLAB_GATE_SUITES.length} suites`,
+    );
   }
   const expectedSuites = new Map(COLLAB_GATE_SUITES.map((suite) => [suite.path, suite.label]));
   const observedPaths = manifest.suites.map((suite) => suite?.path);
@@ -203,6 +205,33 @@ export const loadCaseInventory = ({
     suiteCount: canonical.suites.length,
     caseCount: allCases.length,
   };
+};
+
+// Replaces each suite's registered cases with the cases a full run observed.
+// Capabilities and the contract are kept as written; the result must still be
+// a loadable inventory, so a renamed capability case is an error, not a silent drop.
+export const mergeObservedCaseInventory = (inventory, observedBySuite) => {
+  const suitePaths = inventory.suites.map((suite) => suite.path).sort();
+  const observedPaths = [...observedBySuite.keys()].sort();
+  if (
+    suitePaths.length !== observedPaths.length
+    || suitePaths.some((suitePath, index) => suitePath !== observedPaths[index])
+  ) {
+    throw new Error('collaboration case inventory suite set changed');
+  }
+  const merged = {
+    ...inventory,
+    suites: inventory.suites.map((suite) => ({
+      ...suite,
+      cases: [...new Set(observedBySuite.get(suite.path))].sort(),
+    })),
+  };
+  loadCaseInventory({
+    readFile: () => JSON.stringify(merged),
+    fileExists: () => true,
+    statFile: () => ({ isFile: () => true }),
+  });
+  return merged;
 };
 
 export const capabilityStatusesForPlatform = (inventory, {

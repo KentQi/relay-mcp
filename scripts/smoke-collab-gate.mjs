@@ -1,19 +1,23 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFile, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, readFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  COLLAB_GATE_SUITES,
   capabilityStatusesForPlatform,
   createOfflineExecutionEnvironment,
   createNodeTestEvidenceAccumulator,
   createSourceBinding,
   evaluateSuiteRun,
+  loadCaseInventory,
+  mergeObservedCaseInventory,
 } from './collab-gate-evidence.mjs';
 import * as gateEvidenceApi from './collab-gate-evidence.mjs';
+import { regenerateCaseInventory } from './collab-gate-cases.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const GATE = path.join(ROOT, 'scripts', 'smoke-collab.mjs');
@@ -95,26 +99,23 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
   const result = run([GATE, '--plan']);
   assert.equal(result.status, 0, result.stderr);
   const plan = JSON.parse(result.stdout);
+  const inventory = loadCaseInventory({ root: ROOT });
   assert.equal(plan.caseInventory.contract, 'relay-collab-case-inventory-v1');
-  assert.equal(plan.caseInventory.suiteCount, 15);
-  assert.equal(plan.caseInventory.caseCount, 574);
-  assert.equal(
-    plan.requiredSuites.find((suite) => suite.label === 'P1 contract').cases,
-    32,
-  );
-  assert.equal(
-    plan.requiredSuites.find((suite) => suite.label === 'P2 coordinator').cases,
-    81,
-  );
-  assert.equal(
-    plan.requiredSuites.find((suite) => suite.label === 'P7 aggregator').cases,
-    33,
-  );
+  assert.equal(plan.caseInventory.suiteCount, COLLAB_GATE_SUITES.length);
+  assert.equal(plan.caseInventory.caseCount, inventory.caseCount);
+  assert.equal(plan.caseInventory.manifestDigest, inventory.manifestDigest);
   assert.match(plan.caseInventory.manifestDigest, /^[a-f0-9]{64}$/);
-  assert.equal(
-    plan.caseInventory.capabilities['macos-sandbox'].positiveCases.length,
-    12,
+  assert.deepEqual(
+    plan.requiredSuites.map((suite) => suite.path).sort(),
+    COLLAB_GATE_SUITES.map((suite) => suite.path).sort(),
   );
+  for (const suite of inventory.suites) {
+    assert.equal(
+      plan.requiredSuites.find((item) => item.path === suite.path)?.cases,
+      suite.cases.length,
+      suite.path,
+    );
+  }
   assert.deepEqual(
     plan.caseInventory.capabilities['posix-process-tree'].platforms,
     ['darwin', 'linux'],
@@ -153,9 +154,151 @@ test('gate_plan_binds_static_case_inventory_and_platform_policy', () => {
       reasonCode: 'unsupported_platform',
     },
   );
-  assert.ok(
-    plan.caseInventory.capabilities['macos-sandbox'].negativeCases.length > 0,
+  const registered = new Set(inventory.suites.flatMap((suite) => suite.cases));
+  for (const capability of Object.values(inventory.capabilities)) {
+    assert.ok(capability.positiveCases.length > 0);
+    assert.ok(capability.negativeCases.length > 0);
+    for (const caseId of [...capability.positiveCases, ...capability.negativeCases]) {
+      assert.ok(registered.has(caseId), caseId);
+    }
+  }
+});
+
+const makeInventoryRoot = async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-case-inventory-test-'));
+  const manifestPath = path.join(
+    root,
+    'scripts',
+    'fixtures',
+    'collab',
+    'collab-gate-cases-v1.json',
   );
+  await mkdir(path.dirname(manifestPath), { recursive: true });
+  const source = await readFile(
+    path.join(ROOT, 'scripts', 'fixtures', 'collab', 'collab-gate-cases-v1.json'),
+    'utf8',
+  );
+  await writeFile(manifestPath, source, 'utf8');
+  return { root, manifestPath, source, inventory: loadCaseInventory({ root }) };
+};
+
+const planFor = (inventory) => ({
+  requiredSuites: inventory.suites.map((suite) => ({
+    path: suite.path,
+    label: suite.label,
+    cases: suite.cases.length,
+  })),
+});
+
+const observedRun = (inventory, {
+  failingSuite = null,
+  extraCase = null,
+  incompleteSuite = null,
+} = {}) => async (suitePath, evidencePath) => {
+  const suite = inventory.suites.find((item) => item.path === suitePath);
+  const cases = suite.cases.map((caseId) => ({ caseId, status: 'passed', skip: false, todo: false }));
+  if (extraCase && suitePath === inventory.suites[0].path) {
+    cases.push({ caseId: extraCase, status: 'skipped', skip: true, todo: false });
+  }
+  const incomplete = suitePath === incompleteSuite;
+  await writeFile(evidencePath, JSON.stringify({
+    contract: gateEvidenceApi.NODE_TEST_RUNNER_CONTRACT,
+    suitePath,
+    enqueued: incomplete ? ['orphan-case'] : cases.map((item) => item.caseId),
+    missingTerminal: incomplete ? ['orphan-case'] : [],
+    cases: incomplete ? [] : cases,
+  }), 'utf8');
+  return { code: suitePath === failingSuite ? 1 : 0, signal: null };
+};
+
+test('gate_fails_when_a_suite_reports_an_unregistered_case', () => {
+  const suitePath = 'scripts/fixtures/collab/gate-runner-cases.mjs';
+  const evaluation = evaluateSuiteRun({
+    suitePath,
+    requiredCases: ['gate_fixture_required_pass'],
+    processResult: { exitCode: 0, signal: null },
+    evidence: {
+      contract: gateEvidenceApi.NODE_TEST_RUNNER_CONTRACT,
+      suitePath,
+      cases: [
+        { caseId: 'gate_fixture_required_pass', status: 'passed', skip: false, todo: false },
+        { caseId: 'gate_fixture_unregistered', status: 'passed', skip: false, todo: false },
+      ],
+      enqueued: [],
+      missingTerminal: [],
+      duplicates: [],
+      summary: { success: true, counts: { tests: 2, failed: 0, skipped: 0, todo: 0 } },
+    },
+  });
+  assert.equal(evaluation.ok, false);
+  assert.equal(evaluation.code, 'unexpected_case');
+});
+
+test('gate_case_inventory_merge_rejects_a_changed_suite_set', () => {
+  const inventory = loadCaseInventory({ root: ROOT });
+  const observed = new Map(
+    inventory.suites.slice(1).map((suite) => [suite.path, suite.cases]),
+  );
+  assert.throws(() => mergeObservedCaseInventory(inventory, observed), /suite set changed/);
+});
+
+test('gate_case_inventory_merge_registers_platform_skipped_cases', async () => {
+  const { root, inventory } = await makeInventoryRoot();
+  try {
+    const extraCase = 'gate_fixture_platform_skipped_case';
+    const result = await regenerateCaseInventory({
+      root,
+      plan: planFor(inventory),
+      run: observedRun(inventory, { extraCase }),
+    });
+    assert.equal(result.ok, true);
+    const merged = loadCaseInventory({ root });
+    assert.ok(merged.suites[0].cases.includes(extraCase));
+    assert.deepEqual(merged.capabilities, inventory.capabilities);
+    assert.equal(merged.contract, inventory.contract);
+    assert.equal(merged.schemaVersion, inventory.schemaVersion);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('gate_case_writer_registers_a_failed_suite_with_complete_evidence', async () => {
+  const { root, inventory } = await makeInventoryRoot();
+  try {
+    const extraCase = 'gate_fixture_platform_skipped_case';
+    const failingSuite = inventory.suites[1].path;
+    const result = await regenerateCaseInventory({
+      root,
+      plan: planFor(inventory),
+      run: observedRun(inventory, { extraCase, failingSuite }),
+    });
+    assert.equal(result.ok, true, result.incompleteSuites?.join(', '));
+    assert.deepEqual(result.failedSuites, [failingSuite]);
+    const merged = loadCaseInventory({ root });
+    assert.ok(merged.suites[0].cases.includes(extraCase));
+    assert.deepEqual(merged.suites[1].cases, [...inventory.suites[1].cases].sort());
+    assert.deepEqual(merged.capabilities, inventory.capabilities);
+    assert.equal(merged.contract, inventory.contract);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('gate_case_writer_keeps_manifest_when_suite_evidence_is_incomplete', async () => {
+  const { root, manifestPath, source, inventory } = await makeInventoryRoot();
+  try {
+    const incompleteSuite = inventory.suites[1].path;
+    const result = await regenerateCaseInventory({
+      root,
+      plan: planFor(inventory),
+      run: observedRun(inventory, { incompleteSuite }),
+    });
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.incompleteSuites, [incompleteSuite]);
+    assert.equal(await readFile(manifestPath, 'utf8'), source);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('gate_live_codex_fence_cases_follow_macos_sandbox_platform_policy', () => {
