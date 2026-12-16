@@ -208,6 +208,7 @@
         "unknown_legacy_writer_coverage_pauses_collaboration_start",
         "unverifiable_legacy_lock_is_preserved_after_aging",
         "unverifiable_reclaimer_identity_is_preserved_and_fails_closed",
+        "windows_pipe_peer_proof_rejects_wrong_tokens_and_malformed_proofs",
         "windows_private_directory_acl_recheck_and_non_ascii_worker_paths",
         "windows_process_start_probe_unavailability_preserves_tristate_and_diagnostic",
         "windows_process_tree_identity_probe_failure_is_unconfirmable",

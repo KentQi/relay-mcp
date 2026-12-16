@@ -16292,3 +16292,28 @@ test('windows_private_directory_acl_recheck_and_non_ascii_worker_paths', {
     }
   }
 });
+
+test('windows_pipe_peer_proof_rejects_wrong_tokens_and_malformed_proofs', async () => {
+  const { createWindowsPipeChallenge, isWindowsPipeChallenge, windowsPipeServerProof, verifyWindowsPipeServerProof } = await import(pathToFileURL(
+    path.join(ROOT, 'src', 'engines', 'collab', 'windows-pipe-auth.mjs'),
+  ).href);
+  const token = 'a'.repeat(64);
+  const nonce = createWindowsPipeChallenge();
+  assert.match(nonce, /^[a-f0-9]{64}$/);
+  assert.notEqual(createWindowsPipeChallenge(), nonce);
+  assert.equal(isWindowsPipeChallenge(nonce), true);
+  assert.equal(isWindowsPipeChallenge('A'.repeat(64)), false);
+  assert.equal(isWindowsPipeChallenge('a'.repeat(63)), false);
+  assert.equal(isWindowsPipeChallenge(''), false);
+  const proof = windowsPipeServerProof(token, nonce);
+  assert.match(proof, /^[a-f0-9]{64}$/);
+  assert.equal(verifyWindowsPipeServerProof(token, nonce, proof), true);
+  assert.equal(verifyWindowsPipeServerProof('b'.repeat(64), nonce, proof), false);
+  assert.equal(verifyWindowsPipeServerProof(token, createWindowsPipeChallenge(), proof), false);
+  const flippedProof = `${proof[0] === '0' ? '1' : '0'}${proof.slice(1)}`;
+  assert.equal(verifyWindowsPipeServerProof(token, nonce, flippedProof), false);
+  assert.equal(verifyWindowsPipeServerProof(token, nonce, 'not-a-proof'), false);
+  assert.equal(verifyWindowsPipeServerProof(token, nonce, ''), false);
+  assert.equal(verifyWindowsPipeServerProof('', nonce, proof), false);
+  assert.equal(verifyWindowsPipeServerProof(token, 'short', proof), false);
+});
