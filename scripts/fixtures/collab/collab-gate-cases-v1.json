@@ -1037,7 +1037,9 @@
         "writer_inventory_classifies_non_ascii_node_paths_under_default_locale",
         "writer_inventory_uses_the_real_darwin_ucomm_fallback_command",
         "darwin_process_identity_uses_libproc_subsecond_start_time",
-        "result_workspace_release_default_macos_windows_preserves_before_delete"
+        "result_workspace_release_default_macos_windows_preserves_before_delete",
+        "result_maintenance_executes_scripts_test_from_captured_control_root",
+        "result_maintenance_red_scripts_test_blocks_publication_without_log_write"
       ],
       "negativeCases": [
         "p0_profile_limits_fail_closed_until_official_transport_is_verified",

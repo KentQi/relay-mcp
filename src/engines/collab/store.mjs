@@ -537,6 +537,9 @@ const ensurePrivateDirectory = async (dir, label) => {
 };
 
 const syncDirectory = async (dir) => {
+  // Windows rejects fsync on a directory handle (EPERM); there is no Node-level
+  // directory flush there, so the sync step is best-effort POSIX only.
+  if (process.platform === 'win32') return;
   const handle = await open(dir, 'r');
   try {
     await handle.sync();

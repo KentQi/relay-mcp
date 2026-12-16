@@ -6297,7 +6297,7 @@ test('later_rejection_cannot_unlock_an_uncertain_publication', async () => {
   assert.equal((await finalizer.cancel(fixture.runId)).code, 'publish_in_progress');
 });
 
-test('result_maintenance_executes_scripts_test_from_captured_control_root', async () => {
+test('result_maintenance_executes_scripts_test_from_captured_control_root', requiresSandbox, async () => {
   const fixture = await setupResultRun('result-scripts-test');
   await writeFile(
     path.join(fixture.controlRoot, 'package.json'),
@@ -6349,7 +6349,7 @@ test('result_maintenance_executes_scripts_test_from_captured_control_root', asyn
   assert.match(state.finalize.acceptance.acceptanceDigest, /^[a-f0-9]{64}$/);
 });
 
-test('result_maintenance_red_scripts_test_blocks_publication_without_log_write', async () => {
+test('result_maintenance_red_scripts_test_blocks_publication_without_log_write', requiresSandbox, async () => {
   const fixture = await setupResultRun('result-red-scripts-test');
   await writeFile(
     path.join(fixture.controlRoot, 'package.json'),
