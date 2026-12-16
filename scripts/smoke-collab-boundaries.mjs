@@ -1376,8 +1376,20 @@ const createRegisteredCaptureWriter = ({
 };
 
 const createCaptureLedger = async ({ repo, runId, writers }) => {
-  chmodSync(path.join(repo.root, '.relay', 'collab'), 0o700);
-  chmodSync(path.join(repo.root, '.relay', 'collab', runId), 0o700);
+  const collabDir = path.join(repo.root, '.relay', 'collab');
+  const runDir = path.join(collabDir, runId);
+  if (process.platform === 'win32') {
+    const { applyWindowsPrivateDirectoryAcl } = await import(
+      '../src/engines/collab/windows-security.mjs'
+    );
+    for (const dir of [collabDir, runDir]) {
+      const verdict = await applyWindowsPrivateDirectoryAcl(dir);
+      assert.equal(verdict.ok, true, verdict.reason);
+    }
+  } else {
+    chmodSync(collabDir, 0o700);
+    chmodSync(runDir, 0o700);
+  }
   const store = new CollabStore({ controlRoot: repo.root });
   const participants = writers.map(({ nodeId }) => ({
     participantId: `${nodeId}-participant`,

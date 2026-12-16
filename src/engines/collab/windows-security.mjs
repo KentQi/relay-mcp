@@ -228,6 +228,32 @@ const assertWindowsPrivateDirectoryUncached = async (dir) => {
   return verdict;
 };
 
+const applyWindowsPrivateDirectoryAclUncached = async (dir) => {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  let sid;
+  try {
+    sid = (await currentWindowsPrincipal()).sid;
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `cannot resolve the current Windows principal: ${error?.message || String(error)}`,
+    };
+  }
+  try {
+    await runWindowsPowerShell(APPLY_PRIVATE_ACL_SCRIPT, {
+      RELAY_WIN_PRIVATE_PATH: dir,
+      RELAY_WIN_PRIVATE_SID: sid,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `cannot apply the private Windows directory ACL: ${error?.message || String(error)}`,
+    };
+  }
+  verifiedPrivateDirectories.delete(dir);
+  return assertWindowsPrivateDirectoryUncached(dir);
+};
+
 const ensureWindowsPrivateDirectoryUncached = async (dir) => {
   const existing = await lstat(dir, { bigint: true }).catch((error) => {
     if (error?.code === 'ENOENT') return null;
@@ -284,6 +310,12 @@ export const ensureWindowsPrivateDirectory = (dir) => dedupeByDirectory(
   'ensure',
   dir,
   () => ensureWindowsPrivateDirectoryUncached(dir),
+);
+
+export const applyWindowsPrivateDirectoryAcl = (dir) => dedupeByDirectory(
+  'apply',
+  dir,
+  () => applyWindowsPrivateDirectoryAclUncached(dir),
 );
 
 export const resetWindowsPrivateDirectoryCacheForTests = () => {

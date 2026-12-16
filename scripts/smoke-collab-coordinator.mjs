@@ -2959,6 +2959,19 @@ test('init_rejects_a_symlink_ledger_without_truncating_its_target', async () => 
     const runId = 'run-symlink-ledger';
     const runDir = await store.runDir(runId);
     await mkdir(runDir, { recursive: true, mode: 0o700 });
+    if (process.platform === 'win32') {
+      const { applyWindowsPrivateDirectoryAcl } = await load(path.join(
+        ROOT,
+        'src',
+        'engines',
+        'collab',
+        'windows-security.mjs',
+      ));
+      for (const dir of [path.dirname(runDir), runDir]) {
+        const verdict = await applyWindowsPrivateDirectoryAcl(dir);
+        assert.equal(verdict.ok, true, verdict.reason);
+      }
+    }
     const external = path.join(root, 'external-target.txt');
     const original = 'must-not-be-truncated\n';
     await writeFile(external, original, 'utf8');
@@ -2984,6 +2997,19 @@ test('init_refuses_an_empty_ledger_linked_to_another_file', async () => {
     const runId = 'run-linked-ledger-init';
     const runDir = await store.runDir(runId);
     await mkdir(runDir, { recursive: true, mode: 0o700 });
+    if (process.platform === 'win32') {
+      const { applyWindowsPrivateDirectoryAcl } = await load(path.join(
+        ROOT,
+        'src',
+        'engines',
+        'collab',
+        'windows-security.mjs',
+      ));
+      for (const dir of [path.dirname(runDir), runDir]) {
+        const verdict = await applyWindowsPrivateDirectoryAcl(dir);
+        assert.equal(verdict.ok, true, verdict.reason);
+      }
+    }
     const target = path.join(root, 'unrelated-file');
     await writeFile(target, '', { mode: 0o600 });
     await link(target, path.join(runDir, 'ledger.log'));
@@ -15073,14 +15099,14 @@ test('empty_collab_directory_and_verified_result_runs_keep_legacy_writer_usable'
     const collabDir = path.join(root, '.relay', 'collab');
     await mkdir(collabDir, { recursive: true, mode: 0o700 });
     if (process.platform === 'win32') {
-      const { ensureWindowsPrivateDirectory } = await load(path.join(
+      const { applyWindowsPrivateDirectoryAcl } = await load(path.join(
         ROOT,
         'src',
         'engines',
         'collab',
         'windows-security.mjs',
       ));
-      const verdict = await ensureWindowsPrivateDirectory(collabDir);
+      const verdict = await applyWindowsPrivateDirectoryAcl(collabDir);
       assert.equal(verdict.ok, true, verdict.reason);
     } else {
       await chmod(collabDir, 0o700);
