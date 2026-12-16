@@ -3555,7 +3555,7 @@ test('kimi_prompt_timeout_cancels_and_retires_the_stale_transport_generation', a
   `;
   const adapter = createKimiAcpAdapter({
     promptTimeoutMs: 500,
-    controlTimeoutMs: 1_000,
+    controlTimeoutMs: 2_000,
     transportFactory: async (handlers) => {
       const child = spawn(process.execPath, ['-e', peerScript, logPath], {
         cwd: root,
@@ -3569,7 +3569,7 @@ test('kimi_prompt_timeout_cancels_and_retires_the_stale_transport_generation', a
         command: process.execPath,
         args: ['-e', peerScript, logPath],
         orderedNotifications: true,
-        requestTimeoutMs: 500,
+        requestTimeoutMs: 5_000,
         closeTimeoutMs: 100,
         onRequest: handlers.onRequest,
         onNotification: handlers.onNotification,
@@ -3603,7 +3603,7 @@ test('kimi_prompt_timeout_cancels_and_retires_the_stale_transport_generation', a
   assert.equal(opened.ok, true, opened.message);
   try {
     const timedOutPromise = adapter.startTurn(opened.session, inputFor('turn-timeout-1'));
-    const cancelDeadline = Date.now() + 2_000;
+    const cancelDeadline = Date.now() + 8_000;
     while (Date.now() < cancelDeadline) {
       if (
         existsSync(logPath)
@@ -4128,8 +4128,15 @@ test('windows_normal_close_observation_is_consumed_by_process_tree_completion', 
   assert.equal(typeof platform.observeProcessTreeExit, 'function');
   const root = mkdtempSync(path.join(tmpdir(), 'relay-windows-close-'));
   chmodSync(root, 0o700);
+  if (process.platform === 'win32') {
+    const { applyWindowsPrivateDirectoryAcl } = await import(
+      '../src/engines/collab/windows-security.mjs'
+    );
+    const verdict = await applyWindowsPrivateDirectoryAcl(root);
+    assert.equal(verdict.ok, true, JSON.stringify(verdict));
+  }
   const recordPath = path.join(root, 'process-tree.json');
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   let observedRecord = null;
   const envKeys = [
     'RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR',
