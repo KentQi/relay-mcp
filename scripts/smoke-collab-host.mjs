@@ -19,7 +19,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fixtureHostOptions } from './fixtures/collab/official-host-process.mjs';
 import { canonicalClaudeFixtureStdout } from './fixtures/collab/claude-fixture-stdout.mjs';
 import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
@@ -38,7 +38,13 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI_PATH = path.join(ROOT, 'src', 'cli.mjs');
 const MCP_PATH = path.join(ROOT, 'src', 'index.mjs');
 const HOST_PATH = path.join(ROOT, 'src', 'engines', 'collab', 'host.mjs');
+const HOST_URL = pathToFileURL(HOST_PATH).href;
 const COORDINATOR_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'coordinator.mjs');
+const COORDINATOR_URL = pathToFileURL(COORDINATOR_MODULE).href;
+const STORE_URL = pathToFileURL(path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs')).href;
+const WINDOWS_SECURITY_URL = pathToFileURL(
+  path.join(ROOT, 'src', 'engines', 'collab', 'windows-security.mjs'),
+).href;
 const execFile = promisify(execFileCallback);
 
 const canonicalForTest = (value) => {
@@ -677,7 +683,7 @@ const startFixtureHost = async ({ configPath, binaries }, root) => {
 };
 
 const stopDaemon = async (root) => {
-  const { stopCoordinatorDaemon } = await import(COORDINATOR_MODULE);
+  const { stopCoordinatorDaemon } = await import(COORDINATOR_URL);
   await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
 };
 
@@ -702,9 +708,7 @@ test('installed host config survives daemon restart and rejects unbound starts',
     assert.equal(started.receipt?.status, 'accepted', JSON.stringify(started.receipt));
     const runId = started.receipt.details.runId;
 
-    const { CollabStore } = await import(
-      path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs')
-    );
+    const { CollabStore } = await import(STORE_URL);
     const recoveredStart = await new CollabStore({ controlRoot: root }).recover(runId);
     assert.equal(recoveredStart.state.run.userId, 'local-user');
     assert.deepEqual(
@@ -883,7 +887,7 @@ test('first_host_key_is_atomic', async () => {
       stderr: '',
     }),
   });
-  const load = () => import(HOST_PATH).then(({ loadConfiguredCoordinatorOptions }) =>
+  const load = () => import(HOST_URL).then(({ loadConfiguredCoordinatorOptions }) =>
     loadConfiguredCoordinatorOptions({
       configPath: fixture.configPath,
       controlRoot: root,
@@ -984,7 +988,7 @@ test('host config requires the exact private 0600 file mode', async () => {
   const fixture = await makeHostFixture({ root });
   try {
     await chmod(fixture.configPath, 0o700);
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
     await assert.rejects(
       loadConfiguredCoordinatorOptions({
         configPath: fixture.configPath,
@@ -1007,7 +1011,7 @@ test('host profile rejects secret-like metadata and non-official evidence', asyn
     (binding) => binding.role === 'participant',
   );
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
     participant.adapter.profile.evidenceRef =
       `https://learn.chatgpt.com/docs/app-server/sk-ant-${'A'.repeat(28)}`;
     await writeFixtureConfig(fixture);
@@ -1075,7 +1079,7 @@ test('host permits executable symlinks after canonical validation and rejects no
       await realpath(fixture.binaries.codex),
     );
 
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
     await chmod(fixture.binaries.codex, 0o600);
     await assert.rejects(
       loadConfiguredCoordinatorOptions({
@@ -1146,9 +1150,7 @@ test('host config rotation reports a generation mismatch without stopping the ac
       configPath: fixture.configPath,
       broker: 'codex-initiator',
     });
-    const { callCoordinator, readCoordinatorEndpoint } = await import(
-      COORDINATOR_MODULE
-    );
+    const { callCoordinator, readCoordinatorEndpoint } = await import(COORDINATOR_URL);
     const before = await readCoordinatorEndpoint(root);
     const firstPing = await callCoordinator(root, { kind: 'ping' });
     assert.equal(firstPing.ok, true, JSON.stringify(firstPing));
@@ -1228,7 +1230,7 @@ test('same host runtime entry serves trusted injected official adapters through 
   );
   let handle = null;
   try {
-    const { startConfiguredCoordinator } = await import(HOST_PATH);
+    const { startConfiguredCoordinator } = await import(HOST_URL);
     handle = await startConfiguredCoordinator({
       configPath: fixture.configPath,
       controlRoot: root,
@@ -1283,9 +1285,7 @@ test('same host runtime entry serves trusted injected official adapters through 
         }),
       ]);
     } catch (error) {
-      const { CollabStore } = await import(
-        path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs')
-      );
+      const { CollabStore } = await import(STORE_URL);
       const recovered = await new CollabStore({ controlRoot: root }).recover(runId);
       throw new Error(
         `${error.message}: ${JSON.stringify(recovered.state.run.blocked || recovered.state.run.turns)}`,
@@ -1297,9 +1297,7 @@ test('same host runtime entry serves trusted injected official adapters through 
 
     let recoveredRun = null;
     for (let attempt = 0; attempt < 100; attempt += 1) {
-      const { CollabStore } = await import(
-        path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs')
-      );
+      const { CollabStore } = await import(STORE_URL);
       const store = new CollabStore({ controlRoot: root });
       const recovered = await store.recover(runId);
       recoveredRun = recovered.state.run;
@@ -1345,8 +1343,8 @@ test('hosted CLI and MCP release broker connections after preflight and invoke',
   const adapter = createSchedulerSyntheticAdapter({ adapterId: 'synthetic' });
   let handle = null;
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
-    const { startCoordinator } = await import(COORDINATOR_MODULE);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
+    const { startCoordinator } = await import(COORDINATOR_URL);
     const options = await loadConfiguredCoordinatorOptions({
       configPath: fixture.configPath,
       controlRoot: root,
@@ -1539,7 +1537,7 @@ test('a hosted start automatically runs the configured initiator and consumes a 
   });
   let handle;
   try {
-    const { startConfiguredCoordinator } = await import(HOST_PATH);
+    const { startConfiguredCoordinator } = await import(HOST_URL);
     handle = await startConfiguredCoordinator({
       configPath: fixture.configPath,
       controlRoot: root,
@@ -1558,7 +1556,7 @@ test('a hosted start automatically runs the configured initiator and consumes a 
     assert.equal(started.receipt?.status, 'accepted', started.stderr || started.stdout);
     assert.equal(started.receipt.details.returnTo.kind, 'managed');
     const runId = started.receipt.details.runId;
-    const { CollabStore } = await import(path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs'));
+    const { CollabStore } = await import(STORE_URL);
     const store = new CollabStore({ controlRoot: root });
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const { run } = (await store.recover(runId)).state;
@@ -1589,7 +1587,7 @@ test('official adapter factory pauses an unverified profile', async () => {
   participant.adapter.profile.verified = false;
   await writeFixtureConfig(fixture);
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
     await assert.rejects(
       loadConfiguredCoordinatorOptions({
         configPath: fixture.configPath,
@@ -1662,7 +1660,7 @@ test('host constructed Kimi adapter stays closed until tool isolation is verifie
     const kimiBinding = fixture.config.bindings.find(
       (binding) => binding.id === 'kimi-participant',
     );
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
     kimiBinding.adapter.toolIsolation = { verify: 'allow' };
     await writeFixtureConfig(fixture);
     await assert.rejects(
@@ -1685,7 +1683,7 @@ test('host constructs each official adapter factory with the mapped adapterId an
   const root = await makeRoot('relay-collab-host-official-route-');
   const fixture = await makeOfficialAdaptersHostFixture(root);
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
     await assert.rejects(
       loadConfiguredCoordinatorOptions({ configPath: fixture.configPath, controlRoot: root }),
       (error) => error.code === 'adapter_capability_unavailable' && /fence/i.test(error.message),
@@ -1723,7 +1721,7 @@ test('host config rejects synthetic factories secret fields and cross-factory pr
   const codex = fixture.config.bindings.find((binding) => binding.id === 'codex-participant');
   const kimi = fixture.config.bindings.find((binding) => binding.id === 'kimi-participant');
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
     codex.adapter.factory = 'synthetic';
     await writeFixtureConfig(fixture);
     await assert.rejects(
@@ -1934,7 +1932,7 @@ test('host rejects injected adapters for installed factories before adapter side
 
   await writeFixtureConfig(fixture);
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
     await assert.rejects(
       loadConfiguredCoordinatorOptions({
         configPath: fixture.configPath,
@@ -1962,7 +1960,7 @@ test('host rejects a factory profile that omits a required operation', async () 
   );
   await writeFixtureConfig(fixture);
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
     await assert.rejects(
       loadConfiguredCoordinatorOptions({
         configPath: fixture.configPath,
@@ -1999,7 +1997,7 @@ test('host rejects adapter factory mismatches and removed expected fields', asyn
   };
   await writeFixtureConfig(expected);
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
     await assert.rejects(
       loadConfiguredCoordinatorOptions({
         configPath: mismatch.configPath,
@@ -2042,7 +2040,7 @@ test('production participants require an adapter install while explicit injectio
     }),
   });
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
     await assert.rejects(
       loadConfiguredCoordinatorOptions({
         configPath: fixture.configPath,
@@ -2092,14 +2090,18 @@ test('configured_host_entry_starts_and_restarts_with_private_config_and_key', as
     await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
     await chmod(configPath, 0o600);
     if (process.platform === 'win32') {
-      const { applyWindowsPrivateFileAcl } = await import(
-        '../src/engines/collab/windows-security.mjs'
+      const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
+      await assert.rejects(
+        loadConfiguredCoordinatorOptions({ configPath, controlRoot: root }),
+        (error) => error?.code === 'invalid_host_config',
+        'host entry must reject a config file without a private DACL',
       );
+      const { applyWindowsPrivateFileAcl } = await import(WINDOWS_SECURITY_URL);
       const verdict = await applyWindowsPrivateFileAcl(configPath);
       assert.equal(verdict.ok, true, JSON.stringify(verdict));
     }
-    const { startConfiguredCoordinator } = await import(HOST_PATH);
-    const { callCoordinator } = await import(COORDINATOR_MODULE);
+    const { startConfiguredCoordinator } = await import(HOST_URL);
+    const { callCoordinator } = await import(COORDINATOR_URL);
     const keyPath = `${configPath}.key`;
     let first = null;
     let second = null;
@@ -2107,6 +2109,11 @@ test('configured_host_entry_starts_and_restarts_with_private_config_and_key', as
       first = await startConfiguredCoordinator({ configPath, controlRoot: root });
       const initialKey = await readFile(keyPath, 'utf8');
       assert.match(initialKey, /^[a-f0-9]{64}$/);
+      if (process.platform === 'win32') {
+        const { assertWindowsPrivateFile } = await import(WINDOWS_SECURITY_URL);
+        const securedKey = await assertWindowsPrivateFile(keyPath);
+        assert.equal(securedKey.ok, true, JSON.stringify(securedKey));
+      }
       const firstPing = await callCoordinator(root, { kind: 'ping' });
       assert.equal(firstPing.ok, true, JSON.stringify(firstPing));
       await first.close('test-restart');
@@ -2155,7 +2162,7 @@ test('host rejects conflicting installs for the same adapter id', async () => {
   });
   await writeFixtureConfig(fixture);
   try {
-    const { loadConfiguredCoordinatorOptions } = await import(HOST_PATH);
+    const { loadConfiguredCoordinatorOptions } = await import(HOST_URL);
     await assert.rejects(
       loadConfiguredCoordinatorOptions({
         configPath: fixture.configPath,
