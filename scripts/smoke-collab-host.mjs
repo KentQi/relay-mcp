@@ -2071,6 +2071,63 @@ test('production participants require an adapter install while explicit injectio
   }
 });
 
+test('configured_host_entry_starts_and_restarts_with_private_config_and_key', async () => {
+  const root = await makeRoot('relay-collab-host-entry-');
+  const home = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-host-entry-config-'));
+  const configPath = path.join(home, 'collab-host.json');
+  const config = {
+    version: 1,
+    controlRoot: root,
+    bindings: [
+      { id: 'local-user', version: 1, role: 'user' },
+      {
+        id: 'local-initiator',
+        version: 1,
+        role: 'initiator',
+        userId: 'local-user',
+      },
+    ],
+  };
+  try {
+    await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+    await chmod(configPath, 0o600);
+    if (process.platform === 'win32') {
+      const { applyWindowsPrivateFileAcl } = await import(
+        '../src/engines/collab/windows-security.mjs'
+      );
+      const verdict = await applyWindowsPrivateFileAcl(configPath);
+      assert.equal(verdict.ok, true, JSON.stringify(verdict));
+    }
+    const { startConfiguredCoordinator } = await import(HOST_PATH);
+    const { callCoordinator } = await import(COORDINATOR_MODULE);
+    const keyPath = `${configPath}.key`;
+    let first = null;
+    let second = null;
+    try {
+      first = await startConfiguredCoordinator({ configPath, controlRoot: root });
+      const initialKey = await readFile(keyPath, 'utf8');
+      assert.match(initialKey, /^[a-f0-9]{64}$/);
+      const firstPing = await callCoordinator(root, { kind: 'ping' });
+      assert.equal(firstPing.ok, true, JSON.stringify(firstPing));
+      await first.close('test-restart');
+      first = null;
+      second = await startConfiguredCoordinator({ configPath, controlRoot: root });
+      assert.equal(await readFile(keyPath, 'utf8'), initialKey);
+      const secondPing = await callCoordinator(root, { kind: 'ping' });
+      assert.equal(secondPing.ok, true, JSON.stringify(secondPing));
+      await second.close('test-cleanup');
+      second = null;
+    } finally {
+      await first?.close('test-cleanup').catch(() => {});
+      await second?.close('test-cleanup').catch(() => {});
+    }
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test('host rejects conflicting installs for the same adapter id', async () => {
   const root = await makeRoot('relay-collab-host-adapter-conflict-');
   const profiles = officialHostProfiles(root);

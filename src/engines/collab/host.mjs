@@ -36,6 +36,10 @@ import {
 } from './adapter-authority.mjs';
 import { TASK_LINE_RE } from '../verify.mjs';
 import { scanSecrets } from '../../util.mjs';
+import {
+  applyWindowsPrivateFileAcl,
+  assertWindowsPrivateFile,
+} from './windows-security.mjs';
 
 const COLLAB_HOST_CONFIG_ENV = 'RELAY_COLLAB_HOST_CONFIG';
 const COLLAB_HOST_MANAGED_ENV = 'RELAY_COLLAB_HOST_MANAGED';
@@ -164,14 +168,25 @@ const assertPrivateInfo = (info, label) => {
   if (typeof process.getuid === 'function' && info.uid !== currentUid()) {
     hostFailure('invalid_host_config', `${label} must be owned by the current user`);
   }
-  if ((info.mode & 0o777) !== PRIVATE_FILE_MODE) {
+  if (process.platform !== 'win32' && (info.mode & 0o777) !== PRIVATE_FILE_MODE) {
     hostFailure('invalid_host_config', `${label} must have mode 0600`);
   }
   return info;
 };
 
-const assertPrivateFile = async (target, label) =>
-  assertPrivateInfo(await lstat(target).catch(() => null), label);
+const assertPrivateFile = async (target, label) => {
+  const info = assertPrivateInfo(
+    await lstat(target).catch(() => null),
+    label,
+  );
+  if (process.platform === 'win32') {
+    const verdict = await assertWindowsPrivateFile(target);
+    if (!verdict.ok) {
+      hostFailure('invalid_host_config', `${label}: ${verdict.reason}`);
+    }
+  }
+  return info;
+};
 
 const sameFile = (left, right) =>
   left.dev === right.dev && left.ino === right.ino;
@@ -679,6 +694,12 @@ const publishFirstHostKey = async (keyPath) => {
   const handle = await open(temporaryKeyPath, 'wx', PRIVATE_FILE_MODE);
   try {
     await handle.chmod(PRIVATE_FILE_MODE);
+    if (process.platform === 'win32') {
+      const verdict = await applyWindowsPrivateFileAcl(temporaryKeyPath);
+      if (!verdict.ok) {
+        hostFailure('invalid_host_config', `cannot secure host key: ${verdict.reason}`);
+      }
+    }
     const key = randomBytes(COLLAB_HOST_KEY_BYTES);
     await handle.writeFile(key.toString('hex'), 'utf8');
     await handle.sync();
@@ -713,6 +734,12 @@ const ensureHostKey = async (configPath) => {
       'host key was replaced or is not a regular file',
     ));
     const opened = assertPrivateInfo(await readHandle.stat(), 'host key');
+    if (process.platform === 'win32') {
+      const verdict = await assertWindowsPrivateFile(keyPath);
+      if (!verdict.ok) {
+        hostFailure('invalid_host_config', `host key: ${verdict.reason}`);
+      }
+    }
     if (!sameFile(before, opened)) {
       hostFailure('invalid_host_config', 'host key was replaced while it was being read');
     }

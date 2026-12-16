@@ -5,6 +5,16 @@ import path from 'node:path';
 import process from 'node:process';
 import { collabConstraintsDigest } from '../contract.mjs';
 import { preparePrivateEndpoint } from '../platform.mjs';
+import {
+  isNativeWindows,
+} from '../windows-security.mjs';
+import { createWindowsNamedPipeServer } from '../windows-pipe-proxy.mjs';
+import {
+  createWindowsPipeChallenge,
+  isWindowsPipeChallenge,
+  verifyWindowsPipeServerProof,
+  windowsPipeServerProof,
+} from '../windows-pipe-auth.mjs';
 
 export const RELAY_PERMISSION_MCP_PROTOCOL_VERSION = '2025-06-18';
 export const RELAY_PERMISSION_MCP_SERVER_VERSION = '1.0.0';
@@ -84,6 +94,10 @@ const connectPermissionSocket = ({
     const socket = net.createConnection({ path: socketPath });
     let buffer = '';
     let settled = false;
+    const requiresPeerProof = isNativeWindows();
+    const token = typeof payload?.token === 'string' ? payload.token : '';
+    const challenge = requiresPeerProof ? createWindowsPipeChallenge() : null;
+    let awaitingPeerProof = requiresPeerProof;
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
@@ -94,6 +108,13 @@ const connectPermissionSocket = ({
     socket.setEncoding('utf8');
     socket.setTimeout(timeoutMs);
     socket.on('connect', () => {
+      if (awaitingPeerProof) {
+        socket.write(`${JSON.stringify({
+          protocolVersion: RELAY_PERMISSION_FRAME_LIMIT_VERSION,
+          pipeAuthChallenge: challenge,
+        })}\n`);
+        return;
+      }
       socket.write(`${JSON.stringify(payload)}\n`);
     });
     socket.on('data', (chunk) => {
@@ -104,6 +125,23 @@ const connectPermissionSocket = ({
       }
       const newline = buffer.indexOf('\n');
       if (newline < 0) return;
+      if (awaitingPeerProof) {
+        awaitingPeerProof = false;
+        let proof;
+        try {
+          proof = JSON.parse(buffer.slice(0, newline).trim());
+        } catch (error) {
+          finish(error);
+          return;
+        }
+        if (!verifyWindowsPipeServerProof(token, challenge, proof?.authProof)) {
+          finish(new Error('Relay permission broker pipe peer did not prove private endpoint ownership'));
+          return;
+        }
+        buffer = buffer.slice(newline + 1);
+        socket.write(`${JSON.stringify(payload)}\n`);
+        return;
+      }
       const line = buffer.slice(0, newline).trim();
       try {
         const response = JSON.parse(line);
@@ -297,8 +335,9 @@ export const runPermissionMcpBroker = async ({
   if (!discarding) await processLine(pending);
 };
 
-const readSingleFrame = (socket, onValue, onError) => {
+const readSingleFrame = (socket, onValue, onError, { peerAuthToken = null } = {}) => {
   let buffer = '';
+  let peerProofSent = false;
   socket.setEncoding('utf8');
   socket.on('data', (chunk) => {
     buffer += chunk;
@@ -307,12 +346,40 @@ const readSingleFrame = (socket, onValue, onError) => {
       socket.destroy();
       return;
     }
-    const newline = buffer.indexOf('\n');
-    if (newline < 0) return;
-    try {
-      onValue(JSON.parse(buffer.slice(0, newline)));
-    } catch (error) {
-      onError(error);
+    for (;;) {
+      const newline = buffer.indexOf('\n');
+      if (newline < 0) return;
+      const frame = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      let value;
+      try {
+        value = JSON.parse(frame);
+      } catch (error) {
+        onError(error);
+        return;
+      }
+      if (
+        isNativeWindows()
+        && !peerProofSent
+        && peerAuthToken
+        && value
+        && typeof value === 'object'
+        && !Object.hasOwn(value, 'token')
+        && Object.hasOwn(value, 'pipeAuthChallenge')
+      ) {
+        if (!isWindowsPipeChallenge(value.pipeAuthChallenge)) {
+          onError(new Error('invalid permission broker pipe auth challenge'));
+          return;
+        }
+        peerProofSent = true;
+        socket.write(`${JSON.stringify({
+          ok: true,
+          authProof: windowsPipeServerProof(peerAuthToken, value.pipeAuthChallenge),
+        })}\n`);
+        continue;
+      }
+      onValue(value);
+      return;
     }
   });
   socket.on('error', onError);
@@ -463,7 +530,8 @@ export const createPermissionBroker = async ({
   await chmod(statePath, 0o600);
   const sockets = new Set();
   let closing = null;
-  const server = net.createServer((socket) => {
+  let server = null;
+  const handleConnection = (socket) => {
     sockets.add(socket);
     socket.setTimeout(boundedConnectionTimeoutMs, () => socket.destroy());
     socket.on('close', () => sockets.delete(socket));
@@ -565,20 +633,29 @@ export const createPermissionBroker = async ({
         }
       },
       reject,
+      { peerAuthToken: token },
     );
-  });
+  };
   try {
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(socketPath, () => {
-        server.off('error', reject);
-        resolve();
+    if (isNativeWindows()) {
+      server = await createWindowsNamedPipeServer({
+        pipeAddress: socketPath,
+        onConnection: handleConnection,
       });
-    });
-    if (process.platform !== 'win32') await chmod(socketPath, 0o600);
+    } else {
+      server = net.createServer(handleConnection);
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(socketPath, () => {
+          server.off('error', reject);
+          resolve();
+        });
+      });
+      await chmod(socketPath, 0o600);
+    }
   } catch (error) {
     for (const socket of sockets) socket.destroy();
-    if (server.listening) {
+    if (server?.listening) {
       await new Promise((resolve) => server.close(() => resolve())).catch(() => {});
     }
     try {
@@ -599,7 +676,7 @@ export const createPermissionBroker = async ({
       if (closing) return closing;
       closing = (async () => {
         for (const socket of sockets) socket.destroy();
-        if (server.listening) {
+        if (server?.listening) {
           await new Promise((resolve) => server.close(() => resolve()))
             .catch(() => {});
         }

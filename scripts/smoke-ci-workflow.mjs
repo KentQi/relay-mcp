@@ -164,6 +164,12 @@ const REQUIRED_WORKFLOW_JOBS = Object.freeze({
       environmentAllowlist: WINDOWS_REQUIRED_ENV_ALLOWLIST,
     }),
     Object.freeze({
+      name: 'Collaboration host entry on Windows',
+      if: "runner.os == 'Windows'",
+      run: 'node --test --test-name-pattern=configured_host_entry_starts_and_restarts_with_private_config_and_key scripts/smoke-collab-host.mjs',
+      environmentAllowlist: WINDOWS_REQUIRED_ENV_ALLOWLIST,
+    }),
+    Object.freeze({
       name: 'Collaboration production runner self-tests on Windows',
       if: "runner.os == 'Windows'",
       run: 'node --test --test-name-pattern="gate_(production_runner_negative_evidence_is_mandatory|reserves_cleanup_time_before_starting_another_suite)" scripts/smoke-collab-gate.mjs',
@@ -995,6 +1001,7 @@ test('Windows collaboration suites run without platform or token probes', () => 
   const windowsStepNames = [
     'Collaboration coordinator suite on Windows',
     'Collaboration adapter suite on Windows',
+    'Collaboration host entry on Windows',
     'Collaboration production runner self-tests on Windows',
   ];
   for (const name of windowsStepNames) {

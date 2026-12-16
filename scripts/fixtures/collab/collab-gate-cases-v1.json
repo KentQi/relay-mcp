@@ -208,6 +208,7 @@
         "unknown_legacy_writer_coverage_pauses_collaboration_start",
         "unverifiable_legacy_lock_is_preserved_after_aging",
         "unverifiable_reclaimer_identity_is_preserved_and_fails_closed",
+        "windows_private_directory_acl_recheck_and_non_ascii_worker_paths",
         "windows_process_start_probe_unavailability_preserves_tristate_and_diagnostic",
         "windows_process_tree_identity_probe_failure_is_unconfirmable",
         "worktree_start_returns_structured_wait_when_registry_cannot_yield_binding",
@@ -860,6 +861,7 @@
       "label": "host boundary",
       "cases": [
         "a hosted start automatically runs the configured initiator and consumes a result",
+        "configured_host_entry_starts_and_restarts_with_private_config_and_key",
         "first_host_key_is_atomic",
         "host accepts a reordered required operation subset and publishes no extras",
         "host config rejects synthetic factories secret fields and cross-factory profile fields",
@@ -1124,6 +1126,18 @@
       ],
       "negativeCases": [
         "synthetic_adapter_exercises_permission_follow_up_cancel_and_close"
+      ]
+    },
+    "windows-native-private-acl": {
+      "platforms": [
+        "win32"
+      ],
+      "strictBlocking": false,
+      "positiveCases": [
+        "windows_private_directory_acl_recheck_and_non_ascii_worker_paths"
+      ],
+      "negativeCases": [
+        "private_endpoint_is_per_user_root_and_generation"
       ]
     }
   }

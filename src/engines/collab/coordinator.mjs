@@ -55,6 +55,13 @@ import {
   ensureWindowsPrivateDirectory,
   isNativeWindows,
 } from './windows-security.mjs';
+import { createWindowsNamedPipeServer } from './windows-pipe-proxy.mjs';
+import {
+  createWindowsPipeChallenge,
+  isWindowsPipeChallenge,
+  verifyWindowsPipeServerProof,
+  windowsPipeServerProof,
+} from './windows-pipe-auth.mjs';
 import { CollabScheduler } from './scheduler.mjs';
 import { createCollabWorktreeManager } from './worktrees.mjs';
 import {
@@ -2640,6 +2647,9 @@ const unixRequest = async ({
   const socket = net.createConnection(socketPath);
   let settled = false;
   let buffer = '';
+  const requiresPeerProof = isNativeWindows();
+  const challenge = requiresPeerProof ? createWindowsPipeChallenge() : null;
+  let awaitingPeerProof = requiresPeerProof;
   const finish = (error, value) => {
     if (settled) return;
     settled = true;
@@ -2655,8 +2665,7 @@ const unixRequest = async ({
       { retryable: true },
     )));
   }, timeoutMs);
-  socket.setEncoding('utf8');
-  socket.on('connect', () => {
+  const writeRequest = () => {
     socket.write(`${JSON.stringify({
       protocol: PROTOCOL,
       version: PROTOCOL_VERSION,
@@ -2667,6 +2676,18 @@ const unixRequest = async ({
       },
       ...body,
     })}\n`);
+  };
+  socket.setEncoding('utf8');
+  socket.on('connect', () => {
+    if (awaitingPeerProof) {
+      socket.write(`${JSON.stringify({
+        protocol: PROTOCOL,
+        version: PROTOCOL_VERSION,
+        pipeAuthChallenge: challenge,
+      })}\n`);
+      return;
+    }
+    writeRequest();
   });
   socket.on('data', (chunk) => {
     buffer += chunk;
@@ -2676,6 +2697,31 @@ const unixRequest = async ({
     }
     const newline = buffer.indexOf('\n');
     if (newline < 0) return;
+    if (awaitingPeerProof) {
+      awaitingPeerProof = false;
+      let proofResponse;
+      try {
+        proofResponse = JSON.parse(buffer.slice(0, newline));
+      } catch (error) {
+        finish(new CollabCoordinatorError('invalid_coordinator_response', error.message));
+        return;
+      }
+      if (
+        proofResponse?.protocol !== PROTOCOL
+        || proofResponse?.version !== PROTOCOL_VERSION
+        || !verifyWindowsPipeServerProof(token, challenge, proofResponse?.authProof)
+      ) {
+        finish(new CollabCoordinatorError(
+          'coordinator_unavailable',
+          'coordinator named pipe peer did not prove private endpoint ownership',
+          { retryable: true },
+        ));
+        return;
+      }
+      buffer = buffer.slice(newline + 1);
+      writeRequest();
+      return;
+    }
     try {
       finish(null, JSON.parse(buffer.slice(0, newline)));
     } catch (error) {
@@ -4736,6 +4782,7 @@ export const startCoordinator = async ({
     token,
   };
   let restoreProcessTreeEnvironment = () => {};
+  let server = null;
 
   const close = async (reason) => {
     if (closing) return closed;
@@ -4757,11 +4804,12 @@ export const startCoordinator = async ({
     if (failure) throw failure;
     return closed;
   };
-  const server = net.createServer((socket) => {
+  const handleConnection = (socket) => {
     socket.on('error', () => { /* client may disconnect after a durable accept */ });
     socket.setEncoding('utf8');
     let buffer = '';
     let handled = false;
+    let pipeProofSent = false;
     socket.on('data', async (chunk) => {
       if (handled) return;
       buffer += chunk;
@@ -4770,16 +4818,48 @@ export const startCoordinator = async ({
         socket.end(`${JSON.stringify({ ok: false, code: 'request_too_large' })}\n`);
         return;
       }
-      const newline = buffer.indexOf('\n');
-      if (newline < 0) return;
-      handled = true;
       let request;
-      try {
-        request = JSON.parse(buffer.slice(0, newline));
-      } catch {
-        socket.end(`${JSON.stringify({ ok: false, code: 'invalid_json' })}\n`);
-        return;
+      for (;;) {
+        const newline = buffer.indexOf('\n');
+        if (newline < 0) return;
+        const frame = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        try {
+          request = JSON.parse(frame);
+        } catch {
+          handled = true;
+          socket.end(`${JSON.stringify({ ok: false, code: 'invalid_json' })}\n`);
+          return;
+        }
+        if (
+          isNativeWindows()
+          && !pipeProofSent
+          && request
+          && typeof request === 'object'
+          && request.auth === undefined
+          && Object.hasOwn(request, 'pipeAuthChallenge')
+        ) {
+          if (
+            request.protocol !== PROTOCOL
+            || request.version !== PROTOCOL_VERSION
+            || !isWindowsPipeChallenge(request.pipeAuthChallenge)
+          ) {
+            handled = true;
+            socket.end(`${JSON.stringify({ ok: false, code: 'invalid_pipe_auth' })}\n`);
+            return;
+          }
+          pipeProofSent = true;
+          socket.write(`${JSON.stringify({
+            ok: true,
+            protocol: PROTOCOL,
+            version: PROTOCOL_VERSION,
+            authProof: windowsPipeServerProof(token, request.pipeAuthChallenge),
+          })}\n`);
+          continue;
+        }
+        break;
       }
+      handled = true;
       let requestSettled;
       const requestWork = new Promise((resolve) => { requestSettled = resolve; });
       pendingWork.add(requestWork);
@@ -4814,49 +4894,62 @@ export const startCoordinator = async ({
         requestSettled();
       }
     });
-  });
+  };
 
   await assertPrivateEndpointLayout(paths);
-  await new Promise((resolve, reject) => {
-    const onError = (error) => {
-      server.off('listening', onListening);
-      reject(error);
-    };
-    const onListening = () => {
-      server.off('error', onError);
-      resolve();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(paths.socketPath);
-  });
-  if (!isNativeWindows()) await chmod(paths.socketPath, PRIVATE_FILE_MODE);
+  if (isNativeWindows()) {
+    server = await createWindowsNamedPipeServer({
+      pipeAddress: paths.socketPath,
+      onConnection: handleConnection,
+    });
+  } else {
+    server = net.createServer(handleConnection);
+    await new Promise((resolve, reject) => {
+      const onError = (error) => {
+        server.off('listening', onListening);
+        reject(error);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(paths.socketPath);
+    });
+    await chmod(paths.socketPath, PRIVATE_FILE_MODE);
+  }
   await assertPrivateEndpointLayout(paths);
-  await atomicPrivateWrite(paths.infoPath, {
-    version: PROTOCOL_VERSION,
-    protocol: PROTOCOL,
-    controlRoot: paths.controlRoot,
-    directoryIdentity: paths.directoryIdentity,
-    ownerPid: process.pid,
-    ownerStartToken,
-    ownerUid: currentUid(),
-    ownerPrincipal: endpointIdentity.ownerPrincipal,
-    rootId: endpointIdentity.rootId,
-    generation,
-    expiresAt,
-    endpointIdentity,
-    socketPath: paths.socketPath,
-    startedAt: new Date().toISOString(),
-  }, {
-    beforeWrite: endpointLayoutGuard,
-    beforePublish: endpointLayoutGuard,
-    afterPublish: endpointLayoutGuard,
-  });
-  restoreProcessTreeEnvironment = installProcessTreeEnvironment({
-    ledgerDir: paths.processLedgerDir,
-    rootIdentity: paths.controlRoot,
-    controllerGeneration: generation,
-  });
+  try {
+    await atomicPrivateWrite(paths.infoPath, {
+      version: PROTOCOL_VERSION,
+      protocol: PROTOCOL,
+      controlRoot: paths.controlRoot,
+      directoryIdentity: paths.directoryIdentity,
+      ownerPid: process.pid,
+      ownerStartToken,
+      ownerUid: currentUid(),
+      ownerPrincipal: endpointIdentity.ownerPrincipal,
+      rootId: endpointIdentity.rootId,
+      generation,
+      expiresAt,
+      endpointIdentity,
+      socketPath: paths.socketPath,
+      startedAt: new Date().toISOString(),
+    }, {
+      beforeWrite: endpointLayoutGuard,
+      beforePublish: endpointLayoutGuard,
+      afterPublish: endpointLayoutGuard,
+    });
+    restoreProcessTreeEnvironment = installProcessTreeEnvironment({
+      ledgerDir: paths.processLedgerDir,
+      rootIdentity: paths.controlRoot,
+      controllerGeneration: generation,
+    });
+  } catch (error) {
+    await new Promise((resolve) => server.close(() => resolve())).catch(() => {});
+    throw error;
+  }
 
   return {
     ...endpoint,

@@ -16173,3 +16173,119 @@ test('writer_inventory_rejects_an_exited_pid_that_was_in_the_initial_process_lis
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('windows_private_directory_acl_recheck_and_non_ascii_worker_paths', {
+  skip: process.platform !== 'win32',
+}, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-私有-acl-'));
+  const canonicalRoot = await realpath(root);
+  t.after(async () => {
+    await rm(canonicalRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    }).catch(() => {});
+  });
+  const security = await import(pathToFileURL(
+    path.join(ROOT, 'src', 'engines', 'collab', 'windows-security.mjs'),
+  ).href);
+  const inventory = await import(pathToFileURL(
+    path.join(ROOT, 'src', 'engines', 'collab', 'windows-inventory.mjs'),
+  ).href);
+  assert.equal(security.isNativeWindows(), true);
+  const ensured = await security.ensureWindowsPrivateDirectory(canonicalRoot);
+  assert.equal(ensured.ok, true, JSON.stringify(ensured));
+  assert.equal(
+    (await security.assertWindowsPrivateDirectory(canonicalRoot)).ok,
+    true,
+  );
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    `$p='${canonicalRoot.replaceAll("'", "''")}'`,
+    '$acl=[System.IO.Directory]::GetAccessControl($p)',
+    "$sid=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')",
+    '$rule=[System.Security.AccessControl.FileSystemAccessRule]::new('
+      + '$sid,[System.Security.AccessControl.FileSystemRights]::ReadAndExecute,'
+      + '[System.Security.AccessControl.InheritanceFlags]::None,'
+      + '[System.Security.AccessControl.PropagationFlags]::None,'
+      + '[System.Security.AccessControl.AccessControlType]::Allow)',
+    '[void]$acl.AddAccessRule($rule)',
+    '[System.IO.Directory]::SetAccessControl($p,$acl)',
+  ].join('; ');
+  await new Promise((resolve, reject) => {
+    const child = spawn(
+      security.windowsPowerShellPath(),
+      [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-EncodedCommand',
+        Buffer.from(script, 'utf16le').toString('base64'),
+      ],
+      {
+        env: security.windowsPowerShellEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    );
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`cannot modify ACL for test (${code}): ${stderr}`));
+    });
+  });
+  const rejected = await security.assertWindowsPrivateDirectory(canonicalRoot);
+  assert.equal(rejected.ok, false, JSON.stringify(rejected));
+  const reapplied = await security.applyWindowsPrivateDirectoryAcl(canonicalRoot);
+  assert.equal(reapplied.ok, true, JSON.stringify(reapplied));
+  assert.equal(
+    (await security.assertWindowsPrivateDirectory(canonicalRoot)).ok,
+    true,
+  );
+  const privateFile = path.join(canonicalRoot, '配置文件.json');
+  await writeFile(privateFile, '{}\n', { mode: 0o600 });
+  const insecureFile = await security.assertWindowsPrivateFile(privateFile);
+  assert.equal(insecureFile.ok, false, JSON.stringify(insecureFile));
+  const securedFile = await security.applyWindowsPrivateFileAcl(privateFile);
+  assert.equal(securedFile.ok, true, JSON.stringify(securedFile));
+  assert.equal(
+    (await security.assertWindowsPrivateFile(privateFile)).ok,
+    true,
+  );
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    cwd: canonicalRoot,
+    stdio: 'ignore',
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    let found = null;
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && !found) {
+      const snapshot = await inventory.readWindowsInventorySnapshot();
+      assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
+      found = snapshot.records.find((record) => record.pid === child.pid) || null;
+      if (!found) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.ok(found, 'inventory worker did not return the non-ASCII cwd child');
+    assert.equal(typeof found.cwd, 'string');
+    assert.equal(
+      path.resolve(found.cwd).toLowerCase(),
+      canonicalRoot.toLowerCase(),
+      JSON.stringify(found),
+    );
+  } finally {
+    if (child.exitCode === null) {
+      child.kill('SIGKILL');
+      await new Promise((resolve) => child.once('close', resolve));
+    }
+  }
+});

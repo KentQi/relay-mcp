@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 const WINDOWS_SID_RE = /^S-\d-\d+(?:-\d+){1,14}$/;
 const WINDOWS_ADMINISTRATORS_SID = 'S-1-5-32-544';
+const WINDOWS_NAMED_PIPE_RE = /^\\\\\.\\pipe\\[A-Za-z0-9._-]+$/;
 const ACL_REQUEST_TIMEOUT_MS = 20_000;
 
 let cachedWindowsPrincipalPromise = null;
@@ -81,36 +82,44 @@ export const currentWindowsPrincipal = () => {
   return cachedWindowsPrincipalPromise;
 };
 
-// A single long-lived Windows PowerShell worker handles both DACL inspection
-// and publication via System.IO.Directory access-control APIs. This avoids
-// Get-Acl/Set-Acl module autoload failures and per-directory process startup.
+// A single long-lived Windows PowerShell worker handles DACL inspection and
+// publication for directories, files, and named pipes via .NET access-control
+// APIs. UTF-8 is pinned in both directions explicitly so non-ASCII paths do not
+// depend on the system console code page.
 const ACL_WORKER_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
-  '$stdin = [Console]::In',
-  '$stdout = [Console]::Out',
+  '$stdin = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.UTF8Encoding]::new($false), $false)',
+  '$stdout = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), [System.Text.UTF8Encoding]::new($false))',
+  '$stdout.AutoFlush = $true',
   'while ($null -ne ($line = $stdin.ReadLine())) {',
   '  if (-not $line.Trim()) { continue }',
   '  $request = $line | ConvertFrom-Json',
   '  $response = $null',
   '  try {',
   '    $p = [string]$request.path',
+  "    $isFile = ($request.kind -eq 'file')",
   "    if ($request.op -eq 'inspect') {",
-  '      $acl = [System.IO.Directory]::GetAccessControl($p)',
+  '      $acl = if ($isFile) { [System.IO.File]::GetAccessControl($p) } else { [System.IO.Directory]::GetAccessControl($p) }',
   "    } elseif ($request.op -eq 'apply') {",
   '      $sid = [string]$request.sid',
   '      $identity = [System.Security.Principal.SecurityIdentifier]::new($sid)',
-  '      $acl = [System.IO.Directory]::GetAccessControl($p)',
+  '      $acl = if ($isFile) { [System.IO.File]::GetAccessControl($p) } else { [System.IO.Directory]::GetAccessControl($p) }',
   '      $acl.SetAccessRuleProtection($true, $false)',
   '      $explicitRules = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))',
   '      foreach ($existing in $explicitRules) {',
   '        [void]$acl.RemoveAccessRuleAll([System.Security.AccessControl.FileSystemAccessRule]$existing)',
   '      }',
-  '      $flags = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit',
+  '      $flags = if ($isFile) { [System.Security.AccessControl.InheritanceFlags]::None } else { [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit }',
   '      $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($identity, [System.Security.AccessControl.FileSystemRights]::FullControl, $flags, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)',
   '      [void]$acl.AddAccessRule($rule)',
   '      try { $acl.SetOwner($identity) } catch { }',
-  '      [System.IO.Directory]::SetAccessControl($p, $acl)',
-  '      $acl = [System.IO.Directory]::GetAccessControl($p)',
+  '      if ($isFile) {',
+  '        [System.IO.File]::SetAccessControl($p, $acl)',
+  '        $acl = [System.IO.File]::GetAccessControl($p)',
+  '      } else {',
+  '        [System.IO.Directory]::SetAccessControl($p, $acl)',
+  '        $acl = [System.IO.Directory]::GetAccessControl($p)',
+  '      }',
   '    } else { throw "unknown acl operation" }',
   '    $rules = @()',
   '    foreach ($r in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {',
@@ -213,7 +222,7 @@ process.once('exit', () => {
   }
 });
 
-const requestWindowsAcl = (op, target, sid = null) => {
+const requestWindowsAcl = (op, target, sid = null, kind = null) => {
   let child;
   try {
     child = ensureAclWorker();
@@ -234,6 +243,7 @@ const requestWindowsAcl = (op, target, sid = null) => {
         op,
         path: target,
         ...(sid ? { sid } : {}),
+        ...(kind === 'file' ? { kind } : {}),
       })}\n`);
     } catch (error) {
       clearTimeout(timer);
@@ -243,58 +253,55 @@ const requestWindowsAcl = (op, target, sid = null) => {
   });
 };
 
-// Verification is cached per directory identity so repeat checks do not hit
-// PowerShell; a replaced directory changes its identity and is re-inspected.
-const verifiedPrivateDirectories = new Map();
-
-const windowsDirectoryIdentity = (info) => (
-  `${info.dev.toString()}:${info.ino.toString()}:${info.birthtimeNs?.toString?.() || '0'}`
-);
-
 const normalizeRules = (rules) => {
   if (Array.isArray(rules)) return rules;
   if (rules && typeof rules === 'object') return [rules];
   return [];
 };
 
-const evaluatePrivateAcl = (parsed, principal) => {
+const evaluatePrivateAcl = (parsed, principal, kind = 'directory') => {
   if (!parsed || typeof parsed !== 'object') {
-    return { ok: false, reason: 'Windows directory ACL inspection returned invalid output' };
+    return { ok: false, reason: 'Windows access-control inspection returned invalid output' };
   }
+  const isFile = kind === 'file';
+  const label = isFile ? 'file' : 'directory';
   const rules = normalizeRules(parsed.rules);
   const owner = String(parsed.owner || '');
   if (owner !== principal.sid && owner !== WINDOWS_ADMINISTRATORS_SID) {
     return {
       ok: false,
-      reason: `Windows directory owner ${owner || 'unknown'} is not this principal`,
+      reason: `Windows ${label} owner ${owner || 'unknown'} is not this principal`,
     };
   }
   if (parsed.protected !== true) {
     return {
       ok: false,
-      reason: 'Windows directory ACL still inherits from its parent (DACL is not protected)',
+      reason: `Windows ${label} ACL still inherits from its parent (DACL is not protected)`,
     };
   }
   if (rules.length === 0) {
-    return { ok: false, reason: 'Windows directory ACL has no access rules' };
+    return { ok: false, reason: `Windows ${label} ACL has no access rules` };
   }
   for (const rule of rules) {
+    const flags = Number(rule?.flags) || 0;
     if (
       String(rule?.sid || '') !== principal.sid
       || String(rule?.type || '') !== 'Allow'
       || rule?.inherited === true
-      || ((Number(rule?.flags) || 0) & 3) !== 3
+      || (isFile ? (flags & 3) !== 0 : (flags & 3) !== 3)
     ) {
       return {
         ok: false,
-        reason: 'Windows directory ACL grants access beyond this principal or lacks object/container inheritance',
+        reason: isFile
+          ? 'Windows file ACL grants access beyond this principal or has invalid inheritance'
+          : 'Windows directory ACL grants access beyond this principal or lacks object/container inheritance',
       };
     }
   }
   return { ok: true };
 };
 
-const inspectWindowsPrivateDirectoryAcl = async (dir) => {
+const inspectWindowsPrivateAcl = async (target, kind) => {
   let principal;
   try {
     principal = await currentWindowsPrincipal();
@@ -304,42 +311,45 @@ const inspectWindowsPrivateDirectoryAcl = async (dir) => {
       reason: `cannot resolve the current Windows principal: ${error?.message || String(error)}`,
     };
   }
-  const response = await requestWindowsAcl('inspect', dir);
+  const response = await requestWindowsAcl('inspect', target, null, kind === 'file' ? 'file' : null);
   if (!response.ok) {
+    const label = kind === 'file' ? 'file' : 'directory';
     return {
       ok: false,
-      reason: `cannot read the Windows directory ACL: ${response.error}`,
+      reason: `cannot read the Windows ${label} ACL: ${response.error}`,
     };
   }
-  return evaluatePrivateAcl(response.acl, principal);
+  return evaluatePrivateAcl(response.acl, principal, kind);
 };
 
-const assertWindowsPrivateDirectoryUncached = async (dir) => {
-  const info = await lstat(dir, { bigint: true }).catch((error) => {
+const assertWindowsPrivatePathUncached = async (target, kind) => {
+  const info = await lstat(target, { bigint: true }).catch((error) => {
     if (error?.code === 'ENOENT') return null;
     throw error;
   });
-  if (!info) return { ok: false, reason: 'directory is unavailable' };
-  if (info.isSymbolicLink() || !info.isDirectory()) {
-    return { ok: false, reason: 'must be a real directory' };
+  const isFile = kind === 'file';
+  const label = isFile ? 'file' : 'directory';
+  if (!info) return { ok: false, reason: `${label} is unavailable` };
+  if (info.isSymbolicLink() || (isFile ? !info.isFile() : !info.isDirectory())) {
+    return { ok: false, reason: `must be a real ${label}` };
   }
-  const identity = windowsDirectoryIdentity(info);
-  if (verifiedPrivateDirectories.get(dir) === identity) return { ok: true };
-  const verdict = await inspectWindowsPrivateDirectoryAcl(dir);
-  if (verdict.ok) verifiedPrivateDirectories.set(dir, identity);
-  else verifiedPrivateDirectories.delete(dir);
-  return verdict;
+  return inspectWindowsPrivateAcl(target, kind);
 };
 
-const applyWindowsPrivateDirectoryAclUncached = async (dir) => {
-  const existing = await lstat(dir, { bigint: true }).catch((error) => {
+const applyWindowsPrivatePathAclUncached = async (target, kind) => {
+  const existing = await lstat(target, { bigint: true }).catch((error) => {
     if (error?.code === 'ENOENT') return null;
     throw error;
   });
-  if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
-    return { ok: false, reason: 'must be a real directory' };
+  const isFile = kind === 'file';
+  const label = isFile ? 'file' : 'directory';
+  if (existing && (existing.isSymbolicLink() || (isFile ? !existing.isFile() : !existing.isDirectory()))) {
+    return { ok: false, reason: `must be a real ${label}` };
   }
-  if (!existing) await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (!existing) {
+    if (isFile) return { ok: false, reason: 'file is unavailable' };
+    await mkdir(target, { recursive: true, mode: 0o700 });
+  }
   let principal;
   try {
     principal = await currentWindowsPrincipal();
@@ -349,25 +359,19 @@ const applyWindowsPrivateDirectoryAclUncached = async (dir) => {
       reason: `cannot resolve the current Windows principal: ${error?.message || String(error)}`,
     };
   }
-  const response = await requestWindowsAcl('apply', dir, principal.sid);
+  const response = await requestWindowsAcl('apply', target, principal.sid, isFile ? 'file' : null);
   if (!response.ok) {
-    verifiedPrivateDirectories.delete(dir);
     return {
       ok: false,
-      reason: `cannot apply the private Windows directory ACL: ${response.error}`,
+      reason: `cannot apply the private Windows ${label} ACL: ${response.error}`,
     };
   }
-  const verdict = evaluatePrivateAcl(response.acl, principal);
-  if (!verdict.ok) {
-    verifiedPrivateDirectories.delete(dir);
-    return verdict;
+  const verdict = evaluatePrivateAcl(response.acl, principal, kind);
+  if (!verdict.ok) return verdict;
+  const info = await lstat(target, { bigint: true }).catch(() => null);
+  if (!info || info.isSymbolicLink() || (isFile ? !info.isFile() : !info.isDirectory())) {
+    return { ok: false, reason: `must be a real ${label}` };
   }
-  const info = await lstat(dir, { bigint: true }).catch(() => null);
-  if (!info || info.isSymbolicLink() || !info.isDirectory()) {
-    verifiedPrivateDirectories.delete(dir);
-    return { ok: false, reason: 'must be a real directory' };
-  }
-  verifiedPrivateDirectories.set(dir, windowsDirectoryIdentity(info));
   return { ok: true };
 };
 
@@ -376,12 +380,13 @@ const ensureWindowsPrivateDirectoryUncached = async (dir) => {
     if (error?.code === 'ENOENT') return null;
     throw error;
   });
-  if (!existing) return applyWindowsPrivateDirectoryAclUncached(dir);
-  return assertWindowsPrivateDirectoryUncached(dir);
+  if (!existing) return applyWindowsPrivatePathAclUncached(dir, 'directory');
+  return assertWindowsPrivatePathUncached(dir, 'directory');
 };
 
-// Concurrent store/coordinator operations on the same directory must share one
-// worker round trip instead of issuing one operation per caller.
+// Concurrent store/coordinator operations on the same directory share one
+// in-flight worker round trip; completed results are not cached because a DACL
+// may be modified in place without changing the directory identity.
 const pendingDirectoryOperations = new Map();
 
 const dedupeByDirectory = (prefix, dir, operation) => {
@@ -396,23 +401,35 @@ const dedupeByDirectory = (prefix, dir, operation) => {
 };
 
 export const assertWindowsPrivateDirectory = (dir) => dedupeByDirectory(
-  'assert',
+  'assert-dir',
   dir,
-  () => assertWindowsPrivateDirectoryUncached(dir),
+  () => assertWindowsPrivatePathUncached(dir, 'directory'),
 );
 
 export const ensureWindowsPrivateDirectory = (dir) => dedupeByDirectory(
-  'ensure',
+  'ensure-dir',
   dir,
   () => ensureWindowsPrivateDirectoryUncached(dir),
 );
 
 export const applyWindowsPrivateDirectoryAcl = (dir) => dedupeByDirectory(
-  'apply',
+  'apply-dir',
   dir,
-  () => applyWindowsPrivateDirectoryAclUncached(dir),
+  () => applyWindowsPrivatePathAclUncached(dir, 'directory'),
+);
+
+export const assertWindowsPrivateFile = (file) => dedupeByDirectory(
+  'assert-file',
+  file,
+  () => assertWindowsPrivatePathUncached(file, 'file'),
+);
+
+export const applyWindowsPrivateFileAcl = (file) => dedupeByDirectory(
+  'apply-file',
+  file,
+  () => applyWindowsPrivatePathAclUncached(file, 'file'),
 );
 
 export const resetWindowsPrivateDirectoryCacheForTests = () => {
-  verifiedPrivateDirectories.clear();
+  pendingDirectoryOperations.clear();
 };

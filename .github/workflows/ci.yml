@@ -155,6 +155,9 @@ jobs:
       - name: Collaboration adapter suite on Windows
         if: runner.os == 'Windows'
         run: node --test scripts/smoke-collab-adapters.mjs
+      - name: Collaboration host entry on Windows
+        if: runner.os == 'Windows'
+        run: node --test --test-name-pattern=configured_host_entry_starts_and_restarts_with_private_config_and_key scripts/smoke-collab-host.mjs
       - name: Collaboration production runner self-tests on Windows
         if: runner.os == 'Windows'
         env:
