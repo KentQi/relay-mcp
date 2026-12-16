@@ -16194,10 +16194,13 @@ test('windows_private_directory_acl_recheck_and_non_ascii_worker_paths', {
     path.join(ROOT, 'src', 'engines', 'collab', 'windows-inventory.mjs'),
   ).href);
   assert.equal(security.isNativeWindows(), true);
-  const ensured = await security.ensureWindowsPrivateDirectory(canonicalRoot);
+  const rootApplied = await security.applyWindowsPrivateDirectoryAcl(canonicalRoot);
+  assert.equal(rootApplied.ok, true, JSON.stringify(rootApplied));
+  const nested = path.join(canonicalRoot, '嵌套目录');
+  const ensured = await security.ensureWindowsPrivateDirectory(nested);
   assert.equal(ensured.ok, true, JSON.stringify(ensured));
   assert.equal(
-    (await security.assertWindowsPrivateDirectory(canonicalRoot)).ok,
+    (await security.assertWindowsPrivateDirectory(nested)).ok,
     true,
   );
   const script = [

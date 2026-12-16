@@ -49,10 +49,13 @@ const PIPE_BRIDGE_SOURCE = [
   '    security.SetAccessRuleProtection(true, false);',
   '    security.AddAccessRule(new PipeAccessRule(owner, PipeAccessRights.FullControl, AccessControlType.Allow));',
   '    bool first = true;',
+  '    Console.Error.WriteLine("BRIDGE_START name=" + pipeName + " port=" + port + " tokenLen=" + (token == null ? -1 : token.Length));',
   '    while (true) {',
   '      NamedPipeServerStream pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, PipeOptions.None, 65536, 65536, security);',
   '      if (first) { Console.Out.WriteLine("READY"); Console.Out.Flush(); first = false; }',
+  '      Console.Error.WriteLine("BRIDGE_WAITING");',
   '      pipe.WaitForConnection();',
+  '      Console.Error.WriteLine("BRIDGE_ACCEPT");',
   '      NamedPipeServerStream connected = pipe;',
   '      Thread worker = new Thread(delegate() { Bridge(connected, port, token); });',
   '      worker.IsBackground = true;',
@@ -64,16 +67,22 @@ const PIPE_BRIDGE_SOURCE = [
   '    try {',
   '      tcp = new TcpClient();',
   '      tcp.Connect("127.0.0.1", port);',
+  '      Console.Error.WriteLine("BRIDGE_TCP_CONNECTED");',
   '      NetworkStream net = tcp.GetStream();',
   '      byte[] tokenBytes = Encoding.ASCII.GetBytes(token + "\\n");',
   '      net.Write(tokenBytes, 0, tokenBytes.Length);',
   '      net.Flush();',
-  '      if (net.ReadByte() != 79 || net.ReadByte() != 75 || net.ReadByte() != 10) return;',
+  '      int ok1 = net.ReadByte();',
+  '      int ok2 = net.ReadByte();',
+  '      int ok3 = net.ReadByte();',
+  '      Console.Error.WriteLine("BRIDGE_AUTH_BYTES " + ok1 + "," + ok2 + "," + ok3);',
+  '      if (ok1 != 79 || ok2 != 75 || ok3 != 10) return;',
   '      Thread downstream = new Thread(delegate() { Copy(pipe, net); });',
   '      downstream.IsBackground = true;',
   '      downstream.Start();',
   '      Copy(net, pipe);',
-  '    } catch (Exception) {',
+  '    } catch (Exception ex) {',
+  '      Console.Error.WriteLine("BRIDGE_ERROR " + ex.ToString());',
   '    } finally {',
   '      try { pipe.Dispose(); } catch (Exception) { }',
   '      try { if (tcp != null) tcp.Close(); } catch (Exception) { }',
@@ -147,6 +156,7 @@ export const createWindowsNamedPipeServer = async ({
       socket.removeListener('data', onData);
       const line = buffer.slice(0, newline);
       if (line !== bridgeToken) {
+        process.stderr.write('[relay-pipe-proxy] bridge token mismatch\n');
         socket.destroy();
         return;
       }
@@ -210,7 +220,10 @@ export const createWindowsNamedPipeServer = async ({
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
   child.stdout.on('data', (chunk) => { stdout += chunk; });
-  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk;
+    process.stderr.write(`[relay-pipe-bridge] ${chunk}`);
+  });
   child.on('error', () => {});
   child.stdout.on('error', () => {});
   child.stderr.on('error', () => {});
