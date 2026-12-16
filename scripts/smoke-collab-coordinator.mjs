@@ -4692,10 +4692,14 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
     assert.equal(replayed.receipt.status, 'accepted');
     assert.equal(replayed.receipt.requestId, 'request-disconnect');
 
+    // Hosted CI runners are noisy; scale the slow-command delay and the control
+    // budget together so serialized control calls still exceed the budget.
+    const slowDelayMs = process.env.CI ? 1_500 : 350;
+    const controlBudgetMs = process.env.CI ? 1_000 : 250;
     const slow = connectOnce({
       socketPath: endpoint.socketPath,
       token: endpoint.token,
-      timeoutMs: 2_000,
+      timeoutMs: slowDelayMs + 1_650,
       body: {
         kind: 'test_command',
         runId: 'run-coordinator',
@@ -4709,13 +4713,13 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
           requestId: 'request-slow',
           details: {},
         },
-        delayMs: 350,
+        delayMs: slowDelayMs,
       },
     });
     await sleep(20);
     const startedAt = performance.now();
     const controlCall = (label, body) => callCoordinator(root, body, {
-      timeoutMs: 250,
+      timeoutMs: controlBudgetMs,
     }).catch((error) => {
       error.message = `${label}: ${error.message}`;
       throw error;
@@ -4737,7 +4741,7 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
     assert.equal(status.ok, true);
     assert.equal(cancel.ok, true);
     assert.equal(cancel.cancelled, true);
-    assert.ok(elapsed < 250, `control-plane response took ${elapsed.toFixed(1)}ms`);
+    assert.ok(elapsed < controlBudgetMs, `control-plane response took ${elapsed.toFixed(1)}ms`);
     assert.equal((await slow).ok, true);
 
     const recovered = await store.recover('run-coordinator');
