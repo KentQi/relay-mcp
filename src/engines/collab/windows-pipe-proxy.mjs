@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import net from 'node:net';
 import {
   currentWindowsPrincipal,
@@ -10,6 +10,7 @@ import {
 
 const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
 const BRIDGE_START_TIMEOUT_MS = 20_000;
+const BRIDGE_STDERR_LIMIT = 16 * 1024;
 
 const activeProxies = new Set();
 let exitHookInstalled = false;
@@ -29,6 +30,11 @@ const installExitHook = () => {
 // principal. The bridge below owns the named pipe with an explicit protected
 // DACL for the current user SID and forwards authenticated connections to a
 // loopback TCP listener that only accepts a per-server random bridge token.
+//
+// The pipe handle is opened with PipeOptions.Asynchronous and both directions
+// use overlapped ReadAsync/WriteAsync. A blocking synchronous read holds the
+// pipe file object lock and stalls every write on the same handle, so the
+// server-to-client direction would never be delivered while a read is pending.
 const PIPE_BRIDGE_SOURCE = [
   'using System;',
   'using System.IO;',
@@ -38,7 +44,9 @@ const PIPE_BRIDGE_SOURCE = [
   'using System.Security.Principal;',
   'using System.Text;',
   'using System.Threading;',
+  'using System.Threading.Tasks;',
   'public static class RelayWinPipeBridge {',
+  '  private const int LINGER_MS = 2000;',
   '  public static void Run() {',
   '    string pipeName = Environment.GetEnvironmentVariable("RELAY_COLLAB_PIPE_NAME");',
   '    string sid = Environment.GetEnvironmentVariable("RELAY_COLLAB_PIPE_SID");',
@@ -49,13 +57,10 @@ const PIPE_BRIDGE_SOURCE = [
   '    security.SetAccessRuleProtection(true, false);',
   '    security.AddAccessRule(new PipeAccessRule(owner, PipeAccessRights.FullControl, AccessControlType.Allow));',
   '    bool first = true;',
-  '    Console.Error.WriteLine("BRIDGE_START name=" + pipeName + " port=" + port + " tokenLen=" + (token == null ? -1 : token.Length));',
   '    while (true) {',
-  '      NamedPipeServerStream pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, PipeOptions.None, 65536, 65536, security);',
+  '      NamedPipeServerStream pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 65536, 65536, security);',
   '      if (first) { Console.Out.WriteLine("READY"); Console.Out.Flush(); first = false; }',
-  '      Console.Error.WriteLine("BRIDGE_WAITING");',
   '      pipe.WaitForConnection();',
-  '      Console.Error.WriteLine("BRIDGE_ACCEPT");',
   '      NamedPipeServerStream connected = pipe;',
   '      Thread worker = new Thread(delegate() { Bridge(connected, port, token); });',
   '      worker.IsBackground = true;',
@@ -67,7 +72,6 @@ const PIPE_BRIDGE_SOURCE = [
   '    try {',
   '      tcp = new TcpClient();',
   '      tcp.Connect("127.0.0.1", port);',
-  '      Console.Error.WriteLine("BRIDGE_TCP_CONNECTED");',
   '      NetworkStream net = tcp.GetStream();',
   '      byte[] tokenBytes = Encoding.ASCII.GetBytes(token + "\\n");',
   '      net.Write(tokenBytes, 0, tokenBytes.Length);',
@@ -75,35 +79,39 @@ const PIPE_BRIDGE_SOURCE = [
   '      int ok1 = net.ReadByte();',
   '      int ok2 = net.ReadByte();',
   '      int ok3 = net.ReadByte();',
-  '      Console.Error.WriteLine("BRIDGE_AUTH_BYTES " + ok1 + "," + ok2 + "," + ok3);',
   '      if (ok1 != 79 || ok2 != 75 || ok3 != 10) return;',
-  '      Thread downstream = new Thread(delegate() { Copy(pipe, net, "pipe_to_net"); });',
-  '      downstream.IsBackground = true;',
-  '      downstream.Start();',
-  '      Copy(net, pipe, "net_to_pipe");',
-  '    } catch (Exception ex) {',
-  '      Console.Error.WriteLine("BRIDGE_ERROR " + ex.ToString());',
+  '      Task toCoordinator = Pump(pipe, net);',
+  '      Task toClient = Pump(net, pipe);',
+  '      Task finished = Task.WaitAny(toCoordinator, toClient) == 0 ? toCoordinator : toClient;',
+  '      if (finished == toCoordinator) {',
+  '        // The named-pipe client closed: tell the coordinator and let any',
+  '        // in-flight coordinator bytes drain before the handles are disposed.',
+  '        try { tcp.Client.Shutdown(SocketShutdown.Send); } catch (Exception) { }',
+  '        try { toClient.Wait(LINGER_MS); } catch (Exception) { }',
+  '      } else {',
+  '        // The coordinator finished its response: keep the pipe open briefly',
+  '        // so the client can read the buffered bytes and close its side.',
+  '        try { toCoordinator.Wait(LINGER_MS); } catch (Exception) { }',
+  '      }',
+  '    } catch (Exception) {',
+  '      // Bridge failures surface to the client as a closed pipe.',
   '    } finally {',
   '      try { pipe.Dispose(); } catch (Exception) { }',
   '      try { if (tcp != null) tcp.Close(); } catch (Exception) { }',
   '    }',
   '  }',
-  '  private static void Copy(Stream from, Stream to, string label) {',
-  '    try {',
+  '  private static Task Pump(Stream from, Stream to) {',
+  '    return Task.Run(async () => {',
   '      byte[] buffer = new byte[8192];',
-  '      int read;',
-  '      int total = 0;',
-  '      while ((read = from.Read(buffer, 0, buffer.Length)) > 0) {',
-  '        total += read;',
-  '        Console.Error.WriteLine("BRIDGE_COPY " + label + " read=" + read + " total=" + total);',
-  '        to.Write(buffer, 0, read);',
-  '        to.Flush();',
+  '      try {',
+  '        int read;',
+  '        while ((read = await from.ReadAsync(buffer, 0, buffer.Length)) > 0) {',
+  '          await to.WriteAsync(buffer, 0, read);',
+  '        }',
+  '      } catch (Exception) {',
+  '        // A disposed or broken endpoint ends this direction.',
   '      }',
-  '      Console.Error.WriteLine("BRIDGE_COPY_EOF " + label + " total=" + total);',
-  '    } catch (Exception ex) {',
-  '      Console.Error.WriteLine("BRIDGE_COPY_ERR " + label + " " + ex.GetType().Name + " " + ex.Message);',
-  '    }',
-  '    try { to.Close(); } catch (Exception) { }',
+  '    });',
   '  }',
   '}',
 ].join('\n');
@@ -116,6 +124,13 @@ const PIPE_BRIDGE_SCRIPT = [
   'Add-Type -TypeDefinition $source -ReferencedAssemblies @("System.dll", "System.Core.dll")',
   '[RelayWinPipeBridge]::Run()',
 ].join('\n');
+
+const bridgeTokenMatches = (expected, actual) => {
+  const expectedBytes = Buffer.from(expected, 'utf8');
+  const actualBytes = Buffer.from(actual, 'utf8');
+  return expectedBytes.length === actualBytes.length
+    && timingSafeEqual(expectedBytes, actualBytes);
+};
 
 export const createWindowsNamedPipeServer = async ({
   pipeAddress,
@@ -135,6 +150,7 @@ export const createWindowsNamedPipeServer = async ({
     throw new TypeError('Windows named pipe bridge requires a connection handler');
   }
   const pipeName = pipeAddress.slice(WINDOWS_PIPE_PREFIX.length);
+  const debug = process.env.RELAY_COLLAB_PIPE_DEBUG === '1';
   const principal = await currentWindowsPrincipal();
   const bridgeToken = randomBytes(32).toString('hex');
   const trackedSockets = new Set();
@@ -152,7 +168,6 @@ export const createWindowsNamedPipeServer = async ({
     let buffer = '';
     const onData = (chunk) => {
       buffer += chunk.toString('utf8');
-      process.stderr.write(`[relay-pipe-proxy] data len=${chunk.length} buf=${buffer.length}\n`);
       if (buffer.length > 256) {
         socket.destroy();
         return;
@@ -161,13 +176,12 @@ export const createWindowsNamedPipeServer = async ({
       if (newline < 0) return;
       socket.removeListener('data', onData);
       const line = buffer.slice(0, newline);
-      if (line !== bridgeToken) {
-        process.stderr.write(`[relay-pipe-proxy] bridge token mismatch expectedLen=${bridgeToken.length} actualLen=${line.length}\n`);
+      if (!bridgeTokenMatches(bridgeToken, line)) {
+        if (debug) process.stderr.write('[relay-pipe-proxy] bridge token mismatch\n');
         socket.destroy();
         return;
       }
       socket.write('OK\n');
-      process.stderr.write('[relay-pipe-proxy] AUTH_OK\n');
       onConnection(socket);
     };
     socket.on('data', onData);
@@ -228,8 +242,8 @@ export const createWindowsNamedPipeServer = async ({
   child.stderr.setEncoding('utf8');
   child.stdout.on('data', (chunk) => { stdout += chunk; });
   child.stderr.on('data', (chunk) => {
-    stderr += chunk;
-    process.stderr.write(`[relay-pipe-bridge] ${chunk}`);
+    stderr = (stderr + chunk).slice(-BRIDGE_STDERR_LIMIT);
+    if (debug) process.stderr.write(`[relay-pipe-bridge] ${chunk}`);
   });
   child.on('error', () => {});
   child.stdout.on('error', () => {});

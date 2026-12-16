@@ -13,7 +13,6 @@ import {
   realpath,
   rename,
   stat,
-  truncate,
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';

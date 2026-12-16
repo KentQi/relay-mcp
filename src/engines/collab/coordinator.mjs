@@ -2679,7 +2679,6 @@ const unixRequest = async ({
   };
   socket.setEncoding('utf8');
   socket.on('connect', () => {
-    process.stderr.write(`[relay-client] connect awaitingProof=${awaitingPeerProof}\n`);
     if (awaitingPeerProof) {
       socket.write(`${JSON.stringify({
         protocol: PROTOCOL,
@@ -2691,7 +2690,6 @@ const unixRequest = async ({
     writeRequest();
   });
   socket.on('data', (chunk) => {
-    process.stderr.write(`[relay-client] data len=${chunk.length} awaitingProof=${awaitingPeerProof}\n`);
     buffer += chunk;
     if (buffer.length > MAX_MESSAGE_BYTES) {
       finish(new CollabCoordinatorError('response_too_large', 'coordinator response exceeded the size limit'));
@@ -2708,12 +2706,10 @@ const unixRequest = async ({
         finish(new CollabCoordinatorError('invalid_coordinator_response', error.message));
         return;
       }
-      const proofOk = verifyWindowsPipeServerProof(token, challenge, proofResponse?.authProof);
-      process.stderr.write(`[relay-client] proofOk=${proofOk}\n`);
       if (
         proofResponse?.protocol !== PROTOCOL
         || proofResponse?.version !== PROTOCOL_VERSION
-        || !proofOk
+        || !verifyWindowsPipeServerProof(token, challenge, proofResponse?.authProof)
       ) {
         finish(new CollabCoordinatorError(
           'coordinator_unavailable',
@@ -4814,9 +4810,7 @@ export const startCoordinator = async ({
     let buffer = '';
     let handled = false;
     let pipeProofSent = false;
-    process.stderr.write('[relay-coord] handleConnection\n');
     socket.on('data', async (chunk) => {
-      process.stderr.write(`[relay-coord] data len=${chunk.length} handled=${handled}\n`);
       if (handled) return;
       buffer += chunk;
       if (Buffer.byteLength(buffer) > MAX_MESSAGE_BYTES) {
@@ -4855,7 +4849,6 @@ export const startCoordinator = async ({
             return;
           }
           pipeProofSent = true;
-          process.stderr.write('[relay-coord] sending pipe proof\n');
           socket.write(`${JSON.stringify({
             ok: true,
             protocol: PROTOCOL,
@@ -4867,7 +4860,6 @@ export const startCoordinator = async ({
         break;
       }
       handled = true;
-      process.stderr.write(`[relay-coord] dispatch hasAuth=${request?.auth !== undefined} kind=${typeof request?.kind === 'string' ? request.kind : ''}\n`);
       let requestSettled;
       const requestWork = new Promise((resolve) => { requestSettled = resolve; });
       pendingWork.add(requestWork);
@@ -4896,7 +4888,6 @@ export const startCoordinator = async ({
             message: error?.message || String(error),
           };
         }
-        process.stderr.write(`[relay-coord] response ok=${response?.ok} code=${response?.code ?? ''} destroyed=${socket.destroyed}\n`);
         if (!socket.destroyed) socket.end(`${JSON.stringify(response)}\n`);
       } finally {
         pendingWork.delete(requestWork);
