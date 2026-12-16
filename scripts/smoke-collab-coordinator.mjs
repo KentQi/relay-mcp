@@ -2149,7 +2149,7 @@ test('process_tree_ownership_survives_controller_restart', {
       controllerGeneration: 'controller-generation-old',
       launchGeneration: 'tree-generation-reused',
       leaderPid: unrelated.pid,
-      leaderStartToken: 'relay-process-start-v1:darwin:1:0',
+      leaderStartToken: await differentStrongProcessStartToken(unrelated.pid),
       processGroupId: unrelated.pid,
       platform: process.platform,
       transport: 'synthetic',
@@ -9967,7 +9967,16 @@ test('writer_inventory_parses_node_option_prefixes_and_excludes_check_mode', {
     const observed = [];
     for (const [name, command] of cases) {
       process.env.RELAY_FIXTURE_COMMAND = command;
-      const writers = await discoverLegacyWriterInventory();
+      const writers = await discoverLegacyWriterInventory(
+        process.platform === 'linux'
+          ? {
+            argvProbe: async () => ({
+              state: 'ok',
+              argv: command.split(/\s+/).map((token) => token.replace(/^"(.*)"$/, '$1')),
+            }),
+          }
+          : {},
+      );
       observed.push({
         name,
         detected: writers.some((writer) => writer.pid === child.pid),
@@ -10325,9 +10334,10 @@ test('writer_inventory_rejects_weak_darwin_comm_and_accepts_ucomm_for_a_titled_w
           startCoordinator,
         } = await load(COORDINATOR_MODULE);
         const { registerLegacyWriter } = await load(STORE_MODULE);
+        const startToken = await strongProcessStartToken(child.pid);
         await registerLegacyWriter(root, {
           pid: child.pid,
-          startToken: await strongProcessStartToken(child.pid),
+          startToken,
         });
         const fakeBin = path.join(root, 'fake-bin');
         await mkdir(fakeBin, { recursive: true });
@@ -10357,6 +10367,14 @@ test('writer_inventory_rejects_weak_darwin_comm_and_accepts_ucomm_for_a_titled_w
                 }
               : { ok: true, executable: '/bin/sh' }
           ),
+          cwdProbe: async () => ({ state: 'ok', cwd: root }),
+          argvProbe: async () => ({ state: 'unsupported', platform: 'darwin' }),
+          strongIdentityInventory: async (pids) => ({
+            trusted: true,
+            tokens: new Map(pids.map((pid) => [pid, startToken])),
+            ownerUids: new Map(pids.map((pid) => [pid, process.getuid()])),
+            excludedPids: new Set(),
+          }),
         });
         const started = await startCoordinator({
           controlRoot: root,

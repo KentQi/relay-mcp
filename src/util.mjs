@@ -970,7 +970,7 @@ const readLockSnapshot = async (file) => {
     && before.size === after.size
     && before.mtimeMs === after.mtimeMs;
   if (!sameIdentity) {
-    return { unsafe: 'changed', raw: '', info: parseLockContent(raw), ageMs: Math.max(0, Date.now() - after.mtimeMs) };
+    return { unsafe: 'changed', raw: '', info: parseLockContent(raw), ageMs: Math.max(0, Date.now() - Number(after.mtimeMs)) };
   }
   const info = parseLockContent(raw);
   const ageMs = Math.max(0, Date.now() - Number(after.mtimeMs));
@@ -1347,7 +1347,7 @@ const isRepoLockTarget = async (rootAbs, file, snapshot) => {
     if (fileReal === canonicalReal) return true;
     if (process.platform === 'win32' && fileReal.toLowerCase() === canonicalReal.toLowerCase()) return true;
   }
-  const canonicalStat = await stat(canonicalLock).catch(() => null);
+  const canonicalStat = await stat(canonicalLock, lockStatOptions()).catch(() => null);
   const canonicalIdentity = canonicalStat ? portableFileIdentity(canonicalStat) : null;
   return !!(snapshot && canonicalIdentity && sameFileIdentity(snapshot, canonicalIdentity));
 };

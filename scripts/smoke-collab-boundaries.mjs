@@ -510,6 +510,10 @@ const assertGlobalConfigIdentityArgs = async (repo) => {
   }
 };
 
+// git config 值语法把反斜杠当转义符:未加引号的 `C:\Users\...` 会让整份配置
+// 解析失败(fatal: bad config line)。git for Windows 接受正斜杠路径,POSIX 不受影响。
+const gitConfigPathValue = (value) => String(value).replaceAll('\\', '/');
+
 const assertGlobalGitConfigInheritance = async () => {
   await withIsolatedGitHome(async (home) => {
     const repo = createRepository();
@@ -526,7 +530,7 @@ const assertGlobalGitConfigInheritance = async () => {
         '[gpg]',
         '  format = ssh',
         '[core]',
-        `  excludesFile = ${ignorePath}`,
+        `  excludesFile = ${gitConfigPathValue(ignorePath)}`,
         '',
       ].join('\n'));
 
@@ -596,13 +600,13 @@ const assertIncludedRequiredFiltersDisabled = async () => {
         const driver = `include-required-${scope}`;
         writeFileSync(includedConfig, [
           `[filter "${driver}"]`,
-          `  clean = ${shellQuote(process.execPath)} ${shellQuote(filterProgram)} ${shellQuote(marker)}`,
+          `  clean = ${shellQuote(gitConfigPathValue(process.execPath))} ${shellQuote(gitConfigPathValue(filterProgram))} ${shellQuote(gitConfigPathValue(marker))}`,
           '  required = true',
           '',
         ].join('\n'));
         const includeConfig = [
           '[include]',
-          `  path = ${includedConfig}`,
+          `  path = ${gitConfigPathValue(includedConfig)}`,
           '',
         ].join('\n');
         if (scope === 'local') {
@@ -630,7 +634,7 @@ const assertCaptureTurnOutputRespectsGlobalExcludes = async () => {
     writeFileSync(ignorePath, 'global-ignored.txt\n');
     writeFileSync(path.join(home, '.gitconfig'), [
       '[core]',
-      `  excludesFile = ${ignorePath}`,
+      `  excludesFile = ${gitConfigPathValue(ignorePath)}`,
       '',
     ].join('\n'));
     const repo = createRepository();
@@ -681,7 +685,7 @@ const assertExplicitGitConfigScopesPreserved = async () => {
         `  email = explicit-${scope}@example.invalid`,
         `  signingkey = synthetic-${scope}-signing-key`,
         '[core]',
-        `  excludesFile = ${ignorePath}`,
+        `  excludesFile = ${gitConfigPathValue(ignorePath)}`,
         '',
       ].join('\n'));
       process.env[
@@ -757,7 +761,7 @@ const assertSyntheticSigningRuntimePreserved = async () => {
         '[commit]',
         '  gpgsign = true',
         '[gpg]',
-        `  program = ${signer}`,
+        `  program = ${gitConfigPathValue(signer)}`,
         '',
       ].join('\n'));
       writeFileSync(path.join(repo.root, 'signed.txt'), 'signed through trusted git\n');
@@ -797,7 +801,7 @@ const assertOptionsEnvironmentCannotExecuteRequiredFilters = async () => {
       try {
         const marker = path.join(home, `${mode}-filter-ran.txt`);
         const filterConfig = path.join(home, `${mode}-filter.gitconfig`);
-        const clean = `${shellQuote(process.execPath)} ${shellQuote(filterProgram)} ${shellQuote(marker)}`;
+        const clean = `${shellQuote(gitConfigPathValue(process.execPath))} ${shellQuote(gitConfigPathValue(filterProgram))} ${shellQuote(gitConfigPathValue(marker))}`;
         writeFileSync(filterConfig, [
           '[filter "injected"]',
           `  clean = ${clean}`,
@@ -5569,7 +5573,7 @@ const assertTrustedFilterDiscovery = async () => {
   const repo = createRepository();
   try {
     const configPath = path.join(repo.root, '.git', 'config');
-    writeFileSync(configPath, `${readFileSync(configPath, 'utf8')}\n[include]\npath = ${path.join(repo.root, '.git', 'config')}\n`);
+    writeFileSync(configPath, `${readFileSync(configPath, 'utf8')}\n[include]\npath = ${gitConfigPathValue(path.join(repo.root, '.git', 'config'))}\n`);
     await assert.rejects(
       () => disabledFilterArgs(repo.root),
       /config|filter|include|recurs/i,
