@@ -825,7 +825,10 @@ const canonicalizeAdapterBinary = async (binding) => {
     `cannot resolve ${binding.id}.adapter.binary: ${error?.message || String(error)}`,
   ));
   const metadata = await stat(canonical);
-  if (!metadata.isFile() || (metadata.mode & 0o111) === 0) {
+  if (
+    !metadata.isFile()
+    || (process.platform !== 'win32' && (metadata.mode & 0o111) === 0)
+  ) {
     hostFailure(
       'invalid_host_config',
       `${binding.id}.adapter.binary must resolve to an executable regular file`,
@@ -841,7 +844,7 @@ const canonicalizeAdapterBinary = async (binding) => {
       `${binding.id}.adapter.binary must be owned by the current user or root`,
     );
   }
-  if ((metadata.mode & 0o002) !== 0) {
+  if (process.platform !== 'win32' && (metadata.mode & 0o002) !== 0) {
     hostFailure(
       'invalid_host_config',
       `${binding.id}.adapter.binary must not be world-writable`,

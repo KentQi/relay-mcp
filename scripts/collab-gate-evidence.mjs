@@ -386,6 +386,7 @@ export const createOfflineExecutionEnvironment = async (
   const bin = path.join(root, 'provider-tripwire');
   const providerLaunchPath = path.join(root, 'provider-launch-attempts.log');
   const tripwireScript = path.join(bin, 'provider-tripwire.mjs');
+  const gitConfig = path.join(root, 'gitconfig');
   const providers = ['codex', 'claude', 'kimi'];
   await Promise.all([
     mkdir(home, { recursive: true, mode: 0o700 }),
@@ -395,6 +396,7 @@ export const createOfflineExecutionEnvironment = async (
     mkdir(temp, { recursive: true, mode: 0o700 }),
     mkdir(bin, { recursive: true, mode: 0o700 }),
   ]);
+  await writeFile(gitConfig, '', { mode: 0o600 });
   await writeFile(tripwireScript, [
     "import { appendFileSync } from 'node:fs';",
     'const provider = process.argv[2];',
@@ -442,7 +444,7 @@ export const createOfflineExecutionEnvironment = async (
     NO_PROXY: '*',
     no_proxy: '*',
     GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: os.devNull,
+    GIT_CONFIG_GLOBAL: gitConfig,
     GIT_TERMINAL_PROMPT: '0',
     RELAY_COLLAB_OFFLINE_TEST: '1',
     RELAY_COLLAB_PROVIDER_LAUNCH_PATH: providerLaunchPath,

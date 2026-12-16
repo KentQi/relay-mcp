@@ -1115,7 +1115,7 @@ const inspectOfflineGateEvidencePreflight = async ({
     if (!requestedInfo.isFile() || requestedInfo.isSymbolicLink()) {
       throw new Error('offline gate evidence must be a regular file');
     }
-    if ((requestedInfo.mode & 0o077) !== 0) {
+    if (process.platform !== 'win32' && (requestedInfo.mode & 0o077) !== 0) {
       throw new Error('offline gate evidence must not be group or world accessible');
     }
     if (
@@ -2136,7 +2136,10 @@ const readBoundedPrivateFile = async (
     ) {
       throw new Error('provider profiles changed while being opened');
     }
-    if ((openedInfo.mode & 0o777n) !== BigInt(PRIVATE_PROFILE_MODE)) {
+    if (
+      process.platform !== 'win32'
+      && (openedInfo.mode & 0o777n) !== BigInt(PRIVATE_PROFILE_MODE)
+    ) {
       throw new Error('provider profiles must remain mode 0600 while being read');
     }
     if (
@@ -2210,7 +2213,7 @@ const inspectProviderProfiles = async ({
     if (!requestedInfo.isFile() || requestedInfo.isSymbolicLink()) {
       throw new Error('provider profiles must be a regular file, not a symlink');
     }
-    if ((requestedInfo.mode & 0o777) !== PRIVATE_PROFILE_MODE) {
+    if (process.platform !== 'win32' && (requestedInfo.mode & 0o777) !== PRIVATE_PROFILE_MODE) {
       throw new Error('provider profiles must have mode 0600');
     }
     if (
@@ -2260,10 +2263,16 @@ const inspectProviderProfiles = async ({
       }
       const binary = await realpath(entry.binary);
       const binaryInfo = await stat(binary);
-      if (!binaryInfo.isFile() || (binaryInfo.mode & 0o111) === 0) {
+      if (
+        !binaryInfo.isFile()
+        || (process.platform !== 'win32' && (binaryInfo.mode & 0o111) === 0)
+      ) {
         throw new Error(`provider profiles.${harness}.binary must be an executable regular file`);
       }
-      await access(binary, fsConstants.X_OK);
+      await access(
+        binary,
+        process.platform === 'win32' ? fsConstants.R_OK : fsConstants.X_OK,
+      );
 
       const profile = entry.profile;
       assertExactFields(profile, rule.profileFields, `provider profiles.${harness}.profile`);
@@ -5210,7 +5219,7 @@ const auditReportEvidence = async (report) => {
         problems.push(`evidence is not an isolated regular file: ${entry.id}`);
         continue;
       }
-      if ((info.mode & 0o077) !== 0) {
+      if (process.platform !== 'win32' && (info.mode & 0o077) !== 0) {
         problems.push(`evidence is not private: ${entry.id}`);
       }
       const raw = await readFile(canonicalTarget, 'utf8');
@@ -6312,11 +6321,13 @@ const selfTestPreflight = async (parsed) => {
     );
     await writeFile(profiles, JSON.stringify(fixture), { mode: 0o600 });
 
-    await chmod(profiles, 0o644);
-    const publicProfile = await realAcceptance(dryArgs, reportPath, { repoRoot });
-    assert.equal(publicProfile.status, 'blocked');
-    assert.equal(publicProfile.readiness.stages.providerConfig.code, 'provider_profiles_invalid');
-    await chmod(profiles, 0o600);
+    if (process.platform !== 'win32') {
+      await chmod(profiles, 0o644);
+      const publicProfile = await realAcceptance(dryArgs, reportPath, { repoRoot });
+      assert.equal(publicProfile.status, 'blocked');
+      assert.equal(publicProfile.readiness.stages.providerConfig.code, 'provider_profiles_invalid');
+      await chmod(profiles, 0o600);
+    }
 
     await writeFile(profiles, JSON.stringify({ ...fixture, coverage: { passed: true } }));
     const claim = await realAcceptance(dryArgs, reportPath, { repoRoot });
