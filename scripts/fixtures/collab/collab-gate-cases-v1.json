@@ -1078,6 +1078,19 @@
         "writer_inventory_fails_closed_when_new_node_process_appears_mid_inventory",
         "writer_inventory_rejects_an_exited_pid_that_was_in_the_initial_process_list"
       ]
+    },
+    "case-folded-filesystem": {
+      "platforms": [
+        "darwin",
+        "win32"
+      ],
+      "strictBlocking": false,
+      "positiveCases": [
+        "repo_release_file_lock_case_variant_preserves_replacement"
+      ],
+      "negativeCases": [
+        "repo_release_file_lock_symlink_root_preserves_replacement"
+      ]
     }
   }
 }
