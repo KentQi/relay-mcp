@@ -885,7 +885,9 @@ const runGateSelfTest = async () => {
     duplicate: 'duplicate_case',
     timeout: 'suite_timeout',
     caseTimeout: 'suite_exit_nonzero',
-    signal: 'suite_signal',
+    // Windows has no POSIX signal exit metadata; an abruptly terminated
+    // fixture surfaces as a nonzero suite exit instead.
+    signal: process.platform === 'win32' ? 'suite_exit_nonzero' : 'suite_signal',
     missingOutput: 'structured_evidence_missing',
   };
   const productionNegativeEvidence = [

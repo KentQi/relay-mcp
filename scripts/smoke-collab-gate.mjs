@@ -1053,7 +1053,9 @@ test('gate_production_runner_negative_evidence_is_mandatory', () => {
     duplicate: 'duplicate_case',
     timeout: 'suite_timeout',
     caseTimeout: 'suite_exit_nonzero',
-    signal: 'suite_signal',
+    // Windows does not expose POSIX signal exit metadata for self-terminated
+    // fixture suites; the abrupt termination becomes a nonzero exit.
+    signal: process.platform === 'win32' ? 'suite_exit_nonzero' : 'suite_signal',
   })) {
     assert.equal(
       summary.runnerIntegrity?.negativeEvidence?.[name]?.path,
@@ -1171,7 +1173,10 @@ test('gate_fails_on_timeout_signal_or_missing_output', () => {
   assert.equal(summary.controls.timeout.status, 'rejected');
   assert.equal(summary.controls.timeout.code, 'suite_timeout');
   assert.equal(summary.controls.signal.status, 'rejected');
-  assert.equal(summary.controls.signal.code, 'suite_signal');
+  assert.equal(
+    summary.controls.signal.code,
+    process.platform === 'win32' ? 'suite_exit_nonzero' : 'suite_signal',
+  );
   assert.equal(summary.controls.missingOutput.status, 'rejected');
   assert.equal(summary.controls.missingOutput.code, 'structured_evidence_missing');
 });
