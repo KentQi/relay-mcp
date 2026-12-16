@@ -33,6 +33,11 @@ import {
   processStartTokenFor,
   readProcessStartToken,
 } from './platform.mjs';
+import {
+  assertWindowsPrivateDirectory,
+  ensureWindowsPrivateDirectory,
+  isNativeWindows,
+} from './windows-security.mjs';
 
 export const COLLAB_REL = '.relay/collab';
 export const COLLAB_BINDING_REL = path.join(COLLAB_REL, 'bindings.json');
@@ -511,6 +516,13 @@ const assertPrivateDirectory = async (dir, label) => {
   if (info.isSymbolicLink() || !info.isDirectory()) {
     fail('private_directory_unsafe', `${label} must be a real directory`);
   }
+  if (isNativeWindows()) {
+    const verdict = await assertWindowsPrivateDirectory(dir);
+    if (!verdict.ok) {
+      fail('private_directory_unsafe', `${label}: ${verdict.reason}`);
+    }
+    return info;
+  }
   if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
     fail('private_directory_unsafe', `${label} is owned by another uid`);
   }
@@ -521,6 +533,13 @@ const assertPrivateDirectory = async (dir, label) => {
 };
 
 const ensurePrivateDirectory = async (dir, label) => {
+  if (isNativeWindows()) {
+    const verdict = await ensureWindowsPrivateDirectory(dir);
+    if (!verdict.ok) {
+      fail('private_directory_unsafe', `${label}: ${verdict.reason}`);
+    }
+    return assertPrivateDirectory(dir, label);
+  }
   const existing = await lstat(dir).catch((error) => {
     if (error?.code === 'ENOENT') return null;
     throw error;

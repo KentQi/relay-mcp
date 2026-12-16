@@ -435,7 +435,7 @@ export const createPermissionBroker = async ({
       );
     }
     await unlinkKnownFile(statePath);
-    await unlinkKnownFile(socketPath);
+    if (process.platform !== 'win32') await unlinkKnownFile(socketPath);
     try {
       await rmdir(directory);
     } catch (error) {

@@ -1092,6 +1092,22 @@
       "negativeCases": [
         "repo_release_file_lock_symlink_root_preserves_replacement"
       ]
+    },
+    "posix-process-inventory-fixture": {
+      "platforms": [
+        "darwin",
+        "linux"
+      ],
+      "strictBlocking": false,
+      "positiveCases": [
+        "default_runtime_inventory_detects_an_unregistered_same_repo_writer",
+        "absolute_entry_writer_from_external_cwd_blocks_without_cross_repo_false_positive",
+        "absolute_entry_writer_with_spaced_control_root_blocks_from_external_cwd",
+        "concurrent_public_reports_accept_the_active_turn_once"
+      ],
+      "negativeCases": [
+        "single_writer_per_root_uses_private_socket_and_survives_aliases"
+      ]
     }
   }
 }

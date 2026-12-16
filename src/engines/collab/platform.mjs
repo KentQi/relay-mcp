@@ -14,12 +14,20 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import {
+  assertWindowsPrivateDirectory,
+  currentWindowsPrincipal,
+  ensureWindowsPrivateDirectory,
+  isNativeWindows,
+} from './windows-security.mjs';
 
 export const PRIVATE_ENDPOINT_IDENTITY_VERSION = 1;
 export const PRIVATE_ENDPOINT_PROTOCOL = 'relay-private-ipc-v1';
 export const PRIVATE_DIR_MODE = 0o700;
 export const PRIVATE_FILE_MODE = 0o600;
-export const PRIVATE_ENDPOINT_MAX_PATH_BYTES = process.platform === 'darwin' ? 100 : 104;
+export const PRIVATE_ENDPOINT_MAX_PATH_BYTES = process.platform === 'darwin'
+  ? 100
+  : process.platform === 'win32' ? 240 : 104;
 export const PROCESS_START_TOKEN_PREFIX = 'relay-process-start-v1:';
 // The token namespace is also used by the process-tree ledger. Version the
 // run-lock comparator separately so a live Darwin lstart lock stays protected.
@@ -162,6 +170,9 @@ export const currentPrincipal = () => {
       username: safeUsername(),
     });
   }
+  if (isNativeWindows()) {
+    return currentWindowsPrincipal();
+  }
   platformFailure(
     'native_principal_unavailable',
     'a native principal identity is required on this platform',
@@ -183,11 +194,12 @@ const generationKey = (generation) => {
 };
 
 const ensurePrivateDirectory = async (target, principal) => {
-  if (process.platform === 'win32') {
-    platformFailure(
-      'windows_native_security_unverified',
-      'native Windows private endpoints require measured SID, DACL, and handle-inheritance evidence',
-    );
+  if (isNativeWindows()) {
+    const verdict = await ensureWindowsPrivateDirectory(target);
+    if (!verdict.ok) {
+      platformFailure('private_directory_unsafe', `${target}: ${verdict.reason}`);
+    }
+    return lstat(target);
   }
   let info = await lstat(target).catch((error) => {
     if (error?.code === 'ENOENT') return null;
@@ -236,11 +248,18 @@ export const assertPrivateEndpointLayout = async (layout) => {
     if (info.isSymbolicLink() || !info.isDirectory()) {
       platformFailure('private_directory_unsafe', `${target} must be a real directory`);
     }
-    if (typeof layout.principal?.uid === 'number' && info.uid !== layout.principal.uid) {
-      platformFailure('private_directory_unsafe', `${target} is owned by another principal`);
-    }
-    if ((info.mode & 0o777) !== PRIVATE_DIR_MODE) {
-      platformFailure('private_directory_unsafe', `${target} must have mode 0700`);
+    if (isNativeWindows()) {
+      const verdict = await assertWindowsPrivateDirectory(target);
+      if (!verdict.ok) {
+        platformFailure('private_directory_unsafe', `${target}: ${verdict.reason}`);
+      }
+    } else {
+      if (typeof layout.principal?.uid === 'number' && info.uid !== layout.principal.uid) {
+        platformFailure('private_directory_unsafe', `${target} is owned by another principal`);
+      }
+      if ((info.mode & 0o777) !== PRIVATE_DIR_MODE) {
+        platformFailure('private_directory_unsafe', `${target} must have mode 0700`);
+      }
     }
     if (!privateDirectoryIdentityMatches(
       privateDirectoryIdentity(info),
@@ -254,7 +273,32 @@ export const assertPrivateEndpointLayout = async (layout) => {
   }
 };
 
+const WINDOWS_NAMED_PIPE_PREFIX = '\\\\.\\pipe\\';
+
+export const windowsNamedPipeAddress = (runtimeDir) => (
+  `${WINDOWS_NAMED_PIPE_PREFIX}relay-collab-${sha256(path.resolve(runtimeDir)).slice(0, 32)}`
+);
+
+export const isWindowsNamedPipeAddress = (target) => (
+  typeof target === 'string'
+  && target.startsWith(WINDOWS_NAMED_PIPE_PREFIX)
+  && /^[A-Za-z0-9._-]+$/.test(target.slice(WINDOWS_NAMED_PIPE_PREFIX.length))
+);
+
 export const assertPrivateEndpointAddress = (target) => {
+  if (isNativeWindows()) {
+    const pipeAddress = String(target || '');
+    if (
+      !isWindowsNamedPipeAddress(pipeAddress)
+      || Buffer.byteLength(pipeAddress, 'utf8') > PRIVATE_ENDPOINT_MAX_PATH_BYTES
+    ) {
+      platformFailure(
+        'private_endpoint_path_too_long',
+        `private endpoint named pipe address is invalid or too long: ${pipeAddress}`,
+      );
+    }
+    return pipeAddress;
+  }
   const address = path.resolve(String(target || ''));
   if (Buffer.byteLength(address, 'utf8') > PRIVATE_ENDPOINT_MAX_PATH_BYTES) {
     platformFailure(
@@ -317,9 +361,19 @@ const canonicalRuntimeBase = async ({
     path.join(platformTemporaryDirectory(), `relay-ipc-${principalKey}`),
   ];
   for (const candidate of candidates) {
-    await mkdir(candidate, { recursive: true, mode: PRIVATE_DIR_MODE });
-    const actual = await realpath(candidate);
-    const info = await ensurePrivateDirectory(actual, principal);
+    let actual;
+    let info;
+    if (isNativeWindows()) {
+      info = await ensurePrivateDirectory(candidate, principal);
+      actual = await realpath(candidate);
+      if (actual !== candidate) {
+        info = await ensurePrivateDirectory(actual, principal);
+      }
+    } else {
+      await mkdir(candidate, { recursive: true, mode: PRIVATE_DIR_MODE });
+      actual = await realpath(candidate);
+      info = await ensurePrivateDirectory(actual, principal);
+    }
     const address = endpointAddressForBase({
       base: actual,
       principal,
@@ -419,10 +473,14 @@ export const preparePrivateEndpoint = async ({
     ? path.join(rootDirectory, generationKey(generation))
     : rootDirectory;
   const runtimeDirInfo = await ensurePrivateDirectory(runtimeDir, principal);
-  const socketPath = assertPrivateEndpointAddress(path.join(runtimeDir, 's'));
+  const socketPath = assertPrivateEndpointAddress(
+    isNativeWindows()
+      ? windowsNamedPipeAddress(runtimeDir)
+      : path.join(runtimeDir, 's'),
+  );
   const resolvedOwnerStartToken = ownerStartToken !== null
     ? ownerStartToken || ''
-    : await readProcessStartToken(process.pid) || '';
+    : await processStartTokenFor(process.pid).catch(() => undefined) || '';
   const endpointIdentity = createEndpointIdentity({
     principal,
     rootSource,
@@ -891,8 +949,16 @@ export const processStartTokenFor = (
 
 const writeJsonPrivate = async (target, value) => {
   const directory = path.dirname(target);
-  await mkdir(directory, { recursive: true, mode: PRIVATE_DIR_MODE });
-  if (process.platform !== 'win32') {
+  if (isNativeWindows()) {
+    const verdict = await ensureWindowsPrivateDirectory(directory);
+    if (!verdict.ok) {
+      platformFailure(
+        'process_ledger_unsafe',
+        `process ledger must be a private owned directory: ${verdict.reason}`,
+      );
+    }
+  } else {
+    await mkdir(directory, { recursive: true, mode: PRIVATE_DIR_MODE });
     await chmod(directory, PRIVATE_DIR_MODE);
     const info = await lstat(directory);
     if (

@@ -80,7 +80,7 @@ const SIGNAL_IGNORE_FIXTURE = path.join(
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const execFile = promisify(execFileCallback);
-const supportsProcessStartIdentity = ['darwin', 'linux'].includes(process.platform);
+const supportsProcessStartIdentity = ['darwin', 'linux', 'win32'].includes(process.platform);
 const waitForSpawn = (child) => new Promise((resolve, reject) => {
   child.once('spawn', resolve);
   child.once('error', reject);
@@ -167,6 +167,9 @@ const strongProcessStartToken = async (pid) => {
     assert.equal(inventory.trusted, true);
     return inventory.tokens.get(pid) || null;
   }
+  if (process.platform === 'win32') {
+    return (await readProcessStartToken(pid)) ?? null;
+  }
   return readLinuxProcessStartToken(pid);
 };
 
@@ -182,6 +185,11 @@ const differentStrongProcessStartToken = async (pid) => {
     const match = current.match(/^relay-process-start-v1:linux:(.+):(\d+)$/);
     assert.ok(match, current);
     return `relay-process-start-v1:linux:${match[1]}:${BigInt(match[2]) + 1n}`;
+  }
+  if (process.platform === 'win32') {
+    const match = current.match(/^relay-process-start-v1:win32:(\d+)$/);
+    assert.ok(match, current);
+    return `relay-process-start-v1:win32:${BigInt(match[1]) + 1n}`;
   }
   assert.fail(`no synthetic process generation fixture for ${process.platform}`);
 };
@@ -3840,6 +3848,10 @@ test('local_process_start_identity_is_cached_across_locks', async () => {
         if (
           command === '/bin/ps'
           || (process.platform === 'darwin' && command === '/usr/bin/python3')
+          || (
+            process.platform === 'win32'
+            && String(command).toLowerCase().endsWith('powershell.exe')
+          )
         ) {
           globalThis.__relayIdentityReadCount += 1;
         }
@@ -12725,7 +12737,11 @@ test('writer_inventory_rejects_win32_before_any_posix_ps_fallback', {
   }
 });
 
-test('default_runtime_inventory_detects_an_unregistered_same_repo_writer', async () => {
+test('default_runtime_inventory_detects_an_unregistered_same_repo_writer', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture; native Windows inventory is gated separately'
+    : false,
+}, async () => {
   const root = await makeRoot();
   let child = null;
   let handle = null;
@@ -12771,7 +12787,11 @@ test('default_runtime_inventory_detects_an_unregistered_same_repo_writer', async
   }
 });
 
-test('absolute_entry_writer_from_external_cwd_blocks_without_cross_repo_false_positive', async () => {
+test('absolute_entry_writer_from_external_cwd_blocks_without_cross_repo_false_positive', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture; native Windows inventory is gated separately'
+    : false,
+}, async () => {
   const root = await makeRoot();
   const outside = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-external-cwd-'));
   const otherRoot = path.join(outside, 'other-repo');
@@ -12838,7 +12858,11 @@ test('absolute_entry_writer_from_external_cwd_blocks_without_cross_repo_false_po
   }
 });
 
-test('absolute_entry_writer_with_spaced_control_root_blocks_from_external_cwd', async () => {
+test('absolute_entry_writer_with_spaced_control_root_blocks_from_external_cwd', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture; native Windows inventory is gated separately'
+    : false,
+}, async () => {
   const root = await makeRoot('relay collab space-');
   const outside = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-external-cwd-'));
   const otherRoot = path.join(outside, 'other-repo');
@@ -12905,7 +12929,11 @@ test('absolute_entry_writer_with_spaced_control_root_blocks_from_external_cwd', 
   }
 });
 
-test('concurrent_public_reports_accept_the_active_turn_once', async () => {
+test('concurrent_public_reports_accept_the_active_turn_once', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture; native Windows inventory is gated separately'
+    : false,
+}, async () => {
   const root = await makeRoot();
   let handle = null;
   let restoreProcessInventory = null;
@@ -15044,7 +15072,19 @@ test('empty_collab_directory_and_verified_result_runs_keep_legacy_writer_usable'
 
     const collabDir = path.join(root, '.relay', 'collab');
     await mkdir(collabDir, { recursive: true, mode: 0o700 });
-    await chmod(collabDir, 0o700);
+    if (process.platform === 'win32') {
+      const { ensureWindowsPrivateDirectory } = await load(path.join(
+        ROOT,
+        'src',
+        'engines',
+        'collab',
+        'windows-security.mjs',
+      ));
+      const verdict = await ensureWindowsPrivateDirectory(collabDir);
+      assert.equal(verdict.ok, true, verdict.reason);
+    } else {
+      await chmod(collabDir, 0o700);
+    }
     assert.equal(
       (await checkLegacyWriter({
         controlRoot: root,
@@ -15252,7 +15292,9 @@ test('legacy_writer_guard_version_has_trusted_producer', async () => {
       stdio: 'ignore',
     });
     await sleep(50);
-    const started = await execFile('ps', ['-o', 'lstart=', '-p', String(writer.pid)]);
+    const started = process.platform === 'win32'
+      ? { stdout: `${await processStartToken(writer.pid)}\n` }
+      : await execFile('ps', ['-o', 'lstart=', '-p', String(writer.pid)]);
     const startToken = started.stdout.trim();
     const writerInventory = async () => [{
       pid: writer.pid,

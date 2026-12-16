@@ -37,13 +37,24 @@ import {
   endpointIsExpired,
   endpointRootId,
   isStrongProcessStartToken,
+  isWindowsNamedPipeAddress,
   preparePrivateEndpoint,
+  processStartTokenFor,
   readDarwinProcessStartTokens,
   readLinuxProcessStartToken,
   readProcessStartToken,
   recoverOwnedProcessTrees as recoverOwnedProcessTreesFromLedger,
   registerProcessTree as registerProcessTreeInLedger,
 } from './platform.mjs';
+import {
+  ensureWindowsInventorySnapshot,
+  latestWindowsInventorySnapshot,
+  readWindowsInventorySnapshot,
+} from './windows-inventory.mjs';
+import {
+  ensureWindowsPrivateDirectory,
+  isNativeWindows,
+} from './windows-security.mjs';
 import { CollabScheduler } from './scheduler.mjs';
 import { createCollabWorktreeManager } from './worktrees.mjs';
 import {
@@ -187,6 +198,17 @@ const installProcessTreeEnvironment = ({
 };
 
 const ensurePrivateDirectory = async (target) => {
+  if (isNativeWindows()) {
+    const verdict = await ensureWindowsPrivateDirectory(target);
+    if (!verdict.ok) {
+      coordinatorFailure('endpoint_unsafe', `${target}: ${verdict.reason}`);
+    }
+    const info = await lstat(target);
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      coordinatorFailure('endpoint_unsafe', `${target} must be a real directory`);
+    }
+    return info;
+  }
   await mkdir(target, { recursive: true, mode: PRIVATE_DIR_MODE });
   await chmod(target, PRIVATE_DIR_MODE);
   const info = await lstat(target);
@@ -207,6 +229,7 @@ const assertPrivateFile = async (target, mode = PRIVATE_FILE_MODE) => {
   if (info.isSymbolicLink() || !info.isFile()) {
     coordinatorFailure('endpoint_unsafe', `${target} must be a regular file`);
   }
+  if (isNativeWindows()) return info;
   if (typeof process.getuid === 'function' && info.uid !== currentUid()) {
     coordinatorFailure('endpoint_unsafe', `${target} is owned by another uid`);
   }
@@ -269,7 +292,7 @@ const atomicPrivateWrite = async (target, value, {
     handle = null;
     await rename(temp, target);
     published = true;
-    await chmod(target, PRIVATE_FILE_MODE);
+    if (!isNativeWindows()) await chmod(target, PRIVATE_FILE_MODE);
     const targetInfo = await assertPrivateFile(target);
     if (!fileIdentityMatches(openedIdentity, fileIdentity(targetInfo))) {
       coordinatorFailure(
@@ -354,7 +377,7 @@ const spawnCapture = async (command, args, { timeoutMs = 5_000, env = process.en
 
 const processStartToken = async (pid) => {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
-  const token = await readProcessStartToken(pid).catch(() => undefined);
+  const token = await processStartTokenFor(pid).catch(() => undefined);
   return token === undefined ? null : token;
 };
 
@@ -369,6 +392,15 @@ const strongProcessIdentityInventory = async (
     await Promise.all(pids.map(async (pid) => {
       tokens.set(pid, await readLinuxProcessStartToken(pid));
     }));
+    return { tokens, trusted: true };
+  }
+  if (platform === 'win32' && isNativeWindows()) {
+    const snapshot = await ensureWindowsInventorySnapshot();
+    if (!snapshot?.ok) return { tokens, trusted: false };
+    for (const pid of pids) {
+      const record = snapshot.byPid.get(pid);
+      if (record?.token) tokens.set(pid, record.token);
+    }
     return { tokens, trusted: true };
   }
   return { tokens, trusted: false };
@@ -392,6 +424,18 @@ const processTableEnvironment = () => (
 );
 
 const processListSnapshot = async () => {
+  if (isNativeWindows()) {
+    const snapshot = await readWindowsInventorySnapshot();
+    if (!snapshot.ok) return { ok: false, processes: [], pids: [] };
+    const processes = snapshot.records
+      .filter((record) => record.pid !== process.pid)
+      .map((record) => ({ pid: record.pid, command: record.command }));
+    return {
+      ok: processes.length > 0,
+      processes,
+      pids: processes.map(({ pid }) => pid).sort((left, right) => left - right),
+    };
+  }
   const result = await spawnCapture('ps', ['-axo', 'pid=,command='], {
     env: processTableEnvironment(),
   });
@@ -421,6 +465,23 @@ const processListSnapshot = async () => {
 };
 
 const processKernelNameSnapshot = async () => {
+  if (isNativeWindows()) {
+    const snapshot = latestWindowsInventorySnapshot() || await readWindowsInventorySnapshot();
+    if (!snapshot.ok) {
+      return { ok: false, names: new Map(), pids: [] };
+    }
+    const names = new Map();
+    for (const record of snapshot.records) {
+      if (record.pid !== process.pid && record.name) {
+        names.set(record.pid, record.name);
+      }
+    }
+    return {
+      ok: names.size > 0,
+      names,
+      pids: [...names.keys()].sort((left, right) => left - right),
+    };
+  }
   const result = await spawnCapture('ps', ['-axo', 'pid=,ucomm='], {
     env: processTableEnvironment(),
   });
@@ -507,6 +568,16 @@ const requireArgvObservation = ({
 };
 
 const processArgv = async (pid, { platform = process.platform } = {}) => {
+  if (platform === 'win32' && isNativeWindows()) {
+    const snapshot = latestWindowsInventorySnapshot() || await readWindowsInventorySnapshot();
+    if (!snapshot?.ok) return { state: 'missing', reason: 'windows_inventory_unavailable' };
+    const record = snapshot.byPid.get(pid);
+    if (!record?.command) return { state: 'missing', reason: 'windows_command_line_unavailable' };
+    const argv = parseWindowsCommandLine(record.command);
+    return argv.length > 0
+      ? { state: 'ok', argv }
+      : { state: 'missing', reason: 'empty_argv' };
+  }
   if (platform !== 'linux') {
     return { state: 'unsupported', platform };
   }
@@ -589,7 +660,58 @@ const nodeOptionCapabilities = async () => {
   return nodeOptionCapabilitiesPromise;
 };
 
-const readCommandToken = (text, start = 0) => {
+const readWindowsCommandToken = (text, start = 0) => {
+  let index = start;
+  while (index < text.length && (text[index] === ' ' || text[index] === '\t')) index += 1;
+  if (index >= text.length) return null;
+  const tokenStart = index;
+  let value = '';
+  let quote = false;
+  while (index < text.length) {
+    const character = text[index];
+    if (character === '\\') {
+      let count = 0;
+      while (text[index] === '\\') {
+        count += 1;
+        index += 1;
+      }
+      if (text[index] === '"') {
+        value += '\\'.repeat(Math.floor(count / 2));
+        if (count % 2 === 1) {
+          value += '"';
+          index += 1;
+        }
+        continue;
+      }
+      value += '\\'.repeat(count);
+      continue;
+    }
+    if (character === '"') {
+      quote = !quote;
+      index += 1;
+      continue;
+    }
+    if (!quote && (character === ' ' || character === '\t')) break;
+    value += character;
+    index += 1;
+  }
+  return { end: index, start: tokenStart, value };
+};
+
+const parseWindowsCommandLine = (text) => {
+  const argv = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const token = readWindowsCommandToken(text, cursor);
+    if (!token) break;
+    argv.push(token.value);
+    if (token.end <= cursor) break;
+    cursor = token.end;
+  }
+  return argv;
+};
+
+const readPosixCommandToken = (text, start = 0) => {
   let index = start;
   while (index < text.length && /\s/.test(text[index])) index += 1;
   if (index >= text.length) return null;
@@ -622,6 +744,12 @@ const readCommandToken = (text, start = 0) => {
   }
   return { end: index, start: tokenStart, value };
 };
+
+const readCommandToken = (text, start = 0) => (
+  process.platform === 'win32'
+    ? readWindowsCommandToken(text, start)
+    : readPosixCommandToken(text, start)
+);
 
 const isRelayEntryPath = (candidate) => {
   const value = String(candidate || '').trim().replace(/^["'`]|["'`]$/g, '');
@@ -815,6 +943,22 @@ const processExecutableInventory = async (pids, {
   const executables = new Map();
   const observations = new Map();
   const misses = new Map();
+  if (platform === 'win32' && isNativeWindows()) {
+    const snapshot = latestWindowsInventorySnapshot() || await readWindowsInventorySnapshot();
+    if (!snapshot?.ok) {
+      return { executables, observations, misses, trusted: false };
+    }
+    for (const pid of pids) {
+      const record = snapshot.byPid.get(pid);
+      if (record?.executable) {
+        executables.set(pid, record.executable);
+        observations.set(pid, { source: 'windows-cim' });
+      } else {
+        misses.set(pid, 'windows_executable_unavailable');
+      }
+    }
+    return { executables, observations, misses, trusted: true };
+  }
   if (platform === 'win32') {
     return { executables, observations, misses, trusted: false };
   }
@@ -910,6 +1054,14 @@ const normalizeCwdObservation = (observation) => {
 };
 
 const processCwdObservation = async (pid, { platform = process.platform } = {}) => {
+  if (platform === 'win32' && isNativeWindows()) {
+    const snapshot = latestWindowsInventorySnapshot() || await readWindowsInventorySnapshot();
+    if (!snapshot?.ok) return { state: 'missing', reason: 'windows_inventory_unavailable' };
+    const record = snapshot.byPid.get(pid);
+    return record?.cwd
+      ? { state: 'ok', cwd: record.cwd }
+      : { state: 'missing', reason: 'windows_cwd_unavailable' };
+  }
   if (platform === 'linux') {
     try {
       const cwd = await readlink(`/proc/${pid}/cwd`);
@@ -1123,10 +1275,10 @@ export const discoverLegacyWriterInventory = async ({
   cwdProbe = processCwdObservation,
   onInventoryBarrier = null,
 } = {}) => {
-  if (platform === 'win32') {
+  if (platform === 'win32' && !isNativeWindows()) {
     coordinatorFailure(
       'writer_coverage_unknown',
-      'native Windows process executable inventory is unverified',
+      'native Windows process executable inventory requires a native Windows host',
       { retryable: false },
     );
   }
@@ -2320,8 +2472,13 @@ const readLiveCoordinatorOwner = async (paths) => {
   if (
     !info?.isFile()
     || info.isSymbolicLink()
-    || (typeof process.getuid === 'function' && info.uid !== process.getuid())
-    || (info.mode & 0o777) !== PRIVATE_FILE_MODE
+    || (
+      !isNativeWindows()
+      && (
+        (typeof process.getuid === 'function' && info.uid !== process.getuid())
+        || (info.mode & 0o777) !== PRIVATE_FILE_MODE
+      )
+    )
   ) {
     return null;
   }
@@ -2430,18 +2587,27 @@ const validateEndpoint = async (paths) => {
     coordinatorFailure('endpoint_identity_mismatch', 'coordinator endpoint identity does not match this root and uid');
   }
   assertPrivateEndpointAddress(paths.socketPath);
-  if (path.dirname(path.resolve(paths.socketPath)) !== path.resolve(paths.runtimeDir)) {
-    coordinatorFailure('endpoint_identity_mismatch', 'coordinator endpoint address escaped its private root');
-  }
-  const socketInfo = await lstat(paths.socketPath).catch(() => null);
-  if (!socketInfo?.isSocket()) {
-    coordinatorFailure('coordinator_unavailable', 'coordinator socket is missing');
-  }
-  if (typeof process.getuid === 'function' && socketInfo.uid !== process.getuid()) {
-    coordinatorFailure('endpoint_unsafe', 'coordinator socket is owned by another uid');
-  }
-  if ((socketInfo.mode & 0o777) !== PRIVATE_FILE_MODE) {
-    coordinatorFailure('endpoint_unsafe', 'coordinator socket must have mode 0600');
+  if (isNativeWindows()) {
+    if (!isWindowsNamedPipeAddress(paths.socketPath)) {
+      coordinatorFailure(
+        'endpoint_identity_mismatch',
+        'coordinator endpoint address is not a private named pipe',
+      );
+    }
+  } else {
+    if (path.dirname(path.resolve(paths.socketPath)) !== path.resolve(paths.runtimeDir)) {
+      coordinatorFailure('endpoint_identity_mismatch', 'coordinator endpoint address escaped its private root');
+    }
+    const socketInfo = await lstat(paths.socketPath).catch(() => null);
+    if (!socketInfo?.isSocket()) {
+      coordinatorFailure('coordinator_unavailable', 'coordinator socket is missing');
+    }
+    if (typeof process.getuid === 'function' && socketInfo.uid !== process.getuid()) {
+      coordinatorFailure('endpoint_unsafe', 'coordinator socket is owned by another uid');
+    }
+    if ((socketInfo.mode & 0o777) !== PRIVATE_FILE_MODE) {
+      coordinatorFailure('endpoint_unsafe', 'coordinator socket must have mode 0600');
+    }
   }
   return {
     ...paths,
@@ -4664,7 +4830,7 @@ export const startCoordinator = async ({
     server.once('listening', onListening);
     server.listen(paths.socketPath);
   });
-  await chmod(paths.socketPath, PRIVATE_FILE_MODE);
+  if (!isNativeWindows()) await chmod(paths.socketPath, PRIVATE_FILE_MODE);
   await assertPrivateEndpointLayout(paths);
   await atomicPrivateWrite(paths.infoPath, {
     version: PROTOCOL_VERSION,
