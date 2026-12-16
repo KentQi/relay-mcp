@@ -1109,6 +1109,22 @@
       "negativeCases": [
         "single_writer_per_root_uses_private_socket_and_survives_aliases"
       ]
+    },
+    "posix-adapter-signal-fixture": {
+      "platforms": [
+        "darwin",
+        "linux"
+      ],
+      "strictBlocking": false,
+      "positiveCases": [
+        "registry_epipe_does_not_fake_child_exit_before_close",
+        "cli_adapter_stdin_failure_preserves_exit_code_instead_of_cancelling",
+        "cli_adapter_stdin_failure_exit_zero_cannot_complete_valid_result_on_start_or_resume",
+        "cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group"
+      ],
+      "negativeCases": [
+        "synthetic_adapter_exercises_permission_follow_up_cancel_and_close"
+      ]
     }
   }
 }

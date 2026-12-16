@@ -15,6 +15,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   ADAPTER_OPERATIONS,
   collabConstraintsDigest,
@@ -32,8 +33,15 @@ import { createKimiAdapter } from '../src/engines/collab/adapters/kimi.mjs';
 import { createClaudeAdapter } from '../src/engines/collab/adapters/claude.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLAUDE_SESSION_ID = '9fbb2f00-bf9b-468f-a7bb-44a9ac62b0fc';
+// Windows needs the inherited system environment (SystemRoot etc.) to start
+// executables; POSIX cases keep the intentionally minimal PATH-only fixture.
+const commandRunnerEnv = () => (
+  process.platform === 'win32'
+    ? { ...process.env, PATH: process.env.PATH }
+    : { PATH: process.env.PATH }
+);
 
 const jsonl = (events) => `${events.map((event) => JSON.stringify(event)).join('\n')}\n`;
 
@@ -3330,7 +3338,7 @@ test('default_command_runner_reports_stdout_lines_before_process_completion', as
       "process.stdout.write('first\\ntw'); setTimeout(() => process.stdout.write('o\\nthird'), 25);",
     ],
     cwd: ROOT,
-    env: { PATH: process.env.PATH },
+    env: commandRunnerEnv(),
     input: null,
     signal: null,
     onStdoutLine: (line) => observed.push({ line, processFinished }),
@@ -3355,7 +3363,7 @@ test('command_runner_without_line_observer_keeps_baseline_stdout_semantics', asy
       "process.stdout.write('first\\ntw'); setTimeout(() => process.stdout.write('o\\nthird'), 25);",
     ],
     cwd: ROOT,
-    env: { PATH: process.env.PATH },
+    env: commandRunnerEnv(),
     input: null,
     signal: null,
   });
@@ -3371,7 +3379,7 @@ test('default_command_runner_distinguishes_exit_causes_and_preserves_process_sta
   const common = {
     binary: process.execPath,
     cwd: root,
-    env: { PATH: process.env.PATH },
+    env: commandRunnerEnv(),
     input: '',
     terminationGraceMs: 1_000,
   };
@@ -3406,8 +3414,14 @@ test('default_command_runner_distinguishes_exit_causes_and_preserves_process_sta
   assert.equal(existsSync(readyPath), true, 'external-abort fixture did not become ready');
   controller.abort();
   const external = await externalPromise;
-  assert.equal(external.exitCode, 9, JSON.stringify(external));
-  assert.equal(external.signal, null, JSON.stringify(external));
+  if (process.platform === 'win32') {
+    // Native Windows termination cannot run a POSIX SIGTERM handler.
+    assert.equal(external.exitCode, null, JSON.stringify(external));
+    assert.equal(external.signal, 'SIGTERM', JSON.stringify(external));
+  } else {
+    assert.equal(external.exitCode, 9, JSON.stringify(external));
+    assert.equal(external.signal, null, JSON.stringify(external));
+  }
   assert.equal(external.aborted, true, JSON.stringify(external));
   assert.equal(external.inputError, null, JSON.stringify(external));
   assert.equal(
@@ -3438,7 +3452,7 @@ test('kimi_prompt_timeout_cancels_and_retires_the_stale_transport_generation', a
     for (const child of children) {
       try { child.kill('SIGKILL'); } catch {}
     }
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const peerScript = String.raw`
     const { appendFileSync } = require('node:fs');
@@ -3789,7 +3803,9 @@ test('codex_cancel_timeout_retires_active_turn_and_transport_for_recovery', asyn
   assert.equal(recovered.result.text, 'recovered after cancel timeout');
 });
 
-test('registry_epipe_does_not_fake_child_exit_before_close', async (t) => {
+test('registry_epipe_does_not_fake_child_exit_before_close', {
+  skip: process.platform === 'win32',
+}, async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'relay-epipe-'));
   const pidFile = path.join(root, 'child.pid');
   let childPid = null;
@@ -3809,7 +3825,7 @@ test('registry_epipe_does_not_fake_child_exit_before_close', async (t) => {
       'setInterval(() => {}, 1000);',
     ].join('\n')],
     cwd: root,
-    env: { PATH: process.env.PATH },
+    env: commandRunnerEnv(),
     input: 'x'.repeat(4 * 1024 * 1024),
     signal: null,
     terminationGraceMs: 1_000,
@@ -3820,7 +3836,9 @@ test('registry_epipe_does_not_fake_child_exit_before_close', async (t) => {
   assert.throws(() => process.kill(childPid, 0), (error) => error.code === 'ESRCH');
 });
 
-test('cli_adapter_stdin_failure_preserves_exit_code_instead_of_cancelling', async (t) => {
+test('cli_adapter_stdin_failure_preserves_exit_code_instead_of_cancelling', {
+  skip: process.platform === 'win32',
+}, async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'relay-epipe-exit-code-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const childScript = [
@@ -3854,7 +3872,9 @@ test('cli_adapter_stdin_failure_preserves_exit_code_instead_of_cancelling', asyn
   assert.equal(result.turn.processEvidence.exited, true, JSON.stringify(result.turn.processEvidence));
 });
 
-test('cli_adapter_stdin_failure_exit_zero_cannot_complete_valid_result_on_start_or_resume', async (t) => {
+test('cli_adapter_stdin_failure_exit_zero_cannot_complete_valid_result_on_start_or_resume', {
+  skip: process.platform === 'win32',
+}, async (t) => {
   const childScript = [
     "const fs = require('node:fs');",
     "process.on('SIGTERM', () => {",
@@ -4126,7 +4146,7 @@ test('windows_normal_close_observation_is_consumed_by_process_tree_completion', 
       binary: process.execPath,
       args: ['-e', 'process.exit(0);'],
       cwd: root,
-      env: { PATH: process.env.PATH },
+      env: commandRunnerEnv(),
       input: '',
       signal: null,
       registerTree: async (child) => {
@@ -4174,7 +4194,9 @@ test('windows_normal_close_observation_is_consumed_by_process_tree_completion', 
   assert.equal(existsSync(recordPath), false);
 });
 
-test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group', async (t) => {
+test('cancel_and_close_escalate_sigterm_to_sigkill_and_terminate_process_group', {
+  skip: process.platform === 'win32',
+}, async (t) => {
   const signalFixture = new URL('./fixtures/collab/signal-ignore.mjs', import.meta.url).pathname;
   const makeAdapter = () => createCliAdapter({
     runCommand: defaultCommandRunner,
