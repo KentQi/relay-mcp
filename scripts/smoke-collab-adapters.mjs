@@ -3804,8 +3804,8 @@ test('registry_epipe_does_not_fake_child_exit_before_close', async (t) => {
     args: ['-e', [
       "const fs = require('node:fs');",
       `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
-      'fs.closeSync(0);',
       "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 150));",
+      'fs.closeSync(0);',
       'setInterval(() => {}, 1000);',
     ].join('\n')],
     cwd: root,
@@ -3825,8 +3825,8 @@ test('cli_adapter_stdin_failure_preserves_exit_code_instead_of_cancelling', asyn
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const childScript = [
     "const fs = require('node:fs');",
-    'fs.closeSync(0);',
     "process.on('SIGTERM', () => process.exit(7));",
+    'fs.closeSync(0);',
     'setInterval(() => {}, 1000);',
   ].join('\n');
   const adapter = createCliAdapter({
@@ -3857,7 +3857,6 @@ test('cli_adapter_stdin_failure_preserves_exit_code_instead_of_cancelling', asyn
 test('cli_adapter_stdin_failure_exit_zero_cannot_complete_valid_result_on_start_or_resume', async (t) => {
   const childScript = [
     "const fs = require('node:fs');",
-    'fs.closeSync(0);',
     "process.on('SIGTERM', () => {",
     "  fs.writeSync(1, JSON.stringify({",
     "    type: 'thread.started',",
@@ -3870,6 +3869,7 @@ test('cli_adapter_stdin_failure_exit_zero_cannot_complete_valid_result_on_start_
     '  }) + "\\n");',
     '  process.exit(0);',
     '});',
+    'fs.closeSync(0);',
     'setInterval(() => {}, 1000);',
   ].join('\n');
   const invocations = [];

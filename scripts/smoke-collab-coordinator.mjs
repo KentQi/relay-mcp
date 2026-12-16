@@ -11663,7 +11663,7 @@ test('collab_store_write_fails_closed_when_admission_release_is_unsafe', {
     const transaction = store.transact(runId, {}, (state) => {
       state.value = 1;
       return { state };
-    });
+    }).catch((error) => error);
     await waitForPath(signal, { timeoutMs: 5_000 });
     await writeFile(lockPath, `${JSON.stringify({
       holder: 'replacement-admission-owner',
@@ -11672,7 +11672,7 @@ test('collab_store_write_fails_closed_when_admission_release_is_unsafe', {
       ttlMinutes: 120,
     })}\n`, { mode: 0o600 });
     await writeFile(go, 'go\n', { mode: 0o600 });
-    const failure = await transaction.catch((error) => error);
+    const failure = await transaction;
     assert.equal(failure?.code, 'collab_admission_busy');
     assert.equal((await stat(runLockPath)).isFile(), true);
     await rm(lockPath, { force: true });
