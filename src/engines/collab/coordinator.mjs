@@ -2534,7 +2534,7 @@ const validateEndpoint = async (paths) => {
       retryable: false,
     });
   }
-  const principalIdentity = currentPrincipal();
+  const principalIdentity = await currentPrincipal();
   const expectedRootId = endpointRootId(paths.controlRoot);
   const expectedIdentity = info.endpointIdentity || createEndpointIdentity({
     principal: principalIdentity,
@@ -4434,7 +4434,7 @@ export const startCoordinator = async ({
     ? Math.max(1_000, Math.min(endpointTtlMs, 7 * 24 * 60 * 60 * 1000))
     : DEFAULT_ENDPOINT_TTL_MS;
   const expiresAt = new Date(Date.now() + boundedEndpointTtlMs).toISOString();
-  const principalIdentity = currentPrincipal();
+  const principalIdentity = await currentPrincipal();
   const rootId = endpointRootId(paths.controlRoot);
   const collabStore = store || new CollabStore({ controlRoot: paths.controlRoot });
   const legacyOwner = await readLiveCoordinatorOwner(

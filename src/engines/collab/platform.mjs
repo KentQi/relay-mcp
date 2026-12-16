@@ -161,7 +161,7 @@ const processGroupOwnershipMatches = (record, platform) => (
 const safeUsername = () =>
   os.userInfo().username || process.env.USER || process.env.USERNAME || 'unknown';
 
-export const currentPrincipal = () => {
+export const currentPrincipal = async () => {
   if (typeof process.getuid === 'function') {
     return Object.freeze({
       id: `uid:${process.getuid()}`,
@@ -392,13 +392,16 @@ const canonicalRuntimeBase = async ({
 };
 
 export const createEndpointIdentity = ({
-  principal = currentPrincipal(),
+  principal = null,
   rootSource,
   ownerPid = process.pid,
   ownerStartToken,
   generation,
   expiresAt,
 }) => {
+  if (!principal || typeof principal.id !== 'string' || !principal.id) {
+    platformFailure('native_principal_unavailable', 'a native principal identity is required');
+  }
   const rootId = endpointRootId(rootSource);
   const expiry = expiresAt instanceof Date ? expiresAt.toISOString() : String(expiresAt || '');
   if (!Number.isFinite(Date.parse(expiry))) {
@@ -450,11 +453,12 @@ export const preparePrivateEndpoint = async ({
   perGeneration = true,
   ownerStartToken = null,
   expiresAt,
-  principal = currentPrincipal(),
+  principal: requestedPrincipal = null,
 } = {}) => {
   if (!namespace || !rootSource) {
     platformFailure('invalid_private_endpoint', 'endpoint namespace and root source are required');
   }
+  const principal = requestedPrincipal || await currentPrincipal();
   const endpointRoot = endpointRootId(rootSource);
   const baseLayout = await canonicalRuntimeBase({
     runtimeBaseDir,
@@ -1047,7 +1051,7 @@ export const registerProcessTree = async (child, {
     version: PROCESS_TREE_LEDGER_VERSION,
     protocol: PROCESS_TREE_PROTOCOL,
     product: 'relay-mcp',
-    principal: currentPrincipal().id,
+    principal: (await currentPrincipal()).id,
     platform: process.platform,
     rootIdentity: path.resolve(String(rootIdentity)),
     controllerPid,
@@ -1359,7 +1363,7 @@ export const recoverOwnedProcessTrees = async ({
     ) {
       continue;
     }
-    if (record.principal && record.principal !== currentPrincipal().id) {
+    if (record.principal && record.principal !== (await currentPrincipal()).id) {
       results.push({
         record: entry.name,
         state: 'unconfirmable',

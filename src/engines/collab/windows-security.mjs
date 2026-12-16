@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { lstat, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
@@ -9,7 +9,7 @@ const WINDOWS_SID_RE = /^S-\d-\d+(?:-\d+){1,14}$/;
 const WINDOWS_ADMINISTRATORS_SID = 'S-1-5-32-544';
 const POWERSHELL_TIMEOUT_MS = 20_000;
 
-let cachedWindowsPrincipal = null;
+let cachedWindowsPrincipalPromise = null;
 
 export const isNativeWindows = () => (
   process.platform === 'win32' && process.env.OS === 'Windows_NT'
@@ -21,6 +21,20 @@ export const windowsPowerShellPath = () => {
     return path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   }
   return 'powershell.exe';
+};
+
+// Keep Windows PowerShell 5.1 on its own module path even when the parent
+// process was launched from PowerShell 7 (whose PSModulePath is incompatible).
+export const windowsPowerShellEnv = (extraEnv = {}) => {
+  const root = process.env.SystemRoot || process.env.windir || '';
+  const modulesPath = root && path.isAbsolute(root)
+    ? path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules')
+    : null;
+  return {
+    ...process.env,
+    ...(modulesPath ? { PSModulePath: modulesPath } : {}),
+    ...extraEnv,
+  };
 };
 
 const runWindowsPowerShell = async (script, extraEnv = {}, timeoutMs = POWERSHELL_TIMEOUT_MS) => {
@@ -36,7 +50,8 @@ const runWindowsPowerShell = async (script, extraEnv = {}, timeoutMs = POWERSHEL
       script,
     ],
     {
-      env: { ...process.env, ...extraEnv },
+      env: windowsPowerShellEnv(extraEnv),
+      encoding: 'utf8',
       timeout: timeoutMs,
       windowsHide: true,
       maxBuffer: 1024 * 1024,
@@ -46,17 +61,17 @@ const runWindowsPowerShell = async (script, extraEnv = {}, timeoutMs = POWERSHEL
 };
 
 // whoami /user is the built-in, locale-independent way to resolve the current
-// token SID without loading a native addon.
-export const currentWindowsPrincipal = () => {
-  if (cachedWindowsPrincipal) return cachedWindowsPrincipal;
+// token SID without loading a native addon or blocking the event loop.
+const resolveWindowsPrincipal = async () => {
   let output;
   try {
-    output = execFileSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], {
+    const result = await execFileAsync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], {
       encoding: 'utf8',
       timeout: 5_000,
       windowsHide: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 64 * 1024,
     });
+    output = result.stdout;
   } catch (error) {
     throw Object.assign(
       new Error(`cannot resolve the current Windows principal: ${error?.message || String(error)}`),
@@ -71,19 +86,30 @@ export const currentWindowsPrincipal = () => {
       { code: 'native_principal_unavailable' },
     );
   }
-  cachedWindowsPrincipal = Object.freeze({
+  return Object.freeze({
     id: `sid:${match[2]}`,
     kind: 'windows-user',
     sid: match[2],
     username: match[1].split('\\').pop() || match[1],
   });
-  return cachedWindowsPrincipal;
 };
 
+export const currentWindowsPrincipal = () => {
+  if (!cachedWindowsPrincipalPromise) {
+    cachedWindowsPrincipalPromise = resolveWindowsPrincipal().catch((error) => {
+      cachedWindowsPrincipalPromise = null;
+      throw error;
+    });
+  }
+  return cachedWindowsPrincipalPromise;
+};
+
+// Use System.IO.Directory access-control APIs directly instead of Get-Acl /
+// Set-Acl so the probe never depends on the Security module being importable.
 const INSPECT_PRIVATE_ACL_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   '$p = $env:RELAY_WIN_PRIVATE_PATH',
-  '$acl = Get-Acl -LiteralPath $p',
+  '$acl = [System.IO.Directory]::GetAccessControl($p)',
   '$owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
   '$rules = @()',
   'foreach ($r in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {',
@@ -96,23 +122,23 @@ const APPLY_PRIVATE_ACL_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   '$p = $env:RELAY_WIN_PRIVATE_PATH',
   '$sid = $env:RELAY_WIN_PRIVATE_SID',
-  '$identity = New-Object System.Security.Principal.SecurityIdentifier($sid)',
-  '$acl = Get-Acl -LiteralPath $p',
+  '$identity = [System.Security.Principal.SecurityIdentifier]::new($sid)',
+  '$acl = [System.IO.Directory]::GetAccessControl($p)',
   '$acl.SetAccessRuleProtection($true, $false)',
   '$explicitRules = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))',
   'foreach ($existing in $explicitRules) {',
   '  [void]$acl.RemoveAccessRuleAll([System.Security.AccessControl.FileSystemAccessRule]$existing)',
   '}',
   '$flags = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit',
-  '$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, [System.Security.AccessControl.FileSystemRights]::FullControl, $flags, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)',
+  '$rule = [System.Security.AccessControl.FileSystemAccessRule]::new($identity, [System.Security.AccessControl.FileSystemRights]::FullControl, $flags, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)',
   '[void]$acl.AddAccessRule($rule)',
   'try { $acl.SetOwner($identity) } catch { }',
-  'Set-Acl -LiteralPath $p -AclObject $acl',
+  '[System.IO.Directory]::SetAccessControl($p, $acl)',
 ].join('\n');
 
-// Verification is cached per directory identity (dev+ino) so repeat checks do
-// not spawn PowerShell per store operation; a replaced directory changes its
-// identity and is always re-inspected.
+// Verification is cached per directory identity so repeat checks do not spawn
+// PowerShell per store operation; a replaced directory changes its identity
+// and is always re-inspected.
 const verifiedPrivateDirectories = new Map();
 
 const windowsDirectoryIdentity = (info) => (
@@ -126,7 +152,15 @@ const normalizeRules = (rules) => {
 };
 
 const inspectWindowsPrivateDirectoryAcl = async (dir) => {
-  const principal = currentWindowsPrincipal();
+  let principal;
+  try {
+    principal = await currentWindowsPrincipal();
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `cannot resolve the current Windows principal: ${error?.message || String(error)}`,
+    };
+  }
   let raw;
   try {
     raw = await runWindowsPowerShell(INSPECT_PRIVATE_ACL_SCRIPT, {
@@ -201,10 +235,19 @@ const ensureWindowsPrivateDirectoryUncached = async (dir) => {
   });
   if (!existing) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
+    let sid;
+    try {
+      sid = (await currentWindowsPrincipal()).sid;
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `cannot resolve the current Windows principal: ${error?.message || String(error)}`,
+      };
+    }
     try {
       await runWindowsPowerShell(APPLY_PRIVATE_ACL_SCRIPT, {
         RELAY_WIN_PRIVATE_PATH: dir,
-        RELAY_WIN_PRIVATE_SID: currentWindowsPrincipal().sid,
+        RELAY_WIN_PRIVATE_SID: sid,
       });
     } catch (error) {
       return {

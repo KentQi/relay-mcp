@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import process from 'node:process';
-import { windowsPowerShellPath } from './windows-security.mjs';
+import { windowsPowerShellEnv, windowsPowerShellPath } from './windows-security.mjs';
 
 const SNAPSHOT_TIMEOUT_MS = 25_000;
 
@@ -8,7 +8,19 @@ const WORKER_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   "$source = @'",
   'using System;',
+  'using System.Collections.Generic;',
+  'using System.Diagnostics;',
+  'using System.Management;',
   'using System.Runtime.InteropServices;',
+  'using System.Text.RegularExpressions;',
+  'public class RelayWinProcessRecord {',
+  '  public int Pid { get; set; }',
+  '  public string Name { get; set; }',
+  '  public string Command { get; set; }',
+  '  public string Executable { get; set; }',
+  '  public string Cwd { get; set; }',
+  '  public string Token { get; set; }',
+  '}',
   'public static class RelayWinProcReader {',
   '  const uint PROCESS_QUERY_INFORMATION = 0x0400;',
   '  const uint PROCESS_VM_READ = 0x0010;',
@@ -57,9 +69,32 @@ const WORKER_SCRIPT = [
   '      return System.Text.Encoding.Unicode.GetString(text);',
   '    } catch { return null; } finally { CloseHandle(h); }',
   '  }',
+  '  public static RelayWinProcessRecord[] GetProcesses() {',
+  '    List<RelayWinProcessRecord> records = new List<RelayWinProcessRecord>();',
+  '    using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT ProcessId, Name, CommandLine, ExecutablePath FROM Win32_Process")) {',
+  '      foreach (ManagementObject item in searcher.Get()) {',
+  '        RelayWinProcessRecord record = new RelayWinProcessRecord();',
+  '        object pidValue = item["ProcessId"];',
+  '        record.Pid = pidValue == null ? 0 : Convert.ToInt32(pidValue);',
+  '        record.Name = item["Name"] as string;',
+  '        record.Command = item["CommandLine"] as string;',
+  '        record.Executable = item["ExecutablePath"] as string;',
+  '        if (record.Pid > 0 && record.Name != null && Regex.IsMatch(record.Name, @"^node(js)?([-_.]?\\d+(\\.\\d+)*)?(\\.exe)?$", RegexOptions.IgnoreCase)) {',
+  '          try { record.Cwd = GetCwd(record.Pid); } catch { }',
+  '          try {',
+  '            using (Process proc = Process.GetProcessById(record.Pid)) {',
+  '              record.Token = "relay-process-start-v1:win32:" + proc.StartTime.ToUniversalTime().Ticks;',
+  '            }',
+  '          } catch { }',
+  '        }',
+  '        records.Add(record);',
+  '      }',
+  '    }',
+  '    return records.ToArray();',
+  '  }',
   '}',
   "'@",
-  'Add-Type -TypeDefinition $source',
+  'Add-Type -TypeDefinition $source -ReferencedAssemblies @("System.dll", "System.Core.dll", "System.Management.dll")',
   '$stdin = [Console]::In',
   '$stdout = [Console]::Out',
   'while ($null -ne ($line = $stdin.ReadLine())) {',
@@ -67,26 +102,12 @@ const WORKER_SCRIPT = [
   '  $request = $line | ConvertFrom-Json',
   '  $response = $null',
   '  try {',
-  '    $processes = Get-CimInstance Win32_Process',
-  '    $records = New-Object System.Collections.ArrayList',
-  '    foreach ($entry in $processes) {',
-  '      $name = [string]$entry.Name',
-  '      $command = $null',
-  '      if ($null -ne $entry.CommandLine) { $command = [string]$entry.CommandLine }',
-  '      $executable = $null',
-  '      if ($null -ne $entry.ExecutablePath) { $executable = [string]$entry.ExecutablePath }',
-  '      $cwd = $null',
-  '      $token = $null',
-  "      if ($name -match '^node(?:js)?(?:[-_.]?\\d+(?:\\.\\d+)*)?(?:\\.exe)?$') {",
-  '        try { $cwd = [RelayWinProcReader]::GetCwd([int]$entry.ProcessId) } catch { $cwd = $null }',
-  '        try {',
-  '          $proc = [System.Diagnostics.Process]::GetProcessById([int]$entry.ProcessId)',
-  "          $token = 'relay-process-start-v1:win32:' + $proc.StartTime.ToUniversalTime().Ticks",
-  '        } catch { $token = $null }',
-  '      }',
-  '      [void]$records.Add([pscustomobject]@{ pid = [int]$entry.ProcessId; name = $name; command = $command; executable = $executable; cwd = $cwd; token = $token })',
+  '    $records = [RelayWinProcReader]::GetProcesses()',
+  '    $rows = New-Object System.Collections.ArrayList',
+  '    foreach ($entry in $records) {',
+  '      [void]$rows.Add([pscustomobject]@{ pid = [int]$entry.Pid; name = $entry.Name; command = $entry.Command; executable = $entry.Executable; cwd = $entry.Cwd; token = $entry.Token })',
   '    }',
-  '    $response = [pscustomobject]@{ id = [int]$request.id; ok = $true; records = @($records) }',
+  '    $response = [pscustomobject]@{ id = [int]$request.id; ok = $true; records = @($rows) }',
   '  } catch {',
   '    $response = [pscustomobject]@{ id = [int]$request.id; ok = $false; error = [string]$_.Exception.Message }',
   '  }',
@@ -125,7 +146,11 @@ const ensureWorker = () => {
       '-EncodedCommand',
       encoded,
     ],
-    { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+    {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: windowsPowerShellEnv(),
+    },
   );
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
@@ -243,5 +268,4 @@ export const resetWindowsInventoryForTests = () => {
     worker = null;
   }
   rejectPending(new Error('Windows process inventory reset'));
-  process.removeAllListeners('exit');
 };
