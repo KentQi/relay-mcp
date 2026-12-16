@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import {
   access,
   mkdir,
@@ -176,7 +177,13 @@ const setupRun = async ({
   };
 };
 
-test('official_adapter_runs_with_exact_factory_identity_custody', async () => {
+// 该夹具直接创建真实 sandbox-exec 围栏并断言 ok,只有 macOS 提供围栏后端;
+// 其它平台 capability_unavailable 是预期行为,平台差以 CI 为准。
+const requiresSandbox = {
+  skip: existsSync('/usr/bin/sandbox-exec') ? false : 'requires macOS sandbox-exec',
+};
+
+test('official_adapter_runs_with_exact_factory_identity_custody', requiresSandbox, async () => {
   const participants = [participant('codex', 'codex')];
   let runtimeRoot = null;
   const fixture = await setupRun({

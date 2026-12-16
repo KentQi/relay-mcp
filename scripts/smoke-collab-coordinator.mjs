@@ -187,7 +187,11 @@ const differentStrongProcessStartToken = async (pid) => {
 };
 
 const load = async (specifier) => {
-  const loaded = await import(`${specifier}?test=${Date.now()}-${Math.random()}`);
+  // Windows 上裸盘符路径不是合法 ESM specifier(D: 协议),必须走 file:// URL;
+  // query 串要挂在 URL 上而不是路径上,否则同样不是合法 URL。
+  const moduleUrl = new URL(pathToFileURL(specifier).href);
+  moduleUrl.searchParams.set('test', `${Date.now()}-${Math.random()}`);
+  const loaded = await import(moduleUrl.href);
   if (specifier !== COORDINATOR_MODULE) return loaded;
   return {
     ...loaded,
@@ -865,7 +869,14 @@ const callPermissionBroker = ({ socketPath, payload, timeoutMs = 2_000 }) =>
     });
   });
 
-test('single_writer_per_root_uses_private_socket_and_survives_aliases', async () => {
+test('single_writer_per_root_uses_private_socket_and_survives_aliases', {
+  // SIGSTOP/SIGCONT、目录 symlink 与 unix socket 都是 POSIX 语义;
+  // Windows 原生证据按既有约定单独门控。
+  skip: process.platform === 'win32'
+    ? 'POSIX endpoint assertions run here; native Windows evidence is gated separately'
+    : false,
+  timeout: 30_000,
+}, async () => {
   const root = await makeRoot();
   const alias = `${root}-alias`;
   await symlink(root, alias, 'dir');
@@ -941,7 +952,9 @@ test('single_writer_per_root_uses_private_socket_and_survives_aliases', async ()
       await sleep(10);
     }
     const restarted = await ensureCoordinator(root, { timeoutMs: 5_000 });
-    assert.notEqual(restarted.ownerPid, first.ownerPid);
+    // CI runner 上 SIGKILL 后的新进程可能立刻复用同一 pid;实例更替的证据是
+    // 新 generation,不是 pid 数值不同。
+    assert.notEqual(restarted.generation, first.generation);
     assert.equal(
       (await callCoordinator(root, { kind: 'ping' }, { timeoutMs: 1_000 })).ownerPid,
       restarted.ownerPid,
@@ -986,13 +999,13 @@ test('private_endpoint_is_per_user_root_and_generation', {
     endpointIdentityMatches,
     endpointRootId,
     principalPathKey,
-  } = await import(path.join(
+  } = await import(pathToFileURL(path.join(
     ROOT,
     'src',
     'engines',
     'collab',
     'platform.mjs',
-  ));
+  )));
   const previousLedgerEnvironment =
     process.env.RELAY_COLLAB_PROCESS_TREE_LEDGER_DIR;
   let running = null;
@@ -1766,7 +1779,14 @@ test('process_exit_observed_before_tree_registration_remains_exited', async () =
   }
 });
 
-test('windows_process_start_probe_unavailability_preserves_tristate_and_diagnostic', async () => {
+test('windows_process_start_probe_unavailability_preserves_tristate_and_diagnostic', {
+  // 夹具 powershell.exe 是 #!/bin/sh shebang 脚本,只有 POSIX 内核按 shebang 执行;
+  // Windows 原生跑不了该夹具,真实 Windows 证据单独门控。
+  skip: process.platform === 'win32'
+    ? 'shebang-based fake PowerShell fixture requires a POSIX kernel'
+    : false,
+  timeout: 30_000,
+}, async () => {
   const scenarios = [
     {
       body: [
@@ -1928,7 +1948,12 @@ test('linux_process_start_token_parses_boot_and_start_ticks_from_procfs', async 
   );
 });
 
-test('windows_process_tree_identity_probe_failure_is_unconfirmable', async () => {
+test('windows_process_tree_identity_probe_failure_is_unconfirmable', {
+  skip: process.platform === 'win32'
+    ? 'shebang-based fake PowerShell fixture requires a POSIX kernel'
+    : false,
+  timeout: 30_000,
+}, async () => {
   const systemRoot = await makeFakeWindowsPowerShell(
     "printf 'tree identity probe unavailable\\n' >&2\nexit 2",
   );
@@ -2007,13 +2032,13 @@ test('process_tree_ownership_survives_controller_restart', {
   let result = null;
   try {
     const { recoverOwnedProcessTrees } = await load(COORDINATOR_MODULE);
-    const { preparePrivateEndpoint } = await import(path.join(
+    const { preparePrivateEndpoint } = await import(pathToFileURL(path.join(
       ROOT,
       'src',
       'engines',
       'collab',
       'platform.mjs',
-    ));
+    )));
     assert.equal(typeof recoverOwnedProcessTrees, 'function');
     const transportEndpoint = await preparePrivateEndpoint({
       namespace: 'relay-process-tree-fixture',
@@ -2539,7 +2564,12 @@ test('recovery_escalates_to_sigkill_for_a_proven_group_that_ignores_sigterm', {
   }
 });
 
-test('coordinator_waits_for_a_live_owner_to_publish_the_endpoint', async () => {
+test('coordinator_waits_for_a_live_owner_to_publish_the_endpoint', {
+  skip: process.platform === 'win32'
+    ? 'POSIX endpoint fixture (/bin/sleep sentinel) requires a POSIX kernel'
+    : false,
+  timeout: 30_000,
+}, async () => {
   const root = await makeRoot();
   const { ensureCoordinator, stopCoordinatorDaemon } = await load(COORDINATOR_MODULE);
   let restoreEndpoint = null;
@@ -3873,7 +3903,12 @@ test('local_process_start_identity_is_cached_across_locks', async () => {
   }
 });
 
-test('store_process_start_probe_failure_is_collab_store_error', async () => {
+test('store_process_start_probe_failure_is_collab_store_error', {
+  skip: process.platform === 'win32'
+    ? 'shebang-based fake PowerShell fixture requires a POSIX kernel'
+    : false,
+  timeout: 30_000,
+}, async () => {
   const root = await makeRoot();
   const systemRoot = await makeFakeWindowsPowerShell(
     "printf 'store identity probe unavailable\\n' >&2\nexit 2",
@@ -15986,7 +16021,12 @@ test('writer_inventory_rejects_an_exited_pid_that_was_in_the_initial_process_lis
     const failure = await execFile(process.execPath, ['--input-type=module', '-e', [
       `import { discoverLegacyWriterInventory } from ${JSON.stringify(pathToFileURL(COORDINATOR_MODULE).href)};`,
       'console.log(JSON.stringify(await discoverLegacyWriterInventory()));',
-    ].join('\n')], { cwd: root, env: { PATH: root } }).then(
+    ].join('\n')], {
+      cwd: root,
+      // Windows 上 env 缺 SystemRoot 会让 node.exe 本体都起不来(spawn ENOENT);
+      // 保留系统环境、只覆写 PATH,坏 PATH 的意图不变。
+      env: { ...process.env, PATH: root },
+    }).then(
       () => null,
       (error) => error,
     );
