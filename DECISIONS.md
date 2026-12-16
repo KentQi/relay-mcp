@@ -1,6 +1,16 @@
 # DECISIONS — 追加式决策日志(最新在上)
 
 
+## 2026-12-16 — 人工批准 T077–T079、T087 历史校正证据(T088)
+
+- 历史校正批准: T077,T078,T079,T087 | 依据: 6e39dfce6dad2a26a77d93e7caf8b83a73fb3a53;TASKS 认领戳(2026-12-02);PR #13 merge 提交(2026-12-03) | 决定: 承认为历史校正证据
+- 理由: 四任务的交付代码经 relay/T087 集成并随 PR #13 合入 main(`6e39dfc`,2026-12-03),但当时控制面账本未写:TASKS 无完成行、live LOG 无完成条目,认领锁过期悬挂至今。T088 收口会话按用户指示逐条复跑验收——`smoke-rescue-baseline`(T077)、`smoke-rescue-matrix`(T078)、`smoke-rescue-card`(T079)三套件在合并后 main 本地绿,`npm test` 全链(T087 验收)exit 0——据实补记,不在红灯或无证据状态下回填。
+- 形式: 校正条目只写 `docs/archive/LOG-*.md`,标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条「- 校正批准: decision=T088 | evidence=<40位hex> | source=<文本>」;不写事实行/worktree 行,不冒充引擎完成条目,也不写进 live LOG(否则会成为 R10 的最新完成目标并逼出假事实行)。
+- 机检: R9/D8 只认「形状合法 + 本条为现行批准 + 锚点与条目一致」的校正;形状非法或未批准 → R9 ERROR(阻断出场);删除或改名校正 → R9 ERROR。
+- 减法: 不新增工具、不放宽完成取证口径、不改 R10/R7/R13;复用 T075 既有「历史校正」证据类型,不另立机制。
+- 边界: 机器校验的是批准锚点与证据形状,**不能证明人工批准本身**;证据 commit 的存在性由校正任务自身的验收脚本核对,引擎不额外起 git 子进程。
+- 状态: 现行
+
 ## 2026-12-02 — T078 首批跨 harness 接力组合:同族与跨族 fresh 各一条,ZCode 为第二来源族候选
 
 - 背景: Task 1 完成七 harness 能力矩阵(`docs/04-test/14-rescue-harness-capability-matrix-v1.0.md`)与机器校验(`scripts/smoke-rescue-matrix.mjs`)。矩阵显示:七项 relay 接管当前都只能手动;autoLaunch 仅有合成 Node worker 冒烟;除 Kimi Code 的 `kimi import-sessions` 外,没有产品文档化 foreign-session import,而它只导入 Claude Code/Codex **父会话**并跳过 subagent。Codex app-server、Kimi KAP/ACP、MiniMax/dsh SDK/ACP 是控制面,不是 foreign-session 格式导入器。
