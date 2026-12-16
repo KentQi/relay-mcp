@@ -135,14 +135,20 @@ const previousTestProcessPath = process.env.PATH;
 process.env.PATH = `${testProcessFixtureBin}${path.delimiter}${previousTestProcessPath}`;
 process.env.RELAY_TEST_PROCESS_ROOT = String(process.pid);
 process.env.RELAY_TEST_PROCESS_AWK = testProcessFixtureAwk;
-const testProcessSentinel = spawn('/bin/sleep', ['3600'], { stdio: 'ignore' });
-await new Promise((resolve, reject) => {
-  testProcessSentinel.once('spawn', resolve);
-  testProcessSentinel.once('error', reject);
-});
-testProcessSentinel.unref();
+// 模块级哨兵只在 POSIX 建:/bin/sleep 在 Windows 不存在,顶层 spawn 会让整个
+// 测试文件在加载期就失败(ENOENT);用到该夹具的用例本身都带 win32 skip。
+const testProcessSentinel = process.platform === 'win32'
+  ? null
+  : spawn('/bin/sleep', ['3600'], { stdio: 'ignore' });
+if (testProcessSentinel) {
+  await new Promise((resolve, reject) => {
+    testProcessSentinel.once('spawn', resolve);
+    testProcessSentinel.once('error', reject);
+  });
+  testProcessSentinel.unref();
+}
 process.once('exit', () => {
-  testProcessSentinel.kill('SIGKILL');
+  if (testProcessSentinel) testProcessSentinel.kill('SIGKILL');
   process.env.PATH = previousTestProcessPath;
   rmSync(testProcessFixtureRoot, { recursive: true, force: true });
 });
@@ -10334,7 +10340,10 @@ test('writer_inventory_rejects_weak_darwin_comm_and_accepts_ucomm_for_a_titled_w
           startCoordinator,
         } = await load(COORDINATOR_MODULE);
         const { registerLegacyWriter } = await load(STORE_MODULE);
-        const startToken = await strongProcessStartToken(child.pid);
+        // 平台强制的 darwin 语义场景:身份 token 必须是 darwin 强格式,
+        // 且与注入夹具返回值一致;真实平台 token(Linux runner 上是 linux 格式)
+        // 会因格式校验不通过而误报 process_identity_unavailable。
+        const startToken = 'relay-process-start-v1:darwin:1700000000:123456';
         await registerLegacyWriter(root, {
           pid: child.pid,
           startToken,

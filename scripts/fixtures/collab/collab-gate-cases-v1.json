@@ -1058,6 +1058,20 @@
       "negativeCases": [
         "gate_fails_on_timeout_signal_or_missing_output"
       ]
+    },
+    "linux-native": {
+      "platforms": [
+        "linux"
+      ],
+      "strictBlocking": true,
+      "positiveCases": [
+        "live_owner_keeps_lock_across_competing_process_timezone_and_locale",
+        "two_processes_cannot_both_acquire_stale_lock"
+      ],
+      "negativeCases": [
+        "writer_inventory_fails_closed_when_new_node_process_appears_mid_inventory",
+        "writer_inventory_rejects_an_exited_pid_that_was_in_the_initial_process_list"
+      ]
     }
   }
 }
