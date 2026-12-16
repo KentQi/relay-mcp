@@ -77,10 +77,10 @@ const PIPE_BRIDGE_SOURCE = [
   '      int ok3 = net.ReadByte();',
   '      Console.Error.WriteLine("BRIDGE_AUTH_BYTES " + ok1 + "," + ok2 + "," + ok3);',
   '      if (ok1 != 79 || ok2 != 75 || ok3 != 10) return;',
-  '      Thread downstream = new Thread(delegate() { Copy(pipe, net); });',
+  '      Thread downstream = new Thread(delegate() { Copy(pipe, net, "pipe_to_net"); });',
   '      downstream.IsBackground = true;',
   '      downstream.Start();',
-  '      Copy(net, pipe);',
+  '      Copy(net, pipe, "net_to_pipe");',
   '    } catch (Exception ex) {',
   '      Console.Error.WriteLine("BRIDGE_ERROR " + ex.ToString());',
   '    } finally {',
@@ -88,15 +88,20 @@ const PIPE_BRIDGE_SOURCE = [
   '      try { if (tcp != null) tcp.Close(); } catch (Exception) { }',
   '    }',
   '  }',
-  '  private static void Copy(Stream from, Stream to) {',
+  '  private static void Copy(Stream from, Stream to, string label) {',
   '    try {',
   '      byte[] buffer = new byte[8192];',
   '      int read;',
+  '      int total = 0;',
   '      while ((read = from.Read(buffer, 0, buffer.Length)) > 0) {',
+  '        total += read;',
+  '        Console.Error.WriteLine("BRIDGE_COPY " + label + " read=" + read + " total=" + total);',
   '        to.Write(buffer, 0, read);',
   '        to.Flush();',
   '      }',
-  '    } catch (Exception) {',
+  '      Console.Error.WriteLine("BRIDGE_COPY_EOF " + label + " total=" + total);',
+  '    } catch (Exception ex) {',
+  '      Console.Error.WriteLine("BRIDGE_COPY_ERR " + label + " " + ex.GetType().Name + " " + ex.Message);',
   '    }',
   '    try { to.Close(); } catch (Exception) { }',
   '  }',
@@ -147,6 +152,7 @@ export const createWindowsNamedPipeServer = async ({
     let buffer = '';
     const onData = (chunk) => {
       buffer += chunk.toString('utf8');
+      process.stderr.write(`[relay-pipe-proxy] data len=${chunk.length} buf=${buffer.length}\n`);
       if (buffer.length > 256) {
         socket.destroy();
         return;
@@ -156,11 +162,12 @@ export const createWindowsNamedPipeServer = async ({
       socket.removeListener('data', onData);
       const line = buffer.slice(0, newline);
       if (line !== bridgeToken) {
-        process.stderr.write('[relay-pipe-proxy] bridge token mismatch\n');
+        process.stderr.write(`[relay-pipe-proxy] bridge token mismatch expectedLen=${bridgeToken.length} actualLen=${line.length}\n`);
         socket.destroy();
         return;
       }
       socket.write('OK\n');
+      process.stderr.write('[relay-pipe-proxy] AUTH_OK\n');
       onConnection(socket);
     };
     socket.on('data', onData);
