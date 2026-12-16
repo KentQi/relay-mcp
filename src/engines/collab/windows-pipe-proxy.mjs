@@ -57,10 +57,24 @@ const PIPE_BRIDGE_SOURCE = [
   '    security.SetAccessRuleProtection(true, false);',
   '    security.AddAccessRule(new PipeAccessRule(owner, PipeAccessRights.FullControl, AccessControlType.Allow));',
   '    bool first = true;',
+  '    int consecutiveFailures = 0;',
   '    while (true) {',
-  '      NamedPipeServerStream pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 65536, 65536, security);',
-  '      if (first) { Console.Out.WriteLine("READY"); Console.Out.Flush(); first = false; }',
-  '      pipe.WaitForConnection();',
+  '      NamedPipeServerStream pipe = null;',
+  '      try {',
+  '        pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 65536, 65536, security);',
+  '        if (first) { Console.Out.WriteLine("READY"); Console.Out.Flush(); first = false; }',
+  '        pipe.WaitForConnection();',
+  '      } catch (Exception ex) {',
+  '        // A client may connect and disconnect before ConnectNamedPipe runs;',
+  '        // that instance is discarded and the loop keeps serving new clients.',
+  '        Console.Error.WriteLine("BRIDGE_LOOP_ERROR " + ex.GetType().Name + " " + ex.Message);',
+  '        try { if (pipe != null) pipe.Dispose(); } catch (Exception) { }',
+  '        consecutiveFailures += 1;',
+  '        if (consecutiveFailures > 100) throw;',
+  '        Thread.Sleep(20);',
+  '        continue;',
+  '      }',
+  '      consecutiveFailures = 0;',
   '      NamedPipeServerStream connected = pipe;',
   '      Thread worker = new Thread(delegate() { Bridge(connected, port, token); });',
   '      worker.IsBackground = true;',
@@ -243,7 +257,9 @@ export const createWindowsNamedPipeServer = async ({
   child.stdout.on('data', (chunk) => { stdout += chunk; });
   child.stderr.on('data', (chunk) => {
     stderr = (stderr + chunk).slice(-BRIDGE_STDERR_LIMIT);
-    if (debug) process.stderr.write(`[relay-pipe-bridge] ${chunk}`);
+    if (debug || chunk.includes('BRIDGE_LOOP_ERROR')) {
+      process.stderr.write(`[relay-pipe-bridge] ${chunk}`);
+    }
   });
   child.on('error', () => {});
   child.stdout.on('error', () => {});
@@ -291,10 +307,15 @@ export const createWindowsNamedPipeServer = async ({
     await cleanup();
     throw error;
   }
-  child.once('exit', () => {
+  child.once('exit', (code, signal) => {
     if (proxyChild === child) {
       proxyChild = null;
       activeProxies.delete(child);
+      if (!closeCalled) {
+        process.stderr.write(
+          `[relay-pipe-proxy] bridge exited unexpectedly (${code ?? signal}): ${stderr.trim()}\n`,
+        );
+      }
     }
   });
   // Wrap close so the bridge process stays alive for in-flight connections and
