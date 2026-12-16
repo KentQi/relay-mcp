@@ -185,9 +185,21 @@ const ensureWorker = () => {
     rejectPending(new Error('Windows process inventory worker exited'));
   });
   child.stdin.on('error', () => {});
+  // Let the host process exit even while the helper is idle; closing the pipes
+  // on parent exit makes the worker loop observe EOF and terminate.
+  child.unref();
+  child.stdin.unref?.();
+  child.stdout.unref?.();
+  child.stderr.unref?.();
   worker = child;
   return child;
 };
+
+process.once('exit', () => {
+  if (worker) {
+    try { worker.kill(); } catch { /* ignore */ }
+  }
+});
 
 const normalizeRecords = (records) => {
   const list = Array.isArray(records) ? records : (records ? [records] : []);

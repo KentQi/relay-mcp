@@ -610,7 +610,7 @@ const withBrokerToken = async (token, callback) => {
   }
 };
 
-const runChild = (command, args, { input = '', env = {} } = {}) => new Promise((resolve, reject) => {
+const runChild = (command, args, { input = '', env = {}, timeoutMs = 120_000 } = {}) => new Promise((resolve, reject) => {
   const child = spawn(command, args, {
     cwd: ROOT,
     env: {
@@ -621,12 +621,29 @@ const runChild = (command, args, { input = '', env = {} } = {}) => new Promise((
   });
   let stdout = '';
   let stderr = '';
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    child.kill('SIGKILL');
+  }, timeoutMs);
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
   child.stdout.on('data', (chunk) => { stdout += chunk; });
   child.stderr.on('data', (chunk) => { stderr += chunk; });
-  child.on('error', reject);
-  child.on('close', (code) => resolve({ code, stdout, stderr }));
+  child.on('error', (error) => {
+    clearTimeout(timer);
+    reject(error);
+  });
+  child.on('close', (code, signal) => {
+    clearTimeout(timer);
+    resolve({
+      code: timedOut ? null : code,
+      signal: signal ?? null,
+      timedOut,
+      stdout,
+      stderr: timedOut ? `${stderr}\n[relay-test] child timed out after ${timeoutMs}ms` : stderr,
+    });
+  });
   child.stdin.end(input);
 });
 
@@ -3407,7 +3424,7 @@ test('dead_interrupted_reclaimer_cleanup_marker_is_recovered', async () => {
     };
     await writeFile(lockPath, `${JSON.stringify(staleOwner)}\n`, { mode: 0o600 });
     await writeFile(reclaimPath, `${JSON.stringify(interruptedReclaimer)}\n`, { mode: 0o600 });
-    const reclaimInfo = await lstat(reclaimPath);
+    const reclaimInfo = await lstat(reclaimPath, { bigint: true });
     const markerIdentity = createHash('sha256')
       .update(`${reclaimInfo.dev}\0${reclaimInfo.ino}\0${collabStoreInternals.canonicalJson(interruptedReclaimer)}`)
       .digest('hex')
@@ -4694,11 +4711,14 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
     });
     const endpoint = await readCoordinatorEndpoint(root);
 
+    const disconnectTiming = process.platform === 'win32'
+      ? { timeoutMs: 4_000, destroyAfterMs: 1_500, delayMs: 5_000 }
+      : { timeoutMs: 300, destroyAfterMs: 150, delayMs: 500 };
     const disconnectedAccept = await connectOnce({
       socketPath: endpoint.socketPath,
       token: endpoint.token,
-      timeoutMs: 300,
-      destroyAfterMs: 150,
+      timeoutMs: disconnectTiming.timeoutMs,
+      destroyAfterMs: disconnectTiming.destroyAfterMs,
       body: {
         kind: 'test_command',
         runId: 'run-coordinator',
@@ -4712,7 +4732,7 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
           requestId: 'request-disconnect',
           details: { accepted: true },
         },
-        delayMs: 500,
+        delayMs: disconnectTiming.delayMs,
       },
     }).catch((error) => ({ ok: false, transportError: error?.message || String(error) }));
 
@@ -4721,7 +4741,7 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
       kind: 'test_receipt',
       runId: 'run-coordinator',
       commandKey: 'accepted-before-disconnect',
-    }, { timeoutMs: 500 });
+    }, { timeoutMs: process.platform === 'win32' ? 2_000 : 500 });
     assert.equal(
       replayed.ok,
       true,

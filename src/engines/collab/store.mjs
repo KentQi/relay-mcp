@@ -3016,9 +3016,12 @@ const readCommittedRun = async (controlRoot, runId, {
     }
     await assertAdmission();
     await truncate(ledgerPath, boundary.offset);
-    const handle = await open(ledgerPath, 'r');
+    const handle = await open(
+      ledgerPath,
+      process.platform === 'win32' ? 'r+' : 'r',
+    );
     try {
-      await handle.sync();
+      if (process.platform !== 'win32') await handle.sync();
     } finally {
       await handle.close();
     }
