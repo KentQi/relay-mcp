@@ -1,4 +1,11 @@
-# PR #15 relay_collab 复核审计 v6.0
+---
+title: "PR #15 · relay_collab v5 中危/L 项独立复核（v6）"
+version: "6.0"
+status: 完成
+created: 2026-12-16
+---
+
+# PR #15 · relay_collab v6 复核报告
 
 - 日期:2026-12-16
 - 验证树:`relay/T088` @ `e2f23f3`(含第三/四轮 CI 修复);PR #14 已合入 main(c2f73cf),不影响本分支证据

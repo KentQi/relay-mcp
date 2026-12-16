@@ -852,7 +852,9 @@ export const evaluateSuiteRun = ({
     code: null,
     message: null,
     evidence,
-    observedCases: evidence.cases.map((item) => item.caseId),
+    observedCases: evidence.cases
+      .filter((item) => !item.skip)
+      .map((item) => item.caseId),
     notRunCases: [...blockedParents, ...blockedChildren],
     strictReady: allowedSkipSet.size === 0,
   };

@@ -643,9 +643,13 @@ const auditSuiteCaseEvidence = (suite) => {
   const duplicateObserved = observed.filter(
     (name, index) => observed.indexOf(name) !== index,
   );
-  const missing = expected.filter((name) => !observedSet.has(name));
+  const notRunSet = new Set(notRun);
+  const missing = expected.filter(
+    (name) => !observedSet.has(name) && !notRunSet.has(name),
+  );
   const unexpected = observed.filter((name) => !expectedSet.has(name));
   const invalidNotRun = notRun.filter((name) => !expectedSet.has(name));
+  const overlap = observed.filter((name) => notRunSet.has(name));
   const digest = caseSetDigest(expected);
   if (
     !Array.isArray(declared)
@@ -658,6 +662,7 @@ const auditSuiteCaseEvidence = (suite) => {
     || missing.length > 0
     || unexpected.length > 0
     || invalidNotRun.length > 0
+    || overlap.length > 0
     || evidence.caseSetDigest !== digest
     || typeof evidence.strictReady !== 'boolean'
     || (notRun.length === 0) !== (evidence.strictReady === true)
@@ -2091,74 +2096,27 @@ const profileCapability = (adapterId, profile) => {
 };
 
 const validateProfilesWithHostLoader = async (bindings) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-e2e-host-loader-'));
-  try {
-    const configPath = path.join(root, 'collab-host.json');
-    const keyPath = `${configPath}.key`;
-    const config = {
-      version: 1,
-      controlRoot: ROOT,
-      bindings: [
-        {
-          id: 'preflight-user',
-          version: 1,
-          role: 'user',
-        },
-        ...Object.entries(bindings).map(([harness, binding]) => ({
-          id: `preflight-${harness}`,
-          version: 1,
-          role: 'participant',
-          participantId: PARTICIPANTS[harness].participantId,
-          adapterId: PARTICIPANTS[harness].adapterId,
-          adapter: {
-            factory: OFFICIAL_ADAPTER_FACTORY[harness],
-            binary: binding.binary,
-            profile: binding.profile,
-            workspaceRoot: ROOT,
-            ...(binding.permissionProfile
-              ? { permissionProfile: binding.permissionProfile }
-              : {}),
-          },
-        })),
-      ],
-    };
-    await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
-    await writeFile(keyPath, randomBytes(32).toString('hex'), { mode: 0o600 });
-    await chmod(configPath, 0o600);
-    await chmod(keyPath, 0o600);
-
-    const adapters = {};
-    for (const [harness, binding] of Object.entries(bindings)) {
-      const participant = PARTICIPANTS[harness];
-      adapters[participant.participantId] = {
-        adapterId: participant.adapterId,
-        probe: async () => ({
-          ok: true,
-          status: 'ready',
-          capability: profileCapability(participant.adapterId, binding.profile),
-        }),
-      };
+  // V3-10 之后 host 只允许由官方工厂构造 install 绑定,不再接受外部注入的 adapter。
+  // 预检不得执行 provider,因此走 host 的无执行校验入口(归一 install + 工厂构造)。
+  const hostModule = await import(
+    pathToFileURL(path.join(ROOT, 'src', 'engines', 'collab', 'host.mjs')).href
+  );
+  for (const [harness, binding] of Object.entries(bindings)) {
+    const participant = PARTICIPANTS[harness];
+    const validated = hostModule.validateOfficialAdapterInstallForPreflight({
+      factory: OFFICIAL_ADAPTER_FACTORY[harness],
+      binary: binding.binary,
+      profile: binding.profile,
+      workspaceRoot: ROOT,
+      ...(binding.permissionProfile
+        ? { permissionProfile: binding.permissionProfile }
+        : {}),
+    }, { label: `preflight-${harness}.adapter` });
+    if (validated.adapterId !== participant.adapterId) {
+      throw new Error(
+        `host loader mapped ${participant.participantId} to adapter ${validated.adapterId}`,
+      );
     }
-    const hostModule = await import(
-      pathToFileURL(path.join(ROOT, 'src', 'engines', 'collab', 'host.mjs')).href
-    );
-    for (const binding of config.bindings.filter((item) => item.adapter)) {
-      hostModule.validateOfficialAdapterInstallForPreflight(binding.adapter, {
-        label: `${binding.id}.adapter`,
-      });
-    }
-    const loaded = await hostModule.loadConfiguredCoordinatorOptions({
-      configPath,
-      controlRoot: ROOT,
-      adapters,
-    });
-    for (const participant of Object.values(PARTICIPANTS)) {
-      if (!loaded.adapters[participant.participantId]) {
-        throw new Error(`host loader did not install ${participant.participantId}`);
-      }
-    }
-  } finally {
-    await rm(root, { recursive: true, force: true });
   }
 };
 

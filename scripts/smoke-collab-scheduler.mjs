@@ -13,6 +13,7 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   createStartBarrier,
   createSyntheticAdapter,
@@ -29,12 +30,14 @@ import {
 } from '../src/engines/collab/execution-fence.mjs';
 import { FixtureSchedulerRuntime } from './fixtures/collab/fixture-scheduler-runtime.mjs';
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STORE_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'store.mjs');
 const SCHEDULER_MODULE = path.join(ROOT, 'src', 'engines', 'collab', 'scheduler.mjs');
 
 const load = async (specifier) => {
-  const loaded = await import(`${specifier}?test=${Date.now()}-${Math.random()}`);
+  const moduleUrl = new URL(pathToFileURL(specifier).href);
+  moduleUrl.searchParams.set('test', `${Date.now()}-${Math.random()}`);
+  const loaded = await import(moduleUrl.href);
   if (specifier !== SCHEDULER_MODULE) return loaded;
   class FixtureCollabScheduler extends loaded.CollabScheduler {
     constructor(options = {}) {
