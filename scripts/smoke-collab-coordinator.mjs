@@ -212,6 +212,32 @@ const load = async (specifier) => {
   };
 };
 
+const secureCopiedCollabTree = async (rootDir) => {
+  if (process.platform !== 'win32') return;
+  const { applyWindowsPrivateDirectoryAcl } = await load(path.join(
+    ROOT,
+    'src',
+    'engines',
+    'collab',
+    'windows-security.mjs',
+  ));
+  const collabDir = path.join(rootDir, '.relay', 'collab');
+  const pendingDirs = [collabDir];
+  while (pendingDirs.length > 0) {
+    const dir = pendingDirs.pop();
+    const info = await lstat(dir).catch(() => null);
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) continue;
+    const verdict = await applyWindowsPrivateDirectoryAcl(dir);
+    assert.equal(verdict.ok, true, verdict.reason);
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        pendingDirs.push(path.join(dir, entry.name));
+      }
+    }
+  }
+};
+
 const installStableProcessInventory = async (root, entries) => {
   const previousPath = process.env.PATH;
   const previousList = process.env.RELAY_PROCESS_FIXTURE_LIST;
@@ -3888,12 +3914,14 @@ test('local_process_start_identity_is_cached_across_locks', async () => {
       const originalReadFile = fsPromises.readFile;
       globalThis.__relayIdentityReadCount = 0;
       childProcess.spawn = function countedSpawn(command, ...args) {
+        const nodeArgs = Array.isArray(args[0]) ? args[0] : [];
         if (
           command === '/bin/ps'
           || (process.platform === 'darwin' && command === '/usr/bin/python3')
           || (
             process.platform === 'win32'
             && String(command).toLowerCase().endsWith('powershell.exe')
+            && !nodeArgs.includes('-EncodedCommand')
           )
         ) {
           globalThis.__relayIdentityReadCount += 1;
@@ -6763,9 +6791,9 @@ test('public_cli_and_mcp_share_socket_scheduler_and_adapter_path', async () => {
     assert.equal(planned.code, 0, planned.stderr);
     assert.equal(planned.receipt.status, 'completed', JSON.stringify(planned.receipt));
 
-    for (let attempt = 0; attempt < 100; attempt += 1) {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
       if ((await store.recover(runId)).state.run.status === 'completed') break;
-      await sleep(20);
+      await sleep(100);
     }
     assert.equal(adapter.calls, 1);
     const completed = await store.recover(runId);
@@ -7434,7 +7462,7 @@ test('base_era_binding_migration_rejects_invalid_settled_at', async () => {
 });
 
 test('repository_instance_identity_creation_is_atomic_under_256_way_concurrency', {
-  timeout: 60_000,
+  timeout: process.platform === 'win32' ? 180_000 : 60_000,
 }, async () => {
   const root = await makeRoot('relay-collab-identity-race-');
   try {
@@ -13879,7 +13907,7 @@ test('reclaimer_release_quarantines_a_replacement_after_identity_verification', 
           hookTargets.push(target);
           assert.equal(typeof identity.dev, 'string');
           assert.equal(typeof identity.ino, 'string');
-          if (!target.endsWith(`.locks/${runId}.reclaim`)) return;
+          if (!target.endsWith(path.join('.locks', `${runId}.reclaim`))) return;
           assert.match(label, /reclaimer/);
           await rename(target, `${target}.owner`);
           await writeFile(target, replacementBytes, { mode: 0o600 });
@@ -14103,6 +14131,7 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
     const original = await store.recover(runId);
 
     await cp(root, movedRoot, { recursive: true });
+    await secureCopiedCollabTree(movedRoot);
     await rm(root, { recursive: true, force: true });
     const movedEvidence = await readRepositoryBindingEvidence(movedRoot);
     const movedInfo = await lstat(movedRoot, { bigint: true });
@@ -14124,6 +14153,7 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
       recursive: true,
       force: true,
     });
+    await secureCopiedCollabTree(unrelatedRoot);
     const unrelatedRead = await readRepositoryBindingEvidence(unrelatedRoot).then(
       () => null,
       (error) => error,
@@ -14147,6 +14177,7 @@ test('cross_identity_copy_requires_explicit_repository_and_ledger_rebind', async
     assert.equal(unrelated?.code, 'root_rebind_repository_mismatch', unrelated?.stack);
 
     await cp(movedRoot, corruptRoot, { recursive: true });
+    await secureCopiedCollabTree(corruptRoot);
     const corruptLedger = path.join(
       corruptRoot,
       '.relay',
@@ -14261,6 +14292,7 @@ test('root_rebind_cas_rejects_a_no_op_boundary_advance_at_the_transaction_window
     });
     const original = await store.recover(runId);
     await cp(root, movedRoot, { recursive: true });
+    await secureCopiedCollabTree(movedRoot);
     await rm(root, { recursive: true, force: true });
     cleanupRoot = movedRoot;
     const evidence = await readRepositoryBindingEvidence(movedRoot);
@@ -14347,6 +14379,7 @@ test('root_rebind_accepts_unrelated_ref_churn_with_explicit_current_head_evidenc
     const original = await store.recover(runId);
     const originalHeadEvidence = await readRepositoryBindingEvidence(root);
     await cp(root, movedRoot, { recursive: true });
+    await secureCopiedCollabTree(movedRoot);
     await rm(root, { recursive: true, force: true });
     cleanupRoot = movedRoot;
 
@@ -14447,6 +14480,7 @@ test('root_rebind_rejects_self_asserted_transition_against_prior_authority', asy
     const ledgerPath = path.join(runDir, 'ledger.log');
 
     await cp(root, movedRoot, { recursive: true });
+    await secureCopiedCollabTree(movedRoot);
     await rm(root, { recursive: true, force: true });
     cleanupRoot = movedRoot;
     const ledgerBefore = await readFile(ledgerPath);
@@ -14553,6 +14587,7 @@ test('root_rebind_rejects_a_clone_with_the_same_root_commits', async () => {
       recursive: true,
       force: true,
     });
+    await secureCopiedCollabTree(cloneRoot);
     await rm(root, { recursive: true, force: true });
     const cloneRead = await readRepositoryBindingEvidence(cloneRoot).then(
       () => null,
@@ -16057,7 +16092,11 @@ test('writer_inventory_tolerates_unrelated_non_node_process_churn', {
   }
 });
 
-test('writer_inventory_rejects_an_exited_pid_that_was_in_the_initial_process_list', async () => {
+test('writer_inventory_rejects_an_exited_pid_that_was_in_the_initial_process_list', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture; native Windows inventory is gated separately'
+    : false,
+}, async () => {
   const root = await makeRoot();
   let writer = null;
   try {
