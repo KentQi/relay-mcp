@@ -3920,12 +3920,26 @@ test('store_process_start_probe_failure_is_collab_store_error', async () => {
       '--input-type=module',
       '-e',
       `
-        process.env.SystemRoot = process.env.RELAY_FAKE_SYSTEM_ROOT;
-        if (process.platform !== 'win32') {
+        const { mkdir } = await import('node:fs/promises');
+        const path = await import('node:path');
+        const storeRoot = process.env.RELAY_STORE_ROOT;
+        if (process.platform === 'win32') {
+          const security = await import(process.env.RELAY_SECURITY_URL);
+          const collabDir = path.join(storeRoot, '.relay', 'collab');
+          const lockDir = path.join(collabDir, '.locks');
+          await mkdir(collabDir, { recursive: true });
+          await security.applyWindowsPrivateDirectoryAcl(collabDir);
+          await mkdir(lockDir, { recursive: true });
+          await security.applyWindowsPrivateDirectoryAcl(lockDir);
+          await security.assertWindowsPrivateDirectory(collabDir);
+          await security.assertWindowsPrivateDirectory(lockDir);
+          process.env.SystemRoot = process.env.RELAY_FAKE_SYSTEM_ROOT;
+        } else {
           Object.defineProperty(process, 'platform', { value: 'win32' });
+          process.env.SystemRoot = process.env.RELAY_FAKE_SYSTEM_ROOT;
         }
         const { CollabStore } = await import(process.env.RELAY_STORE_URL);
-        const store = new CollabStore({ controlRoot: process.env.RELAY_STORE_ROOT });
+        const store = new CollabStore({ controlRoot: storeRoot });
         let thrown = null;
         try {
           await store.transact('run-windows-store-identity-contract', {}, (state) => ({
@@ -3944,6 +3958,9 @@ test('store_process_start_probe_failure_is_collab_store_error', async () => {
       env: {
         RELAY_STORE_ROOT: root,
         RELAY_STORE_URL: pathToFileURL(STORE_MODULE).href,
+        RELAY_SECURITY_URL: pathToFileURL(
+          path.join(ROOT, 'src', 'engines', 'collab', 'windows-security.mjs'),
+        ).href,
         RELAY_FAKE_SYSTEM_ROOT: systemRoot,
       },
     });

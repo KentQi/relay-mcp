@@ -126,7 +126,10 @@ const main = async () => {
           : 'pass';
       const detail = status === 'skip' && typeof event.data.skip === 'string'
         ? ` # ${event.data.skip}`
-        : '';
+        : status === 'fail'
+          ? ` # ${String(event.data.details?.error?.code || '').slice(0, 80)}: ${
+            String(event.data.details?.error?.message || '').split(/\r?\n/)[0].slice(0, 300)}`
+          : '';
       process.stdout.write(`[${status}] ${event.data.name}${detail}\n`);
     }
     if (event.type === 'test:stdout') {
