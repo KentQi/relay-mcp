@@ -154,7 +154,7 @@ const REQUIRED_WORKFLOW_JOBS = Object.freeze({
     Object.freeze({
       name: 'Collaboration coordinator suite on Windows',
       if: "runner.os == 'Windows'",
-      run: 'node --test scripts/smoke-collab-coordinator.mjs',
+      run: 'node scripts/collab-gate-windows-suite.mjs',
       environmentAllowlist: WINDOWS_REQUIRED_ENV_ALLOWLIST,
     }),
     Object.freeze({

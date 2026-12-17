@@ -54,6 +54,7 @@ const main = async () => {
   }
 
   const relativeSuite = path.relative(ROOT, options.suitePath).replaceAll('\\', '/');
+  const verbose = process.env.RELAY_COLLAB_RUNNER_VERBOSE === '1';
   const accumulator = createNodeTestEvidenceAccumulator({
     suitePath: relativeSuite,
     root: ROOT,
@@ -117,6 +118,17 @@ const main = async () => {
       caseTimers.delete(key);
     }
     accumulator.observe(event);
+    if (verbose && ['test:pass', 'test:fail'].includes(event.type) && isLeafTestEvent(event.data)) {
+      const status = event.type === 'test:fail'
+        ? 'fail'
+        : event.data.skip !== undefined && event.data.skip !== false
+          ? 'skip'
+          : 'pass';
+      const detail = status === 'skip' && typeof event.data.skip === 'string'
+        ? ` # ${event.data.skip}`
+        : '';
+      process.stdout.write(`[${status}] ${event.data.name}${detail}\n`);
+    }
     if (event.type === 'test:stdout') {
       process.stdout.write(String(event.data?.message || ''));
     } else if (event.type === 'test:stderr') {

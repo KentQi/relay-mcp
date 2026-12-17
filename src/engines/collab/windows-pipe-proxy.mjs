@@ -169,7 +169,13 @@ export const createWindowsNamedPipeServer = async ({
   const bridgeToken = randomBytes(32).toString('hex');
   const trackedSockets = new Set();
   let proxyChild = null;
+  let closeCalled = false;
+  let restartTimer = null;
   const stopProxy = () => {
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
     if (!proxyChild) return;
     const child = proxyChild;
     proxyChild = null;
@@ -222,56 +228,51 @@ export const createWindowsNamedPipeServer = async ({
     throw new Error('Windows named pipe bridge failed to reserve a loopback port');
   }
   const encoded = Buffer.from(PIPE_BRIDGE_SCRIPT, 'utf16le').toString('base64');
-  const child = spawn(
-    windowsPowerShellPath(),
-    [
-      '-NoLogo',
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-EncodedCommand',
-      encoded,
-    ],
-    {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      env: windowsPowerShellEnv({
-        RELAY_COLLAB_PIPE_NAME: pipeName,
-        RELAY_COLLAB_PIPE_SID: principal.sid,
-        RELAY_COLLAB_PIPE_PORT: String(port),
-        RELAY_COLLAB_PIPE_TOKEN: bridgeToken,
-      }),
-    },
-  );
-  proxyChild = child;
-  installExitHook();
-  activeProxies.add(child);
-  child.unref();
-  child.stdout.unref?.();
-  child.stderr.unref?.();
-  let stdout = '';
-  let stderr = '';
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => { stdout += chunk; });
-  child.stderr.on('data', (chunk) => {
-    stderr = (stderr + chunk).slice(-BRIDGE_STDERR_LIMIT);
-    if (debug || chunk.includes('BRIDGE_LOOP_ERROR')) {
-      process.stderr.write(`[relay-pipe-bridge] ${chunk}`);
-    }
-  });
-  child.on('error', () => {});
-  child.stdout.on('error', () => {});
-  child.stderr.on('error', () => {});
-  child.stdin?.on?.('error', () => {});
-  const cleanup = async () => {
-    stopProxy();
-    for (const socket of trackedSockets) socket.destroy();
-    await new Promise((resolve) => server.close(() => resolve())).catch(() => {});
-  };
-  try {
-    await new Promise((resolve, reject) => {
+  const launchBridgeChild = () => {
+    let stdout = '';
+    let stderr = '';
+    const child = spawn(
+      windowsPowerShellPath(),
+      [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-EncodedCommand',
+        encoded,
+      ],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: windowsPowerShellEnv({
+          RELAY_COLLAB_PIPE_NAME: pipeName,
+          RELAY_COLLAB_PIPE_SID: principal.sid,
+          RELAY_COLLAB_PIPE_PORT: String(port),
+          RELAY_COLLAB_PIPE_TOKEN: bridgeToken,
+        }),
+      },
+    );
+    proxyChild = child;
+    installExitHook();
+    activeProxies.add(child);
+    child.unref();
+    child.stdout.unref?.();
+    child.stderr.unref?.();
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => {
+      stderr = (stderr + chunk).slice(-BRIDGE_STDERR_LIMIT);
+      if (debug || chunk.includes('BRIDGE_LOOP_ERROR')) {
+        process.stderr.write(`[relay-pipe-bridge] ${chunk}`);
+      }
+    });
+    child.on('error', () => {});
+    child.stdout.on('error', () => {});
+    child.stderr.on('error', () => {});
+    child.stdin?.on?.('error', () => {});
+    const ready = new Promise((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
@@ -303,31 +304,69 @@ export const createWindowsNamedPipeServer = async ({
       child.stdout.on('data', onData);
       onData();
     });
+    const exited = new Promise((resolve) => {
+      child.once('exit', (code, signal) => resolve({ code, signal, stderr }));
+    });
+    return { child, ready, exited };
+  };
+  const scheduleRestart = (delayMs) => {
+    if (closeCalled) return;
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      if (closeCalled) return;
+      const next = launchBridgeChild();
+      next.ready.then(() => {
+        superviseBridge(next);
+      }, (error) => {
+        if (closeCalled) return;
+        if (proxyChild === next.child) {
+          proxyChild = null;
+          activeProxies.delete(next.child);
+          try { next.child.kill(); } catch { /* ignore */ }
+        }
+        process.stderr.write(`[relay-pipe-proxy] bridge restart failed: ${error?.message || error}\n`);
+        scheduleRestart(500);
+      });
+    }, delayMs);
+    restartTimer.unref?.();
+  };
+  const superviseBridge = (current) => {
+    void current.exited.then(({ code, signal, stderr }) => {
+      if (closeCalled || proxyChild !== current.child) return;
+      proxyChild = null;
+      activeProxies.delete(current.child);
+      process.stderr.write(
+        `[relay-pipe-proxy] bridge exited unexpectedly (${code ?? signal}), restarting: ${stderr.trim()}\n`,
+      );
+      scheduleRestart(250);
+    });
+  };
+  const cleanup = async () => {
+    stopProxy();
+    for (const socket of trackedSockets) socket.destroy();
+    await new Promise((resolve) => server.close(() => resolve())).catch(() => {});
+  };
+  const initial = launchBridgeChild();
+  try {
+    await initial.ready;
   } catch (error) {
     await cleanup();
     throw error;
   }
-  child.once('exit', (code, signal) => {
-    if (proxyChild === child) {
-      proxyChild = null;
-      activeProxies.delete(child);
-      if (!closeCalled) {
-        process.stderr.write(
-          `[relay-pipe-proxy] bridge exited unexpectedly (${code ?? signal}): ${stderr.trim()}\n`,
-        );
-      }
-    }
-  });
+  superviseBridge(initial);
   // Wrap close so the bridge process stays alive for in-flight connections and
   // is terminated as soon as the socket server finishes closing.
   const originalClose = server.close.bind(server);
-  let closeCalled = false;
   server.close = (callback) => {
     if (closeCalled) {
       if (callback) queueMicrotask(() => callback());
       return server;
     }
     closeCalled = true;
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
     return originalClose((error) => {
       stopProxy();
       if (callback) callback(error);

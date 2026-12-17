@@ -872,8 +872,10 @@ export const lastProcessStartTokenFailure = () => lastWindowsProcessStartTokenFa
 const WINDOWS_PROCESS_START_TIMEOUT_MS = 20_000;
 const WINDOWS_PROCESS_START_KILL_GRACE_MS = 2_000;
 
-const readWindowsProcessStartToken = async (pid) => {
-  const root = process.env.SystemRoot;
+export const readWindowsProcessStartToken = async (pid, {
+  runCaptureFn = runCapture,
+  root = process.env.SystemRoot,
+} = {}) => {
   if (!root || !path.isAbsolute(root)) return undefined;
   const powershell = path.join(
     root,
@@ -882,7 +884,7 @@ const readWindowsProcessStartToken = async (pid) => {
     'v1.0',
     'powershell.exe',
   );
-  const result = await runCapture(powershell, [
+  const result = await runCaptureFn(powershell, [
     '-NoLogo',
     '-NoProfile',
     '-NonInteractive',
@@ -914,10 +916,10 @@ const readWindowsProcessStartToken = async (pid) => {
   return `${PROCESS_START_TOKEN_PREFIX}win32:${ticks}`;
 };
 
-export const readProcessStartToken = async (pid) => {
+export const readProcessStartToken = async (pid, options = {}) => {
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
   if (process.platform === 'linux') return readLinuxProcessStartToken(pid);
-  if (process.platform === 'win32') return readWindowsProcessStartToken(pid);
+  if (process.platform === 'win32') return readWindowsProcessStartToken(pid, options);
   if (process.platform !== 'darwin') return undefined;
   const inventory = await readDarwinProcessStartTokens([pid]);
   if (!inventory.trusted) return undefined;

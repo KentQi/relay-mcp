@@ -46,6 +46,25 @@ const WINDOWS_SECURITY_URL = pathToFileURL(
   path.join(ROOT, 'src', 'engines', 'collab', 'windows-security.mjs'),
 ).href;
 const execFile = promisify(execFileCallback);
+const HOST_SUITE = 'scripts/smoke-collab-host.mjs';
+const observedRequiredCases = new Set();
+const requiredSuite = String(process.env.RELAY_COLLAB_REQUIRED_SUITE || '')
+  .replaceAll('\\', '/');
+const requiredCases = String(process.env.RELAY_COLLAB_REQUIRED_CASE || '')
+  .split(',')
+  .map((item) => item.trim())
+  .filter(Boolean);
+if (requiredSuite && requiredCases.length > 0) {
+  process.on('exit', () => {
+    if (requiredSuite !== HOST_SUITE) return;
+    const missing = requiredCases.filter((item) => !observedRequiredCases.has(item));
+    if (missing.length === 0) return;
+    for (const item of missing) {
+      console.error(`Required collaboration host case did not execute: ${item}`);
+    }
+    process.exitCode = 1;
+  });
+}
 
 const canonicalForTest = (value) => {
   if (Array.isArray(value)) return value.map(canonicalForTest);
@@ -2070,6 +2089,7 @@ test('production participants require an adapter install while explicit injectio
 });
 
 test('configured_host_entry_starts_and_restarts_with_private_config_and_key', async () => {
+  observedRequiredCases.add('configured_host_entry_starts_and_restarts_with_private_config_and_key');
   const root = await makeRoot('relay-collab-host-entry-');
   const home = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-host-entry-config-'));
   const configPath = path.join(home, 'collab-host.json');
@@ -2105,6 +2125,7 @@ test('configured_host_entry_starts_and_restarts_with_private_config_and_key', as
     const keyPath = `${configPath}.key`;
     let first = null;
     let second = null;
+    let third = null;
     try {
       first = await startConfiguredCoordinator({ configPath, controlRoot: root });
       const initialKey = await readFile(keyPath, 'utf8');
@@ -2124,9 +2145,64 @@ test('configured_host_entry_starts_and_restarts_with_private_config_and_key', as
       assert.equal(secondPing.ok, true, JSON.stringify(secondPing));
       await second.close('test-cleanup');
       second = null;
+      if (process.platform === 'win32') {
+        const {
+          applyWindowsPrivateFileAcl,
+          assertWindowsPrivateFile,
+          windowsPowerShellEnv,
+          windowsPowerShellPath,
+        } = await import(WINDOWS_SECURITY_URL);
+        const script = [
+          "$ErrorActionPreference='Stop'",
+          `$p='${keyPath.replaceAll("'", "''")}'`,
+          '$acl=[System.IO.File]::GetAccessControl($p)',
+          "$sid=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')",
+          '$rule=[System.Security.AccessControl.FileSystemAccessRule]::new('
+            + '$sid,[System.Security.AccessControl.FileSystemRights]::Read,'
+            + '[System.Security.AccessControl.InheritanceFlags]::None,'
+            + '[System.Security.AccessControl.PropagationFlags]::None,'
+            + '[System.Security.AccessControl.AccessControlType]::Allow)',
+          '[void]$acl.AddAccessRule($rule)',
+          '[System.IO.File]::SetAccessControl($p,$acl)',
+        ].join('; ');
+        await execFile(windowsPowerShellPath(), [
+          '-NoLogo',
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-EncodedCommand',
+          Buffer.from(script, 'utf16le').toString('base64'),
+        ], {
+          env: windowsPowerShellEnv(),
+          timeout: 30_000,
+          windowsHide: true,
+        });
+        assert.equal(
+          (await assertWindowsPrivateFile(keyPath)).ok,
+          false,
+          'tampered key ACL must be rejected',
+        );
+        const outcome = await startConfiguredCoordinator({ configPath, controlRoot: root })
+          .then((handle) => ({ handle }), (error) => ({ error }));
+        if (outcome.handle) {
+          await outcome.handle.close('test-cleanup').catch(() => {});
+          assert.fail('host entry must reject a key file without a private DACL');
+        }
+        assert.equal(outcome.error?.code, 'invalid_host_config', JSON.stringify(outcome.error));
+        const restored = await applyWindowsPrivateFileAcl(keyPath);
+        assert.equal(restored.ok, true, JSON.stringify(restored));
+        third = await startConfiguredCoordinator({ configPath, controlRoot: root });
+        assert.equal(await readFile(keyPath, 'utf8'), initialKey);
+        const thirdPing = await callCoordinator(root, { kind: 'ping' });
+        assert.equal(thirdPing.ok, true, JSON.stringify(thirdPing));
+        await third.close('test-cleanup');
+        third = null;
+      }
     } finally {
       await first?.close('test-cleanup').catch(() => {});
       await second?.close('test-cleanup').catch(() => {});
+      await third?.close('test-cleanup').catch(() => {});
     }
   } finally {
     await stopDaemon(root);

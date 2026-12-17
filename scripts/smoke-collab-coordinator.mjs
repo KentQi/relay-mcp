@@ -41,9 +41,11 @@ import {
 import {
   PROCESS_START_TOKEN_VERSION,
   inspectProcessTree,
+  lastProcessStartTokenFailure,
   readDarwinProcessStartTokens,
   readLinuxProcessStartToken,
   readProcessStartToken,
+  readWindowsProcessStartToken,
 } from '../src/engines/collab/platform.mjs';
 import {
   acquireRepoLock,
@@ -430,23 +432,6 @@ const makeRoot = async (prefix = 'relay-collab-p2-') => {
   await writeFile(path.join(root, 'AGENTS.md'), '<!-- relay:generated v1 -->\n# fixture\n', 'utf8');
   await writeFile(path.join(root, 'LOG.md'), '# 会话日志(最新在上)\n', 'utf8');
   return root;
-};
-
-const makeFakeWindowsPowerShell = async (body) => {
-  const systemRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-fake-windows-root-'));
-  const directory = path.join(
-    systemRoot,
-    'System32',
-    'WindowsPowerShell',
-    'v1.0',
-  );
-  await mkdir(directory, { recursive: true });
-  await writeFile(
-    path.join(directory, 'powershell.exe'),
-    `#!/bin/sh\n${body}\n`,
-    { mode: 0o700 },
-  );
-  return systemRoot;
 };
 
 const makeClaimFixture = async (root, {
@@ -1830,100 +1815,84 @@ test('process_exit_observed_before_tree_registration_remains_exited', async () =
   }
 });
 
-test('windows_process_start_probe_unavailability_preserves_tristate_and_diagnostic', {
-  // 夹具 powershell.exe 是 #!/bin/sh shebang 脚本,只有 POSIX 内核按 shebang 执行;
-  // Windows 原生跑不了该夹具,真实 Windows 证据单独门控。
-  skip: process.platform === 'win32'
-    ? 'shebang-based fake PowerShell fixture requires a POSIX kernel'
-    : false,
-  timeout: 30_000,
-}, async () => {
-  const scenarios = [
-    {
-      body: [
-        'case " $* " in',
-        '  *" -InputFormat None -OutputFormat Text "*) ;;',
-        '  *) echo "missing PowerShell format flags" >&2; exit 9 ;;',
-        'esac',
-        "printf 'synthetic powershell failure\\n' >&2",
-        'exit 2',
-      ].join('\n'),
-      expected: {
+test('windows_process_start_probe_unavailability_preserves_tristate_and_diagnostic', async () => {
+  const systemRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-fake-windows-root-'));
+  try {
+    const missing = await readWindowsProcessStartToken(4242, {
+      root: systemRoot,
+      runCaptureFn: async () => ({
         state: 'missing',
+        output: '',
+        stderr: 'synthetic powershell failure\n',
+        timedOut: false,
+        killAccepted: null,
+        killSettled: null,
         exitCode: 2,
-        stderr: 'synthetic powershell failure',
+        signal: null,
+      }),
+    });
+    assert.equal(missing, undefined);
+    const missingDiagnostic = lastProcessStartTokenFailure();
+    assert.equal(Object.isFrozen(missingDiagnostic), true);
+    assert.equal(missingDiagnostic.state, 'missing');
+    assert.equal(missingDiagnostic.exitCode, 2);
+    assert.equal(missingDiagnostic.stderr, 'synthetic powershell failure');
+
+    const captured = [];
+    const invalid = await readWindowsProcessStartToken(4243, {
+      root: systemRoot,
+      runCaptureFn: async (command, args) => {
+        captured.push({ command, args });
+        return {
+          state: 'ok',
+          output: 'not-a-start-token\n',
+          stderr: '',
+          timedOut: false,
+          killAccepted: null,
+          killSettled: null,
+          exitCode: 0,
+          signal: null,
+        };
       },
-    },
-    {
-      body: "printf 'not-a-start-token\\n'",
-      expected: {
-        state: 'invalid_output',
+    });
+    assert.equal(invalid, undefined);
+    assert.match(captured[0].command, /System32.*WindowsPowerShell.*powershell\.exe$/);
+    assert.equal(captured[0].args.includes('-NoProfile'), true);
+    const invalidDiagnostic = lastProcessStartTokenFailure();
+    assert.equal(Object.isFrozen(invalidDiagnostic), true);
+    assert.equal(invalidDiagnostic.state, 'invalid_output');
+    assert.equal(invalidDiagnostic.exitCode, 0);
+    assert.equal(invalidDiagnostic.stdout, 'not-a-start-token');
+
+    const valid = await readWindowsProcessStartToken(4244, {
+      root: systemRoot,
+      runCaptureFn: async () => ({
+        state: 'ok',
+        output: '133900000000000000\n',
+        stderr: '',
+        timedOut: false,
+        killAccepted: null,
+        killSettled: null,
         exitCode: 0,
-        stdout: 'not-a-start-token',
-      },
-    },
-  ];
-  for (const scenario of scenarios) {
-    const systemRoot = await makeFakeWindowsPowerShell(scenario.body);
-    try {
-      const child = await runChild(process.execPath, [
-        '--input-type=module',
-        '-e',
-        `
-          Object.defineProperty(process, 'platform', { value: 'win32' });
-          const {
-            lastProcessStartTokenFailure,
-            readProcessStartToken,
-          } = await import(process.env.RELAY_PLATFORM_URL);
-          let thrown = null;
-          let value = 'not-called';
-          try {
-            value = await readProcessStartToken(process.pid);
-          } catch (error) {
-            thrown = {
-              name: error?.name || null,
-              code: error?.code || null,
-              message: error?.message || String(error),
-            };
-          }
-          const diagnostic = typeof lastProcessStartTokenFailure === 'function'
-            ? lastProcessStartTokenFailure()
-            : null;
-          process.stdout.write(JSON.stringify({
-            thrown,
-            value: value === undefined ? 'undefined' : value,
-            diagnostic,
-            diagnosticFrozen: Boolean(diagnostic && Object.isFrozen(diagnostic)),
-          }));
-        `,
-      ], {
-        env: {
-          RELAY_PLATFORM_URL: pathToFileURL(path.join(
-            ROOT,
-            'src',
-            'engines',
-            'collab',
-            'platform.mjs',
-          )).href,
-          SystemRoot: systemRoot,
-        },
-      });
-      assert.equal(child.code, 0, child.stderr);
-      const result = JSON.parse(child.stdout);
-      assert.equal(result.thrown, null);
-      assert.equal(result.value, 'undefined');
-      assert.equal(result.diagnosticFrozen, true);
-      assert.equal(result.diagnostic.state, scenario.expected.state);
-      assert.equal(result.diagnostic.exitCode, scenario.expected.exitCode);
-      if (scenario.expected.stderr) {
-        assert.equal(result.diagnostic.stderr, scenario.expected.stderr);
-      }
-      if (scenario.expected.stdout) {
-        assert.equal(result.diagnostic.stdout, scenario.expected.stdout);
-      }
-    } finally {
-      await rm(systemRoot, { recursive: true, force: true });
-    }
+        signal: null,
+      }),
+    });
+    assert.equal(valid, 'relay-process-start-v1:win32:133900000000000000');
+
+    const exited = await readWindowsProcessStartToken(4245, {
+      root: systemRoot,
+      runCaptureFn: async () => ({
+        state: 'missing',
+        output: '',
+        stderr: '',
+        timedOut: false,
+        exitCode: 3,
+        signal: null,
+      }),
+    });
+    assert.equal(exited, null);
+  } finally {
+    await rm(systemRoot, { recursive: true, force: true });
   }
 });
 
@@ -1999,69 +1968,26 @@ test('linux_process_start_token_parses_boot_and_start_ticks_from_procfs', async 
   );
 });
 
-test('windows_process_tree_identity_probe_failure_is_unconfirmable', {
-  skip: process.platform === 'win32'
-    ? 'shebang-based fake PowerShell fixture requires a POSIX kernel'
-    : false,
-  timeout: 30_000,
-}, async () => {
-  const systemRoot = await makeFakeWindowsPowerShell(
-    "printf 'tree identity probe unavailable\\n' >&2\nexit 2",
-  );
-  try {
-    const child = await runChild(process.execPath, [
-      '--input-type=module',
-      '-e',
-      `
-        Object.defineProperty(process, 'platform', { value: 'win32' });
-        const { inspectProcessTree } = await import(process.env.RELAY_PLATFORM_URL);
-        let thrown = null;
-        let observed = null;
-        try {
-          observed = await inspectProcessTree({
-            version: 1,
-            protocol: 'relay-process-tree-v1',
-            platform: 'win32',
-            rootIdentity: process.env.RELAY_ROOT_IDENTITY,
-            controllerGeneration: 'fixture-controller',
-            launchGeneration: 'fixture-launch',
-            leaderPid: process.pid,
-            leaderStartToken: 'relay-process-start-v1:win32:133900000000000000',
-            processGroupId: process.pid,
-            transport: 'stdio',
-          });
-        } catch (error) {
-          thrown = {
-            name: error?.name || null,
-            code: error?.code || null,
-            message: error?.message || String(error),
-          };
-        }
-        process.stdout.write(JSON.stringify({ thrown, observed }));
-      `,
-    ], {
-      env: {
-        RELAY_PLATFORM_URL: pathToFileURL(path.join(
-          ROOT,
-          'src',
-          'engines',
-          'collab',
-          'platform.mjs',
-        )).href,
-        RELAY_ROOT_IDENTITY: ROOT,
-        SystemRoot: systemRoot,
-      },
-    });
-    assert.equal(child.code, 0, child.stderr);
-    const result = JSON.parse(child.stdout);
-    assert.equal(result.thrown, null);
-    assert.deepEqual(result.observed, {
-      state: 'unconfirmable',
-      reason: 'identity_probe_unavailable',
-    });
-  } finally {
-    await rm(systemRoot, { recursive: true, force: true });
-  }
+test('windows_process_tree_identity_probe_failure_is_unconfirmable', async () => {
+  const observed = await inspectProcessTree({
+    version: 1,
+    protocol: 'relay-process-tree-v1',
+    platform: 'win32',
+    rootIdentity: ROOT,
+    controllerGeneration: 'fixture-controller',
+    launchGeneration: 'fixture-launch',
+    leaderPid: process.pid,
+    leaderStartToken: 'relay-process-start-v1:win32:133900000000000000',
+    processGroupId: process.pid,
+    transport: 'stdio',
+  }, {
+    platform: 'win32',
+    readWindowsStartToken: async () => undefined,
+  });
+  assert.deepEqual(observed, {
+    state: 'unconfirmable',
+    reason: 'identity_probe_unavailable',
+  });
 });
 
 test('process_tree_ownership_survives_controller_restart', {
@@ -3986,22 +3912,18 @@ test('local_process_start_identity_is_cached_across_locks', async () => {
   }
 });
 
-test('store_process_start_probe_failure_is_collab_store_error', {
-  skip: process.platform === 'win32'
-    ? 'shebang-based fake PowerShell fixture requires a POSIX kernel'
-    : false,
-  timeout: 30_000,
-}, async () => {
+test('store_process_start_probe_failure_is_collab_store_error', async () => {
   const root = await makeRoot();
-  const systemRoot = await makeFakeWindowsPowerShell(
-    "printf 'store identity probe unavailable\\n' >&2\nexit 2",
-  );
+  const systemRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-fake-windows-root-'));
   try {
     const child = await runChild(process.execPath, [
       '--input-type=module',
       '-e',
       `
-        Object.defineProperty(process, 'platform', { value: 'win32' });
+        process.env.SystemRoot = process.env.RELAY_FAKE_SYSTEM_ROOT;
+        if (process.platform !== 'win32') {
+          Object.defineProperty(process, 'platform', { value: 'win32' });
+        }
         const { CollabStore } = await import(process.env.RELAY_STORE_URL);
         const store = new CollabStore({ controlRoot: process.env.RELAY_STORE_ROOT });
         let thrown = null;
@@ -4022,7 +3944,7 @@ test('store_process_start_probe_failure_is_collab_store_error', {
       env: {
         RELAY_STORE_ROOT: root,
         RELAY_STORE_URL: pathToFileURL(STORE_MODULE).href,
-        SystemRoot: systemRoot,
+        RELAY_FAKE_SYSTEM_ROOT: systemRoot,
       },
     });
     assert.equal(child.code, 0, child.stderr);
@@ -12770,16 +12692,13 @@ test('writer_inventory_closes_node_candidate_set_around_inventory_decisions', {
   }
 });
 
-test('writer_inventory_rejects_win32_before_any_posix_ps_fallback', {
-  skip: process.platform === 'win32'
-    ? 'POSIX PATH collision fixture'
-    : false,
-  timeout: 15_000,
-}, async () => {
+test('writer_inventory_rejects_win32_before_any_posix_ps_fallback', async () => {
   const root = await makeRoot('relay writer win32 fallback ');
   const marker = path.join(root, 'ps-was-called');
   const previousPath = process.env.PATH;
   const previousMarker = process.env.RELAY_FAKE_PS_MARKER;
+  const previousOs = process.env.OS;
+  if (process.platform === 'win32') delete process.env.OS;
   try {
     const fakeBin = path.join(root, 'fake-bin');
     await mkdir(fakeBin, { recursive: true });
@@ -12807,6 +12726,7 @@ test('writer_inventory_rejects_win32_before_any_posix_ps_fallback', {
     process.env.PATH = previousPath;
     if (previousMarker === undefined) delete process.env.RELAY_FAKE_PS_MARKER;
     else process.env.RELAY_FAKE_PS_MARKER = previousMarker;
+    if (previousOs !== undefined) process.env.OS = previousOs;
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -16180,12 +16100,16 @@ test('windows_private_directory_acl_recheck_and_non_ascii_worker_paths', {
   const root = await mkdtemp(path.join(os.tmpdir(), 'relay-私有-acl-'));
   const canonicalRoot = await realpath(root);
   t.after(async () => {
-    await rm(canonicalRoot, {
-      recursive: true,
-      force: true,
-      maxRetries: 10,
-      retryDelay: 100,
-    }).catch(() => {});
+    try {
+      await rm(canonicalRoot, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100,
+      });
+    } catch (error) {
+      console.error(`windows ACL fixture cleanup failed: ${error?.message || error}`);
+    }
   });
   const security = await import(pathToFileURL(
     path.join(ROOT, 'src', 'engines', 'collab', 'windows-security.mjs'),
@@ -16235,12 +16159,23 @@ test('windows_private_directory_acl_recheck_and_non_ascii_worker_paths', {
       },
     );
     let stderr = '';
+    let settled = false;
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      callback(value);
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish(reject, new Error('timed out modifying the ACL fixture'));
+    }, 30_000);
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('error', reject);
+    child.on('error', (error) => finish(reject, error));
     child.on('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`cannot modify ACL for test (${code}): ${stderr}`));
+      if (code === 0) finish(resolve);
+      else finish(reject, new Error(`cannot modify ACL for test (${code}): ${stderr}`));
     });
   });
   const rejected = await security.assertWindowsPrivateDirectory(canonicalRoot);
@@ -16271,18 +16206,25 @@ test('windows_private_directory_acl_recheck_and_non_ascii_worker_paths', {
       child.once('error', reject);
     });
     let found = null;
+    let lastSnapshot = null;
     const deadline = Date.now() + 5_000;
     while (Date.now() < deadline && !found) {
-      const snapshot = await inventory.readWindowsInventorySnapshot();
-      assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
-      found = snapshot.records.find((record) => record.pid === child.pid) || null;
+      lastSnapshot = await inventory.readWindowsInventorySnapshot();
+      if (lastSnapshot.ok === true) {
+        found = lastSnapshot.records.find((record) => record.pid === child.pid) || null;
+      }
       if (!found) await new Promise((resolve) => setTimeout(resolve, 100));
     }
+    assert.equal(lastSnapshot?.ok, true, JSON.stringify(lastSnapshot));
     assert.ok(found, 'inventory worker did not return the non-ASCII cwd child');
     assert.equal(typeof found.cwd, 'string');
+    const observedCwd = await realpath(found.cwd).catch(() => found.cwd);
+    const normalizeWindowsPath = (value) => path.resolve(
+      String(value).replace(/^\\\\\?\\/, ''),
+    ).replace(/[\\/]+$/, '').toLowerCase();
     assert.equal(
-      path.resolve(found.cwd).toLowerCase(),
-      canonicalRoot.toLowerCase(),
+      normalizeWindowsPath(observedCwd),
+      normalizeWindowsPath(canonicalRoot),
       JSON.stringify(found),
     );
   } finally {

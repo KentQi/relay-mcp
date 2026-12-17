@@ -1129,6 +1129,65 @@
         "synthetic_adapter_exercises_permission_follow_up_cancel_and_close"
       ]
     },
+    "posix-only-coordinator-fixtures": {
+      "platforms": [
+        "darwin",
+        "linux"
+      ],
+      "strictBlocking": false,
+      "positiveCases": [
+        "atomic_publication_removes_partial_temporary_files_after_enospc",
+        "collab_store_does_not_create_run_lock_directory_during_coordinator_admission",
+        "collab_store_does_not_reclaim_stale_run_lock_during_coordinator_admission",
+        "collab_store_precommit_updater_failure_preserves_run_lock_during_coordinator_admission",
+        "collab_store_transaction_admitted_before_coordinator_fails_at_commit_boundary",
+        "collab_store_write_fails_closed_during_coordinator_admission",
+        "collab_store_write_fails_closed_when_admission_release_is_unsafe",
+        "coordinator_admission_lock_orders_writer_registration_after_previous_closing_snapshot",
+        "coordinator_admission_release_replacement_prevents_start_handle",
+        "coordinator_owned_admission_is_reentrant_for_store_writes",
+        "coordinator_waits_for_a_live_owner_to_publish_the_endpoint",
+        "credential_is_not_published_into_a_replaced_runtime_directory",
+        "darwin_process_identity_excludes_readable_foreign_owner_without_strong_token",
+        "darwin_process_identity_excludes_verified_foreign_eperm_processes",
+        "darwin_process_identity_fails_closed_for_unverified_or_same_user_unavailability",
+        "enospc_during_credential_publication_releases_ownership_for_immediate_retry",
+        "failed_process_tree_registration_is_not_reported_as_exited",
+        "private_endpoint_is_per_user_root_and_generation",
+        "private_endpoint_rejects_a_non_private_runtime_base",
+        "private_endpoint_rejects_a_renamed_runtime_directory_replacement",
+        "process_tree_ownership_survives_controller_restart",
+        "recovery_escalates_to_sigkill_for_a_proven_group_that_ignores_sigterm",
+        "recovery_reclaims_a_proven_group_after_its_leader_exits",
+        "single_writer_per_root_uses_private_socket_and_survives_aliases",
+        "writer_inventory_accepts_the_linux_main_thread_rename_for_node_candidates",
+        "writer_inventory_closes_node_candidate_set_around_inventory_decisions",
+        "writer_inventory_compares_raw_argv_at_the_final_decision",
+        "writer_inventory_excludes_verified_foreign_owner_pid_without_strong_token",
+        "writer_inventory_fails_closed_when_excluded_foreign_owner_uid_changes",
+        "writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_executing_node",
+        "writer_inventory_fails_closed_when_live_node_executable_probe_is_unavailable",
+        "writer_inventory_fails_closed_when_new_node_process_appears_mid_inventory",
+        "writer_inventory_fails_closed_when_node_cwd_observation_is_missing_or_unsupported",
+        "writer_inventory_fails_closed_when_node_start_identity_is_unavailable",
+        "writer_inventory_fails_closed_when_non_node_process_becomes_node",
+        "writer_inventory_ignores_a_viewer_that_only_names_the_relay_entry",
+        "writer_inventory_parses_node_option_prefixes_and_excludes_check_mode",
+        "writer_inventory_post_return_direct_writer_is_caught_before_publication",
+        "writer_inventory_preserves_node_candidate_closure",
+        "writer_inventory_preserves_pid_and_kernel_closure_for_excluded_foreign_pids",
+        "writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision",
+        "writer_inventory_rejects_direct_writer_created_after_previous_closing_pid_kernel_snapshot",
+        "writer_inventory_rejects_weak_darwin_comm_and_accepts_ucomm_for_a_titled_writer",
+        "writer_inventory_retains_command_miss_rows_and_fails_closed",
+        "writer_inventory_tolerates_non_node_processes_without_strong_identity",
+        "writer_inventory_tolerates_unrelated_non_node_process_churn",
+        "writer_inventory_uses_node_executable_and_real_script_paths"
+      ],
+      "negativeCases": [
+        "windows_pipe_peer_proof_rejects_wrong_tokens_and_malformed_proofs"
+      ]
+    },
     "windows-native-private-acl": {
       "platforms": [
         "win32"

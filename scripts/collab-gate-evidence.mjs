@@ -315,6 +315,7 @@ const OFFLINE_ENVIRONMENT_ALLOWLIST = Object.freeze([
   'NO_COLOR',
   'NODE_NO_WARNINGS',
   'PATHEXT',
+  'OS',
   'ComSpec',
   'SystemDrive',
   'SystemRoot',

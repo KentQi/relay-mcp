@@ -30,13 +30,20 @@ const PROCESS_TREE_POLICY_CASE = 'gate_plan_binds_static_case_inventory_and_plat
 const observedRequiredCases = new Set();
 const requiredSuite = String(process.env.RELAY_COLLAB_REQUIRED_SUITE || '')
   .replaceAll('\\', '/');
-const requiredCase = String(process.env.RELAY_COLLAB_REQUIRED_CASE || '');
+const requiredCases = String(process.env.RELAY_COLLAB_REQUIRED_CASE || '')
+  .split(',')
+  .map((item) => item.trim())
+  .filter(Boolean);
 let e2eSelfTestPromise = null;
 
-if (requiredSuite && requiredCase) {
+if (requiredSuite && requiredCases.length > 0) {
   process.on('exit', () => {
-    if (requiredSuite !== GATE_SUITE || observedRequiredCases.has(requiredCase)) return;
-    console.error(`Required collaboration gate case did not execute: ${requiredCase}`);
+    if (requiredSuite !== GATE_SUITE) return;
+    const missing = requiredCases.filter((item) => !observedRequiredCases.has(item));
+    if (missing.length === 0) return;
+    for (const item of missing) {
+      console.error(`Required collaboration gate case did not execute: ${item}`);
+    }
     process.exitCode = 1;
   });
 }
@@ -496,6 +503,42 @@ test('gate_windows_tripwire_requires_registered_case_execution', async () => {
   assert.match(
     `${result.stdout}\n${result.stderr}`,
     /required.*case.*did not execute/i,
+  );
+
+  const partial = run([
+    '--test',
+    `--test-name-pattern=${renamedPattern}`,
+    GATE_SUITE_PATH,
+  ], {
+    RELAY_COLLAB_REQUIRED_SUITE: GATE_SUITE,
+    RELAY_COLLAB_REQUIRED_CASE: `${WINDOWS_PROVIDER_CASE},gate_reserves_cleanup_time_before_starting_another_suite`,
+  });
+  assert.notEqual(
+    partial.status,
+    0,
+    `any missing required case in a list must fail\n${partial.stdout}\n${partial.stderr}`,
+  );
+  assert.match(
+    `${partial.stdout}\n${partial.stderr}`,
+    /Required collaboration gate case did not execute: gate_reserves_cleanup_time_before_starting_another_suite/,
+  );
+
+  const host = run([
+    '--test',
+    '--test-name-pattern=^configured_host_entry_missing_after_rename$',
+    path.join(ROOT, 'scripts', 'smoke-collab-host.mjs'),
+  ], {
+    RELAY_COLLAB_REQUIRED_SUITE: 'scripts/smoke-collab-host.mjs',
+    RELAY_COLLAB_REQUIRED_CASE: 'configured_host_entry_starts_and_restarts_with_private_config_and_key',
+  });
+  assert.notEqual(
+    host.status,
+    0,
+    `zero matching host entry tests must fail\n${host.stdout}\n${host.stderr}`,
+  );
+  assert.match(
+    `${host.stdout}\n${host.stderr}`,
+    /Required collaboration host case did not execute: configured_host_entry_starts_and_restarts_with_private_config_and_key/,
   );
 
   const fence = jobBlock(await readFile(CI_WORKFLOW_PATH, 'utf8'), 'collab-fence');
@@ -1035,6 +1078,7 @@ test('gate_self_test_rejects_missing_or_duplicate_suites_with_fixture_only_child
 });
 
 test('gate_production_runner_negative_evidence_is_mandatory', () => {
+  observedRequiredCases.add('gate_production_runner_negative_evidence_is_mandatory');
   const result = run([GATE, '--self-test']);
   assert.equal(result.status, 0, result.stderr);
   const summary = JSON.parse(result.stdout);
@@ -1142,6 +1186,7 @@ test('gate_rejects_missing_suite_and_duplicate_case', () => {
 });
 
 test('gate_reserves_cleanup_time_before_starting_another_suite', () => {
+  observedRequiredCases.add('gate_reserves_cleanup_time_before_starting_another_suite');
   const result = run([GATE], {
     RELAY_COLLAB_GATE_TIMEOUT_MS: '1',
     RELAY_COLLAB_SUITE_TIMEOUT_MS: '1',
