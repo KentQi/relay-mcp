@@ -3435,8 +3435,8 @@ test('default_command_runner_distinguishes_exit_causes_and_preserves_process_sta
     ...common,
     args: ['-e', [
       "const fs = require('node:fs');",
-      `fs.writeFileSync(${JSON.stringify(readyPath)}, 'ready');`,
       "process.on('SIGTERM', () => process.exit(9));",
+      `fs.writeFileSync(${JSON.stringify(readyPath)}, 'ready');`,
       'setInterval(() => {}, 1000);',
     ].join('\n')],
     signal: controller.signal,
