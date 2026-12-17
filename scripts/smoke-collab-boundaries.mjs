@@ -5156,6 +5156,94 @@ test('_file_artifact_read_without_owner_identity_capability_fails_before_persist
   }
 });
 
+test('_native_linux_proc_fd_artifact_capability_reads_and_verifies_or_fails_closed', async () => {
+  const repo = createRepository();
+  const manager = createCollabWorktreeManager({ controlRoot: repo.root });
+  const runId = 'run-native-proc-fd-artifact';
+  const created = await manager.manager.createWriterWorktree({
+    runId,
+    nodeId: 'node-a',
+    baseSha: repo.baseSha,
+    expectedBranch: 'main',
+    expectedHead: repo.baseSha,
+    writeScope: ['src/a/**'],
+  });
+  assert.equal(created.ok, true, created.message);
+  const bytes = 'native procfd anchored artifact\n';
+  const artifactPath = path.join(created.worktree.path, 'src', 'a', 'artifact.txt');
+  writeFileSync(artifactPath, bytes);
+  const runDir = path.join(repo.root, '.relay', 'collab', runId);
+  const statePath = path.join(runDir, 'artifacts.json');
+  const durableDir = path.join(runDir, 'artifact-bytes');
+  try {
+    const recorded = await manager.manager.recordArtifact({
+      runId,
+      nodeId: 'node-a',
+      turnId: 'turn-native-proc-fd',
+      ref: { kind: 'file', path: 'src/a/artifact.txt' },
+      expectedSha256: sha256(bytes),
+    });
+    if (process.platform !== 'linux') {
+      assert.equal(recorded.ok, false);
+      assert.equal(recorded.status, 'capability_unavailable');
+      assert.equal(recorded.code, 'artifact_read_capability_unavailable');
+      assert.equal(recorded.details?.capability, 'linux_proc_fd_dirfd_open');
+      assert.equal(recorded.details?.platform, process.platform);
+      assert.equal(recorded.details?.reason, 'linux_proc_fd_dirfd_open_required');
+      assert.equal(existsSync(statePath), false);
+      assert.equal(existsSync(durableDir), false);
+      return;
+    }
+    assert.equal(recorded.ok, true, recorded.message);
+    assert.equal(recorded.artifact.sha256, sha256(bytes));
+    assert.ok(recorded.artifact.durableBytes?.path);
+    const durablePath = path.join(
+      repo.root,
+      ...recorded.artifact.durableBytes.path.split('/'),
+    );
+    assert.equal(readFileSync(durablePath, 'utf8'), bytes);
+    const verified = await manager.manager.verifyArtifact({
+      runId,
+      artifactId: recorded.artifact.artifactId,
+    });
+    assert.equal(verified.ok, true, verified.message);
+    assert.equal(verified.actual, sha256(bytes));
+
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    delete state.artifacts[0].durableBytes;
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+    const verifiedMetadataOnly = await manager.manager.verifyArtifact({
+      runId,
+      artifactId: recorded.artifact.artifactId,
+    });
+    assert.equal(verifiedMetadataOnly.ok, true, verifiedMetadataOnly.message);
+    assert.equal(verifiedMetadataOnly.actual, sha256(bytes));
+
+    const outside = mkdtempSync(path.join(tmpdir(), 'relay-native-proc-fd-outside-'));
+    try {
+      const outsideBytes = 'outside native procfd secret\n';
+      writeFileSync(path.join(outside, 'secret.txt'), outsideBytes);
+      rmSync(artifactPath);
+      symlinkSync(path.join(outside, 'secret.txt'), artifactPath);
+      const escaped = await manager.manager.recordArtifact({
+        runId,
+        nodeId: 'node-a',
+        turnId: 'turn-native-proc-fd-escape',
+        ref: { kind: 'file', path: 'src/a/artifact.txt' },
+      });
+      assert.equal(escaped.ok, false);
+      assert.equal(escaped.code, 'symlink_escape', JSON.stringify(escaped));
+      const after = JSON.parse(readFileSync(statePath, 'utf8'));
+      assert.equal(after.artifacts.length, 1);
+      assert.equal(after.artifacts[0].sha256, sha256(bytes));
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
 test('_artifact_runtime_state_rejects_parent_symlink', async () => {
   const repo = createRepository();
   const manager = createCollabWorktreeManager({ controlRoot: repo.root });

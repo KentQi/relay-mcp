@@ -8,11 +8,16 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   COLLAB_GATE_SUITES,
+  EMPTY_SOURCE_STATUS_DIGEST,
+  SOURCE_BINDING_CONTRACT,
   capabilityStatusesForPlatform,
   createOfflineExecutionEnvironment,
   createNodeTestEvidenceAccumulator,
   createSourceBinding,
   evaluateSuiteRun,
+  inspectGitSourceBinding,
+  isCleanSourceBinding,
+  isValidSourceBinding,
   loadCaseInventory,
   mergeObservedCaseInventory,
 } from './collab-gate-evidence.mjs';
@@ -667,12 +672,28 @@ test('gate_source_binding_records_head_tree_and_tracked_cleanliness', () => {
     head: 'a'.repeat(40),
     tree: 'b'.repeat(40),
     trackedStatus: '',
+    workspaceStatus: '',
   });
   const dirty = createSourceBinding({
     root: fixtureRoot,
     head: 'a'.repeat(40),
     tree: 'b'.repeat(40),
     trackedStatus: ' M scripts/smoke-collab.mjs\0',
+    workspaceStatus: ' M scripts/smoke-collab.mjs\0',
+  });
+  const untracked = createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+    workspaceStatus: '?? scripts/extra.mjs\0',
+  });
+  const ignored = createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+    workspaceStatus: '!! node_modules/\0',
   });
 
   assert.deepEqual(
@@ -681,15 +702,33 @@ test('gate_source_binding_records_head_tree_and_tracked_cleanliness', () => {
       head: clean.head,
       tree: clean.tree,
       trackedClean: clean.trackedClean,
+      workspaceClean: clean.workspaceClean,
     },
     {
-      contract: 'relay-collab-source-binding-v1',
+      contract: SOURCE_BINDING_CONTRACT,
       head: 'a'.repeat(40),
       tree: 'b'.repeat(40),
       trackedClean: true,
+      workspaceClean: true,
     },
   );
+  assert.equal(SOURCE_BINDING_CONTRACT, 'relay-collab-source-binding-v2');
   assert.equal(dirty.trackedClean, false);
+  assert.equal(dirty.workspaceClean, false);
+  assert.equal(untracked.trackedClean, true);
+  assert.equal(untracked.workspaceClean, false);
+  assert.equal(ignored.trackedClean, true);
+  assert.equal(ignored.workspaceClean, false);
+  assert.equal(isValidSourceBinding(clean), true);
+  assert.equal(isCleanSourceBinding(clean), true);
+  assert.equal(isValidSourceBinding(untracked), true);
+  assert.equal(isCleanSourceBinding(untracked), false);
+  assert.equal(isCleanSourceBinding(ignored), false);
+  assert.equal(clean.trackedStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
+  assert.equal(clean.workspaceStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
+  assert.equal(untracked.trackedStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
+  assert.notEqual(untracked.workspaceStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
+  assert.notEqual(ignored.workspaceStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
   assert.match(clean.trackedStatusDigest, /^[a-f0-9]{64}$/);
   assert.match(dirty.trackedStatusDigest, /^[a-f0-9]{64}$/);
   assert.notEqual(clean.trackedStatusDigest, dirty.trackedStatusDigest);
@@ -699,6 +738,7 @@ test('gate_source_binding_records_head_tree_and_tracked_cleanliness', () => {
     head: 'a'.repeat(64),
     tree: 'b'.repeat(64),
     trackedStatus: '',
+    workspaceStatus: '',
   }));
   for (const partialIdLength of [41, 63]) {
     assert.throws(() => createSourceBinding({
@@ -706,12 +746,14 @@ test('gate_source_binding_records_head_tree_and_tracked_cleanliness', () => {
       head: 'a'.repeat(partialIdLength),
       tree: 'b'.repeat(40),
       trackedStatus: '',
+      workspaceStatus: '',
     }), /full Git object ID/);
     assert.throws(() => createSourceBinding({
       root: fixtureRoot,
       head: 'a'.repeat(40),
       tree: 'b'.repeat(partialIdLength),
       trackedStatus: '',
+      workspaceStatus: '',
     }), /full Git object ID/);
   }
   assert.throws(() => createSourceBinding({
@@ -719,12 +761,77 @@ test('gate_source_binding_records_head_tree_and_tracked_cleanliness', () => {
     head: 'a'.repeat(40),
     tree: 'b'.repeat(40),
     trackedStatus: '',
+    workspaceStatus: '',
   }), /absolute root/);
   assert.throws(() => createSourceBinding({
     root: fixtureRoot,
     head: 'a'.repeat(40),
     tree: 'b'.repeat(40),
+    workspaceStatus: '',
   }), /tracked status must be a string/);
+  assert.throws(() => createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+  }), /workspace status must be a string/);
+});
+
+test('gate_source_binding_producer_classifies_real_git_tracked_untracked_and_ignored_state', async () => {
+  const repo = await mkdtemp(path.join(os.tmpdir(), 'relay-source-binding-'));
+  try {
+    const git = (...args) => {
+      const result = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      return result.stdout;
+    };
+    git('init', '-q');
+    git('config', 'user.name', 'Relay Source Binding Fixture');
+    git('config', 'user.email', 'source-binding@example.invalid');
+    await writeFile(path.join(repo, '.gitignore'), 'ignored.txt\n');
+    await writeFile(path.join(repo, 'tracked.txt'), 'clean\n');
+    git('add', '.');
+    git('commit', '-qm', 'initial');
+
+    const clean = inspectGitSourceBinding(repo);
+    assert.equal(clean.contract, SOURCE_BINDING_CONTRACT);
+    assert.equal(clean.trackedClean, true);
+    assert.equal(clean.workspaceClean, true);
+    assert.equal(clean.trackedStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
+    assert.equal(clean.workspaceStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
+    assert.equal(isCleanSourceBinding(clean), true);
+
+    await writeFile(path.join(repo, 'untracked.txt'), 'extra\n');
+    const untracked = inspectGitSourceBinding(repo);
+    assert.equal(untracked.trackedClean, true);
+    assert.equal(untracked.workspaceClean, false);
+    assert.equal(untracked.trackedStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
+    assert.notEqual(untracked.workspaceStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
+    assert.equal(isValidSourceBinding(untracked), true);
+    assert.equal(isCleanSourceBinding(untracked), false);
+    assert.equal(untracked.head, clean.head);
+    assert.equal(untracked.tree, clean.tree);
+
+    await rm(path.join(repo, 'untracked.txt'));
+    await writeFile(path.join(repo, 'ignored.txt'), 'ignored\n');
+    const ignored = inspectGitSourceBinding(repo);
+    assert.equal(ignored.trackedClean, true);
+    assert.equal(ignored.workspaceClean, false);
+    assert.equal(ignored.trackedStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
+    assert.notEqual(ignored.workspaceStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
+    assert.equal(isCleanSourceBinding(ignored), false);
+
+    await rm(path.join(repo, 'ignored.txt'));
+    await writeFile(path.join(repo, 'tracked.txt'), 'modified\n');
+    const modified = inspectGitSourceBinding(repo);
+    assert.equal(modified.trackedClean, false);
+    assert.equal(modified.workspaceClean, false);
+    assert.notEqual(modified.trackedStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
+    assert.notEqual(modified.workspaceStatusDigest, EMPTY_SOURCE_STATUS_DIGEST);
+    assert.equal(isCleanSourceBinding(modified), false);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
 });
 
 test('gate_normalizes_node22_runner_diagnostics_and_string_skips', () => {
@@ -1026,6 +1133,13 @@ test('gate_self_test_rejects_missing_or_duplicate_suites_with_fixture_only_child
     providerRunsStarted: false,
     nonceMismatch: 'offline_gate_binding_invalid',
   });
+  assert.deepEqual(summary.gateEvidenceBinding, {
+    verified: 'verified',
+    nonceMismatch: 'offline_gate_binding_invalid',
+    preflightNonceMismatch: 'offline_gate_binding_invalid',
+    acceptedCode: 'offline_gate_head_invalid',
+    rejectedCode: 'offline_gate_binding_invalid',
+  });
   assert.equal(summary.sourceBindingControls.clean.status, 'allowed');
   assert.equal(summary.processCleanup.capability.name, 'posix-process-tree');
   assert.equal(
@@ -1065,6 +1179,14 @@ test('gate_self_test_rejects_missing_or_duplicate_suites_with_fixture_only_child
   });
   assert.equal(
     summary.sourceBindingControls.dirty.code,
+    'offline_gate_source_dirty',
+  );
+  assert.equal(
+    summary.sourceBindingControls.untracked.code,
+    'offline_gate_source_dirty',
+  );
+  assert.equal(
+    summary.sourceBindingControls.ignored.code,
     'offline_gate_source_dirty',
   );
   assert.equal(

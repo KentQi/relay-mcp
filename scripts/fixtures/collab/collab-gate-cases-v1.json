@@ -208,6 +208,7 @@
         "unknown_legacy_writer_coverage_pauses_collaboration_start",
         "unverifiable_legacy_lock_is_preserved_after_aging",
         "unverifiable_reclaimer_identity_is_preserved_and_fails_closed",
+        "windows_named_pipe_peer_proof_rejects_malicious_server_before_credentials",
         "windows_pipe_peer_proof_rejects_wrong_tokens_and_malformed_proofs",
         "windows_private_directory_acl_recheck_and_non_ascii_worker_paths",
         "windows_process_start_probe_unavailability_preserves_tristate_and_diagnostic",
@@ -431,6 +432,7 @@
         "default_cli_launcher_rejects_untrusted_probe_and_live_fences",
         "default_codex_rejects_unmeasured_models_before_opening_or_running",
         "default_command_runner_distinguishes_exit_causes_and_preserves_process_status",
+        "default_command_runner_preserves_multibyte_utf8_across_chunks",
         "default_command_runner_reports_stdout_lines_before_process_completion",
         "denied_permission_is_only_denied_after_a_same_turn_terminal_event",
         "disabled_native_resume_without_official_ref_still_invalidates_the_claude_seed",
@@ -489,6 +491,7 @@
         "_legacy_file_verification_cannot_accept_a_substituted_external_object",
         "_legacy_provider_network_or_state_root_record_fails_closed",
         "_metadata_only_file_artifact_verification_requires_anchored_capability",
+        "_native_linux_proc_fd_artifact_capability_reads_and_verifies_or_fails_closed",
         "_node_output_git_artifact_requires_base_descended_current_head_and_survives_release",
         "_official_provider_network_requires_a_real_sandbox_external_destination_broker",
         "_preflight_mutations_happen_before_any_write_and_post_create_failure_rolls_back",
@@ -560,6 +563,8 @@
         "candidate_acceptance_rejects_credential_shaped_snapshot_before_launch",
         "candidate_acceptance_uses_private_fenced_copy_and_scrubbed_environment",
         "candidate_exact_whitelisted_npm_test_uses_staged_runtime",
+        "candidate_git_hooks_cleanup_failure_is_bounded_and_reported",
+        "candidate_git_hooks_cleanup_retries_transient_failures",
         "candidate_git_uses_fresh_empty_hooks_and_preserves_legacy",
         "candidate_leaf_sentinel_is_rejected_before_mutation",
         "candidate_output_cannot_override_acceptance_failure_code",
@@ -652,6 +657,7 @@
         "result_workspace_release_rejects_same_size_artifact_tampering_before_release",
         "result_workspace_release_rejects_same_size_durable_tamper",
         "result_workspace_release_uses_directory_cleanup",
+        "same_tree_branch_head_drift_is_rejected_before_marker_commit",
         "session_end_admission_blocks_competing_writer_between_acceptance_and_publish_evidence",
         "session_end_admission_fails_closed_when_lock_is_lost_mid_callback",
         "session_end_admission_makes_exact_store_writes_reentrant",
@@ -712,6 +718,7 @@
         "gate_reserves_cleanup_time_before_starting_another_suite",
         "gate_runner_negative_evidence_rejects_nonterminal_case_status",
         "gate_self_test_rejects_missing_or_duplicate_suites_with_fixture_only_children",
+        "gate_source_binding_producer_classifies_real_git_tracked_untracked_and_ignored_state",
         "gate_source_binding_records_head_tree_and_tracked_cleanliness",
         "gate_strict_plan_is_inert_and_declares_release_policy",
         "gate_strict_policy_consumes_strict_blocking_capabilities",
@@ -1005,7 +1012,10 @@
         "kimi_initialize_success_does_not_hide_session_new_provider_failure",
         "official_kimi_probe_open_and_resume_reject_untrusted_boundary_without_spawn",
         "official_kimi_transports_reject_untrusted_execution_boundary_before_spawn",
+        "open_session_closes_provider_session_when_model_selection_fails",
         "ordered_notifications_are_opt_in_and_bounded",
+        "probe_cleanup_failure_does_not_revoke_verified_capability",
+        "probe_failure_preserves_running_session_and_capability",
         "prompt_deadline_is_independent_from_the_shorter_control_deadline",
         "prompt_timeout_is_bounded_and_reports_an_unknown_side_effect",
         "request_timeout_races_a_blocked_stdin_write"
@@ -1076,7 +1086,8 @@
       "positiveCases": [
         "live_owner_keeps_lock_across_competing_process_timezone_and_locale",
         "two_processes_cannot_both_acquire_stale_lock",
-        "result_workspace_release_default_linux_capability_preserves_without_identity_unlink"
+        "result_workspace_release_default_linux_capability_preserves_without_identity_unlink",
+        "_native_linux_proc_fd_artifact_capability_reads_and_verifies_or_fails_closed"
       ],
       "negativeCases": [
         "writer_inventory_fails_closed_when_new_node_process_appears_mid_inventory",
@@ -1198,6 +1209,18 @@
       ],
       "negativeCases": [
         "private_endpoint_is_per_user_root_and_generation"
+      ]
+    },
+    "windows-native-pipe-peer-proof": {
+      "platforms": [
+        "win32"
+      ],
+      "strictBlocking": false,
+      "positiveCases": [
+        "windows_named_pipe_peer_proof_rejects_malicious_server_before_credentials"
+      ],
+      "negativeCases": [
+        "windows_pipe_peer_proof_rejects_wrong_tokens_and_malformed_proofs"
       ]
     }
   }

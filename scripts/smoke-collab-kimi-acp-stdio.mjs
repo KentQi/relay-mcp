@@ -91,7 +91,7 @@ const writeKimiFixture = async (
   directory,
   logPath,
   sessionNewResponse,
-  { promptDelayMs = 0 } = {},
+  { promptDelayMs = 0, failSessionNewWhen = null } = {},
 ) => {
   const binary = path.join(directory, 'kimi-fixture.mjs');
   await writeFile(binary, `#!/usr/bin/env node
@@ -134,6 +134,11 @@ rl.on('line', (line) => {
     return;
   }
   if (message.method === 'session/new') {
+    const failWhen = ${JSON.stringify(failSessionNewWhen)};
+    if (failWhen && String(message.params?.cwd || '').startsWith(failWhen)) {
+      send({ id: message.id, error: { code: -32000, message: 'No provider configured' } });
+      return;
+    }
     send({ id: message.id, ...${JSON.stringify(sessionNewResponse)} });
     return;
   }
@@ -425,6 +430,143 @@ test('default_kimi_transport_spawns_acp_and_verifies_provider_session_capability
   assert.equal(created.params.cwd, launch.cwd);
   assert.deepEqual(created.params.mcpServers, []);
   await assert.rejects(access(launch.cwd), (error) => error?.code === 'ENOENT');
+});
+
+test('open_session_closes_provider_session_when_model_selection_fails', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-open-cleanup-'));
+  const workspace = await realpath(directory);
+  const probeScratchRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-open-cleanup-probe-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => rm(probeScratchRoot, { recursive: true, force: true }));
+  const logPath = path.join(directory, 'fixture.jsonl');
+  const binary = await writeKimiFixture(directory, logPath, {
+    result: sessionConfig(),
+  });
+  const { createKimiAcpAdapter } = await import(
+    '../src/engines/collab/adapters/kimi-acp.mjs'
+  );
+  let providerTransport = null;
+  const fixtureFactory = createKimiFixtureTransportFactory(binary);
+  const adapter = createKimiAcpAdapter({
+    binary,
+    profile: measuredProfile(),
+    workspaceRoot: workspace,
+    probeScratchRoot,
+    transportFactory: (...args) => {
+      providerTransport = fixtureFactory(...args);
+      return providerTransport;
+    },
+    toolIsolation: fixtureToolIsolation,
+  });
+  const opened = await adapter.openSession({
+    participantId: 'participant-1',
+    role: 'worker',
+    cwd: workspace,
+    model: 'kimi-k3',
+    writeScope: [],
+    executionFence: fixtureExecutionFence(workspace),
+  });
+  assert.equal(opened.ok, false);
+  assert.equal(opened.code, 'capability_unsupported');
+  assert.equal(adapter.getCapability().verified, true);
+  const log = await readLog(logPath);
+  const closed = log.find((entry) => entry.kind === 'request' && entry.method === 'session/close');
+  assert.ok(closed, 'failed openSession must close the provider session it created');
+  assert.equal(closed.params.sessionId, 'kimi-provider-session');
+  await providerTransport?.close();
+});
+
+test('probe_failure_preserves_running_session_and_capability', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-probe-preserve-'));
+  const workspace = await realpath(directory);
+  const probeScratchRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-probe-preserve-root-'));
+  const probeRoot = await realpath(probeScratchRoot);
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => rm(probeScratchRoot, { recursive: true, force: true }));
+  const logPath = path.join(directory, 'fixture.jsonl');
+  const binary = await writeKimiFixture(directory, logPath, {
+    result: sessionConfig(),
+  }, {
+    failSessionNewWhen: path.join(probeRoot, path.sep),
+  });
+  const { createKimiAcpAdapter } = await import(
+    '../src/engines/collab/adapters/kimi-acp.mjs'
+  );
+  const adapter = createKimiAcpAdapter({
+    binary,
+    profile: measuredProfile(),
+    workspaceRoot: workspace,
+    probeScratchRoot,
+    transportFactory: createKimiFixtureTransportFactory(binary),
+    toolIsolation: fixtureToolIsolation,
+  });
+  const opened = await adapter.openSession({
+    participantId: 'participant-1',
+    role: 'worker',
+    cwd: workspace,
+    model: 'kimi-k2.5',
+    writeScope: [],
+    executionFence: fixtureExecutionFence(workspace),
+  });
+  assert.equal(opened.ok, true, opened.message);
+
+  const probed = await adapter.probe({
+    runVerification: true,
+    workspaceRoot: workspace,
+  });
+  assert.equal(probed.ok, false);
+  assert.equal(probed.code, 'provider_unavailable');
+  assert.equal(adapter.getCapability().verified, true);
+  assert.equal(adapter.getCapabilityError(), null);
+
+  const turn = await adapter.startTurn(opened.session, {
+    turnId: 'turn-survives-probe',
+    messages: [{ messageId: 'message-1', body: 'keep the production session usable' }],
+    inputRefs: [],
+  });
+  assert.equal(turn.ok, true, turn.message);
+  assert.equal(turn.status, 'completed');
+  const closed = await adapter.closeSession(opened.session);
+  assert.equal(closed.ok, true, closed.message);
+  assert.equal(closed.result.transportClosed, true);
+});
+
+test('probe_cleanup_failure_does_not_revoke_verified_capability', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-probe-cleanup-'));
+  const workspace = await realpath(directory);
+  const probeScratchRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-probe-cleanup-root-'));
+  const probeRoot = await realpath(probeScratchRoot);
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => rm(probeScratchRoot, { recursive: true, force: true }));
+  const logPath = path.join(directory, 'fixture.jsonl');
+  const binary = await writeKimiFixture(directory, logPath, {
+    result: sessionConfig(),
+  });
+  const { createKimiAcpAdapter } = await import(
+    '../src/engines/collab/adapters/kimi-acp.mjs'
+  );
+  const adapter = createKimiAcpAdapter({
+    binary,
+    profile: measuredProfile(),
+    workspaceRoot: workspace,
+    probeScratchRoot,
+    transportFactory: createKimiFixtureTransportFactory(binary),
+    toolIsolation: fixtureToolIsolation,
+    removeProbeWorkspace: async (target) => {
+      await rm(target, { recursive: true, force: true });
+      throw new Error('simulated probe cleanup failure');
+    },
+  });
+  const probed = await adapter.probe({
+    runVerification: true,
+    workspaceRoot: workspace,
+  });
+  assert.equal(probed.ok, false);
+  assert.equal(probed.code, 'probe_cleanup_failed');
+  assert.equal(adapter.getCapability().verified, true);
+  assert.equal(adapter.getCapabilityError(), null);
+  const launch = (await readLog(logPath)).find((entry) => entry.kind === 'launch');
+  assert.equal(path.dirname(launch.cwd), probeRoot);
 });
 
 test('concurrent_probe_does_not_close_a_running_kimi_provider_session', async (t) => {

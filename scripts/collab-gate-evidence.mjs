@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
   readFileSync,
+  realpathSync,
   statSync,
 } from 'node:fs';
 import {
@@ -42,7 +43,11 @@ const sha256Value = (value) => createHash('sha256')
   .update(String(value))
   .digest('hex');
 
-export const SOURCE_BINDING_CONTRACT = 'relay-collab-source-binding-v1';
+export const SOURCE_BINDING_CONTRACT = 'relay-collab-source-binding-v2';
+export const OFFLINE_GATE_SCHEMA_VERSION = 2;
+export const OFFLINE_GATE_CONTRACT = 'relay-collab-offline-gate-v2';
+export const OFFLINE_GATE_MAX_AGE_MS = 10 * 60_000;
+export const OFFLINE_GATE_MAX_CLOCK_SKEW_MS = 60_000;
 export const NODE_TEST_RUNNER_CONTRACT = 'relay-collab-node-test-runner-v1';
 export const NODE_TEST_RUNNER_RELATIVE_PATH = 'scripts/collab-gate-node-test-runner.mjs';
 export const ACCEPTED_PROCESS_CLEANUP_STATUSES = Object.freeze([
@@ -94,11 +99,49 @@ export const evaluateProcessCleanup = ({
   };
 };
 
+export const EMPTY_SOURCE_STATUS_DIGEST = sha256Value('');
+export const GIT_SOURCE_STATUS_ARGS = Object.freeze({
+  tracked: Object.freeze([
+    'status',
+    '--porcelain=v1',
+    '-z',
+    '--untracked-files=no',
+    '--ignore-submodules=none',
+  ]),
+  workspace: Object.freeze([
+    'status',
+    '--porcelain=v1',
+    '-z',
+    '--untracked-files=all',
+    '--ignored=matching',
+    '--ignore-submodules=none',
+  ]),
+});
+
+export const createOfflineEvidenceHeader = ({
+  gateNonce,
+  gateRunId = randomUUID(),
+} = {}) => {
+  if (typeof gateNonce !== 'string' || !/^[a-f0-9]{32,128}$/i.test(gateNonce)) {
+    throw new Error('offline gate nonce must be 32-128 hexadecimal characters');
+  }
+  if (typeof gateRunId !== 'string' || !/^[0-9a-f-]{36}$/i.test(gateRunId)) {
+    throw new Error('offline gate run id must be a UUID');
+  }
+  return {
+    schemaVersion: OFFLINE_GATE_SCHEMA_VERSION,
+    contract: OFFLINE_GATE_CONTRACT,
+    gateRunId,
+    gateNonce,
+  };
+};
+
 export const createSourceBinding = ({
   root,
   head,
   tree,
   trackedStatus,
+  workspaceStatus,
 }) => {
   if (typeof root !== 'string' || root.trim() === '') {
     throw new Error('source binding root must be non-empty');
@@ -115,6 +158,9 @@ export const createSourceBinding = ({
   if (typeof trackedStatus !== 'string') {
     throw new Error('source binding tracked status must be a string');
   }
+  if (typeof workspaceStatus !== 'string') {
+    throw new Error('source binding workspace status must be a string');
+  }
   return {
     contract: SOURCE_BINDING_CONTRACT,
     root,
@@ -122,7 +168,76 @@ export const createSourceBinding = ({
     tree,
     trackedClean: trackedStatus.length === 0,
     trackedStatusDigest: sha256Value(trackedStatus),
+    workspaceClean: workspaceStatus.length === 0,
+    workspaceStatusDigest: sha256Value(workspaceStatus),
   };
+};
+
+export const isValidSourceBinding = (binding) => (
+  binding !== null
+  && typeof binding === 'object'
+  && !Array.isArray(binding)
+  && binding.contract === SOURCE_BINDING_CONTRACT
+  && typeof binding.root === 'string'
+  && binding.root.trim() !== ''
+  && isFullGitObjectId(binding.head)
+  && isFullGitObjectId(binding.tree)
+  && typeof binding.trackedClean === 'boolean'
+  && typeof binding.workspaceClean === 'boolean'
+  && typeof binding.trackedStatusDigest === 'string'
+  && /^[a-f0-9]{64}$/i.test(binding.trackedStatusDigest)
+  && typeof binding.workspaceStatusDigest === 'string'
+  && /^[a-f0-9]{64}$/i.test(binding.workspaceStatusDigest)
+);
+
+export const isCleanSourceBinding = (binding) => (
+  isValidSourceBinding(binding)
+  && binding.trackedClean === true
+  && binding.workspaceClean === true
+  && binding.trackedStatusDigest === EMPTY_SOURCE_STATUS_DIGEST
+  && binding.workspaceStatusDigest === EMPTY_SOURCE_STATUS_DIGEST
+);
+
+const truncateGitOutput = (value) => String(value || '').trim().slice(0, 500);
+
+export const inspectGitSourceBinding = (repoRoot, { timeoutMs = 60_000 } = {}) => {
+  const sourceRoot = realpathSync(path.resolve(repoRoot));
+  const runGit = (args) => spawnSync('git', ['-C', sourceRoot, ...args], {
+    cwd: sourceRoot,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const revision = runGit(['rev-parse', 'HEAD', 'HEAD^{tree}']);
+  if (revision.status !== 0 || revision.error) {
+    throw new Error(
+      `cannot resolve current source identity: ${truncateGitOutput(revision.stderr || revision.stdout || revision.error?.message)}`,
+    );
+  }
+  const [head, tree, ...extraRevisions] = String(revision.stdout || '')
+    .trim()
+    .split(/\r?\n/);
+  if (!head || !tree || extraRevisions.length > 0) {
+    throw new Error('git rev-parse HEAD and tree returned a damaged value');
+  }
+  const inspectStatus = (args, label) => {
+    const result = runGit(args);
+    if (result.status !== 0 || result.error) {
+      throw new Error(
+        `cannot inspect ${label} source status: ${truncateGitOutput(result.stderr || result.stdout || result.error?.message)}`,
+      );
+    }
+    return String(result.stdout || '');
+  };
+  const trackedStatus = inspectStatus(GIT_SOURCE_STATUS_ARGS.tracked, 'tracked');
+  const workspaceStatus = inspectStatus(GIT_SOURCE_STATUS_ARGS.workspace, 'workspace');
+  return createSourceBinding({
+    root: sourceRoot,
+    head,
+    tree,
+    trackedStatus,
+    workspaceStatus,
+  });
 };
 
 const canonicalManifest = (manifest) => ({

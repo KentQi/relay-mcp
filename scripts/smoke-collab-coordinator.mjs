@@ -4167,23 +4167,26 @@ test('release_failure_preserves_committed_result_and_owner_record', async () => 
   const root = await makeRoot();
   try {
     const { CollabStore } = await load(STORE_MODULE);
-    let fault = null;
+    const runId = 'run-release-failure';
+    let injectReleaseFailure = false;
     const store = new CollabStore({
       controlRoot: root,
       faults: {
-        nextFault: () => {
-          const current = fault;
-          fault = null;
-          return current;
+        beforeOwnedPathRemoval: async ({ label }) => {
+          if (injectReleaseFailure && label === `run lock for ${runId}`) {
+            injectReleaseFailure = false;
+            const error = new Error('simulated run lock release failure');
+            error.code = 'SIMULATED_RELEASE_FAILURE';
+            throw error;
+          }
         },
       },
     });
-    const runId = 'run-release-failure';
     await store.initializeRun(runId, {
       run: { runId, controlRoot: await realpath(root), planRevision: 0 },
       value: 0,
     });
-    fault = 'beforeLockRelease';
+    injectReleaseFailure = true;
 
     const updated = await store.transact(runId, {}, (state) => {
       state.value = 1;
@@ -4199,6 +4202,12 @@ test('release_failure_preserves_committed_result_and_owner_record', async () => 
     const owner = JSON.parse(await readFile(lockPath, 'utf8'));
     assert.equal(owner.runId, runId);
     assert.equal(owner.pid, process.pid);
+    const diagnostic = JSON.parse(await readFile(
+      path.join(root, '.relay', 'collab', '.diagnostics', `${runId}.json`),
+      'utf8',
+    ));
+    assert.equal(diagnostic.code, 'run_lock_release_failed');
+    assert.equal(diagnostic.causeCode, 'SIMULATED_RELEASE_FAILURE');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -6638,6 +6647,21 @@ test('failed_worktree_start_without_binding_does_not_lock_legacy_writers_across_
       operation: 'claim',
     });
     assert.equal(guard.allowed, true, JSON.stringify(guard));
+    const sameTaskClaim = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T942',
+      operation: 'claim',
+    });
+    assert.equal(sameTaskClaim.allowed, false, JSON.stringify(sameTaskClaim));
+    assert.equal(sameTaskClaim.code, 'binding_store_missing_durable_run');
+    assert.equal(sameTaskClaim.runId, 'run-worktree-crash-before-binding');
+    const sameTaskEnd = await checkLegacyWriter({
+      controlRoot: root,
+      task: 'T942',
+      operation: 'session_end',
+    });
+    assert.equal(sameTaskEnd.allowed, false, JSON.stringify(sameTaskEnd));
+    assert.equal(sameTaskEnd.code, 'binding_store_missing_durable_run');
     const claimed = await relayClaim({
       root,
       task: 'T941',
@@ -13250,7 +13274,9 @@ test('legacy_guard_replay_cost_is_bounded', async (t) => {
     const original = await readFile(file, 'utf8');
     await writeFile(file, original.replace('completed', 'corrupted'));
     await utimes(file, before.atime, before.mtime);
-    assert.equal((await guard()).code, 'durable_run_authority_ambiguous');
+    const corruptedReplay = await guard();
+    assert.equal(corruptedReplay.code, 'durable_run_authority_ambiguous');
+    assert.equal(corruptedReplay.causeCode, 'committed_history_corrupt');
     await writeRun(0, 'worktree');
     assert.equal((await guard()).code, 'binding_store_missing_durable_run');
   } finally {
@@ -13312,6 +13338,7 @@ test('legacy_guard_reuses_boundary_commits_without_replaying_ledger_bytes', asyn
     const truncated = await guard();
     assert.equal(truncated.allowed, false, JSON.stringify(truncated));
     assert.equal(truncated.code, 'durable_run_authority_ambiguous');
+    assert.equal(truncated.causeCode, 'committed_history_corrupt');
 
     await writeFile(ledgerPath, originalLedger, { mode: 0o600 });
     assert.equal((await guard()).allowed, true);
@@ -13339,6 +13366,7 @@ test('legacy_guard_reuses_boundary_commits_without_replaying_ledger_bytes', asyn
     const corrupted = await guard();
     assert.equal(corrupted.allowed, false, JSON.stringify(corrupted));
     assert.equal(corrupted.code, 'durable_run_authority_ambiguous');
+    assert.equal(corrupted.causeCode, 'committed_history_corrupt');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -16275,4 +16303,182 @@ test('windows_pipe_peer_proof_rejects_wrong_tokens_and_malformed_proofs', async 
   assert.equal(verifyWindowsPipeServerProof(token, nonce, ''), false);
   assert.equal(verifyWindowsPipeServerProof('', nonce, proof), false);
   assert.equal(verifyWindowsPipeServerProof(token, 'short', proof), false);
+});
+
+test('windows_named_pipe_peer_proof_rejects_malicious_server_before_credentials', {
+  skip: process.platform !== 'win32',
+  timeout: 120_000,
+}, async (t) => {
+  const {
+    preparePrivateEndpoint,
+  } = await load(path.join(ROOT, 'src', 'engines', 'collab', 'platform.mjs'));
+  const {
+    createWindowsNamedPipeServer,
+  } = await load(path.join(ROOT, 'src', 'engines', 'collab', 'windows-pipe-proxy.mjs'));
+  const {
+    windowsPipeServerProof,
+  } = await load(path.join(ROOT, 'src', 'engines', 'collab', 'windows-pipe-auth.mjs'));
+  const { callCoordinator } = await load(COORDINATOR_MODULE);
+  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-win-pipe-peer-'));
+  const canonicalRoot = await realpath(root);
+  const runtimeBase = path.join(canonicalRoot, 'runtime');
+  const protocol = 'relay-collab-coordinator';
+  const version = 1;
+  const generation = '11111111-1111-4111-8111-111111111111';
+  const token = 'c'.repeat(64);
+  const ownerStartToken = 'test-windows-pipe-peer-proof-owner';
+  const expiresAt = new Date(Date.now() + 60 * 60_000).toISOString();
+  const ownerUid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  const layout = await preparePrivateEndpoint({
+    namespace: 'relay-collab-coordinator',
+    rootSource: canonicalRoot,
+    generation,
+    runtimeBaseDir: runtimeBase,
+    perGeneration: false,
+    ownerStartToken,
+    expiresAt,
+  });
+  const sharedRecord = {
+    version,
+    controlRoot: canonicalRoot,
+    directoryIdentity: layout.directoryIdentity,
+    ownerStartToken,
+    ownerUid,
+    ownerPrincipal: layout.endpointIdentity.ownerPrincipal,
+    rootId: layout.endpointIdentity.rootId,
+    generation,
+    expiresAt,
+    endpointIdentity: layout.endpointIdentity,
+  };
+  await writeFile(
+    path.join(layout.runtimeDir, 'owner'),
+    `${JSON.stringify({
+      ...sharedRecord,
+      protocol,
+      ownerPid: process.pid,
+      startedAt: new Date().toISOString(),
+    }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  await writeFile(
+    path.join(layout.runtimeDir, 'cred.json'),
+    `${JSON.stringify({
+      ...sharedRecord,
+      processLedgerDir: path.join(layout.runtimeDir, 'processes'),
+      processTreeRecovery: null,
+      token,
+    }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  await writeFile(
+    path.join(layout.runtimeDir, 'endpoint'),
+    `${JSON.stringify({
+      ...sharedRecord,
+      protocol,
+      ownerPid: process.pid,
+      socketPath: layout.socketPath,
+      startedAt: new Date().toISOString(),
+    }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  const connections = [];
+  let connectionCount = 0;
+  const server = await createWindowsNamedPipeServer({
+    pipeAddress: layout.socketPath,
+    onConnection: (socket) => {
+      const index = connectionCount;
+      connectionCount += 1;
+      const frames = [];
+      connections.push(frames);
+      let buffer = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk) => {
+        buffer += chunk;
+        for (;;) {
+          const newline = buffer.indexOf('\n');
+          if (newline < 0) return;
+          const frame = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          frames.push(frame);
+          let request;
+          try {
+            request = JSON.parse(frame);
+          } catch {
+            continue;
+          }
+          if (request && typeof request === 'object' && Object.hasOwn(request, 'pipeAuthChallenge')) {
+            if (index === 0) {
+              socket.end(`${JSON.stringify({
+                ok: true,
+                protocol,
+                version,
+                authProof: '0'.repeat(64),
+              })}\n`);
+            } else if (index === 1) {
+              socket.end(`${JSON.stringify({ ok: true, protocol, version })}\n`);
+            } else if (index === 2) {
+              socket.end(`${JSON.stringify({
+                ok: true,
+                protocol,
+                version,
+                authProof: 'not-a-proof',
+              })}\n`);
+            } else {
+              const authProof = windowsPipeServerProof(token, request.pipeAuthChallenge);
+              socket.write(`${JSON.stringify({ ok: true, protocol, version, authProof })}\n`);
+            }
+          } else if (request && typeof request === 'object' && request.auth) {
+            socket.end(`${JSON.stringify({ ok: true, kind: 'ping', acknowledged: true })}\n`);
+          }
+        }
+      });
+      socket.on('error', () => {});
+    },
+  });
+  t.after(async () => {
+    await new Promise((resolve) => server.close(() => resolve()));
+    await rm(canonicalRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    });
+  });
+
+  for (const index of [0, 1, 2]) {
+    await assert.rejects(
+      callCoordinator(canonicalRoot, { kind: 'ping' }, {
+        runtimeBaseDir: runtimeBase,
+        timeoutMs: 5_000,
+      }),
+      (error) => {
+        assert.equal(error?.code, 'coordinator_unavailable');
+        assert.match(
+          error?.message || '',
+          /did not prove private endpoint ownership/,
+        );
+        return true;
+      },
+    );
+    assert.equal(
+      connections[index].length,
+      1,
+      'client must not send credentials before the peer proves ownership',
+    );
+    const challengeFrame = JSON.parse(connections[index][0]);
+    assert.equal(typeof challengeFrame.pipeAuthChallenge, 'string');
+    assert.equal(challengeFrame.auth, undefined);
+    assert.equal(connections[index][0].includes(token), false);
+  }
+
+  const accepted = await callCoordinator(canonicalRoot, { kind: 'ping' }, {
+    runtimeBaseDir: runtimeBase,
+    timeoutMs: 5_000,
+  });
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.acknowledged, true);
+  assert.equal(connections[3].length, 2);
+  const authenticatedRequest = JSON.parse(connections[3][1]);
+  assert.equal(authenticatedRequest.kind, 'ping');
+  assert.equal(authenticatedRequest.auth.token, token);
 });

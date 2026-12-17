@@ -3348,6 +3348,113 @@ test('candidate_git_uses_fresh_empty_hooks_and_preserves_legacy', async () => {
   );
 });
 
+test('candidate_git_hooks_cleanup_retries_transient_failures', async () => {
+  const fixture = await setupManagedRun('candidate-hooks-retry', {
+    acceptance: 'test:scripts/acceptance.mjs',
+    files: {
+      'src/result.txt': 'candidate hooks retry fixture\n',
+      'scripts/acceptance.mjs': 'process.exit(0);\n',
+    },
+  });
+  let cleanupAttempts = 0;
+  const failedOnce = new Set();
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    hooksCleanup: async (target) => {
+      cleanupAttempts += 1;
+      if (!failedOnce.has(target)) {
+        failedOnce.add(target);
+        throw Object.assign(new Error('transient hooks cleanup failure'), {
+          code: 'EBUSY',
+        });
+      }
+      await rmdirPromise(target);
+    },
+    sessionEnd: async (args, internal) => fakePublishResult(args, internal),
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'retry transient hooks cleanup failures',
+    requestId: 'finalize-candidate-hooks-retry',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const paths = pendingFinalizePaths(fixture);
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+  assert.equal(receipt.ok, true, JSON.stringify(receipt));
+  assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+  assert.equal(receipt.details.cleanupDiagnostics, undefined);
+  assert.ok(cleanupAttempts >= 4, JSON.stringify({ cleanupAttempts }));
+  assert.deepEqual(
+    readdirSync(paths.finalizeRoot).filter((entry) => entry.startsWith('.candidate-hooks-')),
+    [],
+  );
+});
+
+test('candidate_git_hooks_cleanup_failure_is_bounded_and_reported', async () => {
+  const fixture = await setupManagedRun('candidate-hooks-cleanup-failure', {
+    acceptance: 'test:scripts/acceptance.mjs',
+    files: {
+      'src/result.txt': 'candidate hooks cleanup failure fixture\n',
+      'scripts/acceptance.mjs': 'process.exit(0);\n',
+    },
+  });
+  let cleanupAttempts = 0;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    hooksCleanup: async () => {
+      cleanupAttempts += 1;
+      throw Object.assign(new Error('simulated hooks cleanup failure'), {
+        code: 'EPERM',
+      });
+    },
+    sessionEnd: async (args, internal) => fakePublishResult(args, internal),
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'report persistent hooks cleanup failures without losing the receipt',
+    requestId: 'finalize-candidate-hooks-cleanup-failure',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+  assert.equal(receipt.ok, true, JSON.stringify(receipt));
+  assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+  const diagnostics = receipt.details.cleanupDiagnostics;
+  assert.ok(Array.isArray(diagnostics) && diagnostics.length >= 1, JSON.stringify(receipt));
+  assert.ok(diagnostics.length <= 8, JSON.stringify(diagnostics));
+  assert.ok(cleanupAttempts >= 3, JSON.stringify({ cleanupAttempts }));
+  for (const diagnostic of diagnostics) {
+    assert.equal(diagnostic.code, 'candidate_hooks_cleanup_failed');
+    assert.equal(diagnostic.attempts, 3);
+    assert.equal(diagnostic.errorCode, 'EPERM');
+    assert.match(diagnostic.message, /simulated hooks cleanup failure/);
+    assert.equal(diagnostic.command, 'worktree add');
+  }
+});
+
 test('git_object_format_round_trip', async (t) => {
   const identity = new Map([
     ['sha1', { digest: 'sha1', width: 40 }],
@@ -5689,6 +5796,82 @@ test('failed_control_commit_is_recovered_once', async () => {
   assert.equal((log.match(new RegExp(`task=${fixture.task} 完成`, 'g')) || []).length, 1);
   const tasks = readFileSync(path.join(fixture.controlRoot, 'TASKS.md'), 'utf8');
   assert.equal((tasks.match(new RegExp(`^- \\[x\\] ${fixture.task} `, 'gm')) || []).length, 1);
+});
+
+test('same_tree_branch_head_drift_is_rejected_before_marker_commit', async () => {
+  const fixture = await setupManagedRun('same-tree-branch-drift', {
+    files: { 'src/result.txt': 'branch head drift fixture\n' },
+  });
+  let driftedHead = null;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    verifyPublishedGit: true,
+    sessionEnd: async (args, internal) => {
+      const originalPrecommit = internal.finalize.precommitCheck;
+      internal.finalize.precommitCheck = async () => {
+        await originalPrecommit();
+        if (driftedHead) return;
+        const branch = git(fixture.executionRoot, 'branch', '--show-current');
+        const head = git(fixture.executionRoot, 'rev-parse', 'HEAD');
+        const tree = git(fixture.executionRoot, 'rev-parse', `${head}^{tree}`);
+        driftedHead = git(
+          fixture.executionRoot,
+          'commit-tree',
+          tree,
+          '-p',
+          head,
+          '-m',
+          'out-of-band same-tree drift',
+        );
+        git(
+          fixture.executionRoot,
+          'update-ref',
+          `refs/heads/${branch}`,
+          driftedHead,
+          head,
+        );
+      };
+      return collabSessionEnd(args, internal);
+    },
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'reject same-tree branch head drift before publishing',
+    requestId: 'finalize-same-tree-branch-drift',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+  assert.equal(receipt.ok, false, JSON.stringify(receipt));
+  assert.equal(receipt.status, 'effect_unknown', JSON.stringify(receipt));
+  assert.equal(receipt.code, 'publish_failed');
+  assert.match(receipt.error.message, /任务分支头在发布前变化/);
+  assert.ok(driftedHead);
+  assert.equal(git(fixture.executionRoot, 'rev-parse', 'HEAD'), driftedHead);
+  const recovered = await fixture.store.recover(fixture.runId);
+  const marker = recovered.state.finalize?.publishIntent?.marker;
+  assert.ok(marker, JSON.stringify(recovered.state.finalize));
+  const markerCommits = git(
+    fixture.executionRoot,
+    'log',
+    '--all',
+    '--format=%H',
+    '--fixed-strings',
+    '--grep',
+    marker,
+  ).split('\n').filter(Boolean);
+  assert.deepEqual(markerCommits, []);
 });
 
 test('published_git_evidence_recovers_when_process_dies_before_finalize_ledger', async () => {

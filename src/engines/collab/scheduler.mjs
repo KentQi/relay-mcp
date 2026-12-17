@@ -2168,6 +2168,33 @@ export class CollabScheduler {
             },
           );
         }
+        if (priorIntent.status === 'decision_delivered' && !observed?.ok) {
+          const receipt = priorIntent.receipt || effectUnknown(
+            'authorize',
+            normalized.requestId,
+            'official events prove the decision was delivered without a committed continuation',
+            {
+              approvalId: normalized.approvalId,
+              turnId: priorIntent.turnId,
+            },
+          );
+          return this.store.transact(
+            request.runId,
+            {
+              idempotencyKey: validated.details.idempotencyKey,
+              requestDigest: authorizationDigest,
+            },
+            (state) => {
+              const scheduler = ensureSchedulerState(state.run);
+              const intent =
+                scheduler.authorizationIntents?.[normalized.approvalId];
+              if (intent && !intent.receipt) {
+                intent.receipt = clone(receipt);
+              }
+              return { state, events: [], receipt };
+            },
+          );
+        }
         if (observed?.ok) recoveryObservation = observed;
       }
     }
@@ -2366,6 +2393,21 @@ export class CollabScheduler {
             },
           };
         }
+        if (previousIntent?.status === 'decision_delivered') {
+          const receipt = previousIntent.receipt || effectUnknown(
+            'authorize',
+            normalized.requestId,
+            'official events prove the decision was delivered without a committed continuation',
+            {
+              approvalId: normalized.approvalId,
+              turnId: previousIntent.turnId,
+            },
+          );
+          if (!previousIntent.receipt) {
+            previousIntent.receipt = clone(receipt);
+          }
+          return { state, events: [], receipt };
+        }
         if (
           previousIntent
           && ['dispatching', 'effect_unknown'].includes(previousIntent.status)
@@ -2444,7 +2486,7 @@ export class CollabScheduler {
       },
       );
     }
-    if (!prepared?.ok) return prepared.receipt;
+    if (!prepared?.ok) return prepared.receipt || prepared;
 
     let authorized = recoveryObservation;
     if (!authorized) {

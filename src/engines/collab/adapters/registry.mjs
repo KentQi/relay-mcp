@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   ADAPTER_OPERATIONS,
   OBSERVABLE_ADAPTER_OPERATIONS,
@@ -321,13 +322,16 @@ export const defaultCommandRunner = async ({
       }, grace);
     };
 
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     child.stdout.on('data', (chunk) => {
-      const text = chunk.toString('utf8');
+      const text = stdoutDecoder.write(chunk);
+      if (text === '') return;
       stdout += text;
       consumeStdoutLines(text);
     });
     child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString('utf8');
+      stderr += stderrDecoder.write(chunk);
     });
     child.on('error', (error) => {
       stderr += safeMessage(error);
@@ -342,6 +346,12 @@ export const defaultCommandRunner = async ({
       }
     });
     child.on('close', (exitCode, childSignal) => {
+      const stdoutTail = stdoutDecoder.end();
+      if (stdoutTail !== '') {
+        stdout += stdoutTail;
+        consumeStdoutLines(stdoutTail);
+      }
+      stderr += stderrDecoder.end();
       finish({
         exitCode: registrationError ? null : exitCode,
         signal: childSignal,

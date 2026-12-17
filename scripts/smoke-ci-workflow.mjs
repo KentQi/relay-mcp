@@ -487,9 +487,11 @@ test('standard CI uses explicit per-OS matrix rows without CI_RUNNER', () => {
   const ci = read(CI_PATH);
   const core = jobBlock(ci, 'core');
 
-  assert.match(ci, /^on:\r?\n  push:/m);
-  assert.match(ci, /^  pull_request:/m);
-  assert.match(ci, /^  merge_group:/m);
+  assert.match(
+    ci,
+    /^on:\r?\n  push:\r?\n    branches:\r?\n      - main\r?\n  pull_request:\r?\n  merge_group:/m,
+  );
+  assert.doesNotMatch(ci, /^  push:\r?\n  pull_request:/m);
   assert.doesNotMatch(ci, /CI_RUNNER|vars\.CI_RUNNER/);
   for (const job of ['workflow-hygiene', 'core', 'collab-protocol', 'collab-fence']) {
     assert.doesNotMatch(jobBlock(ci, job), /^ +continue-on-error:/m);

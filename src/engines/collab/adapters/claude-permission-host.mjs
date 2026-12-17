@@ -822,6 +822,38 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
     }
   };
 
+  const releasePendingForTurn = (turn) => {
+    for (const [requestId, pending] of pendingPermissions) {
+      if (pending.turn !== turn) continue;
+      if (pending.timer) {
+        clearTimeout(pending.timer);
+        pending.timer = null;
+      }
+      pendingPermissions.delete(requestId);
+    }
+  };
+
+  const archivedPermission = (requestId) => {
+    if (!requestId) return null;
+    for (const record of sessions.values()) {
+      const session = record.session;
+      const candidates = [
+        ...(session.activeTurn ? [session.activeTurn] : []),
+        ...(Array.isArray(session.turns) ? session.turns : []),
+      ];
+      for (const turn of candidates) {
+        const request = Array.isArray(turn.permissionRequests)
+          ? turn.permissionRequests.find((item) => (
+              item?.permissionRequestId === requestId
+              || item?.officialRequestId === requestId
+            ))
+          : null;
+        if (request) return { request, session, turn };
+      }
+    }
+    return null;
+  };
+
   const providerTerminalObserved = (turn) =>
     turn?.finished === true
     || turn?.processDone?.exited === true
@@ -929,6 +961,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
           : 'Denied because the Relay turn terminated',
         turn.status === 'cancelled' ? 'turn_cancelled' : 'turn_finished',
       );
+      releasePendingForTurn(turn);
       await runtime?.broker?.close().catch(() => {});
       turn.mcpClosed = true;
       if (turn.continuationRequestId) {
@@ -1178,6 +1211,10 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
 
     getCapability() {
       return clone(currentCapability);
+    },
+
+    getPendingPermissionCount() {
+      return pendingPermissions.size;
     },
 
     async probe({ workspaceRoot } = {}) {
@@ -1731,6 +1768,58 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         || null;
       const pending = requestId ? pendingPermissions.get(requestId) : null;
       if (!pending) {
+        const archived = archivedPermission(requestId);
+        if (!archived) {
+          return failure(
+            'paused',
+            'unknown_permission_request',
+            'permission request did not originate from an active managed broker',
+          );
+        }
+        if (
+          publicPermissionFingerprint(request)
+            !== publicPermissionFingerprint(archived.request)
+        ) {
+          return failure(
+            'paused',
+            'permission_binding_mismatch',
+            'permission request binding changed after issuance',
+            null,
+            { session: archived.session, turn: archived.turn },
+          );
+        }
+        if (
+          decision.trustedChannel !== true
+          || decision.actor?.kind !== 'user'
+          || decision.actor?.authenticated !== true
+          || decision.actor?.id !== archived.session.userId
+        ) {
+          return failure(
+            'unauthorized',
+            'unauthorized',
+            'only the trusted Relay user channel may answer the Claude broker',
+            null,
+            { session: archived.session, turn: archived.turn },
+          );
+        }
+        if (archived.request.status === 'expired') {
+          return failure(
+            'paused',
+            'approval_expired',
+            'permission request expired before the user decision',
+            null,
+            { session: archived.session, turn: archived.turn },
+          );
+        }
+        if (archived.request.status !== 'pending') {
+          return failure(
+            'paused',
+            'approval_consumed',
+            'permission request was already answered',
+            null,
+            { session: archived.session, turn: archived.turn },
+          );
+        }
         return failure(
           'paused',
           'unknown_permission_request',

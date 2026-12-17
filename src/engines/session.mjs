@@ -2522,11 +2522,6 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
         return rejectCommit('无法读取冻结候选或任务分支树。');
       }
       const currentHeadSha = currentHead.stdout.trim();
-      const currentHeadTree = (await gitRun(
-        executionRoot,
-        'rev-parse',
-        `${currentHeadSha}^{tree}`,
-      )).stdout.trim();
       let existingMarkerCommit = '';
       for (const commit of await findCollabMarkerCommits(
         executionRoot,
@@ -2549,11 +2544,9 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
         collabCodeSha = existingMarkerCommit;
       } else {
         if (currentHeadSha !== collabFinalize.expectedHead) {
-          if (currentHeadTree !== frozenTree) {
-            return rejectCommit(
-              `任务分支头在发布前变化:预期 ${collabFinalize.expectedHead},实际 ${currentHeadSha}。`,
-            );
-          }
+          return rejectCommit(
+            `任务分支头在发布前变化:预期 ${collabFinalize.expectedHead},实际 ${currentHeadSha}。`,
+          );
         }
         const treeCommit = await gitRun(
           executionRoot,

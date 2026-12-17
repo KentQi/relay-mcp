@@ -616,6 +616,7 @@ const assertClaudeFollowUp = async (t, delayDelivery) => {
     JSON.stringify(pending.result || pending.turn?.events),
   );
   assert.equal(pending.turn.permissionRequests.length, 1);
+  assert.equal(adapter.getPendingPermissionCount(), 1);
 
   const first = pending.turn.permissionRequests[0];
   assert.equal(pending.permissionRequests.length, 1);
@@ -669,6 +670,11 @@ const assertClaudeFollowUp = async (t, delayDelivery) => {
   assert.equal(completed.turn.sessionId, session.relaySessionId);
   assert.equal(completed.turn.continuationTermination.exited, true);
   assert.equal(completed.turn.continuationTermination.stopReason, 'end_turn');
+  assert.equal(adapter.getPendingPermissionCount(), 0);
+  assert.equal(
+    completed.turn.permissionRequests.every((item) => item.status !== 'pending'),
+    true,
+  );
 
   const calls = completed.result.summary.calls;
   assert.equal(calls.length, 2);
@@ -1419,6 +1425,7 @@ test('claude_host_auto_denies_and_cleans_up_an_expired_real_mcp_request', async 
   assert.equal(request.status, 'expired');
   assert.equal(request.decision, 'deny');
   assert.equal(pending.turn.status, 'completed');
+  assert.equal(adapter.getPendingPermissionCount(), 0);
   const expiredCall = pending.turn.result.summary.calls[0];
   const expiredDecision = JSON.parse(expiredCall.content[0].text);
   assert.equal(expiredDecision.behavior, 'deny');

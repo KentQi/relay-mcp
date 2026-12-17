@@ -5831,6 +5831,39 @@ test('scheduler_durable_ack_survives_provider_log_compaction_before_delayed_resu
     assert.equal(intent.status, 'decision_delivered', JSON.stringify(intent));
     assert.deepEqual(intent.acknowledgement, acknowledgement);
 
+    const reconcilePermissionDecision =
+      harness.scheduler.runtime.reconcilePermissionDecision.bind(
+        harness.scheduler.runtime,
+      );
+    harness.scheduler.runtime.reconcilePermissionDecision = async () => ({
+      ok: false,
+      status: 'rejected',
+      code: 'permission_recovery_mismatch',
+      message: 'simulated recovery evidence unavailable',
+    });
+    const fencedRetry = await harness.scheduler.authorize({
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'deny',
+      requestId: 'durable-ack-first-call',
+    }, { identity: user });
+    assert.equal(fencedRetry.status, 'effect_unknown', JSON.stringify(fencedRetry));
+    assert.equal(fencedRetry.code, 'effect_unknown');
+    assert.equal(
+      dispatchAttempts,
+      1,
+      'decision_delivered retry must not re-enter provider dispatch',
+    );
+    const afterRetry = await harness.store.recover(runId);
+    const fencedIntent = afterRetry.state.run.scheduler.authorizationIntents[
+      approval.approvalId
+    ];
+    assert.equal(fencedIntent.status, 'decision_delivered', JSON.stringify(fencedIntent));
+    assert.equal(fencedIntent.receipt.status, 'effect_unknown');
+    harness.scheduler.runtime.reconcilePermissionDecision = reconcilePermissionDecision;
+
     officialEvents.splice(
       0,
       officialEvents.length,

@@ -2,24 +2,29 @@
 // Final P1-P7 collaboration gate. Every required suite must exist and pass
 // before the optional real P8 acceptance entrypoint can run.
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   COLLAB_GATE_SUITES,
+  EMPTY_SOURCE_STATUS_DIGEST,
   NODE_TEST_RUNNER_CONTRACT,
   NODE_TEST_RUNNER_RELATIVE_PATH,
+  OFFLINE_GATE_CONTRACT,
   SOURCE_BINDING_CONTRACT,
   capabilityStatusesForPlatform,
+  createOfflineEvidenceHeader,
   createOfflineExecutionEnvironment,
   createSourceBinding,
   evaluateProcessCleanup,
   evaluateSuiteRun,
-  isFullGitObjectId,
+  inspectGitSourceBinding,
+  isCleanSourceBinding,
+  isValidSourceBinding,
   loadCaseInventory,
   offlineGateStatus,
   observeOfflineCanaries,
@@ -28,7 +33,6 @@ import {
 } from './collab-gate-evidence.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const EMPTY_SHA256 = createHash('sha256').update('').digest('hex');
 const argv = process.argv.slice(2);
 const DEFAULT_SUITE_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_REAL_TIMEOUT_MS = 6 * 60 * 60_000;
@@ -562,13 +566,6 @@ const runProcessCleanupSelfTest = async () => {
   }
 };
 
-const offlineEvidenceHeader = (gateNonce) => ({
-  schemaVersion: 2,
-  contract: 'relay-collab-offline-gate-v2',
-  gateRunId: randomUUID(),
-  gateNonce,
-});
-
 const realGateArguments = (acceptanceRoot, reportPath, profiles) => [
   'scripts/e2e-collab.mjs',
   '--real',
@@ -591,22 +588,53 @@ const checkOfflineDelegation = async () => {
     const plan = inspect('--plan');
     const checks = inspect('--self-test');
     const nonce = randomBytes(32).toString('hex');
-    const header = offlineEvidenceHeader(nonce);
+    const mismatchedNonce = randomBytes(32).toString('hex');
+    const { validateOfflineGateEvidence } = await import(
+      pathToFileURL(path.join(ROOT, 'scripts', 'e2e-collab.mjs')).href
+    );
+    const probeEvidence = {
+      ...createOfflineEvidenceHeader({ gateNonce: nonce }),
+      status: 'passed',
+      providerRunsStarted: false,
+      realAcceptanceStarted: false,
+      mode: 'strict',
+      gateStartedAt: new Date().toISOString(),
+      generatedAt: new Date().toISOString(),
+    };
+    const nonceAccepted = await validateOfflineGateEvidence(probeEvidence, {
+      expectedNonce: nonce,
+      now: Date.now(),
+    });
+    const nonceRejected = await validateOfflineGateEvidence(probeEvidence, {
+      expectedNonce: mismatchedNonce,
+      now: Date.now(),
+    });
     const nonceMismatch = checks.offlineGateControls?.nonceMismatch?.code;
-    const gateNonceBinding = header.gateNonce === nonce
-      && plan.offlineEvidenceBinding?.gateNonce === true
-      && nonceMismatch === 'offline_gate_binding_invalid';
+    const preflightNonceMismatch = checks.preflightBindingControls?.nonceMismatch?.code;
+    const gateNonceBinding = plan.offlineEvidenceBinding?.gateNonce === true
+      && checks.offlineGateControls?.verified?.status === 'verified'
+      && nonceMismatch === 'offline_gate_binding_invalid'
+      && preflightNonceMismatch === 'offline_gate_binding_invalid'
+      && nonceRejected.code === 'offline_gate_binding_invalid'
+      && nonceAccepted.code !== 'offline_gate_binding_invalid';
     const realDelegatesToE2e = plan.mode === 'plan'
       && plan.providerRunsStarted === false && checks.providerRunsStarted === false
-      && checks.status === 'passed' && plan.offlineEvidenceContract === header.contract
+      && checks.status === 'passed' && plan.offlineEvidenceContract === OFFLINE_GATE_CONTRACT
       && args[0] === plan.realRequiresFlag && args[5] === plan.realRequiresProfiles;
     if (!gateNonceBinding || !realDelegatesToE2e) {
       throw new Error('offline gate and e2e evidence contracts disagree');
     }
     return {
-      offlineEvidenceContract: header.contract,
+      offlineEvidenceContract: OFFLINE_GATE_CONTRACT,
       gateNonceBinding,
       realDelegatesToE2e,
+      gateEvidenceBinding: {
+        verified: checks.offlineGateControls?.verified?.status || null,
+        nonceMismatch,
+        preflightNonceMismatch,
+        acceptedCode: nonceAccepted.code,
+        rejectedCode: nonceRejected.code,
+      },
       delegationControl: {
         target, mode: plan.mode, providerRunsStarted: checks.providerRunsStarted, nonceMismatch,
       },
@@ -797,18 +825,35 @@ const runGateSelfTest = async () => {
     head: 'a'.repeat(40),
     tree: 'b'.repeat(40),
     trackedStatus: '',
+    workspaceStatus: '',
   });
   const dirtySource = createSourceBinding({
     root: fixtureRoot,
     head: 'a'.repeat(40),
     tree: 'b'.repeat(40),
     trackedStatus: ' M scripts/smoke-collab.mjs\0',
+    workspaceStatus: ' M scripts/smoke-collab.mjs\0',
+  });
+  const untrackedSource = createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+    workspaceStatus: '?? scripts/extra.mjs\0',
+  });
+  const ignoredSource = createSourceBinding({
+    root: fixtureRoot,
+    head: 'a'.repeat(40),
+    tree: 'b'.repeat(40),
+    trackedStatus: '',
+    workspaceStatus: '!! node_modules/\0',
   });
   const changedSource = createSourceBinding({
     root: fixtureRoot,
     head: 'c'.repeat(40),
     tree: 'b'.repeat(40),
     trackedStatus: '',
+    workspaceStatus: '',
   });
   const sourceEvidence = (start, end = start) => ({
     evidence: {
@@ -823,6 +868,8 @@ const runGateSelfTest = async () => {
   const sourceEligibility = {
     clean: inspectRealSourceEligibility(sourceEvidence(cleanSource)),
     dirty: inspectRealSourceEligibility(sourceEvidence(dirtySource)),
+    untracked: inspectRealSourceEligibility(sourceEvidence(untrackedSource)),
+    ignored: inspectRealSourceEligibility(sourceEvidence(ignoredSource)),
     changed: inspectRealSourceEligibility(sourceEvidence(cleanSource, changedSource)),
     invalid: inspectRealSourceEligibility({ evidence: { sourceBinding: null } }),
   };
@@ -966,6 +1013,8 @@ const runGateSelfTest = async () => {
     )
     || sourceEligibility.clean !== null
     || sourceEligibility.dirty?.code !== 'offline_gate_source_dirty'
+    || sourceEligibility.untracked?.code !== 'offline_gate_source_dirty'
+    || sourceEligibility.ignored?.code !== 'offline_gate_source_dirty'
     || sourceEligibility.changed?.code !== 'offline_gate_source_changed'
     || sourceEligibility.invalid?.code !== 'offline_gate_source_binding_invalid'
     || cleanupPolicyControls.reaped.status !== 'accepted'
@@ -1077,6 +1126,14 @@ const runGateSelfTest = async () => {
       dirty: {
         status: 'blocked',
         code: sourceEligibility.dirty?.code || null,
+      },
+      untracked: {
+        status: 'blocked',
+        code: sourceEligibility.untracked?.code || null,
+      },
+      ignored: {
+        status: 'blocked',
+        code: sourceEligibility.ignored?.code || null,
       },
       changed: {
         status: 'blocked',
@@ -1397,41 +1454,7 @@ const sha256Value = (value) => createHash('sha256')
   .update(Buffer.isBuffer(value) ? value : String(value))
   .digest('hex');
 
-const readSourceBinding = () => {
-  const sourceRoot = realpathSync(ROOT);
-  const revision = execFileSync(
-    'git',
-    ['-C', ROOT, 'rev-parse', 'HEAD', 'HEAD^{tree}'],
-    { encoding: 'utf8' },
-  ).trim();
-  const [head, tree, ...extraRevisions] = revision.split(/\r?\n/);
-  if (!head || !tree || extraRevisions.length > 0) {
-    throw new Error('git rev-parse HEAD and tree returned a damaged value');
-  }
-  const trackedStatus = execFileSync(
-    'git',
-    [
-      '-C',
-      ROOT,
-      'status',
-      '--porcelain=v1',
-      '-z',
-      '--untracked-files=all',
-      '--ignored=matching',
-      '--ignore-submodules=none',
-    ],
-    {
-      encoding: 'utf8',
-      maxBuffer: 16 * 1024 * 1024,
-    },
-  );
-  return createSourceBinding({
-    root: sourceRoot,
-    head,
-    tree,
-    trackedStatus,
-  });
-};
+const readSourceBinding = () => inspectGitSourceBinding(ROOT);
 
 const buildOfflineEvidence = async (
   suiteResults,
@@ -1484,6 +1507,10 @@ const buildOfflineEvidence = async (
     sourceStart?.trackedClean === true
     && sourceEnd?.trackedClean === true,
   );
+  const sourceWorkspaceClean = Boolean(
+    sourceStart?.workspaceClean === true
+    && sourceEnd?.workspaceClean === true,
+  );
   const generatedAt = new Date().toISOString();
   const suiteManifestDigest = sha256Value(JSON.stringify(suites.map((suite) => ({
     path: suite.path,
@@ -1494,13 +1521,14 @@ const buildOfflineEvidence = async (
   const strictBlocking = strictBlockingCapabilities(capabilityStatuses);
   const gateStatus = offlineGateStatus({ strict, strictReady, strictBlocking });
   return {
-    ...offlineEvidenceHeader(gateNonce),
+    ...createOfflineEvidenceHeader({ gateNonce }),
     gateStartedAt,
     generatedAt,
     sourceRoot,
     sourceHead,
     sourceTree,
     sourceTrackedClean,
+    sourceWorkspaceClean,
     sourceBinding: sourceStart && sourceEnd
       ? {
         contract: SOURCE_BINDING_CONTRACT,
@@ -1724,21 +1752,10 @@ function inspectRealSourceEligibility(offline) {
   const sourceBinding = offline?.evidence?.sourceBinding;
   const sourceStart = sourceBinding?.start;
   const sourceEnd = sourceBinding?.end;
-  const emptyStatusDigest = EMPTY_SHA256;
   if (
     sourceBinding?.contract !== SOURCE_BINDING_CONTRACT
-    || typeof sourceStart?.root !== 'string'
-    || typeof sourceEnd?.root !== 'string'
-    || typeof sourceStart?.head !== 'string'
-    || typeof sourceEnd?.head !== 'string'
-    || typeof sourceStart?.tree !== 'string'
-    || typeof sourceEnd?.tree !== 'string'
-    || !isFullGitObjectId(sourceStart?.head)
-    || !isFullGitObjectId(sourceEnd?.head)
-    || !isFullGitObjectId(sourceStart?.tree)
-    || !isFullGitObjectId(sourceEnd?.tree)
-    || typeof sourceStart?.trackedClean !== 'boolean'
-    || typeof sourceEnd?.trackedClean !== 'boolean'
+    || !isValidSourceBinding(sourceStart)
+    || !isValidSourceBinding(sourceEnd)
   ) {
     return {
       code: 'offline_gate_source_binding_invalid',
@@ -1746,14 +1763,12 @@ function inspectRealSourceEligibility(offline) {
     };
   }
   if (
-    sourceStart.trackedClean !== true
-    || sourceEnd.trackedClean !== true
-    || sourceStart.trackedStatusDigest !== emptyStatusDigest
-    || sourceEnd.trackedStatusDigest !== emptyStatusDigest
+    !isCleanSourceBinding(sourceStart)
+    || !isCleanSourceBinding(sourceEnd)
   ) {
     return {
       code: 'offline_gate_source_dirty',
-      message: 'modified or extra files are only allowed for offline diagnosis',
+      message: 'modified, untracked, or ignored files are only allowed for offline diagnosis',
     };
   }
   if (

@@ -669,7 +669,40 @@ const copyFrozenAcceptanceSource = async (sourceRoot, workspaceRoot) => {
   });
 };
 
-const gitWithFreshEmptyHooks = async (finalizeRoot, root, ...args) => {
+const HOOKS_CLEANUP_ATTEMPTS = 3;
+const HOOKS_CLEANUP_RETRY_DELAY_MS = 10;
+const HOOKS_CLEANUP_DIAGNOSTIC_LIMIT = 8;
+
+const cleanupFreshHooksRoot = async (
+  hooksRoot,
+  { remove = rmdir, attempts = HOOKS_CLEANUP_ATTEMPTS } = {},
+) => {
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      await remove(hooksRoot);
+      return null;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null;
+      lastError = error;
+      if (attempt < attempts) {
+        await new Promise((resolve) => setTimeout(
+          resolve,
+          HOOKS_CLEANUP_RETRY_DELAY_MS * attempt,
+        ));
+      }
+    }
+  }
+  return {
+    code: 'candidate_hooks_cleanup_failed',
+    path: hooksRoot,
+    attempts,
+    errorCode: lastError?.code || null,
+    message: String(lastError?.message || lastError || 'hooks cleanup failed').slice(0, 500),
+  };
+};
+
+const gitWithFreshEmptyHooks = async (finalizeRoot, root, hooksOptions = {}, ...args) => {
   const hooksRoot = await mkdtemp(path.join(finalizeRoot, '.candidate-hooks-'));
   try {
     return await gitRun(
@@ -682,9 +715,22 @@ const gitWithFreshEmptyHooks = async (finalizeRoot, root, ...args) => {
     );
   } finally {
     // A cleanup failure must not replace the real Git receipt with an unrelated
-    // filesystem error. The private finalize root keeps any leftover isolated.
-    await rmdir(hooksRoot).catch(() => {});
+    // filesystem error; report it through a bounded diagnostic instead.
+    const diagnostic = await cleanupFreshHooksRoot(hooksRoot, {
+      remove: hooksOptions.cleanup || rmdir,
+    });
+    if (diagnostic && typeof hooksOptions.onCleanupDiagnostic === 'function') {
+      hooksOptions.onCleanupDiagnostic(diagnostic);
+    }
   }
+};
+
+const withCleanupDiagnostics = (details, diagnostics) => {
+  if (!Array.isArray(diagnostics) || diagnostics.length === 0) return details;
+  return {
+    ...details,
+    cleanupDiagnostics: clone(diagnostics.slice(0, HOOKS_CLEANUP_DIAGNOSTIC_LIMIT)),
+  };
 };
 
 const claimForTask = async (controlRoot, task, {
@@ -773,6 +819,7 @@ export class CollabFinalizer {
     now = () => Date.now(),
     executionFenceFactory = createCollabExecutionFence,
     acceptanceWorkspaceCleanup = rm,
+    hooksCleanup = rmdir,
   } = {}) {
     if (typeof controlRoot !== 'string' || !controlRoot.trim()) {
       throw new TypeError('controlRoot is required');
@@ -789,6 +836,9 @@ export class CollabFinalizer {
     if (typeof acceptanceWorkspaceCleanup !== 'function') {
       throw new TypeError('acceptanceWorkspaceCleanup must be a function');
     }
+    if (typeof hooksCleanup !== 'function') {
+      throw new TypeError('hooksCleanup must be a function');
+    }
     this.controlRoot = path.resolve(controlRoot);
     this.store = store;
     this.sessionEnd = sessionEnd;
@@ -796,6 +846,7 @@ export class CollabFinalizer {
     this.now = now;
     this.executionFenceFactory = executionFenceFactory;
     this.acceptanceWorkspaceCleanup = acceptanceWorkspaceCleanup;
+    this.hooksCleanup = hooksCleanup;
     this.locks = new Map();
   }
 
@@ -1908,6 +1959,10 @@ export class CollabFinalizer {
               mode: operation.mode,
               task: operation.task,
               published: clone(evidence),
+              ...(Array.isArray(evidence?.cleanupDiagnostics)
+                && evidence.cleanupDiagnostics.length > 0
+                ? { cleanupDiagnostics: clone(evidence.cleanupDiagnostics) }
+                : {}),
             },
           });
           operation.status = 'completed';
@@ -1943,7 +1998,21 @@ export class CollabFinalizer {
     }
   }
 
-  async #createCandidateRoot({ runId, finalizeId, binding, candidate }) {
+  async #createCandidateRoot({
+    runId,
+    finalizeId,
+    binding,
+    candidate,
+    cleanupDiagnostics = [],
+  }) {
+    const hooksOptions = (command) => ({
+      cleanup: this.hooksCleanup,
+      onCleanupDiagnostic: (diagnostic) => {
+        if (cleanupDiagnostics.length < HOOKS_CLEANUP_DIAGNOSTIC_LIMIT) {
+          cleanupDiagnostics.push({ ...diagnostic, command });
+        }
+      },
+    });
     const finalizeRoot = path.join(
       this.controlRoot,
       '.relay',
@@ -1994,6 +2063,7 @@ export class CollabFinalizer {
       const removed = await gitWithFreshEmptyHooks(
         finalizeRoot,
         binding.executionRoot,
+        hooksOptions('worktree remove'),
         'worktree',
         'remove',
         '--force',
@@ -2038,6 +2108,7 @@ export class CollabFinalizer {
     const added = await gitWithFreshEmptyHooks(
       finalizeRoot,
       binding.executionRoot,
+      hooksOptions('worktree add'),
       'worktree',
       'add',
       '--detach',
@@ -2089,6 +2160,7 @@ export class CollabFinalizer {
         const removed = await gitWithFreshEmptyHooks(
           finalizeRoot,
           binding.executionRoot,
+          hooksOptions('worktree remove'),
           'worktree',
           'remove',
           '--force',
@@ -2607,6 +2679,7 @@ export class CollabFinalizer {
     return this.#withRunLock(runId, async () => {
       await ensureBindingLedger(this.controlRoot);
       const idempotencyKey = `finalize:${runId}:${finalizeId}`;
+      const cleanupDiagnostics = [];
       const existingReceipt = await this.store.readReceipt(runId, idempotencyKey);
       if (existingReceipt) return existingReceipt;
 
@@ -2862,6 +2935,7 @@ export class CollabFinalizer {
                 expectedHead: acceptanceSourceHead,
                 treeSha: acceptanceSourceTree,
               },
+              cleanupDiagnostics,
             });
           }
           return this.#createCandidateAcceptanceEnvironment({
@@ -2912,7 +2986,7 @@ export class CollabFinalizer {
             const verified = await this.#verifyCompletionEvidence({
               publishIntent,
               candidate: checked.candidate,
-              details: evidence,
+              details: withCleanupDiagnostics(evidence, cleanupDiagnostics),
             });
             await this.#recordPublished(runId, finalizeId, verified);
           },
@@ -2953,6 +3027,7 @@ export class CollabFinalizer {
                 expectedHead: acceptanceSourceHead,
                 treeSha: acceptanceSourceTree,
               },
+              cleanupDiagnostics,
             });
           }
           sessionStarted = true;
@@ -3007,18 +3082,21 @@ export class CollabFinalizer {
             code: prePublishFailure ? failureCode : 'publish_failed',
             message: sessionFailureMessage(published),
             requestId: options.requestId || initialOperation.requestId,
-            details: {
+            details: withCleanupDiagnostics({
               finalizeId,
               retryable: true,
               boundaryCommitted: false,
-            },
+            }, cleanupDiagnostics),
           });
         }
 
         const evidence = await this.#verifyCompletionEvidence({
           publishIntent,
           candidate: checked.candidate,
-          details: published?.details?.collabFinalize,
+          details: withCleanupDiagnostics(
+            published?.details?.collabFinalize,
+            cleanupDiagnostics,
+          ),
         });
         await this.#recordPublished(runId, finalizeId, evidence);
         const settled = await this.#settleBinding(runId, initialOperation);

@@ -303,6 +303,9 @@ export const createKimiAcpAdapter = (options = {}) => {
   const injectedTransportFactory = typeof options.transportFactory === 'function'
     ? options.transportFactory
     : null;
+  const removeProbeWorkspace = typeof options.removeProbeWorkspace === 'function'
+    ? options.removeProbeWorkspace
+    : (directory) => rm(directory, { recursive: true, force: true });
   const binary = resolveAdapterBinary({
     binary: options.binary,
     envKey: 'RELAY_KIMI_BIN',
@@ -385,7 +388,8 @@ export const createKimiAcpAdapter = (options = {}) => {
   const pendingPermissions = new Map();
   const usedApprovals = new Set();
 
-  const revoked = (code, message) => {
+  const revoked = (code, message, { onlyWithoutSessions = false } = {}) => {
+    if (onlyWithoutSessions && sessions.size > 0) return;
     capability = {
       ...capability,
       verified: false,
@@ -995,14 +999,12 @@ export const createKimiAcpAdapter = (options = {}) => {
         mcpServers: [],
       });
     } catch (error) {
-      revoked('provider_unavailable', safeMessage(error));
       throw capabilityError(
         'provider_unavailable',
         `Kimi ACP provider/session is unavailable: ${safeMessage(error)}`,
       );
     }
     if (typeof created?.sessionId !== 'string' || created.sessionId === '') {
-      revoked('provider_unavailable', 'session/new did not return a sessionId');
       throw capabilityError(
         'provider_unavailable',
         'Kimi ACP session/new did not return a sessionId',
@@ -1015,10 +1017,6 @@ export const createKimiAcpAdapter = (options = {}) => {
       rpc,
     );
     if (!selected.ok) {
-      revoked(
-        selected.code || 'model_config_unavailable',
-        selected.message || 'session/new did not expose a usable model',
-      );
       throw capabilityError(
         selected.code || 'model_config_unavailable',
         selected.message || 'Kimi ACP session model configuration is unavailable',
@@ -1028,10 +1026,6 @@ export const createKimiAcpAdapter = (options = {}) => {
       Array.isArray(profile.models)
       && JSON.stringify(profile.models) !== JSON.stringify(selected.models)
     ) {
-      revoked(
-        'capability_mismatch',
-        'session/new model catalog does not match the trusted profile',
-      );
       throw capabilityError(
         'capability_mismatch',
         'Kimi ACP session model catalog does not match the trusted profile',
@@ -1041,10 +1035,6 @@ export const createKimiAcpAdapter = (options = {}) => {
       profile.defaultModel
       && profile.defaultModel !== selected.model
     ) {
-      revoked(
-        'capability_mismatch',
-        `session/new effective model ${selected.model} does not match configured model ${profile.defaultModel}`,
-      );
       throw capabilityError(
         'capability_mismatch',
         'Kimi ACP effective model does not match the trusted profile',
@@ -1094,10 +1084,6 @@ export const createKimiAcpAdapter = (options = {}) => {
       },
     );
     if (!measured.ok) {
-      revoked(
-        'capability_invalid',
-        measured.receipt?.error?.message || 'measured Kimi capability is invalid',
-      );
       throw capabilityError(
         'capability_invalid',
         measured.receipt?.error?.message || 'measured Kimi capability is invalid',
@@ -1564,7 +1550,7 @@ export const createKimiAcpAdapter = (options = {}) => {
             });
           } catch (error) {
             if (error?.capabilityFailure === true) {
-              revoked(error.adapterCode, safeMessage(error));
+              revoked(error.adapterCode, safeMessage(error), { onlyWithoutSessions: true });
               outcome = failure(
                 'capability_unavailable',
                 error.adapterCode,
@@ -1594,7 +1580,7 @@ export const createKimiAcpAdapter = (options = {}) => {
         }
       } catch (error) {
         if (error?.capabilityFailure === true) {
-          revoked(error.adapterCode, safeMessage(error));
+          revoked(error.adapterCode, safeMessage(error), { onlyWithoutSessions: true });
           outcome = failure(
             'capability_unavailable',
             error.adapterCode,
@@ -1628,14 +1614,13 @@ export const createKimiAcpAdapter = (options = {}) => {
       }
       if (probeWorkspace) {
         try {
-          await rm(probeWorkspace, { recursive: true, force: true });
+          await removeProbeWorkspace(probeWorkspace);
         } catch (error) {
           cleanupError ||= error;
         }
       }
       if (cleanupError) {
         const message = `Kimi probe cleanup failed: ${safeMessage(cleanupError)}`;
-        revoked('probe_cleanup_failed', message);
         return failure(
           'capability_unavailable',
           'probe_cleanup_failed',
@@ -1681,9 +1666,25 @@ export const createKimiAcpAdapter = (options = {}) => {
       }
       const fenceCheck = await validateExecutionFence(context, cwd);
       if (!fenceCheck.ok) return fenceCheck;
+      let initializedResponse = null;
+      let rpc = null;
+      let createdSessionId = null;
+      let released = false;
+      const releaseProviderSession = async () => {
+        if (released || !createdSessionId || !rpc) return;
+        released = true;
+        if (!initializedResponse?.agentCapabilities?.sessionCapabilities?.close) {
+          return;
+        }
+        try {
+          await rpc.request('session/close', { sessionId: createdSessionId });
+        } catch {
+          // Best-effort cleanup must not replace the operation failure.
+        }
+      };
       try {
-        await ensureInitialized(fenceCheck);
-        const rpc = await ensureTransport(fenceCheck);
+        initializedResponse = await ensureInitialized(fenceCheck);
+        rpc = await ensureTransport(fenceCheck);
         const created = await rpc.request('session/new', {
           cwd,
           additionalDirectories: [],
@@ -1692,6 +1693,7 @@ export const createKimiAcpAdapter = (options = {}) => {
         if (typeof created?.sessionId !== 'string' || created.sessionId === '') {
           return modelConfigFailure('session/new did not return a sessionId');
         }
+        createdSessionId = created.sessionId;
         const selected = await selectModel(
           created.sessionId,
           created.configOptions,
@@ -1700,6 +1702,7 @@ export const createKimiAcpAdapter = (options = {}) => {
           fenceCheck,
         );
         if (!selected.ok) {
+          await releaseProviderSession();
           return {
             ...selected,
             result: null,
@@ -1772,6 +1775,7 @@ export const createKimiAcpAdapter = (options = {}) => {
           session,
         });
       } catch (error) {
+        await releaseProviderSession();
         const mapped = transportFailure(error, 'session/new');
         if (mapped.code === 'provider_unavailable') {
           revoked('provider_unavailable', mapped.message);

@@ -3355,6 +3355,40 @@ test('default_command_runner_reports_stdout_lines_before_process_completion', as
   ]);
 });
 
+test('default_command_runner_preserves_multibyte_utf8_across_chunks', async () => {
+  const observed = [];
+  const result = await defaultCommandRunner({
+    binary: process.execPath,
+    args: [
+      '-e',
+      "const bytes = Buffer.from('中文🙂\\n第二行\\n'); process.stdout.write(bytes.subarray(0, 2)); setTimeout(() => process.stdout.write(bytes.subarray(2)), 25);",
+    ],
+    cwd: ROOT,
+    env: commandRunnerEnv(),
+    input: null,
+    signal: null,
+    onStdoutLine: (line) => observed.push(line),
+  });
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout, '中文🙂\n第二行\n');
+  assert.equal(result.stderr, '');
+  assert.deepEqual(observed, ['中文🙂', '第二行']);
+
+  const stderrResult = await defaultCommandRunner({
+    binary: process.execPath,
+    args: [
+      '-e',
+      "const bytes = Buffer.from('错误🙂\\n详细'); process.stderr.write(bytes.subarray(0, 4)); setTimeout(() => process.stderr.write(bytes.subarray(4)), 25);",
+    ],
+    cwd: ROOT,
+    env: commandRunnerEnv(),
+    input: null,
+    signal: null,
+  });
+  assert.equal(stderrResult.exitCode, 0);
+  assert.equal(stderrResult.stderr, '错误🙂\n详细');
+});
+
 test('command_runner_without_line_observer_keeps_baseline_stdout_semantics', async () => {
   const result = await defaultCommandRunner({
     binary: process.execPath,

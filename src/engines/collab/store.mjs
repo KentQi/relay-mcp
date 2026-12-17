@@ -3468,13 +3468,15 @@ const findDurableRunEvidence = async (root) => {
   return evidence.sort((left, right) => left.runId.localeCompare(right.runId));
 };
 
-const findDurableRunViolation = (evidence, bindings) => {
+const findDurableRunViolation = (evidence, bindings, context = {}) => {
   const records = bindings.filter((record) => record.runId === evidence.runId);
   const ambiguous = (detail) => ({
     allowed: false,
     code: 'durable_run_authority_ambiguous',
     runId: evidence.runId,
     task: evidence.task || null,
+    causeCode: evidence.causeCode || null,
+    reason: evidence.reason || detail,
     message: `durable collaboration authority for ${evidence.runId} is ambiguous: ${detail}`,
   });
 
@@ -3495,7 +3497,20 @@ const findDurableRunViolation = (evidence, bindings) => {
   }
   if (evidence.authority === 'worktree') {
     if (records.length === 0) {
-      if (evidence.status === 'preparing') return null;
+      if (evidence.status === 'preparing') {
+        const operation = context.operation || '';
+        const task = context.task || '';
+        const rootOperation = context.rootOperation === true;
+        const unrelatedTask = Boolean(task && evidence.task && task !== evidence.task);
+        if (rootOperation || unrelatedTask) return null;
+        return {
+          allowed: false,
+          code: 'binding_store_missing_durable_run',
+          runId: evidence.runId,
+          task: evidence.task || null,
+          message: `worktree run ${evidence.runId} for task ${JSON.stringify(evidence.task)} is still preparing without a binding; legacy ${operation || 'write'} for that task remains blocked until the start settles`,
+        };
+      }
       return {
         allowed: false,
         code: 'binding_store_missing_durable_run',
@@ -5641,7 +5656,11 @@ export const checkLegacyWriter = async ({
     };
   }
   const durableViolation = current.durableEvidence
-    ?.map((evidence) => findDurableRunViolation(evidence, current.bindings))
+    ?.map((evidence) => findDurableRunViolation(evidence, current.bindings, {
+      operation,
+      task,
+      rootOperation: rootOperations.has(operation),
+    }))
     .find(Boolean);
   if (durableViolation) {
     return {
