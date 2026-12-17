@@ -6017,7 +6017,11 @@ const selfTestPreflight = async (parsed) => {
       },
     });
     assert.equal(freshReportGateCalls, 1);
-    assert.equal(freshReportPreflight.status, 'verified');
+    assert.equal(
+      freshReportPreflight.status,
+      'verified',
+      `${freshReportPreflight.code}: ${freshReportPreflight.message}`,
+    );
     assert.equal(freshReportPreflight.evidencePath, null);
     assert.equal(freshReportPreflight.evidenceRetained, false);
     const offlineReportRoot = path.join(root, 'offline-report');

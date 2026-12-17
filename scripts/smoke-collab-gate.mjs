@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, readFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -794,6 +794,7 @@ test('gate_source_binding_producer_classifies_real_git_tracked_untracked_and_ign
     git('commit', '-qm', 'initial');
 
     const clean = inspectGitSourceBinding(repo);
+    assert.equal(clean.root, await realpath(repo));
     assert.equal(clean.contract, SOURCE_BINDING_CONTRACT);
     assert.equal(clean.trackedClean, true);
     assert.equal(clean.workspaceClean, true);

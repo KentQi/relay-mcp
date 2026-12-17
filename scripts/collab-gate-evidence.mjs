@@ -201,7 +201,8 @@ export const isCleanSourceBinding = (binding) => (
 const truncateGitOutput = (value) => String(value || '').trim().slice(0, 500);
 
 export const inspectGitSourceBinding = (repoRoot, { timeoutMs = 60_000 } = {}) => {
-  const sourceRoot = realpathSync(path.resolve(repoRoot));
+  // Use the native resolver so Windows 8.3 short temp paths match fs.promises.realpath.
+  const sourceRoot = realpathSync.native(path.resolve(repoRoot));
   const runGit = (args) => spawnSync('git', ['-C', sourceRoot, ...args], {
     cwd: sourceRoot,
     encoding: 'utf8',
