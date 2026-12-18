@@ -4758,19 +4758,19 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
       },
     });
     // Wait until the slow command is durably accepted (and therefore sleeping
-    // on its delay) before starting the responsiveness measurement.
+    // on its delay) before starting the responsiveness measurement. Read the
+    // store directly so the probe itself is not part of the control-plane load.
     let slowAccepted = false;
-    const slowAcceptDeadline = Date.now() + (process.env.CI ? 10_000 : 3_000);
+    const slowAcceptDeadline = Date.now() + (process.env.CI ? 5_000 : 2_000);
     while (!slowAccepted && Date.now() < slowAcceptDeadline) {
-      const receipt = await callCoordinator(root, {
-        kind: 'test_receipt',
-        runId: 'run-coordinator',
-        commandKey: 'slow-command',
-      }, { timeoutMs: Math.max(500, controlBudgetMs) }).catch(() => null);
-      if (receipt?.ok === true) {
+      const recovered = await store.recover('run-coordinator').catch(() => null);
+      if (
+        recovered?.state?.acceptedCommands?.['slow-command']?.receipt?.requestId
+        === 'request-slow'
+      ) {
         slowAccepted = true;
       } else {
-        await sleep(10);
+        await sleep(5);
       }
     }
     assert.equal(slowAccepted, true, 'slow test command was not accepted before the control-plane probe');
