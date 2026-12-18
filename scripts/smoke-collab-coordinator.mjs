@@ -4726,10 +4726,17 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
     assert.equal(replayed.receipt.status, 'accepted');
     assert.equal(replayed.receipt.requestId, 'request-disconnect');
 
-    // Hosted CI runners are noisy; scale the slow-command delay and the control
-    // budget together so serialized control calls still exceed the budget.
-    const slowDelayMs = process.env.CI ? 1_500 : 350;
-    const controlBudgetMs = process.env.CI ? 1_000 : 250;
+    // Hosted CI runners are noisy, and native Windows adds PowerShell-backed
+    // ACL and process-identity probes to every store transaction. Scale the
+    // slow-command delay and the control budget together so serialized control
+    // calls still exceed the budget while slower hosts do not flake.
+    const windowsHost = process.platform === 'win32';
+    const slowDelayMs = process.env.CI
+      ? (windowsHost ? 4_000 : 1_500)
+      : (windowsHost ? 2_500 : 350);
+    const controlBudgetMs = process.env.CI
+      ? (windowsHost ? 2_500 : 1_000)
+      : (windowsHost ? 1_500 : 250);
     const slow = connectOnce({
       socketPath: endpoint.socketPath,
       token: endpoint.token,
@@ -4750,7 +4757,23 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
         delayMs: slowDelayMs,
       },
     });
-    await sleep(20);
+    // Wait until the slow command is durably accepted (and therefore sleeping
+    // on its delay) before starting the responsiveness measurement.
+    let slowAccepted = false;
+    const slowAcceptDeadline = Date.now() + (process.env.CI ? 10_000 : 3_000);
+    while (!slowAccepted && Date.now() < slowAcceptDeadline) {
+      const receipt = await callCoordinator(root, {
+        kind: 'test_receipt',
+        runId: 'run-coordinator',
+        commandKey: 'slow-command',
+      }, { timeoutMs: Math.max(500, controlBudgetMs) }).catch(() => null);
+      if (receipt?.ok === true) {
+        slowAccepted = true;
+      } else {
+        await sleep(10);
+      }
+    }
+    assert.equal(slowAccepted, true, 'slow test command was not accepted before the control-plane probe');
     const startedAt = performance.now();
     const controlCall = (label, body) => callCoordinator(root, body, {
       timeoutMs: controlBudgetMs,
