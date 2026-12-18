@@ -156,6 +156,8 @@ node scripts/e2e-collab.mjs --plan
 
 P8 三个真实 harness 的验收当前不可用。验收入口会等待外部进程执行和网络隔离得到验证；离线闸门通过只提供 P1–P7 证据。可以用 `--plan` 查看真实验收场景和前置条件。
 
+运行 `node scripts/e2e-collab.mjs --check-p8` 可查看当前机器的阻断项，不读取账号配置或启动模型。Windows 11 x64 和 Ubuntu 24.04 的普通用户可按[实机验收说明](docs/04-test/24-acceptance-pr15-native-v1.0.md)执行 `node scripts/accept-collab-platform.mjs`。Windows 的支持范围取决于实机结果。Linux 的 bubblewrap 后端仅用于冻结候选副本，不能给参与者授予写权限或网络权限。
+
 #### 启用、升级、禁用与卸载
 
 - **启用**：`relay_sync` 只补齐静态 `collab.legacyWriterGuardVersion`，不会自行启动协调器或取得写权。空 `.relay/collab/` 目录不等于存在绑定；实际 `start` 仍需受信 host 配置、用户 `startGrant` 和逐参与者能力证据，成功后以返回的 `runId` 查询。

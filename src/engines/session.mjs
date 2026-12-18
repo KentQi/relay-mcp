@@ -1658,6 +1658,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
           );
         }
         const checked = await validateCollabExecutionFenceHandle(isolation.fence, {
+          candidateAcceptance: true,
           workspaceRoot: isolation.workspaceRoot,
           writeScope: isolation.writeScope,
           factoryVerified: isolation.fenceFactoryVerified === true,

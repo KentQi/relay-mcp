@@ -27,6 +27,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   COLLAB_GATE_SUITES,
+  OFFLINE_CONTAINMENT,
   OFFLINE_GATE_CONTRACT,
   OFFLINE_GATE_MAX_AGE_MS,
   OFFLINE_GATE_MAX_CLOCK_SKEW_MS,
@@ -1322,10 +1323,12 @@ const HELP_TEXT = [
   'Usage:',
   '  node scripts/e2e-collab.mjs --help',
   '  node scripts/e2e-collab.mjs --plan',
+  '  node scripts/e2e-collab.mjs --check-p8',
   '  node scripts/e2e-collab.mjs --real --acceptance-root <dir> --report <file> --profiles <file>',
   '  node scripts/e2e-collab.mjs --self-test',
   '',
   '--plan prints the P8 scenarios. --self-test uses local test fixtures.',
+  '--check-p8 diagnoses platform and provider boundaries without opening profiles or starting suites.',
   'Without --real this command starts no provider.',
   'Real acceptance is currently unavailable pending verified execution and network containment.',
   '--real is reserved for the gated P8 workflow.',
@@ -1391,6 +1394,11 @@ const parseArgs = (argv) => {
 
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
+    if (flag === '--check-p8') {
+      if (argv.length !== 1) throw new Error('--check-p8 must be used alone');
+      parsed.checkP8 = true;
+      continue;
+    }
     if (flag === '--help' || flag === '-h') parsed.help = true;
     else if (flag === '--plan') parsed.plan = true;
     else if (flag === '--self-test') parsed.selfTest = true;
@@ -7325,6 +7333,16 @@ const selfTest = async () => {
   const missing = await inspectRequiredFiles('/path/that/does/not/exist');
   assert.deepEqual(missing, [...REQUIRED_SOURCE_FILES]);
   const planned = await runChildForSelfTest(['--plan']);
+  const diagnostic = await runChildForSelfTest(['--check-p8']);
+  assert.equal(diagnostic.code, 1, diagnostic.stderr);
+  const preflight = JSON.parse(diagnostic.stdout);
+  assert.equal(preflight.status, 'blocked');
+  assert.equal(preflight.providerRunsStarted, false);
+  assert.equal(preflight.profileRead, false);
+  assert.equal(preflight.containment.realAcceptanceEligible, false);
+  assert.deepEqual(preflight.capabilities, p8Capabilities.capabilities);
+  const mixed = await runChildForSelfTest(['--check-p8', '--real']);
+  assert.equal(mixed.code, 2);
   assert.equal(planned.code, 0, planned.stderr);
   const plan = JSON.parse(planned.stdout);
   assert.equal(plan.providerRunsStarted, false);
@@ -7848,6 +7866,29 @@ const main = async () => {
 
   if (args.help) {
     console.log(HELP_TEXT);
+    return;
+  }
+  if (args.checkP8) {
+    const p8 = await inspectP8Capabilities();
+    const statuses = capabilityStatusesForPlatform(loadCaseInventory({ root: ROOT }));
+    const unavailable = Object.entries(statuses)
+      .filter(([, item]) => item.status !== 'ready' && item.positiveCases.length > 0)
+      .map(([name, item]) => ({
+        name, reason: item.reasonCode, cases: item.positiveCases.length,
+      }));
+    const blocked = unavailable.length > 0 || p8.status !== 'ready'
+      || !OFFLINE_CONTAINMENT.realAcceptanceEligible;
+    console.log(JSON.stringify({
+      mode: 'check-p8',
+      status: blocked ? 'blocked' : 'requires_full_gate',
+      platform: process.platform,
+      providerRunsStarted: p8.providerExecutionsStarted,
+      profileRead: false,
+      containment: OFFLINE_CONTAINMENT,
+      unavailable,
+      capabilities: p8.capabilities,
+    }, null, 2));
+    process.exitCode = blocked ? 1 : 0;
     return;
   }
   if (args.selfTest) {

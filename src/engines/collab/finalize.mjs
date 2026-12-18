@@ -19,7 +19,7 @@ import {
   makeCollabReceipt,
 } from './contract.mjs';
 import {
-  createCollabExecutionFence,
+  createCandidateExecutionFence,
   isTrustedCollabExecutionFence,
   validateCollabExecutionFenceHandle,
 } from './execution-fence.mjs';
@@ -817,7 +817,7 @@ export class CollabFinalizer {
     sessionEnd = collabSessionEnd,
     verifyPublishedGit = sessionEnd === collabSessionEnd,
     now = () => Date.now(),
-    executionFenceFactory = createCollabExecutionFence,
+    executionFenceFactory = createCandidateExecutionFence,
     acceptanceWorkspaceCleanup = rm,
     hooksCleanup = rmdir,
   } = {}) {
@@ -2262,10 +2262,12 @@ export class CollabFinalizer {
         );
       }
       const checked = await validateCollabExecutionFenceHandle(created.fence, {
+        candidateAcceptance: true,
         workspaceRoot: workspaceReal,
         writeScope,
         factoryVerified: true,
-        captureIdentity: !isTrustedCollabExecutionFence(created.fence),
+        captureIdentity: this.executionFenceFactory !== createCandidateExecutionFence
+          && !isTrustedCollabExecutionFence(created.fence),
       });
       if (!checked.ok) {
         fail(

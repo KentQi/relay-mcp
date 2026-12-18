@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { lstat, realpath } from 'node:fs/promises';
+import { lstat, readlink, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -11,7 +11,11 @@ import {
 
 const execFileAsync = promisify(execFile);
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
+const BWRAP = '/usr/bin/bwrap';
 const TRUSTED_FENCE_IDENTITY = new WeakMap();
+// Candidate snapshots are disposable. Their whole-tree write access must never
+// qualify as a participant's scoped writer or as provider egress authority.
+const LINUX_CANDIDATE_IDENTITY = new WeakMap();
 const DIRECTORY_IDENTITY_FIELDS = Object.freeze([
   'dev',
   'ino',
@@ -185,16 +189,18 @@ export const validateCollabExecutionFenceHandle = async (
     factoryVerified = false,
     trustedIdentity = null,
     captureIdentity = false,
+    candidateAcceptance = false,
   } = {},
 ) => {
-  const brandedFence = isTrustedCollabExecutionFence(value);
+  const linuxCandidate = candidateAcceptance && LINUX_CANDIDATE_IDENTITY.has(value);
+  const brandedFence = linuxCandidate || isTrustedCollabExecutionFence(value);
   const executable = typeof value?.wrapInvocation === 'function';
   if (
     (!brandedFence && factoryVerified !== true)
     || !value
     || typeof value !== 'object'
     || value.verified !== true
-    || value.backend !== 'sandbox-exec'
+    || value.backend !== (linuxCandidate ? 'bubblewrap' : 'sandbox-exec')
     || value.network !== false
     || value.networkPolicy !== 'denied'
     || typeof value.workspaceRoot !== 'string'
@@ -265,7 +271,7 @@ export const validateCollabExecutionFenceHandle = async (
   });
   if (!captureIdentity) {
     const expectedIdentity = brandedFence
-      ? TRUSTED_FENCE_IDENTITY.get(value)
+      ? (linuxCandidate ? LINUX_CANDIDATE_IDENTITY : TRUSTED_FENCE_IDENTITY).get(value)
       : trustedIdentity;
     if (!expectedIdentity) {
       return sessionFenceMismatch('execution fence filesystem identity is unavailable');
@@ -578,6 +584,100 @@ const validateFenceProfile = ({
 
 export const preflightCollabExecutionFence = (input = {}) =>
   validateFenceProfile(input);
+
+// Only the finalizer creates this private sibling pair after validating and
+// copying the frozen tree without Git metadata, credentials or dependencies.
+export const createCandidateExecutionFence = async (input) => {
+  if (process.platform !== 'linux') return createCollabExecutionFence(input);
+  const unavailable = (message) =>
+    failure('capability_unavailable', 'capability_unavailable', message);
+  if (
+    input.network !== false || input.networkPolicy !== 'denied'
+    || input.readMode !== 'workspace' || input.readPaths?.length
+    || !Array.isArray(input.denyReadRoots) || !existsSync(BWRAP)
+    || process.getuid() === 0
+  ) return unavailable('Linux candidate acceptance requires unprivileged offline bubblewrap');
+
+  try {
+    const [workspace, temp] = await Promise.all([
+      inspectDirectoryIdentity(input.workspaceRoot),
+      inspectDirectoryIdentity(input.tempRoot),
+    ]);
+    if (!workspace.ok || !temp.ok) return unavailable('unstable candidate directory identity');
+    const root = workspace.identity.path;
+    const scratch = temp.identity.path;
+    const base = path.dirname(root);
+    const metadata = await lstat(base);
+    if (
+      !path.basename(base).startsWith('relay-collab-acceptance-')
+      || root !== path.join(base, 'workspace') || scratch !== path.join(base, 'temp')
+      || metadata.uid !== process.getuid() || (metadata.mode & 0o077) !== 0
+      || ['.git', '.relay', 'node_modules'].some((name) => existsSync(path.join(root, name)))
+    ) return unavailable('Linux acceptance requires a private candidate snapshot');
+    const scopes = normalizeScopes(root, input.writeScope);
+    if (!scopes.ok) return scopes;
+    if (!scopes.writeScope.includes('*') || scopes.writeScope.some(protectedScope)) {
+      return unavailable('invalid candidate snapshot scope');
+    }
+
+    const libraries = ['/usr/lib', '/usr/lib64'].filter((dir) => existsSync(dir));
+    const shell = await realpath('/bin/sh');
+    const node = await realpath(process.execPath);
+    const overlaps = (a, b) => a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
+    const mounts = [root, scratch, node, shell, ...libraries];
+    if (input.denyReadRoots.some((denied) =>
+      denied === '/' || mounts.some((mount) => overlaps(denied, mount)))) {
+      return unavailable('candidate mounts overlap a denied host path');
+    }
+    const prefix = [
+      '--die-with-parent', '--new-session', '--unshare-user', '--disable-userns',
+      '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-net',
+      '--cap-drop', 'ALL', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
+      ...libraries.flatMap((dir) => [
+        '--ro-bind', dir, dir, '--symlink', dir, '/' + path.basename(dir),
+      ]),
+      '--ro-bind', shell, '/bin/sh', '--ro-bind', node, '/bin/node',
+      '--bind', root, root, '--bind', scratch, scratch,
+      '--setenv', 'PATH', '/bin', '--setenv', 'HOME', scratch,
+      '--setenv', 'XDG_CONFIG_HOME', path.join(scratch, '.config'),
+      '--setenv', 'XDG_CACHE_HOME', path.join(scratch, '.cache'),
+      '--setenv', 'XDG_DATA_HOME', path.join(scratch, '.local', 'share'),
+      '--setenv', 'npm_config_cache', path.join(scratch, '.npm'),
+      '--chdir', root, '--',
+    ];
+    const wrapInvocation = ({ binary, args }) => {
+      const command = binary === process.execPath ? '/bin/node' : binary;
+      const wrapped = [...prefix, command, ...args];
+      return { binary: BWRAP, args: wrapped, argv: [BWRAP, ...wrapped] };
+    };
+    const namespaces = ['net', 'pid', 'mnt'].map((name) => '/proc/self/ns/' + name);
+    const hostNamespaces = await Promise.all(namespaces.map((file) => readlink(file)));
+    const probe = [
+      "const fs = require('node:fs');",
+      "const ids = ['net', 'pid', 'mnt'].map(name => fs.readlinkSync('/proc/self/ns/' + name));",
+      "process.stdout.write(JSON.stringify(ids));",
+    ].join('\n');
+    const { stdout } = await execFileAsync(BWRAP, [...prefix, '/bin/node', '-e', probe], {
+      env: {}, timeout: 5000, maxBuffer: 65536,
+    });
+    const isolated = JSON.parse(stdout);
+    if (!Array.isArray(isolated) || isolated.length !== hostNamespaces.length
+      || isolated.some((id, i) => typeof id !== 'string' || !id || id === hostNamespaces[i])) {
+      return unavailable('Linux candidate namespace isolation was not observed');
+    }
+    const fence = Object.freeze({
+      version: 1, verified: true, backend: 'bubblewrap',
+      workspaceRoot: root, tempRoot: scratch, writeScope: Object.freeze(scopes.writeScope),
+      network: false, networkPolicy: 'denied', wrapInvocation,
+    });
+    LINUX_CANDIDATE_IDENTITY.set(fence, Object.freeze({
+      workspace: workspace.identity, temp: temp.identity,
+    }));
+    return success('ready', { fence });
+  } catch (error) {
+    return unavailable(`Linux candidate isolation failed: ${error.message}`);
+  }
+};
 
 export const createCollabExecutionFence = async ({
   workspaceRoot,

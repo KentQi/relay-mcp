@@ -491,6 +491,12 @@ export const observeOfflineCanaries = ({ env, root, providerCommands }) => {
   return evidence;
 };
 
+export const OFFLINE_CONTAINMENT = Object.freeze({
+  arbitraryExternalExecution: 'not-enforced',
+  networkEgress: 'not-enforced',
+  realAcceptanceEligible: false,
+});
+
 export const createOfflineExecutionEnvironment = async (
   root,
   { processEnv = process.env } = {},
@@ -576,9 +582,7 @@ export const createOfflineExecutionEnvironment = async (
     sensitiveEnvironmentInherited: observeSensitiveEnvironment(env),
     environmentPolicy: 'explicit-allowlist-v1',
     temporaryHome: true,
-    arbitraryExternalExecution: 'not-enforced',
-    networkEgress: 'not-enforced',
-    realAcceptanceEligible: false,
+    ...OFFLINE_CONTAINMENT,
   };
 };
 

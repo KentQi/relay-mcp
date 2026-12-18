@@ -83,6 +83,11 @@ const FIXTURE_GIT_EMAIL = 'relay-test@example.invalid';
 const requiresSandbox = {
   skip: existsSync('/usr/bin/sandbox-exec') ? false : 'requires macOS sandbox-exec',
 };
+// Explicit Linux acceptance must fail (not skip) if bubblewrap cannot isolate.
+const requiresCandidateSandbox = process.platform === 'linux'
+  && process.env.RELAY_REQUIRE_LINUX_CANDIDATE === '1'
+  ? { skip: false }
+  : requiresSandbox;
 const {
   createCollabWorktreeManager: createSyntheticFencedCollabWorktreeManager,
 } = await loadSyntheticFencedWorktrees();
@@ -1782,7 +1787,7 @@ test('changed_approved_scope_invalidates_confirmation_before_publication', async
   assert.equal(recovered.state.confirmation, null);
 });
 
-test('test_side_effect_is_excluded_from_candidate_and_code_commit', requiresSandbox, async () => {
+test('test_side_effect_is_excluded_from_candidate_and_code_commit', requiresCandidateSandbox, async () => {
   const fixture = await setupManagedRun('side-effect', {
     acceptance: 'test:scripts/acceptance.mjs',
     files: {
@@ -1857,7 +1862,7 @@ echo fired > ${JSON.stringify(hookSentinel)}
   assert.equal(committedPaths.includes('scripts/test-side-effect.txt'), false);
 });
 
-test('candidate_tests_cannot_read_host_credentials', requiresSandbox, async () => {
+test('candidate_tests_cannot_read_host_credentials', requiresCandidateSandbox, async () => {
   const hostArea = tempRoot('candidate-host-credentials');
   const credentialPath = path.join(hostArea, 'fixture-credential.txt');
   const controlWitnessPath = path.join(hostArea, 'control-witness.json');
@@ -2012,7 +2017,7 @@ test('candidate_tests_cannot_read_host_credentials', requiresSandbox, async () =
   );
 });
 
-test('candidate_tests_cannot_reach_network', requiresSandbox, async (t) => {
+test('candidate_tests_cannot_reach_network', requiresCandidateSandbox, async (t) => {
   const hostArea = tempRoot('candidate-network-control');
   const controlWitnessPath = path.join(hostArea, 'control-witness.json');
   const controlObservationPath = path.join(hostArea, 'control-observations.jsonl');
@@ -2214,7 +2219,7 @@ test('candidate_tests_cannot_reach_network', requiresSandbox, async (t) => {
   assert.doesNotMatch(sessionOutput, new RegExp(`${marker} .*"reachable":true`));
 });
 
-test('frozen_candidate_tests_cannot_modify_publish_roots', requiresSandbox, async () => {
+test('frozen_candidate_tests_cannot_modify_publish_roots', requiresCandidateSandbox, async () => {
   const hostArea = tempRoot('candidate-publish-root-control');
   const controlWitnessPath = path.join(hostArea, 'control-witness.json');
   const controlObservationPath = path.join(hostArea, 'control-observations.jsonl');
@@ -2998,7 +3003,7 @@ test('candidate_acceptance_uses_private_fenced_copy_and_scrubbed_environment', a
   );
 });
 
-test('candidate_exact_whitelisted_npm_test_uses_staged_runtime', requiresSandbox, async () => {
+test('candidate_exact_whitelisted_npm_test_uses_staged_runtime', requiresCandidateSandbox, async () => {
   let runtimeOutput = '';
   const fixture = await setupManagedRun('candidate-whitelisted-npm-runtime', {
     acceptance: 'test:npm test',
