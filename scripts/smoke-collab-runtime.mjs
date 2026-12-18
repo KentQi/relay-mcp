@@ -5841,28 +5841,69 @@ test('scheduler_durable_ack_survives_provider_log_compaction_before_delayed_resu
       code: 'permission_recovery_mismatch',
       message: 'simulated recovery evidence unavailable',
     });
-    const fencedRetry = await harness.scheduler.authorize({
-      root: harness.root,
-      action: 'authorize',
-      runId,
-      approvalId: approval.approvalId,
-      decision: 'deny',
-      requestId: 'durable-ack-first-call',
-    }, { identity: user });
-    assert.equal(fencedRetry.status, 'effect_unknown', JSON.stringify(fencedRetry));
-    assert.equal(fencedRetry.code, 'effect_unknown');
-    assert.equal(
-      dispatchAttempts,
-      1,
-      'decision_delivered retry must not re-enter provider dispatch',
-    );
-    const afterRetry = await harness.store.recover(runId);
-    const fencedIntent = afterRetry.state.run.scheduler.authorizationIntents[
-      approval.approvalId
-    ];
-    assert.equal(fencedIntent.status, 'decision_delivered', JSON.stringify(fencedIntent));
-    assert.equal(fencedIntent.receipt.status, 'effect_unknown');
-    harness.scheduler.runtime.reconcilePermissionDecision = reconcilePermissionDecision;
+    try {
+      const conflictingDecision = await harness.scheduler.authorize({
+        root: harness.root,
+        action: 'authorize',
+        runId,
+        approvalId: approval.approvalId,
+        decision: 'allow',
+        requestId: 'durable-ack-first-call',
+      }, { identity: user });
+      assert.equal(conflictingDecision.status, 'rejected', JSON.stringify(conflictingDecision));
+      assert.equal(conflictingDecision.code, 'decision_conflict', JSON.stringify(conflictingDecision));
+      assert.equal(dispatchAttempts, 1, 'conflicting decision must not dispatch');
+
+      const conflictingRequest = await harness.scheduler.authorize({
+        root: harness.root,
+        action: 'authorize',
+        runId,
+        approvalId: approval.approvalId,
+        decision: 'deny',
+        requestId: 'durable-ack-conflicting-new-call',
+      }, { identity: user });
+      assert.equal(conflictingRequest.status, 'rejected', JSON.stringify(conflictingRequest));
+      assert.equal(conflictingRequest.code, 'decision_conflict', JSON.stringify(conflictingRequest));
+      assert.equal(dispatchAttempts, 1, 'new request id must not dispatch');
+
+      const wrongUser = await harness.scheduler.authorize({
+        root: harness.root,
+        action: 'authorize',
+        runId,
+        approvalId: approval.approvalId,
+        decision: 'deny',
+        requestId: 'durable-ack-first-call',
+      }, {
+        identity: { kind: 'user', id: 'user-2', authenticated: true },
+      });
+      assert.equal(wrongUser.status, 'rejected', JSON.stringify(wrongUser));
+      assert.equal(wrongUser.code, 'unauthorized', JSON.stringify(wrongUser));
+      assert.equal(dispatchAttempts, 1, 'wrong user must not dispatch');
+
+      const fencedRetry = await harness.scheduler.authorize({
+        root: harness.root,
+        action: 'authorize',
+        runId,
+        approvalId: approval.approvalId,
+        decision: 'deny',
+        requestId: 'durable-ack-first-call',
+      }, { identity: user });
+      assert.equal(fencedRetry.status, 'effect_unknown', JSON.stringify(fencedRetry));
+      assert.equal(fencedRetry.code, 'effect_unknown');
+      assert.equal(
+        dispatchAttempts,
+        1,
+        'decision_delivered retry must not re-enter provider dispatch',
+      );
+      const afterRetry = await harness.store.recover(runId);
+      const fencedIntent = afterRetry.state.run.scheduler.authorizationIntents[
+        approval.approvalId
+      ];
+      assert.equal(fencedIntent.status, 'decision_delivered', JSON.stringify(fencedIntent));
+      assert.equal(fencedIntent.receipt.status, 'effect_unknown');
+    } finally {
+      harness.scheduler.runtime.reconcilePermissionDecision = reconcilePermissionDecision;
+    }
 
     officialEvents.splice(
       0,

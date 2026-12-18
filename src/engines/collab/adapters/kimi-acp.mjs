@@ -670,7 +670,9 @@ export const createKimiAcpAdapter = (options = {}) => {
         ? () => {}
         : (error) => {
             if (generation !== activeTransportGeneration) return;
-            revoked('transport_error', safeMessage(error));
+            revoked('transport_error', safeMessage(error), {
+              onlyWithoutSessions: true,
+            });
           },
       cwd,
       purpose,
@@ -776,7 +778,9 @@ export const createKimiAcpAdapter = (options = {}) => {
     } catch (error) {
       initializePromise = null;
       if (error?.capabilityFailure === true) {
-        revoked(error.adapterCode, safeMessage(error));
+        revoked(error.adapterCode, safeMessage(error), {
+          onlyWithoutSessions: true,
+        });
       }
       throw error;
     }
@@ -785,7 +789,9 @@ export const createKimiAcpAdapter = (options = {}) => {
   function handleProtocolError(error) {
     protocolFailure = new Error(`Kimi ACP transport protocol failure: ${safeMessage(error)}`);
     protocolFailure.rpcCode = errorCode(error) || 'protocol_error';
-    revoked('transport_protocol_error', safeMessage(protocolFailure));
+    revoked('transport_protocol_error', safeMessage(protocolFailure), {
+      onlyWithoutSessions: true,
+    });
   }
 
   const validateSession = (session, { allowTransportRotation = false } = {}) => {
@@ -1044,6 +1050,8 @@ export const createKimiAcpAdapter = (options = {}) => {
     if (response.agentCapabilities?.sessionCapabilities?.close) {
       await rpc.request('session/close', {
         sessionId: created.sessionId,
+      }, {
+        timeoutMs: Math.min(controlTimeoutMs, 5_000),
       });
       sessionClosed = true;
     }
@@ -1677,7 +1685,9 @@ export const createKimiAcpAdapter = (options = {}) => {
           return;
         }
         try {
-          await rpc.request('session/close', { sessionId: createdSessionId });
+          await rpc.request('session/close', { sessionId: createdSessionId }, {
+            timeoutMs: Math.min(controlTimeoutMs, 5_000),
+          });
         } catch {
           // Best-effort cleanup must not replace the operation failure.
         }
@@ -1778,7 +1788,9 @@ export const createKimiAcpAdapter = (options = {}) => {
         await releaseProviderSession();
         const mapped = transportFailure(error, 'session/new');
         if (mapped.code === 'provider_unavailable') {
-          revoked('provider_unavailable', mapped.message);
+          revoked('provider_unavailable', mapped.message, {
+            onlyWithoutSessions: true,
+          });
         }
         return mapped;
       }
@@ -2512,6 +2524,8 @@ export const createKimiAcpAdapter = (options = {}) => {
         if (initializedResponse.agentCapabilities?.sessionCapabilities?.close) {
           await rpc.request('session/close', {
             sessionId: session.officialSessionId,
+          }, {
+            timeoutMs: Math.min(controlTimeoutMs, 5_000),
           });
         }
         session.closed = true;

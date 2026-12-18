@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Local native evidence for T088. Never authorizes P8 or changes the relay ledger.
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { run } from 'node:test';
@@ -52,6 +52,16 @@ const suite = async (file, required, selectedOnly = false) => {
 console.log('Local report', output);
 try {
   if (process.argv.length !== 2) throw new Error('No arguments expected');
+  if (Number(process.versions.node.split('.')[0]) !== 24) {
+    throw new Error(`Run with Node.js 24 (found ${process.version})`);
+  }
+  const nodeDirectory = path.dirname(process.execPath);
+  const bundledNpm = process.platform === 'win32'
+    ? path.join(nodeDirectory, 'npm.cmd')
+    : path.resolve(nodeDirectory, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  if (!existsSync(bundledNpm)) {
+    throw new Error(`Node.js 24 bundled npm was not found at ${bundledNpm}`);
+  }
   report.source = source();
   report.git = command('git', '--version');
   if (process.platform === 'win32') {
@@ -108,6 +118,9 @@ try {
       'candidate_tests_cannot_reach_network',
       'frozen_candidate_tests_cannot_modify_publish_roots',
       'candidate_exact_whitelisted_npm_test_uses_staged_runtime',
+    ], true);
+    await suite('smoke-collab-boundaries.mjs', [
+      '_native_linux_proc_fd_artifact_capability_reads_and_verifies_or_fails_closed',
     ], true);
   } else throw new Error('Expected Windows 11 x64 or Ubuntu 24.04');
   report.endSource = source();

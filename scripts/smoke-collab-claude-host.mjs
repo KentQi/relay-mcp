@@ -1439,6 +1439,61 @@ test('claude_host_auto_denies_and_cleans_up_an_expired_real_mcp_request', async 
   assert.equal(lateDecision.result.code, 'approval_expired');
 });
 
+test('claude_host_releases_a_permission_registered_during_broker_close', async (t) => {
+  const { createClaudePermissionHostAdapter } = await loadHostAdapter();
+  const fake = await createFakeClaude(t, 'unused');
+  let closeInjected = false;
+  const permissionBrokerFactory = async (options) => {
+    const broker = await createPermissionBroker(options);
+    return {
+      ...broker,
+      async close() {
+        if (!closeInjected) {
+          closeInjected = true;
+          const response = options.onPermission({
+            tool_name: 'Read',
+            input: { file_path: path.join(ROOT, 'registered-during-close.txt') },
+            tool_use_id: 'toolu-registered-during-close',
+          }, () => {});
+          response.catch(() => {});
+        }
+        await new Promise((resolve) => setImmediate(resolve));
+        return broker.close();
+      },
+    };
+  };
+  const adapter = createClaudePermissionHostAdapter({
+    binary: fake.binary,
+    profile: trustedProfile(),
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(completionEvents(HOST_SESSION_ID)),
+      stderr: '',
+    }),
+    permissionBrokerFactory,
+    permissionTtlMs: 5000,
+    terminationGraceMs: 250,
+  });
+  const session = await openSession(adapter);
+  const result = await adapter.startTurn(session, {
+    runId: 'run-1',
+    nodeId: 'node-close-permission',
+    turnId: 'turn-close-permission',
+    messages: [{ messageId: 'msg-close-permission', body: 'finish while a late frame arrives' }],
+    inputRefs: [],
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.equal(closeInjected, true);
+  assert.equal(adapter.getPendingPermissionCount(), 0);
+  assert.equal(result.turn.permissionRequests.length, 0);
+  assert.equal(
+    result.turn.events.some((event) => event.type === 'permission_request'),
+    false,
+  );
+});
+
 test('claude_host_cancels_the_process_group_and_cleans_the_broker', async (t) => {
   const { createClaudePermissionHostAdapter } = await loadHostAdapter();
   const fake = await createFakeClaude(t, 'one-read');

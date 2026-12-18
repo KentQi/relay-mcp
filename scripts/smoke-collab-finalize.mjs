@@ -2982,6 +2982,11 @@ test('candidate_acceptance_uses_private_fenced_copy_and_scrubbed_environment', a
       JSON.stringify({ observation, fenceInput }),
     );
     assert.notEqual(observation.home, os.homedir());
+    assert.ok(
+      observation.home === fenceInput.tempRoot
+      || observation.home.startsWith(`${fenceInput.tempRoot}${path.sep}`),
+      JSON.stringify({ observation, fenceInput }),
+    );
   }
   assert.equal(
     observations.find((item) => item.kind === 'formatter')?.freshInput,
@@ -3451,12 +3456,76 @@ test('candidate_git_hooks_cleanup_failure_is_bounded_and_reported', async () => 
   assert.ok(Array.isArray(diagnostics) && diagnostics.length >= 1, JSON.stringify(receipt));
   assert.ok(diagnostics.length <= 8, JSON.stringify(diagnostics));
   assert.ok(cleanupAttempts >= 3, JSON.stringify({ cleanupAttempts }));
+  const commands = diagnostics.map((diagnostic) => diagnostic.command);
+  assert.ok(commands.includes('worktree add'), JSON.stringify(diagnostics));
+  assert.ok(commands.includes('worktree remove'), JSON.stringify(diagnostics));
   for (const diagnostic of diagnostics) {
     assert.equal(diagnostic.code, 'candidate_hooks_cleanup_failed');
     assert.equal(diagnostic.attempts, 3);
     assert.equal(diagnostic.errorCode, 'EPERM');
     assert.match(diagnostic.message, /simulated hooks cleanup failure/);
-    assert.equal(diagnostic.command, 'worktree add');
+    assert.ok(
+      ['worktree add', 'worktree remove'].includes(diagnostic.command),
+      JSON.stringify(diagnostic),
+    );
+  }
+});
+
+test('candidate_git_hooks_cleanup_failure_on_worktree_remove_is_reported', async () => {
+  const fixture = await setupManagedRun('candidate-hooks-remove-failure', {
+    acceptance: 'test:scripts/acceptance.mjs',
+    files: {
+      'src/result.txt': 'candidate worktree-remove hooks cleanup failure fixture\n',
+      'scripts/acceptance.mjs': 'process.exit(0);\n',
+    },
+  });
+  let cleanupCalls = 0;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    hooksCleanup: async (target) => {
+      cleanupCalls += 1;
+      if (cleanupCalls === 1) {
+        await rmdirPromise(target);
+        return;
+      }
+      throw Object.assign(
+        new Error('simulated worktree remove hooks cleanup failure'),
+        { code: 'EPERM' },
+      );
+    },
+    sessionEnd: async (args, internal) => fakePublishResult(args, internal),
+  });
+  const finalizeRequest = {
+    model: fixture.model,
+    summary: 'report hooks cleanup failure from the final worktree remove',
+    requestId: 'finalize-candidate-hooks-remove-failure',
+  };
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest,
+  });
+  const receipt = await finalizer.finalize({
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: sha256('evidence'),
+    ...finalizeRequest,
+  });
+  assert.equal(receipt.ok, true, JSON.stringify(receipt));
+  assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+  const diagnostics = receipt.details.cleanupDiagnostics;
+  assert.ok(Array.isArray(diagnostics) && diagnostics.length >= 1, JSON.stringify(receipt));
+  assert.ok(diagnostics.length <= 8, JSON.stringify(diagnostics));
+  assert.ok(cleanupCalls >= 4, JSON.stringify({ cleanupCalls }));
+  for (const diagnostic of diagnostics) {
+    assert.equal(diagnostic.code, 'candidate_hooks_cleanup_failed');
+    assert.equal(diagnostic.command, 'worktree remove');
+    assert.equal(diagnostic.attempts, 3);
+    assert.equal(diagnostic.errorCode, 'EPERM');
+    assert.match(diagnostic.message, /simulated worktree remove hooks cleanup failure/);
   }
 });
 

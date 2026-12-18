@@ -7,18 +7,18 @@ status: 待实测
 
 ## Windows 11 和 Ubuntu
 
-两台机器使用同一份 Git 源码、Node 24 及其自带的 npm、Git 和普通用户会话。使用独立检出，避免带入真实账号文件。若收到基于 `cfe8b2c` 的补丁，在该版本的干净检出中运行 `git apply --index /path/to/T088.patch`。已含改动的提交跳过这一步。
+两台机器使用同一份 Git 源码、Node 24 及其自带的 npm、Git 和普通用户会话；脚本会拒绝其他 Node 主版本或缺失自带 npm 的环境。使用独立检出，避免带入真实账号文件。若收到补丁，先核对补丁附带的基线 SHA 等于当前检出的 `git rev-parse HEAD`，再在该干净检出中运行 `git apply --index /path/to/T088.patch`；源码已包含改动时跳过这一步。
 
 ```sh
 node scripts/accept-collab-platform.mjs
 ```
 
-命令在系统临时目录生成 `report.json`，启动时打印位置。保存两份报告，核对 `source` 和 `endSource`，两台机器的 `head` 与 `tree` 都应一致。应用补丁时，`head` 仍为基线，`tree` 表示包含补丁的暂存区。最终发布前须针对正式提交复跑。未暂存或未跟踪的文件会阻断检查。
+命令在系统临时目录生成 `report.json`，启动时打印位置。保存两份报告，核对 `source` 和 `endSource`，两台机器的 `head` 与 `tree` 都应一致。应用补丁时，`head` 仍为补丁基线，`tree` 表示包含补丁的暂存区。最终发布前须针对正式提交复跑。未暂存或未跟踪的文件会阻断检查。
 
 | 环境 | 必查范围 | 结果边界 |
 |---|---|---|
 | Windows 11 x64，非提权终端 | 原生 core、junction、目录 ACL、管道对端证明、进程退出、取消与恢复、路径规范化、provider 启动拦截 | 可用于复核 N-30、PL-5、PL-7 和 V3-17 的 Windows 部分。Server CI、结构夹具和进程树拒绝路径均不能证明 Windows 真实协作可用。 |
-| Ubuntu 24.04，非 root | `/usr/bin/bwrap` 可创建用户、PID 和网络命名空间。检查假凭据、回环服务、发布根三项负向，以及正常发布和暂存 npm 两项正向 | 可用于复核 F-01、PL-3 和 V3-17 的候选验收部分。使用安装在用户主目录以外的 Node。缺少后端或系统策略不允许隔离时停止，保留诊断。 |
+| Ubuntu 24.04，非 root | `/usr/bin/bwrap` 可创建用户、PID 和网络命名空间。检查假凭据、回环服务、发布根三项负向，以及正常发布、暂存 npm 和原生 `/proc/self/fd` artifact 读取的正向验证 | 可用于复核 F-01、PL-3、V3-17 和 R-02 的候选验收部分。使用安装在用户主目录以外的 Node。缺少后端或系统策略不允许隔离时停止，保留诊断。 |
 
 退出码 0 仅表示本机指定用例通过。检查各套件的 `failed`、`missing` 和 `skipped`。必跑项必须各通过一次。报告留在本机，分享前检查并清除私有路径。完整离线门另跑 `node scripts/smoke-collab.mjs`，保留平台限制。
 

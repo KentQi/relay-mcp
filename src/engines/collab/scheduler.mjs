@@ -2116,6 +2116,14 @@ export class CollabScheduler {
         normalized.requestId,
       );
     }
+    if (!identity || pendingApproval.userId !== identity.id) {
+      return rejected(
+        'authorize',
+        COLLAB_ERROR_CODES.UNAUTHORIZED,
+        'only the user bound to the pending permission request may authorize it',
+        normalized.requestId,
+      );
+    }
     if (!recoveryObservation) {
       const priorScheduler = ensureSchedulerState(recovered.state.run);
       const priorIntent =
@@ -2125,6 +2133,17 @@ export class CollabScheduler {
         && ['dispatching', 'effect_unknown', 'decision_delivered']
           .includes(priorIntent.status)
       ) {
+        if (
+          priorIntent.requestDigest !== authorizationDigest
+          || priorIntent.decision !== normalized.decision
+        ) {
+          return rejected(
+            'authorize',
+            'decision_conflict',
+            'approval already has a different durable authorization intent',
+            normalized.requestId,
+          );
+        }
         const observed = await this.#recoverOfficialAuthorization(
           request.runId,
           normalized,
@@ -2168,7 +2187,11 @@ export class CollabScheduler {
             },
           );
         }
-        if (priorIntent.status === 'decision_delivered' && !observed?.ok) {
+        if (
+          priorIntent.status === 'decision_delivered'
+          && pendingApproval.status === 'pending'
+          && !observed?.ok
+        ) {
           const receipt = priorIntent.receipt || effectUnknown(
             'authorize',
             normalized.requestId,
@@ -2188,7 +2211,88 @@ export class CollabScheduler {
               const scheduler = ensureSchedulerState(state.run);
               const intent =
                 scheduler.authorizationIntents?.[normalized.approvalId];
-              if (intent && !intent.receipt) {
+              const currentPending =
+                state.run.pendingApprovals?.[normalized.approvalId];
+              if (
+                !intent
+                || intent.requestDigest !== authorizationDigest
+                || intent.decision !== normalized.decision
+              ) {
+                return {
+                  state,
+                  events: [],
+                  result: rejected(
+                    'authorize',
+                    'decision_conflict',
+                    'approval already has a different durable authorization intent',
+                    normalized.requestId,
+                  ),
+                };
+              }
+              if (intent.status !== 'decision_delivered') {
+                return {
+                  state,
+                  events: [],
+                  result: rejected(
+                    'authorize',
+                    'permission_recovery_mismatch',
+                    'durable authorization intent changed before receipt persistence',
+                    normalized.requestId,
+                  ),
+                };
+              }
+              if (!currentPending) {
+                return {
+                  state,
+                  events: [],
+                  result: rejected(
+                    'authorize',
+                    COLLAB_ERROR_CODES.NOT_FOUND,
+                    'approvalId does not match an official pending permission request',
+                    normalized.requestId,
+                  ),
+                };
+              }
+              if (
+                currentPending.status === 'consumed'
+                || state.run.approvals?.[normalized.approvalId]
+              ) {
+                return {
+                  state,
+                  events: [],
+                  result: rejected(
+                    'authorize',
+                    'approval_consumed',
+                    'permission approval was already consumed',
+                    normalized.requestId,
+                  ),
+                };
+              }
+              if (currentPending.status !== 'pending') {
+                return {
+                  state,
+                  events: [],
+                  result: rejected(
+                    'authorize',
+                    'permission_recovery_mismatch',
+                    'pending permission request is no longer open for authorization recovery',
+                    normalized.requestId,
+                  ),
+                };
+              }
+              if (currentPending.userId !== identity?.id) {
+                return {
+                  state,
+                  events: [],
+                  result: rejected(
+                    'authorize',
+                    COLLAB_ERROR_CODES.UNAUTHORIZED,
+                    'only the user bound to the pending permission request may authorize it',
+                    normalized.requestId,
+                  ),
+                };
+              }
+              if (!intent.receipt) {
                 intent.receipt = clone(receipt);
               }
               return { state, events: [], receipt };

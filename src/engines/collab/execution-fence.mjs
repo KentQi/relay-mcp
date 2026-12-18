@@ -59,6 +59,9 @@ const SHA256_RE = /^sha256:[a-f0-9]{64}$/;
 export const isTrustedCollabExecutionFence = (value) =>
   TRUSTED_FENCE_IDENTITY.has(value);
 
+export const isTrustedCollabCandidateExecutionFence = (value) =>
+  LINUX_CANDIDATE_IDENTITY.has(value);
+
 const failure = (status, code, message, details = null) => ({
   ok: false,
   status,

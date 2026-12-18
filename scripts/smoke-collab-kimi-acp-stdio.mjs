@@ -476,6 +476,82 @@ test('open_session_closes_provider_session_when_model_selection_fails', async (t
   await providerTransport?.close();
 });
 
+test('open_session_failure_preserves_running_session_and_capability', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-open-preserve-'));
+  const workspace = await realpath(directory);
+  const probeScratchRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-open-preserve-probe-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => rm(probeScratchRoot, { recursive: true, force: true }));
+  const logPath = path.join(directory, 'fixture.jsonl');
+  const binary = await writeKimiFixture(directory, logPath, {
+    result: sessionConfig(),
+  });
+  const { createKimiAcpAdapter } = await import(
+    '../src/engines/collab/adapters/kimi-acp.mjs'
+  );
+  const fixtureFactory = createKimiFixtureTransportFactory(binary);
+  let sessionNewCalls = 0;
+  const adapter = createKimiAcpAdapter({
+    binary,
+    profile: measuredProfile(),
+    workspaceRoot: workspace,
+    probeScratchRoot,
+    transportFactory: (...args) => {
+      const transport = fixtureFactory(...args);
+      const request = transport.request.bind(transport);
+      return {
+        ...transport,
+        request: async (method, params, requestOptions) => {
+          if (method === 'session/new') {
+            sessionNewCalls += 1;
+            if (sessionNewCalls > 1) {
+              const error = new Error('No provider configured');
+              error.rpcCode = -32000;
+              throw error;
+            }
+          }
+          return request(method, params, requestOptions);
+        },
+      };
+    },
+    toolIsolation: fixtureToolIsolation,
+  });
+  const executionFence = fixtureExecutionFence(workspace);
+  const opened = await adapter.openSession({
+    participantId: 'participant-1',
+    role: 'worker',
+    cwd: workspace,
+    model: 'kimi-k2.5',
+    writeScope: [],
+    executionFence,
+  });
+  assert.equal(opened.ok, true, opened.message);
+  t.after(async () => {
+    await adapter.closeSession(opened.session).catch(() => {});
+  });
+  const failed = await adapter.openSession({
+    participantId: 'participant-2',
+    role: 'worker',
+    cwd: workspace,
+    model: 'kimi-k2.5',
+    writeScope: [],
+    executionFence,
+  });
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.code, 'provider_unavailable', JSON.stringify(failed));
+  assert.equal(adapter.getCapability().verified, true);
+  assert.equal(adapter.getCapabilityError(), null);
+  const turn = await adapter.startTurn(opened.session, {
+    turnId: 'turn-after-open-session-failure',
+    messages: [{ messageId: 'message-1', body: 'keep the existing session usable' }],
+    inputRefs: [],
+  });
+  assert.equal(turn.ok, true, turn.message);
+  assert.equal(turn.status, 'completed');
+  const closed = await adapter.closeSession(opened.session);
+  assert.equal(closed.ok, true, closed.message);
+});
+
 test('probe_failure_preserves_running_session_and_capability', async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-kimi-probe-preserve-'));
   const workspace = await realpath(directory);

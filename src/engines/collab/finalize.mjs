@@ -20,6 +20,7 @@ import {
 } from './contract.mjs';
 import {
   createCandidateExecutionFence,
+  isTrustedCollabCandidateExecutionFence,
   isTrustedCollabExecutionFence,
   validateCollabExecutionFenceHandle,
 } from './execution-fence.mjs';
@@ -1993,7 +1994,10 @@ export class CollabFinalizer {
         code: error.code,
         message: error.message,
         requestId,
-        details: error.details || null,
+        details: withCleanupDiagnostics(
+          error.details || null,
+          evidence?.cleanupDiagnostics || [],
+        ),
       });
     }
   }
@@ -2199,17 +2203,7 @@ export class CollabFinalizer {
       });
       const workspaceRoot = path.join(baseRoot, 'workspace');
       const tempRoot = path.join(baseRoot, 'temp');
-      const homeRoot = path.join(baseRoot, 'home');
-      const homeConfig = path.join(homeRoot, '.config');
-      const homeCache = path.join(homeRoot, '.cache');
-      const npmCache = path.join(homeRoot, '.npm');
       await mkdir(tempRoot, { mode: 0o700 });
-      await mkdir(homeRoot, { mode: 0o700 });
-      await Promise.all([
-        mkdir(homeConfig, { recursive: true, mode: 0o700 }),
-        mkdir(homeCache, { recursive: true, mode: 0o700 }),
-        mkdir(npmCache, { recursive: true, mode: 0o700 }),
-      ]);
       await copyFrozenAcceptanceSource(sourceRoot, workspaceRoot);
       await validateFrozenAcceptanceSource(sourceRoot, {
         expectedHead,
@@ -2267,7 +2261,8 @@ export class CollabFinalizer {
         writeScope,
         factoryVerified: true,
         captureIdentity: this.executionFenceFactory !== createCandidateExecutionFence
-          && !isTrustedCollabExecutionFence(created.fence),
+          && !isTrustedCollabExecutionFence(created.fence)
+          && !isTrustedCollabCandidateExecutionFence(created.fence),
       });
       if (!checked.ok) {
         fail(
@@ -2277,14 +2272,28 @@ export class CollabFinalizer {
         );
       }
       const runtimeTemp = path.join(tempRoot, 'run');
-      const runtimeHome = path.join(homeRoot, 'run');
+      await mkdir(runtimeTemp, { recursive: true, mode: 0o700 });
+      const runtimeTempReal = await realpath(runtimeTemp);
+      // Bubblewrap overrides HOME and XDG/npm cache paths to the writable
+      // scratch root it mounts. Keep the host-side isolation env aligned with
+      // that effective sandbox layout and pre-create every directory.
+      const bubblewrapScratch = created.fence.backend === 'bubblewrap'
+        ? await realpath(created.fence.tempRoot)
+        : null;
+      const runtimeHome = bubblewrapScratch
+        ? bubblewrapScratch
+        : path.join(tempRoot, 'home', 'run');
+      if (!bubblewrapScratch) {
+        await mkdir(runtimeHome, { recursive: true, mode: 0o700 });
+      }
+      const runtimeHomeReal = bubblewrapScratch
+        ? bubblewrapScratch
+        : await realpath(runtimeHome);
       await Promise.all([
-        mkdir(runtimeTemp, { recursive: true, mode: 0o700 }),
-        mkdir(runtimeHome, { recursive: true, mode: 0o700 }),
-      ]);
-      const [runtimeTempReal, runtimeHomeReal] = await Promise.all([
-        realpath(runtimeTemp),
-        realpath(runtimeHome),
+        mkdir(path.join(runtimeHomeReal, '.config'), { recursive: true, mode: 0o700 }),
+        mkdir(path.join(runtimeHomeReal, '.cache'), { recursive: true, mode: 0o700 }),
+        mkdir(path.join(runtimeHomeReal, '.local', 'share'), { recursive: true, mode: 0o700 }),
+        mkdir(path.join(runtimeHomeReal, '.npm'), { recursive: true, mode: 0o700 }),
       ]);
       return {
         workspaceRoot: workspaceReal,
@@ -2852,6 +2861,27 @@ export class CollabFinalizer {
       }
 
       let candidateRoot = null;
+      let candidateCleaned = false;
+      const cleanupCandidate = async () => {
+        if (candidateCleaned) return;
+        candidateCleaned = true;
+        if (!candidateRoot) return;
+        try {
+          await candidateRoot.cleanup();
+        } catch (error) {
+          if (cleanupDiagnostics.length < HOOKS_CLEANUP_DIAGNOSTIC_LIMIT) {
+            cleanupDiagnostics.push({
+              code: error?.code || 'candidate_cleanup_failed',
+              command: 'worktree remove',
+              path: candidateRoot?.path || null,
+              errorCode: error?.code || null,
+              message: String(
+                error?.message || error || 'candidate cleanup failed',
+              ).slice(0, 500),
+            });
+          }
+        }
+      };
       try {
         const checked = await this.#assertCandidate({
           runId,
@@ -3047,6 +3077,10 @@ export class CollabFinalizer {
             isError: true,
           };
         }
+        // Remove the candidate worktree before constructing either the final
+        // evidence or an error receipt so hooks-cleanup diagnostics from the
+        // worktree-remove phase remain observable.
+        await cleanupCandidate();
         if (published?.isError) {
           // A rejection before acceptance is reversible only for a fresh attempt.
           // A prior uncertain publication must still be reconciled against Git.
@@ -3115,6 +3149,7 @@ export class CollabFinalizer {
           },
         );
       } catch (error) {
+        await cleanupCandidate();
         if (error instanceof CollabFinalizeError) {
           if (error.code === 'candidate_changed') {
             await this.#invalidateCandidate(runId, {
@@ -3128,7 +3163,10 @@ export class CollabFinalizer {
             code: error.code,
             message: error.message,
             requestId: options.requestId || null,
-            details: error.details || null,
+            details: withCleanupDiagnostics(
+              error.details || null,
+              cleanupDiagnostics,
+            ),
           });
         }
         if (error?.code) {
@@ -3137,16 +3175,16 @@ export class CollabFinalizer {
             code: error.code,
             message: error.message || String(error),
             requestId: options.requestId || null,
-            details: {
+            details: withCleanupDiagnostics({
               finalizeId,
               boundaryCommitted: error.boundaryCommitted === true,
               retryable: true,
-            },
+            }, cleanupDiagnostics),
           });
         }
         throw error;
       } finally {
-        await candidateRoot?.cleanup().catch(() => {});
+        await cleanupCandidate();
       }
     });
   }

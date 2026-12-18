@@ -953,6 +953,10 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         session.nativeEstablished = true;
       }
     } finally {
+      // Close the registration guard before awaiting broker.close(): a
+      // permission frame already queued on the MCP bridge must not register
+      // after the pending map was released.
+      turn.mcpClosed = true;
       resolvePendingForTurn(
         turn,
         'denied',
@@ -963,7 +967,8 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       );
       releasePendingForTurn(turn);
       await runtime?.broker?.close().catch(() => {});
-      turn.mcpClosed = true;
+      // Defensively clear anything that entered before the guard closed.
+      releasePendingForTurn(turn);
       if (turn.continuationRequestId) {
         turn.continuationTermination = clone(turn.processDone);
       }
@@ -1042,7 +1047,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
   };
 
   const registerPermission = (session, turn, raw, observeResponseWrite) => {
-    if (turn.finished || session.activeTurn !== turn) {
+    if (turn.finished || turn.mcpClosed === true || session.activeTurn !== turn) {
       return Promise.resolve(mcpToolResult({
         behavior: 'deny',
         message: 'Relay permission broker has no active turn',
