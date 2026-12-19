@@ -18,7 +18,7 @@
 relay-mcp 让不同模型（Claude / Codex / Gemini / Cursor 等）在同一仓库上安全接力：上一个会话的进度、决策、待办与踩坑全部写入 `START / SPEC / DECISIONS / TASKS / LOG`，下一个会话从文件恢复上下文，而不是依赖聊天记录。
 
 - 零运行时依赖（仅 `node:` 内置模块），Node ≥ 22，无构建步骤
-- 15 个 MCP 工具，`node src/index.mjs` 即为 stdio server
+- 16 个 MCP 工具，`node src/index.mjs` 即为 stdio server
 - 规范即检查：R 系列规则全部由 `relay_verify` 机检；出场绿闸同时要求可执行验收真实通过
 - 入口文件单源投影：`AGENTS.md` 必需，`CLAUDE.md` / `GEMINI.md` 按需生成
 
@@ -106,7 +106,7 @@ node scripts/smoke-plugin.mjs           # 51 断言：合规 + 真实 initialize
 
 旧版本引擎一次只能记一个完成任务，多任务交付会缺逐任务完成条目。补这种缺口时不手写普通完成条目（那与引擎产物不可区分），而是写成独立证据类型：
 
-- 归档 `docs/archive/LOG-*.md` 中标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`；
+- 归档 `docs/archive/LOG-*.md` 中标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>`；
 - `DECISIONS.md` 追加一条标题以 `(T###)` 结尾、状态「现行」的批准条目，含 `- 历史校正批准: T001,T002 | 依据: <sha>;<证据> | 决定: …`。
 
 R9 与 doctor D8 只认这类校正：形状非法或未批准 → ERROR；校正被删除 → ERROR（不再回落成不阻断的 WARN）。校正标题不匹配完成语义，因此不进入 R10/R7 的对账窗口，也不写事实行/worktree 行。
@@ -135,6 +135,36 @@ git merge --no-ff relay/T003
 ```
 
 worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干净且不含 ignored 本地内容的目录。活跃性以 TASKS 的 `[~]` 活跃任务集为准，不以 registry 的 `status=completed` 替代；未提交、冲突、locked、路径越界、分支缺失均保留。`.env`、`node_modules`、构建产物等本地内容默认保留；任务分支始终保留。
+
+### 本机协作（`relay_collab`）
+
+`relay_collab` 在同一 `controlRoot` 内协调受邀参与者。MCP 实际暴露 16 个工具，旧 15 个工具的名称、参数 schema 与常规回执保持兼容；工具发现预算继续按约 4096 tokens 守护。
+
+- 身份来自受保护的连接绑定，模型名、参与者名、回执参数和 Git 路径只用于配置与寻址。用户约束只能经受信用户通道签出、更新或批准。
+- `start` 返回 `runId`。完整活动记录和结果位置在该 run 的本机 `.relay/collab/<runId>/`，发起方用 `status` 按 `runId` 查看进度、结果、候选和实际回传状态。
+- 恢复优先续跑官方原生会话。原生入口不可达时，按当前有效输入重建会话并标记历史重放；权限、工作目录、模型或 effort 不匹配时暂停。
+- 权限请求绑定用户、动作摘要、节点/轮次、授权版本和有效期。批准只续跑对应请求，权限变化、过期、跨 run 引用或重复使用均被拒绝。
+- `worktree` 交付仍走既有 `relay_claim` 与双提交。代码和测试只在 `executionRoot` 写入；验收后先提交 `relay/T###` 代码，再由 `controlRoot` 只提交 `TASKS.md` / `LOG.md`。中断后先核对已有代码 SHA、控制面 SHA 和 LOG 成对证据，再重跑同一补交。
+- 协作原始账本、socket、凭据、租约、transcript 和用户路径只保存在本机并受 `.relay/collab/` 忽略规则保护。仓库投影只允许结构化 ID、脱敏概况、内容哈希和验收证据，R11 仍负责协议面入库扫描。
+
+离线闸门固定执行 15 套协作测试，覆盖协议、协调器、调度、适配器、运行时、围栏、产物集成和证据校验。必跑套件或用例缺失、失败、超时或异常退出均会使闸门失败。P1–P7 证据绑定本次运行的 nonce、HEAD、Git tree、套件摘要、结果摘要和新鲜度。Linux 与 macOS CI 运行完整闸门。Windows CI 单独运行核心、协作协议和围栏边界检查。
+
+```sh
+node scripts/smoke-collab.mjs
+node scripts/e2e-collab.mjs --plan
+```
+
+P8 三个真实 harness 的验收当前不可用。验收入口会等待外部进程执行和网络隔离得到验证；离线闸门通过只提供 P1–P7 证据。可以用 `--plan` 查看真实验收场景和前置条件。
+
+运行 `node scripts/e2e-collab.mjs --check-p8` 可查看当前机器的阻断项，不读取账号配置或启动模型。Windows 11 x64 和 Ubuntu 24.04 的普通用户可按[实机验收说明](docs/04-test/24-acceptance-pr15-native-v1.0.md)执行 `node scripts/accept-collab-platform.mjs`。Windows 的支持范围取决于实机结果。Linux 的 bubblewrap 后端仅用于冻结候选副本，不能给参与者授予写权限或网络权限。
+
+#### 启用、升级、禁用与卸载
+
+- **启用**：`relay_sync` 只补齐静态 `collab.legacyWriterGuardVersion`，不会自行启动协调器或取得写权。空 `.relay/collab/` 目录不等于存在绑定；实际 `start` 仍需受信 host 配置、用户 `startGrant` 和逐参与者能力证据，成功后以返回的 `runId` 查询。
+- **升级**：先在本机备份 `.relay/manifest.json` 与 `.relay/collab/`，再运行 `relay_sync`。旧配置、未启用和空目录只补兼容字段；存在活跃 run 时仅允许这项静态配置迁移，入口投影与其他仓库写入仍暂停到 run 结算后。活跃绑定、已结算摘要、claim 和 writer 代次逐字节保留，结算后再跑一次 `relay_sync` 完成其余对账。
+- **禁用**：先在宿主停止新的 `start`，再按 `runId` 取消或等待活动节点进入可核对的终态，用 `status` 确认没有待验收、待确认或未补交证据。不要删除 `.relay/collab/` 来“禁用”，也不要强杀无法确认归属的历史 PID。
+- **降级**：先停派、核对并排空活跃 run 和未补交证据，再切换旧版本。旧版无法识别当前活跃写权时不得继续写入；不得通过清理账本、claim 或不明 worktree 消除阻断。
+- **卸载**：确认没有活跃 run 后，从客户端移除 MCP server 或插件注册。仓库中的 `TASKS.md` / `LOG.md` 与本机 `.relay/collab/` 默认保留；只有在另行备份并明确不再需要历史证据后，才由用户手工删除。
 
 ### 配置
 
@@ -194,6 +224,7 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
 ```
 
 - 「在哪找、怎么读」全部由**格式描述符**声明：内置只有两份通用参考格式——`jsonl-agent`（kind `jsonl-message`，记录型）与 `json-meta`（kind `json-metadata`，元数据型），核心引擎不认识任何具体 harness 的安装路径或字段名；**没有内置的 Claude Code / ZCode 适配器**。加一个新 harness = 在 `manifest.rescue.profiles` 加一份描述（`jsonl-message` / `json-metadata` / `sqlite-conversation`），不改核心代码。
+- `sqlite-conversation` 需要当前运行时提供 `node:sqlite`。在 Node 22 系列中，22.13 起默认提供该模块。模块不可用时，Relay 会报告受影响的 SQLite 来源。 [Node.js SQLite 文档](https://nodejs.org/download/release/v22.23.0/docs/api/sqlite.html)
 - `sources` 每条是 `{ profile?, root }` 或裸路径；**为空时不扫描任何目录**（不读 home、不猜安装位置）。描述符里的 `roots` 不会被扫描器读取——来源只来自 `sources` 或显式 `source`，`roots` 不能绕过 `rescue.sources`。
 - 显式 `source` 的归属由调用者确认：卡片记录 `ownership: "explicit"` 并附警告，不伪装成自动发现。
 - `maxAgeDays` / `maxBytes` 非法时回退默认。
@@ -316,7 +347,7 @@ node src/cli.mjs --version     # 版本
 
 ### 自举
 
-本仓库使用自身协议开发。`START.md` 是入口，`TASKS.md` 管理任务，`LOG.md` 记录会话。`npm test` 执行 `package.json` 列出的 40 套冒烟，包括认领锁边界、受管出场恢复与跨 harness 接力实验室。CI 覆盖 Node 22/24/26。
+本仓库使用自身协议开发。`START.md` 是入口，`TASKS.md` 管理任务，`LOG.md` 记录会话。`npm test` 执行 `package.json` 的完整冒烟链，包括认领锁边界、受管出场恢复、本机协作与跨 harness 接力实验室。CI 覆盖 Node 22/24/26。
 
 一次真实的多模型交接实测记录（含假绿事故的完整证据链）见 [docs/04-test/08-handoff-case-study-v1.0.md](docs/04-test/08-handoff-case-study-v1.0.md)。
 
@@ -330,10 +361,11 @@ node src/cli.mjs --version     # 版本
 
 relay-mcp is an MCP server for reliable handoff across coding models and sessions. Handoff state lives in repository files (`START / SPEC / DECISIONS / TASKS / LOG`), and an exit gate verifies the work with machine-checked rules (R1–R13) plus the project's executable acceptance tests before anything is committed.
 
-- Zero runtime dependencies, Node ≥ 22, no build step; 15 MCP tools over stdio (`node src/index.mjs`)
+- Zero runtime dependencies, Node ≥ 22, no build step; 16 MCP tools over stdio (`node src/index.mjs`)
 - `AGENTS.md` is the required project entry; `CLAUDE.md` / `GEMINI.md` are optional projections
 - The repo root is also a conformant [Agent Plugins v1.0.0](https://agent-plugins.org/specification) package: root `plugin.json`, `mcp.json` (stdio, `${PLUGIN_ROOT}` placeholders), and `skills/relay-protocol/SKILL.md`. Validate with `node scripts/validate-plugin.mjs`.
 - Task worktrees: `relay_claim` returns `controlRoot` and `executionRoot`. Exit makes two commits (task branch code plus controlRoot TASKS/LOG) and reports both SHAs. Accepted is not merged: merge manually with `git merge --no-ff relay/T###`.
+- Local collaboration: `relay_collab` binds trusted identities, keeps raw runs under the ignored `.relay/collab/<runId>/` tree, prefers native resume, pauses on changed permissions, and reports results by `runId`. Run the 15 required offline suites with `node scripts/smoke-collab.mjs`. Linux and macOS CI run the full gate. Windows CI runs core, protocol, and fence checks. Real three-harness acceptance is currently unavailable pending verified execution and network containment.
 - Cleanup is dry-run by default. Inactivity comes from the TASKS `[~]` active set, not merely registry `status=completed`; dirty, conflicted, locked, unregistered, out-of-cache, branchless, or local-content (including ignored `.env` / `node_modules`) worktrees are kept. Branches are preserved.
 - No automatic merge/rebase/push, and no abort/release/status/sessionId yet. Use unique `model` ids for concurrent sessions. Subagents killed mid-task are rescued by `relay_rescue` into a local, never-committed card under `.relay/rescue/`.
 - `relay_rescue` is host-independent: sources come from manifest-declared format descriptors and optional declarative receivers; built-in formats are generic only (no Claude Code/ZCode adapters). Cards are Rescue Card v2 with `checkpoint`/`export`, liveness gates (`alive` needs `force:true` + `confirm:true`; `unknown` is never dead), idempotent dispatch keyed by `handoff.idempotencyKey`, and a hard rejection of new tasks without executable `acceptance`. Real-harness handoffs are unverified (only Claude Code 2.1.325 was present in the verification environment); per-product capabilities live in the [capability matrix](docs/04-test/14-rescue-harness-capability-matrix-v1.0.md).
@@ -370,6 +402,13 @@ For clients without Agent Plugins support, add this to their `mcpServers` config
 | Existing project | `relay_onboard {root}` |
 | Legacy layout | `relay_restructure {root, confirm?}` |
 | Every session | `relay_session_start` → work → `relay_session_end` |
+
+### Collaboration lifecycle and upgrades
+
+- An empty `.relay/collab/` directory or the static `collab.legacyWriterGuardVersion` key does not activate collaboration. `start` requires trusted host configuration, a user grant, and participant capability evidence; use the returned `runId` with `status`.
+- Back up `.relay/manifest.json` and `.relay/collab/` before upgrading, then run `relay_sync`. With an active run, sync only adds the backward-compatible guard version and leaves bindings, settled records, claims, writer generations, and entry projections untouched. Run it again after settlement for the remaining projection checks.
+- To disable collaboration, stop new starts, cancel or drain active runs, and confirm that no acceptance, confirmation, or publication evidence is pending. To downgrade, stop dispatch and drain those records before switching versions. Never erase ledgers or kill unidentified processes to bypass a guard.
+- To uninstall, remove the MCP server or plugin registration after all runs settle. Keep repository history and local collaboration evidence by default; delete them only after a separate backup and an explicit user decision.
 
 Design and interface contract: [docs-design/](docs-design/). Contribution: [CONTRIBUTING.md](CONTRIBUTING.md). Security: [SECURITY.md](SECURITY.md).
 

@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Added（本机多 harness 协作 T088）
+
+- 新增第 16 个工具 `relay_collab`,由 Relay 居中协调本机 harness 的任务规划、派发、任务内对话、结果回传、权限审批、取消恢复和独立 worktree 集成;旧 15 个工具的名称、schema 与代表回执保持兼容。
+- 完整活动记录保存在本机 `.relay/collab/<runId>/`,仓库只投影结构化 ID、脱敏摘要、内容哈希和验收证据。固定 15 套离线门禁按清单绑定源码与平台能力,真实 provider 验收入口继续受 P8 单独授权与执行/网络隔离前置约束。
+- 补充安装包精确工具集、旧配置和活跃/已结算记录升级验证,以及启用、禁用、降级、卸载指引。活跃 run 下 `relay_sync` 只迁移向后兼容的静态 guard 配置,不改写绑定、claim、writer 代次或入口投影。
+
 ### Added（跨 harness 子代理接力 T079–T087）
 
 - **Rescue Card v2**：`capture`/`checkpoint` 在 `.relay/rescue/<id>/card.json` 落固定字段卡片（`source` / `receiver` / `task` / `workspace` / `interruption` / `evidence` / `actions` / `handoff` / `provenance`）；`state.cardSha256` 以文件字节 sha256 锚定卡片，读取与导出都复核。
@@ -53,7 +59,7 @@
 ## [2.1.3] - 2026-12-02
 
 ### Added
-- **历史校正证据类型（人工批准的历史回填）**:归档 `docs/archive/LOG-*.md` 里可用标题 `task=T### 历史校正` + `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>` 记录「代码已交付但旧引擎没留下逐任务完成条目」的历史事实,由 DECISIONS 里状态「现行」、标题以 `(T###)` 结尾的批准条目背书。校正标题不匹配 `DONE_TASK_RE`,不进入 R7/R10 的完成语义,也不冒充引擎写出的完成条目。
+- **历史校正证据类型（人工批准的历史回填）**:归档 `docs/archive/LOG-*.md` 里可用标题 `task=T### 历史校正` + `- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>` 记录「代码已交付但旧引擎没留下逐任务完成条目」的历史事实,由 DECISIONS 里状态「现行」、标题以 `(T###)` 结尾的批准条目背书。校正标题不匹配 `DONE_TASK_RE`,不进入 R7/R10 的完成语义,也不冒充引擎写出的完成条目。
 
 ### Fixed
 - **R9/D8 证据面**:除普通完成条目外,新增对「已批准历史校正」的识别;校正形状非法、缺批准锚点、锚点与条目不一致、指向不存在或已废弃的决定、同一任务重复校正 → R9 ERROR(阻断出场),不再被当成「完成」。

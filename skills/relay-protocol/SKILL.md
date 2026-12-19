@@ -28,7 +28,7 @@ relay-mcp 把交接状态写进仓库文件(START / SPEC / DECISIONS / TASKS / L
 5. **出场**:`relay_session_end {root, model, summary, done_task?, done_tasks?, next?}` → 绿闸 + 可执行验收都通过才提交;失败不写 TASKS/LOG、不提交、保留认领锁。一次交付多个任务用 `done_tasks: ["T055","T056"]`(仅单根):每个任务各得独立 LOG 完成条目与 `[x]`,否则 D8/R9 不认。
 6. **交接**:LOG 记录负结果与下一步;下一个会话从简报恢复,而不是从聊天记录恢复。
 
-**历史校正(人工批准的历史回填)**:任务在旧版本引擎里已交付、但没有逐任务完成条目时,不手写普通完成条目,而是写成独立证据类型——归档 `docs/archive/LOG-*.md` 里标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`,并由 DECISIONS 里状态「现行」、标题以 `(T###)` 结尾的条目批准。R9/D8 只认这种校正:形状非法或未批准 → ERROR,校正被删 → ERROR。它不匹配 `DONE_TASK_RE`,因此不进入 R7/R10 的完成语义。
+**历史校正(人工批准的历史回填)**:任务在旧版本引擎里已交付、但没有逐任务完成条目时,不手写普通完成条目,而是写成独立证据类型——归档 `docs/archive/LOG-*.md` 里标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文一条 `- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>`,并由 DECISIONS 里状态「现行」、标题以 `(T###)` 结尾的条目批准。R9/D8 只认这种校正:形状非法或未批准 → ERROR,校正被删 → ERROR。它不匹配 `DONE_TASK_RE`,因此不进入 R7/R10 的完成语义。
 
 ## 工具速查
 
@@ -47,6 +47,13 @@ relay-mcp 把交接状态写进仓库文件(START / SPEC / DECISIONS / TASKS / L
 | LOG 归档(默认 dry-run) | `relay_archive_log` |
 | worktree 清理(默认 dry-run) | `relay_worktree_cleanup` |
 | 子代理抢救(scan 只读;写操作需 confirm) | `relay_rescue` |
+
+## 本机多 harness 协作(relay_collab)
+
+- `start` 返回 `runId`,后续 `status/send/inbox/report/confirm/authorize/resume/cancel` 都以它定位;所有消息与任务经 Relay 协调,完整记录留在本机 `.relay/collab/<runId>/`,仓库只写脱敏摘要。
+- 用户指定的参与方、职责、顺序、写范围、模型和 effort 优先,发起方只补空白。原生会话恢复优先,上下文重建兜底;权限或范围变化先暂停。
+- 空目录或静态 guard 配置不等于活跃绑定。升级先备份再 `relay_sync`;活跃 run 下只做兼容配置迁移,结算后再完成其余投影。禁用、降级和卸载先停派、核对并排空,不能删除账本或强杀不明进程绕过保护。
+- P8 真实 provider 验收需单独授权;离线套件通过只证明 P1–P7,不得把假端结果写成真实三端通过。
 
 ## 子代理接力(relay_rescue)
 

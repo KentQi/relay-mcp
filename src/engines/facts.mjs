@@ -16,6 +16,43 @@ export const FACT_LINE_PREFIX_RE = /^- 事实\(v[12]\):\s*/;
 // 算成「本次任务的代码改动」,否则事实行会因维护动作虚增文件数。
 const PROTOCOL_FILES = new Set(['TASKS.md', 'LOG.md']);
 const isProtocolFile = (p) => PROTOCOL_FILES.has(p) || /^docs\/archive\/LOG-[^/\\]+\.md$/i.test(p);
+const literalGitOptions = {
+  __gitOpts: true,
+  env: {
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_OPTIONAL_LOCKS: '0',
+  },
+};
+
+// Git's two interoperable object formats have fixed widths. Parsing can accept
+// either complete form, while comparisons against a repository use its actual
+// `extensions.objectFormat` value.
+export const GIT_OBJECT_ID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+export const isGitObjectId = (value, objectFormat = null) => {
+  const text = String(value || '');
+  if (objectFormat === 'sha1') return /^[0-9a-f]{40}$/.test(text);
+  if (objectFormat === 'sha256') return /^[0-9a-f]{64}$/.test(text);
+  return GIT_OBJECT_ID_RE.test(text);
+};
+
+export const readGitObjectFormat = async (root) => {
+  const format = await gitRun(
+    root,
+    'rev-parse',
+    '--show-object-format',
+    literalGitOptions,
+  );
+  if (format.ok && ['sha1', 'sha256'].includes(format.stdout.trim())) {
+    return format.stdout.trim();
+  }
+  const head = await gitRun(root, 'rev-parse', '--verify', 'HEAD', literalGitOptions);
+  if (head.ok) {
+    if (/^[0-9a-f]{40}$/.test(head.stdout.trim())) return 'sha1';
+    if (/^[0-9a-f]{64}$/.test(head.stdout.trim())) return 'sha256';
+  }
+  return null;
+};
 
 /** porcelain -z 记录 → 实际改动路径(rename/copy 展开为两条,与 diff --no-renames 一致)。
  *  输入既可是一条条原始记录,也可是一个已按 NUL 切分好的数组;不做 C 引号/箭头文本解析。 */
@@ -35,7 +72,17 @@ export const changedPathsFromStatus = (records) => {
 // 一次 git 调用同时拿到文件数与 ±(--numstat 每行自带路径);两侧共用本函数。
 // R10 在独立定位的范围内重算,不按统计值挑选候选。
 export const diffStat = async (root, range) => {
-  const nums = await gitRun(root, 'diff', '--numstat', '-z', '--no-renames', ...range);
+  const nums = await gitRun(
+    root,
+    'diff',
+    '--numstat',
+    '-z',
+    '--no-renames',
+    '--no-ext-diff',
+    '--no-textconv',
+    ...range,
+    literalGitOptions,
+  );
   if (!nums.ok) return null;
   let files = 0;
   let insertions = 0;
@@ -150,8 +197,15 @@ export const parseFactLine = (text) => {
     const modeM = machine.match(/mode=(managed|single)/);
     const ins = num(/\+\s*(\d+)\s*\//, machine);
     const del = num(/\/-\s*(\d+)/, machine);
-    const baseM = machine.match(/base=([0-9a-f]{7,40}|-)/);
-    const shaM = machine.match(/sha=([0-9a-f]{7,40}|-)/);
+    const rawBase = (machine.match(/(?:^|\s)base=([^\s|]+)/) || [])[1];
+    const rawSha = (machine.match(/(?:^|\s)sha=([^\s|]+)/) || [])[1];
+    const completeOrLegacyOid = /^(?:[0-9a-f]{64}|[0-9a-f]{7,40}|-)$/;
+    if (
+      (rawBase && !completeOrLegacyOid.test(rawBase))
+      || (rawSha && !completeOrLegacyOid.test(rawSha))
+    ) return null;
+    const baseM = machine.match(/(?:^|\s)base=([0-9a-f]{64}|[0-9a-f]{7,40}|-)(?=\s+\||\s*$)/);
+    const shaM = machine.match(/(?:^|\s)sha=([0-9a-f]{64}|[0-9a-f]{7,40}|-)(?=\s+\||\s*$)/);
     // 机检段已在 ' || ' 处切开,这里可贪婪取到行尾:分支名允许含 '|'(空格不允许,故不会吃掉叙述段)。
     const branchM = machine.match(/branch=(.+?)\s*$/);
     return {
@@ -183,8 +237,8 @@ export const parseFactLine = (text) => {
   const warn = num(/WARN (\d+)/);
   const err = num(/ERROR (\d+)/);
   const branchM = body.match(/分支:\s*(\S+)/);
-  const shaM = body.match(/@([0-9a-f]{7,40})/);
-  const baseM = body.match(/base=([0-9a-f]{7,40})/);
+  const shaM = body.match(/@([0-9a-f]{64}|[0-9a-f]{7,40})/);
+  const baseM = body.match(/base=([0-9a-f]{64}|[0-9a-f]{7,40})/);
   const dur = num(/耗时:\s*(\d+)s/);
   return {
     version: 1,
@@ -225,7 +279,15 @@ export const recomputeCommitStats = async (root, parsed, {
   } else {
     return null;
   }
-  if (!/^[0-9a-f]{7,40}$/.test(sha) || (parsed.mode === 'managed' && (!/^[0-9a-f]{7,40}$/.test(base) || base === sha))) return null;
+  const objectFormat = await readGitObjectFormat(root);
+  if (
+    !objectFormat
+    || !isGitObjectId(sha, objectFormat)
+    || (
+      parsed.mode === 'managed'
+      && (!isGitObjectId(base, objectFormat) || base === sha)
+    )
+  ) return null;
   if (parsed.mode === 'single') {
     const subject = await gitRun(root, 'log', '-1', '--pretty=%s', sha);
     if (!subject.ok || !id || !new RegExp(`(?:^|\\s)${id}\\s*完成(?:\\s|$)`).test(subject.stdout.trim())) return null;

@@ -54,6 +54,12 @@ const waitFor = async (predicate, timeoutMs = 5000) => {
   }
   return predicate();
 };
+// 断言失败时用于给出「孙进程此刻是否仍活着」的现场,而不是只留一个标记文件。
+const isAlive = (pid) => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch { return false; }
+};
 const git = (cwd, ...args) => {
   const r = spawnSync(GIT_EXEC, ['-C', cwd, ...args], {
     encoding: 'utf8',
@@ -402,11 +408,14 @@ if (args.includes('read-tree')) process.exit(0);`);
     bumpOrigin(f, 'signal-new');
     const marker = path.join(f.root, 'signal-grandchild-survived');
     const pidFile = path.join(f.root, 'signal-git.pid');
+    const readyFile = path.join(f.root, 'signal-grandchild.pid');
     const hangingGit = writeShim(f.root, 'git-hang.mjs', `
 if (args.includes('fetch')) {
   require('node:fs').writeFileSync(process.env.AU_PID_FILE, String(process.pid));
   // 孙进程留在同一进程组(不 detached),这样 wrapper 杀组时它应一并终止。
-  spawn(process.execPath, ['-e', "setTimeout(()=>require('node:fs').writeFileSync(process.env.AU_MARKER, 'survived'), 5000)"], {
+  // 就绪由孙进程自己启动后写出:只等 shim 侧 spawn 返回仍可能落在 fork/exec 窗口,
+  // 那一刻信号处置尚未定型,测到的还是时序而不是整组终止能力。
+  spawn(process.execPath, ['-e', "require('node:fs').writeFileSync(process.env.AU_READY_FILE, String(process.pid)); setTimeout(()=>require('node:fs').writeFileSync(process.env.AU_MARKER, 'survived'), 5000)"], {
     stdio: 'ignore',
   });
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
@@ -414,17 +423,20 @@ if (args.includes('fetch')) {
     let launcher = null;
     const pending = probe(f.work, {
       scriptPath: WRAPPER_SRC, args: [f.work], timeoutMs: 12000,
-      env: { GIT_BIN: hangingGit, AU_MARKER: marker, AU_PID_FILE: pidFile },
+      env: { GIT_BIN: hangingGit, AU_MARKER: marker, AU_PID_FILE: pidFile, AU_READY_FILE: readyFile },
       onSpawn: (child) => { launcher = child; },
     });
     ok(await waitFor(() => existsSync(pidFile), 5000), 'wrapper 已进入 in-flight fetch');
+    ok(await waitFor(() => existsSync(readyFile), 5000), '孙进程已启动并留在 shim 进程组内,再发 SIGTERM');
     if (launcher) launcher.kill('SIGTERM');
     const r = await pending;
     ok(r.code === 143, 'wrapper 转发并等待子进程后以 SIGTERM 码退出', `code=${r.code} err=${r.err.slice(0, 150)}`);
     ok(head(f.work) === before, '信号中断没有继续 merge');
     ok(!existsSync(path.join(f.work, '.git', 'relay-autoupdate.lock')), '信号结算后更新锁释放');
     await sleep(5200);
-    ok(!existsSync(marker), 'git 孙进程没有在 wrapper 退出后继续运行');
+    const grandchildPid = existsSync(readyFile) ? Number(readFileSync(readyFile, 'utf8')) : null;
+    ok(!existsSync(marker), 'git 孙进程没有在 wrapper 退出后继续运行',
+      `grandchildPid=${grandchildPid} alive=${isAlive(grandchildPid)}`);
   }
 
   console.log('\n== 12. 无参数 → 自推导仓库路径 / REPO 无效 → exit 2 ==');

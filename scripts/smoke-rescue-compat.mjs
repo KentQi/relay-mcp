@@ -2,7 +2,7 @@
 // T084 验收:relay_rescue 公共契约( MCP/CLI schema)、旧接力单兼容与 T077 验收严格化。
 //
 // 覆盖(Task 7 brief + 控制方结转义务):
-//   1) MCP tools/list 仍恰好 15 个工具;relay_rescue schema 暴露 checkpoint/export 与
+//   1) MCP tools/list 恰好 16 个工具(含 relay_collab);旧 15 个工具 schema 与 relay_rescue 的 checkpoint/export 继续兼容;
 //      receiver/receiverVersion/account/mode/force/acceptance,且新字段全部可选(旧调用不改签名即可通过);
 //   2) CLI 按同一份 TOOLS schema 校验:新键被接受,未知键仍 exit 2;
 //   3) 新卡没有 receiver 时按 manual/fresh 降级(卡片 receiver=null / handoff.mode=fresh,takeover 不派发);
@@ -24,6 +24,9 @@ import { fileURLToPath } from 'node:url';
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
 const FIXTURES = path.join(RELAY, 'scripts', 'fixtures', 'rescue');
+const LEGACY_TOOLS = JSON.parse(
+  readFileSync(path.join(RELAY, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json'), 'utf8'),
+);
 const ACCEPTANCE = 'test:scripts/compat-acceptance.test.mjs';
 
 let pass = 0;
@@ -217,7 +220,11 @@ try {
   {
     tools = await mcpSession();
     const names = tools.map((t) => t.name);
-    ok(tools.length === 15, 'MCP tools/list 恰好 15 个工具(没有新增工具)', `got ${tools.length}:${names.join(',')}`);
+    ok(tools.length === 16 && names.includes('relay_collab'), 'MCP tools/list 恰好 16 个工具且含 relay_collab', `got ${tools.length}:${names.join(',')}`);
+    ok(
+      JSON.stringify(tools.slice(0, 15)) === JSON.stringify(LEGACY_TOOLS.tools),
+      'MCP 实际暴露的旧 15 个工具名称与 schema 逐项匹配 P0 基线',
+    );
     ok(new Set(names).size === names.length, '工具名不重复');
     ok(names.includes('relay_rescue') && !names.some((n) => n.startsWith('relay_rescue_') && n !== 'relay_rescue'),
       'relay_rescue 仍是唯一抢救工具(没有拆分出新工具)');
@@ -622,6 +629,68 @@ writeFileSync(at('--out'), JSON.stringify({
     ok(tk.status === 0, '含密钥接力单可 takeover', out(tk).slice(0, 400));
     ok(!out(tk).includes(OR_KEY), 'takeover 的接力提示词不含密钥原文', out(tk).slice(0, 800));
     ok(/REDACTED/.test(out(tk)), 'takeover 输出保留脱敏标记');
+  }
+
+  // ==========================================================================
+  console.log('\n== 8. scan/show JSON examples escape absolute POSIX backslash paths ==');
+  // ==========================================================================
+  {
+    const repo = freshRepo(process.platform === 'win32'
+      ? 'rescue-json-backslash-Users-receipt'
+      : 'rescue-json-backslash-\\Users\\receipt');
+    const expectedRoot = realpathSync(repo);
+    const home = mkTmp('rescue-json-backslash-home');
+    useMetaSource(repo, home, 'backslash-agent');
+    const findJsonAction = (text, action) => {
+      const blocks = [...text.matchAll(/```json\r?\n([\s\S]*?)\r?\n```/g)]
+        .map((match) => match[1]);
+      const candidate = blocks.find((block) => block.includes(`"action": "${action}"`));
+      if (!candidate) return { error: `missing ${action} JSON example` };
+      try {
+        return { value: JSON.parse(candidate) };
+      } catch (e) {
+        return { error: e?.message || String(e), candidate };
+      }
+    };
+
+    const scan = cli(repo, 'relay_rescue', { action: 'scan' });
+    const scanRequest = findJsonAction(out(scan), 'capture');
+    ok(scan.status === 0 && scanRequest.value?.root === expectedRoot,
+      'scan JSON example parses to the exact control root',
+      scanRequest.error || scanRequest.candidate || out(scan).slice(0, 700));
+
+    const parseCommand = (text) => {
+      const candidate = text.match(/《(\{[^\r\n]*\})》/)?.[1];
+      try {
+        return { value: candidate ? JSON.parse(candidate) : null };
+      } catch (e) {
+        return { error: e?.message || String(e), candidate };
+      }
+    };
+    const capturePreview = cli(repo, 'relay_rescue', {
+      action: 'capture', id: 'backslash-agent',
+    });
+    const captureCommand = parseCommand(out(capturePreview));
+    ok(capturePreview.status !== 0 && captureCommand.value?.root === expectedRoot,
+      'capture dry-run JSON example parses to the exact control root',
+      captureCommand.error || captureCommand.candidate || out(capturePreview).slice(0, 700));
+
+    const capture = cli(repo, 'relay_rescue', { action: 'capture', id: 'backslash-agent', confirm: true });
+    const id = rescueIds(repo)[0];
+    const show = cli(repo, 'relay_rescue', { id });
+    const takeoverRequest = findJsonAction(out(show), 'takeover');
+    ok(capture.status === 0 && show.status === 0
+      && takeoverRequest.value?.root === expectedRoot
+      && takeoverRequest.value?.id === id,
+    'show takeover JSON example parses to the exact control root and rescue id',
+    takeoverRequest.error || takeoverRequest.candidate || out(show).slice(0, 700));
+
+    const dropPreview = cli(repo, 'relay_rescue', { action: 'drop', id });
+    const dropCommand = parseCommand(out(dropPreview));
+    ok(dropPreview.status === 0 && dropCommand.value?.root === expectedRoot
+      && dropCommand.value?.id === id,
+    'drop dry-run JSON example parses to the exact control root and rescue id',
+    dropCommand.error || dropCommand.candidate || out(dropPreview).slice(0, 700));
   }
 } catch (e) {
   fail += 1;
