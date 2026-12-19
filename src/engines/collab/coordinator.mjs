@@ -3900,7 +3900,8 @@ const invokeReceipt = async ({
       break;
     case 'authorize':
       receipt = await scheduler.authorize(canonicalRequest, { identity });
-      if (receipt?.status === COLLAB_STATUSES.COMPLETED) {
+      if (receipt?.status === COLLAB_STATUSES.COMPLETED
+        && receipt.details?.continuationStatus !== 'pending') {
         scheduleRun(canonicalRequest.runId);
       }
       break;
@@ -4449,30 +4450,39 @@ const acquireOwnership = async (paths, generation, {
   });
 };
 
-const removeEndpointFiles = async (paths) => {
-  await Promise.all([
-    unlink(paths.infoPath).catch(() => {}),
-    unlink(paths.credentialPath).catch(() => {}),
-    unlink(paths.socketPath).catch(() => {}),
-    unlink(paths.lockPath).catch(() => {}),
-  ]);
+const removeEndpointFiles = async (paths, generation) => {
+  await assertPrivateEndpointLayout(paths);
+  const assertOwner = async () => {
+    const owner = await readJsonPrivate(paths.lockPath, 'coordinator_unavailable');
+    if (owner.ownerPid !== process.pid || owner.generation !== generation) {
+      coordinatorFailure('coordinator_owned', 'coordinator ownership changed before cleanup');
+    }
+  };
+  await assertOwner();
+  // Only remove records published by this generation. A failed rename can
+  // leave a pre-existing file or directory at the intended destination.
+  for (const target of [paths.credentialPath, paths.infoPath]) {
+    const info = await lstat(target).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (!info?.isFile()) continue;
+    const record = await readJsonPrivate(target, 'coordinator_unavailable');
+    if (record.generation === generation) await unlink(target);
+  }
+  // Closing the listening server releases its socket. Never unlink an
+  // unrelated path on listen failure. Release the owner lock last.
+  await assertOwner();
+  await unlink(paths.lockPath);
 };
 
 export const startCoordinator = async ({
   controlRoot,
   runtimeBaseDir = null,
   endpointTtlMs = DEFAULT_ENDPOINT_TTL_MS,
-  hostConfigGeneration = null,
   store = null,
-  testMode = false,
-  onClose = null,
-  brokers = [],
-  adapters = {},
-  finalizer = null,
-  worktreeManager: suppliedWorktreeManager = null,
-  runtimeFactory = null,
-  schedulerLimits = {},
   writerInventory = discoverLegacyWriterInventory,
+  ...options
 } = {}) => {
   const paths = await endpointPaths(controlRoot, runtimeBaseDir);
   const generation = randomUUID();
@@ -4533,7 +4543,7 @@ export const startCoordinator = async ({
       releaseError = error;
     }
     if (!release?.ok || releaseError) {
-      await removeEndpointFiles(paths);
+      if (ownerStartToken) await removeEndpointFiles(paths, generation);
       coordinatorFailure(
         'collab_admission_busy',
         `coordinator admission could not be released safely: ${
@@ -4547,27 +4557,51 @@ export const startCoordinator = async ({
       );
     }
   }
-  let processTreeRecovery;
   try {
-    processTreeRecovery = await recoverOwnedProcessTreesFromLedger({
-      ledgerDir: paths.processLedgerDir,
-      rootIdentity: paths.controlRoot,
-      controllerGeneration: generation,
-      terminationGraceMs: 500,
-    });
-    if (processTreeRecovery.preserved.length > 0) {
-      coordinatorFailure(
-        'process_tree_recovery_incomplete',
-        'a previous collaboration process tree cannot be verified safely',
-        {
-          preserved: processTreeRecovery.preserved,
-          results: processTreeRecovery.results,
-        },
-      );
-    }
+    return await startOwnedCoordinator({
+      paths, generation, ownerStartToken, expiresAt, principalIdentity, collabStore,
+    }, options);
   } catch (error) {
-    await unlink(paths.lockPath).catch(() => {});
+    try {
+      await removeEndpointFiles(paths, generation);
+    } catch (cleanupError) {
+      if (error && typeof error === 'object') {
+        error.cleanupErrors = [...(error.cleanupErrors || []), cleanupError];
+      }
+    }
     throw error;
+  }
+};
+
+const startOwnedCoordinator = async ({
+  paths, generation, ownerStartToken, expiresAt, principalIdentity, collabStore,
+}, {
+  hostConfigGeneration = null,
+  testMode = false,
+  onClose = null,
+  brokers = [],
+  adapters = {},
+  finalizer = null,
+  worktreeManager: suppliedWorktreeManager = null,
+  runtimeFactory = null,
+  schedulerLimits = {},
+}) => {
+  await assertPrivateEndpointLayout(paths);
+  const processTreeRecovery = await recoverOwnedProcessTreesFromLedger({
+    ledgerDir: paths.processLedgerDir,
+    rootIdentity: paths.controlRoot,
+    controllerGeneration: generation,
+    terminationGraceMs: 500,
+  });
+  if (processTreeRecovery.preserved.length > 0) {
+    coordinatorFailure(
+      'process_tree_recovery_incomplete',
+      'a previous collaboration process tree cannot be verified safely',
+      {
+        preserved: processTreeRecovery.preserved,
+        results: processTreeRecovery.results,
+      },
+    );
   }
   await Promise.all([
     unlink(paths.socketPath).catch(() => {}),
@@ -4584,36 +4618,25 @@ export const startCoordinator = async ({
   });
   await assertPrivateEndpointLayout(paths);
   const endpointLayoutGuard = () => assertPrivateEndpointLayout(paths);
-  try {
-    await atomicPrivateWrite(paths.credentialPath, {
-      version: PROTOCOL_VERSION,
-      controlRoot: paths.controlRoot,
-      directoryIdentity: paths.directoryIdentity,
-      ownerStartToken,
-      ownerUid: currentUid(),
-      ownerPrincipal: endpointIdentity.ownerPrincipal,
-      rootId: endpointIdentity.rootId,
-      generation,
-      expiresAt,
-      endpointIdentity,
-      processLedgerDir: paths.processLedgerDir,
-      processTreeRecovery,
-      token,
-    }, {
-      beforeWrite: endpointLayoutGuard,
-      beforePublish: endpointLayoutGuard,
-      afterPublish: endpointLayoutGuard,
-    });
-  } catch (error) {
-    const cleanupErrors = [];
-    await unlink(paths.lockPath).catch((cleanupError) => {
-      if (cleanupError?.code !== 'ENOENT') cleanupErrors.push(cleanupError);
-    });
-    if (cleanupErrors.length > 0 && error && typeof error === 'object') {
-      error.cleanupErrors = cleanupErrors;
-    }
-    throw error;
-  }
+  await atomicPrivateWrite(paths.credentialPath, {
+    version: PROTOCOL_VERSION,
+    controlRoot: paths.controlRoot,
+    directoryIdentity: paths.directoryIdentity,
+    ownerStartToken,
+    ownerUid: currentUid(),
+    ownerPrincipal: endpointIdentity.ownerPrincipal,
+    rootId: endpointIdentity.rootId,
+    generation,
+    expiresAt,
+    endpointIdentity,
+    processLedgerDir: paths.processLedgerDir,
+    processTreeRecovery,
+    token,
+  }, {
+    beforeWrite: endpointLayoutGuard,
+    beforePublish: endpointLayoutGuard,
+    afterPublish: endpointLayoutGuard,
+  });
   const gitRoot = await gitRun(paths.controlRoot, 'rev-parse', '--git-dir');
   let worktreeManager = suppliedWorktreeManager;
   if (gitRoot.ok && !worktreeManager) {
@@ -4798,13 +4821,18 @@ export const startCoordinator = async ({
       failure = error;
     } finally {
       restoreProcessTreeEnvironment();
-      await removeEndpointFiles(paths);
-      closeResolve();
+      try {
+        await removeEndpointFiles(paths, generation);
+      } finally {
+        closeResolve();
+      }
     }
     if (failure) throw failure;
     return closed;
   };
+  let ready = false;
   const handleConnection = (socket) => {
+    if (!ready) return socket.destroy();
     socket.on('error', () => { /* client may disconnect after a durable accept */ });
     socket.setEncoding('utf8');
     let buffer = '';
@@ -4896,31 +4924,31 @@ export const startCoordinator = async ({
     });
   };
 
-  await assertPrivateEndpointLayout(paths);
-  if (isNativeWindows()) {
-    server = await createWindowsNamedPipeServer({
-      pipeAddress: paths.socketPath,
-      onConnection: handleConnection,
-    });
-  } else {
-    server = net.createServer(handleConnection);
-    await new Promise((resolve, reject) => {
-      const onError = (error) => {
-        server.off('listening', onListening);
-        reject(error);
-      };
-      const onListening = () => {
-        server.off('error', onError);
-        resolve();
-      };
-      server.once('error', onError);
-      server.once('listening', onListening);
-      server.listen(paths.socketPath);
-    });
-    await chmod(paths.socketPath, PRIVATE_FILE_MODE);
-  }
-  await assertPrivateEndpointLayout(paths);
   try {
+    await assertPrivateEndpointLayout(paths);
+    if (isNativeWindows()) {
+      server = await createWindowsNamedPipeServer({
+        pipeAddress: paths.socketPath,
+        onConnection: handleConnection,
+      });
+    } else {
+      server = net.createServer(handleConnection);
+      await new Promise((resolve, reject) => {
+        const onError = (error) => {
+          server.off('listening', onListening);
+          reject(error);
+        };
+        const onListening = () => {
+          server.off('error', onError);
+          resolve();
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(paths.socketPath);
+      });
+      await chmod(paths.socketPath, PRIVATE_FILE_MODE);
+    }
+    await assertPrivateEndpointLayout(paths);
     await atomicPrivateWrite(paths.infoPath, {
       version: PROTOCOL_VERSION,
       protocol: PROTOCOL,
@@ -4946,8 +4974,9 @@ export const startCoordinator = async ({
       rootIdentity: paths.controlRoot,
       controllerGeneration: generation,
     });
+    ready = true;
   } catch (error) {
-    await new Promise((resolve) => server.close(() => resolve())).catch(() => {});
+    if (server) await new Promise((resolve) => server.close(() => resolve())).catch(() => {});
     throw error;
   }
 

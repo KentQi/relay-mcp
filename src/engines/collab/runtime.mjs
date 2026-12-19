@@ -72,8 +72,11 @@ const CLEANUP_HANDLE_SOURCE_EXPLICIT = 'explicit';
 
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value || {}, key);
 
-const livePermissionKey = (runId, officialRequestId) =>
-  `${runId}\0${officialRequestId}`;
+const livePermissionKey = (runId, officialRequestId, sessionKey = null) => (
+  sessionKey
+    ? `${runId}\0${sessionKey}\0${officialRequestId}`
+    : `${runId}\0${officialRequestId}`
+);
 
 const receiptLike = (value) => (
   value
@@ -1918,11 +1921,82 @@ export class CollabRuntime {
     return identity;
   }
 
+  #findPendingPermission(runId, officialRequestId, sessionKey = null) {
+    if (!runId || !officialRequestId) return null;
+    if (sessionKey) {
+      const scopedKey = livePermissionKey(
+        runId,
+        officialRequestId,
+        sessionKey,
+      );
+      const scoped = this.pendingPermissions.get(scopedKey);
+      if (scoped) return { key: scopedKey, pending: scoped };
+    }
+    const legacyKey = livePermissionKey(runId, officialRequestId);
+    const pending = this.pendingPermissions.get(legacyKey);
+    if (pending) {
+      const matches = sessionKey
+        ? (!pending.sessionKey || pending.sessionKey === sessionKey)
+        : !pending.sessionKey;
+      if (matches) return { key: legacyKey, pending };
+    }
+    if (!sessionKey) {
+      const unscopedKey = livePermissionKey(
+        runId,
+        officialRequestId,
+        '__legacy_unscoped__',
+      );
+      const unscoped = this.pendingPermissions.get(unscopedKey);
+      if (unscoped) return { key: unscopedKey, pending: unscoped };
+    }
+    return null;
+  }
+
+  #setPendingPermission(runId, officialRequestId, sessionKey, pending) {
+    const legacyKey = livePermissionKey(runId, officialRequestId);
+    if (!sessionKey) {
+      this.pendingPermissions.set(legacyKey, pending);
+      return legacyKey;
+    }
+    const scopedKey = livePermissionKey(runId, officialRequestId, sessionKey);
+    if (this.pendingPermissions.has(scopedKey)) {
+      this.pendingPermissions.set(scopedKey, pending);
+      return scopedKey;
+    }
+    const legacy = this.pendingPermissions.get(legacyKey);
+    if (!legacy || legacy.sessionKey === sessionKey) {
+      this.pendingPermissions.set(legacyKey, pending);
+      return legacyKey;
+    }
+    const existingSessionKey = legacy.sessionKey
+      || (legacy.session ? this.sessionIdentityFor(legacy.session) : null)
+      || '__legacy_unscoped__';
+    this.pendingPermissions.delete(legacyKey);
+    this.pendingPermissions.set(
+      livePermissionKey(runId, officialRequestId, existingSessionKey),
+      legacy,
+    );
+    this.pendingPermissions.set(scopedKey, pending);
+    return scopedKey;
+  }
+
+  #deletePendingPermission(runId, officialRequestId, sessionKey = null) {
+    const found = this.#findPendingPermission(
+      runId,
+      officialRequestId,
+      sessionKey,
+    );
+    if (found) this.pendingPermissions.delete(found.key);
+    return Boolean(found);
+  }
+
   releaseApprovalBinding(approvalId) {
     const binding = this.approvalBindings.get(approvalId);
     if (binding) {
-      this.pendingPermissions.delete(
-        livePermissionKey(binding.runId, binding.officialRequestId),
+      this.#deletePendingPermission(
+        binding.runId,
+        binding.officialRequestId,
+        binding.sessionKey,
       );
       this.approvalBindings.delete(approvalId);
     }
@@ -1964,8 +2038,10 @@ export class CollabRuntime {
         binding?.runId === runId
         && (!participantId || binding.participantId === participantId)
       ) {
-        this.pendingPermissions.delete(
-          livePermissionKey(binding.runId, binding.officialRequestId),
+        this.#deletePendingPermission(
+          binding.runId,
+          binding.officialRequestId,
+          binding.sessionKey,
         );
         this.approvalBindings.delete(approvalId);
         removed += 1;
@@ -2173,8 +2249,10 @@ export class CollabRuntime {
         && binding?.participantId === participantId
         && binding?.sessionKey === sessionKey
       ) {
-        this.pendingPermissions.delete(
-          livePermissionKey(binding.runId, binding.officialRequestId),
+        this.#deletePendingPermission(
+          binding.runId,
+          binding.officialRequestId,
+          binding.sessionKey,
         );
         this.approvalBindings.delete(approvalId);
       }
@@ -2971,6 +3049,7 @@ export class CollabRuntime {
     }
     if (receipt.status === 'permission_required') {
       const flattenedRequests = [];
+      const sessionKey = this.sessionIdentityFor(session);
       for (const rawRequest of receipt.permissionRequests || []) {
         const request = rawRequest?.officialRequestId ? rawRequest : rawRequest?.data;
         if (!request?.officialRequestId) continue;
@@ -3008,18 +3087,16 @@ export class CollabRuntime {
               : 'permission request requires an explicit raw provider action or adapter-supplied digest',
           );
         }
-        const permissionKey = livePermissionKey(
+        this.#setPendingPermission(
           input.runId,
           request.officialRequestId,
-        );
-        this.pendingPermissions.set(
-          permissionKey,
+          sessionKey,
           {
             runId: input.runId,
             nodeId: input.node?.nodeId || null,
             turnId: input.turnId,
             participantId: input.participantId || session?.participantId || null,
-            sessionKey: this.sessionIdentityFor(session),
+            sessionKey,
             adapterId: adapter.adapterId || null,
             adapter,
             session,
@@ -3125,11 +3202,14 @@ export class CollabRuntime {
     const grant = this.startGrantFor(run.runId);
     const now = this.now();
     const approvals = [];
+    const sessionKey = this.sessionIdentityFor(session);
     for (const request of permissionRequests) {
       const officialRequestId = request?.officialRequestId;
-      const live = this.pendingPermissions.get(
-        livePermissionKey(run.runId, officialRequestId),
-      );
+      const live = this.#findPendingPermission(
+        run.runId,
+        officialRequestId,
+        sessionKey,
+      )?.pending || null;
       const providerAction = live?.providerAction
         ?? live?.event?.data?.providerAction
         ?? live?.request?.providerAction;
@@ -3181,7 +3261,7 @@ export class CollabRuntime {
         nodeId: node.nodeId,
         turnId: turn.turnId,
         participantId: participant.participantId,
-        sessionKey: this.sessionIdentityFor(session),
+        sessionKey,
         workspaceRoot: executionFence?.workspaceRoot || session?.cwd || null,
       };
       const requestedExpiry = Number.isFinite(request.expiresAt)
@@ -3309,9 +3389,11 @@ export class CollabRuntime {
         'internal approvalId is not bound to the requested official request and turn',
       );
     }
-    const live = this.pendingPermissions.get(
-      livePermissionKey(run.runId, binding.officialRequestId),
-    );
+    const live = this.#findPendingPermission(
+      run.runId,
+      binding.officialRequestId,
+      binding.sessionKey,
+    )?.pending || null;
     if (!live?.event || !live.adapter) {
       return failure(
         'permission_transport_unavailable',
@@ -3554,6 +3636,7 @@ export class CollabRuntime {
       return normalizedFailure(responded, 'respondPermission');
     }
     if (responded.status === 'permission_required') {
+      const sessionKey = live.sessionKey || this.sessionIdentityFor(live.session);
       const validatedNext = nextPermissionRequestsFromEvidence(responded, {
         runId: pendingApproval.runId,
         nodeId: pendingApproval.nodeId,
@@ -3565,7 +3648,11 @@ export class CollabRuntime {
       const nextRequests = new Map();
       for (const { event, request } of validatedNext.requests) {
         const officialRequestId = request?.officialRequestId;
-        const key = livePermissionKey(run.runId, officialRequestId);
+        const key = livePermissionKey(
+          run.runId,
+          officialRequestId,
+          sessionKey,
+        );
         const providerAction = event?.data?.providerAction ?? request.providerAction;
         const providerActionDigest = event?.data?.providerActionDigest
           ?? request.providerActionDigest;
@@ -3582,7 +3669,11 @@ export class CollabRuntime {
         }
         if (
           nextRequests.has(key)
-          || this.pendingPermissions.has(key)
+          || this.#findPendingPermission(
+            run.runId,
+            officialRequestId,
+            sessionKey,
+          )
         ) {
           return failure(
             'effect_unknown',
@@ -3605,8 +3696,14 @@ export class CollabRuntime {
       if (nextRequests.size === 0) {
         return failure('effect_unknown', 'effect_unknown', 'continuation has no next permission request');
       }
-      for (const [key, request] of nextRequests) {
-        this.pendingPermissions.set(key, request);
+      for (const [key, pending] of nextRequests) {
+        const officialRequestId = pending.request.officialRequestId;
+        this.#setPendingPermission(
+          run.runId,
+          officialRequestId,
+          sessionKey,
+          pending,
+        );
       }
       this.releaseApprovalBinding(pendingApproval.approvalId);
       return success('permission_required', {
@@ -3667,9 +3764,14 @@ export class CollabRuntime {
     durableAcknowledgements = [],
   }) {
     const binding = this.approvalBindings.get(pendingApproval?.approvalId) || null;
-    const live = this.pendingPermissions.get(
-      livePermissionKey(run.runId, pendingApproval?.officialRequestId),
-    ) || null;
+    const sessionKey = pendingApproval?.sessionKey
+      || binding?.sessionKey
+      || (session ? this.sessionIdentityFor(session) : null);
+    const live = this.#findPendingPermission(
+      run.runId,
+      pendingApproval?.officialRequestId,
+      sessionKey,
+    )?.pending || null;
     if (
       binding
       && (
@@ -3939,7 +4041,6 @@ export class CollabRuntime {
       });
       if (!validated.ok) return validated;
       for (const { event, request } of validated.requests) {
-        const key = livePermissionKey(run.runId, request.officialRequestId);
         const providerAction = event?.data?.providerAction ?? request.providerAction;
         const providerActionDigest = event?.data?.providerActionDigest
           ?? request.providerActionDigest;
@@ -3954,7 +4055,11 @@ export class CollabRuntime {
             'recovered permission request requires explicit provider-action evidence',
           );
         }
-        const existing = this.pendingPermissions.get(key);
+        const existing = this.#findPendingPermission(
+          run.runId,
+          request.officialRequestId,
+          sessionKey,
+        )?.pending || null;
         if (
           existing
           && (
@@ -3968,27 +4073,32 @@ export class CollabRuntime {
             'recovered permission request reused an ID with different turn or content',
           );
         }
-        this.pendingPermissions.set(key, {
-          runId: run.runId,
-          nodeId: pendingApproval.nodeId,
-          turnId: pendingApproval.turnId,
-          participantId: pendingApproval.participantId,
-          sessionKey: this.sessionIdentityFor(session),
-          adapterId: pendingApproval.adapterId,
-          adapter,
-          session,
-          officialTurn: {
-            ...officialTurn,
-            permissionRequests,
+        this.#setPendingPermission(
+          run.runId,
+          request.officialRequestId,
+          sessionKey,
+          {
+            runId: run.runId,
+            nodeId: pendingApproval.nodeId,
+            turnId: pendingApproval.turnId,
+            participantId: pendingApproval.participantId,
+            sessionKey,
+            adapterId: pendingApproval.adapterId,
+            adapter,
+            session,
+            officialTurn: {
+              ...officialTurn,
+              permissionRequests,
+            },
+            event,
+            requestedActionDigest: collabConstraintsDigest(request.action),
+            providerAction,
+            providerActionDigest: providerEvidence.digest,
+            approvalId: null,
+            expiresAt: request.expiresAt,
+            request: sanitize(request),
           },
-          event,
-          requestedActionDigest: collabConstraintsDigest(request.action),
-          providerAction,
-          providerActionDigest: providerEvidence.digest,
-          approvalId: null,
-          expiresAt: request.expiresAt,
-          request: sanitize(request),
-        });
+        );
       }
       return success('recovered', {
         decision: pendingApproval.decision,

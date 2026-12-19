@@ -20,10 +20,42 @@ import {
   assertRootBindingCurrent,
   collabStoreInternals,
 } from './store.mjs';
+import { processStartTokenFor } from './platform.mjs';
 
 const clone = (value) => structuredClone(value);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const CANCEL_EFFECT_LEASE_MS = 30_000;
+const DEFERRED_CONTINUATION_LEASE_MS = 30_000;
+
+const processExists = (pid) => {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+};
+
+const deferredContinuationClaimActive = async (claim, now) => {
+  if (!claim || typeof claim !== 'object' || Array.isArray(claim)) return false;
+  const leaseExpiresAt = Date.parse(claim.leaseExpiresAt || '');
+  if (Number.isSafeInteger(claim.ownerPid) && claim.ownerPid > 0) {
+    if (!processExists(claim.ownerPid)) return false;
+    if (typeof claim.ownerStartToken === 'string' && claim.ownerStartToken) {
+      let currentStartToken = undefined;
+      try {
+        currentStartToken = await processStartTokenFor(claim.ownerPid);
+      } catch {
+        currentStartToken = undefined;
+      }
+      if (typeof currentStartToken === 'string' && currentStartToken) {
+        return currentStartToken === claim.ownerStartToken;
+      }
+    }
+  }
+  return Number.isFinite(leaseExpiresAt) && now < leaseExpiresAt;
+};
 
 const structuralJson = (value) => JSON.stringify(value ?? null);
 
@@ -405,6 +437,19 @@ const cancellationRequested = (state, turn = null, node = null) => (
   || turn?.status === 'cancelling'
   || node?.status === 'cancelling'
 );
+
+const canObserveDecision = (state, intent, digest) => {
+  if (!intent || intent.requestDigest !== digest) return false;
+  const pending = state.run.pendingApprovals?.[intent.approvalId];
+  const turn = state.run.turns.find((item) => item.turnId === intent.turnId);
+  const node = nodeOf(state.run, intent.nodeId);
+  return turn && node
+    && pending?.turnId === intent.turnId
+    && ['pending', 'effect_unknown'].includes(pending.status)
+    && ['dispatching', 'effect_unknown', 'decision_delivered'].includes(intent.status)
+    && !cancellationCommitted(state, turn, node)
+    && !cancellationRequested(state, turn, node);
+};
 
 const TERMINAL_STATUSES = new Set([
   'cancelled',
@@ -2058,7 +2103,18 @@ export class CollabScheduler {
       const replayScheduler = ensureSchedulerState(recovered.state.run);
       const replayIntent =
         replayScheduler.authorizationIntents?.[normalized.approvalId];
-      if (replayIntent?.status === 'completed' && replayIntent.receipt) {
+      if (
+        replayIntent?.status === 'completed'
+        && replayIntent.requestDigest === authorizationDigest
+        && replayIntent.receipt
+      ) {
+        if (replayIntent.receipt.details?.continuationStatus === 'pending') {
+          return this.#resumeDeferredAuthorizedProposal({
+            runId: request.runId,
+            normalized,
+            authorizationDigest,
+          });
+        }
         return clone(replayIntent.receipt);
       }
       if (replay.receipt?.status !== COLLAB_STATUSES.EFFECT_UNKNOWN) {
@@ -2074,12 +2130,11 @@ export class CollabScheduler {
         await this.store.transact(request.runId, {}, (state) => {
           const scheduler = ensureSchedulerState(state.run);
           const intent = scheduler.authorizationIntents?.[normalized.approvalId];
-          if (intent) {
-            intent.status = 'decision_delivered';
-            intent.eventCursor = observed.cursor;
-            intent.lastObservedAt = new Date(this.now()).toISOString();
-            persistAuthorizationAcknowledgement(intent, observed);
-          }
+          if (!canObserveDecision(state, intent, authorizationDigest)) return { state, events: [] };
+          intent.status = 'decision_delivered';
+          intent.eventCursor = observed.cursor;
+          intent.lastObservedAt = new Date(this.now()).toISOString();
+          persistAuthorizationAcknowledgement(intent, observed);
           return {
             state,
             events: [{
@@ -2169,12 +2224,16 @@ export class CollabScheduler {
               const scheduler = ensureSchedulerState(state.run);
               const intent =
                 scheduler.authorizationIntents?.[normalized.approvalId];
-              if (intent) {
-                intent.status = 'decision_delivered';
-                intent.receipt = clone(receipt);
-                intent.eventCursor = observed.cursor ?? intent.eventCursor ?? 0;
-                persistAuthorizationAcknowledgement(intent, observed);
+              if (!canObserveDecision(state, intent, authorizationDigest)) {
+                return { state, events: [], result: rejected(
+                  'authorize', 'permission_recovery_mismatch',
+                  'permission request changed before acknowledgement recovery', normalized.requestId,
+                ) };
               }
+              intent.status = 'decision_delivered';
+              intent.receipt = clone(receipt);
+              intent.eventCursor = observed.cursor ?? intent.eventCursor ?? 0;
+              persistAuthorizationAcknowledgement(intent, observed);
               return {
                 state,
                 events: [{
@@ -2313,11 +2372,37 @@ export class CollabScheduler {
           ? run.turns.find((item) => item.turnId === currentPending.turnId)
           : null;
         const node = turn ? nodeOf(run, turn.nodeId) : null;
+        // A terminal continuation blocked by a sibling has already consumed
+        // this decision. Only that exact unresolved conflict may be reconciled.
+        const previous = run.approvals?.[normalized.approvalId];
+        const siblingConflict = currentPending?.status === 'consumed'
+          && currentPending.authorizationStatus === 'effect_unknown'
+          && previous?.status === 'effect_unknown'
+          && previous.conflictingApprovalIds?.length > 0
+          && previous.turnId === currentPending.turnId
+          && previous.decision === normalized.decision;
         if (
           !currentPending
           || !intent
           || !turn
           || !node
+          || cancellationCommitted(state, turn, node)
+          || cancellationRequested(state, turn, node)
+          || (!siblingConflict && (
+            previous || !['pending', 'effect_unknown'].includes(currentPending.status)
+          ))
+          || !['dispatching', 'effect_unknown', 'decision_delivered'].includes(intent.status)
+          || !['permission_required', 'effect_unknown'].includes(turn.status)
+          || !['permission_required', 'effect_unknown'].includes(node.status)
+          || currentPending.userId !== identity.id
+          || currentPending.turnId !== intent.turnId
+          || currentPending.officialRequestId !== intent.officialRequestId
+          || node.nodeId !== intent.nodeId
+          || node.nodeRevision !== intent.nodeRevision
+          || intent.grantVersion !== currentPending.grantVersion
+          || node.nodeRevision !== currentPending.nodeRevision
+          || turn.nodeRevision !== currentPending.nodeRevision
+          || currentPending.grantVersion !== (node.grantVersion || 1)
           || intent.requestDigest !== authorizationDigest
           || intent.decision !== normalized.decision
         ) {
@@ -2825,7 +2910,7 @@ export class CollabScheduler {
         )
       )
     ) {
-      const finalIdempotencyKey = recoveryObservation
+      const finalIdempotencyKey = recoveryObservation && replay
         ? `${validated.details.idempotencyKey}:recovery:${prepared.intent.recoveryAttempt}`
         : validated.details.idempotencyKey;
       return this.#completeDeferredAuthorizedProposal({
@@ -3208,8 +3293,12 @@ export class CollabScheduler {
     authorized,
     authorizationDigest,
     idempotencyKey,
+    managed,
   }) {
-    return this.store.transact(
+    // A replay returns the stored receipt without entering the updater.
+    // Only the writer that consumed the approval may start the continuation.
+    let consumedHere = false;
+    const outcome = await this.store.transact(
       runId,
       { idempotencyKey, requestDigest: authorizationDigest },
       (state) => {
@@ -3265,6 +3354,9 @@ export class CollabScheduler {
       if (
         !turn
         || !node
+        || currentPending.status !== 'pending'
+        || cancellationCommitted(state, turn, node)
+        || cancellationRequested(state, turn, node)
         || turn.status !== 'permission_required'
         || turn.nodeRevision !== currentPending.nodeRevision
         || node.nodeRevision !== currentPending.nodeRevision
@@ -3336,6 +3428,25 @@ export class CollabScheduler {
       if (turn.sessionKey) {
         scheduler.executionSlots[turn.sessionKey] = turn.turnId;
       }
+      // Commit the provider decision with consumption. Capture or initiator
+      // processing may still be interrupted before its own receipt is durable.
+      consumedHere = true;
+      intent.receipt = completed('authorize', normalized.requestId, {
+        approvalId: normalized.approvalId,
+        decision: normalized.decision,
+        turnId: turn.turnId,
+        termination: clone(intent.termination),
+        resultId: null,
+        artifactId: null,
+        continuationStatus: 'pending',
+      });
+      intent.deferredContinuation = {
+        version: 1,
+        managed: Boolean(managed),
+        idempotencyKey,
+        body: clone(authorized.body ?? null),
+        claim: null,
+      };
       return {
         state,
         events: [{
@@ -3344,14 +3455,420 @@ export class CollabScheduler {
           decision: normalized.decision,
           turnId: turn.turnId,
         }],
-        result: {
-          ok: true,
-          approvalId: normalized.approvalId,
-          turnId: turn.turnId,
-        },
+        receipt: intent.receipt,
       };
       },
     );
+    return consumedHere
+      ? { ok: true, turnId: outcome.details.turnId }
+      : { ok: false, receipt: outcome.receipt || outcome };
+  }
+
+  async #claimDeferredContinuation(runId, approvalId, authorizationDigest) {
+    const recovered = await this.store.recover(runId);
+    const scheduler = ensureSchedulerState(recovered.state.run);
+    const intent = scheduler.authorizationIntents?.[approvalId];
+    if (
+      !intent
+      || intent.status !== 'completed'
+      || intent.requestDigest !== authorizationDigest
+      || intent.receipt?.details?.continuationStatus !== 'pending'
+    ) {
+      return { ok: false, receipt: clone(intent?.receipt || null) };
+    }
+    const continuation = intent.deferredContinuation;
+    if (
+      !continuation
+      || continuation.version !== 1
+      || typeof continuation.idempotencyKey !== 'string'
+      || !continuation.idempotencyKey
+      || typeof continuation.managed !== 'boolean'
+    ) {
+      return { ok: false, receipt: clone(intent.receipt) };
+    }
+    const observedClaim = continuation.claim || null;
+    if (await deferredContinuationClaimActive(observedClaim, this.now())) {
+      return { ok: false, receipt: clone(intent.receipt) };
+    }
+    const ownerStartToken = await processStartTokenFor(process.pid).catch(() => null);
+    const claim = {
+      token: randomUUID(),
+      owner: this.runnerId,
+      ownerPid: process.pid,
+      ownerStartToken: typeof ownerStartToken === 'string' ? ownerStartToken : null,
+      leaseExpiresAt: new Date(
+        this.now() + DEFERRED_CONTINUATION_LEASE_MS,
+      ).toISOString(),
+    };
+    return this.store.transact(runId, {}, (state) => {
+      const currentScheduler = ensureSchedulerState(state.run);
+      const currentIntent =
+        currentScheduler.authorizationIntents?.[approvalId];
+      if (
+        !currentIntent
+        || currentIntent.status !== 'completed'
+        || currentIntent.requestDigest !== authorizationDigest
+        || currentIntent.receipt?.details?.continuationStatus !== 'pending'
+        || !currentIntent.deferredContinuation
+      ) {
+        return {
+          state,
+          events: [],
+          result: {
+            ok: false,
+            receipt: clone(currentIntent?.receipt || null),
+          },
+        };
+      }
+      const currentClaim = currentIntent.deferredContinuation.claim || null;
+      if (
+        (currentClaim?.token || null) !== (observedClaim?.token || null)
+        || (currentClaim?.owner || null) !== (observedClaim?.owner || null)
+      ) {
+        return {
+          state,
+          events: [],
+          result: { ok: false, receipt: clone(currentIntent.receipt) },
+        };
+      }
+      currentIntent.deferredContinuation.claim = clone(claim);
+      return {
+        state,
+        events: [],
+        result: { ok: true, claim: clone(claim) },
+      };
+    });
+  }
+
+  async #releaseDeferredContinuationClaim(runId, approvalId, claimToken) {
+    await this.store.transact(runId, {}, (state) => {
+      const intent =
+        ensureSchedulerState(state.run).authorizationIntents?.[approvalId];
+      if (intent?.deferredContinuation?.claim?.token === claimToken) {
+        intent.deferredContinuation.claim = null;
+      }
+      return { state, events: [] };
+    }).catch(() => {});
+  }
+
+  async #resumeStagedWorktreeCapture(runId, prepared, state) {
+    if (
+      !this.worktreeManager
+      || typeof this.worktreeManager.captureTurnOutput !== 'function'
+      || typeof this.worktreeManager.verifyArtifact !== 'function'
+    ) {
+      const failure = {
+        code: 'worktree_manager_unavailable',
+        message: 'worktree proposal requires a production worktree manager with durable capture',
+      };
+      await this.#markCaptureFailure(runId, prepared, failure);
+      return { ok: false, failure };
+    }
+    let facts;
+    let capability;
+    try {
+      facts = this.store.turnCaptureFacts(state, prepared.turn.turnId);
+      capability = this.store.mintTurnCaptureCapability(
+        state,
+        prepared.turn.turnId,
+      );
+    } catch (error) {
+      const failure = {
+        code: error?.code || 'capture_stage_failed',
+        message: error?.message || String(error),
+      };
+      await this.#markCaptureFailure(runId, prepared, failure);
+      return { ok: false, failure };
+    }
+    const captured = await this.worktreeManager.captureTurnOutput({ capability });
+    if (!captured?.ok) {
+      const failure = captured || {
+        code: 'capture_failed',
+        message: 'worktree capture returned no receipt',
+      };
+      await this.#markCaptureFailure(runId, prepared, failure);
+      return { ok: false, failure };
+    }
+    const verified = await this.worktreeManager.verifyArtifact({
+      runId,
+      artifactId: captured.artifactId,
+    });
+    if (!verified?.ok) {
+      const failure = verified || {
+        code: 'artifact_verification_failed',
+        message: 'artifact verification returned no receipt',
+      };
+      await this.#markCaptureFailure(runId, prepared, failure);
+      return { ok: false, failure };
+    }
+    try {
+      const receipt = await this.#acceptCapturedResult(runId, prepared, {
+        ...captured,
+        facts,
+        verified,
+      });
+      return { ok: true, receipt, captured, verified };
+    } catch (error) {
+      const failure = {
+        code: error?.code || 'capture_acceptance_failed',
+        message: error?.message || String(error),
+      };
+      await this.#markCaptureFailure(runId, prepared, failure);
+      return { ok: false, failure };
+    }
+  }
+
+  async #continueDeferredAuthorizedProposal({
+    runId,
+    normalized,
+    authorizationDigest,
+    idempotencyKey,
+    state,
+    turn,
+    node,
+    participant,
+    authorized,
+    managed,
+    claimToken,
+  }) {
+    const run = state.run;
+    const prepared = {
+      controlRoot: run.controlRoot,
+      node: clone(node),
+      participant: clone(participant),
+      turn: {
+        turnId: turn.turnId,
+        attempt: turn.attempt,
+        nodeRevision: turn.nodeRevision,
+      },
+      sessionKey: turn.sessionHandleKey || turn.sessionKey,
+      inputSnapshot: clone(turn.inputSnapshot),
+    };
+    const callRef = (
+      authorized.evidence?.turn?.callRef
+      || authorized.evidence?.callRef
+      || turn.adapterCallRef
+      || turn.callRef
+      || null
+    );
+    if (managed) {
+      if (turn.status === 'active') {
+        const evidence = clone(authorized.evidence || {});
+        evidence.turn = {
+          ...(evidence.turn && typeof evidence.turn === 'object' ? evidence.turn : {}),
+          turnId: turn.turnId,
+          callRef,
+        };
+        await this.#recordInitiatorReply(runId, prepared, {
+          kind: 'outcome',
+          ok: true,
+          status: 'completed',
+          outcome: 'propose',
+          body: clone(authorized.body ?? null),
+          callRef,
+          evidence,
+        }, null);
+      }
+      await this.#applyInitiatorAction(runId);
+      return this.#recordDeferredAuthorizationReceipt({
+        runId,
+        normalized,
+        authorizationDigest,
+        idempotencyKey,
+        managed: true,
+        claimToken,
+      });
+    }
+
+    const body = authorized.body;
+    const hasRelayMessage = (
+      body
+      && typeof body === 'object'
+      && !Array.isArray(body)
+      && Object.hasOwn(body, 'relayMessage')
+    );
+    const adapterResult = {
+      kind: 'outcome',
+      ok: true,
+      status: 'completed',
+      outcome: 'propose',
+      body: clone(hasRelayMessage ? (body.result ?? null) : (body ?? null)),
+      ...(hasRelayMessage ? { relayMessage: clone(body.relayMessage) } : {}),
+      callRef,
+      evidence: clone(authorized.evidence || null),
+    };
+    let captured;
+    if (turn.status === 'active') {
+      captured = await this.#captureWorktreeProposal(
+        runId,
+        prepared,
+        adapterResult,
+        null,
+      );
+    } else if (turn.status === 'capturing') {
+      captured = await this.#resumeStagedWorktreeCapture(
+        runId,
+        prepared,
+        state,
+      );
+    } else {
+      const result = run.results?.find(
+        (item) => item.resultId === turn.resultId || item.turnId === turn.turnId,
+      ) || null;
+      if (turn.status === 'completed' && result?.status === 'accepted') {
+        captured = {
+          ok: true,
+          captured: { artifactId: result.artifactId || turn.artifactId || null },
+          receipt: {
+            details: { artifactId: result.artifactId || turn.artifactId || null },
+          },
+        };
+      } else if (turn.status === 'failed' || result?.status === 'failed') {
+        captured = {
+          ok: false,
+          failure: clone(
+            turn.failure
+              || result?.failure
+              || {
+                code: 'capture_failed',
+                message: 'durable capture previously failed',
+              },
+          ),
+        };
+      } else {
+        captured = {
+          ok: false,
+          failure: {
+            code: 'capture_failed',
+            message: 'worktree capture continuation no longer matches the active turn',
+          },
+        };
+      }
+    }
+    return this.#recordDeferredAuthorizationReceipt({
+      runId,
+      normalized,
+      authorizationDigest,
+      idempotencyKey,
+      claimToken,
+      capture: captured.ok
+        ? {
+            ok: true,
+            artifactId: captured.captured?.artifactId
+              || captured.receipt?.details?.artifactId
+              || null,
+          }
+        : captured.failure,
+    });
+  }
+
+  async #resumeDeferredAuthorizedProposal({
+    runId,
+    normalized,
+    authorizationDigest,
+  }) {
+    const claim = await this.#claimDeferredContinuation(
+      runId,
+      normalized.approvalId,
+      authorizationDigest,
+    );
+    if (!claim?.ok) {
+      return claim?.receipt
+        ? clone(claim.receipt)
+        : rejected(
+            'authorize',
+            'permission_recovery_mismatch',
+            'durable authorization continuation is unavailable',
+            normalized.requestId,
+          );
+    }
+    const claimToken = claim.claim.token;
+    let finished = false;
+    try {
+      const recovered = await this.store.recover(runId);
+      const state = recovered.state;
+      const run = state.run;
+      const scheduler = ensureSchedulerState(run);
+      const intent =
+        scheduler.authorizationIntents?.[normalized.approvalId];
+      if (
+        !intent
+        || intent.status !== 'completed'
+        || intent.requestDigest !== authorizationDigest
+        || intent.receipt?.details?.continuationStatus !== 'pending'
+        || intent.deferredContinuation?.claim?.token !== claimToken
+      ) {
+        return clone(intent?.receipt || rejected(
+          'authorize',
+          'permission_recovery_mismatch',
+          'durable authorization continuation changed before recovery',
+          normalized.requestId,
+        ));
+      }
+      const continuation = intent.deferredContinuation;
+      const turn = run.turns?.find((item) => item.turnId === intent.turnId) || null;
+      const node = turn ? nodeOf(run, turn.nodeId) : null;
+      const participant = node ? participantOf(run, node.participantId) : null;
+      if (!turn || !node || !participant) {
+        return effectUnknown(
+          'authorize',
+          normalized.requestId,
+          'authorized proposal lost its current turn, node, or participant',
+          { approvalId: normalized.approvalId, turnId: intent.turnId },
+        );
+      }
+      const managed = (
+        turn.purpose === 'initiator'
+        || node.nodeId === run.managedInitiator?.node?.nodeId
+      );
+      if (
+        continuation.managed !== managed
+        || (!managed && !writesTaskTree(run, node))
+      ) {
+        return effectUnknown(
+          'authorize',
+          normalized.requestId,
+          'durable authorization continuation no longer matches the current turn',
+          { approvalId: normalized.approvalId, turnId: turn.turnId },
+        );
+      }
+      const authorized = {
+        ok: true,
+        outcome: 'propose',
+        body: clone(continuation.body ?? null),
+        evidence: clone(
+          run.approvals?.[normalized.approvalId]?.continuation
+            ?? turn.permissionEvidence
+            ?? null,
+        ),
+        termination: clone(intent.termination || null),
+        permissionDenials: clone(intent.permissionDenials || []),
+      };
+      const result = await this.#continueDeferredAuthorizedProposal({
+        runId,
+        normalized,
+        authorizationDigest,
+        idempotencyKey: continuation.idempotencyKey,
+        state,
+        turn,
+        node,
+        participant,
+        authorized,
+        managed,
+        claimToken,
+      });
+      finished = result?.status === COLLAB_STATUSES.COMPLETED
+        && result?.details?.continuationStatus !== 'pending';
+      return result;
+    } finally {
+      if (!finished) {
+        await this.#releaseDeferredContinuationClaim(
+          runId,
+          normalized.approvalId,
+          claimToken,
+        );
+      }
+    }
   }
 
   async #recordDeferredAuthorizationReceipt({
@@ -3361,15 +3878,16 @@ export class CollabScheduler {
     idempotencyKey,
     capture = null,
     managed = false,
+    claimToken,
   }) {
     return this.store.transact(
       runId,
-      { idempotencyKey, requestDigest: authorizationDigest },
+      { idempotencyKey: idempotencyKey + ':continuation', requestDigest: authorizationDigest },
       (state) => {
         const run = state.run;
         const scheduler = ensureSchedulerState(run);
         const intent = scheduler.authorizationIntents[normalized.approvalId];
-        if (!intent || intent.status !== 'completed') {
+        if (!intent || intent.status !== 'completed' || intent.requestDigest !== authorizationDigest) {
           return {
             state,
             events: [],
@@ -3382,6 +3900,27 @@ export class CollabScheduler {
                 {
                   approvalId: normalized.approvalId,
                   turnId: intent?.turnId || null,
+                },
+              ),
+            },
+          };
+        }
+        if (
+          !claimToken
+          || intent.deferredContinuation?.claim?.token !== claimToken
+        ) {
+          return {
+            state,
+            events: [],
+            result: {
+              ok: false,
+              receipt: effectUnknown(
+                'authorize',
+                normalized.requestId,
+                'authorization continuation claim changed before receipt persistence',
+                {
+                  approvalId: normalized.approvalId,
+                  turnId: intent.turnId,
                 },
               ),
             },
@@ -3423,6 +3962,7 @@ export class CollabScheduler {
             : {}),
         });
         intent.receipt = clone(receipt);
+        delete intent.deferredContinuation;
         return {
           state,
           events: [{
@@ -3452,99 +3992,25 @@ export class CollabScheduler {
       authorized,
       authorizationDigest,
       idempotencyKey,
+      managed,
     });
-    if (!finalized.ok) return finalized.receipt || finalized;
-    const recovered = await this.store.recover(runId);
-    const run = recovered.state.run;
-    const turn = run.turns.find((item) => item.turnId === finalized.turnId);
-    const node = turn ? nodeOf(run, turn.nodeId) : null;
-    const participant = node ? participantOf(run, node.participantId) : null;
-    if (!turn || !node || !participant) {
-      return effectUnknown(
-        'authorize',
-        normalized.requestId,
-        'authorized proposal lost its current turn, node, or participant',
-        { approvalId: normalized.approvalId, turnId: finalized.turnId },
-      );
+    if (!finalized.ok) {
+      if (
+        finalized.receipt?.status === COLLAB_STATUSES.COMPLETED
+        && finalized.receipt.details?.continuationStatus === 'pending'
+      ) {
+        return this.#resumeDeferredAuthorizedProposal({
+          runId,
+          normalized,
+          authorizationDigest,
+        });
+      }
+      return finalized.receipt;
     }
-    const prepared = {
-      controlRoot: run.controlRoot,
-      node: clone(node),
-      participant: clone(participant),
-      turn: {
-        turnId: turn.turnId,
-        attempt: turn.attempt,
-        nodeRevision: turn.nodeRevision,
-      },
-      sessionKey: turn.sessionHandleKey || turn.sessionKey,
-      inputSnapshot: clone(turn.inputSnapshot),
-    };
-    const callRef = (
-      authorized.evidence?.turn?.callRef
-      || authorized.evidence?.callRef
-      || turn.adapterCallRef
-      || turn.callRef
-      || null
-    );
-    if (managed) {
-      const evidence = clone(authorized.evidence || {});
-      evidence.turn = {
-        ...(evidence.turn && typeof evidence.turn === 'object' ? evidence.turn : {}),
-        turnId: turn.turnId,
-        callRef,
-      };
-      await this.#recordInitiatorReply(runId, prepared, {
-        kind: 'outcome',
-        ok: true,
-        status: 'completed',
-        outcome: 'propose',
-        body: clone(authorized.body ?? null),
-        callRef,
-        evidence,
-      }, null);
-      await this.#applyInitiatorAction(runId);
-      return this.#recordDeferredAuthorizationReceipt({
-        runId,
-        normalized,
-        authorizationDigest,
-        idempotencyKey,
-        managed: true,
-      });
-    }
-
-    const body = authorized.body;
-    const hasRelayMessage = (
-      body
-      && typeof body === 'object'
-      && !Array.isArray(body)
-      && Object.hasOwn(body, 'relayMessage')
-    );
-    const captured = await this.#captureWorktreeProposal(
-      runId,
-      prepared,
-      {
-        kind: 'outcome',
-        ok: true,
-        status: 'completed',
-        outcome: 'propose',
-        body: clone(hasRelayMessage ? (body.result ?? null) : (body ?? null)),
-        ...(hasRelayMessage ? { relayMessage: clone(body.relayMessage) } : {}),
-        callRef,
-        evidence: clone(authorized.evidence || null),
-      },
-      null,
-    );
-    return this.#recordDeferredAuthorizationReceipt({
+    return this.#resumeDeferredAuthorizedProposal({
       runId,
       normalized,
       authorizationDigest,
-      idempotencyKey,
-      capture: captured.ok
-        ? {
-            ok: true,
-            artifactId: captured.captured?.artifactId || captured.receipt?.details?.artifactId || null,
-          }
-        : captured.failure,
     });
   }
 

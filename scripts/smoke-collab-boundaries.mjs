@@ -3929,6 +3929,13 @@ test('result_workspace_reuse_accepts_reordered_equivalent_write_scope', async ()
     });
     assert.equal(reused.ok, true, reused.message);
     assert.equal(reused.reused, true);
+    git(repo.root, 'commit', '--allow-empty', '-m', 'advance result base');
+    for (const baseSha of [undefined, git(repo.root, 'rev-parse', 'HEAD').trim()]) {
+      const changed = await manager.manager.createResultWorkspace({
+        ...baseRequest, baseSha, writeScope: ['docs/**', 'src/**'],
+      });
+      assert.equal(changed.code, 'base_changed', JSON.stringify(changed));
+    }
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }

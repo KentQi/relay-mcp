@@ -702,6 +702,17 @@ rl.on('line', (line) => {
 
   const echoed = await rpc.request('echo', { value: 7 });
   assert.deepEqual(echoed, { echoed: { value: 7 } });
+  const first = rpc.request('echo', { value: 8 }, { id: 2 });
+  const duplicate = rpc.request('echo', { value: 9 }, { id: 2 });
+  const auto = rpc.request('echo', { value: 10 });
+  t.after(() => rpc.close());
+  const results = await Promise.race([
+    Promise.allSettled([first, duplicate, auto]),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('lost RPC response')), FIXTURE_STARTUP_MS).unref()),
+  ]);
+  assert.equal(results[1].reason?.code, 'duplicate_request_id');
+  assert.deepEqual(results[0].value, { echoed: { value: 8 } });
+  assert.deepEqual(results[2].value, { echoed: { value: 10 } });
   rpc.sendNotification('trigger', {});
   await waitFor(() => requests.length === 1);
   assert.equal(requests[0].id, 'server-request-1');
@@ -931,6 +942,37 @@ test('probe_open_turns_and_native_resume_use_exact_profile_without_sandbox_polic
     true,
   );
   assert.equal(log.some((entry) => entry.kind === 'unsafe_config'), false);
+});
+
+test('codex_concurrent_starts_dispatch_only_one_turn', async (t) => {
+  const fixture = makeAppServerFixture(t);
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+  const opened = await adapter.openSession({
+    sessionId: 'session-codex-concurrent',
+    cwd: fixture.workspace,
+    participantId: 'participant-1',
+    role: 'backend',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
+    writeScope: [],
+    userId: 'user-1',
+    grantVersion: 1,
+    permissionApprovals: [],
+  });
+  assert.equal(opened.ok, true, opened.message);
+  const results = await Promise.all(['a', 'b'].map((id) => (
+    adapter.startTurn(opened.session, inputFor(`relay-concurrent-${id}`))
+  )));
+  assert.equal(results.filter((result) => result.code === 'turn_in_progress').length, 1);
+  assert.equal(results.filter((result) => result.ok === true).length, 1);
+  const turnStarts = fixture.log().filter((entry) => (
+    entry.kind === 'received'
+    && entry.message?.method === 'turn/start'
+  ));
+  assert.equal(turnStarts.length, 1);
+  await adapter.closeSession(opened.session);
 });
 
 test('read_events_preserves_all_pre_cursor_permissions_without_adapter_ack_filtering', async (t) => {
@@ -1392,6 +1434,44 @@ test('codex_app_server_human_auth_rate_limit_text_is_not_capability_evidence', a
   assert.equal(adapter.getCapability().operations.includes('openSession'), true);
   assert.equal(adapter.getCapability().operations.includes('startTurn'), true);
   assert.equal(adapter.getCapability().operations.includes('resumeSession'), true);
+});
+
+test('codex_matches_reused_rpc_ids_to_the_original_session_event', async (t) => {
+  const fixture = makeAppServerFixture(t, 'permission');
+  const adapter = await fixture.createAdapter();
+  const probed = await adapter.probe({ runVerification: true });
+  assert.equal(probed.ok, true, probed.message);
+  const open = async (id) => {
+    const opened = await adapter.openSession({
+      sessionId: id, cwd: fixture.workspace, participantId: id, role: 'backend',
+      model: 'gpt-6.2-sol', effort: 'low', writeScope: [], userId: 'user-1',
+      grantVersion: 1, permissionApprovals: [],
+    });
+    assert.equal(opened.ok, true, opened.message);
+    t.after(() => adapter.closeSession(opened.session));
+    const pending = await adapter.startTurn(opened.session, inputFor('turn-' + id));
+    assert.equal(pending.status, 'permission_required', pending.message);
+    return { session: opened.session, request: pending.turn.permissionRequests[0] };
+  };
+  const first = await open('session-one');
+  const second = await open('session-two');
+  assert.equal(first.request.data.officialRequestId, second.request.data.officialRequestId);
+  for (const { session, request } of [second, first]) {
+    const approval = {
+      approvalId: 'approval-' + session.participantId, userId: session.userId,
+      officialRequestId: request.data.officialRequestId, turnId: request.turnId,
+      actionDigest: request.data.actionDigest, grantVersion: 1, expiresAt: Date.now() + 30_000,
+    };
+    session.permissionApprovals.push(approval);
+    const decision = {
+      ...approval, trustedChannel: true, decision: 'deny',
+      actor: { kind: 'user', id: session.userId, authenticated: true },
+    };
+    const forged = await adapter.respondPermission(structuredClone(request), decision);
+    assert.equal(forged.code, 'unknown_official_request');
+    const denied = await adapter.respondPermission(request, decision);
+    assert.equal(denied.status, 'denied', denied.message);
+  }
 });
 
 test('permission_responses_are_bound_to_the_current_turn_and_official_request', async (t) => {

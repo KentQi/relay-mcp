@@ -2604,6 +2604,73 @@ export class CollabFinalizer {
     });
   }
 
+  async #retryCompletedCleanup(runId, operation, receiptValue) {
+    const diagnostics = receiptValue?.details?.cleanupDiagnostics;
+    if (
+      !Array.isArray(diagnostics)
+      || diagnostics.length === 0
+      || operation?.runId !== runId
+      || operation.status !== 'completed'
+    ) {
+      return;
+    }
+    const intent = operation.publishIntent;
+    const candidateRoot = candidateRootFor(
+      this.controlRoot,
+      runId,
+      operation.finalizeId,
+    );
+    if (
+      !intent
+      || path.resolve(String(intent.acceptanceRoot || ''))
+        !== path.resolve(candidateRoot)
+      || typeof intent.executionRoot !== 'string'
+      || !path.isAbsolute(intent.executionRoot)
+      || intent.authorization?.executionRoot !== intent.executionRoot
+    ) {
+      return;
+    }
+    const finalizeRoot = path.dirname(candidateRoot);
+    try {
+      await assertNoSymlinkComponents(
+        this.controlRoot,
+        path.relative(this.controlRoot, finalizeRoot),
+        'completed finalize cleanup root',
+      );
+      const candidateCleanupPending = diagnostics.some((diagnostic) => (
+        diagnostic?.code === 'candidate_cleanup_failed'
+        || diagnostic?.path === candidateRoot
+      ));
+      if (
+        candidateCleanupPending
+        && await registeredWorktree(intent.executionRoot, candidateRoot)
+      ) {
+        await gitWithFreshEmptyHooks(
+          finalizeRoot,
+          intent.executionRoot,
+          {},
+          'worktree',
+          'remove',
+          '--force',
+          candidateRoot,
+        );
+      }
+      const entries = await readdir(finalizeRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.name.startsWith('.candidate-hooks-') || !entry.isDirectory()) {
+          continue;
+        }
+        await cleanupFreshHooksRoot(
+          path.join(finalizeRoot, entry.name),
+          { remove: this.hooksCleanup },
+        );
+      }
+    } catch {
+      // The durable completion remains authoritative; a later replay retries
+      // cleanup without changing the stored receipt.
+    }
+  }
+
   async #recordCancelSettlementFailure(runId, finalizeId, error) {
     const at = new Date(this.now()).toISOString();
     return this.store.transact(runId, {}, (state) => {
@@ -2692,7 +2759,14 @@ export class CollabFinalizer {
       const idempotencyKey = `finalize:${runId}:${finalizeId}`;
       const cleanupDiagnostics = [];
       const existingReceipt = await this.store.readReceipt(runId, idempotencyKey);
-      if (existingReceipt) return existingReceipt;
+      if (existingReceipt) {
+        await this.#retryCompletedCleanup(
+          runId,
+          (await this.store.recover(runId)).state.finalize,
+          existingReceipt,
+        );
+        return existingReceipt;
+      }
 
       const existing = await this.store.recover(runId);
       if (existing.state.finalize?.finalizeId === finalizeId
@@ -2845,8 +2919,14 @@ export class CollabFinalizer {
         );
       }
       if (initialOperation.status === 'completed') {
-        return initialOperation.receipt
+        const completedReceipt = initialOperation.receipt
           || this.store.readReceipt(runId, idempotencyKey);
+        await this.#retryCompletedCleanup(
+          runId,
+          initialOperation,
+          completedReceipt,
+        );
+        return completedReceipt;
       }
 
       const model = options.model || initialOperation.model;

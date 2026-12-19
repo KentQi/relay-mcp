@@ -6,20 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { run } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createNodeTestEvidenceAccumulator } from './collab-gate-evidence.mjs';
+import { createNodeTestEvidenceAccumulator, inspectNativeSource } from './collab-gate-evidence.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const output = path.join(mkdtempSync(path.join(os.tmpdir(), 'relay-native-')), 'report.json');
 const command = (file, ...args) => execFileSync(file, args, {
   cwd: root, encoding: 'utf8', timeout: 30_000, windowsHide: true,
 }).trim();
-const source = () => {
-  command('git', 'diff', '--quiet', '--');
-  if (command('git', 'ls-files', '--others', '--exclude-standard')) {
-    throw new Error('Use a separate checkout with no untracked files');
-  }
-  return { head: command('git', 'rev-parse', 'HEAD'), tree: command('git', 'write-tree') };
-};
+const patchTree = process.argv[3] ?? null;
 const report = {
   startedAt: new Date().toISOString(), platform: process.platform, arch: process.arch,
   node: process.version, release: os.release(), status: 'blocked', suites: [],
@@ -51,7 +45,9 @@ const suite = async (file, required, selectedOnly = false) => {
 
 console.log('Local report', output);
 try {
-  if (process.argv.length !== 2) throw new Error('No arguments expected');
+  if (process.argv.length !== 2 && (process.argv.length !== 4 || process.argv[2] !== '--patch-tree')) {
+    throw new Error('Expected no arguments or --patch-tree <expected Git tree ID>');
+  }
   if (Number(process.versions.node.split('.')[0]) !== 24) {
     throw new Error(`Run with Node.js 24 (found ${process.version})`);
   }
@@ -62,7 +58,7 @@ try {
   if (!existsSync(bundledNpm)) {
     throw new Error(`Node.js 24 bundled npm was not found at ${bundledNpm}`);
   }
-  report.source = source();
+  report.source = inspectNativeSource(root, patchTree);
   report.git = command('git', '--version');
   if (process.platform === 'win32') {
     const system = path.join(process.env.SystemRoot, 'System32');
@@ -123,7 +119,7 @@ try {
       '_native_linux_proc_fd_artifact_capability_reads_and_verifies_or_fails_closed',
     ], true);
   } else throw new Error('Expected Windows 11 x64 or Ubuntu 24.04');
-  report.endSource = source();
+  report.endSource = inspectNativeSource(root, patchTree);
   if (report.source.head !== report.endSource.head || report.source.tree !== report.endSource.tree) {
     throw new Error('Source changed during acceptance');
   }

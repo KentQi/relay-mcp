@@ -19,6 +19,7 @@ import {
   observeProcessTreeExit,
   registerProcessTree,
 } from '../platform.mjs';
+import { guardTurnStart } from './turn-observations.mjs';
 import { buildTurnPrompt } from './turn-prompt.mjs';
 import {
   recoveryEventWindow,
@@ -1436,10 +1437,18 @@ const createCliAdapterInternal = (spec, officialAuthority = null) => {
   let capability = capabilityResult.ok ? capabilityResult.capability : null;
   let capabilityError = capabilityResult.ok ? null : capabilityResult.receipt;
   let currentProfile = { ...(spec.profile || {}) };
-  const officialPermissions = new Map();
+  const officialPermissions = new WeakMap();
   const officialPermissionEvents = new WeakMap();
   const officialPermissionKey = (runId, officialRequestId) =>
     JSON.stringify([runId ?? null, officialRequestId]);
+  const officialPermissionsFor = (session) => {
+    let permissions = officialPermissions.get(session);
+    if (!permissions) {
+      permissions = new Map();
+      officialPermissions.set(session, permissions);
+    }
+    return permissions;
+  };
 
   const profileStatus = () => currentProfile.status || 'ready';
   const revokeCapability = (reason) => {
@@ -2040,7 +2049,7 @@ const createCliAdapterInternal = (spec, officialAuthority = null) => {
       });
     },
 
-    async startTurn(session, input) {
+    startTurn: guardTurnStart(failure, async (session, input) => {
       const inputError = validateInput(input);
       if (inputError) return inputError;
       if (!session || session.adapterId !== adapterId || session.closed === true) {
@@ -2125,6 +2134,7 @@ const createCliAdapterInternal = (spec, officialAuthority = null) => {
         });
         if (!verified.ok) return failure('capability_unavailable', 'execution_guard_required', verified.message);
       }
+      if (session.closed) return failure('invalid_request', 'invalid_request', 'managed session is closed');
       const prompt = buildTurnPrompt(input, session);
       const expectedOfficialRef = session.officialRef;
       const resumed = Boolean(expectedOfficialRef);
@@ -2403,7 +2413,7 @@ const createCliAdapterInternal = (spec, officialAuthority = null) => {
                 ?? request.grant_version
                 ?? session.grantVersion,
             };
-            officialPermissions.set(
+            officialPermissionsFor(session).set(
               officialPermissionKey(session.runId, request.officialRequestId),
               pending,
             );
@@ -2549,7 +2559,7 @@ const createCliAdapterInternal = (spec, officialAuthority = null) => {
         result: turn.result,
         audit,
       });
-    },
+    }),
 
     async readEvents(turn, cursor = 0, recovery = null) {
       if (typeof spec.readEvents === 'function') {
@@ -2724,13 +2734,14 @@ const createCliAdapterInternal = (spec, officialAuthority = null) => {
         continuedAfterPermission: true,
       }));
       const nextRequests = new Map();
+      const sessionPermissions = officialPermissionsFor(pending.session);
       for (const event of adjusted) {
         if (event.type !== 'permission_request') continue;
         const nextRequest = event.data;
         const officialRequestId = nextRequest?.officialRequestId;
         if (
           !officialRequestId
-          || officialPermissions.has(
+          || sessionPermissions.has(
             officialPermissionKey(pending.session.runId, officialRequestId),
           )
           || nextRequests.has(officialRequestId)
@@ -2748,7 +2759,7 @@ const createCliAdapterInternal = (spec, officialAuthority = null) => {
         });
       }
       for (const [officialRequestId, nextRequest] of nextRequests) {
-        officialPermissions.set(
+        sessionPermissions.set(
           officialPermissionKey(pending.session.runId, officialRequestId),
           nextRequest,
         );

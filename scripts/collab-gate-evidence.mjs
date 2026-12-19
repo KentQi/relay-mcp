@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -239,6 +239,28 @@ export const inspectGitSourceBinding = (repoRoot, { timeoutMs = 60_000 } = {}) =
     trackedStatus,
     workspaceStatus,
   });
+};
+
+export const inspectNativeSource = (root, expectedTree = null) => {
+  const git = (...args) => execFileSync('git', args, {
+    cwd: root, encoding: 'utf8', timeout: 30_000, windowsHide: true,
+  }).trim();
+  git('diff', '--quiet', '--');
+  if (git('ls-files', '--others', '--exclude-standard')) {
+    throw new Error('Use a separate checkout with no untracked files');
+  }
+  const head = git('rev-parse', 'HEAD');
+  const tree = git('write-tree');
+  if (expectedTree !== null) {
+    if (!isFullGitObjectId(expectedTree) || tree !== expectedTree) {
+      throw new Error('Staged patch does not match the expected tree');
+    }
+    return { head, tree, mode: 'patch' };
+  }
+  if (tree !== git('rev-parse', head + '^{tree}')) {
+    throw new Error('Commit acceptance does not allow staged changes');
+  }
+  return { head, tree, mode: 'commit' };
 };
 
 const canonicalManifest = (manifest) => ({

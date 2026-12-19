@@ -453,7 +453,14 @@ export const createJsonlRpc = (options = {}) => {
     if (typeof method !== 'string' || method.trim() === '') {
       throw new TypeError('JSONL RPC request method is required');
     }
-    const id = requestOptions.id ?? nextRequestId++;
+    let id = requestOptions.id;
+    if (id == null) {
+      do { id = nextRequestId++; } while (pending.has(idKey(id)));
+    } else if (typeof id !== 'string' && !Number.isSafeInteger(id)) {
+      throw new TypeError('JSONL RPC request ID must be a string or safe integer');
+    } else if (pending.has(idKey(id))) {
+      throw new JsonlRpcError('duplicate_request_id', 'JSONL RPC request ID is already pending');
+    }
     const timeoutMs = boundedInteger(
       requestOptions.timeoutMs,
       defaultRequestTimeoutMs,
@@ -495,6 +502,7 @@ export const createJsonlRpc = (options = {}) => {
         graceTimer: null,
       });
     });
+    pending.get(idKey(id)).result = result;
     void result.catch(() => {});
     const write = sendMessage({ id, method, params });
     void write.catch(() => {});
@@ -502,7 +510,7 @@ export const createJsonlRpc = (options = {}) => {
       await Promise.race([write, result]);
     } catch (error) {
       const entry = pending.get(idKey(id));
-      if (entry) {
+      if (entry?.result === result) {
         pending.delete(idKey(id));
         clearTimeout(entry.timer);
         clearTimeout(entry.graceTimer);

@@ -793,6 +793,18 @@ test('gate_source_binding_producer_classifies_real_git_tracked_untracked_and_ign
     git('add', '.');
     git('commit', '-qm', 'initial');
 
+    const head = git('rev-parse', 'HEAD').trim();
+    const headTree = git('rev-parse', 'HEAD^{tree}').trim();
+    const inspect = gateEvidenceApi.inspectNativeSource;
+    assert.deepEqual(inspect(repo), { head, tree: headTree, mode: 'commit' });
+    await writeFile(path.join(repo, 'tracked.txt'), 'patch\n');
+    git('add', 'tracked.txt');
+    const patchTree = git('write-tree').trim();
+    assert.throws(() => inspect(repo), /staged/);
+    assert.throws(() => inspect(repo, headTree), /expected tree/);
+    assert.deepEqual(inspect(repo, patchTree), { head, tree: patchTree, mode: 'patch' });
+    git('restore', '--source=HEAD', '--staged', '--worktree', 'tracked.txt');
+
     const clean = inspectGitSourceBinding(repo);
     assert.equal(clean.root, await realpath(repo));
     assert.equal(clean.contract, SOURCE_BINDING_CONTRACT);

@@ -3836,6 +3836,9 @@ export const createCollabWorktreeManager = ({
         if (previous.mode !== 'result') {
           return failure('paused', 'workspace_conflict', 'node already owns an active worktree');
         }
+        if (previous.baseSha !== registeredBase) {
+          return failure('paused', 'base_changed', 'active result workspace was created from another base');
+        }
         if (!sameStringSet(previous.writeScope, writeScope)) {
           return failure(
             'paused',

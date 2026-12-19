@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { createTurnObservations } from './turn-observations.mjs';
+import { createTurnObservations, guardTurnStart } from './turn-observations.mjs';
 import { createAdapterCapabilityFacade } from '../adapter-facade.mjs';
 import {
   OBSERVABLE_ADAPTER_OPERATIONS,
@@ -1537,7 +1537,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       });
     },
 
-    async startTurn(incomingSession, input = {}) {
+    startTurn: guardTurnStart(failure, async (incomingSession, input = {}) => {
       const unmeasured = measurementFailure();
       if (unmeasured) return unmeasured;
       const record = sessionRecord(incomingSession);
@@ -1642,6 +1642,10 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
       }).catch((error) => {
         throw new Error(`failed to start Claude permission broker: ${safeMessage(error)}`);
       });
+      if (session.closed) {
+        await broker.close();
+        return failure('invalid_request', 'invalid_session', 'managed session is closed');
+      }
       let built;
       let env;
       let invocation;
@@ -1747,7 +1751,7 @@ export const createClaudePermissionHostAdapter = (options = {}) => {
         );
       runtime.runPromise = runPromise;
       return waitForTurnState(session, turn);
-    },
+    }, (session) => sessionRecord(session)?.session),
 
     async readEvents(turn, cursor = 0, recovery = null) {
       if (!turn || !Array.isArray(turn.events)) {

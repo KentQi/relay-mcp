@@ -677,6 +677,20 @@ test('real_adapters_do_not_advertise_a_missing_host_permission_transport', async
   assert.equal(synthetic.getCapability().operations.includes('respondPermission'), true);
 });
 
+test('cli_concurrent_starts_dispatch_only_one_command', async (t) => {
+  const calls = [];
+  const adapter = createCodexAdapter({
+    binary: '/Applications/Codex',
+    runCommand: queuedRunner([CODEX_EVENTS('thread-1', 1), CODEX_EVENTS('thread-1', 2)], calls),
+    profile: profile({ version: '0.174.0-alpha.17' }),
+  });
+  const { session, requestedCwd } = await openFixtureSession(adapter);
+  t.after(() => rmSync(requestedCwd, { recursive: true, force: true }));
+  const results = await Promise.all(['a', 'b'].map((id) => adapter.startTurn(session, inputFor(id))));
+  assert.equal(calls.length, 1);
+  assert.equal(results.filter((entry) => entry.code === 'turn_in_progress').length, 1);
+});
+
 test('codex_first_turn_then_same_session_uses_native_resume_and_parses_events', async () => {
   const invocations = [];
   const runCommand = queuedRunner([
@@ -3132,6 +3146,96 @@ test('synthetic_adapter_exercises_permission_follow_up_cancel_and_close', async 
   ]);
   assert.equal(pendingRunA.turn.status, 'completed');
   assert.equal(pendingRunB.turn.status, 'completed');
+});
+
+test('permission_follow_up_ids_are_scoped_to_each_session_in_the_same_run', async () => {
+  const action = { kind: 'file_read', path: 'src/session-scoped.txt' };
+  const digest = collabConstraintsDigest(action);
+  const expiresAt = Date.now() + 60_000;
+  const adapter = createSyntheticAdapter({
+    binary: '/fixture/synthetic',
+    profile: profile(),
+    runCommand: queuedRunner([
+      [
+        { type: 'session.started', session_id: 'session-scoped-b' },
+        {
+          type: 'permission.request',
+          request_id: 'provider-next',
+          turn_id: 'turn-session-scoped-b',
+          grant_version: 1,
+          action,
+        },
+      ],
+      [
+        { type: 'session.started', session_id: 'session-scoped-a' },
+        {
+          type: 'permission.request',
+          request_id: 'provider-first',
+          turn_id: 'turn-session-scoped-a',
+          grant_version: 1,
+          action,
+        },
+      ],
+    ]),
+    permissionResponder: async () => ({
+      ok: true,
+      status: 'permission_required',
+      events: [{
+        type: 'permission.request',
+        request_id: 'provider-next',
+        turn_id: 'turn-session-scoped-a',
+        grant_version: 1,
+        action,
+      }],
+    }),
+  });
+  const runId = 'run-session-scoped-permissions';
+  const first = await openFixtureSession(adapter, 'session-scoped-b', {
+    runId,
+  });
+  const second = await openFixtureSession(adapter, 'session-scoped-a', {
+    runId,
+    permissionApprovals: [{
+      approvalId: 'approval-session-scoped-a',
+      officialRequestId: 'provider-first',
+      turnId: 'turn-session-scoped-a',
+      actionDigest: digest,
+      grantVersion: 1,
+      expiresAt,
+      userId: 'user-1',
+    }],
+  });
+  const pendingFirst = await adapter.startTurn(
+    first.session,
+    inputFor('turn-session-scoped-b'),
+  );
+  const pendingSecond = await adapter.startTurn(
+    second.session,
+    inputFor('turn-session-scoped-a'),
+  );
+  assert.equal(pendingFirst.status, 'permission_required');
+  assert.equal(pendingSecond.status, 'permission_required');
+  const request = pendingSecond.events.find(
+    (event) => event.type === 'permission_request',
+  );
+  assert.equal(request.data.officialRequestId, 'provider-first');
+  const resumed = await adapter.respondPermission(request, {
+    decision: 'allow',
+    actor: { kind: 'user', id: 'user-1', authenticated: true },
+    trustedChannel: true,
+    runId,
+    turnId: 'turn-session-scoped-a',
+    approvalId: 'approval-session-scoped-a',
+    actionDigest: digest,
+    grantVersion: 1,
+    expiresAt,
+  });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal(resumed.status, 'permission_required', JSON.stringify(resumed));
+  assert.deepEqual(
+    resumed.permissionRequests.map((item) => item.officialRequestId),
+    ['provider-next'],
+  );
 });
 
 test('denied_permission_is_only_denied_after_a_same_turn_terminal_event', async () => {

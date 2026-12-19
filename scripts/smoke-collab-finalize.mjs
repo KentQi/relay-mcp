@@ -2803,6 +2803,60 @@ test('candidate_acceptance_rejects_credential_shaped_snapshot_before_launch', as
   assert.equal(existsSync(observationPath), false);
 });
 
+test('completed_finalize_retry_recovers_candidate_worktree_cleanup', async () => {
+  const fixture = await setupResultRun('candidate-cleanup-recovery');
+  let candidateRoot = null;
+  let firstSession = true;
+  const finalizer = new CollabFinalizer({
+    controlRoot: fixture.controlRoot,
+    store: fixture.store,
+    sessionEnd: async (args, internal) => {
+      if (firstSession) {
+        firstSession = false;
+        candidateRoot = internal.finalize.acceptanceRoot;
+        git(fixture.controlRoot, 'worktree', 'lock', candidateRoot);
+      }
+      return fakePublishResult(args, internal);
+    },
+  });
+  await freezeAndConfirm({
+    finalizer,
+    store: fixture.store,
+    controlRoot: fixture.controlRoot,
+    runId: fixture.runId,
+    finalizeRequest: fixture.finalizeRequest,
+    evidenceDigest: fixture.evidenceDigest,
+    resultRefs: [{ digest: sha256('candidate cleanup recovery result') }],
+  });
+  const request = {
+    runId: fixture.runId,
+    candidateId: 'candidate-1',
+    evidenceDigest: fixture.evidenceDigest,
+    ...fixture.finalizeRequest,
+  };
+  const first = await finalizer.finalize(request);
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(first.status, 'completed', JSON.stringify(first));
+  assert.ok(
+    first.details.cleanupDiagnostics?.some(
+      (diagnostic) => diagnostic.code === 'candidate_cleanup_failed',
+    ),
+    JSON.stringify(first.details),
+  );
+  assert.equal(existsSync(candidateRoot), true);
+
+  git(fixture.controlRoot, 'worktree', 'unlock', candidateRoot);
+  const replay = await finalizer.finalize(request);
+  assert.equal(replay.ok, true, JSON.stringify(replay));
+  assert.equal(replay.status, 'completed', JSON.stringify(replay));
+  assert.equal(existsSync(candidateRoot), false);
+  assert.equal(
+    git(fixture.controlRoot, 'worktree', 'list', '--porcelain')
+      .includes(candidateRoot),
+    false,
+  );
+});
+
 test('candidate_acceptance_cleanup_failure_blocks_publication', async () => {
   const observationPath = path.join(
     tempRoot('candidate-cleanup-observation'),

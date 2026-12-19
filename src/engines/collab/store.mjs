@@ -6247,7 +6247,11 @@ export class CollabStore {
             },
           );
           const committedBoundary = await parseBoundary(boundary, id);
-          await writeAuthorityCache(root, id, persistedState, committedBoundary);
+          try {
+            await writeAuthorityCache(root, id, persistedState, committedBoundary);
+          } catch {
+            // The synced ledger and committed boundary remain authoritative.
+          }
           return {
             state: clone(persistedState),
             boundary: committedBoundary,
@@ -6492,11 +6496,15 @@ export class CollabStore {
           // They must not be laundered into the trusted authority cache.
         }
         if (cacheState) {
-          await writeAuthorityCache(root, id, cacheState, boundary, {
-            assertAdmission: () => assertCommitAdmission(
-              'collaboration authority cache',
-            ),
-          });
+          try {
+            await writeAuthorityCache(root, id, cacheState, boundary, {
+              assertAdmission: () => assertCommitAdmission(
+                'collaboration authority cache',
+              ),
+            });
+          } catch {
+            // The transaction is already committed; a cache write is rebuildable.
+          }
         }
         if (effectiveFault === 'beforeLockRelease') {
           lockLifecycle.skipRelease = true;

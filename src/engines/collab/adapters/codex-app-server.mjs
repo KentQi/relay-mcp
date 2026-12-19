@@ -1925,9 +1925,9 @@ export const createCodexAppServerAdapter = (options = {}) => {
       let located = null;
       for (const session of state.openSessions || []) {
         const runtime = sessionRuntime(session);
-        const pending = [...(runtime?.pendingPermissions?.values() || [])]
-          .find((item) => item.event.data.officialRequestId === officialRequestId);
-        if (pending) {
+        // RPC IDs are scoped to a single app-server process.
+        const pending = runtime?.pendingPermissions.get(requestKey(request.data.officialRequestRawId));
+        if (pending?.event === request) {
           located = pending;
           break;
         }
@@ -1937,13 +1937,6 @@ export const createCodexAppServerAdapter = (options = {}) => {
           'invalid_request',
           'unknown_official_request',
           'permission request did not originate from a managed adapter event stream',
-        );
-      }
-      if (located.event !== request) {
-        return failure(
-          'invalid_request',
-          'unknown_official_request',
-          'permission request object was forged or replaced',
         );
       }
       const { session, turn } = located;

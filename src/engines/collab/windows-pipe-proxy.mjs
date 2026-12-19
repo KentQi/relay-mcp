@@ -380,10 +380,12 @@ export const createWindowsNamedPipeServer = async ({
       clearTimeout(restartTimer);
       restartTimer = null;
     }
-    return originalClose((error) => {
+    const closing = originalClose((error) => {
       stopProxy();
       if (callback) callback(error);
     });
+    for (const socket of trackedSockets) socket.destroy();
+    return closing;
   };
   return server;
 };

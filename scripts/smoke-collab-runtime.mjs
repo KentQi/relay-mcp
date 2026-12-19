@@ -5327,6 +5327,15 @@ for (const verifyMismatch of [false, true]) {
       assert.equal(capturing.messages.length, 1);
       assert.equal(capturing.messages[0].processedByTurn, null);
       assert.equal(capturing.scheduler.authorizationIntents[approval.approvalId].status, 'completed');
+      const committed = capturing.scheduler.authorizationIntents[approval.approvalId].receipt;
+      assert.equal(committed?.status, 'completed');
+      assert.equal(committed.details.continuationStatus, 'pending');
+      assert.equal(committed.details.artifactId, null);
+      const restarted = new CollabScheduler({
+        store: new CollabStore({ controlRoot: harness.root }),
+        adapters: { [workerParticipant.participantId]: harness.adapter },
+      });
+      assert.deepEqual(await restarted.authorize(request, { identity }), committed);
 
       releaseCapture();
       const receipt = await authorization;
@@ -5367,6 +5376,516 @@ for (const verifyMismatch of [false, true]) {
     }
   });
 }
+
+test('managed_authorization_survives_interruption_before_initiator_action', async () => {
+  const runId = 'run-managed-authorize-interrupted';
+  let dispatches = 0;
+  const harness = await setupRuntimeHarness({
+    runId, withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0, signal: null, stdout: jsonl(permissionEvents(Date.now() + 30_000)), stderr: '',
+    }),
+    permissionResponder: async () => {
+      dispatches += 1;
+      return {
+        ok: true,
+        events: successfulEvents({
+          action: null,
+          processedMessageIds: [],
+        }).slice(1),
+      };
+    },
+  });
+  try {
+    await harness.scheduler.run(runId);
+    const { run } = await harness.scheduler.status(runId);
+    const [approval] = Object.values(run.pendingApprovals);
+    await harness.store.transact(runId, {}, (state) => {
+      const turn = state.run.turns[0];
+      turn.purpose = 'initiator';
+      turn.inputSnapshot = {
+        ...(turn.inputSnapshot || {}),
+        planRevision: state.run.planRevision,
+        messageIds: Array.isArray(turn.inputSnapshot?.messageIds)
+          ? turn.inputSnapshot.messageIds
+          : [],
+        resultIds: Array.isArray(turn.inputSnapshot?.resultIds)
+          ? turn.inputSnapshot.resultIds
+          : [],
+        candidate: turn.inputSnapshot?.candidate || null,
+      };
+      state.run.managedInitiator = {
+        participant: {
+          participantId: 'control-managed',
+          adapterId: workerParticipant.adapterId,
+          role: 'initiator',
+        },
+        node: {
+          nodeId: 'control-managed',
+          participantId: 'control-managed',
+          role: 'initiator',
+          status: 'running',
+          nodeRevision: 1,
+          grantVersion: 1,
+          writeScope: [],
+        },
+      };
+      return { state };
+    });
+    const request = {
+      root: harness.root, action: 'authorize', runId, approvalId: approval.approvalId,
+      decision: 'allow', requestId: 'managed-authorize-once',
+    };
+    const identity = { kind: 'user', id: 'user-1', authenticated: true };
+    const transact = harness.store.transact.bind(harness.store);
+    harness.store.transact = async (id, options, updater) => {
+      let consuming = false;
+      const result = await transact(id, options, async (...args) => {
+        const mutation = await updater(...args);
+        consuming = mutation.events?.some((event) => event.type === 'permission_authorized');
+        return mutation;
+      });
+      if (consuming) throw new Error('interrupted after consumption');
+      return result;
+    };
+    await assert.rejects(harness.scheduler.authorize(request, { identity }), /interrupted after consumption/);
+    const restarted = new CollabScheduler({
+      store: harness.store,
+      adapters: { [workerParticipant.participantId]: harness.adapter },
+      runtime: harness.scheduler.runtime,
+    });
+    const receipt = await restarted.authorize(request, { identity });
+    assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+    assert.equal(receipt.details.continuationStatus, undefined);
+    assert.deepEqual(receipt.details.managedInitiator, {
+      action: null,
+      receipt: null,
+    });
+    const after = (await harness.store.recover(runId)).state.run;
+    assert.equal(after.turns[0].status, 'completed');
+    assert.equal(after.managedInitiator.node.status, 'waiting');
+    assert.deepEqual(await restarted.authorize(request, { identity }), receipt);
+    const conflict = await restarted.authorize({ ...request, decision: 'deny' }, { identity });
+    assert.equal(conflict.code, 'idempotency_conflict');
+    assert.equal(dispatches, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('worktree_authorization_retry_completes_interrupted_capture', async () => {
+  const runId = 'run-worktree-authorize-interrupted-capture';
+  let providerCalls = 0;
+  let captureCalls = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    mode: 'worktree',
+    task: 'T088',
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      providerCalls += 1;
+      const workspace = harness.invocations[0].cwd;
+      await mkdir(path.join(workspace, 'src'), { recursive: true });
+      await writeFile(
+        path.join(workspace, 'src', 'interrupted-capture.txt'),
+        'capture resumed from the durable approval\n',
+      );
+      return {
+        ok: true,
+        events: successfulEvents({
+          summary: 'resumed worktree capture',
+        }).slice(1),
+      };
+    },
+  });
+  const identity = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = (await harness.store.recover(runId)).state.run;
+    const [approval] = Object.values(pending.pendingApprovals);
+    const request = {
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-interrupted-capture',
+    };
+    const transact = harness.store.transact.bind(harness.store);
+    let interrupted = false;
+    harness.store.transact = async (id, options, updater) => {
+      let consuming = false;
+      const result = await transact(id, options, async (...args) => {
+        const mutation = await updater(...args);
+        consuming = mutation.events?.some(
+          (event) => event.type === 'permission_authorized',
+        );
+        return mutation;
+      });
+      if (consuming && !interrupted) {
+        interrupted = true;
+        throw new Error('interrupted before durable capture continuation');
+      }
+      return result;
+    };
+    await assert.rejects(
+      harness.scheduler.authorize(request, { identity }),
+      /interrupted before durable capture continuation/,
+    );
+    harness.store.transact = transact;
+
+    const interruptedState = (await harness.store.recover(runId)).state.run;
+    const intent = interruptedState.scheduler.authorizationIntents[
+      approval.approvalId
+    ];
+    assert.equal(intent.status, 'completed');
+    assert.equal(intent.receipt.details.continuationStatus, 'pending');
+    assert.equal(interruptedState.results.length, 0);
+    assert.equal(interruptedState.turns[0].status, 'active');
+
+    const capture = harness.manager.captureTurnOutput.bind(harness.manager);
+    harness.manager.captureTurnOutput = async (input) => {
+      captureCalls += 1;
+      return capture(input);
+    };
+    const restarted = new CollabScheduler({
+      store: harness.store,
+      adapters: harness.scheduler.adapters,
+      runtime: harness.scheduler.runtime,
+      worktreeManager: harness.manager,
+    });
+    const receipt = await restarted.authorize(request, { identity });
+    assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+    assert.equal(receipt.details.continuationStatus, undefined);
+    assert.equal(receipt.details.capture.ok, true);
+    assert.match(receipt.details.artifactId, /^artifact-[0-9a-f]{24}$/);
+    assert.equal(providerCalls, 1);
+    assert.equal(captureCalls, 1);
+    assert.deepEqual(await restarted.authorize(request, { identity }), receipt);
+
+    const completed = (await harness.store.recover(runId)).state.run;
+    assert.equal(completed.results[0].status, 'accepted');
+    assert.equal(completed.results[0].artifactId, receipt.details.artifactId);
+    assert.equal(completed.turns[0].status, 'completed');
+    assert.equal(completed.nodes[0].status, 'completed');
+    assert.equal(completed.blocked, null);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('worktree_authorization_retry_resumes_staged_capture', async () => {
+  const runId = 'run-worktree-authorize-staged-crash';
+  let providerCalls = 0;
+  const harness = await setupRuntimeHarness({
+    runId,
+    mode: 'worktree',
+    task: 'T088',
+    withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: jsonl(permissionEvents(Date.now() + 30_000)),
+      stderr: '',
+    }),
+    permissionResponder: async () => {
+      providerCalls += 1;
+      const workspace = harness.invocations[0].cwd;
+      await mkdir(path.join(workspace, 'src'), { recursive: true });
+      await writeFile(
+        path.join(workspace, 'src', 'staged-capture.txt'),
+        'capture resumed after an interrupted transport\n',
+      );
+      return {
+        ok: true,
+        events: successfulEvents({
+          summary: 'resumed staged capture',
+        }).slice(1),
+      };
+    },
+  });
+  const identity = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const pending = (await harness.store.recover(runId)).state.run;
+    const [approval] = Object.values(pending.pendingApprovals);
+    const request = {
+      root: harness.root,
+      action: 'authorize',
+      runId,
+      approvalId: approval.approvalId,
+      decision: 'allow',
+      requestId: 'authorize-staged-capture-crash',
+    };
+    const capture = harness.manager.captureTurnOutput.bind(harness.manager);
+    let captureCalls = 0;
+    harness.manager.captureTurnOutput = async (input) => {
+      captureCalls += 1;
+      if (captureCalls === 1) throw new Error('capture transport interrupted');
+      return capture(input);
+    };
+    await assert.rejects(
+      harness.scheduler.authorize(request, { identity }),
+      /capture transport interrupted/,
+    );
+    const staged = (await harness.store.recover(runId)).state.run;
+    assert.equal(staged.turns[0].status, 'capturing');
+    assert.equal(staged.results[0].status, 'capturing');
+    assert.equal(staged.scheduler.authorizationIntents[approval.approvalId]
+      .receipt.details.continuationStatus, 'pending');
+    assert.equal(staged.scheduler.authorizationIntents[approval.approvalId]
+      .deferredContinuation.claim, null);
+
+    const restarted = new CollabScheduler({
+      store: harness.store,
+      adapters: harness.scheduler.adapters,
+      runtime: harness.scheduler.runtime,
+      worktreeManager: harness.manager,
+    });
+    const receipt = await restarted.authorize(request, { identity });
+    assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+    assert.equal(receipt.details.continuationStatus, undefined);
+    assert.equal(receipt.details.capture.ok, true);
+    assert.equal(providerCalls, 1);
+    assert.equal(captureCalls, 2);
+
+    const completed = (await harness.store.recover(runId)).state.run;
+    assert.equal(completed.results[0].status, 'accepted');
+    assert.equal(completed.results[0].artifactId, receipt.details.artifactId);
+    assert.equal(completed.turns[0].status, 'completed');
+    assert.equal(completed.nodes[0].status, 'completed');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('runtime_permission_bindings_are_scoped_by_session_for_colliding_provider_ids', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'relay-runtime-session-permissions-')));
+  const runId = 'run-runtime-session-permission-collision';
+  const expiresAt = Date.now() + 30_000;
+  try {
+    const prepared = await preparePortableExecutionFence({ root, runId });
+    const runtime = prepared.runtime;
+    let invocation = 0;
+    const adapter = createOfficialClaudeFixture({
+      runCommand: async () => {
+        invocation += 1;
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: jsonl([
+            {
+              type: 'session.started',
+              session_id: `official-collision-${invocation}`,
+            },
+            {
+              type: 'permission.request',
+              request_id: 'shared-provider-request',
+              action: {
+                kind: 'file_read',
+                path: `src/collision-${invocation}.txt`,
+              },
+              expiresAt,
+            },
+          ]),
+          stderr: '',
+        };
+      },
+      permissionResponder: async () => ({
+        ok: true,
+        events: [{ type: 'turn.completed' }],
+      }),
+    });
+    const adapterAuthority =
+      adapterAuthorityApi.registeredCollabAdapterAuthority(adapter);
+    const participants = ['worker-a', 'worker-b'].map((participantId) => ({
+      participantId,
+      adapterId: 'claude-code',
+      role: 'worker',
+      name: participantId,
+      writeScope: ['src/**'],
+    }));
+    const nodes = participants.map((participant, index) => ({
+      nodeId: `node-collision-${index}`,
+      participantId: participant.participantId,
+      role: participant.role,
+      nodeRevision: 1,
+      grantVersion: 1,
+      writeScope: [...participant.writeScope],
+    }));
+    const constraints = {
+      version: 1,
+      participants,
+      dependencies: [],
+      allowedModes: ['result'],
+      returnTo: 'managed',
+      acceptance: 'runtime fixture acceptance',
+    };
+    const run = {
+      runId,
+      controlRoot: root,
+      mode: 'result',
+      task: null,
+      userId: 'user-1',
+      grantVersion: 1,
+      nodes,
+      constraints,
+      turns: [],
+      pendingApprovals: {},
+      approvals: {},
+    };
+    const captured = runtime.captureTrustedState({
+      run,
+      userId: 'user-1',
+      startGrant: {
+        userId: 'user-1',
+        initiatorId: 'initiator-1',
+        controlRoot: root,
+        constraintsDigest: collabConstraintsDigest(constraints),
+        constraints,
+        expiresAt,
+        generation: 1,
+      },
+    });
+    assert.equal(captured.ok, true, JSON.stringify(captured));
+
+    const started = [];
+    for (const [index, participant] of participants.entries()) {
+      const opened = await runtime.openSession(adapter, {
+        ...prepared.context,
+        participantId: participant.participantId,
+        expectedAdapterAuthority: adapterAuthority,
+      });
+      assert.equal(opened.ok, true, JSON.stringify(opened));
+      const turn = await runtime.startTurn(adapter, opened.session, {
+        runId,
+        participantId: participant.participantId,
+        node: { nodeId: nodes[index].nodeId },
+        turnId: `turn-collision-${index}`,
+        turn: { attempt: 1 },
+        messages: [{
+          messageId: `message-collision-${index}`,
+          sender: participant.participantId,
+          body: 'request permission with a reused provider id',
+        }],
+        inputRefs: [],
+      });
+      assert.equal(turn.kind, 'permission_required', JSON.stringify(turn));
+      started.push({ participant, node: nodes[index], opened, turn });
+    }
+    assert.equal(runtime.pendingPermissions.size, 2);
+
+    const approvals = [];
+    for (const [index, entry] of started.entries()) {
+      const nativeTurn = {
+        ...entry.turn.evidence.turn,
+        nodeRevision: 1,
+      };
+      const created = await runtime.createPermissionApprovals({
+        run,
+        node: entry.node,
+        turn: nativeTurn,
+        participant: entry.participant,
+        session: entry.opened.session,
+        executionFence: prepared.executionFence,
+        permissionRequests: entry.turn.permissionRequests,
+      });
+      assert.equal(
+        created.ok,
+        true,
+        `participant ${index}: ${JSON.stringify(created)}`,
+      );
+      assert.equal(created.approvals.length, 1);
+      approvals.push(created.approvals[0]);
+    }
+
+    for (const [index, approval] of approvals.entries()) {
+      const authorized = await runtime.authorizePendingApproval({
+        run,
+        pendingApproval: approval,
+        identity: { kind: 'user', id: 'user-1', authenticated: true },
+        decision: 'deny',
+        requestId: `authorize-collision-${index}`,
+      });
+      assert.equal(
+        authorized.ok,
+        true,
+        `participant ${index}: ${JSON.stringify(authorized)}`,
+      );
+      assert.equal(authorized.status, 'denied', JSON.stringify(authorized));
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('late_official_authorization_cannot_reopen_cancelled_node', async () => {
+  const runId = 'run-late-authorization-after-cancel';
+  const harness = await setupRuntimeHarness({
+    runId, withStartGrant: true,
+    runCommand: async () => ({
+      exitCode: 0, signal: null, stdout: jsonl(permissionEvents(Date.now() + 30_000)), stderr: '',
+    }),
+  });
+  const identity = { kind: 'user', id: 'user-1', authenticated: true };
+  try {
+    await harness.scheduler.run(runId);
+    const { run } = await harness.scheduler.status(runId);
+    const [approval] = Object.values(run.pendingApprovals);
+    const { approvalId, officialRequestId, nodeId, turnId } = approval;
+    const live = harness.scheduler.runtime.pendingPermissions.get(
+      runId + '\0' + officialRequestId,
+    );
+    live.adapter = {
+      adapterId: harness.adapter.adapterId,
+      async respondPermission() {
+        return { ok: false, status: 'effect_unknown', code: 'effect_unknown', message: 'lost' };
+      },
+    };
+    const request = {
+      root: harness.root, action: 'authorize', runId, approvalId,
+      decision: 'allow', requestId: 'late-authorization',
+    };
+    assert.equal((await harness.scheduler.authorize(request, { identity })).status, 'effect_unknown');
+    harness.scheduler.runtime.cancelTurn = async (adapter, turn) => ({
+      ok: true, status: 'terminated', callRef: turn.callRef,
+      termination: { exited: true, terminalStatus: 'terminated', reason: 'cancel' },
+      evidence: { turnId, terminalStatus: 'terminated', processIdentifier: 'fixture' },
+    });
+    const cancel = await harness.scheduler.cancel(runId, { nodeId, requestId: 'cancel-node' });
+    assert.equal(cancel.status, 'completed', JSON.stringify(cancel));
+    const before = (await harness.store.recover(runId)).state.run;
+    assert.equal(before.turns[0].status, 'cancelled');
+    live.officialTurn.events.push(
+      { seq: 40, turnId, type: 'authorization_ack', data: {
+        officialRequestId, approvalId, runId, nodeId, turnId,
+        sessionId: live.officialTurn.officialRef, participantId: approval.participantId,
+        decision: 'allow', actionDigest: approval.actionDigest,
+        providerActionDigest: approval.providerActionDigest,
+        grantVersion: approval.grantVersion, expiresAt: approval.expiresAt,
+      } },
+      { seq: 41, turnId, type: 'result', data: { outcome: 'propose', body: {} } },
+      { seq: 42, turnId, type: 'termination', data: { completed: true } },
+    );
+    const retry = await harness.scheduler.authorize(request, { identity });
+    assert.equal(retry.code, 'permission_recovery_mismatch', JSON.stringify(retry));
+    const after = (await harness.store.recover(runId)).state.run;
+    assert.equal(after.status, before.status);
+    assert.equal(after.turns[0].status, 'cancelled');
+    assert.equal(after.nodes[0].status, 'cancelled');
+    assert.deepEqual(after.pendingApprovals[approvalId], before.pendingApprovals[approvalId]);
+    assert.equal(after.approvals?.[approvalId], undefined);
+    assert.deepEqual(after.results, before.results);
+  } finally {
+    await harness.cleanup();
+  }
+});
 
 test('official_permission_request_binds_exact_user_turn_action_and_is_consumed_once', async () => {
   const runId = 'run-runtime-permission';

@@ -10,7 +10,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createTurnObservations } from './turn-observations.mjs';
+import { createTurnObservations, createTurnStartGuard } from './turn-observations.mjs';
 import { createAdapterCapabilityFacade } from '../adapter-facade.mjs';
 import {
   OBSERVABLE_ADAPTER_OPERATIONS,
@@ -1980,7 +1980,7 @@ export const createKimiAcpAdapter = (options = {}) => {
       }
     },
 
-    async startTurn(session, input) {
+    startTurn: createTurnStartGuard(failure, async (session, input, turnStartLease) => {
       const blocked = requireReady();
       if (blocked) return blocked;
       const invalid = validateSession(session);
@@ -2039,14 +2039,19 @@ export const createKimiAcpAdapter = (options = {}) => {
           session,
         };
       }
-      sessions.set(session.officialSessionId, session);
       try {
+        const stale = validateSession(session);
+        if (stale) return stale;
         const rpc = await ensureTransport(fenceCheck);
+        const invalidated = validateSession(session);
+        if (invalidated) return invalidated;
+        sessions.set(session.officialSessionId, session);
         const promptText = buildTurnPrompt(input, session);
         const turn = {
           adapterId: KIMI_ACP_ADAPTER_ID,
           transport: KIMI_ACP_TRANSPORT,
           turnId: input.turnId,
+          nodeId: input.node?.nodeId ?? input.nodeId,
           sessionId: session.relaySessionId,
           officialSessionId: session.officialSessionId,
           status: 'running',
@@ -2094,6 +2099,7 @@ export const createKimiAcpAdapter = (options = {}) => {
               );
               session.activeTurn = null;
               session.status = 'effect_unknown';
+              turnStartLease.release();
               // Invalidate this generation at the logical deadline. The RPC
               // request stays pending briefly so the peer can confirm cancel.
               clearTransportGeneration();
@@ -2142,7 +2148,7 @@ export const createKimiAcpAdapter = (options = {}) => {
       } catch (error) {
         return transportFailure(error, 'session/prompt', { prompt: true });
       }
-    },
+    }).startTurn,
 
     async readEvents(turn, cursor = 0, recovery = null) {
       if (!turn || turn.adapterId !== KIMI_ACP_ADAPTER_ID || !Array.isArray(turn.events)) {

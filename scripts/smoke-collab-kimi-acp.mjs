@@ -1397,6 +1397,24 @@ test('resume_model_selection_throw_rolls_back_previous_binding', async (t) => {
   await adapter.closeSession(opened.session);
 });
 
+test('kimi_concurrent_starts_dispatch_only_one_prompt', async (t) => {
+  const { createKimiAcpAdapter } = await loadAdapterModule();
+  const cwd = await tempWorkspace(t);
+  const harness = createTransportHarness({
+    initialize: async () => initializeResponse(),
+    'session/new': async () => ({ sessionId: 'parallel', configOptions: modelOptions('kimi-k2.5') }),
+    'session/prompt': async () => ({ stopReason: 'cancelled' }),
+  });
+  const adapter = createKimiAcpAdapter({
+    transportFactory: harness.factory, toolIsolation: fixtureToolIsolation, profile: measuredProfile(),
+  });
+  const { session } = await adapter.openSession(openContext(cwd));
+  const results = await Promise.all(['a', 'b'].map((id) => adapter.startTurn(session, inputFor(id))));
+  await adapter.closeSession(session);
+  assert.equal(harness.requests('session/prompt').length, 1);
+  assert.equal(results.filter((result) => result.code === 'turn_in_progress').length, 1);
+});
+
 test('runtime_errors_map_to_provider_unavailable_and_effect_unknown', async (t) => {
   const adapterModule = await loadAdapterModule();
   const cwd = await tempWorkspace(t);
@@ -2022,7 +2040,7 @@ const assertKimiAllowOutcome = async (t, failAfterWrite) => {
   const opened = await adapter.openSession(openContext(cwd));
   assert.equal(opened.ok, true, JSON.stringify(opened));
 
-  const started = await adapter.startTurn(opened.session, inputFor('turn-kimi-accepted-allow'));
+  const started = await adapter.startTurn(opened.session, { ...inputFor('turn-kimi-accepted-allow'), node: { nodeId: 'node-allow' } });
   assert.equal(started.status, 'permission_required', JSON.stringify(started));
   const request = started.turn.permissionRequests[0];
   const authorization = adapter.respondPermission(
@@ -2051,6 +2069,7 @@ const assertKimiAllowOutcome = async (t, failAfterWrite) => {
   assert.equal(ackBeforeContinuation, false, 'ACK must follow provider acceptance');
   const ack = completed.turn.events.find((event) => event.type === 'authorization_ack');
   assert.ok(ack, JSON.stringify(completed.turn.events));
+  assert.equal(ack.data.nodeId, 'node-allow');
   assert.equal(ack.data.decision, 'allow');
 };
 

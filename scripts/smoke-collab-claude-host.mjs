@@ -1439,6 +1439,26 @@ test('claude_host_auto_denies_and_cleans_up_an_expired_real_mcp_request', async 
   assert.equal(lateDecision.result.code, 'approval_expired');
 });
 
+test('claude_concurrent_starts_dispatch_only_one_command', async (t) => {
+  const { createClaudePermissionHostAdapter } = await loadHostAdapter();
+  const fake = await createFakeClaude(t, 'unused');
+  let commands = 0;
+  const adapter = createClaudePermissionHostAdapter({
+    binary: fake.binary, profile: trustedProfile(),
+    async runCommand() {
+      commands += 1;
+      return { exitCode: 0, signal: null, stdout: jsonl(completionEvents(HOST_SESSION_ID)), stderr: '' };
+    },
+  });
+  const session = await openSession(adapter);
+  const results = await Promise.all(['a', 'b'].map((id) => adapter.startTurn(session, {
+    runId: 'run-1', nodeId: 'node-' + id, turnId: 'turn-' + id,
+    messages: [{ messageId: 'msg-' + id, body: 'one command' }], inputRefs: [],
+  })));
+  assert.equal(commands, 1);
+  assert.equal(results.filter((entry) => entry.result?.code === 'turn_in_progress').length, 1);
+});
+
 test('claude_host_releases_a_permission_registered_during_broker_close', async (t) => {
   const { createClaudePermissionHostAdapter } = await loadHostAdapter();
   const fake = await createFakeClaude(t, 'unused');

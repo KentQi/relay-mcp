@@ -21,7 +21,7 @@ import {
   utimes,
   writeFile,
 } from 'node:fs/promises';
-import { rmSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -1610,6 +1610,47 @@ test('credential_is_not_published_into_a_replaced_runtime_directory', {
   } finally {
     await rm(root, { recursive: true, force: true });
     await rm(runtimeBase, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_startup_failure_removes_credentials_and_allows_same_process_retry', async () => {
+  const root = await makeRoot();
+  const { startCoordinator } = await load(COORDINATOR_MODULE);
+  const options = { controlRoot: root, writerInventory: async () => [] };
+  const broker = { id: 'test', identity: { kind: 'user', id: 'user-1' } };
+  let handle;
+  try {
+    handle = await startCoordinator(options);
+    const { lockPath, credentialPath, infoPath } = handle;
+    await handle.close();
+    handle = null;
+    await assert.rejects(startCoordinator({ ...options, brokers: [broker, broker] }),
+      { code: 'invalid_broker' });
+    for (const target of [credentialPath, infoPath, lockPath]) {
+      await assert.rejects(lstat(target), { code: 'ENOENT' });
+    }
+    // Force info publication to fail after listen. Preserve the foreign
+    // directory while releasing our credential and ownership for retry.
+    await assert.rejects(startCoordinator({
+      ...options,
+      runtimeFactory(runtimeOptions) {
+        mkdirSync(infoPath);
+        return new FixtureSchedulerRuntime(runtimeOptions);
+      },
+    }), (error) => error.publicationTarget === infoPath);
+    try {
+      for (const target of [credentialPath, lockPath]) {
+        await assert.rejects(lstat(target), { code: 'ENOENT' });
+      }
+    } finally {
+      await rm(infoPath, { recursive: true, force: true });
+    }
+    handle = await startCoordinator(options);
+    await assert.rejects(startCoordinator(options), { code: 'coordinator_owned' });
+    assert.equal(JSON.parse(await readFile(lockPath, 'utf8')).generation, handle.generation);
+  } finally {
+    await handle?.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -11973,6 +12014,47 @@ test('collab_store_transaction_admitted_before_coordinator_fails_at_commit_bound
   }
 });
 
+test('authority_cache_failure_does_not_hide_a_committed_transaction', async () => {
+  const root = await makeRoot('relay authority cache failure ');
+  const runId = 'run-authority-cache-failure';
+  try {
+    const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
+    const store = new CollabStore({ controlRoot: root });
+    await ensureBindingLedger(root);
+    await store.initializeRun(runId, {
+      run: {
+        runId,
+        controlRoot: await realpath(root),
+        mode: 'result',
+        task: null,
+        status: 'completed',
+      },
+      value: 0,
+    });
+    const cacheDir = path.join(root, '.relay', 'collab', '.authority');
+    await rm(cacheDir, { recursive: true, force: true });
+    await writeFile(cacheDir, 'not a directory\n', { mode: 0o600 });
+
+    const options = {
+      idempotencyKey: 'authority-cache-failure',
+      requestDigest: 'authority-cache-failure-request',
+    };
+    const committed = await store.transact(runId, options, (state) => {
+      state.value = 1;
+      const receipt = { ok: true, value: 1 };
+      return { state, result: receipt, receipt };
+    });
+    assert.deepEqual(committed, { ok: true, value: 1 });
+    assert.deepEqual(await store.transact(runId, options, () => {
+      throw new Error('committed replay must not run the updater');
+    }), { ok: true, value: 1 });
+    const recovered = await store.recover(runId, { truncateUncommitted: true });
+    assert.equal(recovered.state.value, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('collab_store_precommit_updater_failure_preserves_run_lock_during_coordinator_admission', {
   skip: process.platform === 'win32'
     ? 'POSIX admission fixture'
@@ -16504,4 +16586,21 @@ test('windows_named_pipe_peer_proof_rejects_malicious_server_before_credentials'
   const authenticatedRequest = JSON.parse(connections[3][1]);
   assert.equal(authenticatedRequest.kind, 'ping');
   assert.equal(authenticatedRequest.auth.token, token);
+
+  const idleClient = net.connect(layout.socketPath);
+  await new Promise((resolve, reject) => {
+    idleClient.once('connect', resolve);
+    idleClient.once('error', reject);
+  });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('named pipe close waited for an unauthenticated bridge socket'));
+    }, 2_000);
+    server.close((error) => {
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+  idleClient.destroy();
 });

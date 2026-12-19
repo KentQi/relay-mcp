@@ -13,6 +13,8 @@ status: 待实测
 node scripts/accept-collab-platform.mjs
 ```
 
+默认模式（`source.mode=commit`）要求暂存区与 HEAD 的树一致。验收补丁时，改用 `node scripts/accept-collab-platform.mjs --patch-tree <补丁提供方给出的完整树 ID>`。该模式会核对暂存区与预期树并标记 `source.mode=patch`，仅供补丁复核。
+
 命令在系统临时目录生成 `report.json`，启动时打印位置。保存两份报告，核对 `source` 和 `endSource`，两台机器的 `head` 与 `tree` 都应一致。应用补丁时，`head` 仍为补丁基线，`tree` 表示包含补丁的暂存区。最终发布前须针对正式提交复跑。未暂存或未跟踪的文件会阻断检查。
 
 | 环境 | 必查范围 | 结果边界 |
