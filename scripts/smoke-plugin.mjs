@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Agent Plugins v1.0.0 冒烟 —— 本仓库插件包合规 + 客户端加载路径 + 规范负例(failure isolation)。
 // 验收: node scripts/smoke-plugin.mjs 全绿;`npm test` 已接入。
+import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -72,7 +73,21 @@ try {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   ok(v.manifest?.version === pkg.version, 'plugin.version 与 package.json 同步', v.manifest?.version + ' vs ' + pkg.version);
   ok(Object.keys(v.manifest || {}).every((k) => MANIFEST_FIELDS.has(k)), 'plugin.json 只用闭集顶层字段');
-  ok(v.manifest?.license === 'MIT' && Array.isArray(v.manifest?.keywords), 'license/keywords 元数据齐备');
+  ok(pkg.license === 'Apache-2.0' && v.manifest?.license === pkg.license && Array.isArray(v.manifest?.keywords),
+    'package.json 与 plugin.json 一致声明 Apache-2.0，插件包含 keywords');
+  const licenseFiles = ['LICENSE', 'docs/legal/LICENSE-MIT', 'docs/legal/NOTICE'];
+  const text = (name) => readFileSync(join(ROOT, name), 'utf8').replace(/\r\n/g, '\n');
+  const digest = (name) => createHash('sha256').update(text(name)).digest('hex');
+  // Official English text from https://www.apache.org/licenses/LICENSE-2.0.txt
+  ok(digest('LICENSE') === 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30',
+    'LICENSE 保留完整 Apache License 2.0 原文');
+  ok(existsSync(join(ROOT, licenseFiles[1]))
+    && digest(licenseFiles[1]) === '36800a0ba8c9a40dfbb023c6a795c0a5c8fc1970cdcd40a3808ab7c934ede3fe',
+    '保留迁移前 MIT 版权与许可全文');
+  ok(existsSync(join(ROOT, licenseFiles[2])) && text(licenseFiles[2]).includes('Copyright (c) 2026 kent'),
+    'NOTICE 保留项目署名');
+  ok(text('README.md').includes('[Apache-2.0](LICENSE)') && !text('README.md').includes('License-MIT-'),
+    'README 使用当前许可证');
   ok(!v.manifest?.author || Object.keys(v.manifest.author).every((k) => ['name', 'email', 'url'].includes(k)), 'author 只用 name/email/url');
   ok(Object.keys(v.mcp || {}).length === 2 && v.mcp.$schema === MCP_SCHEMA, 'mcp.json 只有 $schema/mcpServers 且版本与 plugin 一致');
   const server = v.mcp?.mcpServers?.['relay-mcp'];
@@ -90,8 +105,9 @@ try {
     ok(pack.status === 0 && paths.length > 0, 'npm pack dry-run 可执行', pack.stderr?.slice(0, 300));
     ok(paths.includes('scripts/relay-mcp-autoupdate.mjs'), '自更新启动器随 npm 包分发');
     ok(!paths.some((p) => p.startsWith('scripts/audit/')), '已退役审计探针不进包');
-    ok(!paths.some((p) => p === 'TASKS.md' || p === 'LOG.md' || p.startsWith('.relay/') || p.startsWith('docs/')),
-      '协议状态/本机接力单/docs 不进包');
+    ok(licenseFiles.every((p) => paths.includes(p)), '分发包包含 LICENSE、NOTICE 和历史许可');
+    ok(!paths.some((p) => p === 'TASKS.md' || p === 'LOG.md' || p.startsWith('.relay/') || (p.startsWith('docs/') && !licenseFiles.includes(p))),
+      '协议状态、本机接力单和许可之外的 docs 不进包');
   }
 
   console.log('\n== B. 模拟客户端:展开占位符并启动 server ==');
@@ -121,7 +137,7 @@ try {
     const sk = v.skills.find((s) => s.name === name)?.data || {};
     ok(sk.name === name, `skill name 等于父目录名(${name})`);
     ok(typeof sk.description === 'string' && sk.description.length > 0 && sk.description.length <= 1024, `skill description 1–1024 字符(${name})`, String(sk.description?.length));
-    ok(sk.license === 'MIT' && typeof sk.compatibility === 'string' && sk.compatibility.length <= 500, `skill license/compatibility 合规(${name})`);
+    ok(sk.license === pkg.license && typeof sk.compatibility === 'string' && sk.compatibility.length <= 500, `skill license/compatibility 合规(${name})`);
     ok(Object.keys(sk).every((k) => SKILL_FIELDS.has(k)), `skill frontmatter 只用规范字段(${name})`);
   }
 

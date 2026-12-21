@@ -1,0 +1,372 @@
+{
+  "meta": {
+    "repository": {
+      "url": "https://github.com/KentQi/relay-mcp",
+      "revision": "15ca500271939278486a3e5b138fb002c674cfaa"
+    },
+    "locale": "zh-CN",
+    "output": "architecture.html",
+    "quality_profile": "showcase",
+    "title": "从 MCP 和 CLI 到 Git 提交"
+  },
+  "components": [
+    {
+      "id": "mcp",
+      "type": "frontend",
+      "label": "MCP 服务",
+      "sublabel": "tools/call",
+      "sources": [
+        {
+          "path": "src/index.mjs",
+          "line": 18,
+          "end_line": 30
+        }
+      ],
+      "detail": "客户端提交工具名和参数。服务把请求交给共享分发函数。"
+    },
+    {
+      "id": "cli",
+      "type": "external",
+      "label": "命令行",
+      "sublabel": "src/cli.mjs",
+      "sources": [
+        {
+          "path": "src/cli.mjs",
+          "line": 155,
+          "end_line": 164
+        }
+      ],
+      "detail": "脚本和开发者可以直接运行 CLI，使用与 MCP 相同的工具契约。"
+    },
+    {
+      "id": "dispatch",
+      "type": "backend",
+      "label": "工具分发",
+      "sublabel": "dispatch()",
+      "sources": [
+        {
+          "path": "src/contract.mjs",
+          "line": 514,
+          "end_line": 539
+        }
+      ],
+      "detail": "按工具名加载引擎，缺省根目录为当前工作目录。未知工具返回错误。"
+    },
+    {
+      "id": "session",
+      "type": "backend",
+      "label": "会话引擎",
+      "sublabel": "session.mjs",
+      "sources": [
+        {
+          "path": "src/contract.mjs",
+          "line": 472,
+          "end_line": 474
+        },
+        {
+          "path": "src/engines/session.mjs",
+          "line": 530,
+          "end_line": 541
+        },
+        {
+          "path": "src/engines/session.mjs",
+          "line": 837,
+          "end_line": 843
+        }
+      ],
+      "detail": "进场读取任务与日志。认领时获取任务锁，根据配置选择执行目录。完成时运行检查和验收。"
+    },
+    {
+      "id": "work",
+      "type": "database",
+      "label": "执行目录",
+      "sublabel": "executionRoot",
+      "sources": [
+        {
+          "path": "src/engines/session.mjs",
+          "line": 976,
+          "end_line": 981
+        },
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1012,
+          "end_line": 1016
+        }
+      ],
+      "detail": "启用 worktree 并有可用 Git 基线时，任务分支单独检出。未启用时在项目根目录执行。"
+    },
+    {
+      "id": "guard",
+      "type": "security",
+      "label": "出场检查",
+      "sublabel": "规则与可执行验收",
+      "sources": [
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1458,
+          "end_line": 1472
+        },
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1507,
+          "end_line": 1516
+        },
+        {
+          "path": "src/engines/session.mjs",
+          "line": 428,
+          "end_line": 441
+        }
+      ],
+      "detail": "控制根执行全量规则，任务树检查结构与格式。验收按任务配置运行，项目声明测试入口时还要执行 npm test。"
+    },
+    {
+      "id": "stop",
+      "type": "security",
+      "label": "阻止提交",
+      "sublabel": "保留任务认领",
+      "sources": [
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1492,
+          "end_line": 1501
+        },
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1533,
+          "end_line": 1542
+        }
+      ],
+      "detail": "规则报错或验收失败时停止出场。修复后从同一任务树重试。"
+    },
+    {
+      "id": "commit",
+      "type": "database",
+      "label": "受管双提交",
+      "sublabel": "任务代码 → 交接记录",
+      "sources": [
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1694,
+          "end_line": 1701
+        },
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1956,
+          "end_line": 1966
+        }
+      ],
+      "detail": "受管模式先提交任务分支，再在控制根提交 TASKS.md 和 LOG.md。分支合并由维护者负责。"
+    },
+    {
+      "id": "single",
+      "type": "database",
+      "label": "单根提交",
+      "sublabel": "代码与记录同库",
+      "sources": [
+        {
+          "path": "src/engines/session.mjs",
+          "line": 2058,
+          "end_line": 2069
+        }
+      ],
+      "detail": "未启用任务工作树时，默认在同一仓库提交改动和协议记录。"
+    },
+    {
+      "id": "state",
+      "type": "database",
+      "label": "项目记录",
+      "sublabel": "TASKS · LOG",
+      "sources": [
+        {
+          "path": "src/engines/session.mjs",
+          "line": 539,
+          "end_line": 541
+        },
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1012,
+          "end_line": 1015
+        }
+      ],
+      "detail": "会话从项目文件恢复任务进度。认领时写入任务负责人，交接时写回结果和验收证据。"
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Node.js 运行时",
+      "wraps": [
+        "dispatch",
+        "session",
+        "guard"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "mcp",
+      "to": "dispatch",
+      "label": "工具调用",
+      "citations": [
+        {
+          "path": "src/index.mjs",
+          "line": 23,
+          "end_line": 30
+        }
+      ],
+      "variant": "emphasis",
+      "id": "edge1"
+    },
+    {
+      "from": "cli",
+      "to": "dispatch",
+      "label": "参数解析",
+      "citations": [
+        {
+          "path": "src/cli.mjs",
+          "line": 155,
+          "end_line": 164
+        }
+      ],
+      "variant": "default",
+      "id": "edge2"
+    },
+    {
+      "from": "dispatch",
+      "to": "session",
+      "label": "加载引擎",
+      "citations": [
+        {
+          "path": "src/contract.mjs",
+          "line": 472,
+          "end_line": 474
+        },
+        {
+          "path": "src/contract.mjs",
+          "line": 533,
+          "end_line": 544
+        }
+      ],
+      "variant": "emphasis",
+      "id": "edge3"
+    },
+    {
+      "from": "session",
+      "to": "work",
+      "label": "按需隔离",
+      "citations": [
+        {
+          "path": "src/engines/session.mjs",
+          "line": 969,
+          "end_line": 981
+        }
+      ],
+      "variant": "default",
+      "id": "edge4"
+    },
+    {
+      "from": "session",
+      "to": "guard",
+      "label": "请求完成",
+      "citations": [
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1458,
+          "end_line": 1468
+        },
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1507,
+          "end_line": 1514
+        }
+      ],
+      "variant": "emphasis",
+      "id": "edge5"
+    },
+    {
+      "from": "guard",
+      "to": "stop",
+      "label": "检查失败",
+      "citations": [
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1492,
+          "end_line": 1501
+        },
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1533,
+          "end_line": 1542
+        }
+      ],
+      "variant": "security",
+      "id": "edge6"
+    },
+    {
+      "from": "guard",
+      "to": "commit",
+      "label": "双根通过",
+      "citations": [
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1686,
+          "end_line": 1699
+        },
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1954,
+          "end_line": 1967
+        }
+      ],
+      "variant": "emphasis",
+      "id": "edge7"
+    },
+    {
+      "from": "guard",
+      "to": "single",
+      "label": "单根通过",
+      "citations": [
+        {
+          "path": "src/engines/session.mjs",
+          "line": 2058,
+          "end_line": 2069
+        }
+      ],
+      "variant": "default",
+      "id": "edge8"
+    },
+    {
+      "from": "session",
+      "to": "state",
+      "label": "读取与认领",
+      "citations": [
+        {
+          "path": "src/engines/session.mjs",
+          "line": 539,
+          "end_line": 541
+        },
+        {
+          "path": "src/engines/session.mjs",
+          "line": 1012,
+          "end_line": 1015
+        }
+      ],
+      "variant": "default",
+      "id": "edge9"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "amber",
+      "title": "只完成了第一笔提交怎么办？",
+      "items": [
+        "保留任务分支和提交记录。修复控制根的问题后重试出场，先核对已有提交，再补写交接记录。"
+      ]
+    }
+  ],
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "layout": {
+    "mode": "auto"
+  }
+}

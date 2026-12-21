@@ -1,0 +1,50 @@
+# relay-mcp · 让 AI 接力开发 {#relay}
+
+Relay 把任务、决策和验收结果写进 Git 仓库。打开新会话，助手就能查到谁在做什么、哪条路试过、还有什么需要验证。[](source:brief)
+
+@answer scope="Node.js ≥ 22 · 本地运行 · 零运行时依赖" span=12
+@meta locale=zh-CN style=product repo_url=https://github.com/KentQi/relay-mcp repo_revision=15ca500271939278486a3e5b138fb002c674cfaa
+@source brief title="会话与交接协议" path=src/contract.mjs lines=269:294
+@source gate title="任务验收与项目测试" path=src/engines/session.mjs lines=408:442
+@source commit title="任务分支与交接记录" path=src/contract.mjs lines=295:304
+@source entry title="MCP 与命令行共享的工具入口" path=src/contract.mjs lines=469:484
+
+## 一项改动怎样交给下一位？ {#handoff span=12}
+
+@diagram workflow id=handoff-map source=workflow.json title="从认领到交付"
+
+例如，助手修复了导出乱码，但回归测试仍然失败。此时任务保持进行中。修复并通过检查后，再把结果和试过的办法写入交接记录。[](source:gate)
+
+## 新会话先看什么？ {#files span=6}
+
+| 要回答的问题 | 仓库文件 |
+| --- | --- |
+| 从哪里开始？ | `START.md` |
+| 怎样算做完？ | `SPEC.md` |
+| 谁在负责？ | `TASKS.md` |
+| 为什么这样做？ | `DECISIONS.md` |
+| 试过什么、下一步呢？ | `LOG.md` |
+
+## 怎样在本机试用？ {#install span=6}
+
+先克隆仓库并运行只读诊断。使用 MCP 客户端时，把启动命令设为 `node`，参数填 `src/index.mjs` 的绝对路径。
+
+```bash title="克隆与检查"
+git clone https://github.com/KentQi/relay-mcp.git
+cd relay-mcp
+node src/cli.mjs relay_doctor --root .
+```
+
+[查看安装说明](https://github.com/KentQi/relay-mcp#安装) · [浏览源码](https://github.com/KentQi/relay-mcp)
+
+## 技术路线如何从工具调用走到提交？ {#technical span=12}
+
+MCP 服务和命令行共用一套工具分发逻辑。会话引擎读取项目文件，认领时按配置隔离工作目录，交付时检查规则并执行验收。[](source:entry)
+
+@diagram architecture id=technical-map source=architecture.json title="执行路径与写入边界"
+
+## 什么时候可以合并？ {#review span=12}
+
+启用任务工作树后，先提交任务分支里的代码，再提交主工作区的任务清单和交接日志。维护者核对两次提交，审核代码后决定是否合并。[](source:commit)
+
+[GitHub 仓库](https://github.com/KentQi/relay-mcp) · [反馈问题](https://github.com/KentQi/relay-mcp/issues) · [贡献指南](https://github.com/KentQi/relay-mcp/blob/main/CONTRIBUTING.md) · [Apache-2.0](https://github.com/KentQi/relay-mcp/blob/main/LICENSE)

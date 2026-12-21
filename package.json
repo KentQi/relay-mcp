@@ -11,12 +11,14 @@
     "scripts/validate-plugin.mjs",
     "scripts/relay-mcp-autoupdate.mjs",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "docs/legal/NOTICE",
+    "docs/legal/LICENSE-MIT"
   ],
   "type": "module",
   "description": "relay — 多模型接力开发 MCP:仓库即交接棒",
   "author": "kent <kirroyu@126.com>",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/KentQi/relay-mcp.git"

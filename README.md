@@ -1,26 +1,42 @@
 # relay-mcp
 
 [![CI](https://github.com/KentQi/relay-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/KentQi/relay-mcp/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A522-brightgreen)](package.json)
 [![deps](https://img.shields.io/badge/dependencies-0-blue)](package.json)
 
-**多模型、多会话开发的接力协议 MCP server。** 状态存放在仓库文件中，由 R 系列机检规则（R1–R13）与可执行验收共同守门。
+**让下一个 AI 编程助手从上一次通过验收的地方继续。**
 
-**[中文](#中文) | [English](#english)**
+relay-mcp 是本地运行的 MCP 服务。它把任务分工、技术决策和测试结果留在 Git 仓库里。换模型、换工具或重新打开会话时，助手可以从项目文件恢复进度。
+
+[快速安装](#安装) · [交接流程](#一次交接如何完成) · [技术路线](#技术路线) · [工具清单](#工具) · [English](#english)
+
+> **[交互式项目介绍](docs/index.html)** · 克隆仓库后，用浏览器打开 `docs/index.html`。点击图中节点可查看说明和源码依据。页面可以离线阅读。
 
 ---
 
 ## 中文
 
-### 概述
+### 一次交接如何完成
 
-relay-mcp 让不同模型（Claude / Codex / Gemini / Cursor 等）在同一仓库上安全接力：上一个会话的进度、决策、待办与踩坑全部写入 `START / SPEC / DECISIONS / TASKS / LOG`，下一个会话从文件恢复上下文，而不是依赖聊天记录。
+假设一个助手正在修复导出乱码。另一个助手打开仓库时，能从 `TASKS.md` 看到负责人和验收条件，再从 `LOG.md` 与 `DECISIONS.md` 查到试过的办法和已经确定的方案。
 
-- 零运行时依赖（仅 `node:` 内置模块），Node ≥ 22，无构建步骤
-- 15 个 MCP 工具，`node src/index.mjs` 即为 stdio server
-- 规范即检查：R 系列规则全部由 `relay_verify` 机检；出场绿闸同时要求可执行验收真实通过
-- 入口文件单源投影：`AGENTS.md` 必需，`CLAUDE.md` / `GEMINI.md` 按需生成
+![业务逻辑图。读交接记录，认领并完成改动。验收未通过时由原负责人修复，通过并提交后交给下一位。](docs/diagrams/workflow.svg)
+
+| 你的场景 | 从哪里开始 | 得到什么 |
+|---|---|---|
+| 新会话继续开发 | `relay_session_start` | 项目简报、进行中的任务和下一步建议 |
+| 多个助手并行改代码 | `relay_claim` | 任务负责人和执行目录，按需创建独立工作树 |
+| 助手意外中断 | `relay_rescue` | 从配置的本机记录中查找现场，经确认后生成接力单 |
+| 准备交付 | `relay_session_end` | 核对规则与验收结果，通过后记录交付证据 |
+
+### 技术路线
+
+MCP 客户端和命令行共用 `src/contract.mjs` 中的工具分发逻辑。Node.js 22 或更高版本即可运行，无需构建或安装运行时依赖。当前提供 **15 个 MCP 工具**，内置 **R1–R13** 规则。
+
+![技术路线图。MCP 和 CLI 进入工具分发与会话引擎。出场检查失败时阻止提交，通过后根据工作树配置走单根或双提交路径。](docs/diagrams/architecture.svg)
+
+规则报错或测试失败时，任务保留认领状态。启用任务工作树后，出场先提交任务分支的改动，再提交主工作区的任务清单和日志。维护者审核后决定是否合并。
 
 ### 安装
 
@@ -375,4 +391,8 @@ Design and interface contract: [docs-design/](docs-design/). Contribution: [CONT
 
 ## License
 
-[MIT](LICENSE) © 2026 kent (kirroyu@126.com)
+[Apache-2.0](LICENSE) · Copyright © 2026 kent (kirroyu@126.com)
+
+本次迁移保留历史版本与原有贡献的 [MIT 授权](docs/legal/LICENSE-MIT)。再分发时请一并查看[项目声明](docs/legal/NOTICE)和[许可范围与分发检查](docs/legal/distribution.md)。
+
+Earlier MIT releases retain their original terms. See the [distribution and contribution notes](CONTRIBUTING.md#许可与再分发).

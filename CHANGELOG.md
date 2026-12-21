@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+### Changed（项目介绍与许可）
+
+- GitHub 首页新增技术路线图和业务交接图。`docs/index.html` 提供带源码依据的离线交互介绍。
+- 本次变更起，项目、插件及两个 Skill 的许可统一为 [Apache-2.0](LICENSE)。已发布的 MIT 版本保留原许可。分发包附带[项目声明](docs/legal/NOTICE)和[原 MIT 全文](docs/legal/LICENSE-MIT)。
+
 ### Added（跨 harness 子代理接力 T079–T087）
 
 - **Rescue Card v2**：`capture`/`checkpoint` 在 `.relay/rescue/<id>/card.json` 落固定字段卡片（`source` / `receiver` / `task` / `workspace` / `interruption` / `evidence` / `actions` / `handoff` / `provenance`）；`state.cardSha256` 以文件字节 sha256 锚定卡片，读取与导出都复核。

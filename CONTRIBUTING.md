@@ -23,3 +23,26 @@ Thank you for your interest in relay-mcp! The project dogfoods its own relay pro
 ## 报告问题
 
 用 Issue 模板。涉及安全漏洞请走 `SECURITY.md`,不要公开 Issue。
+
+## 更新项目介绍页
+
+两张图的可编辑源文件在 `docs/diagrams/`。用 Archify 3.4.0 更新图时，复核 JSON 中的源码行、仓库提交和条件分支。交互页读取带详情的 JSON。README 使用同一份图去掉节点 `detail` 后导出的静态 SVG，以免把交互说明重复排在图底部。
+
+从仓库根目录生成可预览的页面，确认图表和引用后再更新 `docs/index.html`。保留内嵌声明，规范行尾空白，标明对生成文件的修改。
+
+```sh
+mkdir -p out/overview
+cp docs/diagrams/*.json out/overview/
+cp docs/diagrams/overview.archify.txt out/overview/candidate.archify.md
+node "$HOME/.codex/skills/archify/bin/archify.mjs" finalize explainer \
+  out/overview/candidate.archify.md out/overview/index.html --repo-root .
+```
+
+## 许可与再分发
+
+- **提交贡献**。请确认你有权提交这些内容。依 [Apache-2.0 第 5 条](LICENSE)，有意提交给项目以供纳入的贡献默认按 Apache-2.0 授权，明确声明其他条款或另有协议的情形按相应约定处理。引入第三方材料时，请给出来源、版本、适用许可和修改说明。
+- **分发副本**。随源码或制品提供完整的 `LICENSE`，保留相关署名、版权、专利和商标声明。本项目的 [NOTICE](docs/legal/NOTICE) 和[历史 MIT 授权](docs/legal/LICENSE-MIT) 随分发包提供。修改后再分发时，请在每个修改过的文件中醒目标明已经修改，并按第 4 条保留适用的 NOTICE 内容。
+- **发布图文**。分发介绍页或图表时保留内嵌的软件和字体声明。更换资源时同步更新[第三方材料清单](docs/legal/THIRD_PARTY_NOTICES.txt)。Apache-2.0 的商标条款见第 6 条。
+- **发布前检查**。运行 `node scripts/smoke-plugin.mjs` 核对声明、许可全文和打包清单，再运行 `npm test` 与 `./verify`。本项目不向 npm 发布。未经明确授权，请勿替历史贡献者承诺新增专利授权。
+
+Unless explicitly stated otherwise, contributions intentionally submitted for inclusion are licensed under Apache-2.0, subject to any separate agreement. Keep applicable notices, the original MIT grant and a copy of the license with redistributions. Mark modified files and preserve the embedded notices in exported documentation.
