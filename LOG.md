@@ -1,5 +1,12 @@
 # 会话日志(最新在上)
 
+## 2026-12-21 15:37 | model=codex-homepage-092 | task=T092 完成
+- 摘要: 按 apple-design 规范将 docs/index.html 重构为项目原创的原生单文件主页：新增可拖动接力棒、验收门状态切换、安装方式标签、复制按钮、主题切换和移动导航，支持减少动态效果、减少透明度与高对比模式；移除 Archify 播放器、品牌、导出和反馈入口。同步 README、CHANGELOG、贡献指南、分发与第三方声明，收紧公开树检查并保留两张 SVG 示意图的 Archify 与字体许可。已通过公开树、插件、兼容、41 套 npm test、verify，以及 Chrome 桌面/手机/320px/浅深色/减少动态效果与交互验收。
+- 事实(v2): mode=managed | 文件 7 | ± +3256/-5650 | base=3702b79e5d70417a068955178cb6ecd6b239b1bc | sha=e29f5daac25e82b0db4806035327c2e5ff8ad7c4 | branch=relay/T092 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 129s
+- worktree: branch=relay/T092; sha=e29f5daac25e82b0db4806035327c2e5ff8ad7c4; 已验收,未合并(是否合并由人工决定)
+- 负结果: Archify finalize 会重新注入生成器推广、导出与反馈 UI，首页不能再走该生成链路
+- 负结果: 同一移动端标题字号在 320px 会把第二行挤成两行，需在 380px 以下单独收紧字号
+
 ## 2026-12-21 15:15 | model=codex-pages-091 | task=T091 完成
 - 摘要: 启用 GitHub Pages，从 main 的 docs 目录部署，设置仓库 About 网址和中英文 README 入口，增加首页链接检查。线上 HTTPS 返回 200，页面与 docs/index.html 逐字节一致。
 - 事实(v2): mode=managed | 文件 2 | ± +4/-3 | base=6f12c54670b8a27d1befee963fc17ceea27816ed | sha=7366916b32a5ca14fba23abcff556c58b8934b0a | branch=relay/T091 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 144s
