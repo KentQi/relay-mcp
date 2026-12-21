@@ -182,6 +182,7 @@ try {
       'C4: relay://protocol 明确 autoCommit:false 的受管完成 fail-closed 语义');
 
     const readme = read(path.join(RELAY, 'README.md'));
+    ok(readme.includes('](https://kentqi.github.io/relay-mcp/)'), 'C4: README 链接到 GitHub Pages 项目首页');
     for (const file of ['docs/operations.md', 'docs/index.html', 'docs/diagrams/workflow.svg', 'docs/diagrams/architecture.svg']) {
       ok(readme.includes(`](${file})`) && existsSync(path.join(RELAY, file)), `C4: README 链接可用 ${file}`);
     }
