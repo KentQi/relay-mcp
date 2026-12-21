@@ -1,5 +1,11 @@
 # 会话日志(最新在上)
 
+## 2026-12-21 15:15 | model=codex-pages-091 | task=T091 完成
+- 摘要: 启用 GitHub Pages，从 main 的 docs 目录部署，设置仓库 About 网址和中英文 README 入口，增加首页链接检查。线上 HTTPS 返回 200，页面与 docs/index.html 逐字节一致。
+- 事实(v2): mode=managed | 文件 2 | ± +4/-3 | base=6f12c54670b8a27d1befee963fc17ceea27816ed | sha=7366916b32a5ca14fba23abcff556c58b8934b0a | branch=relay/T091 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 144s
+- worktree: branch=relay/T091; sha=7366916b32a5ca14fba23abcff556c58b8934b0a; 已验收,未合并(是否合并由人工决定)
+- 负结果: 首次构建期间访问返回 404，构建完成后复测通过。
+
 ## 2026-12-21 15:01 | model=codex-public-readme-090 | task=T090 完成
 - 摘要: 重构中英文 README，将进阶配置迁至 docs/operations.md，实测临时项目试用流程。清理 3 份审计文档的本机路径，加入公开文件 CI 检查与投稿提醒。T088 草稿分支另推仅涉及路径的文档提交，保持独立。
 - 事实(v2): mode=managed | 文件 15 | ± +410/-372 | base=f147a336d33a20224f3a5c1f496c14f74de81a56 | sha=82d8909255519cd061f47d3721a4d31ae8e82ba7 | branch=relay/T090 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 137s
