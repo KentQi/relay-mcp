@@ -19,7 +19,6 @@ coverage/
 *.relay-bak-*
 .relay/rescue/
 .relay/collab/
-.archify/
 .superpowers/
 
 # 本机 harness / 工具运行时状态:不是项目结构,也不进入打包与 R2 顶层集。
