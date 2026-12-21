@@ -16,7 +16,7 @@ status: 现行
 
 | 项 | 值 |
 |---|---|
-| 仓库 | `/Users/kent/Desktop/projects/relay-mcp` |
+| 仓库 | `KentQi/relay-mcp` |
 | 基线 | `main` @ `149351e`(PR #8 已合并;T011 工作区含本轮修复) |
 | 审计范围 | 写盘面(init/onboard/archive/出场顺序)+ 裁判面(R10/R11/R12)+ 幂等与恢复面 |
 | 审计日期 | 2026-11-02 |

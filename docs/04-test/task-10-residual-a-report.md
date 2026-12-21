@@ -9,7 +9,7 @@ created: 2026-12-14
 
 ## 范围
 
-- executionRoot：`/Users/kent/.codex/worktrees/t088-v5-residual/relay-mcp`
+- executionRoot：`<worktrees>/t088-v5-residual/relay-mcp`
 - branch：`codex/t088-v5-residual`
 - base：`02b8f396307d6e5831dc7f86264e950d018ec09d`
 - 只读审计：`.relay/worktrees/T088/docs/04-test/22-audit-pr15-relay-collab-v5.0.md`

@@ -23,7 +23,7 @@ created: 2026-12-13
 
 ## Task 1 — 围栏字面路径与 scope 渲染
 
-修复 V5-01、V5-17。工作树 `/Users/kent/.codex/worktrees/t088-v5-fence/relay-mcp`。
+修复 V5-01、V5-17。工作树 `<worktrees>/t088-v5-fence/relay-mcp`。
 
 - 只写 `src/engines/collab/execution-fence.mjs`、`scripts/smoke-collab-boundaries.mjs` 及必要的专属测试 helper。
 - 用生产 fence API 先复现根含字面 `*` 时兄弟目录可写、`src/*.mjs` 与 `src/*/**` 合法写被拒。
@@ -32,7 +32,7 @@ created: 2026-12-13
 
 ## Task 2 — 调度取消终态与失败恢复
 
-修复 V5-02、V5-09。工作树 `/Users/kent/.codex/worktrees/t088-v5-scheduler/relay-mcp`。
+修复 V5-02、V5-09。工作树 `<worktrees>/t088-v5-scheduler/relay-mcp`。
 
 - 只写 `src/engines/collab/scheduler.mjs`、`scripts/smoke-collab-scheduler.mjs`。
 - 先复现取消提交后迟到 report 将 run/turn 覆写并留下 active binding，以及确定 failed 节点 resume 零调用。
@@ -41,7 +41,7 @@ created: 2026-12-13
 
 ## Task 3 — 适配器超时隔离与进程退出观测
 
-修复 V5-04、V5-07、V5-27、V5-28。工作树 `/Users/kent/.codex/worktrees/t088-v5-adapters/relay-mcp`。
+修复 V5-04、V5-07、V5-27、V5-28。工作树 `<worktrees>/t088-v5-adapters/relay-mcp`。
 
 - 只写 `src/engines/collab/adapters/kimi-acp.mjs`、`jsonl-rpc.mjs`、`codex-app-server.mjs`、`registry.mjs`、`src/engines/collab/platform.mjs` 与对应 adapter 测试。
 - Kimi prompt 超时使用 ACP `session/cancel`，旧回合迟到 update 不得进入新回合。无法确认终止时关闭并重建传输/会话代次。
@@ -51,7 +51,7 @@ created: 2026-12-13
 
 ## Task 4 — finalize 验收与持久 intent
 
-修复 V5-03、V5-14、V5-15、V5-16。工作树 `/Users/kent/.codex/worktrees/t088-v5-finalize/relay-mcp`。
+修复 V5-03、V5-14、V5-15、V5-16。工作树 `<worktrees>/t088-v5-finalize/relay-mcp`。
 
 - 只写 `src/engines/collab/finalize.mjs`、`src/engines/session.mjs`、`scripts/smoke-collab-finalize.mjs`。
 - 覆盖 result 模式含 `scripts.test` 的维护出场、`autoCommit:false`、旧 finalize 重试不得 invalidate 新候选、失效 intent 可被新 finalize 替换。
@@ -60,7 +60,7 @@ created: 2026-12-13
 
 ## Task 5 — CI 与离线闸门语义证据
 
-修复 V5-10、V5-11、V5-29、V5-30、V5-31、V5-32。工作树 `/Users/kent/.codex/worktrees/t088-v5-gate/relay-mcp`。
+修复 V5-10、V5-11、V5-29、V5-30、V5-31、V5-32。工作树 `<worktrees>/t088-v5-gate/relay-mcp`。
 
 - 只写 `scripts/smoke-ci-workflow.mjs`、`scripts/collab-gate-evidence.mjs`、`scripts/smoke-collab.mjs`、`scripts/smoke-collab-gate.mjs` 与必要的独立测试 helper。
 - 所有 required job/step 均检查禁用与 continue-on-error，YAML 引号键与未引号键语义一致。使用仓库已有 YAML 解析能力或明确的受限解析方案，不新增运行依赖。
@@ -69,7 +69,7 @@ created: 2026-12-13
 
 ## Task 6 — Git 配置继承与 filter 禁用
 
-修复 V5-12、V5-13。工作树 `/Users/kent/.codex/worktrees/t088-v5-gitconfig/relay-mcp`。
+修复 V5-12、V5-13。工作树 `<worktrees>/t088-v5-gitconfig/relay-mcp`。
 
 - 只写 `src/util.mjs` 与直接覆盖 Git 配置的现有测试文件。
 - 先复现全局身份/忽略被切断和 `[include]` required filter 仍执行。

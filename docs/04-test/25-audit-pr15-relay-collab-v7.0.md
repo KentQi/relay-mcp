@@ -10,9 +10,9 @@ status: 修复完成待复核
 - Base：`main`@`6e39dfce6dad2a26a77d93e7caf8b83a73fb3a53`（merge-base）
 - Head：`b535b42ee4a43bee2261f7ee73ab52e864448349`（`fix(T088): close post-delivery audit findings`）
 - PR 状态：OPEN / draft / mergeable clean；620 commits、134 changed files、+144,840 / -344
-- 审计工作树：`/Users/kent/Desktop/projects/relay-mcp/.relay/worktrees/T088`（HEAD 与 origin/relay/T088 一致，审计前代码树干净）
+- 审计工作树：`<executionRoot>`（HEAD 与 origin/relay/T088 一致，审计前代码树干净）
 - CI：run `50347140845`（relay-ci，attempt 3，head_sha=b535b42）conclusion=success，15/15 jobs success；`commits/b535b42/check-runs` 15/15 success
-- 说明：本报告为新增未跟踪文件，未修改仓库任何源码、未提交、未 push；主检出 `/Users/kent/Desktop/projects/relay-mcp` 未被触碰
+- 说明：本报告为新增未跟踪文件，未修改仓库任何源码、未提交、未 push；主检出 `<controlRoot>` 未被触碰
 
 > **能力等价说明（pytest/xdist）**：本仓库是纯 Node.js 工程（`src/engines/collab/*.mjs` + `node --test scripts/smoke-collab-*.mjs`），不存在 Python/pytest，因而 `pytest -n auto / xdist` 不适用。本轮以 `node --test` + `xargs -P 4` 多套件并行执行作为等价加速手段；完整绿色证据以 CI 15/15 为准（本地受 MCode 沙箱限制，见 §5）。
 
@@ -198,7 +198,7 @@ const source = () => {
 
 ### 5.3 本地并行测试（Node，等价替代 pytest/xdist）
 
-环境修正（仅本地测试进程）：`TMPDIR=/Users/kent/Desktop/projects/relay-mcp/.relay/worktrees/T088/.superpowers/audit-tmp`；`GIT_CONFIG_GLOBAL` 指向空模板 `templateDir` 配置以绕开 MCode 沙箱中 `GIT_TEMPLATE_DIR` 被剥离导致的 Xcode 模板 `EPERM`。以 `xargs -P 4` 并发运行 `node --test scripts/smoke-collab-<suite>.mjs`：
+环境修正（仅本地测试进程）：`TMPDIR=<executionRoot>/.superpowers/audit-tmp`；`GIT_CONFIG_GLOBAL` 指向空模板 `templateDir` 配置以绕开 MCode 沙箱中 `GIT_TEMPLATE_DIR` 被剥离导致的 Xcode 模板 `EPERM`。以 `xargs -P 4` 并发运行 `node --test scripts/smoke-collab-<suite>.mjs`：
 
 - **全通过（rc=0）**：contract 33/33、adapters 69/69、managed-initiator 13/13、security 7/7、kimi-acp 27/27、kimi-acp-stdio 13/13。
 - **部分失败（均可归因 MCode 嵌套沙箱/临时路径限制，非产品回归证据）**：
@@ -247,15 +247,15 @@ const source = () => {
 
 ## 8. 交付与约束声明
 
-- 本报告路径：`/Users/kent/Desktop/projects/relay-mcp/.relay/worktrees/T088/docs/04-test/25-audit-pr15-relay-collab-v7.0.md`（新增未跟踪文件，不提交）。
-- 本轮未修改仓库任何代码文件，未执行 git add/commit/push、未 checkout/reset/stash；主检出 `/Users/kent/Desktop/projects/relay-mcp` 未触碰。
+- 本报告路径：`<executionRoot>/docs/04-test/25-audit-pr15-relay-collab-v7.0.md`（新增未跟踪文件，不提交）。
+- 本轮未修改仓库任何代码文件，未执行 git add/commit/push、未 checkout/reset/stash；主检出 `<controlRoot>` 未触碰。
 - 子专家失败情况已如实记录于 §2、§6；探针与日志均位于 T088 worktree 的 `.superpowers/`（gitignored），可按需清理。
 
 ---
 
 ## 9. 修复与复核记录（基于 `b535b42` 工作树，未提交）
 
-> 说明：§1–§8 保留为审计时快照。以下为本轮在 `/Users/kent/Desktop/projects/relay-mcp/.relay/worktrees/T088` 工作树完成的修复与验证，未执行 commit、push、merge，未触碰主检出。
+> 说明：§1–§8 保留为审计时快照。以下为本轮在 `<executionRoot>` 工作树完成的修复与验证，未执行 commit、push、merge，未触碰主检出。
 
 ### 9.1 N1–N5 修复
 
@@ -291,4 +291,4 @@ const source = () => {
   - finalize 120 pass / 1 platform skip / 0 fail（121 项）。
   - host 15 pass / 8 fail（23 项）。8 项失败均由本机 Codex Desktop 常驻的两个 `npm exec @openai/codex-security --mcp` 进程触发 `writer_coverage_unknown` fail-closed 检查（`active relay writers without the current collaboration guard: 64585, 67226`），非产品回归；该 writer 检查按设计不允许为测试放宽。完整 CI 证据仍引用 `b535b42` 的 run `50347140845` 15/15 success。
 - **未完成的外部验证**：Windows 11 x64 实机、Ubuntu 24.04 非 root 实机验收仍由用户按约定自行执行；尤其 Windows 命名管道关闭回归在 macOS 本地按平台跳过，必须在 Windows CI/实机验证。P8 真实 provider 与 `--real` 成功路径仍保持 blocked/未授权。
-- **变更状态**：本轮修复均保留在工作树，未 commit、未 push、未 merge；主检出 `/Users/kent/Desktop/projects/relay-mcp` 未触碰。
+- **变更状态**：本轮修复均保留在工作树，未 commit、未 push、未 merge；主检出 `<controlRoot>` 未触碰。
