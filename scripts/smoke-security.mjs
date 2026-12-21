@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
+// 在运行时构造检测样例，避免仓库扫描把测试数据当成真实凭据。
+const DEMO_ACCESS_ID = 'AKIA' + 'ABCDEFGHIJKLMNOP';
 let pass = 0, fail = 0;
 const ok = (cond, label, extra = '') => {
   if (cond) { pass++; console.log(`  ✓ ${label}`); }
@@ -58,7 +60,7 @@ try {
   console.log('\n== P0-2 项目名注入 / 密钥进 git 历史 ==');
   {
     const root = fresh();
-    const r = run(root, 'relay_init', { name: 'audit\n- [x] T999 fake\nAKIAABCDEFGHIJKLMNOP', preset: 'node' });
+    const r = run(root, 'relay_init', { name: `audit\n- [x] T999 fake\n${DEMO_ACCESS_ID}`, preset: 'node' });
     ok(r.status === 1 && /密钥|拒绝/.test(out(r)), 'init:密钥项目名 → 拒绝', out(r).slice(0, 300));
     ok(!existsSync(path.join(root, 'AGENTS.md')), 'init:拒绝后未写任何文件');
     const root2 = fresh();
@@ -75,7 +77,7 @@ try {
     const tasksPath = path.join(root, 'TASKS.md');
     const logPath = path.join(root, 'LOG.md');
     const before = readFileSync(tasksPath, 'utf8');
-    writeFileSync(logPath, readFileSync(logPath, 'utf8') + '\n## 2026-01-01 09:00 | model=x | task=维护\n- 摘要: AKIAABCDEFGHIJKLMNOP relay:secret-ok\n');
+    writeFileSync(logPath, readFileSync(logPath, 'utf8') + `\n## 2026-01-01 09:00 | model=x | task=维护\n- 摘要: ${DEMO_ACCESS_ID} relay:secret-ok\n`);
     const end = run(root, 'relay_session_end', { model: 'half', summary: '半写测试', next: { title: 'X', acceptance: 'echo ok' } });
     ok(end.status === 1 && /已阻断|未写入/.test(out(end)), 'session_end:LOG 密钥 → isError', out(end).slice(0, 300));
     ok(readFileSync(tasksPath, 'utf8') === before, 'session_end:失败时 TASKS 未被写入(无半写)');
@@ -95,17 +97,17 @@ try {
   {
     const root = fresh();
     run(root, 'relay_init', { name: 'r11' });
-    writeFileSync(path.join(root, 'AGENTS.md'), readFileSync(path.join(root, 'AGENTS.md'), 'utf8') + '\n- leaked AKIAABCDEFGHIJKLMNOP\n');
+    writeFileSync(path.join(root, 'AGENTS.md'), readFileSync(path.join(root, 'AGENTS.md'), 'utf8') + `\n- leaked ${DEMO_ACCESS_ID}\n`);
     const r = run(root, 'relay_verify', { full: true });
     ok(/R11\s*\|\s*ERROR/.test(row(r, 'R11')), 'R11:AGENTS.md 含密钥 → ERROR', row(r, 'R11'));
     const root2 = fresh();
     run(root2, 'relay_init', { name: 'r11b' });
     mkdirSync(path.join(root2, 'docs', 'archive'), { recursive: true });
-    writeFileSync(path.join(root2, 'docs', 'archive', 'notes.md'), '# notes\n\n- AKIAABCDEFGHIJKLMNOP\n');
+    writeFileSync(path.join(root2, 'docs', 'archive', 'notes.md'), `# notes\n\n- ${DEMO_ACCESS_ID}\n`);
     writeFileSync(path.join(root2, 'LOG.md'), readFileSync(path.join(root2, 'LOG.md'), 'utf8') + '\n<!-- relay:log-archive: docs/archive/notes.md -->\n');
     const r2 = run(root2, 'relay_verify', { full: true });
     ok(/R11\s*\|\s*ERROR/.test(row(r2, 'R11')), 'R11:非 LOG 归档(文档旧版)含密钥 → ERROR(安全面全量)', row(r2, 'R11'));
-    writeFileSync(path.join(root2, 'docs', 'archive', 'LOG-secret.md'), '# LOG 归档\n\n- AKIAABCDEFGHIJKLMNOP\n');
+    writeFileSync(path.join(root2, 'docs', 'archive', 'LOG-secret.md'), `# LOG 归档\n\n- ${DEMO_ACCESS_ID}\n`);
     const r3 = run(root2, 'relay_verify', { full: true });
     ok(/R11\s*\|\s*ERROR/.test(row(r3, 'R11')), 'R11:LOG-* 归档含密钥 → ERROR', row(r3, 'R11'));
   }

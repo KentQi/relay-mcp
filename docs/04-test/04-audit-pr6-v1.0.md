@@ -16,7 +16,7 @@ status: 现行
 
 | 项 | 值 |
 |---|---|
-| 仓库 | `/Users/kent/Desktop/projects/relay-mcp` |
+| 仓库 | `KentQi/relay-mcp` |
 | PR | #6,base = `origin/main`(`1cc8ad7`),head = `origin/feat/claude-mem-absorption`(`75ac3b7`) |
 | 规模 | 33 文件,+1474 / −30;`src/` +`scripts/` 占 17 文件 1216 行 |
 | 审计日期 | 2026-11-01 |

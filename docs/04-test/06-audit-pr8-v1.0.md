@@ -16,7 +16,7 @@ status: 现行
 
 | 项 | 值 |
 |---|---|
-| 仓库 | `/Users/kent/Desktop/projects/relay-mcp` |
+| 仓库 | `KentQi/relay-mcp` |
 | PR | #8,base = `origin/main`(`e45cc9d`),head = `origin/feat/v1.5.0-judge-hardening`(`53607ee`) |
 | 规模 | 23 文件,+782 / −157(diff 1540 行) |
 | 审计日期 | 2026-11-02 |

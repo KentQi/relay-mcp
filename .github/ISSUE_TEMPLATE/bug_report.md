@@ -6,6 +6,10 @@ labels: bug
 assignees: ''
 ---
 
+请删去凭据、个人路径和会话原文。安全问题请按 SECURITY.md 私下报告。
+
+Remove credentials, personal paths and transcripts. Report security issues privately via SECURITY.md.
+
 **环境 / Environment**
 - Node 版本(v)(`node -v`):
 - 接入方式:MCP(`claude mcp add` / config)或 CLI:

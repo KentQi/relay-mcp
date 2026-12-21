@@ -29,6 +29,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+      - name: check public files for local state and personal paths
+        run: node scripts/check-public-tree.mjs
       - name: whitespace and conflict-marker check
         shell: bash
         run: |

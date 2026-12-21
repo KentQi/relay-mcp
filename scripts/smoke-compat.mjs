@@ -182,27 +182,33 @@ try {
       'C4: relay://protocol 明确 autoCommit:false 的受管完成 fail-closed 语义');
 
     const readme = read(path.join(RELAY, 'README.md'));
+    for (const file of ['docs/operations.md', 'docs/index.html', 'docs/diagrams/workflow.svg', 'docs/diagrams/architecture.svg']) {
+      ok(readme.includes(`](${file})`) && existsSync(path.join(RELAY, file)), `C4: README 链接可用 ${file}`);
+    }
+    for (const { name } of TOOLS) ok(readme.includes('`' + name + '`'), `C4: README 列出工具 ${name}`);
+    const guide = path.join(RELAY, 'docs/operations.md');
+    const operations = existsSync(guide) ? read(guide) : '';
     for (const [needle, label] of [
-      ['出场 = 双提交', 'README 含出场双提交'],
-      ['验收通过 ≠ 已合并', 'README 含未合并语义与人工 merge'],
-      ['git merge --no-ff relay/T###', 'README 含人工合并命令'],
-      ['ignored 本地内容', 'README 含 ignored 清理保护'],
-      ['只认 JSON 布尔 `true`', 'README 含 enabled 只认布尔 true'],
-      ['entryFilesTakeover', 'README 含 AGENTS 迁移步骤'],
-      ['abort/release', 'README 含能力边界'],
-      ['worktrees.json', 'README 含 registry 恢复指引'],
-      ['重建登记', 'README 含 registry 恢复操作(重建登记)'],
-      ['成对证据', 'README 含成对证据/R5-R6 说明'],
-      ['双根绿闸', 'README 含双根绿闸'],
-      ['根错配保护', 'README 含根错配保护'],
-      ['一律 isError', 'README 含严格根错配(一律 isError)'],
-      ['git worktree list', 'README 含注册表反查(git worktree list)'],
-      ['刻意关闭心跳', 'README 含认领锁不心跳'],
-      ['240 分钟 TTL', 'README 含认领锁 240min TTL 崩溃恢复'],
-      ['写前 fencing', 'README 含仓库写锁心跳/fencing'],
-      ['独立 checkout', 'README 含 executionRoot 独立依赖'],
-      ['同名 model 无法区分持有者', 'README 含同名 model 禁并发'],
-    ]) ok(readme.includes(needle), `C4: ${label}`);
+      ['出场 = 双提交', '操作手册含出场双提交'],
+      ['验收通过 ≠ 已合并', '操作手册含未合并语义与人工 merge'],
+      ['git merge --no-ff relay/T###', '操作手册含人工合并命令'],
+      ['ignored 本地内容', '操作手册含 ignored 清理保护'],
+      ['只认 JSON 布尔 `true`', '操作手册含 enabled 只认布尔 true'],
+      ['entryFilesTakeover', '操作手册含 AGENTS 迁移步骤'],
+      ['abort/release', '操作手册含能力边界'],
+      ['worktrees.json', '操作手册含 registry 恢复指引'],
+      ['重建登记', '操作手册含 registry 恢复操作(重建登记)'],
+      ['成对证据', '操作手册含成对证据/R5-R6 说明'],
+      ['双根绿闸', '操作手册含双根绿闸'],
+      ['根错配保护', '操作手册含根错配保护'],
+      ['一律 isError', '操作手册含严格根错配(一律 isError)'],
+      ['git worktree list', '操作手册含注册表反查(git worktree list)'],
+      ['刻意关闭心跳', '操作手册含认领锁不心跳'],
+      ['240 分钟 TTL', '操作手册含认领锁 240min TTL 崩溃恢复'],
+      ['写前 fencing', '操作手册含仓库写锁心跳/fencing'],
+      ['独立 checkout', '操作手册含 executionRoot 独立依赖'],
+      ['同名 model 无法区分持有者', '操作手册含同名 model 禁并发'],
+    ]) ok(operations.includes(needle), `C4: ${label}`);
 
     const contractDoc = read(path.join(RELAY, 'docs-design', 'CONTRACT.md'));
     for (const [needle, label] of [
