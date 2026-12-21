@@ -1,5 +1,12 @@
 # 会话日志(最新在上)
 
+## 2026-12-21 14:38 | model=codex-archify-t089 | task=T089 完成
+- 摘要: 基于主线 15 个工具，用 Archify 3.4.0 绘制源码可查的技术路线和业务交接图，更新 GitHub README 与 docs/index.html。迁移项目、插件和两个 Skill 至 Apache-2.0，保留历史 MIT、NOTICE、字体及模板声明，补充分发与贡献说明。实测桌面及手机布局、交互图和离线加载，实际打包核对许可文件。T088 独立开发，未合并、推送或发布。
+- 事实(v2): mode=managed | 文件 21 | ± +9505/-40 | base=15ca500271939278486a3e5b138fb002c674cfaa | sha=1047d155f7952fc63f72af42499df6c7cda27def | branch=relay/T089 || 验收: 通过 | verify: PASS 16·WARN 0·ERROR 0 | 耗时: 132s
+- worktree: branch=relay/T089; sha=1047d155f7952fc63f72af42499df6c7cda27def; 已验收,未合并(是否合并由人工决定)
+- 负结果: npm pack 会自动收录许可目录下名为 README.md 的文档。分发说明改用 distribution.md 后，包中 docs 仅保留 NOTICE 与原 MIT 全文。
+- 负结果: GitHub 仓库文件视图展示 HTML 源码。README 已内嵌静态图，项目页可本地打开，未启用线上 Pages。
+
 ## 2026-12-02 11:40 | model=claude-fable-release-v2.1.3 | task=维护
 - 摘要: 维护出场:CI 回退到 GitHub 托管 runner 已生效并验证。处置:gh variable delete CI_RUNNER -R KentQi/relay-mcp(工作流文件未改,runs-on 表达式原样保留),随后 gh run rerun --failed 46798386067——重跑会重新求值 runs-on,于是该 job 派发到 GitHub 托管 runner(Image: ubuntu-26.04,Version: 20261122.9.1),attempt 3 三个 job(test 22/24/26)全绿,main 恢复绿。决定与依据已写入 DECISIONS.md(2026-12-02 条目)。v2.1.3 发布本身不受影响:tag v2.1.3 → 941ece1(CI 全绿提交),GitHub Release 已为 Latest。
 - 事实(v2): mode=single | 文件 1 | ± +10/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 12·WARN 0·ERROR 0 | 耗时: 102s
