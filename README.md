@@ -6,7 +6,7 @@
 [![Node.js 22+](https://img.shields.io/badge/Node.js-22%2B-38783e)](package.json)
 [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue)](LICENSE)
 
-[快速试用](#安装) · [接入已有项目](#接入已有项目) · [工具速查](#工具速查) · [操作手册](docs/operations.md) · [English](#english)
+[项目首页](https://kentqi.github.io/relay-mcp/) · [快速试用](#安装) · [接入已有项目](#接入已有项目) · [工具速查](#工具速查) · [操作手册](docs/operations.md) · [English](#english)
 
 ## 一次交接如何完成
 
@@ -106,7 +106,7 @@ MCP 服务通过标准输入输出接收请求，命令行直接调用同一套[
 
 启用任务工作树后，代码先提交到任务分支，主工作区再提交任务清单和日志。两次提交可按 SHA 核对。**合并和推送由维护者决定。** [工作树配置与恢复](docs/operations.md#任务级-worktree)
 
-克隆后用浏览器打开 [docs/index.html](docs/index.html)，可离线查看交互图与源码依据。GitHub 文件视图显示 HTML 源码。
+在[项目首页](https://kentqi.github.io/relay-mcp/)点击图中的节点，查看交接流程和源码依据。离线使用时，克隆仓库后用浏览器打开 [docs/index.html](docs/index.html)。
 
 ## 参与项目
 
@@ -116,7 +116,7 @@ MCP 服务通过标准输入输出接收请求，命令行直接调用同一套[
 
 ## English
 
-**Continue a coding task across assistants and sessions.** Relay stores the task queue, decisions and handoff notes in your Git repository. It runs locally on Node.js 22+ with no runtime dependencies. The [workflow](docs/diagrams/workflow.svg) and [architecture](docs/diagrams/architecture.svg) show how work moves through the project.
+**Continue a coding task across assistants and sessions.** Relay stores the task queue, decisions and handoff notes in your Git repository. It runs locally on Node.js 22+ with no runtime dependencies. Explore the [interactive project overview](https://kentqi.github.io/relay-mcp/) or view the [workflow](docs/diagrams/workflow.svg) and [architecture](docs/diagrams/architecture.svg) diagrams.
 
 1. Clone this repository using the [installation commands](#安装). The npm package with the same name belongs to a different project.
 2. Set the MCP command to `node` and pass the absolute path to `src/index.mjs` as its argument. The [configuration example](#接入-mcp-客户端) uses the common `mcpServers` format.
