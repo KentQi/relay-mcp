@@ -5,7 +5,7 @@ description: >
   按 TASKS 认领任务,代码小步实现后 relay_verify 自检,收尾用 relay_session_end 过 R1–R13
   绿闸并留下事实底账。需要新建 / 接入 / 标准化项目时用 relay_init / relay_onboard /
   relay_restructure。适用于长任务交接、会话中断恢复、多 agent 并行与人类审计场景。
-license: MIT
+license: Apache-2.0
 compatibility: 需要 Node.js >= 22;MCP server relay-mcp 必须可用
 ---
 
