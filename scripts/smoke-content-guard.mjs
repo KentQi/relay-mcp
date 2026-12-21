@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
+// 在运行时构造检测样例，避免仓库扫描把测试数据当成真实凭据。
+const DEMO_ACCESS_ID = 'AKIA' + 'ABCDEFGHIJKLMNOP';
 
 let pass = 0, fail = 0;
 const ok = (cond, label, extra = '') => {
@@ -28,15 +30,15 @@ try {
   const baseLog = readFileSync(logPath, 'utf8');
 
   console.log('\n== R11:命中密钥 → ERROR 且不回显 ==');
-  appendFileSync(logPath, '\n## 2026-11-01 10:00 | model=smoke | task=无\n- 摘要: 演示泄漏 AKIAABCDEFGHIJKLMNOP\n');
+  appendFileSync(logPath, `\n## 2026-11-01 10:00 | model=smoke | task=无\n- 摘要: 演示泄漏 ${DEMO_ACCESS_ID}\n`);
   const v1 = cli('relay_verify', { full: true });
   ok(v1.status === 1, 'verify 退出码 1(isError)', out(v1).slice(0, 300));
   ok(/R11/.test(out(v1)), '输出含 R11');
   ok(/修复:/.test(out(v1)), '输出含可执行「修复:」');
-  ok(!/AKIAABCDEFGHIJKLMNOP/.test(out(v1)), '输出不回显完整密钥(只给前 4 字符预览)');
+  ok(!out(v1).includes(DEMO_ACCESS_ID), '输出不回显完整密钥(只给前 4 字符预览)');
 
   console.log('\n== R11:同行 relay:secret-ok → 放行 ==');
-  writeFileSync(logPath, readFileSync(logPath, 'utf8').replace('演示泄漏 AKIAABCDEFGHIJKLMNOP', '演示泄漏 AKIAABCDEFGHIJKLMNOP relay:secret-ok'));
+  writeFileSync(logPath, readFileSync(logPath, 'utf8').replace(`演示泄漏 ${DEMO_ACCESS_ID}`, `演示泄漏 ${DEMO_ACCESS_ID} relay:secret-ok`));
   const v2 = cli('relay_verify', { full: true });
   ok(v2.status === 0, '豁免标记后 verify 通过', out(v2).slice(0, 400));
 
@@ -47,14 +49,14 @@ try {
   const tasksBefore = readFileSync(path.join(tmp, 'TASKS.md'), 'utf8');
   const end = cli('relay_session_end', {
     model: 'smoke-secret',
-    summary: '演示泄漏 AKIAABCDEFGHIJKLMNOP',
+    summary: `演示泄漏 ${DEMO_ACCESS_ID}`,
     done_task: 'T003',
   });
   ok(end.status === 1, 'session_end 被阻断(isError)', out(end).slice(0, 400));
   ok(/敏感内容闸/.test(out(end)), '输出含「敏感内容闸:已阻断」');
   ok(!/标注 relay:secret-ok 豁免/.test(out(end)), '自动写入阻断的修复指引不提供无效豁免');
-  ok(!/AKIAABCDEFGHIJKLMNOP/.test(out(end)), '阻断输出不回显完整密钥');
-  ok(!readFileSync(logPath, 'utf8').includes('AKIAABCDEFGHIJKLMNOP'), 'LOG.md 未写入密钥');
+  ok(!out(end).includes(DEMO_ACCESS_ID), '阻断输出不回显完整密钥');
+  ok(!readFileSync(logPath, 'utf8').includes(DEMO_ACCESS_ID), 'LOG.md 未写入密钥');
   ok(readFileSync(path.join(tmp, 'TASKS.md'), 'utf8') === tasksBefore, 'TASKS.md 未被半写(前置闸生效)');
   ok(!/\[x\] T003/.test(readFileSync(path.join(tmp, 'TASKS.md'), 'utf8')), 'T003 未被标记完成');
 

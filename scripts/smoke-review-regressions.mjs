@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
-const SECRET = 'AKIAABCDEFGHIJKLMNOP';
+// 在运行时构造检测样例，避免仓库扫描把测试数据当成真实凭据。
+const SECRET = 'AKIA' + 'ABCDEFGHIJKLMNOP';
 
 let pass = 0, fail = 0;
 const ok = (cond, label, extra = '') => {

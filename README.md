@@ -1,393 +1,130 @@
 # relay-mcp
 
+**换个 AI 编程助手，接着上次的任务做。** Relay 把任务、决策和验收结果保存在 Git 仓库里。下一个会话能查到谁在负责、哪些办法试过了，以及还差什么才能交付。
+
 [![CI](https://github.com/KentQi/relay-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/KentQi/relay-mcp/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Node](https://img.shields.io/badge/node-%E2%89%A522-brightgreen)](package.json)
-[![deps](https://img.shields.io/badge/dependencies-0-blue)](package.json)
+[![Node.js 22+](https://img.shields.io/badge/Node.js-22%2B-38783e)](package.json)
+[![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue)](LICENSE)
 
-**让下一个 AI 编程助手从上一次通过验收的地方继续。**
+[快速试用](#安装) · [接入已有项目](#接入已有项目) · [工具速查](#工具速查) · [操作手册](docs/operations.md) · [English](#english)
 
-relay-mcp 是本地运行的 MCP 服务。它把任务分工、技术决策和测试结果留在 Git 仓库里。换模型、换工具或重新打开会话时，助手可以从项目文件恢复进度。
+## 一次交接如何完成
 
-[快速安装](#安装) · [交接流程](#一次交接如何完成) · [技术路线](#技术路线) · [工具清单](#工具) · [English](#english)
+假设一个助手修复了 CSV 导出的乱码，但回归测试仍然失败。Relay 保留任务认领，不登记完成。修复并通过验收后，助手把修改结果、失败尝试和下一步写进交接记录。另一位助手打开仓库就能沿着记录继续。
 
-> **[交互式项目介绍](docs/index.html)** · 克隆仓库后，用浏览器打开 `docs/index.html`。点击图中节点可查看说明和源码依据。页面可以离线阅读。
+![业务逻辑图。读取交接记录，认领任务，完成改动，检查交付。未通过则修复重试，通过后登记结果，交给下一位。](docs/diagrams/workflow.svg)
 
----
+| 你想知道 | 打开文件 | 让助手做什么 |
+| --- | --- | --- |
+| 从哪开始，什么算完成？ | `START.md`、`SPEC.md` | 读取项目简报和验收条件 |
+| 谁在做这件事？ | `TASKS.md` | 选取待办、认领任务，按需创建独立工作树 |
+| 当时为什么这样做？ | `DECISIONS.md`、`LOG.md` | 搜索历史任务，按任务号取回决策和试错记录 |
 
-## 中文
+## 安装
 
-### 一次交接如何完成
-
-假设一个助手正在修复导出乱码。另一个助手打开仓库时，能从 `TASKS.md` 看到负责人和验收条件，再从 `LOG.md` 与 `DECISIONS.md` 查到试过的办法和已经确定的方案。
-
-![业务逻辑图。读交接记录，认领并完成改动。验收未通过时由原负责人修复，通过并提交后交给下一位。](docs/diagrams/workflow.svg)
-
-| 你的场景 | 从哪里开始 | 得到什么 |
-|---|---|---|
-| 新会话继续开发 | `relay_session_start` | 项目简报、进行中的任务和下一步建议 |
-| 多个助手并行改代码 | `relay_claim` | 任务负责人和执行目录，按需创建独立工作树 |
-| 助手意外中断 | `relay_rescue` | 从配置的本机记录中查找现场，经确认后生成接力单 |
-| 准备交付 | `relay_session_end` | 核对规则与验收结果，通过后记录交付证据 |
-
-### 技术路线
-
-MCP 客户端和命令行共用 `src/contract.mjs` 中的工具分发逻辑。Node.js 22 或更高版本即可运行，无需构建或安装运行时依赖。当前提供 **15 个 MCP 工具**，内置 **R1–R13** 规则。
-
-![技术路线图。MCP 和 CLI 进入工具分发与会话引擎。出场检查失败时阻止提交，通过后根据工作树配置走单根或双提交路径。](docs/diagrams/architecture.svg)
-
-规则报错或测试失败时，任务保留认领状态。启用任务工作树后，出场先提交任务分支的改动，再提交主工作区的任务清单和日志。维护者审核后决定是否合并。
-
-### 安装
-
-本仓库**不通过 npm 分发**（2026-11-18 决策冻结；npm 上的 `relay-mcp` 属他人）。使用 `git clone` 或 Agent Plugins 插件包：
+需要 **Git 和 Node.js 22+**。无需构建，也无需安装运行时依赖。请从本仓库克隆，或用支持 [Agent Plugins](plugin.json) 的客户端加载仓库根目录。npm 上的同名包属于其他项目。
 
 ```sh
 git clone https://github.com/KentQi/relay-mcp.git
 cd relay-mcp
-node src/index.mjs        # stdio MCP server（也可由客户端拉起）
+node src/cli.mjs relay_doctor --root .
 ```
 
-不支持插件包的客户端，在它的 `mcpServers` 配置里加入（把 `/abs/path` 换成仓库绝对路径）：
+最后一条命令只检查环境。想先体验一次交接，可以在 macOS 或 Linux 终端中创建临时项目。下面的命令只在临时目录里初始化 Git、生成示例任务并创建首次提交。
+
+```sh
+demo="$(mktemp -d)" || exit 1
+node src/cli.mjs relay_init --root "$demo" --json preset=minimal
+node src/cli.mjs relay_session_start --root "$demo"
+node src/cli.mjs relay_verify --root "$demo"
+```
+
+你会看到项目简报、建议认领的任务和规则检查汇总。再次运行 `relay_session_start` 即可从同一项目恢复上下文。项目文件和 Git 记录随仓库共享，原始聊天记录保留在本机。
+
+## 接入 MCP 客户端
+
+支持 `mcpServers` 的客户端可使用以下配置。把路径改成 **relay-mcp 安装目录**下的绝对路径，重启客户端后查找 `relay_session_start`。
 
 ```json
 {
   "mcpServers": {
     "relay-mcp": {
       "command": "node",
-      "args": ["/abs/path/relay-mcp/src/index.mjs"],
-      "cwd": "/abs/path/relay-mcp"
+      "args": ["/absolute/path/to/relay-mcp/src/index.mjs"]
     }
   }
 }
 ```
 
-重启客户端后，工具名为 `mcp__relay-mcp__relay_*`。
+## 接入已有项目
 
-如需随客户端启动检查更新，将 `args` 改为 `["/abs/path/relay-mcp/scripts/relay-mcp-autoupdate.mjs"]`。启动器只在主工作树的 `main` 干净且没有本地独有提交时执行快进；fetch 后固定 before/upstream 两个 SHA，以 `git update-ref <new> <old>` 做后端无关的原子 CAS，再用 `read-tree -m -u` 拒绝覆盖并发本地编辑。发布前写事务 journal；若进程在 ref 与工作树之间被强杀，下次启动会在冷却判断之前检查 journal，无法证明 HEAD/index/worktree 同端点时拒绝启动。SHA-1、SHA-256 与 files/reftable ref 后端使用同一条 Git 原生发布路径。已迁移的安装可能还保留旧启动器和备份，当前注册路径应指向仓库内的启动器。
+**先确认目标仓库的工作区干净。** `relay_onboard` 会写入项目文件，改写既有入口前会备份。在 Git 仓库中，它会尝试用 `git add -A` 暂存全部改动并创建本地提交。
 
-### Agent Plugins 插件包（v1.0.0）
+在 relay-mcp 安装目录运行下面的命令。把 `/path/to/project` 换成**要接力开发的项目目录**。也可以让助手调用同名工具并显式传入 `root`。省略 `root` 时会使用服务进程的工作目录。
 
-仓库根目录同时是一个符合 [Agent Plugins 1.0.0](https://agent-plugins.org/specification) 的插件包，支持该标准的客户端可以直接把仓库目录当插件加载：
+```sh
+node src/cli.mjs relay_onboard --root /path/to/project
+node src/cli.mjs relay_session_start --root /path/to/project
+```
+
+接入后检查 `git status` 和 `git show --stat`，按项目需求补齐真实的待办及验收条件。
+
+### 第一项任务
+
+1. 在 `TASKS.md` 的待办区写下任务和可执行验收。任务号必须唯一，测试路径相对于项目根目录。
+2. 让助手调用 `relay_claim`，传入任务号和本次会话独有的 `model` 标识。在返回的 `executionRoot` 中实现并测试。
+3. 运行 `relay_verify`。确认改动后，调用 `relay_session_end`，提供同一 `model`、`done_task` 和 `summary`。可用 `negative_results` 记录失败尝试。
+
+例如，项目已有对应回归测试时，可以这样写任务。
 
 ```text
-relay-mcp/
-├── plugin.json                     # 清单：$schema + name/version/description/…（闭集字段）
-├── mcp.json                        # stdio MCP server：node + ${PLUGIN_ROOT}/src/index.mjs
-└── skills/
-    ├── relay-protocol/SKILL.md     # 可移植 Skill：relay 协议操作手册
-    └── relay-discipline/SKILL.md   # 可移植 Skill：写代码时的行为纪律（绑定 R1–R13）
+- [ ] T012 修复 CSV 导出的中文乱码
+  验收: test:tests/export.test.mjs
 ```
 
-`mcp.json` 使用插件变量：`args: ["${PLUGIN_ROOT}/src/index.mjs"]`、`cwd: "${PLUGIN_ROOT}"`；`PLUGIN_ROOT` / `PLUGIN_DATA` 由客户端展开并注入子进程。静态校验（零依赖）与退出码：
+**提交前请检查执行范围。** 出场会运行已配置的验收和项目的 `npm test`，通过后默认创建本地提交。自由文本验收不会作为命令执行。只在信任项目脚本和命令白名单后使用。详情见[验收与安全边界](docs/operations.md#出场绿闸)。
 
-```sh
-node scripts/validate-plugin.mjs        # 校验 plugin.json / mcp.json / skills/**/SKILL.md
-node scripts/smoke-plugin.mjs           # 51 断言：合规 + 真实 initialize/tools/list + 规范负例
-```
+## 工具速查
 
-不支持插件包的客户端使用上面的 `mcpServers` 片段。
-
-### 分发方式（npm 已冻结）
-
-2026-11-18 决策**冻结 npm 发布**：npm 上的 `relay-mcp` 是另一个项目（derekluo 的 OpenAPI relay server），本仓库不再尝试占用该名字。分发只保留 `git clone`、Agent Plugins 插件包与 GitHub Release；`package.json` 已置 `"private": true`，从机器层阻止误发布，安装器、打包面与发布护栏已移除。历史发布记录见 CHANGELOG。
-
-### 快速开始
+MCP 和 CLI 共用以下 15 个工具。CLI 参数可用 `node src/cli.mjs --help` 查看。
 
 | 场景 | 工具 |
-|---|---|
-| 新建项目 | `relay_init {root, name, preset?}` |
-| 接入存量项目 | `relay_onboard {root}` |
-| 存量目录标准化 | `relay_restructure {root, confirm?}` |
-| 每会话接力 | `relay_session_start` → 工作 → `relay_session_end` |
+| --- | --- |
+| 初始化与迁移 | `relay_init` 新建 · `relay_onboard` 接入 · `relay_sync` 修复入口 · `relay_restructure` 预览目录调整 |
+| 日常开发 | `relay_session_start` 读简报 · `relay_claim` 领任务 · `relay_session_end` 验收并交接 |
+| 核对项目 | `relay_doctor` 查环境 · `relay_verify` 查规则 · `relay_rules` 看 R1–R13 说明 |
+| 追溯历史 | `relay_recall` 搜索任务 · `relay_get` 取回详情 · `relay_archive_log` 预览日志归档 |
+| 处理中断 | `relay_rescue` 查找现场和交接记录 · `relay_worktree_cleanup` 预览过期工作树清理 |
 
-`preset`：`node`（默认，含可运行代码骨架与测试）或 `minimal`（仅接力层）。
+**助手中途退出了？** 先用 `relay_recall` 和 `relay_get` 找已登记的工作。需要取回未提交的现场时，按[中断恢复指南](docs/operations.md#中断恢复)配置来源。默认不扫描个人目录。接力单可能包含敏感信息，请勿上传 `.relay/rescue/` 或把原始记录粘贴到公开 Issue。
 
-### 出场绿闸
+## 技术路线
 
-出场前必须同时满足：
+MCP 服务通过标准输入输出接收请求，命令行直接调用同一套[工具分发逻辑](src/contract.mjs)。会话引擎读写项目文件，出场时核对规则与验收结果。
 
-1. `relay_verify` 全量 R 系列规则无 ERROR；
-2. 任务的可执行验收真实通过（`test:` 路径运行 `node --test`；逐字符命中 `manifest.acceptance.commands` 的 `test:<命令>` 经 shell 执行；项目声明 `scripts.test` 时运行 `npm test`）。
+![技术路线图。MCP 或 CLI 经工具分发进入会话引擎，读写项目记录并选择执行目录。检查失败时阻止提交，通过后按配置走单根或双提交路径。](docs/diagrams/architecture.svg)
 
-任一条件不满足：不更新 TASKS/LOG、不提交、保留认领锁。
+启用任务工作树后，代码先提交到任务分支，主工作区再提交任务清单和日志。两次提交可按 SHA 核对。**合并和推送由维护者决定。** [工作树配置与恢复](docs/operations.md#任务级-worktree)
 
-每个验收命令默认最多运行 180 秒，仓库属主可通过 `manifest.acceptance.timeoutMs` 调整毫秒数。批量完成各跑任务自己的 `test:`，共享一次项目级 `npm test`。
+克隆后用浏览器打开 [docs/index.html](docs/index.html)，可离线查看交互图与源码依据。GitHub 文件视图显示 HTML 源码。
 
-**简报有界（T015）**：入场简报的每条 LOG 摘要硬上限 200 字符（负结果/交接提示 120），超长条目只截断展示并标注"全文见 LOG.md"；总长超过 `manifest.contextBudget`（默认 6000）时追加显式告警而**不裁剪任何段落**（裁剪即静默降级）。
+## 参与项目
 
-**事实底账（R10）**由引擎在出场时写入，` || ` 分隔机检段与验收、verify 汇总和耗时。受管模式用注册表的 `baseSha` 和同一 LOG 条目唯一的 `worktree` 成对 SHA 重算文件数与增删行数。分支应包含该提交，合并并删除分支后可用当前 Git 历史验证。单根模式按修改 LOG 的完成提交及其父代对账文件数。缺少独立证据、证据不唯一或只有 v1 事实行时，R10 报 WARN。机检字段不符时报 ERROR。`manifest.facts.since` 限定日期范围，旧历史只有在引入提交是 `manifest.facts.baselineSha` 的祖先时才豁免；提交时间与标题时间不作为信任锚。
-
-### 历史校正证据（人工批准的历史回填）
-
-旧版本引擎一次只能记一个完成任务，多任务交付会缺逐任务完成条目。补这种缺口时不手写普通完成条目（那与引擎产物不可区分），而是写成独立证据类型：
-
-- 归档 `docs/archive/LOG-*.md` 中标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`；
-- `DECISIONS.md` 追加一条标题以 `(T###)` 结尾、状态「现行」的批准条目，含 `- 历史校正批准: T001,T002 | 依据: <sha>;<证据> | 决定: …`。
-
-R9 与 doctor D8 只认这类校正：形状非法或未批准 → ERROR；校正被删除 → ERROR（不再回落成不阻断的 WARN）。校正标题不匹配完成语义，因此不进入 R10/R7 的对账窗口，也不写事实行/worktree 行。
-
-### 任务级 worktree
-
-启用 worktree 的项目中，`relay_claim` 返回两个根目录：
-
-- **controlRoot**：主工作树，维护 TASKS、LOG、认领锁与 worktree 注册表；
-- **executionRoot**：任务工作树（独立 checkout），代码、测试与任务分支提交在此进行，依赖需独立安装。
-
-**出场 = 双提交**：executionRoot 提交任务分支代码，controlRoot 仅提交 `TASKS.md` / `LOG.md`；两者 SHA 都会输出，任一失败则不标完成、保留认领锁。
-
-- **双根绿闸**：controlRoot 跑全量 R 系列；executionRoot 跑任务树 R1/R2/R3/R4/R8；两侧 ERROR 合并阻断。
-- **根错配保护**：受管任务从 controlRoot 完成一律 isError（无空树例外）；HEAD 无新提交的伪 SHA 同样拒绝。
-- **成对证据（R5/R6）**：任务分支代码提交、controlRoot 完成提交、TASKS/LOG 已提交干净、LOG 记录 `branch=` 与代码 SHA，四项缺一不可。
-- **注册表恢复（fail-closed）**：
-  - **缺失**：先确认当前目录是否确为 relay 任务 worktree；是则用 `git worktree list` 核对痕迹，并回到 controlRoot 重新 `relay_claim {worktree:true}` 重建登记；否则离开该 worktree，在 controlRoot 操作。
-  - **损坏**：`relay_claim` / 完成出场会拒绝继续，不会自动重建。先备份 `.relay/worktrees.json`，再由人修复或删除损坏注册表，然后重新 claim 登记；cleanup 只报告并给出恢复指引。
-
-**验收通过 ≠ 已合并。** relay 不会自动 merge / rebase / push，也不会删除任务分支。人工整合：
-
-```sh
-git log --oneline main..relay/T003
-git merge --no-ff relay/T003
-```
-
-worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干净且不含 ignored 本地内容的目录。活跃性以 TASKS 的 `[~]` 活跃任务集为准，不以 registry 的 `status=completed` 替代；未提交、冲突、locked、路径越界、分支缺失均保留。`.env`、`node_modules`、构建产物等本地内容默认保留；任务分支始终保留。
-
-### 配置
-
-```json
-{
-  "worktree": {
-    "enabled": true,
-    "cacheDir": ".relay/worktrees",
-    "ttlHours": 24,
-    "autoCleanup": true
-  }
-}
-```
-
-- `enabled` 只认 JSON 布尔 `true`；字符串 `"true"` 或数字 `1` 不生效。
-- `cacheDir` 必须是 controlRoot 内的相对路径；拒绝绝对路径、`..`、盘符、控制字符和 `.git` 前缀。
-- `ttlHours` 非法时回退 24；`autoCleanup` 只有显式 `false` 才关闭。
-- 未知或拼错字段会被静默忽略，但 `relay_doctor` 会点名未知键并给出最近似的已知键；旧 manifest 缺省关闭 worktree；`relay_claim` 的 `worktree: true/false` 可单次覆盖。
-
-抢救来源必须显式声明（缺省不扫描任何目录；7 天窗口、单份 8 MiB）：
-
-```json
-{
-  "rescue": {
-    "sources": [
-      { "profile": "my-harness", "root": "~/.my-harness/agents" }
-    ],
-    "profiles": [
-      {
-        "id": "my-harness",
-        "kind": "json-metadata",
-        "version": "1.0.0",
-        "metaFile": "metadata.json",
-        "fieldMap": { "agentId": "agentId", "cwd": ["cwd", "workspaceRoot"] }
-      }
-    ],
-    "receivers": [
-      {
-        "id": "my-receiver",
-        "harness": "my-harness",
-        "versions": ["1.0.0"],
-        "command": "my-agent",
-        "args": ["--handoff", "{{cardPath}}"],
-        "cwd": "{{executionRoot}}"
-      }
-    ],
-    "maxAgeDays": 7,
-    "maxBytes": 8388608,
-    "autoLaunch": {
-      "enabled": true,
-      "command": ["your-agent-runner", "--prompt", "{{prompt}}", "--root", "{{root}}"],
-      "timeoutMs": 300000,
-      "maxOutputBytes": 1048576
-    }
-  }
-}
-```
-
-- 「在哪找、怎么读」全部由**格式描述符**声明：内置只有两份通用参考格式——`jsonl-agent`（kind `jsonl-message`，记录型）与 `json-meta`（kind `json-metadata`，元数据型），核心引擎不认识任何具体 harness 的安装路径或字段名；**没有内置的 Claude Code / ZCode 适配器**。加一个新 harness = 在 `manifest.rescue.profiles` 加一份描述（`jsonl-message` / `json-metadata` / `sqlite-conversation`），不改核心代码。
-- `sources` 每条是 `{ profile?, root }` 或裸路径；**为空时不扫描任何目录**（不读 home、不猜安装位置）。描述符里的 `roots` 不会被扫描器读取——来源只来自 `sources` 或显式 `source`，`roots` 不能绕过 `rescue.sources`。
-- 显式 `source` 的归属由调用者确认：卡片记录 `ownership: "explicit"` 并附警告，不伪装成自动发现。
-- `maxAgeDays` / `maxBytes` 非法时回退默认。
-- `autoLaunch` 默认关闭；`command` 是 **argv 数组**(不经 shell),支持 `{{prompt}}/{{root}}/{{task}}/{{rescueId}}/{{model}}` 占位符；未知 `{{...}}` 占位符在配置校验期拒绝（fail-closed），不会静默替换为空串。worker 独立后台运行,状态写 `.relay/rescue/<id>/dispatch.json`(原子发布);运行中或状态损坏时禁止 takeover/report/drop。
-
-#### 接力单与交接（Card v2）
-
-每次 `capture` / `checkpoint` 在 `.relay/rescue/<id>/` 落本机现场（**永不入库**）：`state.json`（唯一锚点，`version: 2` + `cardSha256`）、`card.json`（Card v2）、transcript 副本、工作区快照 ref，以及 `export` 产出的 `handoff.json`。`show` / `takeover` / 自动派发都会重算卡片 sha256：卡片被改动、锚点被删除或 `cardFile` 路径不安全即 fail-closed（旧 v1 state 无锚点仍按 legacy 视图兼容）。
-
-Card v2 固定字段：
-
-- `source` / `receiver`（capture 时为 null）：来源与接手方的 harness/version/entrypoint/profile/model/accountAlias 身份；账户只存非敏感别名。`source.harness` 记录来源描述符的 kind/id **占位**，尚未建立真实产品身份映射；`source.version` / `entrypoint` 取自描述符声明；`source.model` 只在已校验 transcript 明确给出 assistant 模型时记录，`accountAlias` 只在调用者提供时记录（当前 capture 无账户参数，故为 null）。**takeover 成功后会把接手侧身份写回卡片**（`receiver` 的 harness/version/entrypoint/profile/model/accountAlias/mode、`task.id`、`handoff.mode`），重锚 `state.cardSha256`；手动接管以 `receiver.mode="manual"`、`harness="manual"` 显式标注，不伪装成具体产品。既有 `handoff.json` 会因卡片身份更新而删除并清空 `state.export`（需要时重跑 `export`），不会留下 stale 导出。
-- `workspace`：controlRoot / executionRoot / cwd / branch / baseSha / headSha / changedPaths，以及归属 `dedicated | shared | unknown`（无法证明时填 `unknown`，绝不猜成 `dedicated`）。
-- `interruption`、`evidence`：transcript 路径 + sha256 + 字节数；快照 ref + 内容 sha256（`git diff HEAD..快照` 的摘要）；工具回执 `receipts`（callId、工具、状态、transcript 行范围、有界脱敏摘要、sha256；最多 200 条）。
-- `actions`（`succeeded | failed | unknown`）、`handoff`（mode / idempotencyKey / replayPolicy / warnings）、`provenance`。
-
-动作：`scan`（只读）→ `capture`（只抢救中断来源）或 `checkpoint`（事前保存，接受 live/complete 来源，不写 takeover）→ `show` / `takeover` / `report` / `drop`；`show` 以 Card v2 渲染为主（身份、receipts、actions、handoff、幂等键），再附从已校验 transcript 派生的现场与 takeover 推荐；`takeover` 的交接提示词带卡片路径与 receipts 摘要；`export` 把已校验卡片写成 `handoff.json` 并把 hash 记入 state，原样重跑为幂等复核。动作结果 `actions` 由宿主/接手适配器声明（核心不从 transcript 猜测副作用结果），capture 生成的卡片 `actions` 为空。
-
-#### 接手、liveness 与幂等
-
-- `takeover` 参数：`receiver`、`receiverVersion`、`account`、`mode`（`fresh | native`）、`force`、`acceptance`，以及必填 `model` + `confirm`。没有 `receiver` 时按手动 fresh 接力；若配置了 `autoLaunch`，则走旧的通用自动拉起路径。
-- 接手适配器在 `manifest.rescue.receivers` 声明（纯 JSON；声明式只支持 `fresh`）。argv 必须引用卡片路径或 `RELAY_RESCUE_CARD`，不得内联完整 prompt；env 强制携带 `RELAY_RESCUE_CARD / SNAPSHOT_REF / DISPATCH_ID / TASK / MODEL / ACCOUNT_ALIAS`。native 恢复只能由宿主注入的函数式 receiver 提供，且要求可核验的版本锁（`receiverVersion` 必须提供并匹配 `versions`）；缺失或不匹配时拒绝并建议 `fresh`。relay 不内置任何产品 receiver。
-- liveness：来源描述符可提供探针。`alive` 默认拒绝 takeover，只有 `force:true` 且 `confirm:true` 同时具备才允许；`unknown` 绝不当成 dead，自动派发在元数据状态为 `running/active` 且探针未证明 dead 时必须显式 `force:true`。元数据已声明 `failed`/429 等终态时，`unknown` 本身不要求 force。
-- 幂等：派发身份由卡片的 `handoff.idempotencyKey` 派生 `dispatchId`，同一张卡片重复 takeover 只启动一个 worker；`dispatch.json` 记录 `dispatchId / receiver / receiverVersion / model / accountAlias / mode / idempotencyKey / sourceLiveness`。卡片含 `outcome:"unknown"` 的动作时，自动派发默认拒绝，除非卡片策略 `allowed`、receiver 声明幂等或显式 `force:true`（当前 `force` 同时充当该确认开关）。
-- 验收：takeover 登记**新任务**必须提供可执行验收（`test:<js/ts 路径>` 或 `manifest.acceptance.commands` 白名单命令），缺失即硬拒绝；卡片已关联任务时从 TASKS 继承该任务的验收。
-- 自动拉起与 receiver 共用同一 worker 生命周期；注入 argv 的 prompt 等值按**卡片级脱敏规则**处理（含 `sk-or-v1-*` OpenRouter 形态），未知 `{{...}}` 占位符在配置校验期 fail-closed。
-
-能力边界：真实 harness 的接手在本环境**全部待验证**（只探测到 Claude Code 2.1.325；合成 Node worker / 合成 receiver 夹具已通过）。各产品能力以 [能力矩阵](docs/04-test/14-rescue-harness-capability-matrix-v1.0.md) 为唯一真相源，本文不复述。
-
-### 质量门预设（可选）
-
-`manifest.acceptance.commands` 是**人类逐条签字**的外部命令白名单：把 CRAP、重复率、变异测试这类确定性质量门接进出场绿闸，而 relay 核心保持零依赖。
-
-```json
-{
-  "acceptance": {
-    "commands": [
-      "npm run quality:complexity",
-      "npm run quality:duplication"
-    ]
-  }
-}
-```
-
-示例命令是占位命名：替换为项目里真实存在、已锁版本的命令（也可以是工具自身 CLI）。relay 只按白名单执行，不负责安装；不存在或写错的命令会在出场门失败。
-
-任务里对应写（缩进两空格）：
-
-```
-- [ ] T012 收敛复杂度
-  验收: test:npm run quality:complexity
-```
-
-约束（写错会静默不生效）：
-
-- 只有 `验收: test:<值>` 会被执行；自由文本验收不会执行。
-- 值不能以 `.js/.mjs/.cjs/.ts/.tsx` 结尾——那会被当成测试文件走 `node --test`，到不了白名单。
-- 值不能以 `-` 开头；匹配是**整串逐字符相等**，不做前缀或正则。
-- 白名单为空时只接受 js/ts 测试文件。命中的命令经 shell 执行，时限取 `manifest.acceptance.timeoutMs`，缺省 180 秒。
-- 外部工具请锁版本、在 CI 或容器里运行；relay 不会自动安装它们。
-- 本仓库自身未启用（`.relay/**` 是受保护路径，启用需人类批准后单独提交）。
-
-### 升级旧项目
-
-1. 运行 `relay_sync {root}`：重投影入口文件、补齐 `.gitignore` 运行时基线、输出 `AGENTS.md` 迁移步骤。
-2. 若 `AGENTS.md` 已存在但无 relay 标记：运行 `relay_onboard {root}` 接管，或在 manifest 设置 `"entryFilesTakeover": true` 后重跑 `relay_sync`，或手工添加首行标记。
-3. `relay_onboard` 保留既有 manifest 配置（worktree、autoCommit、acceptance、protectedPaths、entryFilesTakeover 等）。
-
-### 安全与边界
-
-- 密钥守卫：`.env*`、`*secret*`、`*credential*`、`*.key`、`*.pem`、`id_rsa` 不自动提交。
-- 改写备份：`relay_sync` / `relay_onboard` 在重写入口或 manifest 前生成 `*.relay-bak-*` 备份供人工恢复；每个目标最多保留最新 20 份，避免运行时无限增长。该类文件已入 `.gitignore` 运行时基线，不会被 `git add -A` 卷进提交。
-- LOG 边界（R12）：LOG 活跃区（归档指针之前的行）超过 150 行、或完成条目超过 20 条 → `relay_verify` 报 WARN（`manifest.logBoundary.strict=true` 升 ERROR）；只报警不自动归档，归档动作由人工决定。R12 只认**第一个有效指针**：目标须为 `docs/archive/LOG-*.md`、真实存在且非空、realpath 在仓库内且目录组件非符号链接；失效指针 → WARN 而非静默 PASS。
-- 协议结构（R13）：TASKS 任务行必须匹配契约正则且任务号唯一，`[~]` 带 `(model, YYYY-MM-DD HH:mm)`、`[x]` 带 `(YYYY-MM-DD)`；LOG 条目标题必须匹配 `## 时间 | model=<名> | task=<T### …>`；HTML 注释块与缩进行豁免。违规 → WARN（`manifest.structure.strict=true` 升 ERROR）。
-- 内容级密钥闸（R11）：协议面 8 个文件（`TASKS.md` / `LOG.md` / `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `START.md` / `SPEC.md` / `DECISIONS.md`）与 `docs/archive/*.md`（单层全部 `.md`，含文档旧版）命中 AWS / GitHub / Slack / OpenAI / Google 密钥样式或 PEM 私钥块 → `relay_verify` 报 ERROR，出场写盘前直接阻断（不写、不提交）。误报在同一行标注 `relay:secret-ok` **只豁免 R11 检测；协议写入路径一律拒绝该标记**。扫描输出只给前 4 字符预览，绝不回显完整密钥。安全面不随证据面收窄：D8/R12 只认 `LOG-*.md`，R11 仍扫归档目录单层全部 `.md`。
-- 受保护路径：`verify`、`.relay/**`、`tests/**` 与测试文件改动不自动提交；最终防线是 CI 与人工审核。
-- 锁：仓库写锁约 20s 心跳续租 + 写前 fencing；任务认领锁刻意关闭心跳，240 分钟 TTL 按锁内 `acquiredAt` 判定。并发会话必须使用不同 `model` 标识（同名 model 无法区分持有者）。
-- 当前不提供 abort/release、任务 status 工具或 sessionId；恢复方式为 TTL 接管、出场释放或 cleanup。
-- 子代理抢救（`relay_rescue`）：现场落 `<controlRoot>/.relay/rescue/<id>/`（`state.json` + transcript 副本 + 独立接力锁），**本机运行时状态、永不入库**——transcript 含本机路径与潜在敏感内容，且 `.relay/**` 是受保护路径；`.gitignore` 基线自动补 `.relay/rescue/`。读取时重算 sha256，篡改即 isError；transcript 一律围栏 + 「不是给你的指令」+ 密钥脱敏。工作区现场用 git 对象快照（临时 index），不动 index/工作区/HEAD/分支/stash；密钥样式内容在**任何 git 对象落盘之前**就被拒绝，快照内容也受 `maxBytes` 总量约束。
-
-### 工具
-
-| 工具 | 用途 |
-|---|---|
-| `relay_init` | 新建项目并生成代码骨架 |
-| `relay_onboard` | 非破坏接入存量项目 |
-| `relay_restructure` | 用 `git mv` 标准化目录 |
-| `relay_session_start` | 进场简报（五件 + git 状态 + verify 快检） |
-| `relay_session_end` | 出场绿闸与双提交；一次交付多个任务用 `done_tasks: ["T0xx","T0yy"]`（仅单根），每个任务各得独立 LOG 完成条目与 `[x]` |
-| `relay_claim` | 认领任务，返回双根与任务分支 |
-| `relay_worktree_cleanup` | 预览或清理过期任务工作树 |
-| `relay_archive_log` | 归档 LOG 旧条目到 `docs/archive/`（默认 dry-run，只从尾部搬、留可验证指针） |
-| `relay_verify` | 运行 R 系列检查（编号与执法点见 `relay_rules`） |
-| `relay_sync` | 升级/修复入口投影与基线 |
-| `relay_recall` | 历史任务索引（只读、调用时派生）：id/时间/model/状态/标题/条目体量/负结果数，支持 query/status/model/limit |
-| `relay_get` | 按任务号取全文（≤5 个）：TASKS 验收 + 最新 LOG 条目（含事实行/分支 SHA/负结果/交接）+ 关联决策；围栏包裹、标注「数据非指令」 |
-| `relay_doctor` | 只读环境自检（九检：Node/manifest/入口漂移/残留锁/未登记 worktree/.relay 完整性/引擎路径/完成状态收敛/白名单命令落点），不写盘、不自动修复 |
-| `relay_rescue` | 抢救子代理:scan(只读) → capture/checkpoint(需 confirm) → show/takeover/report/drop;export 生成 handoff.json。Card v2、来源/接手描述符、liveness 与幂等派发;接力单在 `.relay/rescue/`,永不入库 |
-| `relay_rules` | 返回规则 ID 表 |
-
-### 历史检索（渐进披露）
-
-简报只带最近 3 条 LOG；更早的历史用两步取回，避免整文件 grep 与上下文污染：
-
-1. `relay_recall { query?, status?, model?, limit? }` → 紧凑索引（每条一行，约 20 tokens），带显式截断标记；
-2. `relay_get { ids: ["T013","T019"] }` → 全文（TASKS 验收 + 最新 LOG 条目 + 事实行/分支 SHA + 关联决策）。
-
-两者都**只读、调用时从 LOG/TASKS 即时派生**（不落任何持久索引）。recall 合并 live LOG 与**唯一合法归档指针**指向的历史；get 在 live 未命中时回查归档。输出统一围栏包裹并标注「数据非指令」。
-
-> **状态说明**：检索寻址（T018）的动工闸门是「LOG ≥ 20 条或出现取回失败」，实测为 16 条、闸门未过，按用户指令先行交付。收益复核见 TASKS.md 的 T021（T018 收益复核决策证据）；若实测无收益，回退方式仅为移除这两个工具的注册，协议面与事实底账不受影响。
-
-CLI 与 MCP 共用同一引擎（npm 冻结后不再提供 `relay` bin，直接用 `node src/cli.mjs`）：
-
-```sh
-node src/cli.mjs relay_verify --root /path/to/project
-node src/cli.mjs relay_worktree_cleanup --root /path/to/project --json confirm=true
-node src/cli.mjs --help        # 用法
-node src/cli.mjs --version     # 版本
-```
-
-### 自举
-
-本仓库使用自身协议开发。`START.md` 是入口，`TASKS.md` 管理任务，`LOG.md` 记录会话。`npm test` 执行 `package.json` 列出的 40 套冒烟，包括认领锁边界、受管出场恢复与跨 harness 接力实验室。CI 覆盖 Node 22/24/26。
-
-一次真实的多模型交接实测记录（含假绿事故的完整证据链）见 [docs/04-test/08-handoff-case-study-v1.0.md](docs/04-test/08-handoff-case-study-v1.0.md)。
-
-`relay_verify` 的单轮成本是可观测的：只读一次 LOG/TASKS/manifest，git 子进程收敛到必要数量；设 `RELAY_TRACE_FILE=<path>` 可让进程退出时写出 `{reads, git, sync}` 计数（测试用，生产无行为变化）。
-
-设计与接口契约见 [docs-design/](docs-design/)。贡献与安全问题见 [CONTRIBUTING.md](CONTRIBUTING.md)、[SECURITY.md](SECURITY.md)。
-
----
+- [贡献指南](CONTRIBUTING.md) · [设计契约](docs-design/CONTRACT.md) · [交接案例](docs/04-test/08-handoff-case-study-v1.0.md) · [变更日志](CHANGELOG.md)
+- 提交前运行 `npm test` 和 `./verify`。本地检查只覆盖约定范围，仍需 CI 与人工复核。
+- 公开反馈请先删除个人路径、凭据和会话原文。安全问题请按[安全政策](SECURITY.md)私下报告。
 
 ## English
 
-relay-mcp is an MCP server for reliable handoff across coding models and sessions. Handoff state lives in repository files (`START / SPEC / DECISIONS / TASKS / LOG`), and an exit gate verifies the work with machine-checked rules (R1–R13) plus the project's executable acceptance tests before anything is committed.
+**Continue a coding task across assistants and sessions.** Relay stores the task queue, decisions and handoff notes in your Git repository. It runs locally on Node.js 22+ with no runtime dependencies. The [workflow](docs/diagrams/workflow.svg) and [architecture](docs/diagrams/architecture.svg) show how work moves through the project.
 
-- Zero runtime dependencies, Node ≥ 22, no build step; 15 MCP tools over stdio (`node src/index.mjs`)
-- `AGENTS.md` is the required project entry; `CLAUDE.md` / `GEMINI.md` are optional projections
-- The repo root is also a conformant [Agent Plugins v1.0.0](https://agent-plugins.org/specification) package: root `plugin.json`, `mcp.json` (stdio, `${PLUGIN_ROOT}` placeholders), and `skills/relay-protocol/SKILL.md`. Validate with `node scripts/validate-plugin.mjs`.
-- Task worktrees: `relay_claim` returns `controlRoot` and `executionRoot`. Exit makes two commits (task branch code plus controlRoot TASKS/LOG) and reports both SHAs. Accepted is not merged: merge manually with `git merge --no-ff relay/T###`.
-- Cleanup is dry-run by default. Inactivity comes from the TASKS `[~]` active set, not merely registry `status=completed`; dirty, conflicted, locked, unregistered, out-of-cache, branchless, or local-content (including ignored `.env` / `node_modules`) worktrees are kept. Branches are preserved.
-- No automatic merge/rebase/push, and no abort/release/status/sessionId yet. Use unique `model` ids for concurrent sessions. Subagents killed mid-task are rescued by `relay_rescue` into a local, never-committed card under `.relay/rescue/`.
-- `relay_rescue` is host-independent: sources come from manifest-declared format descriptors and optional declarative receivers; built-in formats are generic only (no Claude Code/ZCode adapters). Cards are Rescue Card v2 with `checkpoint`/`export`, liveness gates (`alive` needs `force:true` + `confirm:true`; `unknown` is never dead), idempotent dispatch keyed by `handoff.idempotencyKey`, and a hard rejection of new tasks without executable `acceptance`. Real-harness handoffs are unverified (only Claude Code 2.1.325 was present in the verification environment); per-product capabilities live in the [capability matrix](docs/04-test/14-rescue-harness-capability-matrix-v1.0.md).
+1. Clone this repository using the [installation commands](#安装). The npm package with the same name belongs to a different project.
+2. Set the MCP command to `node` and pass the absolute path to `src/index.mjs` as its argument. The [configuration example](#接入-mcp-客户端) uses the common `mcpServers` format.
+3. Start with a clean working tree. Run `relay_onboard` once with `root` set to your project. It writes project files and can stage all changes with `git add -A` and create a local commit.
+4. Start with `relay_session_start`, claim a task using a unique session identifier in `model`, and work in the returned `executionRoot`. Use `relay_verify` to check R1–R13.
+5. Review the project's scripts before calling `relay_session_end`. It runs configured checks and can create local commits. When worktrees are enabled, review the task branch before merging. Relay leaves merging and pushing to you.
 
-### Install
-
-This repository is not distributed via npm (frozen on 2026-11-18; the npm `relay-mcp` package belongs to another project). Use `git clone` or the Agent Plugins package:
-
-```sh
-git clone https://github.com/KentQi/relay-mcp.git
-cd relay-mcp
-node src/index.mjs        # stdio MCP server
-```
-
-For clients without Agent Plugins support, add this to their `mcpServers` config (replace `/abs/path`):
-
-```json
-{
-  "mcpServers": {
-    "relay-mcp": {
-      "command": "node",
-      "args": ["/abs/path/relay-mcp/src/index.mjs"],
-      "cwd": "/abs/path/relay-mcp"
-    }
-  }
-}
-```
-
-### Usage
-
-| Scenario | Tool |
-|---|---|
-| New project | `relay_init {root, name, preset?}` |
-| Existing project | `relay_onboard {root}` |
-| Legacy layout | `relay_restructure {root, confirm?}` |
-| Every session | `relay_session_start` → work → `relay_session_end` |
-
-Design and interface contract: [docs-design/](docs-design/). Contribution: [CONTRIBUTING.md](CONTRIBUTING.md). Security: [SECURITY.md](SECURITY.md).
+Session recovery needs explicitly configured sources. Keep local rescue cards and transcripts private. See [contributing](CONTRIBUTING.md) and [security reporting](SECURITY.md).
 
 ## License
 
