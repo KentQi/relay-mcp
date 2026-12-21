@@ -11,9 +11,42 @@
 -->
 
 ## 进行中
-- [~] T088 实现 relay_collab 跨 harness 协作与三端真实验收  (zcode-glm54-closeout, 2026-12-15 22:59)
+- [~] T088 实现 relay_collab 跨 harness 协作与三端真实验收  (codex-t088-closeout-1221, 2026-12-21 10:03)
   验收: test:scripts/smoke-collab.mjs
   备注: 按 docs/superpowers/plans/2026-12-10-relay-harness-collaboration.md v1.2 执行；保留旧 15 工具契约，TDD 覆盖协议、协调器、调度、三端 adapter、权限、worktree 结算和兼容；真实 Kimi/Claude 验收不得以离线夹具替代。
+
+## 待办
+
+  T069/T070 曾用于提示队列为空。发布和 harness 注册的实际记录见 T068/T066。
+
+## 已冻结
+  冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
+
+## 已完成
+- [x] T080 扩展 Source/Receiver 适配器契约并用第八个 harness 验证  (2026-12-03)
+  验收: test:scripts/smoke-rescue-profile-contract.mjs
+  备注: 对应计划 Task 3；依赖 T079 卡片接口；source 能力/liveness 与 receiver registry/buildInvocation，合成 fixture-echo 零核心改动。
+- [x] T081 实现 Capture/Checkpoint、receipt 级证据与工作树归属  (2026-12-03)
+  验收: test:scripts/smoke-rescue-checkpoint.mjs
+  备注: 对应计划 Task 4；依赖 T079/T080；新增 checkpoint/export action、receipts、dedicated/shared/unknown 归属、SQLite maxAgeMs 与 running/stagnation。
+- [x] T082 实现 Receiver 调用、liveness、幂等派发与未知副作用  (2026-12-03)
+  验收: test:scripts/smoke-rescue-idempotency.mjs
+  备注: 对应计划 Task 5；依赖 T079–T081；receiver invocation、dispatchId、source liveness、重复派发与 unknown 副作用守卫。
+- [x] T083 建立跨 harness 中断实验室  (2026-12-03)
+  验收: test:scripts/smoke-rescue-cross-harness.mjs
+  备注: 对应计划 Task 6；依赖 T077–T082；正常完成、自行恢复、进程被杀、cleanup、同/跨 harness、原代理恢复、副作用一次。
+- [x] T084 完成 relay_rescue 公共 API、schema 与旧卡兼容  (2026-12-03)
+  验收: npm test
+  备注: 对应计划 Task 7；依赖 T077–T083；新 action/参数、旧 state v1/harness/autoLaunch 兼容、MCP 工具数保持 15。
+- [x] T085 同步 rescue 文档、能力声明与发布收口  (2026-12-03)
+  验收: npm test && ./verify
+  备注: 对应计划 Task 8；依赖 T084；README/CONTRACT/SKILL/CHANGELOG/矩阵只声明已实测或文档验证能力。
+- [x] T086 全量验证与跨 harness 对抗性复审  (2026-12-03)
+  验收: npm test && ./verify
+  备注: 对应计划 Task 9；依赖 T085；安全、路径、归属、liveness、native 版本、重复 dispatch、未知副作用、旧卡兼容与性能预算。
+- [x] T087 集成 rescue 基础分支并承载后续依赖任务  (2026-12-03)
+  验收: npm test
+  备注: 控制器集成任务；在独立 worktree 中按顺序承载 T077–T079 的已审查代码并完成审计修复；已按人类决定随 PR #13 合入 main（`6e39dfc`，2026-12-03），作为 T080–T086 线性依赖链的基线。完成证据为历史校正补记(2026-12-16),批准与依据见 DECISIONS(T088)。
 - [x] T079 实现 Rescue Card v2 模式与渲染器  (2026-12-02)
   验收: test:scripts/smoke-rescue-card.mjs
   备注: 对应计划 Task 2；新增 src/engines/rescue-card.mjs 与 smoke-rescue-card.mjs，纯函数、schemaVersion 2、hash、脱敏围栏渲染。完成证据为历史校正补记(2026-12-16),批准与依据见 DECISIONS(T088)。
@@ -23,41 +56,6 @@
 - [x] T077 修复 rescue 基线正确性与可观测性  (2026-12-02)
   验收: test:scripts/smoke-rescue-baseline.mjs
   备注: 对应计划 Task 0；修复 malformed JSONL 误判、损坏卡消失、capture 身份不含工作树、previousId 全局链、worker 永久 busy、终态不可重试、cwd 校验、report 幂等、0600 权限、session_start 简报与可执行验收。完成证据为历史校正补记(2026-12-16),批准与依据见 DECISIONS(T088)。
-(空——认领后由 relay_claim 移入;认领锁在 .relay/claims/,TTL 4 小时,崩溃会话的认领到期自动可接管)
-
-## 待办
-
-  T069/T070 曾用于提示队列为空。发布和 harness 注册的实际记录见 T068/T066。
-
-- [ ] T080 扩展 Source/Receiver 适配器契约并用第八个 harness 验证
-  验收: test:scripts/smoke-rescue-profile-contract.mjs
-  备注: 对应计划 Task 3；依赖 T079 卡片接口；source 能力/liveness 与 receiver registry/buildInvocation，合成 fixture-echo 零核心改动。
-- [ ] T081 实现 Capture/Checkpoint、receipt 级证据与工作树归属
-  验收: test:scripts/smoke-rescue-checkpoint.mjs
-  备注: 对应计划 Task 4；依赖 T079/T080；新增 checkpoint/export action、receipts、dedicated/shared/unknown 归属、SQLite maxAgeMs 与 running/stagnation。
-- [ ] T082 实现 Receiver 调用、liveness、幂等派发与未知副作用
-  验收: test:scripts/smoke-rescue-idempotency.mjs
-  备注: 对应计划 Task 5；依赖 T079–T081；receiver invocation、dispatchId、source liveness、重复派发与 unknown 副作用守卫。
-- [ ] T083 建立跨 harness 中断实验室
-  验收: test:scripts/smoke-rescue-cross-harness.mjs
-  备注: 对应计划 Task 6；依赖 T077–T082；正常完成、自行恢复、进程被杀、cleanup、同/跨 harness、原代理恢复、副作用一次。
-- [ ] T084 完成 relay_rescue 公共 API、schema 与旧卡兼容
-  验收: npm test
-  备注: 对应计划 Task 7；依赖 T077–T083；新 action/参数、旧 state v1/harness/autoLaunch 兼容、MCP 工具数保持 15。
-- [ ] T085 同步 rescue 文档、能力声明与发布收口
-  验收: npm test && ./verify
-  备注: 对应计划 Task 8；依赖 T084；README/CONTRACT/SKILL/CHANGELOG/矩阵只声明已实测或文档验证能力。
-- [ ] T086 全量验证与跨 harness 对抗性复审
-  验收: npm test && ./verify
-  备注: 对应计划 Task 9；依赖 T085；安全、路径、归属、liveness、native 版本、重复 dispatch、未知副作用、旧卡兼容与性能预算。
-- [x] T087 集成 rescue 基础分支并承载后续依赖任务  (2026-12-03)
-  验收: npm test
-  备注: 控制器集成任务；在独立 worktree 中按顺序承载 T077–T079 的已审查代码并完成审计修复；已按人类决定随 PR #13 合入 main（`6e39dfc`，2026-12-03），作为 T080–T086 线性依赖链的基线。完成证据为历史校正补记(2026-12-16),批准与依据见 DECISIONS(T088)。
-
-## 已冻结
-  冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
-
-## 已完成
 - [x] T076 把 T075 的历史校正证据机制打进下个版本发布  (2026-12-02)
   验收: npm test
   备注: T075 的变更仍在 CHANGELOG 的 [Unreleased] 段,未打 tag、未发 Release;下次发布按 v2.1.3 定版即可。当前跑着的 MCP server 进程仍持有旧引擎代码(本次校验走 CLI),客户端重启后加载新引擎。
