@@ -23,6 +23,8 @@
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T090 重构双语 README，审查公开仓库内容并清理本机信息  (2026-12-21)
+  验收: node scripts/smoke-compat.mjs
 - [x] T089 用 Archify 绘制技术与业务图，更新 GitHub 首页，迁移至 Apache-2.0 并核验分发  (2026-12-21)
   验收: node scripts/smoke-plugin.mjs
 - [x] T080 扩展 Source/Receiver 适配器契约并用第八个 harness 验证  (2026-12-03)

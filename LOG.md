@@ -1,5 +1,11 @@
 # 会话日志(最新在上)
 
+## 2026-12-21 15:01 | model=codex-public-readme-090 | task=T090 完成
+- 摘要: 重构中英文 README，将进阶配置迁至 docs/operations.md，实测临时项目试用流程。清理 3 份审计文档的本机路径，加入公开文件 CI 检查与投稿提醒。T088 草稿分支另推仅涉及路径的文档提交，保持独立。
+- 事实(v2): mode=managed | 文件 15 | ± +410/-372 | base=f147a336d33a20224f3a5c1f496c14f74de81a56 | sha=82d8909255519cd061f47d3721a4d31ae8e82ba7 | branch=relay/T090 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 137s
+- worktree: branch=relay/T090; sha=82d8909255519cd061f47d3721a4d31ae8e82ba7; 已验收,未合并(是否合并由人工决定)
+- 负结果: 公开历史扫描命中 15 处测试样例，核对后在主线改用运行时构造，保留检测断言。候选快照扫描无命中，历史与既有标签未改写。
+
 ## 2026-12-21 14:38 | model=codex-archify-t089 | task=T089 完成
 - 摘要: 基于主线 15 个工具，用 Archify 3.4.0 绘制源码可查的技术路线和业务交接图，更新 GitHub README 与 docs/index.html。迁移项目、插件和两个 Skill 至 Apache-2.0，保留历史 MIT、NOTICE、字体及模板声明，补充分发与贡献说明。实测桌面及手机布局、交互图和离线加载，实际打包核对许可文件。T088 独立开发，未合并、推送或发布。
 - 事实(v2): mode=managed | 文件 21 | ± +9505/-40 | base=15ca500271939278486a3e5b138fb002c674cfaa | sha=1047d155f7952fc63f72af42499df6c7cda27def | branch=relay/T089 || 验收: 通过 | verify: PASS 16·WARN 0·ERROR 0 | 耗时: 132s
