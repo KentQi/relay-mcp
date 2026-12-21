@@ -186,6 +186,23 @@ try {
     for (const file of ['docs/operations.md', 'docs/index.html', 'docs/diagrams/workflow.svg', 'docs/diagrams/architecture.svg']) {
       ok(readme.includes(`](${file})`) && existsSync(path.join(RELAY, file)), `C4: README 链接可用 ${file}`);
     }
+    const homepage = read(path.join(RELAY, 'docs', 'index.html'));
+    const homepageStyle = homepage.match(/<style[^>]*>([\s\S]*?)<\/style>/i)?.[1]?.replace(/\/\*[\s\S]*?\*\//g, '') ?? '';
+    const cssRules = [...homepageStyle.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, rawSelectors, body]) => ({
+      selectors: rawSelectors.split(',').map((selector) => selector.trim()).filter(Boolean),
+      body,
+    }));
+    const hasNegativeBottomMargin = (body) => [...body.matchAll(/(?:^|;)\s*margin-bottom\s*:\s*([^;]+)/gi)]
+      .some(([, value]) => /^-\s*(?:\d|\.\d)/.test(value.trim()));
+    const sectionIndexRules = cssRules.filter(({ selectors }) =>
+      selectors.some((selector) => selector === '.section-index' || selector.endsWith(' .section-index')));
+    const baseSectionIndexRules = sectionIndexRules.filter(({ selectors }) => selectors.includes('.section-index'));
+    const negativeSectionIndexRules = sectionIndexRules.filter(({ body }) => hasNegativeBottomMargin(body));
+    ok(baseSectionIndexRules.length > 0 && baseSectionIndexRules.every(({ body }) => !hasNegativeBottomMargin(body)),
+      'C4: 章节编号基础样式不带负边距');
+    ok(negativeSectionIndexRules.length > 0 && negativeSectionIndexRules.every(({ selectors }) =>
+      selectors.every((selector) => selector === '.section-header .section-index')),
+    'C4: 章节编号负边距仅属于 section-header 网格');
     let publicTreeStatus = 0;
     let publicTreeOutput = '';
     try {
