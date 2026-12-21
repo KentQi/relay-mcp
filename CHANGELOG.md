@@ -7,7 +7,8 @@
 
 ### Changed（项目介绍与许可）
 
-- GitHub 首页新增技术路线图和业务交接图。`docs/index.html` 提供带源码依据的离线交互介绍。
+- GitHub Pages 项目首页重构为项目自行维护的原生交互页面，提供可拖动接力演示、验收门状态切换、接入命令与本地运行边界。页面不再嵌入 Archify 运行时、生成器推广或第三方反馈入口。
+- README 继续使用两张 Archify 生成的静态示意图，第三方声明与字体内嵌许可只覆盖这些 SVG 资源，不再覆盖项目首页。
 - 本次变更起，项目、插件及两个 Skill 的许可统一为 [Apache-2.0](LICENSE)。已发布的 MIT 版本保留原许可。分发包附带[项目声明](docs/legal/NOTICE)和[原 MIT 全文](docs/legal/LICENSE-MIT)。
 
 ### Added（跨 harness 子代理接力 T079–T087）

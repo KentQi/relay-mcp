@@ -1,21 +1,25 @@
 relay-mcp documentation assets
 
-docs/index.html and docs/diagrams/{architecture,workflow}.svg contain
-generated Archify viewer or rendering assets. The diagrams and explanatory
-text describe relay-mcp. Archify was used to generate the files, and is
-not a runtime dependency of the MCP server.
+docs/index.html is project-authored interface code. It contains no third-party
+viewer runtime, generator template, embedded font, or feedback component.
+
+docs/diagrams/{architecture,workflow}.svg contain generated Archify rendering
+assets and embedded fonts. The diagrams and explanatory text describe
+relay-mcp. Archify was used to generate those two SVG files and is not a
+runtime dependency of the MCP server or project homepage.
 
 Archify 3.4.0, Apache-2.0 with historical MIT portions
 https://github.com/tt-a1i/archify/tree/35b223035dc0f99287838ed3d51f9ac373877ffe/archify
 Copyright (c) 2026 tt-a1i (Archify)
 Copyright (c) 2025 Cocoon AI
-The generated artifacts embed Archify's NOTICE and historical MIT text.
+The two SVG diagrams embed Archify's NOTICE and historical MIT text.
 The root LICENSE provides the full Apache License, Version 2.0.
 
-Embedded fonts, SIL Open Font License 1.1
+Embedded fonts in the two SVG diagrams, SIL Open Font License 1.1
 JetBrains Mono  https://github.com/JetBrains/JetBrainsMono
 Excalifont      https://github.com/excalidraw/excalifont
-Keep the font copyright and license text embedded in the exported assets.
+Keep the font copyright and license text embedded in those diagram assets.
 
-Changes to the generated files by relay-mcp include layout framing and
-whitespace normalization. No third-party logos are needed for the diagrams.
+Changes to the generated diagram files by relay-mcp include layout framing,
+viewport selection, and whitespace normalization. No third-party logos are
+needed for the diagrams.
