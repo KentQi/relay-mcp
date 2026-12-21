@@ -23,6 +23,8 @@
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T094 修复项目首页章节编号与标题重叠，并补多视口回归检查  (2026-12-21)
+  验收: node scripts/smoke-compat.mjs
 - [x] T093 清除项目内全部第三方生成器内容，替换为项目原创图表并建立防回流检查  (2026-12-21)
   验收: node scripts/check-public-tree.mjs
 - [x] T092 按 Apple Design 重构项目首页，移除生成器推广与第三方反馈入口，保留许可并防止回归  (2026-12-21)

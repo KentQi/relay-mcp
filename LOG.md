@@ -1,5 +1,12 @@
 # 会话日志(最新在上)
 
+## 2026-12-21 16:18 | model=codex-homepage-layout-094 | task=T094 完成
+- 摘要: 修复项目首页章节编号与标题重叠：将只适用于双栏 section-header 网格的负 margin-bottom 收窄到 .section-header .section-index，消除对 architecture-head、install-head、safety-intro 单栏编号的样式泄漏；在 smoke-compat 中按 CSS 选择器解析规则，断言基础类无负边距且负边距只允许用于标题网格。Playwright 实测 320/390/768/1024/1440 五个视口，六个章节编号与标题间距均为正且无横向溢出；npm test 全绿、双根 verify 无 ERROR。
+- 事实(v2): mode=managed | 文件 2 | ± +21/-1 | base=355871d587630650a76a99bbbc1d4070195b0a9f | sha=b0994fed2a01e2dc0759ea42b838c99984c742df | branch=relay/T094 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 119s
+- worktree: branch=relay/T094; sha=b0994fed2a01e2dc0759ea42b838c99984c742df; 已验收,未合并(是否合并由人工决定)
+- 负结果: 只适用于某个布局子元素的负边距不能挂到共享基础类上，否则单栏标题会继承并发生重叠。
+- 负结果: CSS 回归断言必须按选择器集合判断；直接用正则搜索 .section-index { 会误命中 .section-header .section-index，造成测试假红或漏判。
+
 ## 2026-12-21 15:54 | model=codex-original-assets-093 | task=T093 完成
 - 摘要: 彻底清除当前树中的第三方生成器内容：删除两份生成源 JSON 与专用说明文件，将 README 两张示意图替换为项目原创手写 SVG（仅系统字体，无脚本、外链、嵌入字体或生成器元数据），更新贡献指南、CHANGELOG、分发说明、文档资产声明与 DECISIONS。移除忽略项和历史任务叙述中的品牌字样，不改事实行、SHA 与完成证据。重写公开树检查，扫描文件名与所有文本文件并接入 npm test 与 CI，负向夹具验证内容回流与非法图表文件名都会失败。
 - 事实(v2): mode=managed | 文件 13 | ± +336/-3491 | base=31d493d3a5d1dae5c8fadda95d6c26155bef51a4 | sha=5ef3587cf1f0b61a33e9f1fa17391a48e8c9b8dd | branch=relay/T093 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 132s
