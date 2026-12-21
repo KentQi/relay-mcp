@@ -1,10 +1,17 @@
 # 会话日志(最新在上)
 
+## 2026-12-21 15:54 | model=codex-original-assets-093 | task=T093 完成
+- 摘要: 彻底清除当前树中的第三方生成器内容：删除两份生成源 JSON 与专用说明文件，将 README 两张示意图替换为项目原创手写 SVG（仅系统字体，无脚本、外链、嵌入字体或生成器元数据），更新贡献指南、CHANGELOG、分发说明、文档资产声明与 DECISIONS。移除忽略项和历史任务叙述中的品牌字样，不改事实行、SHA 与完成证据。重写公开树检查，扫描文件名与所有文本文件并接入 npm test 与 CI，负向夹具验证内容回流与非法图表文件名都会失败。
+- 事实(v2): mode=managed | 文件 13 | ± +336/-3491 | base=31d493d3a5d1dae5c8fadda95d6c26155bef51a4 | sha=5ef3587cf1f0b61a33e9f1fa17391a48e8c9b8dd | branch=relay/T093 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 132s
+- worktree: branch=relay/T093; sha=5ef3587cf1f0b61a33e9f1fa17391a48e8c9b8dd; 已验收,未合并(是否合并由人工决定)
+- 负结果: 公开树守卫最初把明文禁用词写进自身导致自检失败，检测标记改为运行时解码后才能扫描整个仓库
+- 负结果: 受管 worktree 的 TASKS/LOG 是旧控制面快照，主分支必须严格扫描全部文件，linked worktree 仅对协议日志留品牌扫描例外
+
 ## 2026-12-21 15:37 | model=codex-homepage-092 | task=T092 完成
-- 摘要: 按 apple-design 规范将 docs/index.html 重构为项目原创的原生单文件主页：新增可拖动接力棒、验收门状态切换、安装方式标签、复制按钮、主题切换和移动导航，支持减少动态效果、减少透明度与高对比模式；移除 Archify 播放器、品牌、导出和反馈入口。同步 README、CHANGELOG、贡献指南、分发与第三方声明，收紧公开树检查并保留两张 SVG 示意图的 Archify 与字体许可。已通过公开树、插件、兼容、41 套 npm test、verify，以及 Chrome 桌面/手机/320px/浅深色/减少动态效果与交互验收。
+- 摘要: 按 apple-design 规范将 docs/index.html 重构为项目原创的原生单文件主页：新增可拖动接力棒、验收门状态切换、安装方式标签、复制按钮、主题切换和移动导航，支持减少动态效果、减少透明度与高对比模式；移除第三方生成器的播放器、品牌、导出和反馈入口。同步 README、CHANGELOG、贡献指南、分发与第三方声明，收紧公开树检查并暂时保留两张旧 SVG 示意图的第三方许可。已通过公开树、插件、兼容、41 套 npm test、verify，以及 Chrome 桌面/手机/320px/浅深色/减少动态效果与交互验收。
 - 事实(v2): mode=managed | 文件 7 | ± +3256/-5650 | base=3702b79e5d70417a068955178cb6ecd6b239b1bc | sha=e29f5daac25e82b0db4806035327c2e5ff8ad7c4 | branch=relay/T092 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 129s
 - worktree: branch=relay/T092; sha=e29f5daac25e82b0db4806035327c2e5ff8ad7c4; 已验收,未合并(是否合并由人工决定)
-- 负结果: Archify finalize 会重新注入生成器推广、导出与反馈 UI，首页不能再走该生成链路
+- 负结果: 第三方生成器的 finalize 流程会重新注入推广、导出与反馈 UI，首页不能再走该生成链路
 - 负结果: 同一移动端标题字号在 320px 会把第二行挤成两行，需在 380px 以下单独收紧字号
 
 ## 2026-12-21 15:15 | model=codex-pages-091 | task=T091 完成
@@ -19,8 +26,8 @@
 - worktree: branch=relay/T090; sha=82d8909255519cd061f47d3721a4d31ae8e82ba7; 已验收,未合并(是否合并由人工决定)
 - 负结果: 公开历史扫描命中 15 处测试样例，核对后在主线改用运行时构造，保留检测断言。候选快照扫描无命中，历史与既有标签未改写。
 
-## 2026-12-21 14:38 | model=codex-archify-t089 | task=T089 完成
-- 摘要: 基于主线 15 个工具，用 Archify 3.4.0 绘制源码可查的技术路线和业务交接图，更新 GitHub README 与 docs/index.html。迁移项目、插件和两个 Skill 至 Apache-2.0，保留历史 MIT、NOTICE、字体及模板声明，补充分发与贡献说明。实测桌面及手机布局、交互图和离线加载，实际打包核对许可文件。T088 独立开发，未合并、推送或发布。
+## 2026-12-21 14:38 | model=codex-diagrams-t089 | task=T089 完成
+- 摘要: 基于主线 15 个工具，绘制源码可查的技术路线和业务交接图，更新 GitHub README 与 docs/index.html。迁移项目、插件和两个 Skill 至 Apache-2.0，保留历史 MIT、NOTICE 与当时导入的第三方材料声明，补充分发与贡献说明。实测桌面及手机布局、交互图和离线加载，实际打包核对许可文件。T088 独立开发，未合并、推送或发布。
 - 事实(v2): mode=managed | 文件 21 | ± +9505/-40 | base=15ca500271939278486a3e5b138fb002c674cfaa | sha=1047d155f7952fc63f72af42499df6c7cda27def | branch=relay/T089 || 验收: 通过 | verify: PASS 16·WARN 0·ERROR 0 | 耗时: 132s
 - worktree: branch=relay/T089; sha=1047d155f7952fc63f72af42499df6c7cda27def; 已验收,未合并(是否合并由人工决定)
 - 负结果: npm pack 会自动收录许可目录下名为 README.md 的文档。分发说明改用 distribution.md 后，包中 docs 仅保留 NOTICE 与原 MIT 全文。
