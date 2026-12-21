@@ -186,6 +186,19 @@ try {
     for (const file of ['docs/operations.md', 'docs/index.html', 'docs/diagrams/workflow.svg', 'docs/diagrams/architecture.svg']) {
       ok(readme.includes(`](${file})`) && existsSync(path.join(RELAY, file)), `C4: README 链接可用 ${file}`);
     }
+    let publicTreeStatus = 0;
+    let publicTreeOutput = '';
+    try {
+      publicTreeOutput = execFileSync(process.execPath, [path.join(RELAY, 'scripts', 'check-public-tree.mjs')], {
+        cwd: RELAY,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      publicTreeStatus = 1;
+      publicTreeOutput = `${error.stdout || ''}${error.stderr || ''}${error.message || ''}`;
+    }
+    ok(publicTreeStatus === 0, 'C4: 公开树不含第三方生成器痕迹与反馈控件', publicTreeOutput);
     for (const { name } of TOOLS) ok(readme.includes('`' + name + '`'), `C4: README 列出工具 ${name}`);
     const guide = path.join(RELAY, 'docs/operations.md');
     const operations = existsSync(guide) ? read(guide) : '';
