@@ -24,19 +24,21 @@ Thank you for your interest in relay-mcp! The project dogfoods its own relay pro
 
 用 Issue 模板。涉及安全漏洞请走 `SECURITY.md`,不要公开 Issue。
 
-## 更新项目介绍页
+## 更新项目介绍页与示意图
 
-两张图的可编辑源文件在 `docs/diagrams/`。用 Archify 3.4.0 更新图时，复核 JSON 中的源码行、仓库提交和条件分支。交互页读取带详情的 JSON。README 使用同一份图去掉节点 `detail` 后导出的静态 SVG，以免把交互说明重复排在图底部。
+项目首页 `docs/index.html` 是项目自行维护的单文件页面，直接修改 HTML、CSS 和原生 JavaScript。它不依赖外部运行时、第三方字体或生成器模板。修改后检查桌面与手机布局、浅色与深色、减少动态效果模式，以及接力拖动、验收切换、安装标签和复制按钮，再运行 `node scripts/check-public-tree.mjs`。
 
-从仓库根目录生成可预览的页面，确认图表和引用后再更新 `docs/index.html`。保留内嵌声明，规范行尾空白，标明对生成文件的修改。
+README 的两张示意图来自 `docs/diagrams/` 的可编辑 JSON。用 Archify 3.4.0 更新图时，复核 JSON 中的源码行、仓库提交和条件分支；README 使用静态 SVG，生成器声明和字体内嵌许可继续保留在 SVG 与 `docs/legal/THIRD_PARTY_NOTICES.txt` 中。首页不消费这些生成物。
 
 ```sh
 mkdir -p out/overview
 cp docs/diagrams/*.json out/overview/
 cp docs/diagrams/overview.archify.txt out/overview/candidate.archify.md
 node "$HOME/.codex/skills/archify/bin/archify.mjs" finalize explainer \
-  out/overview/candidate.archify.md out/overview/index.html --repo-root .
+  out/overview/candidate.archify.md out/overview/diagram-preview.html --repo-root .
 ```
+
+仅从该输出核对示意图时，不要把生成的 Archify 页面覆盖到 `docs/index.html`。
 
 ## 许可与再分发
 
