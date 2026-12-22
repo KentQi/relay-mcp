@@ -90,6 +90,10 @@ const REQUIRED_WORKFLOW_JOBS = Object.freeze({
   'workflow-hygiene': Object.freeze([
     Object.freeze({ uses: CHECKOUT_ACTION }),
     Object.freeze({ uses: SETUP_NODE_ACTION }),
+    Object.freeze({
+      name: 'Check public files for local state and personal paths',
+      run: 'node scripts/check-public-tree.mjs',
+    }),
     Object.freeze({ name: 'Check whitespace and conflict markers' }),
   ]),
   core: Object.freeze([

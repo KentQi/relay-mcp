@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Changed（项目介绍与许可）
+
+- GitHub Pages 项目首页重构为项目自行维护的原生交互页面，提供可拖动接力演示、验收门状态切换、接入命令与本地运行边界。页面不含第三方生成器运行时、模板、推广或反馈入口。
+- README 的两张示意图改为项目原创手写 SVG，只使用系统字体。删除第三方生成器源文件、嵌入字体与许可残留，并在公开树检查中阻止同类内容再次进入仓库。
+- 本次变更起，项目、插件及两个 Skill 的许可统一为 [Apache-2.0](LICENSE)。已发布的 MIT 版本保留原许可。分发包附带[项目声明](docs/legal/NOTICE)和[原 MIT 全文](docs/legal/LICENSE-MIT)。
+
 ### Added（本机多 harness 协作 T088）
 
 - 新增第 16 个工具 `relay_collab`,由 Relay 居中协调本机 harness 的任务规划、派发、任务内对话、结果回传、权限审批、取消恢复和独立 worktree 集成;旧 15 个工具的名称、schema 与代表回执保持兼容。

@@ -1,0 +1,12 @@
+relay-mcp documentation assets
+
+docs/index.html and docs/diagrams/{architecture,workflow}.svg are authored and
+maintained by the relay-mcp project. They contain no third-party generator
+runtime, template, embedded font, icon set, metadata notice, or feedback
+component.
+
+No third-party documentation assets are bundled as of 2026-12-21. The
+repository's Apache-2.0 license covers these project-authored materials.
+
+If a future contribution adds third-party material, record its source,
+version, license, modifications, and required notices here before merging.

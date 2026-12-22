@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 570" role="img" aria-labelledby="architecture-title architecture-desc" data-relay-diagram="original">
+  <title id="architecture-title">从 MCP 和 CLI 到 Git 提交</title>
+  <desc id="architecture-desc">MCP 服务与命令行共用工具分发和会话引擎。会话引擎读写项目记录，按需隔离执行目录；出场检查规则和测试，失败时阻止提交，通过后按配置走单根或双根提交。</desc>
+  <defs>
+    <marker id="arrow-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#616a78"/>
+    </marker>
+    <marker id="arrow-good" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#1b7d5d"/>
+    </marker>
+    <marker id="arrow-bad" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#c55243"/>
+    </marker>
+  </defs>
+  <style>
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      fill: #15171b;
+    }
+    .title { font-size: 24px; font-weight: 700; letter-spacing: -0.5px; }
+    .subtitle { font-size: 13px; fill: #6f7580; }
+    .boundary-label { font-size: 11.5px; font-weight: 650; letter-spacing: 0.4px; fill: #566b9f; }
+    .node-title { font-size: 15px; font-weight: 650; text-anchor: middle; }
+    .node-sub { font-size: 11.5px; fill: #6f7580; text-anchor: middle; }
+    .node-code { font-size: 10.5px; fill: #2d56e8; text-anchor: middle; }
+    .edge-label { font-size: 10.5px; font-weight: 600; text-anchor: middle; fill: #646c79; paint-order: stroke; stroke: #f5f2ea; stroke-width: 6px; stroke-linejoin: round; }
+    .edge-good { font-size: 10.5px; font-weight: 600; text-anchor: middle; fill: #1b7d5d; paint-order: stroke; stroke: #f5f2ea; stroke-width: 6px; stroke-linejoin: round; }
+    .edge-bad { font-size: 10.5px; font-weight: 600; text-anchor: middle; fill: #b84b3d; paint-order: stroke; stroke: #f5f2ea; stroke-width: 6px; stroke-linejoin: round; }
+    .foot { font-size: 12px; fill: #6f7580; }
+    .node { fill: #fffdf9; stroke: #d1ccc0; stroke-width: 1.2; }
+    .node-gate { fill: #f8fcfa; stroke: #7ba795; stroke-width: 1.3; }
+    .node-stop { fill: #fffafa; stroke: #d59a91; stroke-width: 1.2; }
+    .node-data { fill: #f7f8fc; stroke: #aeb9d7; stroke-width: 1.2; }
+  </style>
+
+  <rect width="1120" height="570" rx="18" fill="#f5f2ea"/>
+  <text class="title" x="36" y="47">从 MCP 和 CLI 到 Git 提交</text>
+  <text class="subtitle" x="36" y="72">入口共用一套分发逻辑；规则、验收和交接记录都在本地完成。</text>
+
+  <rect x="246" y="112" width="658" height="252" rx="14" fill="#f1f4fb" stroke="#9aaad1" stroke-width="1.2" stroke-dasharray="6 6"/>
+  <text class="boundary-label" x="266" y="136">Node.js 运行时 · 本地进程</text>
+
+  <g>
+    <rect class="node" x="40" y="148" width="156" height="72" rx="9"/>
+    <text class="node-title" x="118" y="180">MCP 服务</text>
+    <text class="node-sub" x="118" y="201">tools/call</text>
+
+    <rect class="node" x="40" y="250" width="156" height="72" rx="9"/>
+    <text class="node-title" x="118" y="282">命令行</text>
+    <text class="node-sub" x="118" y="303">src/cli.mjs</text>
+
+    <rect class="node node-data" x="40" y="382" width="176" height="76" rx="9"/>
+    <text class="node-title" x="128" y="414">项目记录</text>
+    <text class="node-sub" x="128" y="436">TASKS · DECISIONS · LOG</text>
+
+    <rect class="node" x="278" y="188" width="158" height="86" rx="9"/>
+    <text class="node-title" x="357" y="218">工具分发</text>
+    <text class="node-sub" x="357" y="239">dispatch()</text>
+    <text class="node-code" x="357" y="257">src/contract.mjs</text>
+
+    <rect class="node" x="506" y="188" width="188" height="100" rx="9"/>
+    <text class="node-title" x="600" y="219">会话引擎</text>
+    <text class="node-sub" x="600" y="240">session.mjs</text>
+    <text class="node-sub" x="600" y="260">读记录 · 认领 · 验收</text>
+
+    <rect class="node node-gate" x="750" y="188" width="148" height="100" rx="9"/>
+    <text class="node-title" x="824" y="219">出场检查</text>
+    <text class="node-sub" x="824" y="240">规则 + 可执行验收</text>
+    <text class="node-sub" x="824" y="260">失败即阻断</text>
+
+    <rect class="node" x="506" y="402" width="188" height="72" rx="9"/>
+    <text class="node-title" x="600" y="430">执行目录</text>
+    <text class="node-sub" x="600" y="452">executionRoot · 按需隔离</text>
+
+    <rect class="node node-stop" x="744" y="402" width="160" height="72" rx="9"/>
+    <text class="node-title" x="824" y="430">阻止提交</text>
+    <text class="node-sub" x="824" y="452">保留认领与现场</text>
+
+    <rect class="node node-data" x="950" y="150" width="146" height="82" rx="9"/>
+    <text class="node-title" x="1023" y="181">受管双提交</text>
+    <text class="node-sub" x="1023" y="202">任务分支 + 协议记录</text>
+
+    <rect class="node node-data" x="950" y="274" width="146" height="72" rx="9"/>
+    <text class="node-title" x="1023" y="303">单根提交</text>
+    <text class="node-sub" x="1023" y="325">代码与记录同库</text>
+  </g>
+
+  <g fill="none" stroke-width="1.7">
+    <path d="M196 184 H236 V220 H274" stroke="#616a78" marker-end="url(#arrow-main)"/>
+    <path d="M196 286 H236 V246 H274" stroke="#616a78" marker-end="url(#arrow-main)"/>
+    <path d="M436 231 H502" stroke="#616a78" marker-end="url(#arrow-main)"/>
+    <path d="M694 231 H746" stroke="#616a78" marker-end="url(#arrow-main)"/>
+    <path d="M600 288 V398" stroke="#616a78" marker-end="url(#arrow-main)"/>
+    <path d="M506 272 H474 V420 H220" stroke="#616a78" marker-end="url(#arrow-main)"/>
+    <path d="M824 288 V398" stroke="#c55243" marker-end="url(#arrow-bad)"/>
+    <path d="M898 218 H924 V191 H946" stroke="#1b7d5d" marker-end="url(#arrow-good)"/>
+    <path d="M898 258 H924 V310 H946" stroke="#616a78" marker-end="url(#arrow-main)"/>
+  </g>
+
+  <text class="edge-label" x="357" y="172">工具调用 / 参数解析</text>
+  <text class="edge-label" x="468" y="218">加载引擎</text>
+  <text class="edge-label" x="720" y="218">请求完成</text>
+  <text class="edge-label" x="647" y="341">按需隔离</text>
+  <text class="edge-label" x="352" y="394">读取 · 认领 · 写回</text>
+  <text class="edge-bad" x="838" y="343" text-anchor="start">检查失败</text>
+  <text class="edge-good" x="927" y="177">双根</text>
+  <text class="edge-label" x="927" y="298">单根</text>
+
+  <text class="foot" x="36" y="536">MCP 与 CLI 共用同一套工具契约。分支合并和推送由维护者决定；原始会话与敏感现场不自动进入 Git。</text>
+</svg>

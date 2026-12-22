@@ -9,7 +9,7 @@
   },
   "homepage": "https://github.com/KentQi/relay-mcp",
   "repository": "https://github.com/KentQi/relay-mcp",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "keywords": [
     "mcp",
     "relay",
