@@ -4156,6 +4156,26 @@ test('p4_structured_failure_is_persisted_as_failure_not_a_proposed_result', asyn
     await harness.cleanup();
   }
 
+  // A business object inside an explicit proposal is not the tool envelope.
+  const business = { isError: true, example: 'a recorded tool error' };
+  const proposed = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0, signal: null, stderr: '',
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-example' },
+        { type: 'result', subtype: 'success', result: JSON.stringify({ outcome: 'propose', body: business }) },
+        { type: 'turn.completed' },
+      ]),
+    }),
+  });
+  try {
+    await proposed.scheduler.run(runId);
+    assert.deepEqual((await proposed.scheduler.status(runId)).run.results[0]?.body, business);
+  } finally {
+    await proposed.cleanup();
+  }
+
   // A successful wrapper exit cannot turn a JSON-RPC tool error into a result.
   const failed = await setupRuntimeHarness({
     runId,

@@ -727,6 +727,9 @@ test('an early accept waits until every planned node has an accepted result', as
     { verdict: 'NOT_MERGEABLE' },
     { verdict: 'MERGEABLE', findings: [{ id: 'F1', severity: 'P0' }] },
     { note: 'no verdict' },
+    { verdict: 'MERGEABLE', blocking: 'true' },
+    { verdict: 'MERGEABLE', isError: 'true' },
+    { verdict: 'MERGEABLE', findings: [{ severity: 'P2', blocking: 'yes' }] },
   ]) {
     const attempt = await setupGatedReview(t, { decision: 'accept', offered: [], auditGate, review });
     await attempt.scheduler.run(attempt.runId);

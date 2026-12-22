@@ -1651,6 +1651,10 @@ export const collabConstraintsDigest = (constraints) =>
 // accepted as a message while still vetoing the candidate.
 export const isReviewRole = (role) => role === 'review' || role === 'reviewer';
 
+// Optional flags must be booleans when present. Only false permits acceptance.
+const clearReviewFlags = value => ['blocking', 'isError'].every(key =>
+  !Object.hasOwn(value, key) || value[key] === false);
+
 export const candidateReview = (run, candidate) => {
   const reports = [];
   const ids = new Set([...(run.constraints?.participants || []), ...(run.participants || [])]
@@ -1679,9 +1683,9 @@ export const candidateReview = (run, candidate) => {
         return reject('review must depend on the current frozen integration result');
       }
       const body = report.body;
-      if (!['MERGEABLE', 'pass'].includes(body?.verdict) || body.blocking === true || body.isError === true
+      if (!['MERGEABLE', 'pass'].includes(body?.verdict) || !clearReviewFlags(body)
         || (body.findings !== undefined && (!Array.isArray(body.findings)
-          || body.findings.some(item => !['P2', 'P3'].includes(item?.severity) || item.blocking === true)))) {
+          || body.findings.some(item => !['P2', 'P3'].includes(item?.severity) || !clearReviewFlags(item))))) {
         return reject('verdict missing, negative or contains blocking findings; revise and review again');
       }
       reports.push(report);
