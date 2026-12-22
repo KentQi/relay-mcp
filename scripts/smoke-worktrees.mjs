@@ -223,7 +223,15 @@ try {
     registry.worktrees[0].lastUsedAt = OLD;
     registry.worktrees[0].status = 'completed';
     writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`);
+    const beforeReview = readFileSync(registryPath, 'utf8');
+    for (const dir of [executionRoot, root]) {
+      const review = await dispatch('relay_session_start', { root: dir, readOnly: true });
+      ok(!review.isError && /只读/.test(resultText(review)) && existsSync(executionRoot)
+        && readFileSync(registryPath, 'utf8') === beforeReview, 'L4: 只读简报不续期、不自动清理');
+    }
     const auto = await dispatch('relay_session_start', { root });
+    const checked = resultText(await dispatch('relay_verify', { root }));
+    ok(/R10 \| PASS \| 事实对账一致/.test(checked), 'L4: 清理保留独立完成证据', checked.split('\n').find(l => l.includes('R10')));
     ok(!auto.isError && !existsSync(executionRoot), 'L4: 后续主仓库 session_start 自动清理过期 completed', resultText(auto));
     let branchAlive = false;
     try { branchAlive = git(root, 'rev-parse', '--verify', 'refs/heads/relay/T003').length === 40; } catch { branchAlive = false; }

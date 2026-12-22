@@ -52,11 +52,12 @@ export const TOOLS = [
     description:
       'MUST be the first call of every session (step 1). Returns a briefing: reads the core files, reconciles git ' +
       'state, runs a fast verify and proposes the first action — the topmost actionable task or the red-light ' +
-      'test left by the previous session.',
+      'test left by the previous session. Use readOnly=true for review without cleanup or lease updates.',
     inputSchema: {
       type: 'object',
       properties: {
         root: { type: 'string', description: ROOT_DESC },
+        readOnly: { type: 'boolean' },
       },
     },
   },

@@ -9,6 +9,8 @@ status: 现行
 
 所有命令均从 relay-mcp 安装目录运行。工具参数中的 `root` 指向正在开发的项目。修改 `.relay/manifest.json` 时请合并对应字段，保留原有配置，随后运行 `relay_doctor` 和 `relay_verify`。
 
+独立复核时使用 `relay_session_start` 的 `readOnly: true`。该次简报跳过工作树续期和自动清理，不授予任何其他工具权限。普通进场仍按配置清理，已完成任务的双提交证据保存在本地注册表的 `completed` 区，供 R10 对账。
+
 ## 安装选项
 
 [首页](../README.md#安装)介绍默认启动方式。需要自动更新时再使用启动器。

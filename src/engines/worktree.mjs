@@ -143,7 +143,10 @@ export const readWorktreeRegistryState = async (controlRoot) => {
     }
     return {
       state: 'ok',
-      registry: { version: 1, worktrees: parsed.worktrees.filter((w) => w && typeof w === 'object') },
+      registry: {
+        version: 1, worktrees: parsed.worktrees.filter((w) => w && typeof w === 'object'),
+        completed: Array.isArray(parsed.completed) ? parsed.completed.filter((w) => w && typeof w === 'object') : [],
+      },
       error: '',
     };
   } catch (e) {
@@ -178,7 +181,7 @@ export const writeWorktreeRegistry = async (controlRoot, registry, { fencing = n
   await ensureDir(path.dirname(target));
   const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    await writeFile(tmp, `${JSON.stringify({ version: 1, worktrees: registry.worktrees || [] }, null, 2)}\n`, 'utf8');
+    await writeFile(tmp, `${JSON.stringify({ version: 1, worktrees: registry.worktrees || [], completed: registry.completed }, null, 2)}\n`, 'utf8');
     if (fencing) {
       const verdict = await fencing();
       if (!verdict || verdict.ok !== true) {
@@ -775,7 +778,12 @@ export const cleanupWorktrees = async (controlRoot, options = {}) => {
       latest.worktrees = latest.worktrees.filter((w) => {
         const key = keyOf(w);
         if (!removedKeys.has(key) && !droppedKeys.has(key)) return true; // 非本次删除项:原样保留
-        return snapshot.get(key) !== JSON.stringify(w); // 与快照不一致(并发更新):保留
+        if (snapshot.get(key) !== JSON.stringify(w)) return true;
+        // 已清理的目录不再参与工作树管理，R10 仍需独立基点和双提交证据。
+        if (w.status === 'completed' && w.controlCommitted === true && w.commitSha && w.controlSha) {
+          latest.completed.push(w);
+        }
+        return false;
       });
       await writeWorktreeRegistry(controlRoot, latest, {
         fencing: async () => {
