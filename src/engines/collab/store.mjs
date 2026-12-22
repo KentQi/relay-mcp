@@ -25,6 +25,7 @@ import {
   nowIso,
   verifyRepoLockHandle,
 } from '../../util.mjs';
+import { assertConfirmedReview } from './contract.mjs';
 import { createCollabTurnCaptureAuthority } from './worktrees.mjs';
 import {
   PROCESS_START_TOKEN_VERSION,
@@ -6816,6 +6817,7 @@ export const verifyCollabPublishAuthorization = async ({
       'initiator confirmation does not match the durable candidate',
     );
   }
+  assertConfirmedReview(recovered.state.run, candidate, confirmation, fail);
   if (operation.mode === 'worktree') {
     const claimGeneration = await readClaimGeneration(root, candidate.task);
     if (claimGeneration !== intent.authorization?.claimGeneration) {

@@ -122,7 +122,20 @@ const parseJsonReply = (value) => {
   }
 };
 
-const parseStructuredResult = (value, { adapterId = null } = {}) => {
+// A wrapper can terminate successfully while its MCP call failed. Inspect the
+// returned envelope only, never search free text or nested business records.
+const toolFailed = value => value?.isError === true || (value?.jsonrpc === '2.0'
+  && (value.error != null || value.result?.isError === true));
+
+const parseStructuredResult = (value, options) => {
+  const payload = decodeStructuredResult(value, options);
+  if (toolFailed(value) || toolFailed(payload) || toolFailed(payload?.body)) {
+    return { outcome: 'fail', code: 'mcp_tool_error', message: 'MCP tool returned an error' };
+  }
+  return payload;
+};
+
+const decodeStructuredResult = (value, { adapterId = null } = {}) => {
   if (value == null) return null;
   if (typeof value === 'object' && !Array.isArray(value)) {
     if (explicitReplyEnvelope(value)) return clone(value);
@@ -3028,6 +3041,9 @@ export class CollabRuntime {
         input.participantId,
         adapterTurn,
       );
+    }
+    if (toolFailed(receipt) || (!receiptLike(receipt) && toolFailed(receipt?.body))) {
+      return failure('error', 'mcp_tool_error', 'MCP tool returned an error');
     }
     if (!receiptLike(receipt)) {
       return {

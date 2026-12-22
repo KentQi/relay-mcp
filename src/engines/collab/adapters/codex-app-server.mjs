@@ -279,6 +279,7 @@ const normalizeTurnInput = (input) => {
       inputRefs: [...rawRefs],
       node: input.node,
       authorizedInputs: input.authorizedInputs,
+      inputSnapshot: { reviewCandidate: input.inputSnapshot?.reviewCandidate },
       managedInitiator: input.managedInitiator,
     },
   };
@@ -444,6 +445,18 @@ const verifyThreadResponse = (result, session) => {
   }
   if (typeof result.thread?.id !== 'string' || result.thread.id.trim() === '') {
     return failure('error', 'invalid_official_response', 'thread response is missing thread.id');
+  }
+  const expected = threadParams(session);
+  if (
+    typeof result.modelProvider !== 'string' || !result.modelProvider.trim()
+    || (result.thread.modelProvider !== undefined && result.thread.modelProvider !== result.modelProvider)
+    || (session.officialRef && (result.thread.id !== session.officialRef
+      || result.modelProvider !== session.modelProvider))
+    || result.approvalPolicy !== expected.approvalPolicy
+    || result.approvalsReviewer !== expected.approvalsReviewer
+  ) {
+    return failure('unavailable', 'configuration_mismatch',
+      'Codex thread identity, provider, or approval settings are missing or changed');
   }
   if (result.cwd !== session.cwd) {
     return failure(
@@ -1572,6 +1585,7 @@ export const createCodexAppServerAdapter = (options = {}) => {
         };
       }
       session.officialRef = verified.result.thread.id;
+      session.modelProvider = verified.result.modelProvider;
       session.status = 'ready';
       session.audit.push({
         operation: 'thread/start',
@@ -1645,6 +1659,9 @@ export const createCodexAppServerAdapter = (options = {}) => {
             reasoningEffort: session.effort,
             cwd: session.cwd,
             activePermissionProfile: { id: session.permissionProfile },
+            modelProvider: session.modelProvider,
+            approvalPolicy: threadParams(session).approvalPolicy,
+            approvalsReviewer: threadParams(session).approvalsReviewer,
           },
           session,
           evidenceRef: session.capabilityBinding?.evidenceRef || null,

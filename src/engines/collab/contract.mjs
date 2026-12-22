@@ -1647,6 +1647,56 @@ const canonicalJson = (value) => JSON.stringify(canonicalValue(value));
 export const collabConstraintsDigest = (constraints) =>
   `sha256:${createHash('sha256').update(canonicalJson(constraints)).digest('hex')}`;
 
+// Only exact, user-bound roles require a verdict. A delivered report can be
+// accepted as a message while still vetoing the candidate.
+export const isReviewRole = (role) => role === 'review' || role === 'reviewer';
+
+export const candidateReview = (run, candidate) => {
+  const reports = [];
+  const ids = new Set([...(run.constraints?.participants || []), ...(run.participants || [])]
+    .filter(participant => isReviewRole(participant.role))
+    .map(participant => participant.participantId));
+  for (const id of ids) {
+    const reject = (reason) => ({ error: `reviewer ${id}: ${reason}` });
+    const nodes = (run.nodes || []).filter(node => node.participantId === id);
+    if (!nodes.length || !candidate.integrationResultId || id === run.managedInitiator?.participant?.adapterBinding) {
+      return reject('missing independent review');
+    }
+    for (const node of nodes) {
+      const results = (run.results || []).filter(result =>
+        result.nodeId === node.nodeId && result.nodeRevision === node.nodeRevision
+        && result.participantId === id && result.status === 'accepted');
+      if (results.length !== 1 || node.status !== 'completed' || node.writeScope?.length) {
+        return reject('expected one current read-only report');
+      }
+      const [report] = results;
+      const input = report.inputSnapshot;
+      if (!input?.reviewCandidate || report.runId !== run.runId || report.resultId === candidate.integrationResultId
+        || input.planRevision !== run.planRevision
+        || input.reviewCandidate.candidateId !== candidate.candidateId
+        || input.reviewCandidate.approvalDigest !== candidate.approvalDigest
+        || !input.dependencyVersions?.some(dep => dep.resultId === candidate.integrationResultId)) {
+        return reject('review must depend on the current frozen integration result');
+      }
+      const body = report.body;
+      if (!['MERGEABLE', 'pass'].includes(body?.verdict) || body.blocking === true || body.isError === true
+        || (body.findings !== undefined && (!Array.isArray(body.findings)
+          || body.findings.some(item => !['P2', 'P3'].includes(item?.severity) || item.blocking === true)))) {
+        return reject('verdict missing, negative or contains blocking findings; revise and review again');
+      }
+      reports.push(report);
+    }
+  }
+  return reports.length ? { digest: collabConstraintsDigest(reports) } : {};
+};
+
+export const assertConfirmedReview = (run, candidate, confirmation, fail) => {
+  const review = candidateReview(run, candidate);
+  if (review.error || review.digest !== confirmation.reviewDigest) {
+    fail('review_required', review.error || 'review evidence changed after confirmation');
+  }
+};
+
 // Provider actions are immutable evidence. Hash them exactly as emitted instead
 // of applying path, argument, or content normalization first.
 export const collabProviderActionDigest = (action) =>

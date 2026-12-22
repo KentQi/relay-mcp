@@ -3,6 +3,8 @@ import {
   COLLAB_ERROR_CODES,
   COLLAB_STATUSES,
   collabRequestDigest,
+  candidateReview,
+  isReviewRole,
   makeCollabReceipt,
   normalizeAdapterCapability,
   validateCollabRequest,
@@ -1962,7 +1964,16 @@ export class CollabScheduler {
             }),
           };
         }
+        const review = normalized.decision === 'accept' ? candidateReview(run, candidate) : {};
+        if (review.error) {
+          return {
+            state,
+            events: [],
+            receipt: rejected('confirm', 'review_required', review.error, normalized.requestId),
+          };
+        }
         const confirmation = {
+          ...(review.digest ? { reviewDigest: review.digest } : {}),
           candidateId: candidate.candidateId,
           evidenceDigest: candidate.evidenceDigest,
           decision: normalized.decision,
@@ -6068,6 +6079,17 @@ export class CollabScheduler {
       const turnId = `turn-${node.nodeId}-r${node.nodeRevision}-a${attempt}`;
       const dispatchId = `dispatch-${randomUUID()}`;
       const inputSnapshot = inputSnapshotFor(run, node, messages);
+      if (!managed && isReviewRole(participant.role)) {
+        const candidate = run.candidates.find(item =>
+          item.candidateId === run.currentCandidateId && item.status === 'frozen');
+        if (candidate) {
+          inputSnapshot.reviewCandidate = {
+            candidateId: candidate.candidateId,
+            approvalDigest: candidate.approvalDigest,
+            treeSha: candidate.treeSha || null,
+          };
+        }
+      }
       if (managed) {
         inputSnapshot.candidate = delivery.candidate;
         inputSnapshot.resultIds = delivery.results.map((result) => result.resultId);

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { assertConfirmedReview } from '../src/engines/collab/contract.mjs';
 import { CollabScheduler } from '../src/engines/collab/scheduler.mjs';
 import {
   CollabStore,
@@ -412,8 +413,9 @@ test('a recovered integration result is frozen and confirmed by the managed init
     resultRefs: [{ ref: 'review-summary', digest: 'd'.repeat(64) }],
   };
   let offered = null;
+  const integrator = { ...worker, role: 'integrator' };
   const fixture = await setup(t, async ({ input }) => {
-    let action = input.inputSnapshot.planRevision === 0 ? plan : null;
+    let action = input.inputSnapshot.planRevision === 0 ? { ...plan, participants: [integrator] } : null;
     if (input.managedInitiator.candidate) {
       offered = input.managedInitiator.candidate;
       action = {
@@ -425,6 +427,7 @@ test('a recovered integration result is frozen and confirmed by the managed init
     }
     return { body: { action, processedMessageIds: input.inputSnapshot.messageIds } };
   }, {
+    participants: [integrator],
     adapters: {
       reviewer: createSyntheticAdapter({
         adapterId: worker.adapterId,
@@ -585,7 +588,7 @@ const waitFor = async (read, label) => {
 
 // The candidate freezes as soon as the build result is accepted. The review
 // node stays active until the test releases the gate.
-const setupGatedReview = async (t, { decision, offered, auditGate }) => {
+const setupGatedReview = async (t, { decision, offered, auditGate, review = { verdict: 'pass' }, retry = false }) => {
   const candidate = {
     candidateId: 'candidate-gated-review',
     status: 'frozen',
@@ -601,6 +604,12 @@ const setupGatedReview = async (t, { decision, offered, auditGate }) => {
     offered.push(input.managedInitiator);
     if (snapshot.planRevision === 0) {
       return { body: { action: gatedReviewPlan, processedMessageIds: [] } };
+    }
+    if (retry && input.authorizedInputs.results.some(item => item.body.verdict === 'NOT_MERGEABLE')) {
+      const action = structuredClone(gatedReviewPlan);
+      action.expectedPlanRevision = snapshot.planRevision;
+      action.nodes[0].title = 'Fix F1 and rerun acceptance';
+      return { body: { action, processedMessageIds: snapshot.messageIds } };
     }
     return {
       body: {
@@ -622,9 +631,12 @@ const setupGatedReview = async (t, { decision, offered, auditGate }) => {
       })),
       reviewer: asOfficialReceipt(createSyntheticAdapter({
         adapterId: worker.adapterId,
-        script: async () => {
+        script: async ({ input }) => {
           await auditGate.promise;
-          return { outcome: 'propose', body: { verdict: 'pass' } };
+          if (retry && input.inputSnapshot.planRevision === 1) {
+            return { outcome: 'propose', body: { verdict: 'NOT_MERGEABLE', findings: [{ id: 'F1', severity: 'P0' }] } };
+          }
+          return { outcome: 'propose', body: review };
         },
       })),
     },
@@ -643,12 +655,15 @@ const setupGatedReview = async (t, { decision, offered, auditGate }) => {
       await fixture.store.transact(runId, {}, (state) => {
         const frozen = {
           ...candidate,
+          candidateId: retry ? 'round-' + state.run.planRevision : candidate.candidateId,
+          planRevision: state.run.planRevision,
+          integrationNodeId: 'build',
           integrationResultId: resultId,
           scopeDigest: collabApprovedScopeDigest(state.run),
         };
         frozen.approvalDigest = collabCandidateApprovalDigest(runId, frozen);
         state.run.candidates.push(frozen);
-        state.run.currentCandidateId = candidate.candidateId;
+        state.run.currentCandidateId = frozen.candidateId;
         return { state, events: [{ type: 'fixture_candidate_frozen' }] };
       });
       return { integration: { ok: true } };
@@ -701,6 +716,25 @@ test('an early accept waits until every planned node has an accepted result', as
   assert.equal(state.run.candidates[0].status, 'confirmed');
   assert.equal(state.run.results.find((result) => result.nodeId === 'review')?.status, 'accepted');
   assert.notEqual(state.run.status, 'completed');
+
+  const changed = structuredClone(state.run);
+  changed.results.find(result => result.nodeId === 'review').body.findings = [{ id: 'F2', severity: 'P3' }];
+  assert.throws(() => assertConfirmedReview(changed, changed.candidates[0], state.confirmation,
+    (code, message) => { throw new Error(code + ': ' + message); }),
+  /review_required: review evidence changed after confirmation/);
+
+  for (const review of [
+    { verdict: 'NOT_MERGEABLE' },
+    { verdict: 'MERGEABLE', findings: [{ id: 'F1', severity: 'P0' }] },
+    { note: 'no verdict' },
+  ]) {
+    const attempt = await setupGatedReview(t, { decision: 'accept', offered: [], auditGate, review });
+    await attempt.scheduler.run(attempt.runId);
+    const after = (await attempt.store.recover(attempt.runId)).state;
+    assert.equal(after.confirmation ?? null, null, JSON.stringify(review));
+    assert.equal(after.run.candidates[0].status, 'frozen');
+    assert.ok(after.run.turns.some(turn => turn.initiatorReceipt?.code === 'review_required'));
+  }
 });
 
 test('revise stays available while review nodes are pending', async (t) => {
@@ -714,6 +748,14 @@ test('revise stays available while review nodes are pending', async (t) => {
   assert.equal(state.run.candidates[0].status, 'revising');
   assert.equal(state.run.blocked, null);
   assert.equal(state.run.results.find((result) => result.nodeId === 'review')?.status, 'accepted');
+
+  const retried = await setupGatedReview(t, { decision: 'accept', offered: [], auditGate, retry: true });
+  await retried.scheduler.run(retried.runId);
+  const last = (await retried.store.recover(retried.runId)).state;
+  assert.equal(last.confirmation?.candidateId, 'round-2', JSON.stringify(last.run.blocked));
+  assert.deepEqual(last.run.candidates.map(c => c.status), ['invalidated', 'confirmed']);
+  assert.deepEqual(last.run.results.filter(r => r.nodeId === 'review').map(r => r.status),
+    ['invalidated', 'accepted']);
 });
 
 test('failed_managed_delivery_keeps_unacknowledged_worker_result_pending', async (t) => {

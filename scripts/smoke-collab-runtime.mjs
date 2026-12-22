@@ -4155,6 +4155,28 @@ test('p4_structured_failure_is_persisted_as_failure_not_a_proposed_result', asyn
   } finally {
     await harness.cleanup();
   }
+
+  // A successful wrapper exit cannot turn a JSON-RPC tool error into a result.
+  const failed = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0, signal: null, stderr: '',
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-error' },
+        { type: 'result', subtype: 'success', result: JSON.stringify({
+          jsonrpc: '2.0', id: 3, result: { isError: true, content: [] },
+        }) },
+        { type: 'turn.completed' },
+      ]),
+    }),
+  });
+  try {
+    const result = await failed.scheduler.run(runId);
+    assert.equal(result.blocked?.failureCode, 'mcp_tool_error');
+    assert.equal((await failed.scheduler.status(runId)).run.results.length, 0);
+  } finally {
+    await failed.cleanup();
+  }
 });
 
 test('runtime_rejects_an_official_provider_failure_as_an_empty_result', async () => {
