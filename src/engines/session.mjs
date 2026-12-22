@@ -528,6 +528,9 @@ const text = (s) => (Array.isArray(s) ? s.join('\n') : s);
 // relay_session_start — 入场简报
 // ============================================================
 export const relaySessionStart = async (args = {}) => {
+  if (args.readOnly !== undefined && typeof args.readOnly !== 'boolean') {
+    return { isError: true, content: [{ type: 'text', text: 'readOnly 必须是布尔值' }] };
+  }
   const roots = await resolveRelayRoots(args.root || process.cwd());
   const root = roots.controlRoot;
   const executionRoot = roots.executionRoot;
@@ -562,7 +565,9 @@ export const relaySessionStart = async (args = {}) => {
   }
 
   const lifecycleNotes = [];
-  if (briefCfg.manifestCorrupt) {
+  if (args.readOnly === true) {
+    lifecycleNotes.push('- 只读复核：跳过自动清理和工作树续期。');
+  } else if (briefCfg.manifestCorrupt) {
     lifecycleNotes.push(`- ${briefCfg.manifestError};修复配置后才执行 worktree 维护`);
   } else if (roots.managed) {
     try { await touchWorktree(root, executionRoot); }
@@ -681,7 +686,7 @@ export const relaySessionStart = async (args = {}) => {
   let dirty = null;
   let recentCommits = [];
   if (isRepo) {
-    const st = await gitRun(executionRoot, '-c', 'core.quotePath=false', 'status', '--porcelain', '-uall');
+    const st = await gitRun(executionRoot, '--no-optional-locks', '-c', 'core.quotePath=false', 'status', '--porcelain', '-uall');
     if (st.ok) dirty = st.stdout.split('\n').map((s) => s.replace(/\r$/, '')).filter((s) => s.length >= 3);
     const lg = await gitRun(executionRoot, 'log', '--oneline', '-5');
     if (lg.ok) recentCommits = lg.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
@@ -815,12 +820,14 @@ export const relaySessionStart = async (args = {}) => {
     ...(rescueSection.length ? ['## 待接力(子代理抢救单)', ...rescueSection, ''] : []),
     '## 检查结果(fast 模式,跳过 R5/R6/R8)',
     briefChecks,
-    ...(errors.length ? ['', '> 存在 ERROR:按上方「修复:」指令处理后重跑 relay_verify,再开工。'] : []),
-    '',
-    '## 建议第一动作',
-    firstAction,
-    '',
-    '入场即核对了 git 与 verify;改代码前先认领,出场前必过绿闸。',
+    ...(args.readOnly ? ['', '只读复核仅报告发现，不认领、修改或出场。'] : [
+      ...(errors.length ? ['', '> 存在 ERROR:按上方「修复:」指令处理后重跑 relay_verify,再开工。'] : []),
+      '',
+      '## 建议第一动作',
+      firstAction,
+      '',
+      '入场即核对了 git 与 verify;改代码前先认领,出场前必过绿闸。',
+    ]),
   ];
   // T015:超预算只告警、不裁剪(裁剪=静默降级,违反公理);上界由字段上限保证。
   const briefText = out.join('\n');

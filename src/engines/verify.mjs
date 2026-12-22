@@ -675,7 +675,7 @@ const checkR10 = async (root, cfg, snap) => {
     const { readWorktreeRegistryState, readWorktreeConfig, managedRecordShapeError } = await import('./worktree.mjs');
     const state = await readWorktreeRegistryState(root);
     if (state.state !== 'ok') return unavailable(`registry=${state.state}`);
-    const rows = state.registry.worktrees.filter((row) => row.task === taskId);
+    const rows = [...state.registry.worktrees, ...state.registry.completed].filter((row) => row.task === taskId);
     if (rows.length !== 1) return unavailable(`registry 任务 ${taskId} 缺失或不唯一`);
     const record = rows[0];
     let wtCfg;
