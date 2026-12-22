@@ -126,7 +126,7 @@ export const ensureWorktreeGitignore = async (root, cfg) => {
   return ensureGitignoreBaseline(root, [cacheLine, WORKTREE_REGISTRY_REL]);
 };
 
-const emptyRegistry = () => ({ version: 1, worktrees: [] });
+const emptyRegistry = () => ({ version: 1, worktrees: [], completed: [] });
 
 // fail-closed 读取:把「缺失 / 损坏」与「合法但为空」区分开。
 // 受管身份完全依赖该 gitignored 文件,不能把不可读一律当作 managed=false 静默降级。
@@ -752,10 +752,10 @@ export const cleanupWorktrees = async (controlRoot, options = {}) => {
       // P2-11:写回前重新读取注册表并按记录合并,而不是整文件覆盖 hold 锁时读到的旧快照——
       // 只移除「本次确实删除/回收、且内容与快照一致」的记录;期间被并发修改/重建的记录保留。
       const latestState = await readWorktreeRegistryState(controlRoot);
-      if (latestState.state === 'corrupt') {
+      if (latestState.state !== 'ok') {
         report.errors.push({
           task: '(registry)', path: WORKTREE_REGISTRY_REL,
-          reason: `写回注册表前发现注册表损坏:${latestState.error};本次未改写注册表(已删除目录需人工核对)`,
+          reason: `写回注册表前发现注册表缺失或损坏:${latestState.error || latestState.state};本次未改写注册表(已删除目录需人工核对)`,
         });
         return report;
       }

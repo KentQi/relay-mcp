@@ -567,6 +567,7 @@ export const relaySessionStart = async (args = {}) => {
   const lifecycleNotes = [];
   if (args.readOnly === true) {
     lifecycleNotes.push('- 只读复核：跳过自动清理和工作树续期。');
+    if (briefCfg.manifestCorrupt) lifecycleNotes.push(`- ${briefCfg.manifestError}`);
   } else if (briefCfg.manifestCorrupt) {
     lifecycleNotes.push(`- ${briefCfg.manifestError};修复配置后才执行 worktree 维护`);
   } else if (roots.managed) {

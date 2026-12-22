@@ -9,7 +9,11 @@ status: 现行
 
 所有命令均从 relay-mcp 安装目录运行。工具参数中的 `root` 指向正在开发的项目。修改 `.relay/manifest.json` 时请合并对应字段，保留原有配置，随后运行 `relay_doctor` 和 `relay_verify`。
 
-独立复核时使用 `relay_session_start` 的 `readOnly: true`。该次简报跳过工作树续期和自动清理，不授予任何其他工具权限。普通进场仍按配置清理，已完成任务的双提交证据保存在本地注册表的 `completed` 区，供 R10 对账。
+**升级前先暂停同一仓库的写入和清理。** 旧 MCP 服务会静默忽略 `readOnly`，按普通进场清理工作树，写回注册表时还可能丢弃 `completed`。更新所有 CLI 和 MCP 实例到包含 T095 的版本并重启全部 Relay 服务。逐个检查 `tools/list` 中 `relay_session_start.inputSchema.properties.readOnly.type` 为 `boolean` 后再恢复使用。不要用一次试调用探测旧服务。
+
+独立复核时传入 `{"readOnly":true}`，或执行 `node src/cli.mjs relay_session_start --root . --json readOnly=true`。核对简报中的「只读复核」标记。该选项只让本次简报跳过工作树续期、自动清理和行动建议。复核者的工具权限和写入限制仍由宿主控制。
+
+普通进场仍按配置清理。已完成、控制面已提交且 `commitSha` 与 `controlSha` 齐全的登记在清理时转存到本地注册表的 `completed` 区，供 R10 对账。
 
 ## 安装选项
 

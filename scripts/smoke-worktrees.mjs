@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { dispatch } from '../src/contract.mjs';
+import { dispatch, TOOLS } from '../src/contract.mjs';
 import { listUnmergedTaskBranches } from '../src/engines/worktree.mjs';
 import { acquireRepoLock, releaseRepoLock, serializeLock, writeProtocolFile, __setLockTimingForTest } from '../src/util.mjs';
 
@@ -224,6 +224,31 @@ try {
     registry.worktrees[0].status = 'completed';
     writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`);
     const beforeReview = readFileSync(registryPath, 'utf8');
+    const start = 'relay_session_start';
+    const hasReadOnly = tools => {
+      const schema = tools.find(tool => tool.name === start)?.inputSchema;
+      return schema?.properties?.readOnly?.type === 'boolean' && !schema.required?.includes('readOnly');
+    };
+    ok(hasReadOnly(TOOLS), 'L4: 进场契约声明可选布尔 readOnly');
+    const invalid = await dispatch(start, { root, readOnly: 'true' });
+    ok(invalid.isError && /布尔/.test(resultText(invalid)), 'L4: 字符串 readOnly 不得退化为普通进场');
+    const cli = execFileSync(process.execPath, [path.join(RELAY, 'src/cli.mjs'), start,
+      '--root', root, '--json', 'readOnly=true'], { encoding: 'utf8' });
+    ok(cli.includes('只读复核') && !cli.includes('## 建议第一动作'), 'L4: CLI 只读进场省略行动建议');
+    const requests = [
+      { method: 'initialize', params: {} },
+      { method: 'tools/list', params: {} },
+      { method: 'tools/call', params: { name: start, arguments: { root, readOnly: true } } },
+    ];
+    const replies = execFileSync(process.execPath, [path.join(RELAY, 'src/index.mjs')], {
+      encoding: 'utf8',
+      input: requests.map((req, id) => JSON.stringify({ jsonrpc: '2.0', id, ...req })).join('\n') + '\n',
+    }).trim().split('\n').map(line => JSON.parse(line));
+    ok(hasReadOnly(replies.find(reply => reply.id === 1).result.tools), 'L4: MCP 公布只读进场能力');
+    const mcp = replies.find(reply => reply.id === 2).result;
+    ok(!mcp.isError && resultText(mcp).includes('只读复核') && !resultText(mcp).includes('## 建议第一动作')
+      && readFileSync(registryPath, 'utf8') === beforeReview && existsSync(executionRoot),
+    'L4: MCP 与 CLI 只读进场保留过期登记和工作树');
     for (const dir of [executionRoot, root]) {
       const review = await dispatch('relay_session_start', { root: dir, readOnly: true });
       ok(!review.isError && /只读/.test(resultText(review)) && existsSync(executionRoot)
