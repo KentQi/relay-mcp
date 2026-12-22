@@ -6268,13 +6268,27 @@ test('omitted_node_versions_reach_dispatch_and_stale_reports_are_rejected', asyn
     });
     assert.equal(planned.receipt.status, 'completed', JSON.stringify(planned));
     let snapshot = await handle.scheduler.status(runId);
-    // Windows runners can stall scheduler progress past a fixed 1s poll budget.
+    // Windows runners can make scheduler progress take seconds rather than
+    // milliseconds; stop early on a terminal block so the failure is visible.
     const completedDeadline = Date.now() + 20_000;
-    while (snapshot.run.status !== 'completed' && Date.now() < completedDeadline) {
+    while (
+      !['completed', 'blocked'].includes(snapshot.run.status)
+      && Date.now() < completedDeadline
+    ) {
       await sleep(25);
       snapshot = await handle.scheduler.status(runId);
     }
-    assert.equal(snapshot.run.status, 'completed', JSON.stringify(snapshot.run));
+    const completionFailure = JSON.stringify({
+      status: snapshot.run.status,
+      blockedCode: snapshot.run.blocked?.code || null,
+      failureCode: snapshot.run.blocked?.failureCode || null,
+      blockedMessage: snapshot.run.blocked?.message || null,
+      turns: snapshot.run.turns.map((turn) => ({
+        status: turn.status,
+        code: turn.failure?.code || null,
+      })),
+    });
+    assert.equal(snapshot.run.status, 'completed', completionFailure);
     assert.deepEqual(dispatched, [{ nodeRevision: 1, grantVersion: 1 }]);
 
     assert.equal(snapshot.run.nodes[0].nodeRevision, 1);
