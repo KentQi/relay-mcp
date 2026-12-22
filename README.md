@@ -145,6 +145,7 @@ MCP 服务通过标准输入输出接收请求，命令行直接调用同一套[
 ## 参与项目
 
 - [贡献指南](CONTRIBUTING.md) · [设计契约](docs-design/CONTRACT.md) · [交接案例](docs/04-test/08-handoff-case-study-v1.0.md) · [变更日志](CHANGELOG.md)
+- 补记[历史校正证据](docs/operations.md#历史校正证据人工批准的历史回填)时，请使用完整提交 ID。SHA-1 为 40 位十六进制，SHA-256 为 64 位。
 - 提交前运行 `npm test` 和 `./verify`。本地检查只覆盖约定范围，仍需 CI 与人工复核。
 - 公开反馈请先删除个人路径、凭据和会话原文。安全问题请按[安全政策](SECURITY.md)私下报告。
 
