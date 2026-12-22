@@ -6268,8 +6268,10 @@ test('omitted_node_versions_reach_dispatch_and_stale_reports_are_rejected', asyn
     });
     assert.equal(planned.receipt.status, 'completed', JSON.stringify(planned));
     let snapshot = await handle.scheduler.status(runId);
-    for (let attempt = 0; attempt < 100 && snapshot.run.status !== 'completed'; attempt += 1) {
-      await sleep(10);
+    // Windows runners can stall scheduler progress past a fixed 1s poll budget.
+    const completedDeadline = Date.now() + 20_000;
+    while (snapshot.run.status !== 'completed' && Date.now() < completedDeadline) {
+      await sleep(25);
       snapshot = await handle.scheduler.status(runId);
     }
     assert.equal(snapshot.run.status, 'completed', JSON.stringify(snapshot.run));
