@@ -201,6 +201,9 @@ export const upsertWorktreeRecord = async (controlRoot, task, patch = {}, { fenc
   const record = { ...previous, ...patch, task, lastUsedAt: patch.lastUsedAt || nowIso() };
   if (idx >= 0) registry.worktrees[idx] = record;
   else registry.worktrees.push(record);
+  // 重新认领已清理的任务时,`completed` 区里是上一次完成的旧证据。同一任务在两区各有一行会让 R10 因
+  // 「不唯一」拒绝复核,任务再次完成后也无法恢复:认领即以新记录为准,旧证据行移除。
+  registry.completed = (registry.completed || []).filter((w) => w.task !== task);
   await writeWorktreeRegistry(controlRoot, registry, { fencing });
   return record;
 };
@@ -781,6 +784,8 @@ export const cleanupWorktrees = async (controlRoot, options = {}) => {
         if (snapshot.get(key) !== JSON.stringify(w)) return true;
         // 已清理的目录不再参与工作树管理，R10 仍需独立基点和双提交证据。
         if (w.status === 'completed' && w.controlCommitted === true && w.commitSha && w.controlSha) {
+          // 同一任务只保留最新一份完成证据,避免历史重复行让 R10 判「不唯一」
+          latest.completed = latest.completed.filter((kept) => kept.task !== w.task);
           latest.completed.push(w);
         }
         return false;

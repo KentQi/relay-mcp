@@ -821,8 +821,9 @@ export const relaySessionStart = async (args = {}) => {
     ...(rescueSection.length ? ['## 待接力(子代理抢救单)', ...rescueSection, ''] : []),
     '## 检查结果(fast 模式,跳过 R5/R6/R8)',
     briefChecks,
+    // ERROR 提示对只读复核同样适用:复核者要能从检查表直接定位「修复:」指令;只读模式只省略行动建议。
+    ...(errors.length ? ['', '> 存在 ERROR:按上方「修复:」指令处理后重跑 relay_verify,再开工。'] : []),
     ...(args.readOnly ? ['', '只读复核仅报告发现，不认领、修改或出场。'] : [
-      ...(errors.length ? ['', '> 存在 ERROR:按上方「修复:」指令处理后重跑 relay_verify,再开工。'] : []),
       '',
       '## 建议第一动作',
       firstAction,

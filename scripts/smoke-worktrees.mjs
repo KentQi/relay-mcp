@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { dispatch, TOOLS } from '../src/contract.mjs';
-import { listUnmergedTaskBranches } from '../src/engines/worktree.mjs';
+import { listUnmergedTaskBranches, cleanupWorktrees, readWorktreeRegistryState } from '../src/engines/worktree.mjs';
 import { acquireRepoLock, releaseRepoLock, serializeLock, writeProtocolFile, __setLockTimingForTest } from '../src/util.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -49,6 +50,20 @@ const waitUntil = async (predicate, { timeoutMs = 2000, intervalMs = 10 } = {}) 
   }
 };
 const lockFileOf = (root) => path.join(root, '.relay', 'relay.lock');
+// .relay 目录的内容指纹(相对路径 + 文件内容哈希):用来证明一次调用没有在 .relay 下写任何东西
+const relaySnapshot = (dir) => {
+  const lines = [];
+  const walk = (rel) => {
+    for (const entry of readdirSync(path.join(dir, rel), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) { lines.push(`d:${relPath}`); walk(relPath); }
+      else if (entry.isFile()) lines.push(`f:${relPath}:${createHash('sha256').update(readFileSync(path.join(dir, relPath))).digest('hex')}`);
+      else lines.push(`o:${relPath}`);
+    }
+  };
+  walk('');
+  return lines.join('\n');
+};
 const addWorktree = (root, task, recordPath = `.relay/worktrees/${task}`) => {
   const target = path.resolve(root, recordPath);
   mkdirSync(path.dirname(target), { recursive: true });
@@ -1091,6 +1106,85 @@ try {
     const afterDelete = await listUnmergedTaskBranches(root);
     ok(!afterDelete.includes('relay/T102'), '不存在的分支不会作为未合并结果返回', afterDelete.join(','));
     ok(git(root, 'rev-parse', '--verify', 'refs/heads/relay/T101').length === 40 && base !== git(root, 'rev-parse', 'HEAD'), '查询不修改分支或 HEAD');
+  }
+
+  console.log('\n== L6: 只读进场与注册表写回的回归守护 ==');
+  {
+    // 配置损坏时只读简报仍要报告损坏并保留 ERROR 提示;只读进场不在 .relay 下写任何文件
+    const root = await freshRepo('readonly-corrupt');
+    const relayDir = path.join(root, '.relay');
+    const manifestPath = path.join(relayDir, 'manifest.json');
+    const manifest = readFileSync(manifestPath, 'utf8');
+    writeFileSync(manifestPath, '{ this is not json\n');
+    const before = relaySnapshot(relayDir);
+    const review = await dispatch('relay_session_start', { root, readOnly: true });
+    const text = resultText(review);
+    // 只看首部(第一个小节标题之前)的生命周期说明:检查结果表里本来就会列出 R1 的 ERROR,不能拿它充当告警
+    const lifecycle = text.split(/\n## /)[0];
+    ok(!review.isError && /只读复核/.test(lifecycle) && /^- \.relay\/manifest\.json 读取或解析失败/m.test(lifecycle) && !text.includes('## 建议第一动作'), 'L6: 配置损坏时只读简报仍报告损坏的配置', lifecycle);
+    ok(/> 存在 ERROR:按上方「修复:」指令/.test(text), 'L6: 只读简报保留 ERROR 提示行', text);
+    ok(relaySnapshot(relayDir) === before, 'L6: 只读进场不改动 .relay 下的任何文件');
+    writeFileSync(manifestPath, manifest);
+  }
+  {
+    const root = await freshRepo('readonly-healthy');
+    await dispatch('relay_claim', { root, task: 'T003', model: 'model-A' });
+    const before = relaySnapshot(path.join(root, '.relay'));
+    const review = await dispatch('relay_session_start', { root, readOnly: true });
+    ok(!review.isError && /只读复核/.test(resultText(review)) && relaySnapshot(path.join(root, '.relay')) === before, 'L6: 只读进场不续期、不清理,也不写 .relay 下的其他文件', resultText(review));
+  }
+  {
+    // 清理写回前注册表被并发删除或损坏:必须停止写回并报告,而不是用旧快照重建
+    const root = await freshRepo('cleanup-writeback');
+    const registryPath = path.join(root, '.relay', 'worktrees.json');
+    const absent = await readWorktreeRegistryState(root);
+    ok(absent.state === 'missing' && Array.isArray(absent.registry.completed), 'L6: 注册表缺失时的归一化结果保留 completed 区', JSON.stringify(absent));
+    for (const [variant, tasks] of [['missing', ['T003', 'T004', 'T005', 'T006']], ['corrupt', ['T007', 'T008', 'T009', 'T010']]]) {
+      const what = variant === 'missing' ? '被删除' : '被损坏';
+      const records = tasks.map((task) => addWorktree(root, task));
+      writeFileSync(registryPath, `${JSON.stringify({ version: 1, worktrees: records, completed: [] }, null, 2)}\n`);
+      let fired = false;
+      // 第 1 个工作树目录只会在 git worktree remove 里消失:那时初始读取已过、写回还没到
+      const timer = setInterval(() => {
+        if (fired || existsSync(path.resolve(root, records[0].path))) return;
+        fired = true;
+        if (variant === 'missing') rmSync(registryPath);
+        else writeFileSync(registryPath, '{ this is not json\n');
+      }, 1);
+      let report;
+      try {
+        report = await cleanupWorktrees(root, { confirm: true, ttlHours: 1, now: new Date(Date.now() + 48 * 3600_000), tasksText: '' });
+      } finally { clearInterval(timer); }
+      ok(fired && report.removed.length === records.length, `L6: 夹具生效——清理期间注册表${what}`, JSON.stringify({ fired, removed: report.removed.length }));
+      ok(report.errors.some((e) => e.task === '(registry)' && /写回注册表前发现注册表缺失或损坏/.test(e.reason)), `L6: 注册表${what}时清理报告错误并停止写回`, JSON.stringify(report.errors));
+      ok(variant === 'missing' ? !existsSync(registryPath) : readFileSync(registryPath, 'utf8') === '{ this is not json\n', `L6: 注册表${variant === 'missing' ? '没有被旧快照重建' : '内容未被改写'}`);
+    }
+    const broken = await readWorktreeRegistryState(root);
+    ok(broken.state === 'corrupt' && Array.isArray(broken.registry.completed), 'L6: 注册表损坏时的归一化结果保留 completed 区', JSON.stringify(broken));
+  }
+  {
+    // 已清理任务被重新认领:同一任务在注册表两区合计只能有一行,否则 R10 因「不唯一」拒绝复核
+    const root = await freshRepo('reclaim-completed');
+    const tasksPath = path.join(root, 'TASKS.md');
+    const registryPath = path.join(root, '.relay', 'worktrees.json');
+    const executionRoot = path.join(root, '.relay', 'worktrees', 'T003');
+    const todoLine = readFileSync(tasksPath, 'utf8').match(/^- \[ \] T003 .*$/m)?.[0];
+    await dispatch('relay_claim', { root, task: 'T003', model: 'model-A' });
+    writeFileSync(path.join(executionRoot, 'package.json'), `${JSON.stringify({ scripts: { test: 'node -e "process.exit(0)"' } }, null, 2)}\n`);
+    const ended = await dispatch('relay_session_end', { root: executionRoot, model: 'model-A', summary: '任务完成', done_task: 'T003' });
+    ok(!ended.isError, 'L6: 夹具任务完成出场', resultText(ended));
+    const registry = JSON.parse(readFileSync(registryPath, 'utf8'));
+    registry.worktrees[0].lastUsedAt = OLD;
+    writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`);
+    await dispatch('relay_session_start', { root });
+    ok(JSON.parse(readFileSync(registryPath, 'utf8')).completed?.some((w) => w.task === 'T003') && !existsSync(executionRoot), 'L6: 夹具完成证据已转存到 completed 区');
+    // 人工把任务重新打开为待办后再次认领
+    writeFileSync(tasksPath, readFileSync(tasksPath, 'utf8').replace(/^- \[x\] T003 .*$/m, todoLine));
+    const reclaimed = await dispatch('relay_claim', { root, task: 'T003', model: 'model-B' });
+    const after = JSON.parse(readFileSync(registryPath, 'utf8'));
+    ok(!reclaimed.isError && after.worktrees.filter((w) => w.task === 'T003').length === 1 && !(after.completed || []).some((w) => w.task === 'T003'), 'L6: 重新认领已清理的任务后注册表两区合计只有一行', `${resultText(reclaimed)}\n${JSON.stringify(after)}`);
+    const checked = resultText(await dispatch('relay_verify', { root }));
+    ok(!/缺失或不唯一/.test(checked), 'L6: 重新认领后 R10 不因注册表重复行失效', checked.split('\n').find(l => l.includes('R10')));
   }
 
 } catch (e) {
