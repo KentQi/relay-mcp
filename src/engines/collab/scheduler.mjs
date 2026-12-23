@@ -7,6 +7,7 @@ import {
   isReviewRole,
   makeCollabReceipt,
   normalizeAdapterCapability,
+  reviewRoleWarnings,
   validateCollabRequest,
   validateCollabRequestAuthorization,
 } from './contract.mjs';
@@ -1538,6 +1539,9 @@ export class CollabScheduler {
         if (normalized.expectedPlanRevision > 0 || scheduler.noProgressSince) {
           scheduler.noProgressSince = new Date(this.now()).toISOString();
         }
+        // The plan's roles are the effective ones: a constrained role must be
+        // repeated unchanged and an open one is assigned here.
+        const roleWarnings = reviewRoleWarnings(normalized.participants);
         return {
           state,
           events: [{
@@ -1550,6 +1554,7 @@ export class CollabScheduler {
             planRevision: run.planRevision,
             changedNodes: [...changed].sort(),
             invalidatedNodes: [...affected].sort(),
+            ...(roleWarnings.length ? { reviewRoleWarnings: roleWarnings } : {}),
           }),
         };
       },
@@ -6087,6 +6092,7 @@ export class CollabScheduler {
             candidateId: candidate.candidateId,
             approvalDigest: candidate.approvalDigest,
             treeSha: candidate.treeSha || null,
+            evidenceDigest: candidate.evidenceDigest,
           };
         }
       }

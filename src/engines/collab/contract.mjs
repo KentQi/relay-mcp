@@ -1651,11 +1651,33 @@ export const collabConstraintsDigest = (constraints) =>
 // accepted as a message while still vetoing the candidate.
 export const isReviewRole = (role) => role === 'review' || role === 'reviewer';
 
+// A label that merely looks like one of those roles (`Review`, `code-reviewer`,
+// `plan-audit-verify-review`) leaves the gate off. Plan receipts say so instead of
+// letting the difference pass unnoticed.
+const REVIEW_LABEL_RE = /(^|[^A-Za-z])review(s|er|ers|ed|ing)?([^A-Za-z]|$)/i;
+
+export const reviewRoleWarnings = (participants) => (participants || [])
+  .filter(participant => typeof participant?.role === 'string'
+    && !isReviewRole(participant.role)
+    && REVIEW_LABEL_RE.test(participant.role))
+  .map(participant => `participant ${participant.participantId} has role ${JSON.stringify(participant.role)}: `
+    + 'independent review is not required; declare the exact role "review" or "reviewer" to require it');
+
 // Optional flags must be booleans when present. Only false permits acceptance.
 const clearReviewFlags = value => ['blocking', 'isError'].every(key =>
   !Object.hasOwn(value, key) || value[key] === false);
 
 export const candidateReview = (run, candidate) => {
+  // The verdict only means something for the run's current, frozen or confirmed
+  // candidate. Every caller checks this first; repeating it here keeps a new call
+  // site from borrowing the gate's verdict for a stale or mutable candidate.
+  if (
+    !candidate
+    || candidate.candidateId !== run.currentCandidateId
+    || !['frozen', 'confirmed'].includes(candidate.status)
+  ) {
+    return { error: 'review target is not the current frozen or confirmed candidate' };
+  }
   const reports = [];
   const ids = new Set([...(run.constraints?.participants || []), ...(run.participants || [])]
     .filter(participant => isReviewRole(participant.role))
@@ -1679,6 +1701,11 @@ export const candidateReview = (run, candidate) => {
         || input.planRevision !== run.planRevision
         || input.reviewCandidate.candidateId !== candidate.candidateId
         || input.reviewCandidate.approvalDigest !== candidate.approvalDigest
+        // Reports dispatched before a field was recorded carry neither value.
+        || (input.reviewCandidate.treeSha !== undefined
+          && input.reviewCandidate.treeSha !== (candidate.treeSha || null))
+        || (input.reviewCandidate.evidenceDigest !== undefined
+          && input.reviewCandidate.evidenceDigest !== candidate.evidenceDigest)
         || !input.dependencyVersions?.some(dep => dep.resultId === candidate.integrationResultId)) {
         return reject('review must depend on the current frozen integration result');
       }

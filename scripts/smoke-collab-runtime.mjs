@@ -3790,7 +3790,7 @@ test('a read-only worktree node can report its review without producing a writer
     runCommand: async () => ({
       exitCode: 0,
       signal: null,
-      stdout: jsonl(successfulEvents({ review: 'approved' })),
+      stdout: jsonl(successfulEvents({ verdict: 'pass' })),
       stderr: '',
     }),
   });
@@ -3803,7 +3803,7 @@ test('a read-only worktree node can report its review without producing a writer
     await harness.scheduler.run(runId);
     const { run } = (await harness.store.recover(runId)).state;
     const result = run.results.find((item) => item.status === 'accepted');
-    assert.deepEqual(result?.body, { review: 'approved' });
+    assert.deepEqual(result?.body, { verdict: 'pass' });
     assert.equal(result.artifactId, undefined);
     assert.deepEqual(run.turns[0].executionFence.writeScope, []);
   } finally {

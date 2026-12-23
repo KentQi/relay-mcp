@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { assertConfirmedReview } from '../src/engines/collab/contract.mjs';
+import { assertConfirmedReview, candidateReview } from '../src/engines/collab/contract.mjs';
 import { CollabScheduler } from '../src/engines/collab/scheduler.mjs';
 import {
   CollabStore,
@@ -712,6 +712,17 @@ test('an early accept waits until every planned node has an accepted result', as
   const { state } = await fixture.store.recover(fixture.runId);
   assert.deepEqual(offered.filter((input) => input.candidate).at(-1)?.pendingNodes, []);
   assert.equal(state.confirmation?.candidateId, fixture.candidate.candidateId);
+  // The review turn records the frozen candidate it was dispatched against.
+  const [frozen] = state.run.candidates;
+  assert.deepEqual(
+    state.run.turns.find(turn => turn.nodeId === 'review').inputSnapshot.reviewCandidate,
+    {
+      candidateId: frozen.candidateId,
+      approvalDigest: frozen.approvalDigest,
+      treeSha: null,
+      evidenceDigest: frozen.evidenceDigest,
+    },
+  );
   assert.equal(state.confirmation?.decision, 'accept');
   assert.equal(state.run.candidates[0].status, 'confirmed');
   assert.equal(state.run.results.find((result) => result.nodeId === 'review')?.status, 'accepted');
@@ -778,4 +789,88 @@ test('failed_managed_delivery_keeps_unacknowledged_worker_result_pending', async
   assert.equal(delivery.status, 'failed');
   assert.equal(message.processedByTurn ?? null, null);
   assert.equal(message.processedAt ?? null, null);
+});
+
+test('candidate_review_refuses_stale_targets_and_reports_bound_to_other_content', async () => {
+  const reviewer = { participantId: 'reviewer', adapterId: 'fixture-worker', role: 'reviewer' };
+  const candidate = {
+    candidateId: 'candidate-1',
+    status: 'frozen',
+    planRevision: 1,
+    evidenceDigest: 'e'.repeat(64),
+    approvalDigest: 'a'.repeat(64),
+    treeSha: 't'.repeat(40),
+    integrationResultId: 'result-integration',
+  };
+  const runWith = ({ recorded = {}, nodeStatus = 'completed' } = {}) => ({
+    runId: 'run-review-binding',
+    planRevision: 1,
+    currentCandidateId: 'candidate-1',
+    constraints: { participants: [reviewer] },
+    participants: [reviewer],
+    nodes: [{ nodeId: 'review', participantId: 'reviewer', nodeRevision: 1, status: nodeStatus, writeScope: [] }],
+    results: [{
+      nodeId: 'review',
+      nodeRevision: 1,
+      participantId: 'reviewer',
+      status: 'accepted',
+      runId: 'run-review-binding',
+      resultId: 'result-review',
+      inputSnapshot: {
+        planRevision: 1,
+        reviewCandidate: {
+          candidateId: 'candidate-1',
+          approvalDigest: 'a'.repeat(64),
+          treeSha: 't'.repeat(40),
+          evidenceDigest: 'e'.repeat(64),
+          ...recorded,
+        },
+        dependencyVersions: [{ resultId: 'result-integration' }],
+      },
+      body: { verdict: 'pass' },
+    }],
+    candidates: [candidate],
+  });
+
+  const accepted = candidateReview(runWith(), candidate);
+  assert.equal(accepted.error, undefined);
+  assert.match(accepted.digest, /^sha256:/);
+
+  // A verdict is only about the current frozen or confirmed candidate.
+  for (const stale of [
+    { ...candidate, status: 'invalidated' },
+    { ...candidate, status: 'revising' },
+    { ...candidate, candidateId: 'candidate-0' },
+  ]) {
+    assert.match(
+      candidateReview(runWith(), stale).error || '',
+      /review target is not the current frozen or confirmed candidate/,
+      JSON.stringify(stale),
+    );
+  }
+  assert.equal(candidateReview(runWith(), { ...candidate, status: 'confirmed' }).error, undefined);
+
+  // A report has to be about the candidate's tree and evidence, not only its id.
+  assert.match(
+    candidateReview(runWith({ recorded: { treeSha: 'f'.repeat(40) } }), candidate).error,
+    /reviewer reviewer: review must depend on the current frozen integration result/,
+  );
+  assert.match(
+    candidateReview(runWith({ recorded: { evidenceDigest: 'f'.repeat(64) } }), candidate).error,
+    /reviewer reviewer: review must depend on the current frozen integration result/,
+  );
+  // Reports dispatched before those fields were recorded still verify.
+  for (const recorded of [{ treeSha: undefined }, { evidenceDigest: undefined }]) {
+    const run = runWith({ recorded });
+    assert.equal(candidateReview(JSON.parse(JSON.stringify(run)), candidate).error, undefined);
+  }
+  // Reports about another candidate revision are still refused.
+  assert.match(
+    candidateReview(runWith({ recorded: { approvalDigest: 'b'.repeat(64) } }), candidate).error,
+    /reviewer reviewer: review must depend on the current frozen integration result/,
+  );
+  assert.match(
+    candidateReview(runWith({ nodeStatus: 'running' }), candidate).error,
+    /reviewer reviewer: expected one current read-only report/,
+  );
 });

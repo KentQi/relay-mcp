@@ -332,6 +332,79 @@ test('three_independent_nodes_overlap_through_start_barrier', async () => {
   }
 });
 
+test('plan_receipt_names_roles_that_only_look_like_review_roles', async () => {
+  const participants = [
+    participant('a', 'a', 'code-reviewer'),
+    participant('b', 'b', 'Review'),
+    participant('c', 'c', 'reviewer'),
+    participant('d', 'd', 'preview'),
+  ];
+  const nodes = participants.map((item, index) => node(`n${index + 1}`, item.participantId, { role: item.role }));
+  const adapters = Object.fromEntries(participants.map((item) => [
+    item.participantId,
+    createSyntheticAdapter({
+      adapterId: item.adapterId,
+      script: async () => ({ outcome: 'propose', body: { ok: true } }),
+    }),
+  ]));
+  let fixture;
+  try {
+    fixture = await setupRun({ participants, nodes, adapters });
+    const receipt = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId: fixture.runId,
+      expectedPlanRevision: 1,
+      participants,
+      nodes,
+      requestId: `${fixture.runId}-plan-2`,
+    });
+    assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+    // Only the exact roles require a verdict. The receipt says when a label misses
+    // them, so the gate cannot be off without the initiator knowing.
+    assert.deepEqual(receipt.details.reviewRoleWarnings, [
+      'participant a has role "code-reviewer": independent review is not required; '
+        + 'declare the exact role "review" or "reviewer" to require it',
+      'participant b has role "Review": independent review is not required; '
+        + 'declare the exact role "review" or "reviewer" to require it',
+    ]);
+  } finally {
+    if (fixture) await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('plan_receipt_is_silent_when_every_role_is_exact_or_unrelated', async () => {
+  const participants = [
+    participant('a', 'a', 'reviewer'),
+    participant('b', 'b', 'preview'),
+  ];
+  const nodes = [node('n1', 'a', { role: 'reviewer' }), node('n2', 'b', { role: 'preview' })];
+  const adapters = Object.fromEntries(participants.map((item) => [
+    item.participantId,
+    createSyntheticAdapter({
+      adapterId: item.adapterId,
+      script: async () => ({ outcome: 'propose', body: { ok: true } }),
+    }),
+  ]));
+  let fixture;
+  try {
+    fixture = await setupRun({ participants, nodes, adapters });
+    const receipt = await fixture.scheduler.plan({
+      root: fixture.controlRoot,
+      action: 'plan',
+      runId: fixture.runId,
+      expectedPlanRevision: 1,
+      participants,
+      nodes,
+      requestId: `${fixture.runId}-plan-2`,
+    });
+    assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+    assert.equal('reviewRoleWarnings' in receipt.details, false);
+  } finally {
+    if (fixture) await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('wait_and_reply_are_committed_together_in_both_arrival_orders', async () => {
   const makeReplyFixture = async (runId, replyFirst) => {
     const started = deferred();
