@@ -1,0 +1,3285 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f3f0e8" id="theme-color">
+  <meta name="description" content="relay-mcp 把任务、决策和验收写进 Git 仓库。换一个 AI 编程助手，任务仍然可以接着做。">
+  <meta property="og:title" content="relay-mcp · 换一个 AI，任务接着做">
+  <meta property="og:description" content="仓库即交接棒。Claude Code、Codex、Kimi Code 等 MCP 客户端可以接力完成同一项任务。">
+  <meta property="og:type" content="website">
+  <title>relay-mcp · 换一个 AI，任务接着做</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%2312151b'/%3E%3Cpath d='M19 42 43 20' stroke='%23f3f0e8' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='18' cy='43' r='7' fill='%23f07044'/%3E%3Ccircle cx='46' cy='21' r='7' fill='%237c9aff'/%3E%3C/svg%3E">
+  <script>
+    (() => {
+      try {
+        const saved = localStorage.getItem('relay-theme');
+        const theme = saved === 'light' || saved === 'dark'
+          ? saved
+          : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+      } catch {
+        document.documentElement.dataset.theme = 'light';
+      }
+    })();
+  </script>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f3f0e8;
+      --surface: #fbfaf6;
+      --surface-2: #e9e5db;
+      --ink: #15171b;
+      --ink-2: #3f444d;
+      --muted: #707681;
+      --line: rgba(21, 23, 27, 0.13);
+      --line-strong: rgba(21, 23, 27, 0.24);
+      --accent: #2d56e8;
+      --accent-hover: #2145c9;
+      --accent-soft: rgba(45, 86, 232, 0.1);
+      --accent-warm: #d95c32;
+      --good: #167a59;
+      --good-soft: rgba(22, 122, 89, 0.11);
+      --bad: #c54b3d;
+      --bad-soft: rgba(197, 75, 61, 0.1);
+      --warn: #a96718;
+      --warn-soft: rgba(169, 103, 24, 0.12);
+      --stage: #11141a;
+      --stage-2: #191d25;
+      --stage-3: #202530;
+      --stage-ink: #f4f3ee;
+      --stage-ink-2: #c6cbd4;
+      --stage-muted: #929aa8;
+      --stage-line: rgba(255, 255, 255, 0.12);
+      --stage-line-strong: rgba(255, 255, 255, 0.22);
+      --nav-bg: rgba(243, 240, 232, 0.74);
+      --menu-bg: rgba(251, 250, 246, 0.94);
+      --shadow: 0 28px 80px -36px rgba(0, 0, 0, 0.55);
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", sans-serif;
+      --mono: "SFMono-Regular", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+      --page: 1240px;
+      --gutter: 32px;
+    }
+
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0c0e12;
+      --surface: #12151b;
+      --surface-2: #171b22;
+      --ink: #f4f1e9;
+      --ink-2: #c6cbd4;
+      --muted: #9098a5;
+      --line: rgba(255, 255, 255, 0.1);
+      --line-strong: rgba(255, 255, 255, 0.2);
+      --accent: #839fff;
+      --accent-hover: #9bb1ff;
+      --accent-soft: rgba(131, 159, 255, 0.13);
+      --accent-warm: #f07d55;
+      --good: #62c6a4;
+      --good-soft: rgba(98, 198, 164, 0.13);
+      --bad: #f08372;
+      --bad-soft: rgba(240, 131, 114, 0.13);
+      --warn: #e1ae67;
+      --warn-soft: rgba(225, 174, 103, 0.13);
+      --stage: #080a0e;
+      --stage-2: #101319;
+      --stage-3: #171c25;
+      --nav-bg: rgba(12, 14, 18, 0.76);
+      --menu-bg: rgba(18, 21, 27, 0.96);
+      --shadow: 0 28px 80px -36px rgba(0, 0, 0, 0.85);
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      scroll-padding-top: 84px;
+      background: var(--bg);
+    }
+
+    body {
+      margin: 0;
+      min-width: 280px;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 1rem;
+      line-height: 1.55;
+      font-optical-sizing: auto;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      transition: background-color 220ms ease, color 220ms ease;
+    }
+
+    ::selection {
+      background: var(--accent);
+      color: #fff;
+    }
+
+    h1,
+    h2,
+    h3,
+    p,
+    ul,
+    ol,
+    dl,
+    dd,
+    figure,
+    pre {
+      margin: 0;
+    }
+
+    ul,
+    ol {
+      padding: 0;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    button,
+    summary {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      border: 0;
+      background: none;
+      cursor: pointer;
+    }
+
+    code,
+    pre {
+      font-family: var(--mono);
+      font-variant-ligatures: none;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+      border-radius: 4px;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    .skip-link {
+      position: fixed;
+      top: -80px;
+      left: 16px;
+      z-index: 100;
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: var(--ink);
+      color: var(--bg);
+      font-size: 0.86rem;
+      font-weight: 650;
+      transition: top 160ms ease;
+    }
+
+    .skip-link:focus {
+      top: 12px;
+    }
+
+    .site-header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      border-bottom: 1px solid transparent;
+      background: transparent;
+      transition: background-color 180ms ease, border-color 180ms ease, backdrop-filter 180ms ease;
+    }
+
+    .site-header.is-scrolled {
+      border-bottom-color: var(--line);
+      background: var(--nav-bg);
+      -webkit-backdrop-filter: blur(20px) saturate(160%);
+      backdrop-filter: blur(20px) saturate(160%);
+    }
+
+    .nav {
+      width: min(var(--page), calc(100% - (var(--gutter) * 2)));
+      min-height: 64px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 24px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      font-size: 0.96rem;
+      font-weight: 720;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      flex: 0 0 auto;
+    }
+
+    .brand-mcp {
+      color: var(--muted);
+      font-weight: 560;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 26px;
+      margin-left: 12px;
+      color: var(--ink-2);
+      font-size: 0.84rem;
+      font-weight: 560;
+    }
+
+    .nav-links a,
+    .nav-github {
+      transition: color 120ms ease;
+    }
+
+    .nav-links a:hover,
+    .nav-github:hover {
+      color: var(--ink);
+    }
+
+    .nav-actions {
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .icon-button,
+    .nav-github,
+    .mobile-menu summary {
+      min-height: 36px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--bg);
+      transition: transform 90ms ease-out, border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+    }
+
+    .icon-button {
+      width: 38px;
+      display: grid;
+      place-items: center;
+      padding: 0;
+    }
+
+    .icon-button:active,
+    .nav-github:active,
+    .mobile-menu summary:active,
+    .button:active,
+    .copy-button:active,
+    .agent-dock:active,
+    .install-tab:active,
+    .gate-choice:active {
+      transform: scale(0.97);
+      transition-duration: 40ms;
+    }
+
+    .icon-button:hover,
+    .nav-github:hover,
+    .mobile-menu summary:hover {
+      border-color: var(--line-strong);
+      background: var(--surface);
+    }
+
+    .theme-icon {
+      width: 17px;
+      height: 17px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.6;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .theme-icon-moon {
+      display: none;
+    }
+
+    :root[data-theme="dark"] .theme-icon-sun {
+      display: none;
+    }
+
+    :root[data-theme="dark"] .theme-icon-moon {
+      display: block;
+    }
+
+    .nav-github {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 0 12px;
+      font-size: 0.84rem;
+      font-weight: 620;
+      white-space: nowrap;
+    }
+
+    .nav-github svg {
+      width: 15px;
+      height: 15px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.5;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .mobile-menu {
+      position: relative;
+      display: none;
+    }
+
+    .mobile-menu summary {
+      width: 38px;
+      list-style: none;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+    }
+
+    .mobile-menu summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .mobile-menu summary svg {
+      width: 18px;
+      height: 18px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.6;
+      stroke-linecap: round;
+    }
+
+    .mobile-menu-panel {
+      position: absolute;
+      top: calc(100% + 9px);
+      right: 0;
+      width: 210px;
+      padding: 6px;
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      background: var(--menu-bg);
+      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.2);
+      -webkit-backdrop-filter: blur(22px) saturate(160%);
+      backdrop-filter: blur(22px) saturate(160%);
+    }
+
+    .mobile-menu-panel a {
+      display: block;
+      padding: 10px 12px;
+      border-radius: 6px;
+      font-size: 0.9rem;
+      font-weight: 580;
+    }
+
+    .mobile-menu-panel a:hover {
+      background: var(--surface-2);
+    }
+
+    main {
+      overflow: clip;
+    }
+
+    .hero,
+    .section,
+    .site-footer {
+      width: min(var(--page), calc(100% - (var(--gutter) * 2)));
+      margin-inline: auto;
+    }
+
+    .hero {
+      padding: 78px 0 0;
+    }
+
+    .eyebrow,
+    .micro-label,
+    .section-index {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      line-height: 1.2;
+      letter-spacing: 0.11em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 28px;
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent-warm);
+      box-shadow: 0 0 0 4px var(--accent-soft);
+    }
+
+    .eyebrow-sep {
+      color: var(--line-strong);
+    }
+
+    .hero h1 {
+      max-width: 1080px;
+      font-size: 7rem;
+      line-height: 0.98;
+      letter-spacing: -0.052em;
+      font-weight: 760;
+      text-wrap: balance;
+    }
+
+    .hero h1 span {
+      display: block;
+      color: var(--accent-warm);
+    }
+
+    .hero-row {
+      margin-top: 38px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.2fr) auto;
+      align-items: end;
+      gap: 48px;
+    }
+
+    .hero-lede {
+      max-width: 700px;
+      color: var(--ink-2);
+      font-size: 1.18rem;
+      line-height: 1.68;
+      letter-spacing: -0.01em;
+    }
+
+    .hero-lede strong {
+      color: var(--ink);
+      font-weight: 680;
+    }
+
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 10px;
+    }
+
+    .button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      min-height: 46px;
+      padding: 0 18px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      font-size: 0.94rem;
+      font-weight: 660;
+      white-space: nowrap;
+      transition: transform 90ms ease-out, background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+
+    .button svg {
+      width: 16px;
+      height: 16px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .button-primary {
+      background: var(--accent);
+      color: #fff;
+    }
+
+    .button-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .button-secondary {
+      border-color: var(--line-strong);
+      background: transparent;
+      color: var(--ink);
+    }
+
+    .button-secondary:hover {
+      border-color: var(--ink);
+      background: var(--surface);
+    }
+
+    .hero-command {
+      margin-top: 26px;
+      display: inline-flex;
+      align-items: center;
+      max-width: 100%;
+      min-height: 42px;
+      padding: 4px 4px 4px 14px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--ink-2);
+      font-family: var(--mono);
+      font-size: 0.8rem;
+    }
+
+    .hero-command .prompt {
+      margin-right: 8px;
+      color: var(--accent-warm);
+      user-select: none;
+    }
+
+    .hero-command code {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .copy-button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 32px;
+      margin-left: 10px;
+      padding: 0 10px;
+      flex: 0 0 auto;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--bg);
+      color: var(--ink-2);
+      font-family: var(--sans);
+      font-size: 0.76rem;
+      font-weight: 620;
+      transition: transform 90ms ease-out, border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+    }
+
+    .copy-button:hover {
+      border-color: var(--line-strong);
+      background: var(--surface);
+      color: var(--ink);
+    }
+
+    .copy-button.is-copied {
+      border-color: var(--good);
+      background: var(--good-soft);
+      color: var(--good);
+    }
+
+    .copy-button svg {
+      width: 14px;
+      height: 14px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.7;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .stage-wrap {
+      margin-top: 64px;
+    }
+
+    .relay-stage {
+      position: relative;
+      overflow: hidden;
+      padding: 28px;
+      border: 1px solid var(--stage-line);
+      border-radius: 8px;
+      background: var(--stage);
+      color: var(--stage-ink);
+      box-shadow: var(--shadow), inset 0 1px 0 var(--stage-line-strong);
+    }
+
+    .stage-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 24px;
+      margin-bottom: 24px;
+    }
+
+    .relay-stage .micro-label {
+      color: var(--stage-muted);
+    }
+
+    .stage-head h2 {
+      margin-top: 8px;
+      max-width: 680px;
+      font-size: 1.62rem;
+      line-height: 1.22;
+      letter-spacing: -0.025em;
+      font-weight: 680;
+      text-wrap: balance;
+    }
+
+    .stage-index {
+      flex: 0 0 auto;
+      padding-top: 3px;
+      color: var(--stage-muted);
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .agent-docks {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      border-top: 1px solid var(--stage-line);
+      border-bottom: 1px solid var(--stage-line);
+    }
+
+    .agent-dock {
+      position: relative;
+      min-width: 0;
+      display: flex;
+      align-items: flex-start;
+      gap: 11px;
+      padding: 16px 14px 15px;
+      color: var(--stage-muted);
+      text-align: left;
+      transition: transform 90ms ease-out, background-color 140ms ease, color 140ms ease;
+    }
+
+    .agent-dock + .agent-dock {
+      border-left: 1px solid var(--stage-line);
+    }
+
+    .agent-dock:hover {
+      background: rgba(255, 255, 255, 0.035);
+      color: var(--stage-ink-2);
+    }
+
+    .agent-dock.is-active {
+      background: rgba(255, 255, 255, 0.055);
+      color: var(--stage-ink);
+    }
+
+    .agent-dock.is-active::before {
+      content: "";
+      position: absolute;
+      top: -1px;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: var(--accent-warm);
+    }
+
+    .agent-number {
+      flex: 0 0 auto;
+      padding-top: 2px;
+      color: var(--stage-muted);
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .agent-copy {
+      min-width: 0;
+      display: block;
+    }
+
+    .agent-copy strong {
+      display: block;
+      font-size: 0.9rem;
+      line-height: 1.25;
+      font-weight: 640;
+      overflow-wrap: anywhere;
+    }
+
+    .agent-copy small {
+      display: block;
+      margin-top: 4px;
+      color: var(--stage-muted);
+      font-size: 0.72rem;
+      line-height: 1.35;
+    }
+
+    .handoff-rail {
+      position: relative;
+      height: 104px;
+      margin: 0;
+    }
+
+    .rail-line {
+      position: absolute;
+      top: 50%;
+      left: 16.6667%;
+      right: 16.6667%;
+      height: 2px;
+      transform: translateY(-50%);
+      background: var(--stage-line);
+    }
+
+    .rail-progress {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 0;
+      height: 2px;
+      background: var(--accent-warm);
+    }
+
+    .rail-stops {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+
+    .rail-stops i {
+      position: absolute;
+      top: 50%;
+      width: 10px;
+      height: 10px;
+      border: 2px solid var(--stage-3);
+      border-radius: 50%;
+      background: var(--stage-muted);
+      transform: translate(-50%, -50%);
+      transition: background-color 160ms ease, border-color 160ms ease, transform 160ms ease;
+    }
+
+    .rail-stops i:nth-child(1) {
+      left: 16.6667%;
+    }
+
+    .rail-stops i:nth-child(2) {
+      left: 50%;
+    }
+
+    .rail-stops i:nth-child(3) {
+      left: 83.3333%;
+    }
+
+    .rail-stops i.is-passed {
+      background: var(--accent-warm);
+    }
+
+    .rail-stops i.is-active {
+      border-color: var(--stage-ink);
+      background: var(--accent-warm);
+      transform: translate(-50%, -50%) scale(1.25);
+    }
+
+    .relay-baton {
+      position: absolute;
+      top: 50%;
+      left: 0;
+      z-index: 2;
+      width: 64px;
+      height: 64px;
+      margin-top: -32px;
+      margin-left: -32px;
+      display: grid;
+      place-items: center;
+      align-content: center;
+      gap: 2px;
+      border: 1px solid rgba(255, 255, 255, 0.55);
+      border-radius: 50%;
+      background: var(--stage-ink);
+      color: #11141a;
+      box-shadow: 0 14px 30px rgba(0, 0, 0, 0.35), inset 0 1px 0 #fff;
+      touch-action: none;
+      user-select: none;
+      cursor: grab;
+      will-change: transform;
+      transition: box-shadow 140ms ease, scale 120ms ease;
+    }
+
+    .relay-baton:hover {
+      box-shadow: 0 17px 36px rgba(0, 0, 0, 0.44), inset 0 1px 0 #fff;
+    }
+
+    .relay-baton.is-dragging {
+      cursor: grabbing;
+      scale: 1.06;
+      box-shadow: 0 22px 46px rgba(0, 0, 0, 0.52), inset 0 1px 0 #fff;
+    }
+
+    .relay-baton span {
+      font-family: var(--mono);
+      font-size: 0.68rem;
+      line-height: 1;
+      font-weight: 760;
+      letter-spacing: 0.03em;
+    }
+
+    .relay-baton svg {
+      width: 14px;
+      height: 14px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.7;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .stage-readout {
+      min-height: 128px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(210px, 0.65fr);
+      gap: 40px;
+      align-items: start;
+      padding: 22px 0 2px;
+      border-top: 1px solid var(--stage-line);
+    }
+
+    .readout-copy h3 {
+      margin-top: 8px;
+      max-width: 680px;
+      color: var(--stage-ink);
+      font-size: 1.12rem;
+      line-height: 1.38;
+      letter-spacing: -0.012em;
+      font-weight: 620;
+      text-wrap: balance;
+    }
+
+    .readout-copy p {
+      max-width: 680px;
+      margin-top: 8px;
+      color: var(--stage-ink-2);
+      font-size: 0.88rem;
+      line-height: 1.62;
+    }
+
+    .readout-next {
+      padding-left: 20px;
+      border-left: 1px solid var(--stage-line);
+    }
+
+    .readout-next code {
+      display: inline-block;
+      margin-top: 10px;
+      padding: 6px 9px;
+      border: 1px solid var(--stage-line);
+      border-radius: 6px;
+      background: var(--stage-2);
+      color: var(--stage-ink-2);
+      font-size: 0.75rem;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+
+    .repo-window {
+      margin-top: 22px;
+      overflow: hidden;
+      border: 1px solid var(--stage-line);
+      border-radius: 8px;
+      background: var(--stage-2);
+    }
+
+    .repo-bar {
+      min-height: 42px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--stage-line);
+      color: var(--stage-muted);
+      font-family: var(--mono);
+      font-size: 0.68rem;
+    }
+
+    .traffic {
+      display: inline-flex;
+      gap: 5px;
+      margin-right: 3px;
+    }
+
+    .traffic i {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.19);
+    }
+
+    .repo-name {
+      color: var(--stage-ink-2);
+    }
+
+    .repo-branch {
+      margin-left: auto;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .repo-row {
+      min-height: 44px;
+      display: grid;
+      grid-template-columns: 98px minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 14px;
+      padding: 9px 14px;
+      border-top: 1px solid var(--stage-line);
+    }
+
+    .repo-bar + .repo-row {
+      border-top: 0;
+    }
+
+    .repo-file {
+      color: var(--stage-muted);
+      font-family: var(--mono);
+      font-size: 0.69rem;
+    }
+
+    .repo-row code {
+      min-width: 0;
+      color: var(--stage-ink-2);
+      font-size: 0.75rem;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
+
+    .state-chip {
+      display: inline-flex;
+      align-items: center;
+      min-height: 24px;
+      padding: 0 8px;
+      border: 1px solid var(--stage-line);
+      border-radius: 5px;
+      color: var(--stage-muted);
+      font-size: 0.68rem;
+      font-weight: 620;
+      white-space: nowrap;
+    }
+
+    .state-chip[data-tone="active"] {
+      border-color: rgba(225, 174, 103, 0.35);
+      background: rgba(225, 174, 103, 0.1);
+      color: #e5b16a;
+    }
+
+    .state-chip[data-tone="good"] {
+      border-color: rgba(98, 198, 164, 0.35);
+      background: rgba(98, 198, 164, 0.1);
+      color: #6ed0ae;
+    }
+
+    .state-chip[data-tone="bad"] {
+      border-color: rgba(240, 131, 114, 0.35);
+      background: rgba(240, 131, 114, 0.1);
+      color: #f08c7d;
+    }
+
+    .stage-hint {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 14px;
+      color: var(--stage-muted);
+      font-size: 0.73rem;
+      line-height: 1.4;
+    }
+
+    .drag-grip {
+      letter-spacing: 0.23em;
+      color: var(--accent-warm);
+    }
+
+    .metrics {
+      width: min(var(--page), calc(100% - (var(--gutter) * 2)));
+      margin: 82px auto 0;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-top: 1px solid var(--line-strong);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .metric {
+      padding: 24px 22px 26px 0;
+    }
+
+    .metric + .metric {
+      padding-left: 24px;
+      border-left: 1px solid var(--line);
+    }
+
+    .metric strong {
+      display: block;
+      color: var(--ink);
+      font-size: 2.3rem;
+      line-height: 1;
+      letter-spacing: -0.045em;
+      font-weight: 720;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .metric span {
+      display: block;
+      margin-top: 8px;
+      color: var(--muted);
+      font-size: 0.8rem;
+    }
+
+    .section {
+      padding: 128px 0 0;
+    }
+
+    .section-header {
+      display: grid;
+      grid-template-columns: minmax(0, 1.2fr) minmax(280px, 0.55fr);
+      gap: 56px;
+      align-items: end;
+      margin-bottom: 52px;
+    }
+
+    .section-index {
+      display: block;
+    }
+
+    .section-header .section-index {
+      grid-column: 1 / -1;
+      margin-bottom: -32px;
+    }
+
+    .section-header h2,
+    .split-copy h2,
+    .safety-intro h2 {
+      font-size: 3.6rem;
+      line-height: 1.07;
+      letter-spacing: -0.042em;
+      font-weight: 720;
+      text-wrap: balance;
+    }
+
+    .section-header > p,
+    .split-copy > p,
+    .safety-intro > p {
+      color: var(--muted);
+      font-size: 1rem;
+      line-height: 1.72;
+      text-wrap: pretty;
+    }
+
+    .files-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 28px;
+    }
+
+    .file-column {
+      min-width: 0;
+      padding-top: 18px;
+      border-top: 1px solid var(--line-strong);
+    }
+
+    .file-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+
+    .file-heading code {
+      color: var(--accent);
+      font-size: 0.78rem;
+      font-weight: 680;
+    }
+
+    .file-heading span {
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 0.68rem;
+    }
+
+    .file-column h3 {
+      min-height: 2.7em;
+      font-size: 1.34rem;
+      line-height: 1.34;
+      letter-spacing: -0.018em;
+      font-weight: 650;
+      text-wrap: balance;
+    }
+
+    .file-column > p {
+      min-height: 5.2em;
+      margin-top: 10px;
+      color: var(--muted);
+      font-size: 0.88rem;
+      line-height: 1.66;
+    }
+
+    .file-snippet {
+      margin-top: 22px;
+      min-height: 152px;
+      padding: 17px 18px;
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--ink-2);
+      font-size: 0.74rem;
+      line-height: 1.72;
+      tab-size: 2;
+    }
+
+    .tok-muted {
+      color: var(--muted);
+    }
+
+    .tok-accent {
+      color: var(--accent);
+    }
+
+    .tok-good {
+      color: var(--good);
+    }
+
+    .tok-warm {
+      color: var(--accent-warm);
+    }
+
+    .inline-note {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      margin-top: 34px;
+      padding-top: 18px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+
+    .inline-note strong {
+      color: var(--ink);
+      font-weight: 650;
+    }
+
+    .split-section {
+      display: grid;
+      grid-template-columns: minmax(0, 0.78fr) minmax(420px, 1.22fr);
+      gap: 76px;
+      align-items: center;
+    }
+
+    .split-copy .section-index {
+      margin-bottom: 20px;
+    }
+
+    .split-copy > p {
+      margin-top: 24px;
+    }
+
+    .text-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      margin-top: 26px;
+      color: var(--accent);
+      font-size: 0.9rem;
+      font-weight: 640;
+      text-underline-offset: 4px;
+    }
+
+    .text-link:hover {
+      text-decoration: underline;
+    }
+
+    .text-link svg {
+      width: 15px;
+      height: 15px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.7;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .gate-demo,
+    .rescue-ticket,
+    .install-shell {
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      background: var(--surface);
+      box-shadow: 0 18px 55px -38px rgba(0, 0, 0, 0.35);
+    }
+
+    .gate-demo {
+      padding: 26px;
+    }
+
+    .segmented {
+      display: inline-grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 3px;
+      padding: 3px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface-2);
+    }
+
+    .gate-choice,
+    .install-tab {
+      min-height: 34px;
+      padding: 0 14px;
+      border-radius: 6px;
+      color: var(--muted);
+      font-size: 0.8rem;
+      font-weight: 620;
+      white-space: nowrap;
+      transition: transform 90ms ease-out, background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+    }
+
+    .gate-choice[aria-pressed="true"],
+    .install-tab[aria-selected="true"] {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.11);
+    }
+
+    .gate-status {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-top: 24px;
+      padding: 18px 0 20px;
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .gate-dot {
+      width: 13px;
+      height: 13px;
+      flex: 0 0 auto;
+      border-radius: 50%;
+      background: var(--bad);
+      box-shadow: 0 0 0 6px var(--bad-soft);
+    }
+
+    .gate-status[data-tone="good"] .gate-dot {
+      background: var(--good);
+      box-shadow: 0 0 0 6px var(--good-soft);
+    }
+
+    .gate-status small {
+      display: block;
+      color: var(--muted);
+      font-size: 0.72rem;
+    }
+
+    .gate-status strong {
+      display: block;
+      margin-top: 1px;
+      font-size: 1.3rem;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+      font-weight: 680;
+    }
+
+    .gate-facts {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      column-gap: 28px;
+    }
+
+    .gate-facts > div {
+      padding: 15px 0;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .gate-facts dt {
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 0.68rem;
+    }
+
+    .gate-facts dd {
+      margin-top: 4px;
+      color: var(--ink);
+      font-size: 0.87rem;
+      font-weight: 600;
+    }
+
+    .gate-explainer {
+      margin-top: 18px;
+      color: var(--muted);
+      font-size: 0.83rem;
+      line-height: 1.65;
+    }
+
+    .architecture-section {
+      padding-top: 142px;
+    }
+
+    .architecture-head {
+      max-width: 760px;
+    }
+
+    .architecture-head h2 {
+      margin-top: 18px;
+      font-size: 3.2rem;
+      line-height: 1.08;
+      letter-spacing: -0.04em;
+      font-weight: 710;
+      text-wrap: balance;
+    }
+
+    .system-strip {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 64px minmax(0, 1fr) 64px minmax(0, 1fr);
+      align-items: stretch;
+      margin-top: 52px;
+      border-top: 1px solid var(--line-strong);
+      border-bottom: 1px solid var(--line-strong);
+    }
+
+    .system-node {
+      min-width: 0;
+      padding: 26px 20px 28px 0;
+    }
+
+    .system-node:first-child {
+      padding-left: 0;
+    }
+
+    .system-node:last-child {
+      padding-right: 0;
+    }
+
+    .system-node .node-number {
+      color: var(--accent-warm);
+      font-family: var(--mono);
+      font-size: 0.7rem;
+    }
+
+    .system-node h3 {
+      margin-top: 14px;
+      font-size: 1.34rem;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+      font-weight: 660;
+    }
+
+    .system-node p {
+      margin-top: 8px;
+      color: var(--muted);
+      font-size: 0.84rem;
+      line-height: 1.62;
+    }
+
+    .system-node code {
+      display: inline-block;
+      margin-top: 14px;
+      color: var(--accent);
+      font-size: 0.72rem;
+    }
+
+    .system-arrow {
+      display: grid;
+      place-items: center;
+      border-left: 1px solid var(--line);
+      border-right: 1px solid var(--line);
+      color: var(--muted);
+    }
+
+    .system-arrow svg {
+      width: 25px;
+      height: 25px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.4;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .architecture-foot {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 48px;
+      margin-top: 28px;
+    }
+
+    .architecture-foot p {
+      color: var(--muted);
+      font-size: 0.86rem;
+      line-height: 1.68;
+    }
+
+    .architecture-foot strong {
+      color: var(--ink);
+      font-weight: 640;
+    }
+
+    .rescue-section {
+      padding-top: 142px;
+    }
+
+    .rescue-points {
+      list-style: none;
+      margin-top: 28px;
+    }
+
+    .rescue-points li {
+      position: relative;
+      padding: 11px 0 11px 20px;
+      border-top: 1px solid var(--line);
+      color: var(--ink-2);
+      font-size: 0.88rem;
+      line-height: 1.58;
+    }
+
+    .rescue-points li:last-child {
+      border-bottom: 1px solid var(--line);
+    }
+
+    .rescue-points li::before {
+      content: "";
+      position: absolute;
+      top: 1.17rem;
+      left: 2px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent-warm);
+    }
+
+    .rescue-ticket {
+      overflow: hidden;
+      background: var(--stage);
+      color: var(--stage-ink);
+      border-color: var(--stage-line);
+    }
+
+    .ticket-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      padding: 17px 20px;
+      border-bottom: 1px solid var(--stage-line);
+      color: var(--stage-muted);
+      font-family: var(--mono);
+      font-size: 0.69rem;
+    }
+
+    .ticket-head strong {
+      color: var(--stage-ink);
+      font-weight: 620;
+    }
+
+    .ticket-body {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+    }
+
+    .ticket-cell {
+      padding: 18px 20px;
+      border-bottom: 1px solid var(--stage-line);
+    }
+
+    .ticket-cell:nth-child(odd) {
+      border-right: 1px solid var(--stage-line);
+    }
+
+    .ticket-cell small {
+      display: block;
+      color: var(--stage-muted);
+      font-family: var(--mono);
+      font-size: 0.64rem;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }
+
+    .ticket-cell strong {
+      display: block;
+      margin-top: 6px;
+      color: var(--stage-ink-2);
+      font-size: 0.85rem;
+      line-height: 1.45;
+      font-weight: 580;
+      overflow-wrap: anywhere;
+    }
+
+    .ticket-foot {
+      padding: 15px 20px 17px;
+      color: var(--stage-muted);
+      font-size: 0.75rem;
+      line-height: 1.55;
+    }
+
+    .install-head {
+      max-width: 780px;
+      margin-bottom: 42px;
+    }
+
+    .install-head h2 {
+      margin-top: 18px;
+      font-size: 3.2rem;
+      line-height: 1.08;
+      letter-spacing: -0.04em;
+      font-weight: 710;
+      text-wrap: balance;
+    }
+
+    .install-head p {
+      max-width: 680px;
+      margin-top: 18px;
+      color: var(--muted);
+      font-size: 1rem;
+      line-height: 1.7;
+    }
+
+    .install-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 6px;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface-2);
+    }
+
+    .install-panel {
+      padding: 26px;
+    }
+
+    .panel-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+      margin-bottom: 16px;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 0.69rem;
+    }
+
+    .code-block {
+      max-width: 100%;
+      min-height: 132px;
+      padding: 19px 20px;
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--stage);
+      color: var(--stage-ink-2);
+      font-size: 0.79rem;
+      line-height: 1.72;
+      tab-size: 2;
+    }
+
+    .panel-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      margin-top: 16px;
+    }
+
+    .panel-foot p {
+      max-width: 720px;
+      color: var(--muted);
+      font-size: 0.82rem;
+      line-height: 1.6;
+    }
+
+    .panel-foot .copy-button {
+      margin-left: 0;
+      min-height: 36px;
+      padding-inline: 12px;
+    }
+
+    .safety-section {
+      padding-top: 142px;
+      padding-bottom: 112px;
+    }
+
+    .safety-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 0.7fr) minmax(0, 1.3fr);
+      gap: 80px;
+    }
+
+    .safety-intro h2 {
+      margin-top: 18px;
+    }
+
+    .safety-intro > p {
+      margin-top: 22px;
+    }
+
+    .safety-list {
+      list-style: none;
+      border-top: 1px solid var(--line-strong);
+    }
+
+    .safety-list li {
+      display: grid;
+      grid-template-columns: 46px minmax(0, 1fr);
+      gap: 16px;
+      padding: 22px 0 24px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .item-no {
+      padding-top: 2px;
+      color: var(--accent-warm);
+      font-family: var(--mono);
+      font-size: 0.7rem;
+    }
+
+    .safety-list h3 {
+      font-size: 1.04rem;
+      line-height: 1.35;
+      font-weight: 660;
+    }
+
+    .safety-list p {
+      margin-top: 6px;
+      color: var(--muted);
+      font-size: 0.86rem;
+      line-height: 1.65;
+    }
+
+    .source-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 26px;
+    }
+
+    .source-links a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 34px;
+      padding: 0 11px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      color: var(--ink-2);
+      font-size: 0.78rem;
+      font-weight: 600;
+      transition: transform 90ms ease-out, border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+    }
+
+    .source-links a:hover {
+      border-color: var(--line-strong);
+      background: var(--surface);
+      color: var(--ink);
+    }
+
+    .source-links a:active {
+      transform: scale(0.97);
+    }
+
+    .site-footer {
+      border-top: 1px solid var(--line-strong);
+      padding: 30px 0 38px;
+    }
+
+    .footer-main {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      align-items: center;
+      gap: 28px;
+    }
+
+    .footer-brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .footer-brand strong {
+      display: block;
+      font-size: 0.9rem;
+      font-weight: 680;
+    }
+
+    .footer-brand span {
+      display: block;
+      margin-top: 2px;
+      color: var(--muted);
+      font-size: 0.76rem;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 18px;
+      color: var(--muted);
+      font-size: 0.78rem;
+    }
+
+    .footer-links a:hover {
+      color: var(--ink);
+    }
+
+    .footer-legal {
+      margin-top: 24px;
+      color: var(--muted);
+      font-size: 0.72rem;
+    }
+
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 24px;
+      z-index: 120;
+      padding: 9px 14px;
+      border: 1px solid var(--stage-line-strong);
+      border-radius: 8px;
+      background: var(--stage);
+      color: var(--stage-ink);
+      box-shadow: 0 16px 44px rgba(0, 0, 0, 0.36);
+      font-size: 0.8rem;
+      font-weight: 580;
+      opacity: 0;
+      pointer-events: none;
+      transform: translate(-50%, 8px);
+      transition: opacity 160ms ease, transform 160ms ease;
+    }
+
+    .toast.is-visible {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+
+    @media (max-width: 1080px) {
+      .hero h1 {
+        font-size: 6rem;
+      }
+
+      .section-header h2,
+      .split-copy h2,
+      .safety-intro h2 {
+        font-size: 3.15rem;
+      }
+
+      .split-section {
+        gap: 48px;
+      }
+
+      .safety-layout {
+        gap: 52px;
+      }
+    }
+
+    @media (max-width: 900px) {
+      :root {
+        --gutter: 24px;
+      }
+
+      .nav-links {
+        display: none;
+      }
+
+      .mobile-menu {
+        display: block;
+      }
+
+      .hero {
+        padding-top: 60px;
+      }
+
+      .hero h1 {
+        font-size: 5.15rem;
+      }
+
+      .hero-row {
+        grid-template-columns: 1fr;
+        align-items: start;
+        gap: 28px;
+      }
+
+      .hero-actions {
+        justify-content: flex-start;
+      }
+
+      .section-header {
+        grid-template-columns: 1fr;
+        gap: 20px;
+      }
+
+      .section-header .section-index {
+        margin-bottom: -10px;
+      }
+
+      .files-grid {
+        grid-template-columns: 1fr;
+        gap: 42px;
+      }
+
+      .file-column h3,
+      .file-column > p {
+        min-height: 0;
+      }
+
+      .file-snippet {
+        min-height: 0;
+      }
+
+      .split-section,
+      .safety-layout {
+        grid-template-columns: 1fr;
+      }
+
+      .system-strip {
+        grid-template-columns: 1fr;
+      }
+
+      .system-node {
+        padding: 24px 0;
+      }
+
+      .system-arrow {
+        height: 36px;
+        border-top: 1px solid var(--line);
+        border-bottom: 1px solid var(--line);
+        border-left: 0;
+        border-right: 0;
+      }
+
+      .system-arrow svg {
+        transform: rotate(90deg);
+      }
+
+      .architecture-foot {
+        grid-template-columns: 1fr;
+        gap: 16px;
+      }
+    }
+
+    @media (max-width: 720px) {
+      .relay-stage {
+        padding: 20px;
+      }
+
+      .stage-head h2 {
+        font-size: 1.36rem;
+      }
+
+      .agent-copy small {
+        display: none;
+      }
+
+      .agent-dock {
+        padding: 14px 10px;
+      }
+
+      .stage-readout {
+        grid-template-columns: 1fr;
+        gap: 20px;
+      }
+
+      .readout-next {
+        padding-top: 18px;
+        padding-left: 0;
+        border-top: 1px solid var(--stage-line);
+        border-left: 0;
+      }
+
+      .repo-row {
+        grid-template-columns: 1fr auto;
+        gap: 5px 12px;
+      }
+
+      .repo-row code {
+        grid-column: 1 / -1;
+        grid-row: 2;
+      }
+
+      .metrics {
+        grid-template-columns: 1fr 1fr;
+      }
+
+      .metric:nth-child(3) {
+        padding-left: 0;
+        border-left: 0;
+        border-top: 1px solid var(--line);
+      }
+
+      .metric:nth-child(4) {
+        border-top: 1px solid var(--line);
+      }
+
+      .section {
+        padding-top: 100px;
+      }
+
+      .section-header h2,
+      .split-copy h2,
+      .architecture-head h2,
+      .install-head h2,
+      .safety-intro h2 {
+        font-size: 2.65rem;
+      }
+
+      .panel-foot {
+        align-items: flex-start;
+        flex-direction: column;
+      }
+
+      .footer-main {
+        grid-template-columns: 1fr;
+      }
+
+      .footer-links {
+        justify-content: flex-start;
+      }
+    }
+
+    @media (max-width: 560px) {
+      :root {
+        --gutter: 18px;
+      }
+
+      .nav {
+        min-height: 58px;
+        gap: 12px;
+      }
+
+      .nav-github span {
+        display: none;
+      }
+
+      .nav-github {
+        width: 38px;
+        padding: 0;
+        justify-content: center;
+      }
+
+      .hero {
+        padding-top: 46px;
+      }
+
+      .hero h1 {
+        font-size: 3.75rem;
+        letter-spacing: -0.048em;
+      }
+
+      .hero-lede {
+        font-size: 1.02rem;
+      }
+
+      .hero-command {
+        display: flex;
+        width: 100%;
+      }
+
+      .hero-command code {
+        flex: 1;
+      }
+
+      .stage-wrap {
+        margin-top: 46px;
+      }
+
+      .relay-stage {
+        padding: 17px;
+      }
+
+      .stage-head {
+        margin-bottom: 18px;
+      }
+
+      .stage-head h2 {
+        font-size: 1.21rem;
+      }
+
+      .agent-number {
+        display: none;
+      }
+
+      .agent-copy strong {
+        font-size: 0.78rem;
+      }
+
+      .handoff-rail {
+        height: 92px;
+      }
+
+      .relay-baton {
+        width: 58px;
+        height: 58px;
+        margin-top: -29px;
+        margin-left: -29px;
+      }
+
+      .repo-bar {
+        gap: 7px;
+      }
+
+      .traffic {
+        display: none;
+      }
+
+      .metrics {
+        margin-top: 62px;
+      }
+
+      .metric {
+        padding: 20px 12px 22px 0;
+      }
+
+      .metric + .metric {
+        padding-left: 16px;
+      }
+
+      .metric strong {
+        font-size: 1.9rem;
+      }
+
+      .section,
+      .architecture-section,
+      .rescue-section,
+      .safety-section {
+        padding-top: 84px;
+      }
+
+      .section-header {
+        margin-bottom: 38px;
+      }
+
+      .section-header h2,
+      .split-copy h2,
+      .architecture-head h2,
+      .install-head h2,
+      .safety-intro h2 {
+        font-size: 2.2rem;
+      }
+
+      .inline-note {
+        display: block;
+      }
+
+      .inline-note strong {
+        display: block;
+        margin-bottom: 4px;
+      }
+
+      .gate-demo,
+      .install-panel {
+        padding: 18px;
+      }
+
+      .gate-facts {
+        grid-template-columns: 1fr;
+      }
+
+      .gate-facts > div:nth-last-child(2) {
+        border-bottom: 0;
+      }
+
+      .ticket-body {
+        grid-template-columns: 1fr;
+      }
+
+      .ticket-cell:nth-child(odd) {
+        border-right: 0;
+      }
+
+      .install-tabs {
+        display: grid;
+        grid-template-columns: 1fr;
+      }
+
+      .code-block {
+        padding: 16px;
+        font-size: 0.72rem;
+      }
+
+      .safety-layout {
+        gap: 36px;
+      }
+    }
+
+    @media (max-width: 380px) {
+      .hero h1 {
+        font-size: 2.8rem;
+      }
+
+      .hero-actions {
+        align-items: stretch;
+        flex-direction: column;
+      }
+
+      .button {
+        width: 100%;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+
+      *,
+      *::before,
+      *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+
+      .relay-baton {
+        will-change: auto;
+      }
+    }
+
+    @media (prefers-reduced-transparency: reduce) {
+      .site-header.is-scrolled {
+        background: var(--bg);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+      }
+
+      .mobile-menu-panel {
+        background: var(--surface);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+      }
+    }
+
+    @media (prefers-contrast: more) {
+      :root {
+        --line: rgba(21, 23, 27, 0.34);
+        --line-strong: rgba(21, 23, 27, 0.65);
+      }
+
+      :root[data-theme="dark"] {
+        --line: rgba(255, 255, 255, 0.34);
+        --line-strong: rgba(255, 255, 255, 0.65);
+      }
+
+      .hero-lede,
+      .section-header > p,
+      .split-copy > p,
+      .file-column > p,
+      .safety-list p,
+      .panel-foot p {
+        color: var(--ink-2);
+      }
+
+      .state-chip {
+        border-color: var(--stage-line-strong);
+      }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至正文</a>
+
+  <header class="site-header" id="site-header">
+    <nav class="nav" aria-label="主导航">
+      <a class="brand" href="#top" aria-label="relay-mcp 首页">
+        <svg class="brand-mark" viewBox="0 0 28 28" aria-hidden="true">
+          <rect x="1" y="1" width="26" height="26" rx="7" fill="currentColor"/>
+          <path d="M8 19 19.5 8.5" stroke="var(--bg)" stroke-width="2.2" stroke-linecap="round"/>
+          <circle cx="7.5" cy="19.5" r="3.1" fill="#f07044"/>
+          <circle cx="20.5" cy="8.5" r="3.1" fill="#7c9aff"/>
+        </svg>
+        <span>relay<span class="brand-mcp">-mcp</span></span>
+      </a>
+
+      <div class="nav-links">
+        <a href="#how">怎么工作</a>
+        <a href="#gate">验收门</a>
+        <a href="#rescue">中断恢复</a>
+        <a href="#install">接入</a>
+      </div>
+
+      <div class="nav-actions">
+        <button class="icon-button" id="theme-toggle" type="button" aria-label="切换到深色模式" title="切换外观">
+          <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/>
+          </svg>
+          <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20.2 15.2A8.4 8.4 0 0 1 8.8 3.8a8.4 8.4 0 1 0 11.4 11.4Z"/>
+          </svg>
+        </button>
+
+        <a class="nav-github" href="https://github.com/KentQi/relay-mcp" aria-label="在 GitHub 查看 relay-mcp">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M8 19c-4 1.3-4-2-5.5-2.5M16 21v-3.2c0-.9.1-1.3-.5-1.8 3-.3 6.2-1.5 6.2-6.7a5.2 5.2 0 0 0-1.4-3.6 4.8 4.8 0 0 0-.1-3.6s-1.1-.3-3.7 1.4a12.8 12.8 0 0 0-6.8 0C7.1 1.8 6 2.1 6 2.1a4.8 4.8 0 0 0-.1 3.6A5.2 5.2 0 0 0 4.5 9.3c0 5.2 3.2 6.4 6.2 6.7-.6.5-.6 1-.5 1.8V21"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+
+        <details class="mobile-menu">
+          <summary aria-label="打开导航菜单">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"/>
+            </svg>
+          </summary>
+          <div class="mobile-menu-panel">
+            <a href="#how">怎么工作</a>
+            <a href="#gate">验收门</a>
+            <a href="#architecture">架构边界</a>
+            <a href="#rescue">中断恢复</a>
+            <a href="#install">接入</a>
+            <a href="#safety">运行边界</a>
+          </div>
+        </details>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="hero-copy">
+        <p class="eyebrow">
+          <span class="status-dot" aria-hidden="true"></span>
+          Agent handoff protocol
+          <span class="eyebrow-sep" aria-hidden="true">/</span>
+          Apache-2.0
+        </p>
+
+        <h1>换一个 AI，<span>任务接着做。</span></h1>
+
+        <div class="hero-row">
+          <p class="hero-lede">
+            Relay 把任务、决策和验收结果写进 Git 仓库。<strong>仓库就是交接棒。</strong>
+            Claude Code、Codex、Kimi Code 可以轮流接手，下一位打开项目就能继续。
+          </p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="#install">
+              开始接力
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M14 7l5 5-5 5"/></svg>
+            </a>
+            <a class="button button-secondary" href="https://github.com/KentQi/relay-mcp">
+              浏览源码
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 16 16 8M9 8h7v7"/></svg>
+            </a>
+          </div>
+        </div>
+
+        <div class="hero-command">
+          <span class="prompt" aria-hidden="true">$</span>
+          <code id="hero-command">git clone https://github.com/KentQi/relay-mcp.git</code>
+          <button class="copy-button" type="button" data-copy-target="hero-command" aria-label="复制克隆命令">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
+            <span class="copy-label">复制</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="stage-wrap">
+        <section class="relay-stage" aria-labelledby="relay-stage-title">
+          <div class="stage-head">
+            <div>
+              <span class="micro-label">Live handoff</span>
+              <h2 id="relay-stage-title">拖动接力棒，让下一位助手接着做</h2>
+            </div>
+            <span class="stage-index" id="stage-index" aria-live="polite">01 / 03</span>
+          </div>
+
+          <div class="agent-docks" role="group" aria-label="选择当前接手的客户端">
+            <button class="agent-dock is-active" type="button" data-station="0" aria-pressed="true">
+              <span class="agent-number">01</span>
+              <span class="agent-copy">
+                <strong>Claude Code</strong>
+                <small>留下失败现场</small>
+              </span>
+            </button>
+            <button class="agent-dock" type="button" data-station="1" aria-pressed="false">
+              <span class="agent-number">02</span>
+              <span class="agent-copy">
+                <strong>Codex</strong>
+                <small>读取记录继续</small>
+              </span>
+            </button>
+            <button class="agent-dock" type="button" data-station="2" aria-pressed="false">
+              <span class="agent-number">03</span>
+              <span class="agent-copy">
+                <strong>Kimi Code</strong>
+                <small>从结果开始下一项</small>
+              </span>
+            </button>
+          </div>
+
+          <div class="handoff-rail" id="handoff-rail">
+            <div class="rail-line" aria-hidden="true">
+              <span class="rail-progress" id="rail-progress"></span>
+            </div>
+            <div class="rail-stops" aria-hidden="true">
+              <i></i><i></i><i></i>
+            </div>
+            <div
+              class="relay-baton"
+              id="relay-baton"
+              role="slider"
+              tabindex="0"
+              aria-label="T042 接力棒位置"
+              aria-valuemin="0"
+              aria-valuemax="2"
+              aria-valuenow="0"
+              aria-valuetext="Claude Code"
+            >
+              <span>T042</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 12h8M12 8l4 4-4 4"/></svg>
+            </div>
+          </div>
+
+          <div class="stage-readout">
+            <div class="readout-copy">
+              <span class="micro-label" id="readout-kicker">Claude Code · 已留下现场</span>
+              <h3 id="readout-title">改动完成了，但验收还没通过</h3>
+              <p id="readout-body">Relay 保留任务认领，不登记完成，也不生成交付提交。失败结果和下一步会一起写进仓库。</p>
+            </div>
+            <div class="readout-next">
+              <span class="micro-label">下一位会运行</span>
+              <code id="readout-command">relay_session_start</code>
+            </div>
+          </div>
+
+          <div class="repo-window" aria-label="仓库中的交接记录">
+            <div class="repo-bar">
+              <span class="traffic" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="repo-name">relay project</span>
+              <span class="repo-branch" id="repo-branch">branch: relay/T042</span>
+            </div>
+            <div class="repo-row">
+              <span class="repo-file">TASKS.md</span>
+              <code id="task-line">- [~] T042 修复 CSV 导出乱码</code>
+              <span class="state-chip" id="task-chip" data-tone="active">进行中</span>
+            </div>
+            <div class="repo-row">
+              <span class="repo-file">LOG.md</span>
+              <code id="log-line">验收失败 · 下一步：检查编码边界</code>
+              <span class="state-chip" id="log-chip" data-tone="neutral">已记录</span>
+            </div>
+            <div class="repo-row">
+              <span class="repo-file">验收</span>
+              <code id="gate-line">npm test · 1 项未通过</code>
+              <span class="state-chip" id="gate-chip" data-tone="bad">未通过</span>
+            </div>
+          </div>
+
+          <p class="stage-hint">
+            <span class="drag-grip" aria-hidden="true">···</span>
+            拖动 T042，或用方向键切换客户端
+          </p>
+        </section>
+      </div>
+    </section>
+
+    <section class="metrics" aria-label="项目数据">
+      <div class="metric">
+        <strong>16</strong>
+        <span>MCP 与 CLI 共用工具</span>
+      </div>
+      <div class="metric">
+        <strong>13</strong>
+        <span>可执行项目规则</span>
+      </div>
+      <div class="metric">
+        <strong>41</strong>
+        <span>核心测试套件</span>
+      </div>
+      <div class="metric">
+        <strong>0</strong>
+        <span>运行时依赖</span>
+      </div>
+    </section>
+
+    <section class="section" id="how">
+      <header class="section-header">
+        <span class="section-index">01 / 记忆</span>
+        <h2>上下文留在仓库里，<br>不留在某个聊天窗口里。</h2>
+        <p>任务、决策和交接日志都是普通文本文件。它们随 Git 一起版本化，任何新会话都能查到发生过什么。</p>
+      </header>
+
+      <div class="files-grid">
+        <article class="file-column">
+          <div class="file-heading">
+            <code>TASKS.md</code>
+            <span>谁在做</span>
+          </div>
+          <h3>从哪开始，什么才算完成？</h3>
+          <p>每项任务都带状态、负责人和可执行验收。进行中的任务不能被另一位助手静默抢走。</p>
+          <pre class="file-snippet"><code><span class="tok-muted"># 任务队列</span>
+<span class="tok-warm">- [~]</span> T042 修复 CSV 导出乱码
+  <span class="tok-accent">验收:</span> npm test
+  负责人: codex</code></pre>
+        </article>
+
+        <article class="file-column">
+          <div class="file-heading">
+            <code>DECISIONS.md</code>
+            <span>为什么</span>
+          </div>
+          <h3>当时为什么选这条路？</h3>
+          <p>重要选择写成可回溯的决定，避免下一位助手重新论证，或者悄悄推翻已经确认的边界。</p>
+          <pre class="file-snippet"><code><span class="tok-muted"># 保留 UTF-8 BOM</span>
+原因: Excel 需要它识别中文列名
+影响: 导出与回归夹具
+状态: <span class="tok-good">现行</span></code></pre>
+        </article>
+
+        <article class="file-column">
+          <div class="file-heading">
+            <code>LOG.md</code>
+            <span>试过什么</span>
+          </div>
+          <h3>失败尝试和下一步在哪里？</h3>
+          <p>完成记录不只写“做好了”。负结果、验收证据和下一步都会留下来，下一位不用从头猜。</p>
+          <pre class="file-snippet"><code>T042 完成 · 验收通过
+负结果: 只替换换行符无效
+下一步: T043 补导出回归
+<span class="tok-muted">提交: 9c17ab2</span></code></pre>
+        </article>
+      </div>
+
+      <p class="inline-note"><strong>原始对话不进入仓库。</strong>仓库只保存可复核的任务、决策与验收记录，敏感会话留在本机。</p>
+    </section>
+
+    <section class="section split-section" id="gate">
+      <div class="split-copy">
+        <span class="section-index">02 / 验收门</span>
+        <h2>验收通过，<br>才算交付。</h2>
+        <p>Relay 在出场时先核对规则，再运行项目验收和测试。任何一步失败，任务保持进行中，也不会生成完成提交。</p>
+        <a class="text-link" href="https://github.com/KentQi/relay-mcp/blob/main/docs/operations.md#出场绿闸">
+          查看验收与安全边界
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
+        </a>
+      </div>
+
+      <div class="gate-demo" aria-label="验收门状态演示">
+        <div class="segmented" role="group" aria-label="切换验收结果">
+          <button class="gate-choice" type="button" data-gate-choice="fail" aria-pressed="true">未通过</button>
+          <button class="gate-choice" type="button" data-gate-choice="pass" aria-pressed="false">通过</button>
+        </div>
+
+        <div class="gate-status" id="gate-status" data-tone="bad">
+          <span class="gate-dot" aria-hidden="true"></span>
+          <div>
+            <small>Relay 验收门</small>
+            <strong id="gate-headline">已阻断交付</strong>
+          </div>
+        </div>
+
+        <dl class="gate-facts">
+          <div>
+            <dt>TASKS.md</dt>
+            <dd id="gate-task">保持进行中</dd>
+          </div>
+          <div>
+            <dt>验收结果</dt>
+            <dd id="gate-accept">1 项检查失败</dd>
+          </div>
+          <div>
+            <dt>Git 提交</dt>
+            <dd id="gate-commit">不生成交付提交</dd>
+          </div>
+          <div>
+            <dt>LOG.md</dt>
+            <dd id="gate-log">保留失败原因与现场</dd>
+          </div>
+        </dl>
+
+        <p class="gate-explainer" id="gate-explainer">原负责人保留认领，可以修复后再次申请验收。自由文本验收不会作为命令执行，可执行验收与脚本白名单才会进入绿闸。</p>
+      </div>
+    </section>
+
+    <section class="section architecture-section" id="architecture">
+      <header class="architecture-head">
+        <span class="section-index">03 / 边界</span>
+        <h2>不是另一种聊天壳，<br>是仓库和客户端之间的一层协议。</h2>
+      </header>
+
+      <div class="system-strip" aria-label="relay-mcp 运行路径">
+        <article class="system-node">
+          <span class="node-number">01</span>
+          <h3>你的 AI 客户端</h3>
+          <p>在熟悉的客户端里工作。模型、账号和权限仍由当前客户端负责。</p>
+          <code>MCP or CLI</code>
+        </article>
+
+        <div class="system-arrow" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M5 12h14M14 7l5 5-5 5"/></svg>
+        </div>
+
+        <article class="system-node">
+          <span class="node-number">02</span>
+          <h3>relay-mcp</h3>
+          <p>一个本地 Node 进程。MCP 与命令行共用工具分发、会话引擎和机检规则。</p>
+          <code>dispatch(session)</code>
+        </article>
+
+        <div class="system-arrow" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M5 12h14M14 7l5 5-5 5"/></svg>
+        </div>
+
+        <article class="system-node">
+          <span class="node-number">03</span>
+          <h3>Git 仓库</h3>
+          <p>任务、决定、日志和代码提交都在这里。换客户端不需要迁移另一套云端记忆。</p>
+          <code>TASKS · LOG · Git</code>
+        </article>
+      </div>
+
+      <div class="architecture-foot">
+        <p><strong>本地运行。</strong>不需要托管账号或远端记忆服务。任务文件与代码一起工作，原始会话记录留在本机。</p>
+        <p><strong>合并与推送由人决定。</strong>启用独立工作树时，代码与协议记录分别提交；Relay 不自动合并或推送。</p>
+      </div>
+    </section>
+
+    <section class="section split-section rescue-section" id="rescue">
+      <div class="split-copy">
+        <span class="section-index">04 / 中断恢复</span>
+        <h2>助手掉线了，<br>现场还在。</h2>
+        <p><code>relay_rescue</code> 可以保存中断现场、未提交改动和工作树归属，再交给另一个模型继续。它处理的是可核验的仓库现场，不是把整段聊天复制过去。</p>
+        <ul class="rescue-points">
+          <li>checkpoint 可以先保存现场，不必等中断分类完成。</li>
+          <li>幂等派发约束同一个现场，避免重复启动接管 worker。</li>
+          <li>来源与接手端由配置声明，核心不绑定某个具体产品。</li>
+          <li><code>.relay/rescue/</code> 默认不进入 Git，敏感内容留在本机。</li>
+        </ul>
+        <a class="text-link" href="https://github.com/KentQi/relay-mcp/blob/main/docs/operations.md#中断恢复">
+          查看中断恢复指南
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
+        </a>
+      </div>
+
+      <aside class="rescue-ticket" aria-label="示例接力卡">
+        <div class="ticket-head">
+          <strong>RELAY CARD</strong>
+          <span>local · schema v2</span>
+        </div>
+        <div class="ticket-body">
+          <div class="ticket-cell">
+            <small>task</small>
+            <strong>T042 · CSV 导出乱码</strong>
+          </div>
+          <div class="ticket-cell">
+            <small>interruption</small>
+            <strong>rate_limited</strong>
+          </div>
+          <div class="ticket-cell">
+            <small>source</small>
+            <strong>Claude Code</strong>
+          </div>
+          <div class="ticket-cell">
+            <small>receiver</small>
+            <strong>Codex · fresh</strong>
+          </div>
+          <div class="ticket-cell">
+            <small>workspace</small>
+            <strong>dedicated worktree</strong>
+          </div>
+          <div class="ticket-cell">
+            <small>handoff</small>
+            <strong>card.json · 已锚定</strong>
+          </div>
+        </div>
+        <p class="ticket-foot">示例结构。字段以实际 <code>relay_rescue</code> 输出为准，接管前仍需核对版本、权限与现场归属。</p>
+      </aside>
+    </section>
+
+    <section class="section install-section" id="install">
+      <header class="install-head">
+        <span class="section-index">05 / 接入</span>
+        <h2>先跑一次接力，<br>再接入你的项目。</h2>
+        <p>需要 Git 和 Node.js 22+。无需构建，也没有运行时依赖。下面的命令都在本机执行。</p>
+      </header>
+
+      <div class="install-shell">
+        <div class="install-tabs" role="tablist" aria-label="接入方式">
+          <button class="install-tab" id="tab-trial" type="button" role="tab" aria-selected="true" aria-controls="panel-trial" data-panel="panel-trial">先试一下</button>
+          <button class="install-tab" id="tab-client" type="button" role="tab" aria-selected="false" aria-controls="panel-client" data-panel="panel-client" tabindex="-1">接入 MCP 客户端</button>
+          <button class="install-tab" id="tab-existing" type="button" role="tab" aria-selected="false" aria-controls="panel-existing" data-panel="panel-existing" tabindex="-1">接入已有项目</button>
+        </div>
+
+        <div class="install-panel" id="panel-trial" role="tabpanel" aria-labelledby="tab-trial">
+          <div class="panel-meta">
+            <span>macOS / Linux</span>
+            <span>Node.js 22+</span>
+            <span>只读诊断 + 临时项目</span>
+          </div>
+          <pre class="code-block"><code id="trial-command">git clone https://github.com/KentQi/relay-mcp.git
+cd relay-mcp
+node src/cli.mjs relay_doctor --root .
+
+demo="$(mktemp -d)" || exit 1
+node src/cli.mjs relay_init --root "$demo" --json preset=minimal
+node src/cli.mjs relay_session_start --root "$demo"
+node src/cli.mjs relay_verify --root "$demo"</code></pre>
+          <div class="panel-foot">
+            <p>后半段只在临时目录里初始化 Git、写入示例任务并运行首次验收，不会改动当前仓库。</p>
+            <button class="copy-button" type="button" data-copy-target="trial-command" aria-label="复制试用命令">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
+              <span class="copy-label">复制命令</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="install-panel" id="panel-client" role="tabpanel" aria-labelledby="tab-client" hidden>
+          <div class="panel-meta">
+            <span>支持 mcpServers 的客户端</span>
+            <span>stdio</span>
+            <span>无需全局安装</span>
+          </div>
+          <pre class="code-block"><code id="client-command">{
+  "mcpServers": {
+    "relay-mcp": {
+      "command": "node",
+      "args": ["/absolute/path/to/relay-mcp/src/index.mjs"]
+    }
+  }
+}</code></pre>
+          <div class="panel-foot">
+            <p>把参数改成 relay-mcp 安装目录下的绝对路径，重启客户端后查找 <code>relay_session_start</code>。</p>
+            <button class="copy-button" type="button" data-copy-target="client-command" aria-label="复制客户端配置">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
+              <span class="copy-label">复制配置</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="install-panel" id="panel-existing" role="tabpanel" aria-labelledby="tab-existing" hidden>
+          <div class="panel-meta">
+            <span>先确认工作区干净</span>
+            <span>写入前备份</span>
+            <span>可显式传入 root</span>
+          </div>
+          <pre class="code-block"><code id="existing-command">node src/cli.mjs relay_onboard --root /path/to/project
+node src/cli.mjs relay_session_start --root /path/to/project</code></pre>
+          <div class="panel-foot">
+            <p><code>relay_onboard</code> 会写入项目文件，并可能执行 <code>git add -A</code> 与本地提交。接入后检查 <code>git status</code>，再补齐真实任务与验收条件。</p>
+            <button class="copy-button" type="button" data-copy-target="existing-command" aria-label="复制接入命令">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
+              <span class="copy-label">复制命令</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section safety-section" id="safety">
+      <div class="safety-layout">
+        <div class="safety-intro">
+          <span class="section-index">06 / 边界</span>
+          <h2>本地运行，<br>把边界写在明处。</h2>
+          <p>Relay 处理的是本地仓库里的开发协议。每个写入、检查和接手动作都有明确范围。</p>
+          <div class="source-links" aria-label="项目文档">
+            <a href="https://github.com/KentQi/relay-mcp">GitHub</a>
+            <a href="https://github.com/KentQi/relay-mcp/blob/main/docs/operations.md">操作手册</a>
+            <a href="https://github.com/KentQi/relay-mcp/blob/main/CONTRIBUTING.md">贡献指南</a>
+            <a href="https://github.com/KentQi/relay-mcp/blob/main/SECURITY.md">安全政策</a>
+            <a href="https://github.com/KentQi/relay-mcp/blob/main/LICENSE">Apache-2.0</a>
+          </div>
+        </div>
+
+        <ul class="safety-list">
+          <li>
+            <span class="item-no">01</span>
+            <div>
+              <h3>本地小引擎</h3>
+              <p>Node.js 22+ 即可运行，没有第三方运行时依赖。模型和账号仍由你的客户端提供，Relay 只读写项目仓库。</p>
+            </div>
+          </li>
+          <li>
+            <span class="item-no">02</span>
+            <div>
+              <h3>写入前先保留退路</h3>
+              <p>接入与迁移会先备份既有入口文件；任务工作树把执行目录与协议控制面分开，清理默认只预览。</p>
+            </div>
+          </li>
+          <li>
+            <span class="item-no">03</span>
+            <div>
+              <h3>验收命令有边界</h3>
+              <p>自由文本验收不会作为命令执行。只有任务声明的测试路径，以及你信任并明确配置的命令，才会进入出场绿闸。</p>
+            </div>
+          </li>
+          <li>
+            <span class="item-no">04</span>
+            <div>
+              <h3>敏感现场默认留在本机</h3>
+              <p>原始会话、接力单与中断快照不自动进入 Git。公开反馈前仍需自行删除个人路径、凭据和会话原文。</p>
+            </div>
+          </li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-main">
+      <div class="footer-brand">
+        <svg class="brand-mark" viewBox="0 0 28 28" aria-hidden="true">
+          <rect x="1" y="1" width="26" height="26" rx="7" fill="currentColor"/>
+          <path d="M8 19 19.5 8.5" stroke="var(--bg)" stroke-width="2.2" stroke-linecap="round"/>
+          <circle cx="7.5" cy="19.5" r="3.1" fill="#f07044"/>
+          <circle cx="20.5" cy="8.5" r="3.1" fill="#7c9aff"/>
+        </svg>
+        <div>
+          <strong>relay-mcp</strong>
+          <span>仓库即交接棒。</span>
+        </div>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/KentQi/relay-mcp/blob/main/README.md">README</a>
+        <a href="https://github.com/KentQi/relay-mcp/blob/main/docs/operations.md">操作手册</a>
+        <a href="https://github.com/KentQi/relay-mcp/issues">Issues</a>
+        <a href="https://github.com/KentQi/relay-mcp/blob/main/LICENSE">Apache-2.0</a>
+      </div>
+    </div>
+    <p class="footer-legal">Copyright © 2026 KentQi. 以 Apache License 2.0 发布。再分发时请保留 LICENSE、NOTICE 与历史 MIT 许可说明。</p>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const root = document.documentElement;
+      const reducedMotionQuery = matchMedia('(prefers-reduced-motion: reduce)');
+      const reducedMotion = () => reducedMotionQuery.matches;
+      const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+      const animateText = (elements) => {
+        if (reducedMotion() || typeof Element.prototype.animate !== 'function') return;
+        for (const element of elements) {
+          element.animate(
+            [
+              { opacity: 0.32, transform: 'translateY(4px)' },
+              { opacity: 1, transform: 'translateY(0)' }
+            ],
+            { duration: 210, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }
+          );
+        }
+      };
+
+      const themeToggle = document.getElementById('theme-toggle');
+      const themeColor = document.getElementById('theme-color');
+      const updateThemeUI = () => {
+        const isDark = root.dataset.theme === 'dark';
+        themeToggle.setAttribute('aria-label', isDark ? '切换到浅色模式' : '切换到深色模式');
+        themeToggle.title = isDark ? '切换到浅色模式' : '切换到深色模式';
+        themeColor.setAttribute('content', isDark ? '#0c0e12' : '#f3f0e8');
+      };
+
+      updateThemeUI();
+      themeToggle.addEventListener('click', () => {
+        const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
+        root.dataset.theme = next;
+        try {
+          localStorage.setItem('relay-theme', next);
+        } catch {}
+        updateThemeUI();
+      });
+
+      const systemThemeQuery = matchMedia('(prefers-color-scheme: dark)');
+      systemThemeQuery.addEventListener?.('change', (event) => {
+        let saved = null;
+        try {
+          saved = localStorage.getItem('relay-theme');
+        } catch {}
+        if (saved === 'light' || saved === 'dark') return;
+        root.dataset.theme = event.matches ? 'dark' : 'light';
+        updateThemeUI();
+      });
+
+      const header = document.getElementById('site-header');
+      const updateHeader = () => header.classList.toggle('is-scrolled', scrollY > 12);
+      updateHeader();
+      addEventListener('scroll', updateHeader, { passive: true });
+
+      const toast = document.getElementById('toast');
+      let toastTimer = 0;
+      const showToast = (message) => {
+        toast.textContent = message;
+        toast.classList.add('is-visible');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toast.classList.remove('is-visible'), 1800);
+      };
+
+      const copyText = async (text) => {
+        if (navigator.clipboard?.writeText && isSecureContext) {
+          try {
+            await navigator.clipboard.writeText(text);
+            return true;
+          } catch {}
+        }
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        let ok = false;
+        try {
+          ok = document.execCommand('copy');
+        } catch {}
+        area.remove();
+        return ok;
+      };
+
+      for (const button of document.querySelectorAll('[data-copy-target]')) {
+        button.addEventListener('click', async () => {
+          const target = document.getElementById(button.dataset.copyTarget);
+          if (!target) return;
+          const ok = await copyText(target.textContent.trim());
+          if (!ok) {
+            showToast('复制失败，请手动选择文本');
+            return;
+          }
+          const label = button.querySelector('.copy-label');
+          const original = label.textContent;
+          button.classList.add('is-copied');
+          label.textContent = '已复制';
+          showToast('命令已复制');
+          setTimeout(() => {
+            button.classList.remove('is-copied');
+            label.textContent = original;
+          }, 1600);
+        });
+      }
+
+      const gateModes = {
+        fail: {
+          tone: 'bad',
+          headline: '已阻断交付',
+          task: '保持进行中',
+          accept: '1 项检查失败',
+          commit: '不生成交付提交',
+          log: '保留失败原因与现场',
+          explain: '原负责人保留认领，可以修复后再次申请验收。自由文本验收不会作为命令执行，可执行验收与脚本白名单才会进入绿闸。'
+        },
+        pass: {
+          tone: 'good',
+          headline: '验收通过',
+          task: '登记为已完成',
+          accept: '规则与测试全部通过',
+          commit: '任务分支 + 协议记录双提交',
+          log: '写入摘要、负结果与下一步',
+          explain: '启用工作树时，代码和控制面各产生一次提交；单根模式只提交一次。是否合并、何时推送仍由维护者决定。'
+        }
+      };
+
+      const gateStatus = document.getElementById('gate-status');
+      const gateElements = [
+        gateStatus,
+        document.getElementById('gate-headline'),
+        document.getElementById('gate-task'),
+        document.getElementById('gate-accept'),
+        document.getElementById('gate-commit'),
+        document.getElementById('gate-log'),
+        document.getElementById('gate-explainer')
+      ];
+
+      const setGateMode = (mode) => {
+        const next = gateModes[mode];
+        if (!next) return;
+        for (const button of document.querySelectorAll('[data-gate-choice]')) {
+          button.setAttribute('aria-pressed', String(button.dataset.gateChoice === mode));
+        }
+        gateStatus.dataset.tone = next.tone;
+        document.getElementById('gate-headline').textContent = next.headline;
+        document.getElementById('gate-task').textContent = next.task;
+        document.getElementById('gate-accept').textContent = next.accept;
+        document.getElementById('gate-commit').textContent = next.commit;
+        document.getElementById('gate-log').textContent = next.log;
+        document.getElementById('gate-explainer').textContent = next.explain;
+        animateText(gateElements);
+      };
+
+      for (const button of document.querySelectorAll('[data-gate-choice]')) {
+        button.addEventListener('click', () => setGateMode(button.dataset.gateChoice));
+      }
+
+      const installTabs = [...document.querySelectorAll('[role="tab"]')];
+      const installPanels = [...document.querySelectorAll('[role="tabpanel"]')];
+      const activateInstallTab = (tab, focus = false) => {
+        for (const item of installTabs) {
+          const selected = item === tab;
+          item.setAttribute('aria-selected', String(selected));
+          item.tabIndex = selected ? 0 : -1;
+          if (selected && focus) item.focus();
+        }
+        for (const panel of installPanels) {
+          const selected = panel.id === tab.dataset.panel;
+          panel.hidden = !selected;
+          if (selected && !reducedMotion() && typeof Element.prototype.animate === 'function') {
+            panel.animate(
+              [
+                { opacity: 0, transform: 'translateY(4px)' },
+                { opacity: 1, transform: 'translateY(0)' }
+              ],
+              { duration: 190, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }
+            );
+          }
+        }
+      };
+
+      for (const tab of installTabs) {
+        tab.addEventListener('click', () => activateInstallTab(tab));
+        tab.addEventListener('keydown', (event) => {
+          const index = installTabs.indexOf(tab);
+          let next = index;
+          if (event.key === 'ArrowRight') next = (index + 1) % installTabs.length;
+          else if (event.key === 'ArrowLeft') next = (index - 1 + installTabs.length) % installTabs.length;
+          else if (event.key === 'Home') next = 0;
+          else if (event.key === 'End') next = installTabs.length - 1;
+          else return;
+          event.preventDefault();
+          activateInstallTab(installTabs[next], true);
+        });
+      }
+
+      const stations = [
+        {
+          name: 'Claude Code',
+          index: '01 / 03',
+          kicker: 'Claude Code · 已留下现场',
+          title: '改动完成了，但验收还没通过',
+          body: 'Relay 保留任务认领，不登记完成，也不生成交付提交。失败结果和下一步会一起写进仓库。',
+          command: 'relay_session_start',
+          branch: 'branch: relay/T042',
+          taskLine: '- [~] T042 修复 CSV 导出乱码',
+          taskChip: '进行中',
+          taskTone: 'active',
+          logLine: '验收失败 · 下一步：检查编码边界',
+          logChip: '已记录',
+          logTone: 'neutral',
+          gateLine: 'npm test · 1 项未通过',
+          gateChip: '未通过',
+          gateTone: 'bad'
+        },
+        {
+          name: 'Codex',
+          index: '02 / 03',
+          kicker: 'Codex · 正在接手',
+          title: '不用重讲背景，直接接着失败原因做',
+          body: '新会话读取项目简报、决定和最近日志，复用已经确认的路径，只处理仍然待验证的部分。',
+          command: 'relay_claim --json task=T042 model=codex',
+          branch: 'branch: relay/T042',
+          taskLine: '- [~] T042 修复 CSV 导出乱码',
+          taskChip: '进行中',
+          taskTone: 'active',
+          logLine: '已读取：编码决定与上次失败记录',
+          logChip: '已同步',
+          logTone: 'good',
+          gateLine: '准备重新运行验收',
+          gateChip: '检查中',
+          gateTone: 'active'
+        },
+        {
+          name: 'Kimi Code',
+          index: '03 / 03',
+          kicker: 'Kimi Code · 下一棒',
+          title: '任务已经交付，下一位从记录开始',
+          body: '完成记录写清改动、验收证据和下一步。维护者审核任务分支后，再决定是否合并与推送。',
+          command: 'relay_recall --json query=CSV',
+          branch: 'branch: main',
+          taskLine: '- [x] T042 修复 CSV 导出乱码',
+          taskChip: '已完成',
+          taskTone: 'good',
+          logLine: '下一步：T043 补充导出回归测试',
+          logChip: '已交接',
+          logTone: 'good',
+          gateLine: '规则与测试全部通过',
+          gateChip: '通过',
+          gateTone: 'good'
+        }
+      ];
+
+      const rail = document.getElementById('handoff-rail');
+      const baton = document.getElementById('relay-baton');
+      const railProgress = document.getElementById('rail-progress');
+      const stopEls = [...document.querySelectorAll('.rail-stops i')];
+      const dockEls = [...document.querySelectorAll('.agent-dock')];
+      const stageIndex = document.getElementById('stage-index');
+      const readoutKicker = document.getElementById('readout-kicker');
+      const readoutTitle = document.getElementById('readout-title');
+      const readoutBody = document.getElementById('readout-body');
+      const readoutCommand = document.getElementById('readout-command');
+      const repoBranch = document.getElementById('repo-branch');
+      const taskLine = document.getElementById('task-line');
+      const logLine = document.getElementById('log-line');
+      const gateLine = document.getElementById('gate-line');
+      const taskChip = document.getElementById('task-chip');
+      const logChip = document.getElementById('log-chip');
+      const gateChip = document.getElementById('gate-chip');
+      const changingElements = [
+        stageIndex,
+        readoutKicker,
+        readoutTitle,
+        readoutBody,
+        readoutCommand,
+        repoBranch,
+        taskLine,
+        logLine,
+        gateLine,
+        taskChip,
+        logChip,
+        gateChip
+      ];
+
+      const stopPositions = [0, 0, 0];
+      let railWidth = 0;
+      let currentX = 0;
+      let currentStation = 0;
+      let pointerId = null;
+      let dragStartPointer = 0;
+      let dragStartX = 0;
+      let pointerHistory = [];
+      let rafId = 0;
+      let motionVelocity = 0;
+      let dragging = false;
+
+      const nearestStation = (x) => {
+        let best = 0;
+        let distance = Infinity;
+        for (let i = 0; i < stopPositions.length; i += 1) {
+          const next = Math.abs(x - stopPositions[i]);
+          if (next < distance) {
+            distance = next;
+            best = i;
+          }
+        }
+        return best;
+      };
+
+      const paintBaton = (x) => {
+        currentX = x;
+        baton.style.transform = `translate3d(${x}px, 0, 0)`;
+        const min = stopPositions[0];
+        const max = stopPositions[stopPositions.length - 1];
+        const clamped = clamp(x, min, max);
+        railProgress.style.width = `${Math.max(0, clamped - min)}px`;
+        const nearest = nearestStation(x);
+        stopEls.forEach((stop, index) => {
+          stop.classList.toggle('is-passed', clamped >= stopPositions[index] - 1);
+          stop.classList.toggle('is-active', index === nearest);
+        });
+      };
+
+      const renderStation = (index, animate = false) => {
+        const station = stations[index];
+        currentStation = index;
+        stageIndex.textContent = station.index;
+        readoutKicker.textContent = station.kicker;
+        readoutTitle.textContent = station.title;
+        readoutBody.textContent = station.body;
+        readoutCommand.textContent = station.command;
+        repoBranch.textContent = station.branch;
+        taskLine.textContent = station.taskLine;
+        logLine.textContent = station.logLine;
+        gateLine.textContent = station.gateLine;
+        taskChip.textContent = station.taskChip;
+        taskChip.dataset.tone = station.taskTone;
+        logChip.textContent = station.logChip;
+        logChip.dataset.tone = station.logTone;
+        gateChip.textContent = station.gateChip;
+        gateChip.dataset.tone = station.gateTone;
+        dockEls.forEach((dock, dockIndex) => {
+          const active = dockIndex === index;
+          dock.classList.toggle('is-active', active);
+          dock.setAttribute('aria-pressed', String(active));
+        });
+        baton.setAttribute('aria-valuenow', String(index));
+        baton.setAttribute('aria-valuetext', station.name);
+        if (animate) animateText(changingElements);
+      };
+
+      const stopAnimation = () => {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        return motionVelocity;
+      };
+
+      const rubberband = (overshoot, dimension, constant = 0.55) =>
+        (overshoot * dimension * constant) / (dimension + constant * Math.abs(overshoot));
+
+      const projectMomentum = (velocity, deceleration = 0.998) =>
+        (velocity / 1000) * deceleration / (1 - deceleration);
+
+      const springTo = (targetIndex, initialVelocity = 0) => {
+        stopAnimation();
+        const targetX = stopPositions[targetIndex];
+        if (reducedMotion()) {
+          paintBaton(targetX);
+          renderStation(targetIndex, false);
+          motionVelocity = 0;
+          return;
+        }
+        const response = 0.42;
+        const omega = (2 * Math.PI) / response;
+        const stiffness = omega * omega;
+        const dampingRatio = Math.abs(initialVelocity) > 420 ? 0.84 : 1;
+        const damping = 2 * dampingRatio * omega;
+        let x = currentX;
+        let velocity = clamp(initialVelocity, -2200, 2200);
+        let previous = performance.now();
+        let displayedStation = currentStation;
+
+        const tick = (now) => {
+          const elapsed = Math.min((now - previous) / 1000, 0.032);
+          previous = now;
+          const steps = Math.max(1, Math.ceil(elapsed / (1 / 240)));
+          const step = elapsed / steps;
+          for (let i = 0; i < steps; i += 1) {
+            const acceleration = -stiffness * (x - targetX) - damping * velocity;
+            velocity += acceleration * step;
+            x += velocity * step;
+          }
+          motionVelocity = velocity;
+          paintBaton(x);
+          const nearest = nearestStation(x);
+          if (nearest !== displayedStation) {
+            displayedStation = nearest;
+            renderStation(nearest, true);
+          }
+          if (Math.abs(x - targetX) < 0.35 && Math.abs(velocity) < 4) {
+            paintBaton(targetX);
+            renderStation(targetIndex, false);
+            motionVelocity = 0;
+            rafId = 0;
+            return;
+          }
+          rafId = requestAnimationFrame(tick);
+        };
+        rafId = requestAnimationFrame(tick);
+      };
+
+      const goToStation = (index) => {
+        const next = clamp(index, 0, stations.length - 1);
+        renderStation(next, true);
+        springTo(next, Math.abs(motionVelocity) > 300 ? motionVelocity * 0.25 : 0);
+      };
+
+      const measureRail = () => {
+        railWidth = rail.getBoundingClientRect().width;
+        stopPositions[0] = railWidth / 6;
+        stopPositions[1] = railWidth / 2;
+        stopPositions[2] = (railWidth * 5) / 6;
+        if (!dragging) {
+          stopAnimation();
+          paintBaton(stopPositions[currentStation]);
+          motionVelocity = 0;
+        }
+      };
+
+      dockEls.forEach((dock) => {
+        dock.addEventListener('click', () => goToStation(Number(dock.dataset.station)));
+      });
+
+      baton.addEventListener('pointerdown', (event) => {
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        stopAnimation();
+        dragging = true;
+        pointerId = event.pointerId;
+        dragStartPointer = event.clientX;
+        dragStartX = currentX;
+        pointerHistory = [{ x: currentX, t: performance.now() }];
+        baton.classList.add('is-dragging');
+        baton.setPointerCapture(pointerId);
+        event.preventDefault();
+      });
+
+      baton.addEventListener('pointermove', (event) => {
+        if (!dragging || event.pointerId !== pointerId) return;
+        const min = stopPositions[0];
+        const max = stopPositions[stopPositions.length - 1];
+        const span = max - min;
+        let nextX = dragStartX + (event.clientX - dragStartPointer);
+        if (nextX < min) nextX = min - rubberband(min - nextX, span);
+        else if (nextX > max) nextX = max + rubberband(nextX - max, span);
+        paintBaton(nextX);
+        const now = performance.now();
+        pointerHistory.push({ x: nextX, t: now });
+        while (pointerHistory.length > 2 && now - pointerHistory[0].t > 120) {
+          pointerHistory.shift();
+        }
+        const nearest = nearestStation(clamp(nextX, min, max));
+        if (nearest !== currentStation) renderStation(nearest, true);
+      });
+
+      const finishDrag = (event, cancelled = false) => {
+        if (!dragging || event.pointerId !== pointerId) return;
+        dragging = false;
+        baton.classList.remove('is-dragging');
+        try {
+          baton.releasePointerCapture(pointerId);
+        } catch {}
+        pointerId = null;
+
+        let velocity = 0;
+        if (!cancelled) {
+          const cutoff = performance.now() - 120;
+          pointerHistory = pointerHistory.filter((point) => point.t >= cutoff);
+        }
+        if (!cancelled && pointerHistory.length > 1) {
+          const first = pointerHistory[0];
+          const last = pointerHistory[pointerHistory.length - 1];
+          const elapsed = (last.t - first.t) / 1000;
+          if (elapsed > 0.005) velocity = (last.x - first.x) / elapsed;
+        }
+        const min = stopPositions[0];
+        const max = stopPositions[stopPositions.length - 1];
+        const projected = clamp(currentX, min, max) + projectMomentum(velocity);
+        const target = nearestStation(clamp(projected, min, max));
+        renderStation(target, true);
+        springTo(target, velocity);
+      };
+
+      baton.addEventListener('pointerup', (event) => finishDrag(event));
+      baton.addEventListener('pointercancel', (event) => finishDrag(event, true));
+      baton.addEventListener('keydown', (event) => {
+        let next = currentStation;
+        if (event.key === 'ArrowLeft') next -= 1;
+        else if (event.key === 'ArrowRight') next += 1;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = stations.length - 1;
+        else return;
+        event.preventDefault();
+        goToStation(next);
+      });
+
+      const resizeObserver = new ResizeObserver(measureRail);
+      resizeObserver.observe(rail);
+      renderStation(0, false);
+      measureRail();
+
+      document.addEventListener('click', (event) => {
+        const menu = document.querySelector('.mobile-menu[open]');
+        if (menu && !menu.contains(event.target)) menu.removeAttribute('open');
+      });
+
+      for (const link of document.querySelectorAll('.mobile-menu-panel a')) {
+        link.addEventListener('click', () => {
+          link.closest('details')?.removeAttribute('open');
+        });
+      }
+
+      document.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape') return;
+        const menu = document.querySelector('.mobile-menu[open]');
+        if (menu) {
+          menu.removeAttribute('open');
+          menu.querySelector('summary')?.focus();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

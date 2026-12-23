@@ -9,7 +9,7 @@ Thank you for your interest in relay-mcp! The project dogfoods its own relay pro
 1. **进场**:通读根目录 `START.md`,跑 `./verify` 确认全绿;
 2. **认领**:从 `TASKS.md` 待办区选任务(或与维护者讨论新任务,必须带可判定的 `验收:` 行),开工前 `relay_claim`(或手动把任务行标为 `[~] (你的名字, 日期)`);
 3. **实现**:小步提交;引擎源码在 `src/`,模板在 `templates/`(模板运行时读取,改模板=改规范,走 `DECISIONS.md`);
-4. **自验**:`npm test`(端到端冒烟,81+ 断言)必须全绿;改动涉及 Node 版本行为时,至少在两个 Node 大版本上各跑一遍;
+4. **自验**:运行 `npm test` 和 `./verify`。暂存后运行 `node scripts/check-public-tree.mjs`，检查 Git 跟踪的本地文件和文档中的个人路径。另请人工检查差异与验收记录，移除凭据和原始会话内容;改动涉及 Node 版本行为时,至少在两个 Node 大版本上各跑一遍;
 5. **出场**:PR 描述写清"做了什么/为什么/验收证据(命令输出)";所有 CI 检查绿 + 维护者 review 通过后合并;
 6. **不绿不合并**:CI 红的 PR 不会被看第二眼——这不是态度,是协议。
 
@@ -17,9 +17,26 @@ Thank you for your interest in relay-mcp! The project dogfoods its own relay pro
 
 - **零运行时依赖**:只用 `node:` 内置模块,禁止引入任何 npm 依赖(开发工具除外);
 - **模板即真相**:项目脚手架/入口文件的内容只改 `templates/`,生成的文件是投影,不要直接改投影侧样例;
-- **规则改动走修宪**:新增/修改检查器(R1–R13)必须同步 docs-design/CONTRACT.md 的规则表、AGENTS 模板与 README,多处一致才算完整;
+- **规则改动走修宪**:新增/修改检查器(R1–R13)必须同步 docs-design/CONTRACT.md 的规则表、AGENTS 模板与操作手册,多处一致才算完整;
 - **非破坏铁律**:任何写盘操作对已存在的用户文件必须先备份(`*.relay-bak-*`),永不删除。
 
 ## 报告问题
 
 用 Issue 模板。涉及安全漏洞请走 `SECURITY.md`,不要公开 Issue。
+
+## 更新项目介绍页与示意图
+
+项目首页 `docs/index.html` 是项目自行维护的单文件页面，直接修改 HTML、CSS 和原生 JavaScript。它不依赖外部运行时、第三方字体或生成器模板。修改后检查桌面与手机布局、浅色与深色、减少动态效果模式，以及接力拖动、验收切换、安装标签和复制按钮，再运行 `node scripts/check-public-tree.mjs`。
+
+README 的两张示意图 `docs/diagrams/workflow.svg` 与 `docs/diagrams/architecture.svg` 同样是项目自行维护的手写 SVG。只使用系统字体，不依赖生成器、模板、外部字体或嵌入脚本。修改时直接编辑 SVG，保留 `role="img"`、`aria-labelledby`、`data-relay-diagram="original"` 与对应的标题和描述，并核对图意仍与源码一致。
+
+`node scripts/check-public-tree.mjs` 同时供本地与 CI 使用。它会拒绝第三方生成器品牌、运行时标记、生成源文件、外部字体或其他回流内容；不要绕过检查，也不要在仓库里保留生成器导出物。
+
+## 许可与再分发
+
+- **提交贡献**。请确认你有权提交这些内容。依 [Apache-2.0 第 5 条](LICENSE)，有意提交给项目以供纳入的贡献默认按 Apache-2.0 授权，明确声明其他条款或另有协议的情形按相应约定处理。引入第三方材料时，请给出来源、版本、适用许可和修改说明。
+- **分发副本**。随源码或制品提供完整的 `LICENSE`，保留相关署名、版权、专利和商标声明。本项目的 [NOTICE](docs/legal/NOTICE) 和[历史 MIT 授权](docs/legal/LICENSE-MIT) 随分发包提供。修改后再分发时，请在每个修改过的文件中醒目标明已经修改，并按第 4 条保留适用的 NOTICE 内容。
+- **发布图文**。本仓库的首页与两张 SVG 均由项目自行维护，不含第三方生成器资源。若引入新的第三方图文、字体或图标，先记录来源、版本、许可、修改与所需声明，并同步更新[第三方材料清单](docs/legal/THIRD_PARTY_NOTICES.txt)。Apache-2.0 的商标条款见第 6 条。
+- **发布前检查**。运行 `node scripts/smoke-plugin.mjs` 核对声明、许可全文和打包清单，再运行 `npm test` 与 `./verify`。本项目不向 npm 发布。未经明确授权，请勿替历史贡献者承诺新增专利授权。
+
+Unless explicitly stated otherwise, contributions intentionally submitted for inclusion are licensed under Apache-2.0, subject to any separate agreement. Keep applicable notices, the original MIT grant and a copy of the license with redistributions. Mark modified files and record required notices for any third-party material you add.

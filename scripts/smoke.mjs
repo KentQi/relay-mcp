@@ -3,6 +3,7 @@
 // 场景 A: 0→1 init → session_start → claim → session_end → verify → sync(+漂移)
 // 场景 B: 老项目 onboard → session_start → verify
 // 场景 C: 绿闸负向(制造 R4 违规 → session_end 必须拒绝且不提交)
+import { legacyToolsFor } from './fixtures/collab/legacy-tools.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,9 +12,6 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const LEGACY_TOOLS = JSON.parse(
-  readFileSync(path.join(RELAY, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json'), 'utf8'),
-);
 const proc = spawn('node', ['src/index.mjs'], { cwd: RELAY, stdio: ['pipe', 'pipe', 'pipe'] });
 proc.stderr.on('data', d => process.stderr.write(`[srv] ${d}`));
 
@@ -57,7 +55,7 @@ try {
   const names = exposedTools.map(t => t.name);
   ok(names.length === 16 && names.includes('relay_worktree_cleanup') && names.includes('relay_doctor') && names.includes('relay_recall') && names.includes('relay_get') && names.includes('relay_archive_log') && names.includes('relay_rescue') && names.includes('relay_collab'), 'tools/list = 16 个工具(含 worktree 清理、doctor、recall/get、归档、抢救、协作)', `got ${names.length}`);
   ok(
-    JSON.stringify(exposedTools.slice(0, 15)) === JSON.stringify(LEGACY_TOOLS.tools),
+    JSON.stringify(exposedTools.slice(0, 15)) === JSON.stringify(legacyToolsFor(exposedTools)),
     '旧 15 个工具名称与 schema 逐项保持基线',
   );
 

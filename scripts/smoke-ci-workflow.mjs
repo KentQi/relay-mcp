@@ -90,6 +90,10 @@ const REQUIRED_WORKFLOW_JOBS = Object.freeze({
   'workflow-hygiene': Object.freeze([
     Object.freeze({ uses: CHECKOUT_ACTION }),
     Object.freeze({ uses: SETUP_NODE_ACTION }),
+    Object.freeze({
+      name: 'Check public files for local state and personal paths',
+      run: 'node scripts/check-public-tree.mjs',
+    }),
     Object.freeze({ name: 'Check whitespace and conflict markers' }),
   ]),
   core: Object.freeze([
@@ -483,7 +487,7 @@ test('npm test composes test:core and runs workflow checks before the complete c
   assert.match(packageJson.scripts.test, /^npm run test:core && npm run test:collab$/);
 });
 
-test('standard CI uses explicit per-OS matrix rows without CI_RUNNER', () => {
+test('only trusted main pushes can override the Linux x64 core runner', () => {
   const ci = read(CI_PATH);
   const core = jobBlock(ci, 'core');
 
@@ -492,14 +496,15 @@ test('standard CI uses explicit per-OS matrix rows without CI_RUNNER', () => {
     /^on:\r?\n  push:\r?\n    branches:\r?\n      - main\r?\n  pull_request:\r?\n  merge_group:/m,
   );
   assert.doesNotMatch(ci, /^  push:\r?\n  pull_request:/m);
-  assert.doesNotMatch(ci, /CI_RUNNER|vars\.CI_RUNNER/);
+  const runner = "runs-on: ${{ github.event_name == 'push' && github.repository == 'KentQi/relay-mcp' && github.ref == 'refs/heads/main' && matrix.platform == 'linux' && matrix.arch == 'x64' && vars.CI_RUNNER || matrix.runner }}";
+  assert.deepEqual(core.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith('runs-on:')), [runner]);
+  assert.doesNotMatch(ci.replace(runner, ''), /CI_RUNNER/);
   for (const job of ['workflow-hygiene', 'core', 'collab-protocol', 'collab-fence']) {
     assert.doesNotMatch(jobBlock(ci, job), /^ +continue-on-error:/m);
   }
   assert.doesNotMatch(ci, /^    paths:/m);
 
   assert.match(core, /name: relay-core-\$\{\{ matrix\.os \}\}-\$\{\{ matrix\.arch \}\}-node\$\{\{ matrix\.node \}\}/);
-  assert.match(core, /runs-on: \$\{\{ matrix\.runner \}\}/);
   assert.match(core, /fail-fast: false/);
   assert.match(core, /- \{os: linux, platform: linux, arch: x64, node: 22, runner: ubuntu-24\.04\}/);
   assert.match(core, /- \{os: linux, platform: linux, arch: x64, node: 24, runner: ubuntu-24\.04\}/);
@@ -1082,7 +1087,7 @@ test('Linux full gate check rejects commented and disabled workflow steps', () =
     '        continue-on-error: false\n' + command)), true);
 });
 
-test('CI_RUNNER is isolated to a trusted manual maintenance workflow', () => {
+test('manual CI_RUNNER maintenance is restricted to this repository and main', () => {
   const maintenance = read(MAINTENANCE_PATH);
 
   assert.match(maintenance, /^on:\r?\n  workflow_dispatch:/m);

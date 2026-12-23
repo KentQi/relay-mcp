@@ -2,18 +2,13 @@
 // v1.7.0 上下文预算回归:tools/list 是每个会话都要付出的固定成本,
 // 规则条文应留在 relay_rules / relay://protocol(按需读取),不膨胀工具描述。
 // 预算按近似 token 计,不引入 tokenizer 依赖。超了要么压缩描述,要么把内容搬进资源。
+import { legacyToolsFor } from './fixtures/collab/legacy-tools.mjs';
 import { TOOLS, RESOURCES, PROMPTS, dispatch } from '../src/contract.mjs';
 import { renderCommitMessage, evidenceSummary, commitTemplateUsesAnchors } from '../src/engines/session.mjs';
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 const BUDGET_TOKENS = 4096;
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const LEGACY_TOOLS = JSON.parse(
-  readFileSync(path.join(ROOT, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json'), 'utf8'),
-);
-const LEGACY_NAMES = LEGACY_TOOLS.tools.map((tool) => tool.name);
+const baseline = legacyToolsFor(TOOLS);
+const LEGACY_NAMES = baseline.map((tool) => tool.name);
 const EXPECTED_TOOLS = [
   'relay_init', 'relay_onboard', 'relay_sync', 'relay_session_start', 'relay_session_end',
   'relay_verify', 'relay_restructure', 'relay_claim', 'relay_worktree_cleanup', 'relay_archive_log',
@@ -57,8 +52,8 @@ try {
   console.log('\n== 形状与完整性(压缩不得伤可用性)==');
   ok(TOOLS.length === 16, '工具数 = 16', String(TOOLS.length));
   ok(
-    JSON.stringify(TOOLS.slice(0, 15)) === JSON.stringify(LEGACY_TOOLS.tools),
-    '旧 15 个工具名称与 schema 保持 P0 基线',
+    JSON.stringify(TOOLS.slice(0, 15)) === JSON.stringify(baseline),
+    '旧 15 个工具匹配原始或 T095 基线',
   );
   ok(
     JSON.stringify(TOOLS.map((tool) => tool.name)) === JSON.stringify([...LEGACY_NAMES, 'relay_collab']),

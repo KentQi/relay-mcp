@@ -1,0 +1,12 @@
+relay-mcp
+Copyright (c) 2026 kent (kirroyu@126.com)
+https://github.com/KentQi/relay-mcp
+
+This distribution is licensed under the Apache License, Version 2.0.
+See LICENSE at the repository root.
+
+The pre-transition code and documentation through commit
+15ca500271939278486a3e5b138fb002c674cfaa were distributed under MIT.
+Their original copyright and permission notice is preserved in LICENSE-MIT
+beside this file. Earlier releases keep their original terms. This change
+does not assert any additional patent grant on behalf of prior contributors.
