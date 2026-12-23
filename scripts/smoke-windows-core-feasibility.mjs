@@ -5,6 +5,7 @@
 // prefix. The full case targets Windows x64. Set
 // RELAY_WINDOWS_FEASIBILITY_REQUIRE_NATIVE=1 to fail on an unsupported host.
 // Repositories, rescue cards, and process probes are local fixtures.
+import { legacyToolsFor } from './fixtures/collab/legacy-tools.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
@@ -34,7 +35,6 @@ import test from 'node:test';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MCP_ENTRY = path.join(RELAY, 'src', 'index.mjs');
-const LEGACY_TOOLS = path.join(RELAY, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json');
 const WINDOWS = process.platform === 'win32';
 const NATIVE_TARGET = WINDOWS && process.arch === 'x64';
 const REQUIRE_NATIVE = process.env.RELAY_WINDOWS_FEASIBILITY_REQUIRE_NATIVE === '1';
@@ -279,7 +279,7 @@ const toolDiscovery = async (mcp) => {
   const listed = await mcp.request('tools/list', {});
   const tools = listed?.tools || [];
   assert.equal(tools.length, 16);
-  assert.deepEqual(tools.slice(0, 15), readJson(LEGACY_TOOLS).tools);
+  assert.deepEqual(tools.slice(0, 15), legacyToolsFor(tools));
   const payload = JSON.stringify({ tools });
   let ascii = 0;
   let nonAscii = 0;

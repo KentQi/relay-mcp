@@ -12,6 +12,7 @@
 //      因此不提供 degrade,只给「重新 capture/checkpoint」的可执行指引(测试即文档);
 //   7) manifest.rescue.receivers 声明式 receiver 端到端(生产配置路径,非 _receivers 测试钩子);
 //   8) renderCard 的 transcript 派生文本使用卡片级脱敏:sk-or-v1-* 不得在 show/takeover 原文出现。
+import { legacyToolsFor } from './fixtures/collab/legacy-tools.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -24,9 +25,6 @@ import { fileURLToPath } from 'node:url';
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
 const FIXTURES = path.join(RELAY, 'scripts', 'fixtures', 'rescue');
-const LEGACY_TOOLS = JSON.parse(
-  readFileSync(path.join(RELAY, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json'), 'utf8'),
-);
 const ACCEPTANCE = 'test:scripts/compat-acceptance.test.mjs';
 
 let pass = 0;
@@ -222,8 +220,8 @@ try {
     const names = tools.map((t) => t.name);
     ok(tools.length === 16 && names.includes('relay_collab'), 'MCP tools/list 恰好 16 个工具且含 relay_collab', `got ${tools.length}:${names.join(',')}`);
     ok(
-      JSON.stringify(tools.slice(0, 15)) === JSON.stringify(LEGACY_TOOLS.tools),
-      'MCP 实际暴露的旧 15 个工具名称与 schema 逐项匹配 P0 基线',
+      JSON.stringify(tools.slice(0, 15)) === JSON.stringify(legacyToolsFor(tools)),
+      'MCP 实际暴露的旧 15 个工具名称与 schema 逐项匹配原始或 T095 基线',
     );
     ok(new Set(names).size === names.length, '工具名不重复');
     ok(names.includes('relay_rescue') && !names.some((n) => n.startsWith('relay_rescue_') && n !== 'relay_rescue'),

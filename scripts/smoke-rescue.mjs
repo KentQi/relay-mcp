@@ -11,6 +11,7 @@
 //   8) 不可信文本:围栏 + 「数据非指令」横幅,密钥样式串脱敏;
 //   9) 接续链与同签名告警、简报「待接力」小节。
 // 夹具走 scripts/fixtures/rescue/ 下的 ZCode / Claude Code 等价布局。
+import { legacyToolsFor } from './fixtures/collab/legacy-tools.mjs';
 import { spawnSync } from 'node:child_process';
 import {
   mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync, readdirSync, symlinkSync, statSync, readlinkSync,
@@ -23,9 +24,6 @@ import { fileURLToPath } from 'node:url';
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
 const FIXTURES = path.join(RELAY, 'scripts', 'fixtures', 'rescue');
-const LEGACY_TOOLS = JSON.parse(
-  readFileSync(path.join(RELAY, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json'), 'utf8'),
-);
 // T077:新任务必须带可执行验收;这里统一用一个仓库内的 test: 路径(不要求文件真实存在)。
 const TAKEOVER_ACCEPTANCE = 'test:scripts/acceptance.test.mjs';
 
@@ -779,9 +777,9 @@ try {
     ok(/16 个 relay_\* 工具/.test(plugin.description), 'plugin 描述的工具数与实际一致(16)', plugin.description);
     ok(
       TOOLS.length === 16
-        && JSON.stringify(TOOLS.slice(0, 15)) === JSON.stringify(LEGACY_TOOLS.tools)
+        && JSON.stringify(TOOLS.slice(0, 15)) === JSON.stringify(legacyToolsFor(TOOLS))
         && TOOLS.at(-1)?.name === 'relay_collab',
-      '工具数确为 16，旧 15 个 schema 不变，末尾新增 relay_collab',
+      '工具数确为 16，旧 15 个 schema 匹配原始或 T095 基线，末尾新增 relay_collab',
       String(TOOLS.length),
     );
   }

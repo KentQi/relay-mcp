@@ -33,7 +33,8 @@ jobs:
 
   core:
     name: relay-core-${{ matrix.os }}-${{ matrix.arch }}-node${{ matrix.node }}
-    runs-on: ${{ matrix.runner }}
+    # Keep PRs, merge queues and non-Linux jobs on their pinned hosted runners.
+    runs-on: ${{ github.event_name == 'push' && github.repository == 'KentQi/relay-mcp' && github.ref == 'refs/heads/main' && matrix.platform == 'linux' && matrix.arch == 'x64' && vars.CI_RUNNER || matrix.runner }}
     strategy:
       fail-fast: false
       matrix:

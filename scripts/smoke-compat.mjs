@@ -9,6 +9,7 @@
 //   C6 relay_restructure 干跑在本次改动后仍正常(轻量回归)
 //   B5b nested relay root、unrelated collab binding、EOL/user-rules、double exit 兼容
 // 只使用 node: 内置依赖;全部在 mktemp 目录内运行,不触碰仓库工作区与 .tmp/。
+import { legacyToolsFor } from './fixtures/collab/legacy-tools.mjs';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, readdirSync, mkdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -342,7 +343,7 @@ try {
 
   console.log('\n== T088: 旧工具的公开输入契约 ==');
   {
-    const { tools: baseline } = JSON.parse(read(path.join(RELAY, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json')));
+    const baseline = legacyToolsFor(TOOLS);
     ok(JSON.stringify(TOOLS.slice(0, baseline.length)) === JSON.stringify(baseline),
       'T088: 原 15 项工具的公开定义与基线一致');
     ok(TOOLS.length === baseline.length + 1 && TOOLS.at(-1)?.name === 'relay_collab',

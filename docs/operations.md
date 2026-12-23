@@ -251,3 +251,11 @@ Card v2 固定字段：
 本仓库也用 Relay 管理任务。运行 `./verify` 检查协议，运行 `npm test` 做完整回归。复盘可参考[多模型交接案例](04-test/08-handoff-case-study-v1.0.md)。
 
 `relay_verify` 的单轮成本是可观测的：只读一次 LOG/TASKS/manifest，git 子进程收敛到必要数量；设 `RELAY_TRACE_FILE=<path>` 可让进程退出时写出 `{reads, git, sync}` 计数（测试用，生产无行为变化）。
+
+### 本机 CI 与托管环境切换
+
+仓库变量 `CI_RUNNER` 可填写自托管 Linux x64 runner 的专用标签，例如 `ci-local`。请先确认对应 runner 已联机、能检出仓库并支持 Node 22、24、26，再设置变量。已设置但没有匹配的在线 runner 时，作业会排队。删除变量即可让后续作业恢复使用 `ubuntu-24.04`。
+
+- 仅本仓库 `main` 的 push 事件会将 Linux x64 的三项核心测试切换到该标签。原有的手动维护工作流也使用该变量。
+- 拉取请求、合并队列、macOS、Windows 和其他测试作业使用各自的托管环境。每项核心测试继续核对实际平台、架构和 Node 主版本。
+- 旧工具的兼容性测试接受两种固定定义。原始 15 项保持原样，T095 集成后仅允许 `relay_session_start` 增加指定说明和可选布尔参数 `readOnly`。无需手动改写旧夹具。

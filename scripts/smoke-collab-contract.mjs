@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // P1 contract smoke: public tool compatibility, strict action validation,
 // trusted identity boundaries, collaboration graph checks, and replayable data.
+import { legacyToolsFor } from './fixtures/collab/legacy-tools.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
@@ -22,9 +23,6 @@ import { fileURLToPath } from 'node:url';
 import { TOOLS, dispatch } from '../src/contract.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const BASELINE = JSON.parse(
-  readFileSync(path.join(ROOT, 'scripts', 'fixtures', 'collab', 'legacy-tools-v1.json'), 'utf8'),
-);
 const LEGACY_RECEIPTS_PATH = path.join(ROOT, 'scripts', 'fixtures', 'collab', 'legacy-receipts-v1.json');
 const COLLAB_MODULE = new URL('../src/engines/collab/contract.mjs', import.meta.url);
 
@@ -457,19 +455,30 @@ const collectLegacyReceiptCases = async () => {
 };
 
 test('legacy_15_tools_unchanged_and_total_16', async () => {
-  const baselineNames = BASELINE.tools.map((tool) => tool.name);
+  const baseline = legacyToolsFor(TOOLS);
+  const baselineNames = baseline.map((tool) => tool.name);
   const currentByName = new Map(TOOLS.map((tool) => [tool.name, tool]));
 
-  assert.equal(BASELINE.tools.length, 15);
+  assert.equal(baseline.length, 15);
   assert.equal(TOOLS.length, 16);
   assert.deepEqual(TOOLS.slice(0, 15).map((tool) => tool.name), baselineNames);
-  for (const legacy of BASELINE.tools) {
+  for (const legacy of baseline) {
     assert.deepEqual(currentByName.get(legacy.name), legacy, `${legacy.name} schema changed`);
   }
   assert.deepEqual(
     TOOLS.map((tool) => tool.name),
     [...baselineNames, 'relay_collab'],
   );
+
+  // Exercise both branches even when only one interface is installed.
+  const original = legacyToolsFor([]);
+  const extended = structuredClone(original);
+  const entry = extended.find(tool => tool.name === 'relay_session_start');
+  entry.description += ' Use readOnly=true for review without cleanup or lease updates.';
+  entry.inputSchema.properties.readOnly = { type: 'boolean' };
+  assert.deepEqual(legacyToolsFor(extended), extended);
+  entry.inputSchema.properties.readOnly.type = 'string';
+  assert.notDeepEqual(legacyToolsFor(extended), extended);
 
   const legacyReceipt = await dispatch('relay_rules', {});
   assert.equal(legacyReceipt.isError, undefined);
