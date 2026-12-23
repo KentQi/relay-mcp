@@ -4728,13 +4728,20 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
     });
     const endpoint = await readCoordinatorEndpoint(root);
 
+    // The client drops its connection long before the response arrives. The command
+    // stays delayed long enough for the replay below to be answered while the
+    // original is still in flight, and durable acceptance is observed through the
+    // store (as the control-plane part below does) instead of being guessed with a
+    // fixed sleep: on a loaded host the store write can outlast the disconnect, and
+    // a replay sent too early correctly answers `not_found`.
     const disconnectTiming = process.platform === 'win32'
-      ? { timeoutMs: 4_000, destroyAfterMs: 1_500, delayMs: 5_000 }
-      : { timeoutMs: 300, destroyAfterMs: 150, delayMs: 500 };
+      ? { destroyAfterMs: 1_500, delayMs: 5_000 }
+      : { destroyAfterMs: 150, delayMs: 2_000 };
+    const disconnectSentAt = performance.now();
     const disconnectedAccept = await connectOnce({
       socketPath: endpoint.socketPath,
       token: endpoint.token,
-      timeoutMs: disconnectTiming.timeoutMs,
+      timeoutMs: disconnectTiming.delayMs + 1_650,
       destroyAfterMs: disconnectTiming.destroyAfterMs,
       body: {
         kind: 'test_command',
@@ -4752,13 +4759,32 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
         delayMs: disconnectTiming.delayMs,
       },
     }).catch((error) => ({ ok: false, transportError: error?.message || String(error) }));
-
-    await sleep(20);
+    assert.equal(disconnectedAccept.disconnected, true, JSON.stringify(disconnectedAccept));
+    let disconnectAcceptedAfterMs = -1;
+    // Poll no longer than the delay itself: once it has elapsed the replay is no
+    // longer answered in flight, which the next assertion reports.
+    const disconnectAcceptDeadline = Date.now() + disconnectTiming.delayMs;
+    while (disconnectAcceptedAfterMs < 0 && Date.now() < disconnectAcceptDeadline) {
+      const recovered = await store.recover('run-coordinator').catch(() => null);
+      if (
+        recovered?.state?.acceptedCommands?.['accepted-before-disconnect']?.receipt?.requestId
+        === 'request-disconnect'
+      ) {
+        disconnectAcceptedAfterMs = performance.now() - disconnectSentAt;
+      } else {
+        await sleep(5);
+      }
+    }
+    assert.ok(disconnectAcceptedAfterMs >= 0, 'disconnected test command was not accepted durably');
+    assert.ok(
+      disconnectAcceptedAfterMs < disconnectTiming.delayMs,
+      `durable acceptance took ${disconnectAcceptedAfterMs.toFixed(1)}ms; the ${disconnectTiming.delayMs}ms delay has to outlast it so the replay is answered in flight`,
+    );
     const replayed = await callCoordinator(root, {
       kind: 'test_receipt',
       runId: 'run-coordinator',
       commandKey: 'accepted-before-disconnect',
-    }, { timeoutMs: process.platform === 'win32' ? 2_000 : 500 });
+    }, { timeoutMs: disconnectTiming.delayMs });
     assert.equal(
       replayed.ok,
       true,
@@ -4771,13 +4797,18 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
     // ACL and process-identity probes to every store transaction. Scale the
     // slow-command delay and the control budget together so serialized control
     // calls still exceed the budget while slower hosts do not flake.
+    // The budget has to clear one durable store write: `internal_cancel` alone
+    // measured 90–300 ms on a loaded development host, and the former 250 ms
+    // non-CI budget failed 11 of 18 runs there. Non-Windows hosts therefore share
+    // the CI timing; a serialized control plane would still answer only after
+    // the 1,500 ms delay and exceed the 1,000 ms budget.
     const windowsHost = process.platform === 'win32';
-    const slowDelayMs = process.env.CI
-      ? (windowsHost ? 4_000 : 1_500)
-      : (windowsHost ? 2_500 : 350);
-    const controlBudgetMs = process.env.CI
-      ? (windowsHost ? 2_500 : 1_000)
-      : (windowsHost ? 1_500 : 250);
+    const slowDelayMs = windowsHost
+      ? (process.env.CI ? 4_000 : 2_500)
+      : 1_500;
+    const controlBudgetMs = windowsHost
+      ? (process.env.CI ? 2_500 : 1_500)
+      : 1_000;
     const slow = connectOnce({
       socketPath: endpoint.socketPath,
       token: endpoint.token,
