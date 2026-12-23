@@ -6209,7 +6209,7 @@ test('plan_replays_committed_receipt_before_mutable_revision_validation', async 
   }
 });
 
-test('omitted_node_versions_reach_dispatch_and_stale_reports_are_rejected', async () => {
+test('omitted_node_versions_reach_dispatch_and_stale_reports_are_rejected', { timeout: 30_000 }, async () => {
   const root = await makeRoot();
   let handle = null;
   try {
@@ -6257,6 +6257,16 @@ test('omitted_node_versions_reach_dispatch_and_stale_reports_are_rejected', asyn
     assert.equal(start.receipt.status, 'accepted', JSON.stringify(start));
     const runId = start.receipt.details.runId;
 
+    // Observe the real run queued by plan. Polling the store during dispatch
+    // races ledger updates on Windows and hides errors caught by kickScheduler.
+    const scheduled = deferred();
+    const run = handle.scheduler.run.bind(handle.scheduler);
+    handle.scheduler.run = (id) => {
+      const completion = run(id);
+      scheduled.resolve({ id, completion });
+      return completion;
+    };
+
     const planned = await handle.createBrokerClient('initiator').invoke({
       root,
       action: 'plan',
@@ -6267,28 +6277,16 @@ test('omitted_node_versions_reach_dispatch_and_stale_reports_are_rejected', asyn
       requestId: 'plan-effective-versions',
     });
     assert.equal(planned.receipt.status, 'completed', JSON.stringify(planned));
-    let snapshot = await handle.scheduler.status(runId);
-    // Windows runners can make scheduler progress take seconds rather than
-    // milliseconds; stop early on a terminal block so the failure is visible.
-    const completedDeadline = Date.now() + 20_000;
-    while (
-      !['completed', 'blocked'].includes(snapshot.run.status)
-      && Date.now() < completedDeadline
-    ) {
-      await sleep(25);
-      snapshot = await handle.scheduler.status(runId);
-    }
-    const completionFailure = JSON.stringify({
+    const { id, completion } = await scheduled.promise;
+    assert.equal(id, runId);
+    await completion;
+    const snapshot = await handle.scheduler.status(runId);
+    assert.equal(snapshot.run.status, 'completed', JSON.stringify({
       status: snapshot.run.status,
-      blockedCode: snapshot.run.blocked?.code || null,
-      failureCode: snapshot.run.blocked?.failureCode || null,
-      blockedMessage: snapshot.run.blocked?.message || null,
-      turns: snapshot.run.turns.map((turn) => ({
-        status: turn.status,
-        code: turn.failure?.code || null,
-      })),
-    });
-    assert.equal(snapshot.run.status, 'completed', completionFailure);
+      blockedCode: snapshot.run.blocked?.code,
+      failureCode: snapshot.run.blocked?.failureCode,
+      turns: snapshot.run.turns.map(turn => ({ status: turn.status, code: turn.failure?.code })),
+    }));
     assert.deepEqual(dispatched, [{ nodeRevision: 1, grantVersion: 1 }]);
 
     assert.equal(snapshot.run.nodes[0].nodeRevision, 1);
