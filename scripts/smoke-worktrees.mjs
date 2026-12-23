@@ -6,8 +6,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { cleanupWorktrees, readWorktreeRegistryState } from '../src/engines/worktree.mjs';
 import { dispatch, TOOLS } from '../src/contract.mjs';
-import { listUnmergedTaskBranches, cleanupWorktrees, readWorktreeRegistryState } from '../src/engines/worktree.mjs';
+import { listUnmergedTaskBranches } from '../src/engines/worktree.mjs';
 import { acquireRepoLock, releaseRepoLock, serializeLock, writeProtocolFile, __setLockTimingForTest } from '../src/util.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
