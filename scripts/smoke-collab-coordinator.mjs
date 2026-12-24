@@ -10013,20 +10013,83 @@ test('unknown_legacy_writer_coverage_pauses_collaboration_start', async () => {
   }
 });
 
+test('writer_inventory_retries_one_transient_process_table_change_and_starts', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  let inventoryCalls = 0;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async () => {
+      inventoryCalls += 1;
+      if (inventoryCalls > 1) return [];
+      const error = new Error(
+        'process Node writer candidate PID set is not safely closed: added=[424242] removed=[]',
+      );
+      error.code = 'writer_coverage_unknown';
+      error.retryable = false;
+      error.stage = 'before-final-closure';
+      throw error;
+    };
+
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.ok(started && typeof started.close === 'function', JSON.stringify({
+      code: started?.code,
+      message: started?.message,
+    }));
+    assert.equal(inventoryCalls, 4, 'the first coverage check must rerun the whole inventory once');
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_unknown_retry_has_a_bounded_attempt_count', async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        const error = new Error('process PID set changed before final closure');
+        error.code = 'writer_coverage_unknown';
+        error.retryable = false;
+        throw error;
+      },
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') await started.close();
+    assert.equal(started?.code, 'writer_coverage_unknown');
+    assert.equal(inventoryCalls, 3);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('runtime_writer_inventory_blocks_unregistered_active_relay_processes', async () => {
   const root = await makeRoot();
   let handle = null;
+  let inventoryCalls = 0;
   try {
     const {
       registerLegacyWriter,
     } = await load(STORE_MODULE);
     const { startCoordinator } = await load(COORDINATOR_MODULE);
-    const writerInventory = async () => ([{
-      pid: 424242,
-      startToken: 'fixture-start-token',
-      cwd: root,
-      command: 'node relay-mcp/src/index.mjs',
-    }]);
+    const writerInventory = async () => {
+      inventoryCalls += 1;
+      return [{
+        pid: 424242,
+        startToken: 'fixture-start-token',
+        cwd: root,
+        command: 'node relay-mcp/src/index.mjs',
+      }];
+    };
 
     const blockedStartup = await startCoordinator({
       controlRoot: root,
@@ -10037,6 +10100,7 @@ test('runtime_writer_inventory_blocks_unregistered_active_relay_processes', asyn
       await blockedStartup.close();
     }
     assert.equal(blockedStartup?.code, 'writer_coverage_unknown');
+    assert.equal(inventoryCalls, 1, 'a known unguarded writer must not be retried');
 
     await registerLegacyWriter(root, {
       pid: 424242,
@@ -11052,6 +11116,7 @@ test('writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision'
       let child = null;
       let handle = null;
       let transitionObserved = false;
+      let initialClosureFailure = null;
       let restoreProcessInventory = null;
       try {
         const entry = path.join(root, 'src', 'index.mjs');
@@ -11098,28 +11163,35 @@ test('writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision'
           discoverLegacyWriterInventory,
           startCoordinator,
         } = await load(COORDINATOR_MODULE);
-        const writerInventory = async (options) => discoverLegacyWriterInventory({
-          ...options,
-          onInventoryBarrier: async (stage) => {
-            const barrierStage = mode === 'classification-false'
-              ? 'classification-false'
-              : 'non-node-skip';
-            if (stage !== barrierStage) return;
-            await writeFile(trigger, 'transition\n', 'utf8');
-            if (mode === 'non-node-skip') {
-              await waitForTransition(child.pid, (output) => (
-                /(?:^|[\\/])node(?:js)?\b/im.test(output)
-                && output.includes(entry)
-              ));
-            } else {
-              await waitForTransition(child.pid, (output) => (
-                output.includes(entry)
-                && !output.includes('viewer.mjs')
-              ));
-            }
-            transitionObserved = true;
-          },
-        });
+        const writerInventory = async (options) => {
+          try {
+            return await discoverLegacyWriterInventory({
+              ...options,
+              onInventoryBarrier: async (stage) => {
+                const barrierStage = mode === 'classification-false'
+                  ? 'classification-false'
+                  : 'non-node-skip';
+                if (stage !== barrierStage) return;
+                await writeFile(trigger, 'transition\n', 'utf8');
+                if (mode === 'non-node-skip') {
+                  await waitForTransition(child.pid, (output) => (
+                    /(?:^|[\\/])node(?:js)?\b/im.test(output)
+                    && output.includes(entry)
+                  ));
+                } else {
+                  await waitForTransition(child.pid, (output) => (
+                    output.includes(entry)
+                    && !output.includes('viewer.mjs')
+                  ));
+                }
+                transitionObserved = true;
+              },
+            });
+          } catch (error) {
+            if (!initialClosureFailure) initialClosureFailure = error;
+            throw error;
+          }
+        };
         const started = await startCoordinator({
           controlRoot: root,
           writerInventory,
@@ -11142,9 +11214,14 @@ test('writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision'
           `${mode}: a fixture timeout cannot count as a production rejection`,
         );
         assert.match(
-          started?.cause?.message || started?.message || '',
+          initialClosureFailure?.message || '',
           /process|identity|classification|inventory|fingerprint/i,
-          `${mode}: failure must come from the inventory decision barrier`,
+          `${mode}: the first inventory must detect the transition at the decision barrier`,
+        );
+        assert.match(
+          started?.cause?.message || started?.message || '',
+          /active relay writers without the current collaboration guard/i,
+          `${mode}: the retried inventory must reject the now-active writer`,
         );
       } finally {
         restoreProcessInventory?.();
@@ -11642,6 +11719,7 @@ test('writer_inventory_compares_raw_argv_at_the_final_decision', {
   let child = null;
   let handle = null;
   let argvChanged = false;
+  let argvFailure = null;
   let restoreProcessInventory = null;
   try {
     await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
@@ -11659,32 +11737,42 @@ test('writer_inventory_compares_raw_argv_at_the_final_decision', {
       discoverLegacyWriterInventory,
       startCoordinator,
     } = await load(COORDINATOR_MODULE);
-    const writerInventory = async (options) => discoverLegacyWriterInventory({
-      ...options,
-      argvProbe: async (pid) => (
-        pid === child.pid
-          ? {
-              state: 'ok',
-              argv: [
-                process.execPath,
-                viewer,
-                argvChanged ? 'changed-argument' : 'stable-argument',
-              ],
-            }
-          : { state: 'unsupported' }
-      ),
-      onInventoryBarrier: async (stage) => {
-        if (stage === 'classification-false') argvChanged = true;
-      },
-    });
+    const writerInventory = async (options) => {
+      try {
+        return await discoverLegacyWriterInventory({
+          ...options,
+          argvProbe: async (pid) => (
+            pid === child.pid
+              ? {
+                  state: 'ok',
+                  argv: [
+                    process.execPath,
+                    viewer,
+                    argvChanged ? 'changed-argument' : 'stable-argument',
+                  ],
+                }
+              : { state: 'unsupported' }
+          ),
+          onInventoryBarrier: async (stage) => {
+            if (stage === 'classification-false') argvChanged = true;
+          },
+        });
+      } catch (error) {
+        if (!argvFailure) argvFailure = error;
+        throw error;
+      }
+    };
     const started = await startCoordinator({
       controlRoot: root,
       writerInventory,
       brokers: [initiatorBroker()],
     }).catch((error) => error);
     if (started && typeof started.close === 'function') handle = started;
-    assert.equal(started?.code, 'writer_coverage_unknown');
-    assert.match(started?.cause?.message || started?.message || '', /raw argv/i);
+    assert.ok(started && typeof started.close === 'function', JSON.stringify({
+      code: started?.code,
+      message: started?.message,
+    }));
+    assert.match(argvFailure?.message || '', /raw argv/i);
   } finally {
     restoreProcessInventory?.();
     if (handle) await handle.close().catch(() => {});
@@ -11772,42 +11860,50 @@ test('writer_inventory_rejects_direct_writer_created_after_previous_closing_pid_
   let barrierReached = false;
   let writerObserved = false;
   let barrierCount = 0;
+  let closureFailure = null;
   let handle = null;
   try {
     await mkdir(path.dirname(entry), { recursive: true });
     await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
     const { discoverLegacyWriterInventory, startCoordinator } = await load(COORDINATOR_MODULE);
-    const writerInventory = async (options) => discoverLegacyWriterInventory({
-      ...options,
-      onInventoryBarrier: async (stage) => {
-        if (stage !== 'after-previous-closing-pid-kernel-snapshot') return;
-        barrierCount += 1;
-        if (barrierCount < 2 || writer) return;
-        barrierReached = true;
-        writer = spawn(process.execPath, [entry], {
-          cwd: root,
-          stdio: 'ignore',
+    const writerInventory = async (options) => {
+      try {
+        return await discoverLegacyWriterInventory({
+          ...options,
+          onInventoryBarrier: async (stage) => {
+            if (stage !== 'after-previous-closing-pid-kernel-snapshot') return;
+            barrierCount += 1;
+            if (barrierCount < 2 || writer) return;
+            barrierReached = true;
+            writer = spawn(process.execPath, [entry], {
+              cwd: root,
+              stdio: 'ignore',
+            });
+            await new Promise((resolve, reject) => {
+              writer.once('spawn', resolve);
+              writer.once('error', reject);
+            });
+            const deadline = Date.now() + 5_000;
+            while (Date.now() < deadline) {
+              const observed = await execFile('/bin/ps', [
+                '-o',
+                'command=',
+                '-p',
+                String(writer.pid),
+              ]).catch(() => ({ stdout: '' }));
+              if (observed.stdout.includes(entry)) {
+                writerObserved = true;
+                break;
+              }
+              await sleep(20);
+            }
+          },
         });
-        await new Promise((resolve, reject) => {
-          writer.once('spawn', resolve);
-          writer.once('error', reject);
-        });
-        const deadline = Date.now() + 5_000;
-        while (Date.now() < deadline) {
-          const observed = await execFile('/bin/ps', [
-            '-o',
-            'command=',
-            '-p',
-            String(writer.pid),
-          ]).catch(() => ({ stdout: '' }));
-          if (observed.stdout.includes(entry)) {
-            writerObserved = true;
-            break;
-          }
-          await sleep(20);
-        }
-      },
-    });
+      } catch (error) {
+        if (!closureFailure) closureFailure = error;
+        throw error;
+      }
+    };
     const started = await startCoordinator({
       controlRoot: root,
       writerInventory,
@@ -11823,9 +11919,10 @@ test('writer_inventory_rejects_direct_writer_created_after_previous_closing_pid_
     );
     assert.equal(writerObserved, true, 'the direct Relay writer was not observable');
     assert.equal(started?.code, 'writer_coverage_unknown');
+    assert.match(closureFailure?.message || '', /PID set is not safely closed/i);
     assert.match(
       started?.cause?.message || started?.message || '',
-      /PID set is not safely closed/i,
+      /active relay writers without the current collaboration guard/i,
     );
   } finally {
     if (handle) await handle.close().catch(() => {});
@@ -12941,6 +13038,7 @@ test('writer_inventory_closes_node_candidate_set_around_inventory_decisions', {
     await t.test(stageName, async () => {
       const root = await makeRoot('relay writer pid closure ');
       let writer = null;
+      let closureFailure = null;
       let handle = null;
       try {
         const entry = path.join(root, 'src', 'index.mjs');
@@ -12950,21 +13048,28 @@ test('writer_inventory_closes_node_candidate_set_around_inventory_decisions', {
           discoverLegacyWriterInventory,
           startCoordinator,
         } = await load(COORDINATOR_MODULE);
-        const writerInventory = async (options) => discoverLegacyWriterInventory({
-          ...options,
-          onInventoryBarrier: async (stage) => {
-            if (stage !== stageName || writer) return;
-            writer = spawn(process.execPath, [entry], {
-              cwd: root,
-              stdio: 'ignore',
+        const writerInventory = async (options) => {
+          try {
+            return await discoverLegacyWriterInventory({
+              ...options,
+              onInventoryBarrier: async (stage) => {
+                if (stage !== stageName || writer) return;
+                writer = spawn(process.execPath, [entry], {
+                  cwd: root,
+                  stdio: 'ignore',
+                });
+                await new Promise((resolve, reject) => {
+                  writer.once('spawn', resolve);
+                  writer.once('error', reject);
+                });
+                await sleep(50);
+              },
             });
-            await new Promise((resolve, reject) => {
-              writer.once('spawn', resolve);
-              writer.once('error', reject);
-            });
-            await sleep(50);
-          },
-        });
+          } catch (error) {
+            if (!closureFailure) closureFailure = error;
+            throw error;
+          }
+        };
         const started = await startCoordinator({
           controlRoot: root,
           writerInventory,
@@ -12977,9 +13082,14 @@ test('writer_inventory_closes_node_candidate_set_around_inventory_decisions', {
           `${stageName}: a new live PID in the inventory window must fail closed`,
         );
         assert.match(
-          started?.cause?.message || started?.message || '',
+          closureFailure?.message || '',
           /process|pid|identity|inventory|closed/i,
-          `${stageName}: failure must come from the inventory closure barrier`,
+          `${stageName}: the first inventory must fail at the closure barrier`,
+        );
+        assert.match(
+          started?.cause?.message || started?.message || '',
+          /active relay writers without the current collaboration guard/i,
+          `${stageName}: the retried inventory must reject the active writer`,
         );
       } finally {
         if (handle) await handle.close().catch(() => {});

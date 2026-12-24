@@ -256,10 +256,12 @@
         "writer_inventory_rejects_weak_darwin_comm_and_accepts_ucomm_for_a_titled_writer > weak-comm",
         "writer_inventory_rejects_win32_before_any_posix_ps_fallback",
         "writer_inventory_retains_command_miss_rows_and_fails_closed",
+        "writer_inventory_retries_one_transient_process_table_change_and_starts",
         "writer_inventory_tolerates_non_node_processes_without_strong_identity",
         "writer_inventory_tolerates_unrelated_non_node_process_churn",
         "writer_inventory_tolerates_unrelated_non_node_process_churn > added-non-node",
         "writer_inventory_tolerates_unrelated_non_node_process_churn > removed-non-node",
+        "writer_inventory_unknown_retry_has_a_bounded_attempt_count",
         "writer_inventory_uses_node_executable_and_real_script_paths",
         "writer_inventory_uses_the_real_darwin_ucomm_fallback_command"
       ]

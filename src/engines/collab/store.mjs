@@ -48,6 +48,8 @@ const COLLAB_CLAIM_REFRESH_JOURNAL_REL = path.join(
 );
 export const COLLAB_BINDING_VERSION = 1;
 export const LEGACY_WRITER_GUARD_VERSION = DEFAULT_LEGACY_WRITER_GUARD_VERSION;
+const WRITER_INVENTORY_MAX_ATTEMPTS = 3;
+const WRITER_INVENTORY_RETRY_BUDGET_MS = 4_000;
 export const COLLAB_WRITER_REGISTRY_VERSION = 1;
 export const COLLAB_SETTLEMENT_INDEX_VERSION = 1;
 export const MAX_SETTLEMENT_INDEX_ENTRIES = 256;
@@ -4798,14 +4800,24 @@ export const assertLegacyWriterCoverage = async (controlRoot, {
     );
   }
   let activeWriters;
-  try {
-    activeWriters = await writerInventory({ controlRoot: root });
-  } catch (error) {
-    fail(
-      'writer_coverage_unknown',
-      `cannot inventory active legacy writers: ${error?.message || String(error)}`,
-      { retryable: false, cause: error },
-    );
+  const inventoryStartedAt = Date.now();
+  for (let attempt = 1; attempt <= WRITER_INVENTORY_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      activeWriters = await writerInventory({ controlRoot: root });
+      break;
+    } catch (error) {
+      if (
+        error?.code !== 'writer_coverage_unknown'
+        || attempt === WRITER_INVENTORY_MAX_ATTEMPTS
+        || Date.now() - inventoryStartedAt >= WRITER_INVENTORY_RETRY_BUDGET_MS
+      ) {
+        fail(
+          'writer_coverage_unknown',
+          `cannot inventory active legacy writers: ${error?.message || String(error)}`,
+          { retryable: false, cause: error },
+        );
+      }
+    }
   }
   if (!Array.isArray(activeWriters)) {
     fail('writer_coverage_unknown', 'writerInventory must return an array', { retryable: false });
