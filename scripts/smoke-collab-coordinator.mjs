@@ -4730,10 +4730,7 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
 
     // The client drops its connection long before the response arrives. The command
     // stays delayed long enough for the replay below to be answered while the
-    // original is still in flight, and durable acceptance is observed through the
-    // store (as the control-plane part below does) instead of being guessed with a
-    // fixed sleep: on a loaded host the store write can outlast the disconnect, and
-    // a replay sent too early correctly answers `not_found`.
+    // original is still in flight.
     const disconnectTiming = process.platform === 'win32'
       ? { destroyAfterMs: 1_500, delayMs: 5_000 }
       : { destroyAfterMs: 150, delayMs: 2_000 };
@@ -4760,26 +4757,37 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
       },
     }).catch((error) => ({ ok: false, transportError: error?.message || String(error) }));
     assert.equal(disconnectedAccept.disconnected, true, JSON.stringify(disconnectedAccept));
-    let disconnectAcceptedAfterMs = -1;
-    // Poll no longer than the delay itself: once it has elapsed the replay is no
-    // longer answered in flight, which the next assertion reports.
-    const disconnectAcceptDeadline = Date.now() + disconnectTiming.delayMs;
-    while (disconnectAcceptedAfterMs < 0 && Date.now() < disconnectAcceptDeadline) {
-      const recovered = await store.recover('run-coordinator').catch(() => null);
-      if (
-        recovered?.state?.acceptedCommands?.['accepted-before-disconnect']?.receipt?.requestId
-        === 'request-disconnect'
-      ) {
-        disconnectAcceptedAfterMs = performance.now() - disconnectSentAt;
-      } else {
-        await sleep(5);
+    if (process.platform === 'win32') {
+      // Windows keeps the original fixed pause. With the store poll used elsewhere
+      // the next command is sent only after the replay's connection has closed, and
+      // on hosted Windows the slow command of the control-plane part below was then
+      // not accepted in 2 of 5 runs, while the fixed pause has passed every time.
+      await sleep(20);
+    } else {
+      // On a loaded host the store write can outlast the disconnect, and a replay
+      // sent too early correctly answers `not_found`: observe durable acceptance
+      // through the store instead of guessing with a fixed sleep.
+      let disconnectAcceptedAfterMs = -1;
+      // Poll no longer than the delay itself: once it has elapsed the replay is no
+      // longer answered in flight, which the next assertion reports.
+      const disconnectAcceptDeadline = Date.now() + disconnectTiming.delayMs;
+      while (disconnectAcceptedAfterMs < 0 && Date.now() < disconnectAcceptDeadline) {
+        const recovered = await store.recover('run-coordinator').catch(() => null);
+        if (
+          recovered?.state?.acceptedCommands?.['accepted-before-disconnect']?.receipt?.requestId
+          === 'request-disconnect'
+        ) {
+          disconnectAcceptedAfterMs = performance.now() - disconnectSentAt;
+        } else {
+          await sleep(5);
+        }
       }
+      assert.ok(disconnectAcceptedAfterMs >= 0, 'disconnected test command was not accepted durably');
+      assert.ok(
+        disconnectAcceptedAfterMs < disconnectTiming.delayMs,
+        `durable acceptance took ${disconnectAcceptedAfterMs.toFixed(1)}ms; the ${disconnectTiming.delayMs}ms delay has to outlast it so the replay is answered in flight`,
+      );
     }
-    assert.ok(disconnectAcceptedAfterMs >= 0, 'disconnected test command was not accepted durably');
-    assert.ok(
-      disconnectAcceptedAfterMs < disconnectTiming.delayMs,
-      `durable acceptance took ${disconnectAcceptedAfterMs.toFixed(1)}ms; the ${disconnectTiming.delayMs}ms delay has to outlast it so the replay is answered in flight`,
-    );
     const replayed = await callCoordinator(root, {
       kind: 'test_receipt',
       runId: 'run-coordinator',
@@ -4832,13 +4840,8 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
     // Wait until the slow command is durably accepted (and therefore sleeping
     // on its delay) before starting the responsiveness measurement. Read the
     // store directly so the probe itself is not part of the control-plane load.
-    // Connecting and the first durable write are slow on a loaded hosted Windows
-    // runner: the acceptance was not visible within 5 s there once in five runs
-    // and the same run passed on rerun. The budget measured below is not affected.
     let slowAccepted = false;
-    const slowAcceptDeadline = Date.now() + (windowsHost
-      ? (process.env.CI ? 10_000 : 2_500)
-      : (process.env.CI ? 5_000 : 2_000));
+    const slowAcceptDeadline = Date.now() + (process.env.CI ? 5_000 : 2_000);
     while (!slowAccepted && Date.now() < slowAcceptDeadline) {
       const recovered = await store.recover('run-coordinator').catch(() => null);
       if (
