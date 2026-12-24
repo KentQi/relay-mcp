@@ -611,10 +611,13 @@ const requireArgvObservation = ({
 }) => {
   const normalized = normalizeArgvObservation(observation);
   if (platform === 'linux' && normalized.state !== 'ok') {
+    const reason = ['ENOENT', 'ESRCH', 'process_exited'].includes(normalized.reason)
+      ? 'process_exited'
+      : normalized.reason || normalized.state;
     coordinatorFailure(
       'writer_coverage_unknown',
       `Node process argv is ${normalized.state} for pid ${pid} on Linux; writer coverage is unknown`,
-      { retryable: false, pid, reason: normalized.reason || normalized.state },
+      { retryable: false, pid, reason },
     );
   }
   if (platform !== 'darwin' && normalized.state === 'unsupported') {
@@ -1165,7 +1168,14 @@ const processCwdObservation = async (pid, {
     const cwd = lsofPathMap(result.output).get(pid);
     return result.ok && cwd && path.isAbsolute(cwd)
       ? { state: 'ok', cwd }
-      : { state: 'missing', reason: result.ok ? 'lsof_cwd_miss' : 'lsof_cwd_unavailable' };
+      : {
+          state: 'missing',
+          reason: result.ok
+            ? 'lsof_cwd_miss'
+            : result.failureKind === 'timeout'
+              ? 'lsof_cwd_timeout'
+              : 'lsof_cwd_unavailable',
+        };
   }
   return { state: 'unsupported', platform };
 };
@@ -1173,14 +1183,19 @@ const processCwdObservation = async (pid, {
 const requireCwdObservation = ({ observation, pid, platform }) => {
   const normalized = normalizeCwdObservation(observation);
   if (normalized.state !== 'ok') {
+    const reason = ['ENOENT', 'ESRCH', 'lsof_cwd_miss', 'process_exited'].includes(
+      normalized.reason,
+    )
+      ? 'process_exited'
+      : normalized.reason || normalized.state;
     coordinatorFailure(
       'writer_coverage_unknown',
       `Node process cwd is ${normalized.state} for pid ${pid} on ${platform}; writer coverage is unknown`,
       {
         retryable: false,
         pid,
-        reason: normalized.reason || normalized.state,
-        ...(normalized.reason === 'lsof_cwd_unavailable' ? { transient: true } : {}),
+        reason,
+        ...(reason === 'lsof_cwd_timeout' ? { transient: true } : {}),
       },
     );
   }
@@ -1363,6 +1378,7 @@ export const discoverLegacyWriterInventory = async ({
   executableProbe = null,
   platform = process.platform,
   darwinLsofCommand = DARWIN_LSOF,
+  darwinCwdCommand = DARWIN_LSOF,
   darwinLibprocCommand = '/usr/bin/python3',
   strongIdentityInventory = strongProcessIdentityInventory,
   argvProbe = processArgv,
@@ -1719,7 +1735,7 @@ export const discoverLegacyWriterInventory = async ({
     if (cwdProbe === processCwdObservation && platform === 'darwin') {
       for (let offset = 0; offset < pids.length; offset += 128) {
         const chunk = pids.slice(offset, offset + 128);
-        const result = await spawnCapture(DARWIN_LSOF, [
+        const result = await spawnCapture(darwinCwdCommand, [
           '-a',
           '-d',
           'cwd',
@@ -1737,7 +1753,11 @@ export const discoverLegacyWriterInventory = async ({
               ? { state: 'ok', cwd }
               : {
                   state: 'missing',
-                  reason: result.ok ? 'lsof_cwd_miss' : 'lsof_cwd_unavailable',
+                  reason: result.ok
+                    ? 'lsof_cwd_miss'
+                    : result.failureKind === 'timeout'
+                      ? 'lsof_cwd_timeout'
+                      : 'lsof_cwd_unavailable',
                 },
           );
         }
@@ -2156,7 +2176,7 @@ export const discoverLegacyWriterInventory = async ({
     const nodeRecord = isNodeExecutablePath(record.executable);
     let reason = null;
     if (!isStrongProcessStartToken(token, { platform })) {
-      reason = 'process_identity_unavailable';
+      reason = processAlive(pid) ? 'process_identity_unavailable' : 'process_exited';
     } else if (token && token !== record.startToken) {
       reason = 'process_identity_changed';
     } else if (nodeRecord && !executable) {

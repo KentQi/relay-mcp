@@ -10242,7 +10242,7 @@ test('writer_inventory_retry_budget_times_out_bounded_third_attempt', {
     const failure = await assertLegacyWriterCoverage(root, {
       writerInventory: async () => {
         inventoryCalls += 1;
-        await sleep(2_000);
+        await sleep(2_100);
         const error = new Error('process PID set changed before final closure');
         error.code = 'writer_coverage_unknown';
         error.retryable = false;
@@ -12038,7 +12038,7 @@ test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_execu
     }]);
     const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
     const token = 'relay-process-start-v1:linux:1234abcd-0000-4000-8000-123456789abc:123';
-    const failure = await discoverLegacyWriterInventory({
+    const inventoryOptions = {
       platform: 'linux',
       executableProbe: async () => ({
         ok: true,
@@ -12050,10 +12050,20 @@ test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_execu
         tokens: new Map(pids.map((pid) => [pid, token])),
       }),
       cwdProbe: async () => ({ state: 'ok', cwd: root }),
-      argvProbe: async () => ({ state: 'missing', reason: 'EACCES' }),
-    }).catch((error) => error);
-    assert.equal(failure?.code, 'writer_coverage_unknown');
-    assert.match(failure?.message || '', /argv.*missing|missing.*argv|cmdline.*missing/i);
+    };
+    for (const reason of ['EACCES', 'ENOENT']) {
+      const failure = await discoverLegacyWriterInventory({
+        ...inventoryOptions,
+        argvProbe: async () => ({ state: 'missing', reason }),
+      }).catch((error) => error);
+      assert.equal(failure?.code, 'writer_coverage_unknown');
+      assert.match(failure?.message || '', /argv.*missing|missing.*argv|cmdline.*missing/i);
+      assert.equal(
+        failure?.reason,
+        reason === 'ENOENT' ? 'process_exited' : 'EACCES',
+      );
+      assert.notEqual(failure?.transient, true);
+    }
   } finally {
     restoreProcessInventory?.();
     if (child && child.exitCode == null) {
@@ -13083,17 +13093,132 @@ test('writer_inventory_fails_closed_when_node_cwd_observation_is_missing_or_unsu
     assert.equal(unsupported?.code, 'writer_coverage_unknown');
     assert.match(unsupported?.message || '', /cwd.*unsupported|unsupported.*cwd/i);
     assert.notEqual(unsupported?.transient, true);
-    const transientLsof = await discoverLegacyWriterInventory({
-      cwdProbe: async () => ({ state: 'missing', reason: 'lsof_cwd_unavailable' }),
-    }).catch((error) => error);
-    assert.equal(transientLsof?.code, 'writer_coverage_unknown');
-    assert.equal(transientLsof?.transient, true, 'a failed lsof batch may recover in a fresh inventory');
+    for (const [reason, expectedReason, transient] of [
+      ['ENOENT', 'process_exited', false],
+      ['lsof_cwd_miss', 'process_exited', false],
+      ['lsof_cwd_timeout', 'lsof_cwd_timeout', true],
+      ['lsof_cwd_unavailable', 'lsof_cwd_unavailable', false],
+    ]) {
+      const failure = await discoverLegacyWriterInventory({
+        cwdProbe: async () => ({ state: 'missing', reason }),
+      }).catch((error) => error);
+      assert.equal(failure?.code, 'writer_coverage_unknown');
+      assert.equal(failure?.reason, expectedReason, reason);
+      assert.equal(failure?.transient === true, transient, reason);
+    }
   } finally {
     restoreProcessInventory?.();
     if (child && child.exitCode == null) {
       child.kill('SIGTERM');
       await new Promise((resolve) => child.once('exit', resolve));
     }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_distinguishes_transient_lsof_timeout_from_tool_failure', {
+  skip: process.platform === 'win32' ? 'POSIX lsof fixture' : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay writer lsof failure classification ');
+  const viewer = path.join(root, 'viewer.mjs');
+  const fakeLsof = path.join(root, 'fake-lsof');
+  const previousMode = process.env.RELAY_TEST_LSOF_MODE;
+  let restoreProcessInventory = null;
+  try {
+    await writeFile(viewer, 'export {};\n', 'utf8');
+    await writeFile(fakeLsof, [
+      '#!/bin/sh',
+      'if [ "$RELAY_TEST_LSOF_MODE" = "timeout" ]; then',
+      '  exec /bin/sleep 6',
+      'fi',
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: 424242,
+      name: 'node',
+      command: `node ${viewer}`,
+    }]);
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const token = 'relay-process-start-v1:darwin:1700000000:123456';
+    for (const mode of ['timeout', 'failure']) {
+      process.env.RELAY_TEST_LSOF_MODE = mode;
+      const failure = await discoverLegacyWriterInventory({
+        controlRoot: root,
+        platform: 'darwin',
+        darwinCwdCommand: fakeLsof,
+        executableProbe: async () => ({
+          ok: true,
+          executable: '/usr/local/bin/node',
+          source: 'controlled',
+        }),
+        strongIdentityInventory: async (pids) => ({
+          trusted: true,
+          tokens: new Map(pids.map((pid) => [pid, token])),
+        }),
+        argvProbe: async () => ({ state: 'unsupported', platform: 'darwin' }),
+      }).catch((error) => error);
+      assert.equal(failure?.code, 'writer_coverage_unknown');
+      assert.equal(
+        failure?.reason,
+        mode === 'timeout' ? 'lsof_cwd_timeout' : 'lsof_cwd_unavailable',
+        JSON.stringify(failure),
+      );
+      assert.equal(failure?.transient === true, mode === 'timeout');
+    }
+  } finally {
+    restoreProcessInventory?.();
+    if (previousMode === undefined) delete process.env.RELAY_TEST_LSOF_MODE;
+    else process.env.RELAY_TEST_LSOF_MODE = previousMode;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_normalizes_post_decision_process_exit', {
+  skip: process.platform === 'win32' ? 'POSIX process inventory fixture' : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer post decision exit ');
+  const viewer = path.join(root, 'viewer.mjs');
+  let restoreProcessInventory = null;
+  try {
+    await writeFile(viewer, 'export {};\n', 'utf8');
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: 424242,
+      name: 'node',
+      command: `node ${viewer}`,
+    }]);
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const token = 'relay-process-start-v1:darwin:1700000000:123456';
+    let identityCalls = 0;
+    const failure = await discoverLegacyWriterInventory({
+      controlRoot: root,
+      platform: 'darwin',
+      executableProbe: async () => ({
+        ok: true,
+        executable: '/usr/local/bin/node',
+        source: 'controlled',
+      }),
+      cwdProbe: async () => ({ state: 'ok', cwd: root }),
+      argvProbe: async () => ({ state: 'unsupported', platform: 'darwin' }),
+      strongIdentityInventory: async (pids) => {
+        identityCalls += 1;
+        return {
+          trusted: true,
+          tokens: new Map(pids.map((pid) => [
+            pid,
+            identityCalls === 5 ? null : token,
+          ])),
+        };
+      },
+    }).catch((error) => error);
+    assert.equal(identityCalls, 5, JSON.stringify(failure));
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.match(failure?.message || '', /post-decision/i);
+    assert.equal(failure?.reason, 'process_exited');
+  } finally {
+    restoreProcessInventory?.();
     await rm(root, { recursive: true, force: true });
   }
 });
