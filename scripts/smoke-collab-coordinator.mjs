@@ -4758,10 +4758,10 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
     }).catch((error) => ({ ok: false, transportError: error?.message || String(error) }));
     assert.equal(disconnectedAccept.disconnected, true, JSON.stringify(disconnectedAccept));
     if (process.platform === 'win32') {
-      // Windows keeps the original fixed pause. With the store poll used elsewhere
-      // the next command is sent only after the replay's connection has closed, and
-      // on hosted Windows the slow command of the control-plane part below was then
-      // not accepted in 2 of 5 runs, while the fixed pause has passed every time.
+      // Windows keeps the original fixed pause. On hosted Windows the slow command of
+      // the control-plane part below was not accepted in 2 of 4 CI runs with the store
+      // poll and in 1 of 2 with this pause, so the poll is not what makes it fail; the
+      // failure notes in that part record which step stalls.
       await sleep(20);
     } else {
       // On a loaded host the store write can outlast the disconnect, and a replay
@@ -4817,6 +4817,8 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
     const controlBudgetMs = windowsHost
       ? (process.env.CI ? 2_500 : 1_500)
       : 1_000;
+    const slowSentAt = performance.now();
+    const slowNotes = [];
     const slow = connectOnce({
       socketPath: endpoint.socketPath,
       token: endpoint.token,
@@ -4836,14 +4838,32 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
         },
         delayMs: slowDelayMs,
       },
-    });
+    }).then(
+      (value) => {
+        slowNotes.push(`answered after ${Math.round(performance.now() - slowSentAt)}ms`);
+        return value;
+      },
+      (error) => {
+        slowNotes.push(`failed after ${Math.round(performance.now() - slowSentAt)}ms: ${error?.code || ''} ${error?.message || error}`);
+        throw error;
+      },
+    );
     // Wait until the slow command is durably accepted (and therefore sleeping
     // on its delay) before starting the responsiveness measurement. Read the
     // store directly so the probe itself is not part of the control-plane load.
     let slowAccepted = false;
+    let slowProbes = 0;
+    let slowProbeNote = 'none';
+    let slowAcceptedKeys = '';
     const slowAcceptDeadline = Date.now() + (process.env.CI ? 5_000 : 2_000);
     while (!slowAccepted && Date.now() < slowAcceptDeadline) {
-      const recovered = await store.recover('run-coordinator').catch(() => null);
+      slowProbes += 1;
+      const recovered = await store.recover('run-coordinator').catch((error) => {
+        slowProbeNote = `${error?.code || ''} ${error?.message || error}`.trim();
+        return null;
+      });
+      const acceptedKeys = Object.keys(recovered?.state?.acceptedCommands || {}).join(',');
+      if (acceptedKeys !== slowAcceptedKeys) slowAcceptedKeys = acceptedKeys;
       if (
         recovered?.state?.acceptedCommands?.['slow-command']?.receipt?.requestId
         === 'request-slow'
@@ -4853,7 +4873,13 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
         await sleep(5);
       }
     }
-    assert.equal(slowAccepted, true, 'slow test command was not accepted before the control-plane probe');
+    // On failure the notes say which step stalled: the store reads, the
+    // connection, or the coordinator's acceptance write.
+    assert.equal(
+      slowAccepted,
+      true,
+      `slow test command was not accepted before the control-plane probe; probes=${slowProbes}; last probe error=${slowProbeNote}; accepted command keys=${slowAcceptedKeys || 'none'}; slow connection: ${slowNotes.join('; ') || 'still pending'}`,
+    );
     const startedAt = performance.now();
     const controlCall = (label, body) => callCoordinator(root, body, {
       timeoutMs: controlBudgetMs,
