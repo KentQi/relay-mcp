@@ -531,6 +531,7 @@ const runCapture = async (
   {
     timeoutMs = 5_000,
     killGraceMs = 2_000,
+    signal = null,
   } = {},
 ) =>
   new Promise((resolve) => {
@@ -540,6 +541,17 @@ const runCapture = async (
     const killGrace = Number.isFinite(killGraceMs)
       ? Math.max(25, Math.min(killGraceMs, 10_000))
       : 2_000;
+    if (signal?.aborted) {
+      resolve({
+        state: 'aborted',
+        output: '',
+        stderr: '',
+        timedOut: false,
+        killAccepted: null,
+        error: signal.reason,
+      });
+      return;
+    }
     let child;
     try {
       child = spawn(command, args, {
@@ -569,6 +581,7 @@ const runCapture = async (
     let stderr = '';
     let settled = false;
     let timedOut = false;
+    let aborted = false;
     let killAccepted = null;
     let timeoutTimer = null;
     let killSettleTimer = null;
@@ -577,8 +590,9 @@ const runCapture = async (
       settled = true;
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (killSettleTimer) clearTimeout(killSettleTimer);
+      signal?.removeEventListener('abort', onAbort);
       resolve({
-        state,
+        state: aborted ? 'aborted' : state,
         output,
         stderr,
         timedOut,
@@ -586,6 +600,25 @@ const runCapture = async (
         ...details,
       });
     };
+    const onAbort = () => {
+      if (settled) return;
+      aborted = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      try {
+        killAccepted = child.kill('SIGKILL');
+      } catch (error) {
+        finish('aborted', { error, killSettled: false });
+        return;
+      }
+      if (!killAccepted) {
+        finish('aborted', {
+          exitCode: child.exitCode ?? null,
+          signal: child.signalCode ?? null,
+          killSettled: child.exitCode !== null || child.signalCode !== null,
+        });
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => { output += chunk; });
@@ -692,7 +725,7 @@ const DARWIN_OWNER_UID_CHUNK_SIZE = 128;
 
 const readDarwinProcessOwnerUids = async (
   pids,
-  { capture = runCapture } = {},
+  { capture = runCapture, signal = null } = {},
 ) => {
   const uids = new Map();
   if (
@@ -721,6 +754,7 @@ const readDarwinProcessOwnerUids = async (
       ], {
         timeoutMs: 10_000,
         killGraceMs: 2_000,
+        ...(signal ? { signal } : {}),
       });
     } catch {
       return { uids: new Map(), trusted: false };
@@ -749,7 +783,7 @@ const readDarwinProcessOwnerUids = async (
 
 export const readDarwinProcessStartTokens = async (
   pids,
-  { capture = runCapture } = {},
+  { capture = runCapture, signal = null } = {},
 ) => {
   const unavailable = () => ({
     tokens: new Map(),
@@ -778,6 +812,7 @@ export const readDarwinProcessStartTokens = async (
     ], {
       timeoutMs: 10_000,
       killGraceMs: 2_000,
+      ...(signal ? { signal } : {}),
     });
   } catch {
     return unavailable();
@@ -835,6 +870,7 @@ export const readDarwinProcessStartTokens = async (
     if (!isPosixUid(currentUid)) return unavailable();
     const lookup = await readDarwinProcessOwnerUids(pendingEpermPids, {
       capture,
+      signal,
     });
     if (!lookup.trusted) return unavailable();
     for (const pid of pendingEpermPids) {

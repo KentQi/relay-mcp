@@ -10100,7 +10100,7 @@ test('writer_inventory_retries_one_transient_process_table_change_and_starts', a
   }
 });
 
-test('writer_inventory_attempt_timeout_bounds_wall_clock', {
+test('writer_inventory_allows_slow_first_closed_proof', {
   timeout: 10_000,
 }, async () => {
   const root = await makeRoot();
@@ -10108,24 +10108,125 @@ test('writer_inventory_attempt_timeout_bounds_wall_clock', {
   try {
     const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
     const startedAt = Date.now();
-    const failure = await assertLegacyWriterCoverage(root, {
+    const result = await assertLegacyWriterCoverage(root, {
       writerInventory: async () => {
         inventoryCalls += 1;
-        await sleep(6_000);
-        const error = new Error('process PID set changed after the attempt deadline');
+        await sleep(4_100);
+        return [];
+      },
+    }).catch((error) => error);
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(result?.ok, true, JSON.stringify(result));
+    assert.equal(inventoryCalls, 1);
+    assert.ok(elapsedMs >= 4_000, `slow closed inventory returned too early at ${elapsedMs}ms`);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_retry_timeout_aborts_and_waits_for_cleanup', {
+  timeout: 10_000,
+}, async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  let secondActive = false;
+  let secondAborted = false;
+  let secondCleaned = false;
+  let subsequentSawOverlap = false;
+  try {
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const writerInventory = async ({ signal } = {}) => {
+      inventoryCalls += 1;
+      if (inventoryCalls === 1) {
+        const error = new Error('process PID set changed before final closure');
         error.code = 'writer_coverage_unknown';
         error.retryable = false;
         error.difference = { added: [424242], removed: [] };
         throw error;
-      },
-    }).catch((error) => error);
-    const elapsedMs = Date.now() - startedAt;
+      }
+      if (!signal) throw new Error('retry attempt requires an AbortSignal');
+      secondActive = true;
+      try {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, 6_000);
+          signal.addEventListener('abort', () => {
+            secondAborted = true;
+            clearTimeout(timer);
+            setTimeout(() => reject(signal.reason || new Error('aborted')), 100);
+          }, { once: true });
+        });
+        throw new Error('retry attempt should have been aborted');
+      } finally {
+        await sleep(50);
+        secondActive = false;
+        secondCleaned = true;
+      }
+    };
+    const failure = await assertLegacyWriterCoverage(root, { writerInventory })
+      .catch((error) => error);
     assert.equal(failure?.code, 'writer_coverage_unknown');
-    assert.ok(elapsedMs < 5_000, `inventory returned after ${elapsedMs}ms instead of its 4s attempt deadline`);
-    assert.equal(inventoryCalls, 1, 'a timed-out attempt must not overlap a retry');
-    assert.equal(failure?.inventoryAttempts, 1);
-    assert.equal(failure?.inventoryTimedOut, true);
+    assert.equal(failure?.inventoryTimedOut, true, JSON.stringify(failure));
+    assert.equal(inventoryCalls, 2, 'the exhausted retry budget must not start another attempt');
+    assert.equal(secondAborted, true, 'retry deadline must abort the active inventory');
+    assert.equal(secondCleaned, true);
+    const subsequent = await assertLegacyWriterCoverage(root, {
+      writerInventory: async () => {
+        subsequentSawOverlap = secondActive;
+        return [];
+      },
+    });
+    assert.equal(subsequent.ok, true);
+    assert.equal(subsequentSawOverlap, false, 'a later request must not overlap cancelled cleanup');
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_abort_kills_and_reaps_process_probe', {
+  skip: process.platform === 'win32' ? 'POSIX process probe fixture' : false,
+  timeout: 5_000,
+}, async () => {
+  const root = await makeRoot('relay writer abort probe ');
+  const fakeBin = path.join(root, 'abort-process-bin');
+  const pidPath = path.join(root, 'abort-process-pid');
+  const previousPath = process.env.PATH;
+  const previousPidPath = process.env.RELAY_ABORT_PID_PATH;
+  const controller = new AbortController();
+  let discovery = null;
+  let probePid = null;
+  try {
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(path.join(fakeBin, 'ps'), [
+      '#!/bin/sh',
+      'echo $$ > "$RELAY_ABORT_PID_PATH"',
+      'exec /bin/sleep 3600',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+    process.env.RELAY_ABORT_PID_PATH = pidPath;
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    discovery = discoverLegacyWriterInventory({
+      controlRoot: root,
+      signal: controller.signal,
+    }).catch((error) => error);
+    await waitForPath(pidPath, { timeoutMs: 1_000 });
+    probePid = Number(await readFile(pidPath, 'utf8'));
+    controller.abort();
+    const outcome = await Promise.race([
+      discovery,
+      sleep(1_000).then(() => null),
+    ]);
+    assert.equal(outcome?.name, 'AbortError', String(outcome?.stack || outcome));
+    assert.throws(() => process.kill(probePid, 0), (error) => error?.code === 'ESRCH');
+  } finally {
+    controller.abort();
+    if (probePid) {
+      try { process.kill(probePid, 'SIGKILL'); } catch { /* already reaped */ }
+    }
+    process.env.PATH = previousPath;
+    if (previousPidPath === undefined) delete process.env.RELAY_ABORT_PID_PATH;
+    else process.env.RELAY_ABORT_PID_PATH = previousPidPath;
+    if (discovery) await discovery;
     await rm(root, { recursive: true, force: true });
   }
 });

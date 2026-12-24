@@ -50,10 +50,8 @@ const COLLAB_CLAIM_REFRESH_JOURNAL_REL = path.join(
 export const COLLAB_BINDING_VERSION = 1;
 export const LEGACY_WRITER_GUARD_VERSION = DEFAULT_LEGACY_WRITER_GUARD_VERSION;
 const WRITER_INVENTORY_MAX_ATTEMPTS = 3;
-const WRITER_INVENTORY_ATTEMPT_TIMEOUT_MS = 4_000;
 const WRITER_INVENTORY_RETRY_BUDGET_MS = 4_000;
-export const WRITER_INVENTORY_COVERAGE_TIMEOUT_MS =
-  WRITER_INVENTORY_ATTEMPT_TIMEOUT_MS + WRITER_INVENTORY_RETRY_BUDGET_MS;
+export const WRITER_INVENTORY_COVERAGE_TIMEOUT_MS = 8_000;
 export const COLLAB_WRITER_REGISTRY_VERSION = 1;
 export const COLLAB_SETTLEMENT_INDEX_VERSION = 1;
 export const MAX_SETTLEMENT_INDEX_ENTRIES = 256;
@@ -4782,25 +4780,38 @@ export const ensureBindingLedger = async (controlRoot) => {
   }
 };
 
-const runWriterInventoryAttempt = async (writerInventory, controlRoot, timeoutMs) => {
-  let timer;
+const runWriterInventoryAttempt = async (writerInventory, controlRoot, timeoutMs = null) => {
+  const controller = new AbortController();
+  let timer = null;
+  let timeoutError = null;
+  const inventory = Promise.resolve().then(() => writerInventory({
+    controlRoot,
+    signal: controller.signal,
+  }));
+  if (timeoutMs === null) return inventory;
   const boundedTimeoutMs = Math.max(1, Math.ceil(timeoutMs));
   try {
     return await Promise.race([
-      Promise.resolve().then(() => writerInventory({ controlRoot })),
+      inventory,
       new Promise((_, reject) => {
         timer = setTimeout(() => {
-          const error = new Error(
-            `writer inventory attempt timed out after ${boundedTimeoutMs}ms`,
+          timeoutError = new Error(
+            `writer inventory retry attempt timed out after ${boundedTimeoutMs}ms`,
           );
-          error.code = 'writer_coverage_unknown';
-          error.retryable = false;
-          error.stage = 'inventory-timeout';
-          error.inventoryTimedOut = true;
-          reject(error);
+          timeoutError.code = 'writer_coverage_unknown';
+          timeoutError.retryable = false;
+          timeoutError.transient = true;
+          timeoutError.stage = 'inventory-timeout';
+          timeoutError.inventoryTimedOut = true;
+          controller.abort(timeoutError);
+          reject(timeoutError);
         }, boundedTimeoutMs);
       }),
     ]);
+  } catch (error) {
+    if (!timeoutError) throw error;
+    await inventory.catch(() => {});
+    throw timeoutError;
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -4869,9 +4880,9 @@ export const assertLegacyWriterCoverage = async (controlRoot, {
   };
   for (let attempt = 1; attempt <= WRITER_INVENTORY_MAX_ATTEMPTS; attempt += 1) {
     const timeoutMs = attempt === 1
-      ? WRITER_INVENTORY_ATTEMPT_TIMEOUT_MS
+      ? null
       : WRITER_INVENTORY_RETRY_BUDGET_MS - (performance.now() - retryStartedAt);
-    if (timeoutMs <= 0) break;
+    if (timeoutMs !== null && timeoutMs <= 0) break;
     inventoryAttempts = attempt;
     try {
       activeWriters = await runWriterInventoryAttempt(writerInventory, root, timeoutMs);
@@ -4881,7 +4892,6 @@ export const assertLegacyWriterCoverage = async (controlRoot, {
       lastInventoryError = error;
       if (
         !isTransientWriterInventoryError(error)
-        || error?.inventoryTimedOut
         || attempt === WRITER_INVENTORY_MAX_ATTEMPTS
       ) {
         failInventory(error);
