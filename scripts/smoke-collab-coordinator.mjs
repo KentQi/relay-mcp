@@ -4874,7 +4874,15 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
       }
     }
     // On failure the notes say which step stalled: the store reads, the
-    // connection, or the coordinator's acceptance write.
+    // connection, or the coordinator's acceptance write. A read half a second after
+    // the probes stopped tells whether the probes themselves were in its way.
+    if (!slowAccepted) {
+      await sleep(500);
+      const after = await store.recover('run-coordinator').catch(() => null);
+      slowNotes.push(`accepted 500ms after the probes stopped: ${
+        after?.state?.acceptedCommands?.['slow-command']?.receipt?.requestId === 'request-slow'
+      }`);
+    }
     assert.equal(
       slowAccepted,
       true,
