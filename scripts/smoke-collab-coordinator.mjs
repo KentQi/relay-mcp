@@ -4832,8 +4832,13 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
     // Wait until the slow command is durably accepted (and therefore sleeping
     // on its delay) before starting the responsiveness measurement. Read the
     // store directly so the probe itself is not part of the control-plane load.
+    // Connecting and the first durable write are slow on a loaded hosted Windows
+    // runner: the acceptance was not visible within 5 s there once in five runs
+    // and the same run passed on rerun. The budget measured below is not affected.
     let slowAccepted = false;
-    const slowAcceptDeadline = Date.now() + (process.env.CI ? 5_000 : 2_000);
+    const slowAcceptDeadline = Date.now() + (windowsHost
+      ? (process.env.CI ? 10_000 : 2_500)
+      : (process.env.CI ? 5_000 : 2_000));
     while (!slowAccepted && Date.now() < slowAcceptDeadline) {
       const recovered = await store.recover('run-coordinator').catch(() => null);
       if (
