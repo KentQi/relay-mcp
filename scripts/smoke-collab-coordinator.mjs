@@ -321,7 +321,7 @@ const installLiveProcessInventory = async (root, pids, { ucommOverride = null } 
     'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
     ...(ucommOverride
       ? [
-        `  for pid in ${pidList.replaceAll(' ', ',')}; do`,
+        `  for pid in ${pidList}; do`,
         `    echo "$pid ${ucommOverride}"`,
         '  done',
         '  exit 0',
@@ -10316,6 +10316,74 @@ test('writer_inventory_uses_node_executable_and_real_script_paths', {
     await rm(root, { recursive: true, force: true });
     await rm(spacedRoot, { recursive: true, force: true });
     await rm(checkRoot, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_leaves_out_npm_wrappers_and_keeps_other_rewritten_command_lines', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer npm wrapper ');
+  const children = [];
+  const restoreFns = [];
+  try {
+    const entry = path.join(root, 'src', 'index.mjs');
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    // npm 与 npx 会把自己的命令行改写成 `npm …` / `npx …`,ps 里不再以 node 开头;夹具用 --title 复现。
+    // spawn 事件可能在等待前一个子进程时就已经发出,所以监听要紧跟启动登记,逐个启动。
+    const spawnTitled = async (title) => {
+      const child = spawn(process.execPath, ['--title', title, entry], {
+        cwd: root,
+        stdio: 'ignore',
+      });
+      children.push(child);
+      await new Promise((resolve, reject) => {
+        child.once('spawn', resolve);
+        child.once('error', reject);
+      });
+      return child;
+    };
+    // macOS 上这些进程的 ucomm 仍是 node;夹具在任何 POSIX 平台复现同一形态。
+    const showOnlyChildren = async () => {
+      restoreFns.push(await installLiveProcessInventory(root, children.map((child) => child.pid), {
+        ucommOverride: 'node',
+      }));
+    };
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+
+    await spawnTitled('npm test');
+    await spawnTitled('npx relay-mcp');
+    await sleep(150);
+    await showOnlyChildren();
+    assert.deepEqual(
+      (await discoverLegacyWriterInventory({ controlRoot: root })).map((writer) => writer.pid),
+      [],
+    );
+    // `npm test` 自己的包装进程不能让同一仓库的协调器拒绝启动。
+    const coverage = await assertLegacyWriterCoverage(root, {
+      writerInventory: discoverLegacyWriterInventory,
+    });
+    assert.equal(coverage.inventoriedWriters, 0);
+
+    // 换成别的标题仍然是「可能是写入者」。
+    const disguised = await spawnTitled('relay writer title');
+    await sleep(150);
+    await showOnlyChildren();
+    const writers = await discoverLegacyWriterInventory({ controlRoot: root });
+    assert.deepEqual(writers.map((writer) => writer.pid), [disguised.pid]);
+  } finally {
+    for (const restore of restoreFns.reverse()) restore();
+    for (const child of children) {
+      if (child.exitCode == null) {
+        child.kill('SIGKILL');
+        await new Promise((resolve) => child.once('exit', resolve)).catch(() => {});
+      }
+    }
+    await rm(root, { recursive: true, force: true });
   }
 });
 

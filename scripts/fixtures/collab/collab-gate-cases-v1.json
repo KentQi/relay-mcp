@@ -235,6 +235,7 @@
         "writer_inventory_fails_closed_when_node_start_identity_is_unavailable",
         "writer_inventory_fails_closed_when_non_node_process_becomes_node",
         "writer_inventory_ignores_a_viewer_that_only_names_the_relay_entry",
+        "writer_inventory_leaves_out_npm_wrappers_and_keeps_other_rewritten_command_lines",
         "writer_inventory_parses_node_option_prefixes_and_excludes_check_mode",
         "writer_inventory_post_return_direct_writer_is_caught_before_publication",
         "writer_inventory_preserves_node_candidate_closure",

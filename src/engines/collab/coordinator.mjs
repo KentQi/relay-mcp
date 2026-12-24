@@ -1165,6 +1165,8 @@ const commandLooksLikeNode = (command) => {
   }
 };
 
+const NPM_WRAPPER_TITLE_RE = /^(?:npm|npx)(?:\s|$)/;
+
 const isDirectRelayEntryExecution = async (command, {
   cwd,
   executable,
@@ -1182,7 +1184,13 @@ const isDirectRelayEntryExecution = async (command, {
       )
     );
   if (!visibleFromArgv && !visibleNodeCommand(rawCommand, executable)) {
-    return { ambiguous: true, writer: true };
+    // npm and npx replace their command line with `npm …` / `npx …`. The wrapper never writes
+    // the repository itself (relay does not set a process title) and whatever it starts is a
+    // separate process with a command line of its own. Any other hidden command line stays a
+    // possible writer.
+    return NPM_WRAPPER_TITLE_RE.test(rawCommand)
+      ? { ambiguous: false, writer: false }
+      : { ambiguous: true, writer: true };
   }
   const tokens = Array.isArray(argv) && argv.length > 0
     ? argv.map((value) => ({ value: String(value) }))

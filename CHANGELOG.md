@@ -51,6 +51,10 @@
 - **未知占位符 fail-closed**：`autoLaunch.command` 中未知的 `{{...}}` 占位符在配置校验期拒绝，不再静默替换为空串。
 - **native 版本锁**：native 模式要求可核验的 `receiverVersion`（必填且与 `versions` 精确匹配）；缺失或不匹配即拒绝并建议 fresh。
 
+### Fixed（本机多 harness 协作 T088）
+
+- 写入者清点不再把 `npm` / `npx` 包装进程计为未受保护的 relay 写入者。它们会改写自己的命令行,此前在 macOS 上只要有一个在运行(包括 `npm test` 自己),协调器就以 `writer_coverage_unknown` 拒绝启动;其它看不到命令行的进程仍按可能写入者处理。
+
 ### Compatibility
 
 - 旧 `state.json` v1（`state.harness=claude|zcode`、无 `card.json`）仍支持 show/takeover/report；v1 的 `export` 显式失败并提示重新 capture/checkpoint（没有卡片锚点，不伪造可复核导出）。
