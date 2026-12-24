@@ -16,6 +16,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { DEFAULT_LEGACY_WRITER_GUARD_VERSION, readManifestConfig } from '../../config.mjs';
 import {
   acquireRepoLock,
@@ -49,7 +50,10 @@ const COLLAB_CLAIM_REFRESH_JOURNAL_REL = path.join(
 export const COLLAB_BINDING_VERSION = 1;
 export const LEGACY_WRITER_GUARD_VERSION = DEFAULT_LEGACY_WRITER_GUARD_VERSION;
 const WRITER_INVENTORY_MAX_ATTEMPTS = 3;
+const WRITER_INVENTORY_ATTEMPT_TIMEOUT_MS = 4_000;
 const WRITER_INVENTORY_RETRY_BUDGET_MS = 4_000;
+export const WRITER_INVENTORY_COVERAGE_TIMEOUT_MS =
+  WRITER_INVENTORY_ATTEMPT_TIMEOUT_MS + WRITER_INVENTORY_RETRY_BUDGET_MS;
 export const COLLAB_WRITER_REGISTRY_VERSION = 1;
 export const COLLAB_SETTLEMENT_INDEX_VERSION = 1;
 export const MAX_SETTLEMENT_INDEX_ENTRIES = 256;
@@ -4778,6 +4782,40 @@ export const ensureBindingLedger = async (controlRoot) => {
   }
 };
 
+const runWriterInventoryAttempt = async (writerInventory, controlRoot, timeoutMs) => {
+  let timer;
+  const boundedTimeoutMs = Math.max(1, Math.ceil(timeoutMs));
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => writerInventory({ controlRoot })),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const error = new Error(
+            `writer inventory attempt timed out after ${boundedTimeoutMs}ms`,
+          );
+          error.code = 'writer_coverage_unknown';
+          error.retryable = false;
+          error.stage = 'inventory-timeout';
+          error.inventoryTimedOut = true;
+          reject(error);
+        }, boundedTimeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+};
+
+const isTransientWriterInventoryError = (error) => {
+  if (error?.code !== 'writer_coverage_unknown') return false;
+  if (error?.transient === true) return true;
+  const added = error?.difference?.added;
+  const removed = error?.difference?.removed;
+  return Array.isArray(added)
+    && Array.isArray(removed)
+    && (added.length > 0 || removed.length > 0);
+};
+
 export const assertLegacyWriterCoverage = async (controlRoot, {
   writerInventory = null,
 } = {}) => {
@@ -4800,24 +4838,49 @@ export const assertLegacyWriterCoverage = async (controlRoot, {
     );
   }
   let activeWriters;
-  const inventoryStartedAt = Date.now();
+  let inventoryClosed = false;
+  let inventoryAttempts = 0;
+  let lastInventoryError = null;
+  let retryStartedAt = null;
+  const failInventory = (error, details = {}) => {
+    fail(
+      'writer_coverage_unknown',
+      `cannot inventory active legacy writers: ${error?.message || String(error)}`,
+      {
+        retryable: false,
+        cause: error,
+        inventoryAttempts,
+        ...(error?.inventoryTimedOut
+          ? { inventoryTimedOut: true, stage: error.stage }
+          : {}),
+        ...details,
+      },
+    );
+  };
   for (let attempt = 1; attempt <= WRITER_INVENTORY_MAX_ATTEMPTS; attempt += 1) {
+    const timeoutMs = attempt === 1
+      ? WRITER_INVENTORY_ATTEMPT_TIMEOUT_MS
+      : WRITER_INVENTORY_RETRY_BUDGET_MS - (performance.now() - retryStartedAt);
+    if (timeoutMs <= 0) break;
+    inventoryAttempts = attempt;
     try {
-      activeWriters = await writerInventory({ controlRoot: root });
+      activeWriters = await runWriterInventoryAttempt(writerInventory, root, timeoutMs);
+      inventoryClosed = true;
       break;
     } catch (error) {
+      lastInventoryError = error;
       if (
-        error?.code !== 'writer_coverage_unknown'
+        !isTransientWriterInventoryError(error)
+        || error?.inventoryTimedOut
         || attempt === WRITER_INVENTORY_MAX_ATTEMPTS
-        || Date.now() - inventoryStartedAt >= WRITER_INVENTORY_RETRY_BUDGET_MS
       ) {
-        fail(
-          'writer_coverage_unknown',
-          `cannot inventory active legacy writers: ${error?.message || String(error)}`,
-          { retryable: false, cause: error },
-        );
+        failInventory(error);
       }
+      if (attempt === 1) retryStartedAt = performance.now();
     }
+  }
+  if (!inventoryClosed && lastInventoryError) {
+    failInventory(lastInventoryError, { retryBudgetExhausted: true });
   }
   if (!Array.isArray(activeWriters)) {
     fail('writer_coverage_unknown', 'writerInventory must return an array', { retryable: false });

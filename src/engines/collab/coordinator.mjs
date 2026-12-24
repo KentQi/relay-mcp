@@ -67,6 +67,7 @@ import { createCollabWorktreeManager } from './worktrees.mjs';
 import {
   COLLAB_REL,
   CollabStore,
+  WRITER_INVENTORY_COVERAGE_TIMEOUT_MS,
   assertLegacyWriterCoverage,
   ensureBindingLedger,
   publishRootBinding,
@@ -85,6 +86,8 @@ const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const MODULE_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_WAIT_MS = 5_000;
+export const DEFAULT_STARTUP_WAIT_MS =
+  DEFAULT_WAIT_MS + 3 * WRITER_INVENTORY_COVERAGE_TIMEOUT_MS;
 const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 const COORDINATOR_CONTROL_RUN = 'coordinator-control';
 const DEFAULT_ENDPOINT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -1368,6 +1371,7 @@ export const discoverLegacyWriterInventory = async ({
         .join(',')}] removed=[]`,
       {
         retryable: false,
+        transient: true,
         difference: {
           added: addedInitialNodePids.map(({ pid }) => pid),
           removed: [],
@@ -1413,6 +1417,7 @@ export const discoverLegacyWriterInventory = async ({
           .join(',')}]`,
         {
           retryable: false,
+          transient: true,
           difference: {
             added: added.map(({ pid }) => pid),
             removed,
@@ -1427,7 +1432,7 @@ export const discoverLegacyWriterInventory = async ({
       coordinatorFailure(
         'writer_coverage_unknown',
         `command fingerprint changed at ${stage} for pid ${pid}`,
-        { retryable: false, pid, stage },
+        { retryable: false, transient: true, pid, stage },
       );
     }
     return commands;
@@ -1477,6 +1482,7 @@ export const discoverLegacyWriterInventory = async ({
         .join(',')}]`,
       {
         retryable: false,
+        transient: true,
         difference: {
           added: added.map(({ pid }) => pid),
           removed,
@@ -1991,7 +1997,7 @@ export const discoverLegacyWriterInventory = async ({
       coordinatorFailure(
         'writer_coverage_unknown',
         `raw argv changed at the inventory decision boundary for pid ${pid}`,
-        { retryable: false, pid },
+        { retryable: false, transient: true, pid },
       );
     }
     if (cwdObservation.cwd !== initialCwdObservation.cwd) {
@@ -5098,7 +5104,7 @@ const startOwnedCoordinator = async ({
 };
 
 export const ensureCoordinator = async (controlRoot, {
-  timeoutMs = DEFAULT_WAIT_MS,
+  timeoutMs = DEFAULT_STARTUP_WAIT_MS,
   autoStart = true,
   runtimeBaseDir = null,
   writerInventory = discoverLegacyWriterInventory,
@@ -5186,6 +5192,7 @@ export const invokeCoordinator = async (controlRoot, {
   brokerToken = process.env.RELAY_COLLAB_BROKER_TOKEN || null,
 }, {
   timeoutMs = 5_000,
+  startupTimeoutMs = DEFAULT_STARTUP_WAIT_MS,
   runtimeBaseDir = null,
   autoStart = process.env.RELAY_COLLAB_HOST_MANAGED !== '1',
 } = {}) => {
@@ -5202,7 +5209,7 @@ export const invokeCoordinator = async (controlRoot, {
     };
   }
   await ensureCoordinator(controlRoot, {
-    timeoutMs,
+    timeoutMs: startupTimeoutMs,
     autoStart,
     runtimeBaseDir,
   });

@@ -2608,11 +2608,11 @@ test('coordinator_waits_for_a_live_owner_to_publish_the_endpoint', {
     const heldPath = `${endpoint.infoPath}.held`;
     await rename(endpoint.infoPath, heldPath);
     restoreEndpoint = (async () => {
-      await sleep(250);
+      await sleep(6_000);
       await rename(heldPath, endpoint.infoPath);
     })();
 
-    const observed = await ensureCoordinator(root, { timeoutMs: 5_000 });
+    const observed = await ensureCoordinator(root);
     assert.equal(observed.ownerPid, endpoint.ownerPid);
     assert.equal(observed.generation, endpoint.generation);
   } finally {
@@ -10013,6 +10013,28 @@ test('unknown_legacy_writer_coverage_pauses_collaboration_start', async () => {
   }
 });
 
+test('writer_inventory_does_not_retry_permanent_coverage_failures', async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  try {
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const inventoryError = new Error('process inventory is unavailable');
+    inventoryError.code = 'writer_coverage_unknown';
+    inventoryError.retryable = false;
+    const failure = await assertLegacyWriterCoverage(root, {
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        throw inventoryError;
+      },
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.equal(failure?.cause, inventoryError);
+    assert.equal(inventoryCalls, 1, 'a permanent inventory failure must not be retried');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('writer_inventory_retries_one_transient_process_table_change_and_starts', async () => {
   const root = await makeRoot();
   let handle = null;
@@ -10027,6 +10049,7 @@ test('writer_inventory_retries_one_transient_process_table_change_and_starts', a
       );
       error.code = 'writer_coverage_unknown';
       error.retryable = false;
+      error.difference = { added: [424242], removed: [] };
       error.stage = 'before-final-closure';
       throw error;
     };
@@ -10048,6 +10071,65 @@ test('writer_inventory_retries_one_transient_process_table_change_and_starts', a
   }
 });
 
+test('writer_inventory_attempt_timeout_bounds_wall_clock', {
+  timeout: 10_000,
+}, async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  try {
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const startedAt = Date.now();
+    const failure = await assertLegacyWriterCoverage(root, {
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        await sleep(6_000);
+        const error = new Error('process PID set changed after the attempt deadline');
+        error.code = 'writer_coverage_unknown';
+        error.retryable = false;
+        error.difference = { added: [424242], removed: [] };
+        throw error;
+      },
+    }).catch((error) => error);
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.ok(elapsedMs < 5_000, `inventory returned after ${elapsedMs}ms instead of its 4s attempt deadline`);
+    assert.equal(inventoryCalls, 1, 'a timed-out attempt must not overlap a retry');
+    assert.equal(failure?.inventoryAttempts, 1);
+    assert.equal(failure?.inventoryTimedOut, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_retry_budget_preserves_bounded_attempt_count', {
+  timeout: 10_000,
+}, async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  try {
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const startedAt = Date.now();
+    const failure = await assertLegacyWriterCoverage(root, {
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        await sleep(2_000);
+        const error = new Error('process PID set changed before final closure');
+        error.code = 'writer_coverage_unknown';
+        error.retryable = false;
+        error.difference = { added: [424242], removed: [] };
+        throw error;
+      },
+    }).catch((error) => error);
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.equal(inventoryCalls, 3, 'the first attempt must not consume the retry-phase budget');
+    assert.equal(failure?.inventoryAttempts, 3);
+    assert.ok(elapsedMs < 8_000, `coverage retry returned after ${elapsedMs}ms instead of its 8s bound`);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('writer_inventory_unknown_retry_has_a_bounded_attempt_count', async () => {
   const root = await makeRoot();
   let inventoryCalls = 0;
@@ -10060,6 +10142,7 @@ test('writer_inventory_unknown_retry_has_a_bounded_attempt_count', async () => {
         const error = new Error('process PID set changed before final closure');
         error.code = 'writer_coverage_unknown';
         error.retryable = false;
+        error.difference = { added: [424242], removed: [] };
         throw error;
       },
       brokers: [initiatorBroker()],
