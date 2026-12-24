@@ -4809,6 +4809,16 @@ const runWriterInventoryAttempt = async (writerInventory, controlRoot, timeoutMs
 const isTransientWriterInventoryError = (error) => {
   if (error?.code !== 'writer_coverage_unknown') return false;
   if (error?.transient === true) return true;
+  if (['process_exited', 'process_exited_before_executable_probe'].includes(error?.reason)) {
+    return true;
+  }
+  if (
+    Array.isArray(error?.unresolved)
+    && error.unresolved.length > 0
+    && error.unresolved.every((item) => item?.reason === 'process_exited')
+  ) {
+    return true;
+  }
   const added = error?.difference?.added;
   const removed = error?.difference?.removed;
   return Array.isArray(added)

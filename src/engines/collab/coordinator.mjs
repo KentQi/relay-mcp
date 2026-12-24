@@ -1105,7 +1105,12 @@ const requireCwdObservation = ({ observation, pid, platform }) => {
     coordinatorFailure(
       'writer_coverage_unknown',
       `Node process cwd is ${normalized.state} for pid ${pid} on ${platform}; writer coverage is unknown`,
-      { retryable: false, pid, reason: normalized.reason || normalized.state },
+      {
+        retryable: false,
+        pid,
+        reason: normalized.reason || normalized.state,
+        ...(normalized.reason === 'lsof_cwd_unavailable' ? { transient: true } : {}),
+      },
     );
   }
   return normalized;
@@ -1612,7 +1617,7 @@ export const discoverLegacyWriterInventory = async ({
           coordinatorFailure(
             'writer_coverage_unknown',
             `Darwin process owner uid changed at ${stage} for pid ${pid}`,
-            { retryable: false, stage, pid },
+            { retryable: false, transient: true, stage, pid },
           );
         }
       } else if (initialOwnerUids.has(pid)) {
@@ -1620,14 +1625,14 @@ export const discoverLegacyWriterInventory = async ({
           coordinatorFailure(
             'writer_coverage_unknown',
             `Darwin process owner uid changed at ${stage} for pid ${pid}`,
-            { retryable: false, stage, pid },
+            { retryable: false, transient: true, stage, pid },
           );
         }
       } else if (excluded) {
         coordinatorFailure(
           'writer_coverage_unknown',
           `Darwin process owner uid changed at ${stage} for pid ${pid}`,
-          { retryable: false, stage, pid },
+          { retryable: false, transient: true, stage, pid },
         );
       }
     }
@@ -1726,14 +1731,13 @@ export const discoverLegacyWriterInventory = async ({
     const afterToken = probedIdentity.tokens.get(pid);
     const observation = executableInventory.observations.get(pid);
     if (!executable) {
+      const reason = processAlive(pid)
+        ? executableInventory.misses.get(pid) || 'executable_identity_unknown'
+        : 'process_exited_before_executable_probe';
       coordinatorFailure(
         'writer_coverage_unknown',
-        `process executable identity is unavailable for live pid ${pid}: ${
-          processAlive(pid)
-            ? executableInventory.misses.get(pid) || 'executable_identity_unknown'
-            : 'process_exited_before_executable_probe'
-        }`,
-        { retryable: false, pid },
+        `process executable identity is unavailable for live pid ${pid}: ${reason}`,
+        { retryable: false, pid, reason },
       );
     }
     let reason = null;

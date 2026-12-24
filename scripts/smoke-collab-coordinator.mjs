@@ -10013,6 +10013,35 @@ test('unknown_legacy_writer_coverage_pauses_collaboration_start', async () => {
   }
 });
 
+test('writer_inventory_retries_process_exit_races', async () => {
+  const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+  const exitShapes = [
+    { reason: 'process_exited_before_executable_probe' },
+    { unresolved: [{ pid: 424242, reason: 'process_exited' }] },
+  ];
+  for (const details of exitShapes) {
+    const root = await makeRoot();
+    let inventoryCalls = 0;
+    try {
+      const result = await assertLegacyWriterCoverage(root, {
+        writerInventory: async () => {
+          inventoryCalls += 1;
+          if (inventoryCalls > 1) return [];
+          throw Object.assign(new Error('a Node process exited during inventory'), {
+            code: 'writer_coverage_unknown',
+            retryable: false,
+            ...details,
+          });
+        },
+      }).catch((error) => error);
+      assert.equal(result?.ok, true, JSON.stringify({ details, result }));
+      assert.equal(inventoryCalls, 2);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test('writer_inventory_does_not_retry_permanent_coverage_failures', async () => {
   const root = await makeRoot();
   let inventoryCalls = 0;
@@ -10101,7 +10130,7 @@ test('writer_inventory_attempt_timeout_bounds_wall_clock', {
   }
 });
 
-test('writer_inventory_retry_budget_preserves_bounded_attempt_count', {
+test('writer_inventory_retry_budget_times_out_bounded_third_attempt', {
   timeout: 10_000,
 }, async () => {
   const root = await makeRoot();
@@ -10124,6 +10153,8 @@ test('writer_inventory_retry_budget_preserves_bounded_attempt_count', {
     assert.equal(failure?.code, 'writer_coverage_unknown');
     assert.equal(inventoryCalls, 3, 'the first attempt must not consume the retry-phase budget');
     assert.equal(failure?.inventoryAttempts, 3);
+    assert.equal(failure?.inventoryTimedOut, true, 'the third 2s attempt must be cut off by the shared retry budget');
+    assert.equal(failure?.cause?.stage, 'inventory-timeout');
     assert.ok(elapsedMs < 8_000, `coverage retry returned after ${elapsedMs}ms instead of its 8s bound`);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -11471,6 +11502,7 @@ test('writer_inventory_fails_closed_when_excluded_foreign_owner_uid_changes', {
     }).catch((error) => error);
     assert.equal(failure?.code, 'writer_coverage_unknown');
     assert.match(failure?.message || '', /owner uid/i);
+    assert.equal(failure?.transient, true, 'an owner change caused by process churn must allow a fresh closed inventory');
   } finally {
     restoreProcessInventory?.();
     await rm(root, { recursive: true, force: true });
@@ -12949,6 +12981,12 @@ test('writer_inventory_fails_closed_when_node_cwd_observation_is_missing_or_unsu
     }).catch((error) => error);
     assert.equal(unsupported?.code, 'writer_coverage_unknown');
     assert.match(unsupported?.message || '', /cwd.*unsupported|unsupported.*cwd/i);
+    assert.notEqual(unsupported?.transient, true);
+    const transientLsof = await discoverLegacyWriterInventory({
+      cwdProbe: async () => ({ state: 'missing', reason: 'lsof_cwd_unavailable' }),
+    }).catch((error) => error);
+    assert.equal(transientLsof?.code, 'writer_coverage_unknown');
+    assert.equal(transientLsof?.transient, true, 'a failed lsof batch may recover in a fresh inventory');
   } finally {
     restoreProcessInventory?.();
     if (child && child.exitCode == null) {
