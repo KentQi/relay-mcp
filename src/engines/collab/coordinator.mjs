@@ -67,7 +67,6 @@ import { createCollabWorktreeManager } from './worktrees.mjs';
 import {
   COLLAB_REL,
   CollabStore,
-  WRITER_INVENTORY_COVERAGE_TIMEOUT_MS,
   assertLegacyWriterCoverage,
   ensureBindingLedger,
   publishRootBinding,
@@ -86,8 +85,9 @@ const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const MODULE_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_WAIT_MS = 5_000;
-export const DEFAULT_STARTUP_WAIT_MS =
-  DEFAULT_WAIT_MS + 3 * WRITER_INVENTORY_COVERAGE_TIMEOUT_MS;
+export const DEFAULT_STARTUP_PROGRESS_WAIT_MS = DEFAULT_WAIT_MS + 15_000;
+const STARTUP_HEARTBEAT_MS = 250;
+const MAX_DAEMON_STDERR_CHARS = 16 * 1024;
 const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 const COORDINATOR_CONTROL_RUN = 'coordinator-control';
 const DEFAULT_ENDPOINT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -154,6 +154,7 @@ const endpointPaths = async (controlRoot, runtimeBaseDir = null) => {
     credentialPath: path.join(layout.runtimeDir, 'cred.json'),
     infoPath: path.join(layout.runtimeDir, 'endpoint'),
     lockPath: path.join(layout.runtimeDir, 'owner'),
+    startupPath: path.join(layout.runtimeDir, 'startup'),
   };
 };
 
@@ -350,6 +351,57 @@ const readJsonPrivate = async (target, code) => {
       retryable: code === 'coordinator_unavailable',
     });
   }
+};
+
+const writeStartupProgress = async (paths, {
+  startupId,
+  stage,
+  error = null,
+}) => {
+  if (!startupId) return;
+  await atomicPrivateWrite(paths.startupPath, {
+    version: 1,
+    startupId,
+    pid: process.pid,
+    stage,
+    updatedAt: new Date().toISOString(),
+    ...(error ? {
+      error: {
+        code: String(error?.code || 'coordinator_unavailable'),
+        message: String(error?.message || error).slice(0, 2_000),
+        retryable: error?.retryable === true,
+      },
+    } : {}),
+  });
+};
+
+const readStartupProgress = async (paths) => {
+  try {
+    const record = await readJsonPrivate(paths.startupPath, 'coordinator_unavailable');
+    if (
+      record?.version !== 1
+      || typeof record.startupId !== 'string'
+      || !record.startupId
+      || !Number.isSafeInteger(record.pid)
+      || record.pid <= 0
+      || typeof record.stage !== 'string'
+      || !Number.isFinite(Date.parse(record.updatedAt))
+    ) {
+      return null;
+    }
+    return record;
+  } catch {
+    return null;
+  }
+};
+
+const removeStartupProgress = async (paths, startupId) => {
+  if (!startupId) return;
+  const record = await readStartupProgress(paths);
+  if (record?.startupId !== startupId) return;
+  await unlink(paths.startupPath).catch((error) => {
+    if (error?.code !== 'ENOENT') throw error;
+  });
 };
 
 const processAlive = (pid) => {
@@ -4604,9 +4656,27 @@ export const startCoordinator = async ({
   endpointTtlMs = DEFAULT_ENDPOINT_TTL_MS,
   store = null,
   writerInventory = discoverLegacyWriterInventory,
+  startupId = null,
   ...options
 } = {}) => {
   const paths = await endpointPaths(controlRoot, runtimeBaseDir);
+  const runStartupStage = async (stage, operation) => {
+    if (!startupId) return operation();
+    await writeStartupProgress(paths, { startupId, stage });
+    let heartbeatWrite = null;
+    const heartbeat = setInterval(() => {
+      if (heartbeatWrite) return;
+      heartbeatWrite = writeStartupProgress(paths, { startupId, stage })
+        .catch(() => {})
+        .finally(() => { heartbeatWrite = null; });
+    }, STARTUP_HEARTBEAT_MS);
+    try {
+      return await operation();
+    } finally {
+      clearInterval(heartbeat);
+      if (heartbeatWrite) await heartbeatWrite;
+    }
+  };
   const generation = randomUUID();
   const boundedEndpointTtlMs = Number.isFinite(endpointTtlMs)
     ? Math.max(1_000, Math.min(endpointTtlMs, 7 * 24 * 60 * 60 * 1000))
@@ -4625,11 +4695,17 @@ export const startCoordinator = async ({
       { retryable: true, ownerPid: legacyOwner.ownerPid },
     );
   }
-  await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
-  await ensureBindingLedger(paths.controlRoot);
-  const admissionLock = await acquireRepoLock(
-    paths.controlRoot,
-    `collab-coordinator-admission:${process.pid}`,
+  await runStartupStage(
+    'inventory-initial',
+    () => assertLegacyWriterCoverage(paths.controlRoot, { writerInventory }),
+  );
+  await runStartupStage('binding-ledger', () => ensureBindingLedger(paths.controlRoot));
+  const admissionLock = await runStartupStage(
+    'admission-lock',
+    () => acquireRepoLock(
+      paths.controlRoot,
+      `collab-coordinator-admission:${process.pid}`,
+    ),
   );
   if (!admissionLock.ok) {
     coordinatorFailure(
@@ -4641,18 +4717,27 @@ export const startCoordinator = async ({
   let ownerStartToken;
   let admissionOperationError = null;
   try {
-    await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
-    // This bounded post-return scan closes the inventory callback boundary.
+    await runStartupStage(
+      'inventory-admission',
+      () => assertLegacyWriterCoverage(paths.controlRoot, { writerInventory }),
+    );
+    // This post-return scan closes the inventory callback boundary.
     // File-backed writes remain blocked by the same admission lock beyond it.
-    await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
-    ownerStartToken = await collabStore.withCoordinatorAdmission({
-      controlRoot: paths.controlRoot,
-      lock: admissionLock,
-    }, async () => acquireOwnership(paths, generation, {
-      expiresAt,
-      ownerPrincipal: principalIdentity.id,
-      rootId,
-    }));
+    await runStartupStage(
+      'inventory-post-return',
+      () => assertLegacyWriterCoverage(paths.controlRoot, { writerInventory }),
+    );
+    ownerStartToken = await runStartupStage(
+      'ownership',
+      () => collabStore.withCoordinatorAdmission({
+        controlRoot: paths.controlRoot,
+        lock: admissionLock,
+      }, async () => acquireOwnership(paths, generation, {
+        expiresAt,
+        ownerPrincipal: principalIdentity.id,
+        rootId,
+      })),
+    );
   } catch (error) {
     admissionOperationError = error;
     throw error;
@@ -4680,9 +4765,14 @@ export const startCoordinator = async ({
     }
   }
   try {
-    return await startOwnedCoordinator({
-      paths, generation, ownerStartToken, expiresAt, principalIdentity, collabStore,
-    }, options);
+    const handle = await runStartupStage(
+      'endpoint-publication',
+      () => startOwnedCoordinator({
+        paths, generation, ownerStartToken, expiresAt, principalIdentity, collabStore,
+      }, options),
+    );
+    await removeStartupProgress(paths, startupId).catch(() => {});
+    return handle;
   } catch (error) {
     try {
       await removeEndpointFiles(paths, generation);
@@ -5212,7 +5302,7 @@ const startOwnedCoordinator = async ({
 };
 
 export const ensureCoordinator = async (controlRoot, {
-  timeoutMs = DEFAULT_STARTUP_WAIT_MS,
+  timeoutMs = DEFAULT_STARTUP_PROGRESS_WAIT_MS,
   autoStart = true,
   runtimeBaseDir = null,
   writerInventory = discoverLegacyWriterInventory,
@@ -5253,10 +5343,28 @@ export const ensureCoordinator = async (controlRoot, {
     );
   }
 
+  let spawnedChild = null;
+  let spawnedStartupId = null;
+  let daemonExit = null;
+  let daemonError = null;
+  let daemonStderr = '';
+  let followAnyStartup = Boolean(existingOwner);
+  let lastProgressAt = Date.now();
+  let lastProgressKey = null;
+  let lastStartupStage = null;
+
   // A concurrent start can publish ownership before it publishes the socket.
   // Give the existing process the same readiness window without launching a rival.
   if (!existingOwner) {
-    const args = [MODULE_PATH, '--serve', '--root', paths.controlRoot];
+    spawnedStartupId = randomUUID();
+    const args = [
+      MODULE_PATH,
+      '--serve',
+      '--root',
+      paths.controlRoot,
+      '--startup-id',
+      spawnedStartupId,
+    ];
     if (process.env.RELAY_COLLAB_HOST_CONFIG) {
       args.push('--host-config', process.env.RELAY_COLLAB_HOST_CONFIG);
     }
@@ -5265,16 +5373,95 @@ export const ensureCoordinator = async (controlRoot, {
     delete daemonEnv.RELAY_COLLAB_BROKER_TOKEN;
     delete daemonEnv.RELAY_COLLAB_HOST_CONFIG;
     delete daemonEnv.RELAY_COLLAB_HOST_CONFIG_GENERATION;
-    const child = spawn(process.execPath, args, {
+    spawnedChild = spawn(process.execPath, args, {
       detached: true,
-      stdio: 'ignore',
+      stdio: ['ignore', 'ignore', 'pipe'],
       env: daemonEnv,
     });
-    child.unref();
+    spawnedChild.stderr.setEncoding('utf8');
+    spawnedChild.stderr.on('data', (chunk) => {
+      daemonStderr = `${daemonStderr}${chunk}`.slice(-MAX_DAEMON_STDERR_CHARS);
+    });
+    spawnedChild.once('error', (error) => { daemonError = error; });
+    spawnedChild.once('close', (code, signal) => {
+      daemonExit = { code, signal };
+    });
+    spawnedChild.unref();
+    spawnedChild.stderr.unref?.();
+    lastProgressAt = Date.now();
   }
 
-  while (Date.now() - startedAt < timeoutMs) {
+  while (Date.now() - lastProgressAt < timeoutMs) {
     await sleep(20);
+    const progress = await readStartupProgress(paths);
+    const ownProgress = progress?.startupId === spawnedStartupId;
+    const followedProgress = ownProgress || followAnyStartup;
+    if (daemonError) {
+      coordinatorFailure(
+        'coordinator_unavailable',
+        `coordinator daemon could not start: ${daemonError.message}`,
+        {
+          retryable: true,
+          daemonPid: spawnedChild?.pid || null,
+          daemonExitCode: null,
+          daemonStderr: daemonStderr.trim(),
+          cause: daemonError,
+        },
+      );
+    }
+    if (daemonExit && daemonExit.code !== 0) {
+      const diagnostic = ownProgress && progress?.stage === 'failed'
+        ? progress.error?.message
+        : null;
+      coordinatorFailure(
+        'coordinator_unavailable',
+        `coordinator daemon ${spawnedChild?.pid || 'unknown'} exited with code ${daemonExit.code}: ${
+          diagnostic || daemonStderr.trim() || 'no daemon diagnostic was written'
+        }`,
+        {
+          retryable: true,
+          daemonPid: spawnedChild?.pid || null,
+          daemonExitCode: daemonExit.code,
+          daemonSignal: daemonExit.signal || null,
+          daemonStderr: daemonStderr.trim(),
+          startupStage: progress?.stage || lastStartupStage,
+        },
+      );
+    }
+    if (daemonExit?.code === 0) {
+      followAnyStartup = true;
+      spawnedChild = null;
+      daemonExit = null;
+    }
+    if (progress && followedProgress) {
+      lastStartupStage = progress.stage;
+      if (
+        progress.stage === 'failed'
+        && !spawnedChild
+        && (ownProgress || processAlive(progress.pid))
+      ) {
+        coordinatorFailure(
+          'coordinator_unavailable',
+          `coordinator startup failed at ${progress.stage}: ${
+            progress.error?.message || 'unknown daemon error'
+          }`,
+          {
+            retryable: true,
+            daemonPid: progress.pid,
+            daemonExitCode: null,
+            daemonStderr: daemonStderr.trim(),
+            startupStage: progress.stage,
+          },
+        );
+      }
+      if (processAlive(progress.pid)) {
+        const progressKey = `${progress.startupId}:${progress.updatedAt}:${progress.stage}`;
+        if (progressKey !== lastProgressKey) {
+          lastProgressKey = progressKey;
+          lastProgressAt = Date.now();
+        }
+      }
+    }
     try {
       const endpoint = await readCoordinatorEndpoint(controlRoot, { runtimeBaseDir });
       const ping = await callCoordinator(controlRoot, { kind: 'ping' }, {
@@ -5288,10 +5475,15 @@ export const ensureCoordinator = async (controlRoot, {
   }
   coordinatorFailure(
     'coordinator_unavailable',
-    existingOwner
-      ? `coordinator endpoint for pid ${ownership.ownerPid} did not become ready before the timeout`
-      : lastError?.message || 'coordinator did not become ready before the timeout',
-    { retryable: true, ...(existingOwner ? { ownerPid: ownership.ownerPid } : {}) },
+    `coordinator did not become ready; no startup progress for ${timeoutMs}ms${
+      lastStartupStage ? ` at ${lastStartupStage}` : ''
+    }${lastError?.message ? `: ${lastError.message}` : ''}`,
+    {
+      retryable: true,
+      ...(existingOwner ? { ownerPid: ownership.ownerPid } : {}),
+      startupStage: lastStartupStage,
+      ...(spawnedChild ? { daemonPid: spawnedChild.pid } : {}),
+    },
   );
 };
 
@@ -5300,7 +5492,7 @@ export const invokeCoordinator = async (controlRoot, {
   brokerToken = process.env.RELAY_COLLAB_BROKER_TOKEN || null,
 }, {
   timeoutMs = 5_000,
-  startupTimeoutMs = DEFAULT_STARTUP_WAIT_MS,
+  startupTimeoutMs = DEFAULT_STARTUP_PROGRESS_WAIT_MS,
   runtimeBaseDir = null,
   autoStart = process.env.RELAY_COLLAB_HOST_MANAGED !== '1',
 } = {}) => {
@@ -5407,6 +5599,7 @@ const parseArgs = (argv) => {
     else if (token === '--root') parsed.root = argv[++index];
     else if (token === '--host-config') parsed.hostConfig = argv[++index];
     else if (token === '--runtime-base-dir') parsed.runtimeBaseDir = argv[++index];
+    else if (token === '--startup-id') parsed.startupId = argv[++index];
   }
   return parsed;
 };
@@ -5430,11 +5623,13 @@ if (isMain) {
       handle = await startCoordinator({
         ...hostOptions,
         runtimeBaseDir: args.runtimeBaseDir || null,
+        startupId: args.startupId || null,
       });
     } else {
       handle = await startCoordinator({
         controlRoot: args.root,
         runtimeBaseDir: args.runtimeBaseDir || null,
+        startupId: args.startupId || null,
       });
     }
     const shutdown = async () => {
@@ -5445,6 +5640,17 @@ if (isMain) {
     process.on('SIGINT', shutdown);
   } catch (error) {
     if (error?.retryable && error?.code === 'coordinator_owned') process.exit(0);
+    if (args.startupId) {
+      const paths = await endpointPaths(args.root, args.runtimeBaseDir || null)
+        .catch(() => null);
+      if (paths) {
+        await writeStartupProgress(paths, {
+          startupId: args.startupId,
+          stage: 'failed',
+          error,
+        }).catch(() => {});
+      }
+    }
     process.stderr.write(`[relay-collab-coordinator] ${error?.message || String(error)}\n`);
     process.exit(1);
   }

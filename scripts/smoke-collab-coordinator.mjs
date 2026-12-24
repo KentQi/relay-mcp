@@ -2586,7 +2586,7 @@ test('coordinator_waits_for_a_live_owner_to_publish_the_endpoint', {
   skip: process.platform === 'win32'
     ? 'POSIX endpoint fixture (/bin/sleep sentinel) requires a POSIX kernel'
     : false,
-  timeout: 30_000,
+  timeout: 60_000,
 }, async () => {
   const root = await makeRoot();
   const { ensureCoordinator, stopCoordinatorDaemon } = await load(COORDINATOR_MODULE);
@@ -2604,7 +2604,7 @@ test('coordinator_waits_for_a_live_owner_to_publish_the_endpoint', {
       name: 'sleep',
       command: '/bin/sleep 30',
     }]);
-    const endpoint = await ensureCoordinator(root, { timeoutMs: 5_000 });
+    const endpoint = await ensureCoordinator(root);
     const heldPath = `${endpoint.infoPath}.held`;
     await rename(endpoint.infoPath, heldPath);
     restoreEndpoint = (async () => {
@@ -2623,6 +2623,99 @@ test('coordinator_waits_for_a_live_owner_to_publish_the_endpoint', {
       const exited = new Promise((resolve) => sentinel.once('exit', resolve));
       sentinel.kill('SIGKILL');
       await Promise.race([exited, sleep(1_000)]);
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_startup_progress_survives_repo_lock_wait', {
+  skip: process.platform === 'win32'
+    ? 'POSIX endpoint fixture (/bin/sleep sentinel) requires a POSIX kernel'
+    : false,
+  timeout: 15_000,
+}, async () => {
+  const root = await makeRoot();
+  const { ensureCoordinator, stopCoordinatorDaemon } = await load(COORDINATOR_MODULE);
+  let restoreProcessInventory = null;
+  let sentinel = null;
+  let lock = null;
+  try {
+    sentinel = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await waitForSpawn(sentinel);
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: sentinel.pid,
+      name: 'sleep',
+      command: '/bin/sleep 30',
+    }]);
+    lock = await acquireRepoLock(root, 'coordinator-startup-progress-test');
+    assert.equal(lock.ok, true, lock.warning);
+    const startup = ensureCoordinator(root, {
+      timeoutMs: 500,
+      writerInventory: async () => [],
+    }).then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+    await sleep(1_200);
+    await lock.release();
+    lock = null;
+    const outcome = await startup;
+    assert.equal(outcome.error, undefined, String(outcome.error?.stack || outcome.error));
+    assert.ok(outcome.value?.ownerPid > 0);
+  } finally {
+    if (lock) await lock.release().catch(() => {});
+    await ensureCoordinator(root, {
+      timeoutMs: 5_000,
+      writerInventory: async () => [],
+    }).catch(() => {});
+    await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
+    restoreProcessInventory?.();
+    if (sentinel && sentinel.exitCode == null && sentinel.signalCode == null) {
+      sentinel.kill('SIGKILL');
+      await new Promise((resolve) => sentinel.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_spawned_daemon_exit_fails_fast', {
+  skip: process.platform === 'win32'
+    ? 'POSIX endpoint fixture (/bin/sleep sentinel) requires a POSIX kernel'
+    : false,
+  timeout: 10_000,
+}, async () => {
+  const root = await makeRoot();
+  const { ensureCoordinator, stopCoordinatorDaemon } = await load(COORDINATOR_MODULE);
+  const previousHostConfig = process.env.RELAY_COLLAB_HOST_CONFIG;
+  let restoreProcessInventory = null;
+  let sentinel = null;
+  try {
+    sentinel = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await waitForSpawn(sentinel);
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: sentinel.pid,
+      name: 'sleep',
+      command: '/bin/sleep 30',
+    }]);
+    process.env.RELAY_COLLAB_HOST_CONFIG = path.join(root, 'missing-host-config.json');
+    const startedAt = Date.now();
+    const failure = await ensureCoordinator(root, {
+      timeoutMs: 3_000,
+      writerInventory: async () => [],
+    }).catch((error) => error);
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(failure?.code, 'coordinator_unavailable');
+    assert.ok(elapsedMs < 2_500, `daemon death took ${elapsedMs}ms to reach the caller`);
+    assert.equal(failure?.daemonExitCode, 1, JSON.stringify(failure));
+    assert.match(failure?.daemonStderr || '', /host|config|ENOENT|missing/i);
+  } finally {
+    if (previousHostConfig === undefined) delete process.env.RELAY_COLLAB_HOST_CONFIG;
+    else process.env.RELAY_COLLAB_HOST_CONFIG = previousHostConfig;
+    await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
+    restoreProcessInventory?.();
+    if (sentinel && sentinel.exitCode == null && sentinel.signalCode == null) {
+      sentinel.kill('SIGKILL');
+      await new Promise((resolve) => sentinel.once('exit', resolve));
     }
     await rm(root, { recursive: true, force: true });
   }
