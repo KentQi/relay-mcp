@@ -5025,9 +5025,11 @@ test('broker_connections_release_after_one_shot_calls_timeouts_and_stale_tokens'
   let handle = null;
   try {
     const {
+      DEFAULT_STARTUP_PROGRESS_WAIT_MS,
       invokeCoordinator,
       startCoordinator,
     } = await load(COORDINATOR_MODULE);
+    assert.equal(DEFAULT_STARTUP_PROGRESS_WAIT_MS, 20_000);
     const { CollabStore } = await load(STORE_MODULE);
     const store = new CollabStore({ controlRoot: root });
     await store.initializeRun('run-connection-lifecycle', {
@@ -5289,6 +5291,26 @@ test('broker_connections_release_after_one_shot_calls_timeouts_and_stale_tokens'
     });
     assert.equal(publicCall.ok, true, JSON.stringify(publicCall));
     assert.equal(handle.connectionCount(), 0, 'invokeCoordinator must release its connection');
+
+    const pendingPublicStatus = deferred();
+    handle.scheduler.status = async () => pendingPublicStatus.promise;
+    const publicStartedAt = Date.now();
+    const publicTimeout = await invokeCoordinator(root, {
+      request,
+      brokerToken: handle.brokerTokens.initiator,
+    }, {
+      startupTimeoutMs: 60,
+    }).catch((error) => error);
+    const publicElapsedMs = Date.now() - publicStartedAt;
+    pendingPublicStatus.resolve();
+    handle.scheduler.status = originalStatus;
+    await sleep(20);
+    assert.equal(publicTimeout?.code, 'coordinator_unavailable', JSON.stringify(publicTimeout));
+    assert.ok(
+      publicElapsedMs >= 4_500 && publicElapsedMs < 7_000,
+      `request timeout must remain its independent 5s default, observed ${publicElapsedMs}ms`,
+    );
+    assert.equal(handle.connectionCount(), 0, 'public timeout must release its connection');
   } finally {
     if (handle) await handle.close().catch(() => {});
     await rm(root, { recursive: true, force: true });
@@ -10347,8 +10369,11 @@ test('writer_inventory_retry_budget_times_out_bounded_third_attempt', {
     assert.equal(failure?.code, 'writer_coverage_unknown');
     assert.equal(inventoryCalls, 3, 'the first attempt must not consume the retry-phase budget');
     assert.equal(failure?.inventoryAttempts, 3);
-    assert.equal(failure?.inventoryTimedOut, true, 'the third 2s attempt must be cut off by the shared retry budget');
-    assert.equal(failure?.cause?.stage, 'inventory-timeout');
+    assert.equal(failure?.inventoryTimedOut, true, 'the third attempt must be cut off by the shared retry budget');
+    assert.equal(failure?.retryBudgetExhausted, true);
+    assert.equal(failure?.cause?.stage, 'inventory-retry-budget');
+    assert.match(failure?.cause?.message || '', /retry budget exhausted/i);
+    assert.doesNotMatch(failure?.cause?.message || '', /timed out after \d+ms/i);
     assert.ok(elapsedMs < 8_000, `coverage retry returned after ${elapsedMs}ms instead of its 8s bound`);
   } finally {
     await rm(root, { recursive: true, force: true });

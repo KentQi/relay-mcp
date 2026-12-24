@@ -4795,13 +4795,14 @@ const runWriterInventoryAttempt = async (writerInventory, controlRoot, timeoutMs
       new Promise((_, reject) => {
         timer = setTimeout(() => {
           timeoutError = new Error(
-            `writer inventory retry attempt timed out after ${boundedTimeoutMs}ms`,
+            `writer inventory retry budget exhausted during an attempt with ${boundedTimeoutMs}ms remaining`,
           );
           timeoutError.code = 'writer_coverage_unknown';
           timeoutError.retryable = false;
           timeoutError.transient = true;
-          timeoutError.stage = 'inventory-timeout';
+          timeoutError.stage = 'inventory-retry-budget';
           timeoutError.inventoryTimedOut = true;
+          timeoutError.retryBudgetExhausted = true;
           controller.abort(timeoutError);
           reject(timeoutError);
         }, boundedTimeoutMs);
@@ -4873,6 +4874,7 @@ export const assertLegacyWriterCoverage = async (controlRoot, {
         ...(error?.inventoryTimedOut
           ? { inventoryTimedOut: true, stage: error.stage }
           : {}),
+        ...(error?.retryBudgetExhausted ? { retryBudgetExhausted: true } : {}),
         ...details,
       },
     );
