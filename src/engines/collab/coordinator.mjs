@@ -699,7 +699,7 @@ const processArgv = async (pid, { platform = process.platform, signal = null } =
   }
   let source;
   try {
-    source = await readFile(`/proc/${pid}/cmdline`, { signal });
+    source = await readFile(`/proc/${pid}/cmdline`, signal ? { signal } : undefined);
   } catch (error) {
     if (signal?.aborted) throw inventoryAbortError(signal);
     return { state: 'missing', reason: error?.code || error?.message || 'unreadable' };
@@ -1091,7 +1091,10 @@ const processExecutableInventory = async (pids, {
   if (platform === 'linux') {
     await Promise.all(pids.map(async (pid) => {
       try {
-        const executable = await readlink(`/proc/${pid}/exe`, { signal });
+        const executable = await readlink(
+          `/proc/${pid}/exe`,
+          signal ? { signal } : undefined,
+        );
         if (executable) {
           executables.set(pid, executable);
           observations.set(pid, { source: 'proc-exe' });
@@ -1198,7 +1201,7 @@ const processCwdObservation = async (pid, {
   }
   if (platform === 'linux') {
     try {
-      const cwd = await readlink(`/proc/${pid}/cwd`, { signal });
+      const cwd = await readlink(`/proc/${pid}/cwd`, signal ? { signal } : undefined);
       return path.isAbsolute(cwd)
         ? { state: 'ok', cwd }
         : { state: 'missing', reason: 'invalid_procfs_cwd' };
