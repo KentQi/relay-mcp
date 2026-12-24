@@ -1,5 +1,17 @@
 # 会话日志(最新在上)
 
+## 2026-12-24 18:50 | model=opencode-pr151617-relay-1224 | task=维护
+- 摘要: 维护出场,接力记录:三个 PR 的修复已全部推送、CI 全绿(#15 c769708 15/15、#17 6a28928 15/15、#16 3657983 6/6),未合并;新发现 G-15 未修:#15 的写入者清点在 macOS 上有 34 个子进程、约 1 秒的窗口,期间任一 node 进程出现或退出就整体拒绝(retryable:false),本机完整 npm test 失败、单跑宿主用例 5 次失败 4 次;主仓库和 T088 工作树未被写入。机制、证据、打算的修法见 .relay/audits/2026-12-23-pr15-16-17-round2-atomic-audit/REPORT.md §10.8。
+- 事实(v2): mode=single | 文件 0 | ± +0/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 10·WARN 2·ERROR 0 | 耗时: 144s
+- 负结果: G-15:不要把「单个宿主用例在 npm 包装下通过一次」当成 npm test 通过。#15 的写入者清点(discoverLegacyWriterInventory)在 macOS 上一轮起 34 个子进程、约 1 秒,期间全机任何一个 node 进程出现或退出就以 writer_coverage_unknown(retryable:false)放弃;每次托管 CLI 调用清点两遍。
+- 负结果: 修 G-15 不能直接在 assertLegacyWriterCoverage 外面套一层重试就完事:scripts/smoke-collab-coordinator.mjs 有 12 处测试用 onInventoryBarrier 制造一次变动,并经 startCoordinator 期望 writer_coverage_unknown;重试会让第二次尝试成功。要先定重试放在哪一层,或者有意识地改这些期望。
+- 负结果: 不要用 node scripts/collab-gate-cases.mjs --write 来加用例:它会跑完整套件(约 21 分钟)并不断拉起 node 进程,旁边的清点会因进程表变动而失败;手工在 scripts/fixtures/collab/collab-gate-cases-v1.json 里加 ID 即可,Windows 上跳过的用例还要列进 posix-only-coordinator-fixtures 的 positiveCases。
+- 负结果: 机器被别的会话压到高负载(负载 26–166)时不要跑完整 npm test 或时序对照:finalize 和协调器套件会超时,三次结果全废。G-02 的负载对照因此没有留下原始日志。
+- 负结果: Windows CI 上协调器时序用例 8 次失败 3 次(G-14):把受理等待放宽到 10 秒、改回原作者的断开流程都没用;没有 Windows 机器,原因未定位,只加了失败诊断。别再盲改等待时间。
+- 负结果: 临时隔离区 /tmp/relay-fix-20261223 还在(主仓库对象库只读借用),里面的 p15-final 有一处未提交的诊断改动。对主仓库的 git 读取用 git --no-optional-locks -c core.fsmonitor=false;不要写 .relay/worktrees/T088,那里有 13 个未提交修改。
+- 负结果: 本机 .relay/audits/ 的未跟踪证据会让 check-public-tree(在 npm test 的 smoke-compat 里)失败;已用主仓库本地的 .git/info/exclude 忽略,不改受控 .gitignore。
+- 留给下一个: 在独立克隆里 checkout relay/T088 修,不要用主仓库,也不要用 .relay/worktrees/T088(落后且带 13 个未提交修改)。先读 .relay/audits/2026-12-23-pr15-16-17-round2-atomic-audit/REPORT.md §10.8:机制、5 次带诊断的单跑、候选位置(store.mjs 的 assertLegacyWriterCoverage)和冲突点(12 处 onInventoryBarrier 测试)。先写红灯用例再动手;保持「必须有一次完整闭合的证明」,不重试已查明不安全的结论。修完跑协调器套件、宿主套件、机器安静时的完整 npm test,再推送看 CI;验收命令(在 relay/T088 的检出里跑):for i in 1 2 3; do npm exec -- node --test --test-name-pattern='installed host config survives daemon restart' scripts/smoke-collab-host.mjs || exit 1; done
+
 ## 2026-12-22 22:51 | model=codex-review-fix-095 | task=T095 完成
 - 摘要: 复核进场支持 readOnly，跳过工作树续期和清理。清理时将双提交证据转存至注册表 completed，R10 独立复算。覆盖双根只读及清理后对账。
 - 事实(v2): mode=managed | 文件 6 | ± +39/-13 | base=e5bfb965409e9874e4f7c6cb7fdd506d3dc2c72d | sha=079a4e57b49574435751fd2554d005f25badf072 | branch=relay/T095 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 144s
