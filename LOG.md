@@ -1,5 +1,12 @@
 # 会话日志(最新在上)
 
+## 2026-12-25 21:44 | model=kimi-code-t097-t100-1225 | task=T100 完成
+- 摘要: 基于当前 main 迁移通用 ACP 核心与 Kimi 兼容入口，新增 MiniMax/dsh 工厂、Host 身份与证据校验；五个快照用例先以缺少 acp.mjs 全部红灯，再转为 5/5，Kimi ACP/stdio 46/46、闸门自测 39/39、插件 59/59、宿主与适配器串行 94/94。README 明确 MiniMax/dsh 仅有离线夹具证据。
+- 事实(v2): mode=managed | 文件 15 | ± +3075/-2619 | base=fdcd9ef14b5ac2615ef77407daf06258c1982783 | sha=989bab5167962d3faee0947a9aa8acc8b1710a65 | branch=relay/T100 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 1564s
+- worktree: branch=relay/T100; sha=989bab5167962d3faee0947a9aa8acc8b1710a65; 已验收,未合并(是否合并由人工决定)
+- 负结果: 宿主与适配器两个文件以 node:test 默认文件并行执行时为 93/94，宿主 restart 因同批测试进程变化耗尽共享清点尝试；改用 --test-concurrency=1 后 94/94，未改产品代码。
+- 负结果: MiniMax/dsh 未做真实握手或真实派发，只验证离线 JSON-RPC 夹具；实际使用仍需当前安装、账号、模型、围栏和用户授权证据。
+
 ## 2026-12-25 21:01 | model=kimi-code-t097-t100-1225 | task=T099 完成
 - 摘要: 定位并修复测试设施时序偶发：用真实事务完成事件替代 Windows 慢命令 store 轮询并保留早期响应；用分支 ref 文件事件替代 finalize 1ms Git 轮询；宿主重启严格等待停止；abort PID 文件使用共享有界等待并暴露早期失败；no-git 删除使用有界异步重试。协调器 234 通过 4 跳过、闸门 39/39。
 - 事实(v2): mode=managed | 文件 5 | ± +149/-78 | base=a5dc7a839015fcb6771ecc1aca35592e83bb7c22 | sha=7429e4eac3787d24b8ac8440810469f16bb6ebc8 | branch=relay/T099 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 1537s
