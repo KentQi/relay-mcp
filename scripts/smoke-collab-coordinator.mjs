@@ -2689,6 +2689,15 @@ test('coordinator_startup_progress_survives_repo_lock_wait', {
   }
 });
 
+test('coordinator_startup_heartbeat_window_has_compatible_public_constants', async () => {
+  const {
+    DEFAULT_STARTUP_HEARTBEAT_WAIT_MS,
+    DEFAULT_STARTUP_PROGRESS_WAIT_MS,
+  } = await load(COORDINATOR_MODULE);
+  assert.equal(DEFAULT_STARTUP_HEARTBEAT_WAIT_MS, 20_000);
+  assert.equal(DEFAULT_STARTUP_PROGRESS_WAIT_MS, DEFAULT_STARTUP_HEARTBEAT_WAIT_MS);
+});
+
 test('coordinator_spawned_daemon_exit_fails_fast', {
   skip: process.platform === 'win32'
     ? 'POSIX endpoint fixture (/bin/sleep sentinel) requires a POSIX kernel'
@@ -2722,6 +2731,50 @@ test('coordinator_spawned_daemon_exit_fails_fast', {
   } finally {
     if (previousHostConfig === undefined) delete process.env.RELAY_COLLAB_HOST_CONFIG;
     else process.env.RELAY_COLLAB_HOST_CONFIG = previousHostConfig;
+    await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
+    restoreProcessInventory?.();
+    if (sentinel && sentinel.exitCode == null && sentinel.signalCode == null) {
+      sentinel.kill('SIGKILL');
+      await new Promise((resolve) => sentinel.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_spawned_daemon_signal_exit_fails_fast', {
+  skip: process.platform === 'win32'
+    ? 'POSIX endpoint fixture (/bin/sleep sentinel) requires a POSIX kernel'
+    : false,
+  timeout: 10_000,
+}, async () => {
+  const root = await makeRoot();
+  const preload = path.join(root, 'signal-daemon.cjs');
+  const { ensureCoordinator, stopCoordinatorDaemon } = await load(COORDINATOR_MODULE);
+  const previousNodeOptions = process.env.NODE_OPTIONS;
+  let restoreProcessInventory = null;
+  let sentinel = null;
+  try {
+    await writeFile(preload, "process.kill(process.pid, 'SIGTERM');\n", 'utf8');
+    sentinel = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await waitForSpawn(sentinel);
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: sentinel.pid,
+      name: 'sleep',
+      command: '/bin/sleep 30',
+    }]);
+    process.env.NODE_OPTIONS = `${previousNodeOptions || ''} --require ${preload}`.trim();
+    const failure = await ensureCoordinator(root, {
+      timeoutMs: 3_000,
+      writerInventory: async () => [],
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'coordinator_unavailable');
+    assert.equal(failure?.daemonExitCode, null);
+    assert.equal(failure?.daemonSignal, 'SIGTERM');
+    assert.match(failure?.message || '', /signal SIGTERM/);
+    assert.doesNotMatch(failure?.message || '', /code null/i);
+  } finally {
+    if (previousNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = previousNodeOptions;
     await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
     restoreProcessInventory?.();
     if (sentinel && sentinel.exitCode == null && sentinel.signalCode == null) {
@@ -10376,6 +10429,37 @@ test('writer_inventory_retry_timeout_aborts_and_waits_for_cleanup', {
   }
 });
 
+test('writer_inventory_capture_settles_when_killed_process_never_closes', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { spawnCapture } = await load(COORDINATOR_MODULE);
+  assert.equal(typeof spawnCapture, 'function');
+  for (const mode of ['timeout', 'aborted']) {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stdout.setEncoding = () => {};
+    let killCalls = 0;
+    child.kill = () => {
+      killCalls += 1;
+      return true;
+    };
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const capture = spawnCapture('unused', [], {
+      spawnProcess: () => child,
+      timeoutMs: 20,
+      killSettleMs: 40,
+      signal: controller.signal,
+    });
+    if (mode === 'aborted') setTimeout(() => controller.abort(), 10);
+    const result = await capture;
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(result?.ok, false);
+    assert.equal(result?.failureKind, mode);
+    assert.equal(killCalls, 1);
+    assert.ok(elapsedMs < 200, `${mode} settlement took ${elapsedMs}ms`);
+  }
+});
+
 test('writer_inventory_abort_kills_and_reaps_process_probe', {
   skip: process.platform === 'win32' ? 'POSIX process probe fixture' : false,
   timeout: 5_000,
@@ -12303,6 +12387,29 @@ test('writer_inventory_rejects_raw_argv_changes_on_every_attempt', {
   }
 });
 
+test('writer_inventory_treats_linux_zombie_stat_as_exited', async () => {
+  const { processAlive } = await load(COORDINATOR_MODULE);
+  assert.equal(typeof processAlive, 'function');
+  for (const state of ['Z', 'X']) {
+    assert.equal(
+      processAlive(process.pid, {
+        platform: 'linux',
+        readStat: () => `123 (node) ${state} 0 0 0`,
+      }),
+      false,
+      `Linux ${state} state must not count as a live writer`,
+    );
+  }
+  assert.equal(processAlive(process.pid, {
+    platform: 'linux',
+    readStat: () => '123 (node) R 0 0 0',
+  }), true);
+  assert.equal(processAlive(process.pid, {
+    platform: 'darwin',
+    readStat: () => { throw new Error('procfs must not be read on Darwin'); },
+  }), true);
+});
+
 test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_executing_node', {
   skip: process.platform === 'win32'
     ? 'POSIX process inventory fixture'
@@ -12354,7 +12461,7 @@ test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_execu
       }),
       cwdProbe: async () => ({ state: 'ok', cwd: root }),
     };
-    for (const reason of ['EACCES', 'ENOENT']) {
+    for (const reason of ['EACCES', 'ENOENT', 'empty_cmdline']) {
       const failure = await discoverLegacyWriterInventory({
         ...inventoryOptions,
         argvProbe: async () => ({ state: 'missing', reason }),
@@ -12363,7 +12470,7 @@ test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_execu
       assert.match(failure?.message || '', /argv.*missing|missing.*argv|cmdline.*missing/i);
       assert.equal(
         failure?.reason,
-        reason === 'ENOENT' ? 'process_exited' : 'EACCES',
+        ['ENOENT', 'empty_cmdline'].includes(reason) ? 'process_exited' : 'EACCES',
       );
       assert.notEqual(failure?.transient, true);
     }

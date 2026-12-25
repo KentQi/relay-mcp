@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import {
   chmod,
   lstat,
@@ -85,7 +86,8 @@ const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const MODULE_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_WAIT_MS = 5_000;
-export const DEFAULT_STARTUP_PROGRESS_WAIT_MS = DEFAULT_WAIT_MS + 15_000;
+export const DEFAULT_STARTUP_HEARTBEAT_WAIT_MS = DEFAULT_WAIT_MS + 15_000;
+export const DEFAULT_STARTUP_PROGRESS_WAIT_MS = DEFAULT_STARTUP_HEARTBEAT_WAIT_MS;
 const STARTUP_HEARTBEAT_MS = 250;
 const MAX_DAEMON_STDERR_CHARS = 16 * 1024;
 const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
@@ -404,14 +406,27 @@ const removeStartupProgress = async (paths, startupId) => {
   });
 };
 
-const processAlive = (pid) => {
+export const processAlive = (pid, {
+  platform = process.platform,
+  readStat = readFileSync,
+} = {}) => {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     return error?.code !== 'ESRCH';
   }
+  if (platform === 'linux') {
+    try {
+      const source = String(readStat(`/proc/${pid}/stat`, 'utf8'));
+      const closeParen = source.lastIndexOf(')');
+      const state = closeParen < 0 ? null : source.slice(closeParen + 1).trim().split(/\s+/)[0];
+      if (state === 'Z' || state === 'X') return false;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return false;
+    }
+  }
+  return true;
 };
 
 const inventoryAbortError = (signal) => {
@@ -425,16 +440,18 @@ const throwIfInventoryAborted = (signal) => {
   if (signal?.aborted) throw inventoryAbortError(signal);
 };
 
-const spawnCapture = async (command, args, {
+export const spawnCapture = async (command, args, {
   timeoutMs = 5_000,
   env = process.env,
   signal = null,
+  spawnProcess = spawn,
+  killSettleMs = 2_000,
 } = {}) => new Promise((resolve) => {
   if (signal?.aborted) {
     resolve({ ok: false, output: '', failureKind: 'aborted' });
     return;
   }
-  const child = spawn(command, args, {
+  const child = spawnProcess(command, args, {
     stdio: ['ignore', 'pipe', 'ignore'],
     env,
   });
@@ -442,21 +459,38 @@ const spawnCapture = async (command, args, {
   let settled = false;
   let failureKind = null;
   let timer = null;
+  let killSettleTimer = null;
   const finish = (result) => {
     if (settled) return;
     settled = true;
     if (timer) clearTimeout(timer);
+    if (killSettleTimer) clearTimeout(killSettleTimer);
     signal?.removeEventListener('abort', onAbort);
     resolve(result);
   };
   const terminate = (kind) => {
-    if (settled) return;
+    if (settled || failureKind) return;
     failureKind = kind;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    let killAccepted = false;
     try {
-      child.kill('SIGKILL');
+      killAccepted = child.kill('SIGKILL');
     } catch {
       finish({ ok: false, output, failureKind: kind });
+      return;
     }
+    if (!killAccepted) {
+      finish({ ok: false, output, failureKind: kind });
+      return;
+    }
+    killSettleTimer = setTimeout(() => finish({
+      ok: false,
+      output,
+      failureKind: kind,
+    }), killSettleMs);
   };
   const onAbort = () => terminate('aborted');
   signal?.addEventListener('abort', onAbort, { once: true });
@@ -663,7 +697,7 @@ const requireArgvObservation = ({
 }) => {
   const normalized = normalizeArgvObservation(observation);
   if (platform === 'linux' && normalized.state !== 'ok') {
-    const reason = ['ENOENT', 'ESRCH', 'process_exited'].includes(normalized.reason)
+    const reason = ['ENOENT', 'ESRCH', 'process_exited', 'empty_cmdline'].includes(normalized.reason)
       ? 'process_exited'
       : normalized.reason || normalized.state;
     coordinatorFailure(
@@ -5405,7 +5439,9 @@ export const ensureCoordinator = async (controlRoot, {
         : null;
       coordinatorFailure(
         'coordinator_unavailable',
-        `coordinator daemon ${spawnedChild?.pid || 'unknown'} exited with code ${daemonExit.code}: ${
+        `coordinator daemon ${spawnedChild?.pid || 'unknown'} exited with ${
+          daemonExit.code === null ? `signal ${daemonExit.signal || 'unknown'}` : `code ${daemonExit.code}`
+        }: ${
           diagnostic || daemonStderr.trim() || 'no daemon diagnostic was written'
         }`,
         {
@@ -5465,7 +5501,7 @@ export const ensureCoordinator = async (controlRoot, {
   }
   coordinatorFailure(
     'coordinator_unavailable',
-    `coordinator did not become ready; no startup progress for ${timeoutMs}ms${
+    `coordinator did not become ready; startup heartbeat stopped for ${timeoutMs}ms${
       lastStartupStage ? ` at ${lastStartupStage}` : ''
     }${lastError?.message ? `: ${lastError.message}` : ''}`,
     {
