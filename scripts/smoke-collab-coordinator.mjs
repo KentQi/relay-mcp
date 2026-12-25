@@ -12227,6 +12227,82 @@ test('writer_inventory_compares_raw_argv_at_the_final_decision', {
   }
 });
 
+test('writer_inventory_rejects_raw_argv_changes_on_every_attempt', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer persistent raw argv ');
+  const viewer = path.join(root, 'viewer.mjs');
+  let child = null;
+  let argvVersion = 0;
+  let inventoryCalls = 0;
+  let restoreProcessInventory = null;
+  const argvFailures = [];
+  try {
+    await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [viewer, 'stable-argument'], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    await sleep(50);
+    restoreProcessInventory = await installLiveProcessInventory(root, [child.pid]);
+    const {
+      discoverLegacyWriterInventory,
+      startCoordinator,
+    } = await load(COORDINATOR_MODULE);
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory: async (options) => {
+        inventoryCalls += 1;
+        try {
+          return await discoverLegacyWriterInventory({
+            ...options,
+            argvProbe: async (pid) => (
+              pid === child.pid
+                ? {
+                    state: 'ok',
+                    argv: [
+                      process.execPath,
+                      viewer,
+                      argvVersion === 0 ? 'stable-argument' : `argument-${argvVersion}`,
+                    ],
+                  }
+                : { state: 'unsupported' }
+            ),
+            onInventoryBarrier: async (stage) => {
+              if (stage === 'classification-false') argvVersion += 1;
+            },
+          });
+        } catch (error) {
+          argvFailures.push(error);
+          throw error;
+        }
+      },
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') await started.close();
+    assert.equal(started?.code, 'writer_coverage_unknown');
+    assert.equal(inventoryCalls, 3);
+    assert.equal(argvFailures.length, 3);
+    assert.ok(argvFailures.every((error) => /raw argv/i.test(error?.message || '')));
+    assert.match(started?.inventoryFailures?.[0]?.message || '', /raw argv/i);
+    assert.equal(started?.inventoryFailures?.[0]?.attempt, 1);
+  } finally {
+    restoreProcessInventory?.();
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_executing_node', {
   skip: process.platform === 'win32'
     ? 'POSIX process inventory fixture'

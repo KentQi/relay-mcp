@@ -245,6 +245,7 @@
         "writer_inventory_normalizes_post_decision_process_exit",
         "writer_inventory_parses_node_option_prefixes_and_excludes_check_mode",
         "writer_inventory_post_return_direct_writer_is_caught_before_publication",
+        "writer_inventory_preserves_each_transient_failure_diagnostic",
         "writer_inventory_preserves_node_candidate_closure",
         "writer_inventory_preserves_node_candidate_closure > kernel-name-changed",
         "writer_inventory_preserves_node_candidate_closure > removed",
@@ -259,6 +260,7 @@
         "writer_inventory_recovers_from_real_darwin_lsof_process_exit",
         "writer_inventory_rejects_an_exited_pid_that_was_in_the_initial_process_list",
         "writer_inventory_rejects_direct_writer_created_after_previous_closing_pid_kernel_snapshot",
+        "writer_inventory_rejects_raw_argv_changes_on_every_attempt",
         "writer_inventory_rejects_weak_darwin_comm_and_accepts_ucomm_for_a_titled_writer",
         "writer_inventory_rejects_weak_darwin_comm_and_accepts_ucomm_for_a_titled_writer > stable-ucomm",
         "writer_inventory_rejects_weak_darwin_comm_and_accepts_ucomm_for_a_titled_writer > weak-comm",
@@ -268,13 +270,15 @@
         "writer_inventory_retries_process_exit_races",
         "writer_inventory_retry_budget_times_out_bounded_third_attempt",
         "writer_inventory_retry_timeout_aborts_and_waits_for_cleanup",
+        "writer_inventory_startup_has_a_shared_attempt_budget",
         "writer_inventory_tolerates_non_node_processes_without_strong_identity",
         "writer_inventory_tolerates_unrelated_non_node_process_churn",
         "writer_inventory_tolerates_unrelated_non_node_process_churn > added-non-node",
         "writer_inventory_tolerates_unrelated_non_node_process_churn > removed-non-node",
         "writer_inventory_unknown_retry_has_a_bounded_attempt_count",
         "writer_inventory_uses_node_executable_and_real_script_paths",
-        "writer_inventory_uses_the_real_darwin_ucomm_fallback_command"
+        "writer_inventory_uses_the_real_darwin_ucomm_fallback_command",
+        "writer_inventory_waits_with_bounded_backoff_between_attempts"
       ]
     },
     {
@@ -1230,6 +1234,7 @@
         "writer_inventory_preserves_pid_and_kernel_closure_for_excluded_foreign_pids",
         "writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision",
         "writer_inventory_rejects_direct_writer_created_after_previous_closing_pid_kernel_snapshot",
+        "writer_inventory_rejects_raw_argv_changes_on_every_attempt",
         "writer_inventory_rejects_weak_darwin_comm_and_accepts_ucomm_for_a_titled_writer",
         "writer_inventory_retains_command_miss_rows_and_fails_closed",
         "writer_inventory_tolerates_non_node_processes_without_strong_identity",
