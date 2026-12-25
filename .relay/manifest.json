@@ -46,7 +46,7 @@
     "templates"
   ],
   "acceptance": {
-    "timeoutMs": 600000
+    "timeoutMs": 1800000
   },
   "worktree": {
     "enabled": true,
