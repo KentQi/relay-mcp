@@ -13,9 +13,6 @@
 ## 进行中
 
 ## 待办
-- [ ] T099 定位完整套件与 Windows 协调器的时序偶发
-  验收: npm test
-  备注: 跟踪 finalize `failed_control_commit_is_recovered_once`、宿主 daemon restart 用例，以及 Windows G-14 `coordinator_persists_accepted_commands_before_disconnect...`。先保存完整失败日志并做事件级定位，不再盲调等待时间；Windows 以真实 CI 证据复核。
 - [ ] T100 评审并迁移 T088 遗留 ACP 适配器重构快照
   验收: test:scripts/smoke-collab-kimi-acp.mjs
   备注: 原工作树的 13 个修改和 1 个未跟踪文件已完整保存在本地分支 `local/T088-acp-snapshot-20261225`（快照提交 5fba9a950d02aa4260e1f8d57a3f415d2c47aa75）。先审查拆分通用 ACP 模块的意图与差异，再基于当前 main 重做红灯验证；不得直接从旧基线继续开发。
@@ -26,6 +23,9 @@
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T099 定位完整套件与 Windows 协调器的时序偶发  (2026-12-25)
+  验收: npm test
+  备注: 跟踪 finalize `failed_control_commit_is_recovered_once`、宿主 daemon restart 用例，以及 Windows G-14 `coordinator_persists_accepted_commands_before_disconnect...`。先保存完整失败日志并做事件级定位，不再盲调等待时间；Windows 以真实 CI 证据复核。
 - [x] T098 收口协调器与守护进程的四项 minor 边界  (2026-12-25)
   验收: test:scripts/smoke-collab-coordinator.mjs
   备注: 对应 N-2～N-5：Linux 僵尸进程归一、心跳窗口语义、信号死亡文案、abort/timeout 的 kill-settle 兜底。各项补行为回归，不放宽 fail-closed 判定。

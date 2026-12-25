@@ -1,5 +1,13 @@
 # 会话日志(最新在上)
 
+## 2026-12-25 21:01 | model=kimi-code-t097-t100-1225 | task=T099 完成
+- 摘要: 定位并修复测试设施时序偶发：用真实事务完成事件替代 Windows 慢命令 store 轮询并保留早期响应；用分支 ref 文件事件替代 finalize 1ms Git 轮询；宿主重启严格等待停止；abort PID 文件使用共享有界等待并暴露早期失败；no-git 删除使用有界异步重试。协调器 234 通过 4 跳过、闸门 39/39。
+- 事实(v2): mode=managed | 文件 5 | ± +149/-78 | base=a5dc7a839015fcb6771ecc1aca35592e83bb7c22 | sha=7429e4eac3787d24b8ac8440810469f16bb6ebc8 | branch=relay/T099 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 1537s
+- worktree: branch=relay/T099; sha=7429e4eac3787d24b8ac8440810469f16bb6ebc8; 已验收,未合并(是否合并由人工决定)
+- 负结果: 基线 finalize 恢复用例耗时 35.2 秒，文件事件改造后连续 3 次约 2.7–2.9 秒；宿主 restart 连续 2 次通过。
+- 负结果: abort 探针 10 次压测中多次超过旧 1 秒等待上限但均通过；worktree 227/227 连续两轮通过。
+- 负结果: Windows 实机证据须在合并后由 CI 重复运行确认，本机未声称覆盖。
+
 ## 2026-12-25 20:12 | model=kimi-code-t097-t100-1225 | task=T098 完成
 - 摘要: 收口 N-2～N-5：Linux Z/X 与空 cmdline 归一退出，新增 20 秒心跳常量兼容别名和准确诊断，信号死亡报告 signal，进程捕获在 kill 后无 close 时有界结算且避免重复 kill。聚焦用例全绿，宿主 23/23、闸门 39/39，双根 ERROR 0。
 - 事实(v2): mode=managed | 文件 4 | ± +242/-12 | base=bb68111ec6de8dea6d38c476e0599149035dea1e | sha=39368a45404bce9c17b564a70116796fb109edfb | branch=relay/T098 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 1644s
