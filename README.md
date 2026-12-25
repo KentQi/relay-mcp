@@ -122,6 +122,20 @@ P8 三个真实 harness 的验收当前不可用。验收入口会等待外部�
 
 运行 `node scripts/e2e-collab.mjs --check-p8` 可查看当前机器的阻断项，不读取账号配置或启动模型。Windows 11 x64 和 Ubuntu 24.04 的普通用户可按[实机验收说明](docs/04-test/24-acceptance-pr15-native-v1.0.md)执行 `node scripts/accept-collab-platform.mjs`。Windows 的支持范围取决于实机结果。Linux 的 bubblewrap 后端仅用于冻结候选副本，不能给参与者授予写权限或网络权限。
 
+#### ACP 客户端
+
+受信 Host 可选择以下工厂。每个工厂固定启动参数 `acp`，使用 ACP v1 和 JSON-RPC 2.0。Host 配置中的 `binary` 填本机可执行文件的绝对路径，`profile.version` 与握手返回的 `agentInfo.version` 一致。
+
+| 客户端 | factory | adapterId | profile.transport | 启动命令 | 离线夹具的 `agentInfo.version` |
+|---|---|---|---|---|---|
+| Kimi Code | `kimi-acp` | `kimi-code` | `kimi-acp-jsonl` | `kimi acp` | 2.9.1 |
+| MiniMax Code | `minimax-acp` | `minimax-code` | `minimax-acp-jsonl` | `mcode acp` | 0.8.9 |
+| DeepSeek Harness | `dsh-acp` | `dsh` | `dsh-acp-jsonl` | `dsh acp` | 0.0.1 |
+
+MiniMax 新建或恢复会话时必须确认 `permissionMode=default`，发任务前再次核对。dsh 使用 `session/resume` 恢复会话，对已连接的活动会话复用原绑定。模型 ID 原样使用 `configOptions` 中的字符串，包括 dsh 的分组模型值。三端均未启用 `effort`。协议入口见 [Kimi Code ACP](https://moonshotai.github.io/kimi-code/en/reference/kimi-acp)、[MiniMax Code CLI](https://agent.minimaxi.com/docs/cli/features) 和 [dsh ACP](https://github.com/deepseek-ai/deepseek-harness/blob/main/packages/bundle/acp-app/README.md)。
+
+表中 MiniMax Code 与 dsh 的版本仅用于离线 JSON-RPC 夹具，不表示本机真实握手结果；当前安装的 Host profile 必须来自实测。新增工厂不会自动注册本机账号。握手只核对协议、客户端身份和版本。实际派发仍需受信的账号与模型证据、执行围栏、工具隔离和用户授权。P8 仍按 Codex、Claude Code、Kimi Code 三端验收。
+
 #### 启用、升级、禁用与卸载
 
 - **启用**：`relay_sync` 只补齐静态 `collab.legacyWriterGuardVersion`，不会自行启动协调器或取得写权。空 `.relay/collab/` 目录不等于存在绑定；实际 `start` 仍需受信 host 配置、用户 `startGrant` 和逐参与者能力证据，成功后以返回的 `runId` 查询。

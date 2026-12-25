@@ -472,6 +472,8 @@ const observeSensitiveEnvironment = (env) => {
   return child.stdout === 'yes';
 };
 
+export const OFFLINE_PROVIDER_COMMANDS = Object.freeze(['codex', 'claude', 'kimi', 'mcode', 'dsh']);
+
 export const observeOfflineCanaries = ({ env, root, providerCommands }) => {
   const sensitiveControlDetected = observeSensitiveEnvironment({
     ...env, RELAY_CANARY_API_KEY: 'synthetic-only',
@@ -505,7 +507,7 @@ export const observeOfflineCanaries = ({ env, root, providerCommands }) => {
       if (child.status !== 86) throw new Error(`offline ${mode} tripwire failed for ${provider}`);
     }
     const observed = existsSync(log) ? readFileSync(log, 'utf8').trim().split(/\r?\n/) : [];
-    if (observed.join(',') !== 'codex,claude,kimi') {
+    if (observed.join(',') !== OFFLINE_PROVIDER_COMMANDS.join(',')) {
       throw new Error(`offline ${mode} tripwire did not observe every provider`);
     }
     evidence[mode] = observed;
@@ -532,7 +534,7 @@ export const createOfflineExecutionEnvironment = async (
   const providerLaunchPath = path.join(root, 'provider-launch-attempts.log');
   const tripwireScript = path.join(bin, 'provider-tripwire.mjs');
   const gitConfig = path.join(root, 'gitconfig');
-  const providers = ['codex', 'claude', 'kimi'];
+  const providers = OFFLINE_PROVIDER_COMMANDS;
   await Promise.all([
     mkdir(home, { recursive: true, mode: 0o700 }),
     mkdir(config, { recursive: true, mode: 0o700 }),
@@ -545,7 +547,7 @@ export const createOfflineExecutionEnvironment = async (
   await writeFile(tripwireScript, [
     "import { appendFileSync } from 'node:fs';",
     'const provider = process.argv[2];',
-    "if (!['codex', 'claude', 'kimi'].includes(provider)) process.exit(64);",
+    `if (!${JSON.stringify(providers)}.includes(provider)) process.exit(64);`,
     'appendFileSync(process.env.RELAY_COLLAB_PROVIDER_LAUNCH_PATH, `${provider}\\n`);',
     'process.exit(86);',
     '',

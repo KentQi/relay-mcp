@@ -432,7 +432,7 @@ test('gate_provider_tripwire_uses_argv_and_observes_every_provider', async () =>
   observedRequiredCases.add(WINDOWS_PROVIDER_CASE);
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-tripwire-control-'));
   const specialRoot = path.join(fixtureRoot, "provider-'-&-%TEMP%-root");
-  const providers = ['codex', 'claude', 'kimi'];
+  const providers = ['codex', 'claude', 'kimi', 'mcode', 'dsh'];
   try {
     const offline = await createOfflineExecutionEnvironment(specialRoot, {
       processEnv: {
@@ -476,8 +476,8 @@ test('offline_canaries_are_observed_from_child', async () => {
     const evidence = gateEvidenceApi.observeOfflineCanaries(offline);
     assert.deepEqual(evidence, {
       sensitiveControlDetected: true,
-      path: ['codex', 'claude', 'kimi'],
-      absolute: ['codex', 'claude', 'kimi'],
+      path: ['codex', 'claude', 'kimi', 'mcode', 'dsh'],
+      absolute: ['codex', 'claude', 'kimi', 'mcode', 'dsh'],
     });
     await assert.rejects(readFile(offline.providerLaunchPath), { code: 'ENOENT' });
     offline.env.RELAY_CANARY_API_KEY = 'synthetic-only';
@@ -1442,8 +1442,8 @@ test('offline_gate_accounts_for_external_launches', () => {
   assert.equal(gateSummary.externalLaunchAccounting.providerLaunchAttempts, 0);
   assert.deepEqual(gateSummary.externalLaunchAccounting.canaries, {
     sensitiveControlDetected: true,
-    path: ['codex', 'claude', 'kimi'],
-    absolute: ['codex', 'claude', 'kimi'],
+    path: ['codex', 'claude', 'kimi', 'mcode', 'dsh'],
+    absolute: ['codex', 'claude', 'kimi', 'mcode', 'dsh'],
   });
 
   const e2eResult = runE2ESelfTest();

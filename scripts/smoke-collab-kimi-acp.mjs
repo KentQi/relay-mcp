@@ -2075,3 +2075,215 @@ const assertKimiAllowOutcome = async (t, failAfterWrite) => {
 
 test('kimi_acp_records_ack_after_provider_accepts_allow_continuation', (t) => assertKimiAllowOutcome(t, false));
 test('kimi_failed_after_allow_cannot_retry_as_pre_dispatch', (t) => assertKimiAllowOutcome(t, true));
+
+const acpPeers = [
+  {
+    factory: 'minimax-acp', adapterId: 'minimax-code', name: 'minimax-code',
+    version: '0.8.9', model: 'minimax/DeepSeek-Flash', create: 'createMiniMaxAcpAdapter',
+    evidenceRef: 'https://agent.minimaxi.com/docs/cli/features',
+  },
+  {
+    factory: 'dsh-acp', adapterId: 'dsh', name: 'deepseek-harness-acp',
+    version: '0.0.1', model: '["opencode-go","deepseek-v4.1-flash"]', create: 'createDshAcpAdapter',
+    evidenceRef: 'https://github.com/deepseek-ai/deepseek-harness/blob/main/packages/bundle/acp-app/README.md',
+  },
+];
+
+const peerProfile = (peer) => measuredProfile({
+  version: peer.version,
+  transport: peer.factory + '-jsonl',
+  models: [peer.model],
+  defaultModel: peer.model,
+  evidenceRef: peer.evidenceRef,
+  authentication: { status: 'authenticated', evidenceRef: peer.evidenceRef },
+});
+
+const peerOptions = (peer, mode = 'default') => {
+  const models = [{ value: peer.model, name: 'Model' }];
+  const options = [{
+    id: 'model', type: 'select', category: 'model', currentValue: peer.model,
+    options: peer.adapterId === 'dsh' ? [{ group: 'provider', options: models }] : models,
+  }];
+  if (peer.adapterId === 'minimax-code') options.push({
+    id: 'permissionMode', type: 'select', currentValue: mode,
+    options: [{ value: 'default' }, { value: 'bypassPermissions' }],
+  });
+  return options;
+};
+
+const peerHello = (peer) => initializeResponse({
+  agentInfo: { name: peer.name, version: peer.version },
+  agentCapabilities: {
+    ...(peer.adapterId === 'dsh' ? {} : { loadSession: true }),
+    sessionCapabilities: { resume: {}, close: {} },
+  },
+});
+
+test('acp_peer_factories_bind_identity_transport_and_host_evidence', async (t) => {
+  const acp = await import('../src/engines/collab/adapters/acp.mjs');
+  const { registeredCollabAdapterAuthority } = await import('../src/engines/collab/adapter-authority.mjs');
+  const { validateOfficialAdapterInstallForPreflight } = await import('../src/engines/collab/host.mjs');
+  const workspaceRoot = await tempWorkspace(t);
+  for (const peer of acpPeers) {
+    const profile = peerProfile(peer);
+    const install = { factory: peer.factory, binary: process.execPath, profile, workspaceRoot };
+    const checked = validateOfficialAdapterInstallForPreflight(install);
+    assert.equal(checked.adapterId, peer.adapterId);
+    assert.equal(checked.transport, profile.transport);
+    assert.throws(() => validateOfficialAdapterInstallForPreflight({
+      ...install, profile: { ...profile, evidenceRef: 'https://github.com/other/repo' },
+    }));
+    assert.throws(() => validateOfficialAdapterInstallForPreflight({
+      ...install, profile: { ...profile, transport: 'kimi-acp-jsonl' },
+    }));
+    const adapter = acp[peer.create]({ profile });
+    for (const target of [adapter, adapter.createRestrictedFacade(ADAPTER_OPERATIONS)]) {
+      const authority = registeredCollabAdapterAuthority(target);
+      assert.equal(authority.kind, peer.factory);
+      assert.equal(authority.adapterId, peer.adapterId);
+    }
+    assert.equal((await adapter.probe()).code, 'execution_fence_required');
+    assert.equal((await adapter.openSession(openContext(workspaceRoot))).code, 'tool_isolation_unavailable');
+    const harness = createTransportHarness({
+      initialize: async () => peerHello({ ...peer, name: 'Kimi Code CLI' }),
+    });
+    const mismatch = acp[peer.create]({ profile, transportFactory: harness.factory });
+    assert.equal((await mismatch.probe()).code, 'agent_identity_mismatch');
+    assert.equal(harness.requests('session/new').length, 0);
+  }
+});
+
+test('acp_peers_measure_prompt_resume_and_close_with_separate_identities', async (t) => {
+  const acp = await import('../src/engines/collab/adapters/acp.mjs');
+  const cwd = await tempWorkspace(t);
+  for (const peer of acpPeers) {
+    const harness = createTransportHarness({
+      initialize: async () => peerHello(peer),
+      'session/new': async () => ({ sessionId: 's', configOptions: peerOptions(peer, 'bypassPermissions') }),
+      'session/set_config_option': async ({ configId, value }) => {
+        assert.equal(configId, 'permissionMode');
+        assert.equal(value, 'default');
+        return { configOptions: peerOptions(peer) };
+      },
+      'session/resume': async () => ({ configOptions: peerOptions(peer) }),
+      'session/prompt': async ({ sessionId }, context) => {
+        await context.dispatchNotification({
+          method: 'session/update', params: { sessionId, update: {
+            sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: peer.adapterId },
+          } },
+        });
+        return { stopReason: 'end_turn' };
+      },
+      'session/close': async () => ({}),
+    });
+    const adapter = acp[peer.create]({
+      profile: peerProfile(peer), transportFactory: harness.factory, toolIsolation: fixtureToolIsolation,
+    });
+    const probe = await adapter.probe({ runVerification: true });
+    assert.ok(probe.ok, probe.message);
+    assert.equal(probe.result.transport, peer.factory + '-jsonl');
+    assert.equal(probe.result.model, peer.model);
+    const context = openContext(cwd, { model: peer.model });
+    const opened = await adapter.openSession(context);
+    assert.ok(opened.ok, opened.message);
+    assert.equal(opened.session.adapterId, peer.adapterId);
+    const turn = await adapter.startTurn(opened.session, inputFor('turn-peer'));
+    assert.ok(turn.ok, turn.message);
+    assert.equal(turn.result.text, peer.adapterId);
+    assert.equal(turn.turn.adapterId, peer.adapterId);
+    const resumed = await adapter.resumeSession({ ...opened.session }, context);
+    assert.ok(resumed.ok, resumed.message);
+    // dsh rejects session/resume for a session already attached to this process.
+    assert.equal(harness.requests('session/resume').length, peer.adapterId === 'dsh' ? 0 : 1);
+    assert.equal(harness.requests('session/load').length, 0);
+    assert.ok((await adapter.closeSession(resumed.session)).ok);
+    assert.equal(harness.requests('session/close').length, 2);
+    assert.equal(harness.requests('session/set_config_option').length, peer.adapterId === 'dsh' ? 0 : 2);
+  }
+});
+
+test('minimax_refuses_unconfirmed_permission_mode_before_prompt', async (t) => {
+  const { createMiniMaxAcpAdapter } = await import('../src/engines/collab/adapters/acp.mjs');
+  const peer = acpPeers[0];
+  const cwd = await tempWorkspace(t);
+  const unsafe = { configOptions: peerOptions(peer, 'bypassPermissions') };
+  const harness = createTransportHarness({
+    initialize: async () => peerHello(peer),
+    'session/new': async () => ({ sessionId: 's', ...unsafe }),
+    'session/set_config_option': async () => unsafe,
+    'session/close': async () => ({}),
+  });
+  const adapter = createMiniMaxAcpAdapter({
+    profile: peerProfile(peer), toolIsolation: fixtureToolIsolation, transportFactory: harness.factory,
+  });
+  const opened = await adapter.openSession(openContext(cwd, { model: peer.model }));
+  assert.equal(opened.ok, false);
+  assert.match(opened.message, /permissionMode/);
+  assert.equal(harness.requests('session/close').length, 1);
+  assert.equal(harness.requests('session/prompt').length, 0);
+});
+
+test('acp_peers_require_fresh_configuration_after_transport_restart', async (t) => {
+  const acp = await import('../src/engines/collab/adapters/acp.mjs');
+  const cwd = await tempWorkspace(t);
+  for (const peer of acpPeers) {
+    const context = openContext(cwd, { model: peer.model });
+    let result = {};
+    const harness = createTransportHarness({
+      initialize: async () => peerHello(peer),
+      'session/new': async () => ({ sessionId: 's', configOptions: peerOptions(peer) }),
+      'session/resume': async () => {
+        if (result instanceof Error) throw result;
+        return result;
+      },
+      'session/close': async () => ({}),
+    });
+    const make = () => acp[peer.create]({
+      profile: peerProfile(peer), transportFactory: harness.factory, toolIsolation: fixtureToolIsolation,
+    });
+    const opened = await make().openSession(context);
+    assert.ok(opened.ok, opened.message);
+    const adapter = make();
+    const missing = await adapter.resumeSession({ ...opened.session }, context);
+    assert.equal(missing.code, 'model_config_unavailable');
+    assert.equal((await adapter.startTurn(missing.session, inputFor('stale'))).ok, false);
+    assert.equal(harness.requests('session/prompt').length, 0);
+    if (peer.adapterId === 'minimax-code') {
+      result = Object.assign(new Error('Resource not found'), {
+        code: 'rpc_error', details: { code: -32002 },
+      });
+      const unavailable = await adapter.resumeSession({ ...opened.session }, context);
+      assert.equal(unavailable.code, 'native_resume_unavailable');
+    }
+    result = { configOptions: peerOptions(peer) };
+    const resumed = await adapter.resumeSession({ ...opened.session }, context);
+    assert.ok(resumed.ok, resumed.message);
+    assert.equal(harness.requests('session/new').length, 1);
+    assert.equal(harness.requests('session/load').length, 0);
+    assert.ok((await adapter.closeSession(resumed.session)).ok);
+  }
+});
+
+test('minimax_rechecks_live_permission_on_a_serialized_turn', async (t) => {
+  const { createMiniMaxAcpAdapter } = await import('../src/engines/collab/adapters/acp.mjs');
+  const peer = acpPeers[0];
+  const harness = createTransportHarness({
+    initialize: async () => peerHello(peer),
+    'session/new': async () => ({ sessionId: 's', configOptions: peerOptions(peer) }),
+    'session/close': async () => ({}),
+  });
+  const adapter = createMiniMaxAcpAdapter({
+    profile: peerProfile(peer), toolIsolation: fixtureToolIsolation, transportFactory: harness.factory,
+  });
+  const { session } = await adapter.openSession(openContext(await tempWorkspace(t), { model: peer.model }));
+  const snapshot = { ...session };
+  await harness.context.dispatchNotification({
+    method: 'session/update', params: { sessionId: 's', update: {
+      sessionUpdate: 'config_option_update', configOptions: peerOptions(peer, 'bypassPermissions'),
+    } },
+  });
+  const turn = await adapter.startTurn(snapshot, inputFor('denied'));
+  assert.equal(turn.code, 'model_config_unavailable');
+  assert.equal(harness.requests('session/prompt').length, 0);
+  assert.ok((await adapter.closeSession(session)).ok);
+});

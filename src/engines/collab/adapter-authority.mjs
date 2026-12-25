@@ -5,8 +5,8 @@ import {
   registeredCodexAppServerAdapterAuthority,
 } from './adapters/codex-app-server.mjs';
 import {
-  registeredKimiAcpAdapterAuthority,
-} from './adapters/kimi-acp.mjs';
+  registeredAcpAdapterAuthority,
+} from './adapters/acp.mjs';
 import {
   registeredOfficialCliAdapterAuthority,
 } from './adapters/registry.mjs';
@@ -14,6 +14,6 @@ import {
 export const registeredCollabAdapterAuthority = (adapter) =>
   registeredCodexAppServerAdapterAuthority(adapter)
   || registeredClaudePermissionHostAdapterAuthority(adapter)
-  || registeredKimiAcpAdapterAuthority(adapter)
+  || registeredAcpAdapterAuthority(adapter)
   || registeredOfficialCliAdapterAuthority(adapter)
   || null;

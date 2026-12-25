@@ -1014,6 +1014,9 @@
       "path": "scripts/smoke-collab-kimi-acp.mjs",
       "label": "official Kimi ACP",
       "cases": [
+        "acp_peer_factories_bind_identity_transport_and_host_evidence",
+        "acp_peers_measure_prompt_resume_and_close_with_separate_identities",
+        "acp_peers_require_fresh_configuration_after_transport_restart",
         "cancel_timeout_clears_stale_transport_generation",
         "cancel_turn_has_an_independent_bounded_wait",
         "cancel_uses_official_notification_and_requires_cancelled_stop_reason",
@@ -1030,6 +1033,8 @@
         "kimi_preserves_already_queued_permission",
         "kimi_preserves_second_request_during_permission_write",
         "kimi_read_events_preserves_all_pre_cursor_permissions_without_adapter_ack_filtering",
+        "minimax_rechecks_live_permission_on_a_serialized_turn",
+        "minimax_refuses_unconfirmed_permission_mode_before_prompt",
         "native_load_isolates_replayed_history_from_the_current_prompt_result",
         "permission_reply_is_bound_to_session_turn_request_and_exact_option",
         "probe_model_selection_uses_only_the_probe_transport",

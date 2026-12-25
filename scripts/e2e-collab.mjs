@@ -28,6 +28,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   COLLAB_GATE_SUITES,
   OFFLINE_CONTAINMENT,
+  OFFLINE_PROVIDER_COMMANDS,
   OFFLINE_GATE_CONTRACT,
   OFFLINE_GATE_MAX_AGE_MS,
   OFFLINE_GATE_MAX_CLOCK_SKEW_MS,
@@ -288,6 +289,7 @@ const REQUIRED_SOURCE_FILES = Object.freeze([
   'src/engines/collab/finalize.mjs',
   'src/engines/collab/adapters/codex-app-server.mjs',
   'src/engines/collab/adapters/claude-permission-host.mjs',
+  'src/engines/collab/adapters/acp.mjs',
   'src/engines/collab/adapters/kimi-acp.mjs',
 ]);
 
@@ -630,9 +632,9 @@ const auditLaunchAccounting = (value) => {
     || accounting.suiteRunnerLaunches !== OFFLINE_REQUIRED_SUITES.length
     || accounting.canaries?.sensitiveControlDetected !== true
     || !['path', 'absolute'].every((mode) => (
-      JSON.stringify(accounting.canaries[mode]) === JSON.stringify(['codex', 'claude', 'kimi'])
+      JSON.stringify(accounting.canaries[mode]) === JSON.stringify(OFFLINE_PROVIDER_COMMANDS)
     ))
-    || accounting.providerCommandsIntercepted !== 3
+    || accounting.providerCommandsIntercepted !== OFFLINE_PROVIDER_COMMANDS.length
     || accounting.providerLaunchAttempts !== 0
     || accounting.arbitraryExternalExecution !== 'not-enforced'
     || accounting.networkEgress !== 'not-enforced'
@@ -5768,10 +5770,10 @@ const buildOfflineGateFixtureForSelfTest = async (
       suiteRunnerLaunches: suites.length,
       canaries: {
         sensitiveControlDetected: true,
-        path: ['codex', 'claude', 'kimi'],
-        absolute: ['codex', 'claude', 'kimi'],
+        path: [...OFFLINE_PROVIDER_COMMANDS],
+        absolute: [...OFFLINE_PROVIDER_COMMANDS],
       },
-      providerCommandsIntercepted: 3,
+      providerCommandsIntercepted: OFFLINE_PROVIDER_COMMANDS.length,
       providerLaunchAttempts: 0,
       arbitraryExternalExecution: 'not-enforced',
       networkEgress: 'not-enforced',
