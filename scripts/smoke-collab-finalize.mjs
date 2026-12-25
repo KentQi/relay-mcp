@@ -46,6 +46,7 @@ import {
   ensureBindingLedger,
   publishRootBinding,
   collabSessionEnd,
+  verifyCollabPublishAuthorization,
 } from '../src/engines/collab/store.mjs';
 import {
   CollabFinalizer,
@@ -5423,7 +5424,7 @@ const capturedWriter = (files, body = {}) => {
   return adapter;
 };
 
-const startCapturedIntegration = async (t, tag, integrationFiles, { includeReview = false } = {}) => {
+const startCapturedIntegration = async (t, tag, integrationFiles, { includeReview = false, verdict = null } = {}) => {
   const fixture = await setupManagedRun(tag, { task: 'T920' });
   const { controlRoot, executionRoot, store, runId } = fixture;
   await enableCoordinatorWriters(controlRoot);
@@ -5447,7 +5448,7 @@ const startCapturedIntegration = async (t, tag, integrationFiles, { includeRevie
     runtimeFactory: (runtimeOptions) => new FixtureSchedulerRuntime(runtimeOptions),
     adapters: {
       worker: capturedWriter({ 'src/upstream.txt': 'upstream verified' }),
-      ...(includeReview ? { reviewer: capturedWriter({}, { review: 'approved' }) } : {}),
+      ...(includeReview ? { reviewer: capturedWriter({}, verdict ? { verdict } : { review: 'approved' }) } : {}),
       integrator: capturedWriter(integrationFiles, {
         integration: true,
         artifactIds: ['artifact-body-claim'],
@@ -5479,7 +5480,7 @@ const startCapturedIntegration = async (t, tag, integrationFiles, { includeRevie
         : participantId === 'reviewer' ? 'review-node' : 'integration-node';
       const dependsOn = participantId === 'worker'
         ? []
-        : participantId === 'reviewer' ? ['worker-node'] : includeReview
+        : participantId === 'reviewer' ? [verdict ? 'integration-node' : 'worker-node'] : includeReview && !verdict
           ? ['worker-node', 'review-node']
           : ['worker-node'];
       return {
@@ -5587,6 +5588,83 @@ test('accepted_results_and_verified_artifacts_flow_through_confirm_and_finalize'
   const log = readFileSync(path.join(controlRoot, 'LOG.md'), 'utf8');
   assert.doesNotMatch(JSON.stringify(recovered.state.finalize), /attacker|ATTACKER|artifact-body/);
   assert.doesNotMatch(log, /attacker|ATTACKER|artifact-body/);
+
+  // Mutate a still-positive report after real scheduler confirmation. Check
+  // each durable boundary separately so another guard cannot mask its loss.
+  for (const phase of ['before-finalize', 'publishing']) {
+    const checked = await startCapturedIntegration(t, phase, {
+      'src/upstream.txt': 'upstream verified',
+      'src/integrated.txt': 'integrated result',
+    }, { includeReview: true, verdict: 'MERGEABLE' });
+    const { store, controlRoot, executionRoot, runId } = checked;
+    const frozen = checked.state.run.candidates.find(c => c.candidateId === checked.state.run.currentCandidateId);
+    const request = { runId, candidateId: frozen.candidateId, evidenceDigest: frozen.evidenceDigest };
+    const confirmation = await confirmCandidate({ store, controlRoot, ...request });
+    assert.equal(confirmation.status, 'completed', JSON.stringify(confirmation));
+    const changeReport = () => store.transact(runId, {}, state => {
+      const report = state.run.results.find(r => r.resultId === checked.review.resultId);
+      report.body.findings = [{ id: 'late', severity: 'P3' }];
+      return { state, events: [{ type: 'fixture_review_changed' }] };
+    });
+    const controlHead = git(controlRoot, 'rev-parse', 'HEAD');
+    const failures = [];
+    const finalizer = new CollabFinalizer({
+      controlRoot, store,
+      sessionEnd: async (_args, { finalize }) => {
+        await verifyCollabPublishAuthorization({ controlRoot, finalize });
+        await changeReport();
+        for (const check of [
+          () => verifyCollabPublishAuthorization({ controlRoot, finalize }),
+          () => finalize.onAcceptance({
+            candidateId: finalize.candidateId, acceptanceRoot: finalize.acceptanceRoot,
+            treeSha: finalize.treeSha, sourceRoot: finalize.sourceRoot, sourceHead: finalize.sourceHead,
+            sourceTree: finalize.sourceTree, executed: 1, acceptanceDigest: 'a'.repeat(64),
+          }),
+        ]) {
+          await check().then(() => failures.push('allowed'), error => failures.push(error.code));
+        }
+        return { isError: true, content: [{ type: 'text', text: 'fixture stopped before publish' }] };
+      },
+    });
+    if (phase === 'before-finalize') await changeReport();
+    const result = await finalizer.finalize({ ...request, requestId: phase });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    if (phase === 'before-finalize') {
+      assert.equal(result.code, 'review_required', JSON.stringify(result));
+      assert.equal((await store.recover(runId)).state.finalize ?? null, null);
+    } else {
+      assert.deepEqual(failures, ['review_required', 'review_required'], JSON.stringify(result));
+    }
+    assert.equal(git(executionRoot, 'rev-parse', 'HEAD'), frozen.expectedHead);
+    assert.equal(git(controlRoot, 'rev-parse', 'HEAD'), controlHead);
+    assert.doesNotMatch(readFileSync(path.join(controlRoot, 'TASKS.md'), 'utf8'), /^- \[x\] T920 /m);
+  }
+
+  for (const verdict of ['NOT_MERGEABLE', 'MERGEABLE']) {
+    const checked = await startCapturedIntegration(t, 'review-' + verdict, {
+      'src/upstream.txt': 'upstream verified',
+      'src/integrated.txt': 'integrated result',
+    }, { includeReview: true, verdict });
+    const frozen = checked.state.run.candidates.find(c => c.candidateId === checked.state.run.currentCandidateId);
+    const response = await checked.coordinator.createBrokerClient('initiator').invoke({
+      root: checked.controlRoot, action: 'confirm', runId: checked.runId,
+      candidateId: frozen.candidateId, evidenceDigest: frozen.evidenceDigest,
+      decision: 'accept', requestId: 'confirm-reviewed',
+    });
+    if (verdict === 'NOT_MERGEABLE') {
+      assert.equal(response.receipt.code, 'review_required', JSON.stringify(response.receipt));
+      const after = (await checked.store.recover(checked.runId)).state;
+      assert.equal(after.confirmation ?? null, null);
+      assert.equal(after.finalize ?? null, null);
+      assert.equal(git(checked.executionRoot, 'rev-parse', 'HEAD'), frozen.expectedHead);
+      assert.doesNotMatch(readFileSync(path.join(checked.controlRoot, 'TASKS.md'), 'utf8'), /^- \[x\] T920 /m);
+    } else {
+      assert.equal(response.receipt.status, 'accepted', JSON.stringify(response.receipt));
+      await waitFor(async () => (await checked.store.recover(checked.runId)).state.finalize?.status === 'completed',
+        { timeoutMs: 10_000 });
+      assert.equal(git(checked.executionRoot, 'rev-parse', 'HEAD^{tree}'), frozen.treeSha);
+    }
+  }
 });
 
 test('captured integration accepts a read-only review dependency without an artifact', requiresSandbox, async (t) => {

@@ -122,7 +122,24 @@ const parseJsonReply = (value) => {
   }
 };
 
-const parseStructuredResult = (value, { adapterId = null } = {}) => {
+// A wrapper can terminate successfully while its MCP call failed. Inspect the
+// returned envelope only, never search free text or nested business records.
+const toolFailed = value => value?.isError === true || (value?.jsonrpc === '2.0'
+  && (value.error != null || value.result?.isError === true));
+
+const parsedReply = value => explicitReplyEnvelope(value) || toolFailed(value)
+  ? clone(value)
+  : { body: clone(value) };
+
+const parseStructuredResult = (value, options) => {
+  const payload = decodeStructuredResult(value, options);
+  if (toolFailed(value) || toolFailed(payload)) {
+    return { outcome: 'fail', code: 'mcp_tool_error', message: 'MCP tool returned an error' };
+  }
+  return payload;
+};
+
+const decodeStructuredResult = (value, { adapterId = null } = {}) => {
   if (value == null) return null;
   if (typeof value === 'object' && !Array.isArray(value)) {
     if (explicitReplyEnvelope(value)) return clone(value);
@@ -141,22 +158,14 @@ const parseStructuredResult = (value, { adapterId = null } = {}) => {
     }
     if (typeof value.text === 'string') {
       const parsed = parseJsonReply(value.text);
-      if (parsed.ok) {
-        return explicitReplyEnvelope(parsed.value)
-          ? clone(parsed.value)
-          : { body: clone(parsed.value) };
-      }
+      if (parsed.ok) return parsedReply(parsed.value);
       return { body: clone(value) };
     }
     return { body: clone(value) };
   }
   if (typeof value === 'string') {
     const parsed = parseJsonReply(value);
-    if (parsed.ok) {
-      return explicitReplyEnvelope(parsed.value)
-        ? clone(parsed.value)
-        : { body: clone(parsed.value) };
-    }
+    if (parsed.ok) return parsedReply(parsed.value);
     return { body: { text: value } };
   }
   return { body: value };
@@ -3028,6 +3037,9 @@ export class CollabRuntime {
         input.participantId,
         adapterTurn,
       );
+    }
+    if (toolFailed(receipt)) {
+      return failure('error', 'mcp_tool_error', 'MCP tool returned an error');
     }
     if (!receiptLike(receipt)) {
       return {

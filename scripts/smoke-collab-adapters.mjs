@@ -3822,6 +3822,9 @@ test('codex_cancel_timeout_retires_active_turn_and_transport_for_recovery', asyn
             cwd: options.cwd,
             model: 'fixture-model',
             reasoningEffort: null,
+            modelProvider: 'openai',
+            approvalPolicy: 'on-request',
+            approvalsReviewer: 'user',
             activePermissionProfile: { id: 'relay_p0' },
           };
         }
