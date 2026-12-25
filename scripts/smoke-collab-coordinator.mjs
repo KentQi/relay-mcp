@@ -4867,6 +4867,26 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
     const { CollabStore, ensureBindingLedger } = await load(STORE_MODULE);
     const store = new CollabStore({ controlRoot: root });
     await ensureBindingLedger(root);
+    const acceptedCommands = new Map();
+    const commandWaiters = new Map();
+    const originalTransact = store.transact.bind(store);
+    const commandAccepted = (commandKey) => {
+      if (acceptedCommands.has(commandKey)) {
+        return Promise.resolve(acceptedCommands.get(commandKey));
+      }
+      if (!commandWaiters.has(commandKey)) commandWaiters.set(commandKey, deferred());
+      return commandWaiters.get(commandKey).promise;
+    };
+    store.transact = async (runId, options, updater) => {
+      const result = await originalTransact(runId, options, updater);
+      const prefix = `test-command:${runId}:`;
+      if (options?.idempotencyKey?.startsWith(prefix)) {
+        const commandKey = options.idempotencyKey.slice(prefix.length);
+        acceptedCommands.set(commandKey, result);
+        commandWaiters.get(commandKey)?.resolve(result);
+      }
+      return result;
+    };
     await store.initializeRun('run-coordinator', {
       run: {
         runId: 'run-coordinator',
@@ -4892,6 +4912,7 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
       ? { destroyAfterMs: 1_500, delayMs: 5_000 }
       : { destroyAfterMs: 150, delayMs: 2_000 };
     const disconnectSentAt = performance.now();
+    const disconnectedCommandAccepted = commandAccepted('accepted-before-disconnect');
     const disconnectedAccept = await connectOnce({
       socketPath: endpoint.socketPath,
       token: endpoint.token,
@@ -4914,37 +4935,18 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
       },
     }).catch((error) => ({ ok: false, transportError: error?.message || String(error) }));
     assert.equal(disconnectedAccept.disconnected, true, JSON.stringify(disconnectedAccept));
-    if (process.platform === 'win32') {
-      // Windows keeps the original fixed pause. On hosted Windows the slow command of
-      // the control-plane part below was not accepted in 2 of 4 CI runs with the store
-      // poll and in 1 of 2 with this pause, so the poll is not what makes it fail; the
-      // failure notes in that part record which step stalls.
-      await sleep(20);
-    } else {
-      // On a loaded host the store write can outlast the disconnect, and a replay
-      // sent too early correctly answers `not_found`: observe durable acceptance
-      // through the store instead of guessing with a fixed sleep.
-      let disconnectAcceptedAfterMs = -1;
-      // Poll no longer than the delay itself: once it has elapsed the replay is no
-      // longer answered in flight, which the next assertion reports.
-      const disconnectAcceptDeadline = Date.now() + disconnectTiming.delayMs;
-      while (disconnectAcceptedAfterMs < 0 && Date.now() < disconnectAcceptDeadline) {
-        const recovered = await store.recover('run-coordinator').catch(() => null);
-        if (
-          recovered?.state?.acceptedCommands?.['accepted-before-disconnect']?.receipt?.requestId
-          === 'request-disconnect'
-        ) {
-          disconnectAcceptedAfterMs = performance.now() - disconnectSentAt;
-        } else {
-          await sleep(5);
-        }
-      }
-      assert.ok(disconnectAcceptedAfterMs >= 0, 'disconnected test command was not accepted durably');
-      assert.ok(
-        disconnectAcceptedAfterMs < disconnectTiming.delayMs,
-        `durable acceptance took ${disconnectAcceptedAfterMs.toFixed(1)}ms; the ${disconnectTiming.delayMs}ms delay has to outlast it so the replay is answered in flight`,
-      );
-    }
+    // Wait for the real durable transaction rather than polling store snapshots or
+    // guessing with a fixed pause. The delay must outlast acceptance so the replay
+    // is answered while the original command remains in flight.
+    const disconnectAcceptedAfterMs = await Promise.race([
+      disconnectedCommandAccepted.then(() => performance.now() - disconnectSentAt),
+      sleep(disconnectTiming.delayMs).then(() => -1),
+    ]);
+    assert.ok(disconnectAcceptedAfterMs >= 0, 'disconnected test command was not accepted durably');
+    assert.ok(
+      disconnectAcceptedAfterMs < disconnectTiming.delayMs,
+      `durable acceptance took ${disconnectAcceptedAfterMs.toFixed(1)}ms; the ${disconnectTiming.delayMs}ms delay has to outlast it so the replay is answered in flight`,
+    );
     const replayed = await callCoordinator(root, {
       kind: 'test_receipt',
       runId: 'run-coordinator',
@@ -4976,6 +4978,7 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
       : 1_000;
     const slowSentAt = performance.now();
     const slowNotes = [];
+    const slowCommandAccepted = commandAccepted('slow-command');
     const slow = connectOnce({
       socketPath: endpoint.socketPath,
       token: endpoint.token,
@@ -4997,7 +5000,7 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
       },
     }).then(
       (value) => {
-        slowNotes.push(`answered after ${Math.round(performance.now() - slowSentAt)}ms`);
+        slowNotes.push(`answered after ${Math.round(performance.now() - slowSentAt)}ms: ${JSON.stringify(value)}`);
         return value;
       },
       (error) => {
@@ -5005,45 +5008,18 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
         throw error;
       },
     );
-    // Wait until the slow command is durably accepted (and therefore sleeping
-    // on its delay) before starting the responsiveness measurement. Read the
-    // store directly so the probe itself is not part of the control-plane load.
-    let slowAccepted = false;
-    let slowProbes = 0;
-    let slowProbeNote = 'none';
-    let slowAcceptedKeys = '';
-    const slowAcceptDeadline = Date.now() + (process.env.CI ? 5_000 : 2_000);
-    while (!slowAccepted && Date.now() < slowAcceptDeadline) {
-      slowProbes += 1;
-      const recovered = await store.recover('run-coordinator').catch((error) => {
-        slowProbeNote = `${error?.code || ''} ${error?.message || error}`.trim();
-        return null;
-      });
-      const acceptedKeys = Object.keys(recovered?.state?.acceptedCommands || {}).join(',');
-      if (acceptedKeys !== slowAcceptedKeys) slowAcceptedKeys = acceptedKeys;
-      if (
-        recovered?.state?.acceptedCommands?.['slow-command']?.receipt?.requestId
-        === 'request-slow'
-      ) {
-        slowAccepted = true;
-      } else {
-        await sleep(5);
-      }
-    }
-    // On failure the notes say which step stalled: the store reads, the
-    // connection, or the coordinator's acceptance write. A read half a second after
-    // the probes stopped tells whether the probes themselves were in its way.
-    if (!slowAccepted) {
-      await sleep(500);
-      const after = await store.recover('run-coordinator').catch(() => null);
-      slowNotes.push(`accepted 500ms after the probes stopped: ${
-        after?.state?.acceptedCommands?.['slow-command']?.receipt?.requestId === 'request-slow'
-      }`);
-    }
+    // The command is accepted only after its durable transaction commits. Race that
+    // event with the actual connection response so an early rejection is surfaced
+    // immediately instead of being hidden behind thousands of store reads.
+    const slowAcceptance = await Promise.race([
+      slowCommandAccepted.then(() => ({ accepted: true })),
+      slow.then((response) => ({ response })),
+      sleep(process.env.CI ? 5_000 : 2_000).then(() => ({ timeout: true })),
+    ]);
     assert.equal(
-      slowAccepted,
+      slowAcceptance.accepted,
       true,
-      `slow test command was not accepted before the control-plane probe; probes=${slowProbes}; last probe error=${slowProbeNote}; accepted command keys=${slowAcceptedKeys || 'none'}; slow connection: ${slowNotes.join('; ') || 'still pending'}`,
+      JSON.stringify({ slowAcceptance, slowConnection: slowNotes }),
     );
     const startedAt = performance.now();
     const controlCall = (label, body) => callCoordinator(root, body, {
