@@ -3790,7 +3790,7 @@ test('a read-only worktree node can report its review without producing a writer
     runCommand: async () => ({
       exitCode: 0,
       signal: null,
-      stdout: jsonl(successfulEvents({ review: 'approved' })),
+      stdout: jsonl(successfulEvents({ verdict: 'pass' })),
       stderr: '',
     }),
   });
@@ -3803,7 +3803,7 @@ test('a read-only worktree node can report its review without producing a writer
     await harness.scheduler.run(runId);
     const { run } = (await harness.store.recover(runId)).state;
     const result = run.results.find((item) => item.status === 'accepted');
-    assert.deepEqual(result?.body, { review: 'approved' });
+    assert.deepEqual(result?.body, { verdict: 'pass' });
     assert.equal(result.artifactId, undefined);
     assert.deepEqual(run.turns[0].executionFence.writeScope, []);
   } finally {
@@ -4154,6 +4154,48 @@ test('p4_structured_failure_is_persisted_as_failure_not_a_proposed_result', asyn
     assert.equal(snapshot.run.turns[0].failure.message, 'provider quota is exhausted');
   } finally {
     await harness.cleanup();
+  }
+
+  // A business object inside an explicit proposal is not the tool envelope.
+  const business = { isError: true, example: 'a recorded tool error' };
+  const proposed = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0, signal: null, stderr: '',
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-example' },
+        { type: 'result', subtype: 'success', result: JSON.stringify({ outcome: 'propose', body: business }) },
+        { type: 'turn.completed' },
+      ]),
+    }),
+  });
+  try {
+    await proposed.scheduler.run(runId);
+    assert.deepEqual((await proposed.scheduler.status(runId)).run.results[0]?.body, business);
+  } finally {
+    await proposed.cleanup();
+  }
+
+  // A successful wrapper exit cannot turn a JSON-RPC tool error into a result.
+  const failed = await setupRuntimeHarness({
+    runId,
+    runCommand: async () => ({
+      exitCode: 0, signal: null, stderr: '',
+      stdout: jsonl([
+        { type: 'session.started', session_id: 'official-session-error' },
+        { type: 'result', subtype: 'success', result: JSON.stringify({
+          jsonrpc: '2.0', id: 3, result: { isError: true, content: [] },
+        }) },
+        { type: 'turn.completed' },
+      ]),
+    }),
+  });
+  try {
+    const result = await failed.scheduler.run(runId);
+    assert.equal(result.blocked?.failureCode, 'mcp_tool_error');
+    assert.equal((await failed.scheduler.status(runId)).run.results.length, 0);
+  } finally {
+    await failed.cleanup();
   }
 });
 

@@ -351,7 +351,7 @@ rl.on('line', (line) => {
         sessionId: threadId,
         cwd,
         cliVersion: '0.176.0-alpha.10',
-        modelProvider: 'openai',
+        modelProvider: message.method === 'thread/resume' && scenario === 'provider-drift' ? 'custom' : 'openai',
         ephemeral: false,
         preview: '',
         projectId: null,
@@ -365,10 +365,10 @@ rl.on('line', (line) => {
       reasoningEffort: 'low',
       cwd,
       activePermissionProfile: { id: 'relay_p0', extends: null },
-      approvalPolicy: 'on-request',
-      approvalsReviewer: 'user',
+      approvalPolicy: message.method === 'thread/resume' && scenario === 'policy-drift' ? 'never' : 'on-request',
+      approvalsReviewer: message.method === 'thread/resume' && scenario === 'reviewer-drift' ? 'other' : 'user',
       sandbox: { type: 'readOnly', access: { type: 'fullAccess' } },
-      modelProvider: 'openai',
+      modelProvider: message.method === 'thread/resume' && scenario === 'provider-drift' ? 'custom' : 'openai',
       instructionSources: [],
     });
     return;
@@ -868,7 +868,11 @@ test('probe_open_turns_and_native_resume_use_exact_profile_without_sandbox_polic
   assert.equal(first.result.text, '{"outcome":"propose","turn":1}');
   assert.equal(first.session, opened.session);
 
-  const second = await adapter.startTurn(opened.session, inputFor('relay-turn-2'));
+  const second = await adapter.startTurn(opened.session, {
+    ...inputFor('relay-turn-2'),
+    inputSnapshot: { reviewCandidate: { candidateId: 'review-current' } },
+    authorizedInputs: { results: [{ resultId: 'integration-current' }] },
+  });
   assert.equal(second.ok, true, second.message);
   assert.equal(second.turn.officialTurnId, 'turn-fixture-2');
   assert.equal(second.result.text, '{"outcome":"propose","turn":2}');
@@ -885,7 +889,7 @@ test('probe_open_turns_and_native_resume_use_exact_profile_without_sandbox_polic
   const resumedAdapter = await fixture.createAdapter();
   const resumedProbe = await resumedAdapter.probe({ runVerification: true });
   assert.equal(resumedProbe.ok, true, resumedProbe.message);
-  const resumed = await resumedAdapter.resumeSession(snapshot, {
+  const resumed = await resumedAdapter.resumeSession(structuredClone(snapshot), {
     cwd: fixture.workspace,
     participantId: 'participant-1',
     role: 'backend',
@@ -930,6 +934,10 @@ test('probe_open_turns_and_native_resume_use_exact_profile_without_sandbox_polic
       && ['thread/start', 'thread/resume', 'turn/start'].includes(entry.message?.method))
     .map((entry) => entry.message);
   assert.equal(threadRequests.length >= 5, true);
+  const reviewPrompt = threadRequests.filter(row => row.method === 'turn/start')[1].params.input[0].text;
+  assert.match(reviewPrompt, /review-current/);
+  assert.match(reviewPrompt, /integration-current/);
+  assert.match(reviewPrompt, /NOT_MERGEABLE/);
   for (const request of threadRequests) {
     assert.equal(request.params.permissions, 'relay_p0');
     assert.equal(Object.hasOwn(request.params, 'sandbox'), false);
@@ -942,6 +950,19 @@ test('probe_open_turns_and_native_resume_use_exact_profile_without_sandbox_polic
     true,
   );
   assert.equal(log.some((entry) => entry.kind === 'unsafe_config'), false);
+
+  for (const scenario of ['provider-drift', 'policy-drift', 'reviewer-drift']) {
+    const changed = await fixture.createAdapter(null, {
+      env: { ...fixture.adapterOptions.env, FIXTURE_SCENARIO: scenario },
+    });
+    assert.equal((await changed.probe({ runVerification: true })).ok, true);
+    const retry = await changed.resumeSession(structuredClone(snapshot), {
+      cwd: fixture.workspace, participantId: 'participant-1', role: 'backend',
+      model: 'gpt-6.2-sol', effort: 'low',
+    });
+    if (retry.ok) await changed.closeSession(retry.session);
+    assert.equal(retry.code, 'configuration_mismatch', scenario);
+  }
 });
 
 test('codex_concurrent_starts_dispatch_only_one_turn', async (t) => {

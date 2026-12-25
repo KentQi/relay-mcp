@@ -16,6 +16,7 @@ import path from 'node:path';
 
 import {
   COLLAB_STATUSES,
+  assertConfirmedReview,
   makeCollabReceipt,
 } from './contract.mjs';
 import {
@@ -197,6 +198,7 @@ const assertCompletionAuthorization = (state, runId, finalizeId) => {
       'initiator confirmation no longer matches the current candidate and plan',
     );
   }
+  assertConfirmedReview(run, candidate, confirmation, fail);
   if (
     !publishIntent
     || publishIntent.candidateId !== candidate.candidateId
@@ -1108,6 +1110,7 @@ export class CollabFinalizer {
     ) {
       fail('confirmation_required', 'the current candidate requires initiator confirmation');
     }
+    assertConfirmedReview(run, candidate, confirmation, fail);
     let binding = null;
     if (run.mode === 'worktree') {
       if (!publication?.model) {
