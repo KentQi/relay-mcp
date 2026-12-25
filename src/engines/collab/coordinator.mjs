@@ -86,7 +86,8 @@ const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const MODULE_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_WAIT_MS = 5_000;
-export const DEFAULT_STARTUP_PROGRESS_WAIT_MS = DEFAULT_WAIT_MS + 15_000;
+export const DEFAULT_STARTUP_HEARTBEAT_WAIT_MS = DEFAULT_WAIT_MS + 15_000;
+export const DEFAULT_STARTUP_PROGRESS_WAIT_MS = DEFAULT_STARTUP_HEARTBEAT_WAIT_MS;
 const STARTUP_HEARTBEAT_MS = 250;
 const MAX_DAEMON_STDERR_CHARS = 16 * 1024;
 const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
@@ -5419,7 +5420,9 @@ export const ensureCoordinator = async (controlRoot, {
         : null;
       coordinatorFailure(
         'coordinator_unavailable',
-        `coordinator daemon ${spawnedChild?.pid || 'unknown'} exited with code ${daemonExit.code}: ${
+        `coordinator daemon ${spawnedChild?.pid || 'unknown'} exited with ${
+          daemonExit.code === null ? `signal ${daemonExit.signal || 'unknown'}` : `code ${daemonExit.code}`
+        }: ${
           diagnostic || daemonStderr.trim() || 'no daemon diagnostic was written'
         }`,
         {
@@ -5479,7 +5482,7 @@ export const ensureCoordinator = async (controlRoot, {
   }
   coordinatorFailure(
     'coordinator_unavailable',
-    `coordinator did not become ready; no startup progress for ${timeoutMs}ms${
+    `coordinator did not become ready; startup heartbeat stopped for ${timeoutMs}ms${
       lastStartupStage ? ` at ${lastStartupStage}` : ''
     }${lastError?.message ? `: ${lastError.message}` : ''}`,
     {

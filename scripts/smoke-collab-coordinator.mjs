@@ -2689,6 +2689,15 @@ test('coordinator_startup_progress_survives_repo_lock_wait', {
   }
 });
 
+test('coordinator_startup_heartbeat_window_has_compatible_public_constants', async () => {
+  const {
+    DEFAULT_STARTUP_HEARTBEAT_WAIT_MS,
+    DEFAULT_STARTUP_PROGRESS_WAIT_MS,
+  } = await load(COORDINATOR_MODULE);
+  assert.equal(DEFAULT_STARTUP_HEARTBEAT_WAIT_MS, 20_000);
+  assert.equal(DEFAULT_STARTUP_PROGRESS_WAIT_MS, DEFAULT_STARTUP_HEARTBEAT_WAIT_MS);
+});
+
 test('coordinator_spawned_daemon_exit_fails_fast', {
   skip: process.platform === 'win32'
     ? 'POSIX endpoint fixture (/bin/sleep sentinel) requires a POSIX kernel'
@@ -2722,6 +2731,50 @@ test('coordinator_spawned_daemon_exit_fails_fast', {
   } finally {
     if (previousHostConfig === undefined) delete process.env.RELAY_COLLAB_HOST_CONFIG;
     else process.env.RELAY_COLLAB_HOST_CONFIG = previousHostConfig;
+    await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
+    restoreProcessInventory?.();
+    if (sentinel && sentinel.exitCode == null && sentinel.signalCode == null) {
+      sentinel.kill('SIGKILL');
+      await new Promise((resolve) => sentinel.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_spawned_daemon_signal_exit_fails_fast', {
+  skip: process.platform === 'win32'
+    ? 'POSIX endpoint fixture (/bin/sleep sentinel) requires a POSIX kernel'
+    : false,
+  timeout: 10_000,
+}, async () => {
+  const root = await makeRoot();
+  const preload = path.join(root, 'signal-daemon.cjs');
+  const { ensureCoordinator, stopCoordinatorDaemon } = await load(COORDINATOR_MODULE);
+  const previousNodeOptions = process.env.NODE_OPTIONS;
+  let restoreProcessInventory = null;
+  let sentinel = null;
+  try {
+    await writeFile(preload, "process.kill(process.pid, 'SIGTERM');\n", 'utf8');
+    sentinel = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await waitForSpawn(sentinel);
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: sentinel.pid,
+      name: 'sleep',
+      command: '/bin/sleep 30',
+    }]);
+    process.env.NODE_OPTIONS = `${previousNodeOptions || ''} --require ${preload}`.trim();
+    const failure = await ensureCoordinator(root, {
+      timeoutMs: 3_000,
+      writerInventory: async () => [],
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'coordinator_unavailable');
+    assert.equal(failure?.daemonExitCode, null);
+    assert.equal(failure?.daemonSignal, 'SIGTERM');
+    assert.match(failure?.message || '', /signal SIGTERM/);
+    assert.doesNotMatch(failure?.message || '', /code null/i);
+  } finally {
+    if (previousNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = previousNodeOptions;
     await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
     restoreProcessInventory?.();
     if (sentinel && sentinel.exitCode == null && sentinel.signalCode == null) {
