@@ -65,7 +65,7 @@
 - Modify: `scripts/fixtures/collab/collab-gate-cases-v1.json`
 
 - [ ] Add `writer_inventory_rejects_raw_argv_changes_on_every_attempt`, using the real live-process fixture and changing argv at every classification barrier.
-- [ ] Verify RED because the existing rejection has no `inventoryFailures` history; do not change the raw-argv guard itself.
+- [x] Verify RED against isolated base `5035866`, where `inventoryFailures` is absent; the current implementation passes and the raw-argv guard itself is unchanged.
 - [ ] Assert startup fails with `writer_coverage_unknown`, exactly three attempts, every observed error is raw-argv related, and the first failure remains in history.
 - [ ] Register all new cases in the main gate list; register the POSIX raw-argv case in its POSIX-only positive list.
 - [ ] Run the four new cases, the full coordinator suite, gate-manifest checks, `npm test`, and dual-root verify before session end.
