@@ -61,7 +61,7 @@ relay-mcp 把交接状态写进仓库文件(START / SPEC / DECISIONS / TASKS / L
 - 来源与接手方都由声明式描述符定义:内置只有通用 `jsonl-agent` / `json-meta`,没有具体产品 adapter;来源只来自 `rescue.sources` 或显式 `source`,`profiles[].roots` 不会被扫描。
 - 接力单是 Card v2(`.relay/rescue/<id>/card.json`),本机状态、永不入库;读取/导出复核 sha256。
 - `takeover` 需 `model` + `confirm:true`。来源 liveness=`alive` 默认拒绝,只有 `force:true` 且 `confirm:true` 才放行;`unknown` 不当 dead,自动派发在 running/active 且未证明 dead 时需 `force:true`。
-- 登记新任务必须传可执行 `acceptance`(`test:<js/ts 路径>` 或 manifest 白名单命令);卡片已有关联任务时从 TASKS 继承。
+- 登记新任务必须传 `acceptance`(`test:<js/ts 路径>` 或 manifest 白名单命令);`.js/.mjs/.cjs` 文件会在出场时执行,其他受识别 JS/TS 后缀只查文件存在,硬门应使用前者或白名单命令。卡片已有关联任务时从 TASKS 继承。
 - 同一卡片重复 takeover 只启动一个 worker(按 `handoff.idempotencyKey` 派生 dispatchId);`outcome:"unknown"` 的动作默认不得自动重放。
 - 真实 harness 接手待验证;各产品能力以[能力矩阵](../../docs/04-test/14-rescue-harness-capability-matrix-v1.0.md)为唯一真相源。
 

@@ -568,6 +568,12 @@ try {
     ok(agentsTpl.includes('无空树例外') || agentsTpl.includes('一律被拒'), 'C4: AGENTS 模板含严格根错配语义');
     for (const [file, label] of [['START.md', 'START 模板'], ['AGENTS.md.tpl', 'AGENTS 模板']]) {
       const t = read(path.join(RELAY, 'templates', file));
+      ok(t.includes('`.js/.mjs/.cjs`') && t.includes('其他 JS/TS 后缀只查文件存在、不执行'),
+        `C4: ${label} 区分自动执行的 JS 文件与只查存在的其他 JS/TS 后缀`);
+      ok(t.includes('未命中白名单 → 出场直接被拒'),
+        `C4: ${label} 明确未登记白名单的 test: 命令会阻断出场`);
+      ok(t.includes('先把完整命令逐字符登记进 `manifest.acceptance.commands`'),
+        `C4: ${label} 给出外部命令成为硬门的白名单登记路径`);
       ok(!/TODO|进行中|下周|待办:/.test(t), `C4: ${label} 无 R4 时变词`);
     }
     const pkg = JSON.parse(read(path.join(RELAY, 'package.json')));

@@ -399,7 +399,7 @@ export const startServer = async ({ onInit, onMethod }) => {
 
 - **定位**:relay 不内置任何语言/生态特定的质量工具(零依赖是分发底线);CRAP、重复率、变异测试等确定性门由项目以**外部命令**接入,relay 只负责"人类签字 + 逐字符执行 + 失败阻断"。
 - **接线格式**:仅有 `验收: test:<值>` 的任务验收行会进入白名单判定(`src/engines/session.mjs` 的 `acceptanceGate`);自由文本验收不执行。`<值>` 与 `manifest.acceptance.commands` 中的条目**整串逐字符相等**才放行,不做前缀、通配或正则。
-- **格式约束**:值不能以 `.js/.mjs/.cjs/.ts/.tsx` 结尾(否则按测试文件走 `node --test`);不能以 `-` 开头;白名单为空时只接受 js/ts 测试文件。
+- **格式约束**:值以 `.js/.mjs/.cjs/.ts/.tsx/.jsx/.mts/.cts` 等受识别后缀结尾时按测试文件路径处理,到不了白名单;其中只有 `.js/.mjs/.cjs` 会走 `node --test`,其他后缀只查文件存在、不执行。值不能以 `-` 开头;既不是受识别测试路径、又未命中白名单时,出场直接被拒。
 - **信任边界** 白名单命令经 shell 执行，由仓库属主授权。每个验收进程默认最多运行 180 秒。`manifest.acceptance.timeoutMs` 可指定 1 到 2147483647 的整数毫秒；无效值用默认。批量任务共享一次项目级 npm test。D9 检查路径型命令的落点。
 - **失败语义**:命令非零退出 → 验收门失败 → `relay_session_end` 不写 TASKS/LOG、不提交、保留认领锁,与测试文件验收失败完全同权。
 - **回归**:新增 `scripts/smoke-budget.mjs`(23 断言:体积预算、工具形状、规则条文仍可由 `relay_rules`/`relay://protocol` 取得)与 `scripts/smoke-meta.mjs`(套件不得假绿),接入 `npm test`;`smoke-compat` C4 文案断言改为"描述保留操作语义 + 规则表承载条文"。
@@ -508,7 +508,7 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **liveness 闸门**:takeover 每次现探,不缓存。`alive` 默认拒绝,仅 `force:true` 且 `confirm:true` 同时具备才放行。`unknown` 不阻止手动 takeover;自动派发在元数据 status 为 `running|active` 且探针未证明 `dead` 时要求显式 `force:true`;元数据已声明 `failed`/429 等终态时,`unknown` 本身不要求 force(控制器裁决)。`show` 对 alive 或 running+unknown 来源不推荐直接 takeover。
 - **未知副作用**:卡片含 `outcome:'unknown'` 且动作 `idempotent!==true` 时,自动派发默认拒绝;卡片 `handoff.replayPolicy:'allowed'`、receiver `capabilities.idempotentReplay` 或 `idempotentActions` 点名可放行,否则需 `force:true`。当前 `force` 同时充当该显式确认开关,专用开关列为 follow-up。
 - **幂等派发**:`dispatchId = dsp-<sha256('relay-rescue-dispatch:'+handoff.idempotencyKey)[:24]>`;同一卡片重复 takeover 只启动一个 worker。`dispatch.json` 记录 `dispatchId/receiver/receiverVersion/model/accountAlias/mode/idempotencyKey/sourceLiveness`。运行中/损坏 dispatch 拒绝 takeover/report/drop;`failed|timed_out` 终态允许同 model 显式重试。
-- **验收硬拒绝(T077 裁决)**:takeover 登记**新任务**时必须提供可执行 `acceptance`(`test:<js/ts 路径>` 或 `manifest.acceptance.commands` 整串白名单命令),缺失即硬拒绝,不再回退自由文本默认值。卡片已关联 task 时从 TASKS 继承该任务的验收;任务存在但缺验收行时,可用本次 `acceptance` 补齐。
+- **验收硬拒绝(T077 裁决)**:takeover 登记**新任务**时必须提供 `acceptance`(`test:<js/ts 路径>` 或 `manifest.acceptance.commands` 整串白名单命令),缺失即硬拒绝,不再回退自由文本默认值;`.js/.mjs/.cjs` 文件会在出场时执行,其他受识别 JS/TS 后缀只查文件存在,硬门应使用前者或白名单命令。卡片已关联 task 时从 TASKS 继承该任务的验收;任务存在但缺验收行时,可用本次 `acceptance` 补齐。
 - **兼容**:旧 state v1、`state.harness=claude|zcode`(映射 `jsonl-agent`/`json-meta`)仍支持 show/takeover/report;旧 autoLaunch 的 `{{prompt}}` 路径保留;不含新字段的调用行为不变;MCP 共 16 个工具,旧 15 个名称与 schema 保持基线。
 - **已知限制**:真实 harness 接手全部待验证(本环境只探测到 Claude Code 2.1.325);Card 的 `source.harness` 仍是描述符 kind/id 占位;MCP 传输不做未知键校验(CLI 按 `inputSchema` 拒绝),为预存缺口。各产品能力以 `docs/04-test/14-rescue-harness-capability-matrix-v1.0.md` 为唯一真相源。
 

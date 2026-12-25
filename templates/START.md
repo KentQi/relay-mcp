@@ -27,6 +27,8 @@
 
 - 受保护路径(`verify`、`.relay/`、`tests/`、`*.test.*`、`*.spec.*`)的改动不会自动提交,需人类批准;疑似密钥文件(`.env*`、`*secret*`、`*.key`、`*.pem`)同理
 - 协议文件(`TASKS.md`/`LOG.md`)内容里的密钥样式串会被 R11 阻断;同行 `relay:secret-ok` 只对 R11 检测生效,协议写入路径一律拒绝
-- 出场绿闸自动执行的验收仅限三类已知入口(`test:` 指向 js/ts 文件跑 `node --test`;逐字符命中 `manifest.acceptance.commands` 的 `test:<命令>` 经 shell 执行;有 `package.json` 的 `scripts.test` 就跑 `npm test`),不绿不提交;其余自由文本命令(如 pytest 行)绿闸不自动执行,须在完成前人工跑绿并把实测结果记入 LOG／完成说明
+- 出场绿闸只自动执行三类入口:`test:` 指向 `.js/.mjs/.cjs` 文件(`node --test`)、`test:<命令>` 逐字符命中 `manifest.acceptance.commands` 白名单(经 shell)、`package.json` 的 `scripts.test`(`npm test`);`.ts/.tsx/.jsx/.mts/.cts` 等其他 JS/TS 后缀只查文件存在、不执行
+  `test:` 后既不是可识别的测试文件路径、也未命中白名单 → 出场直接被拒,不提交;裸自由文本(如 `pytest -q`)本身不执行,没有其他已执行入口时 LOG 记 `验收: 未要求`
+  要让 pytest 等外部命令成为硬门:先把完整命令逐字符登记进 `manifest.acceptance.commands`,再写 `验收: test:<命令>`;不走白名单时人工跑绿并在 LOG 留命令与结果,跑不绿写负结果、换路或拆任务
 - LOG 连续 3 条任务会话(task=维护/无 不计入)无「T### 完成」(R7)→ 停机升级人类仲裁,不要硬干;维护型出场传 `maintenance:true`,该字段与 `relay_claim` 的 `ttl_minutes` 均进入 MCP inputSchema
 - 验收标准不可执行 = 没有验收标准;一个会话内搞不定 → LOG 写负结果,换路或拆任务
