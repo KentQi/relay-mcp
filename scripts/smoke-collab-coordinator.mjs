@@ -2636,9 +2636,12 @@ test('coordinator_startup_progress_survives_repo_lock_wait', {
 }, async () => {
   const root = await makeRoot();
   const { ensureCoordinator, stopCoordinatorDaemon } = await load(COORDINATOR_MODULE);
+  const clientInventoryEntered = deferred();
+  const releaseClientInventory = deferred();
   let restoreProcessInventory = null;
   let sentinel = null;
   let lock = null;
+  let startup = null;
   try {
     sentinel = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
     await waitForSpawn(sentinel);
@@ -2647,15 +2650,21 @@ test('coordinator_startup_progress_survives_repo_lock_wait', {
       name: 'sleep',
       command: '/bin/sleep 30',
     }]);
-    lock = await acquireRepoLock(root, 'coordinator-startup-progress-test');
-    assert.equal(lock.ok, true, lock.warning);
-    const startup = ensureCoordinator(root, {
+    startup = ensureCoordinator(root, {
       timeoutMs: 500,
-      writerInventory: async () => [],
+      writerInventory: async () => {
+        clientInventoryEntered.resolve();
+        await releaseClientInventory.promise;
+        return [];
+      },
     }).then(
       (value) => ({ value }),
       (error) => ({ error }),
     );
+    await clientInventoryEntered.promise;
+    lock = await acquireRepoLock(root, 'coordinator-startup-progress-test');
+    assert.equal(lock.ok, true, lock.warning);
+    releaseClientInventory.resolve();
     await sleep(1_200);
     await lock.release();
     lock = null;
@@ -2663,7 +2672,9 @@ test('coordinator_startup_progress_survives_repo_lock_wait', {
     assert.equal(outcome.error, undefined, String(outcome.error?.stack || outcome.error));
     assert.ok(outcome.value?.ownerPid > 0);
   } finally {
+    releaseClientInventory.resolve();
     if (lock) await lock.release().catch(() => {});
+    if (startup) await startup;
     await ensureCoordinator(root, {
       timeoutMs: 5_000,
       writerInventory: async () => [],
@@ -13243,6 +13254,7 @@ test('writer_inventory_distinguishes_transient_lsof_timeout_from_tool_failure', 
   const fakeLsof = path.join(root, 'fake-lsof');
   const previousMode = process.env.RELAY_TEST_LSOF_MODE;
   let restoreProcessInventory = null;
+  let child = null;
   try {
     await writeFile(viewer, 'export {};\n', 'utf8');
     await writeFile(fakeLsof, [
@@ -13253,8 +13265,10 @@ test('writer_inventory_distinguishes_transient_lsof_timeout_from_tool_failure', 
       'exit 1',
       '',
     ].join('\n'), { mode: 0o700 });
+    child = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await waitForSpawn(child);
     restoreProcessInventory = await installStableProcessInventory(root, [{
-      pid: 424242,
+      pid: child.pid,
       name: 'node',
       command: `node ${viewer}`,
     }]);
@@ -13289,6 +13303,99 @@ test('writer_inventory_distinguishes_transient_lsof_timeout_from_tool_failure', 
     restoreProcessInventory?.();
     if (previousMode === undefined) delete process.env.RELAY_TEST_LSOF_MODE;
     else process.env.RELAY_TEST_LSOF_MODE = previousMode;
+    if (child && child.exitCode == null && child.signalCode == null) {
+      child.kill('SIGKILL');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_recovers_from_real_darwin_lsof_process_exit', {
+  skip: process.platform !== 'darwin' ? 'real Darwin lsof fixture' : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer real darwin lsof exit ');
+  const viewer = path.join(root, 'viewer.mjs');
+  let live = null;
+  let dying = null;
+  let restoreProcessInventory = null;
+  try {
+    await writeFile(viewer, 'export {};\n', 'utf8');
+    live = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await waitForSpawn(live);
+    dying = spawn('/bin/sleep', ['0.05'], { stdio: 'ignore' });
+    const dyingExited = new Promise((resolve) => dying.once('exit', resolve));
+    await waitForSpawn(dying);
+    await dyingExited;
+    const liveEntry = {
+      pid: live.pid,
+      name: 'node',
+      command: `node ${viewer}`,
+    };
+    const deadEntry = {
+      pid: dying.pid,
+      name: 'node',
+      command: `node ${viewer}`,
+    };
+    restoreProcessInventory = await installStableProcessInventory(
+      root,
+      [liveEntry, deadEntry],
+    );
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const token = 'relay-process-start-v1:darwin:1700000000:123456';
+    const options = {
+      platform: 'darwin',
+      executableProbe: async () => ({
+        ok: true,
+        executable: '/usr/local/bin/node',
+        source: 'controlled',
+      }),
+      strongIdentityInventory: async (pids) => ({
+        trusted: true,
+        tokens: new Map(pids.map((pid) => [pid, token])),
+      }),
+      argvProbe: async () => ({ state: 'unsupported', platform: 'darwin' }),
+    };
+    let inventoryCalls = 0;
+    let firstFailure = null;
+    const result = await assertLegacyWriterCoverage(root, {
+      writerInventory: async ({ controlRoot, signal } = {}) => {
+        inventoryCalls += 1;
+        if (inventoryCalls === 2) {
+          await writeStableProcessInventory(restoreProcessInventory, [liveEntry]);
+        }
+        try {
+          return await discoverLegacyWriterInventory({
+            ...options,
+            controlRoot,
+            ...(signal ? { signal } : {}),
+          });
+        } catch (error) {
+          if (inventoryCalls === 1) firstFailure = error;
+          throw error;
+        }
+      },
+    }).catch((error) => error);
+    assert.equal(firstFailure?.reason, 'process_exited', JSON.stringify(firstFailure));
+    assert.equal(result?.ok, true, JSON.stringify(result));
+    assert.equal(inventoryCalls, 2, 'a clean second snapshot must be attempted');
+
+    await writeStableProcessInventory(restoreProcessInventory, [deadEntry]);
+    const singleDead = await discoverLegacyWriterInventory({
+      ...options,
+      controlRoot: root,
+    }).catch((error) => error);
+    assert.equal(singleDead?.reason, 'process_exited', JSON.stringify(singleDead));
+  } finally {
+    restoreProcessInventory?.();
+    for (const child of [live, dying]) {
+      if (child && child.exitCode == null && child.signalCode == null) {
+        child.kill('SIGKILL');
+        await new Promise((resolve) => child.once('exit', resolve));
+      }
+    }
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -13302,8 +13409,12 @@ test('writer_inventory_normalizes_post_decision_process_exit', {
   let restoreProcessInventory = null;
   try {
     await writeFile(viewer, 'export {};\n', 'utf8');
+    const dying = spawn('/bin/sleep', ['0.05'], { stdio: 'ignore' });
+    const dyingExited = new Promise((resolve) => dying.once('exit', resolve));
+    await waitForSpawn(dying);
+    await dyingExited;
     restoreProcessInventory = await installStableProcessInventory(root, [{
-      pid: 424242,
+      pid: dying.pid,
       name: 'node',
       command: `node ${viewer}`,
     }]);

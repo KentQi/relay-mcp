@@ -953,6 +953,16 @@ const lsofPathMap = (output) => {
   return paths;
 };
 
+const darwinCwdObservation = (result, pid) => {
+  const cwd = lsofPathMap(result.output).get(pid);
+  if (cwd && path.isAbsolute(cwd)) return { state: 'ok', cwd };
+  let reason = 'lsof_cwd_unavailable';
+  if (result.failureKind === 'timeout') reason = 'lsof_cwd_timeout';
+  else if (result.ok) reason = 'lsof_cwd_miss';
+  else if (result.failureKind !== 'spawn' && !processAlive(pid)) reason = 'process_exited';
+  return { state: 'missing', reason };
+};
+
 const macExecutableMap = async (
   pids,
   { command = '/usr/bin/python3', signal = null } = {},
@@ -1220,17 +1230,7 @@ const processCwdObservation = async (pid, {
       '-Fn',
     ], { signal });
     throwIfInventoryAborted(signal);
-    const cwd = lsofPathMap(result.output).get(pid);
-    return result.ok && cwd && path.isAbsolute(cwd)
-      ? { state: 'ok', cwd }
-      : {
-          state: 'missing',
-          reason: result.ok
-            ? 'lsof_cwd_miss'
-            : result.failureKind === 'timeout'
-              ? 'lsof_cwd_timeout'
-              : 'lsof_cwd_unavailable',
-        };
+    return darwinCwdObservation(result, pid);
   }
   return { state: 'unsupported', platform };
 };
@@ -1799,22 +1799,8 @@ export const discoverLegacyWriterInventory = async ({
           '-Fn',
         ], { signal });
         throwIfInventoryAborted(signal);
-        const paths = result.ok ? lsofPathMap(result.output) : new Map();
         for (const pid of chunk) {
-          const cwd = paths.get(pid);
-          observations.set(
-            pid,
-            result.ok && cwd && path.isAbsolute(cwd)
-              ? { state: 'ok', cwd }
-              : {
-                  state: 'missing',
-                  reason: result.ok
-                    ? 'lsof_cwd_miss'
-                    : result.failureKind === 'timeout'
-                      ? 'lsof_cwd_timeout'
-                      : 'lsof_cwd_unavailable',
-                },
-          );
+          observations.set(pid, darwinCwdObservation(result, pid));
         }
       }
       return observations;
