@@ -115,6 +115,7 @@ rl.on('line', (line) => {
   const message = JSON.parse(line);
   appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({
     kind: 'request',
+    jsonrpc: message.jsonrpc,
     method: message.method,
     params: message.params,
   }) + '\\n');
@@ -424,6 +425,9 @@ test('default_kimi_transport_spawns_acp_and_verifies_provider_session_capability
   assert.equal(launch.mode, 0o700);
   assert.deepEqual(launch.entries, []);
   assert.deepEqual(launch.argv, ['acp']);
+  for (const frame of log.filter((entry) => entry.kind === 'request')) {
+    assert.equal(frame.jsonrpc, '2.0', frame.method);
+  }
   assert.equal(launch.privateSentinel, false);
   assert.ok(log.some((entry) => entry.kind === 'request' && entry.method === 'initialize'));
   const created = log.find((entry) => entry.kind === 'request' && entry.method === 'session/new');

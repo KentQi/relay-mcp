@@ -107,8 +107,9 @@ try {
     ok(paths.includes('src/engines/collab/runtime.mjs')
       && paths.includes('src/engines/collab/adapters/codex-app-server.mjs')
       && paths.includes('src/engines/collab/adapters/claude-permission-host.mjs')
+      && paths.includes('src/engines/collab/adapters/acp.mjs')
       && paths.includes('src/engines/collab/adapters/kimi-acp.mjs'),
-    'installed_package_exposes_exact_tool_set: 协作运行时与三端 adapter 随包分发');
+    'installed_package_exposes_exact_tool_set: 协作运行时与共享 ACP adapter 随包分发');
     ok(!paths.some((p) => p.startsWith('scripts/smoke-') || p === 'scripts/e2e-collab.mjs'),
       'installed_package_exposes_exact_tool_set: 开发验收脚本不作为安装包运行依赖');
     ok(!paths.some((p) => p.startsWith('scripts/audit/')), '已退役审计探针不进包');
