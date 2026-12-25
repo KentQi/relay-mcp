@@ -45,6 +45,9 @@
     "archive",
     "templates"
   ],
+  "acceptance": {
+    "timeoutMs": 600000
+  },
   "worktree": {
     "enabled": true,
     "cacheDir": ".relay/worktrees",
