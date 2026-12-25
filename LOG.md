@@ -1,5 +1,12 @@
 # 会话日志(最新在上)
 
+## 2026-12-25 16:52 | model=kimi-code-closeout-1225 | task=无
+- 摘要: PR #15/#17/#16 已全部合并，merge commits 依次为 4ec1ec8、75bfb5d、dd6f272；三份正文已更新。T096 由引擎完成出场，T088 按用户批准以真实 merge commit 和分别通过的验收做历史校正。登记 T097–T100 覆盖剩余 minor、时序偶发与 ACP 快照迁移。
+- 事实(v2): mode=single | 文件 1 | ± +9/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 10·WARN 2·ERROR 0 | 耗时: 1431s
+- 负结果: T088 同场串联验收未伪称全绿：完整协作闸门通过，独立完整 npm test 25 分 52 秒通过；同场继续跑 npm test 时两次出现宿主 daemon restart 时序失败，归入 T099。
+- 负结果: Windows G-14 与 macOS 容量取消只重跑对应作业，未修改无关代码；G-14 根因仍由 T099 跟踪。
+- 负结果: T088 旧工作树未提交的 ACP 重构没有并入 PR #15，已保存在本地快照分支并登记 T100。
+
 ## 2026-12-25 14:58 | model=kimi-code-closeout-1225 | task=T096 完成
 - 摘要: G-15 已修复并随 PR #15 合并，最终代码 d7fe85e；协调器 230 例、宿主 23/23、指定 npm exec 验收 3/3、完整 npm test 与 main CI 15/15 均通过。本次完成 T096 控制面结算。
 - 事实(v2): mode=single | 文件 0 | ± +0/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 9·WARN 3·ERROR 0 | 耗时: 1619s

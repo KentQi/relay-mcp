@@ -11,11 +11,20 @@
 -->
 
 ## 进行中
-- [~] T088 实现 relay_collab 跨 harness 协作与三端真实验收  (kimi-code-closeout-1225, 2026-12-25 13:52)
-  验收: test:scripts/smoke-collab.mjs
-  备注: 按 docs/superpowers/plans/2026-12-10-relay-harness-collaboration.md v1.3 执行；保留旧 15 工具契约，TDD 覆盖协议、协调器、调度、三端 adapter、权限、worktree 结算和兼容；真实 Kimi/Claude 验收不得以离线夹具替代。
 
 ## 待办
+- [ ] T097 收口写入者清点重试的诊断、退避、工作量与 raw argv 拒绝侧覆盖
+  验收: test:scripts/smoke-collab-coordinator.mjs
+  备注: 对应 PR #15 审计 M-5～M-9：保留首次失败诊断、定义有界退避与启动级工作量上限、增强重试可观测性，并补 raw argv 持续变化的永久拒绝用例。保持完整闭合证明与永久错误不重试语义。
+- [ ] T098 收口协调器与守护进程的四项 minor 边界
+  验收: test:scripts/smoke-collab-coordinator.mjs
+  备注: 对应 N-2～N-5：Linux 僵尸进程归一、心跳窗口语义、信号死亡文案、abort/timeout 的 kill-settle 兜底。各项补行为回归，不放宽 fail-closed 判定。
+- [ ] T099 定位完整套件与 Windows 协调器的时序偶发
+  验收: npm test
+  备注: 跟踪 finalize `failed_control_commit_is_recovered_once`、宿主 daemon restart 用例，以及 Windows G-14 `coordinator_persists_accepted_commands_before_disconnect...`。先保存完整失败日志并做事件级定位，不再盲调等待时间；Windows 以真实 CI 证据复核。
+- [ ] T100 评审并迁移 T088 遗留 ACP 适配器重构快照
+  验收: test:scripts/smoke-collab-kimi-acp.mjs
+  备注: 原工作树的 13 个修改和 1 个未跟踪文件已完整保存在本地分支 `local/T088-acp-snapshot-20261225`（快照提交 5fba9a950d02aa4260e1f8d57a3f415d2c47aa75）。先审查拆分通用 ACP 模块的意图与差异，再基于当前 main 重做红灯验证；不得直接从旧基线继续开发。
 
   T069/T070 曾用于提示队列为空。发布和 harness 注册的实际记录见 T068/T066。
 
@@ -23,6 +32,9 @@
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T088 实现 relay_collab 跨 harness 协作与三端真实验收  (2026-12-25)
+  验收: test:scripts/smoke-collab.mjs
+  备注: 按 docs/superpowers/plans/2026-12-10-relay-harness-collaboration.md v1.3 执行；保留旧 15 工具契约，TDD 覆盖协议、协调器、调度、三端 adapter、权限、worktree 结算和兼容；真实 Kimi/Claude 验收不得以离线夹具替代。代码随 PR #15 合并；完成证据为 2026-12-25 历史校正，批准与分别验收记录见 DECISIONS(T088)。
 - [x] T096 在 PR #15(relay/T088)修 G-15:写入者清点因进程表变动失败时有界重试,让协调器在开发机上能启动  (2026-12-25)
   验收: test:scripts/smoke-collab-coordinator.mjs
   备注: 在独立克隆里 checkout relay/T088 修,不要用主仓库,也不要用 .relay/worktrees/T088(落后且带 13 个未提交修改)。先读 .relay/audits/2026-12-23-pr15-16-17-round2-atomic-audit/REPORT.md §10.8:机制、5 次带诊断的单跑、候选位置(store.mjs 的 assertLegacyWriterCoverage)和冲突点(12 处 onInventoryBarrier 测试)。先写红灯用例再动手;保持「必须有一次完整闭合的证明」,不重试已查明不安全的结论。修完跑协调器套件、宿主套件、机器安静时的完整 npm test,再推送看 CI;验收命令(在 relay/T088 的检出里跑):for i in 1 2 3; do npm exec -- node --test --test-name-pattern='installed host config survives daemon restart' scripts/smoke-collab-host.mjs || exit 1; done
