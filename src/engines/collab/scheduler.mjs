@@ -3,8 +3,11 @@ import {
   COLLAB_ERROR_CODES,
   COLLAB_STATUSES,
   collabRequestDigest,
+  candidateReview,
+  isReviewRole,
   makeCollabReceipt,
   normalizeAdapterCapability,
+  reviewRoleWarnings,
   validateCollabRequest,
   validateCollabRequestAuthorization,
 } from './contract.mjs';
@@ -1536,6 +1539,9 @@ export class CollabScheduler {
         if (normalized.expectedPlanRevision > 0 || scheduler.noProgressSince) {
           scheduler.noProgressSince = new Date(this.now()).toISOString();
         }
+        // The plan's roles are the effective ones: a constrained role must be
+        // repeated unchanged and an open one is assigned here.
+        const roleWarnings = reviewRoleWarnings(normalized.participants);
         return {
           state,
           events: [{
@@ -1548,6 +1554,7 @@ export class CollabScheduler {
             planRevision: run.planRevision,
             changedNodes: [...changed].sort(),
             invalidatedNodes: [...affected].sort(),
+            ...(roleWarnings.length ? { reviewRoleWarnings: roleWarnings } : {}),
           }),
         };
       },
@@ -1962,7 +1969,16 @@ export class CollabScheduler {
             }),
           };
         }
+        const review = normalized.decision === 'accept' ? candidateReview(run, candidate) : {};
+        if (review.error) {
+          return {
+            state,
+            events: [],
+            receipt: rejected('confirm', 'review_required', review.error, normalized.requestId),
+          };
+        }
         const confirmation = {
+          ...(review.digest ? { reviewDigest: review.digest } : {}),
           candidateId: candidate.candidateId,
           evidenceDigest: candidate.evidenceDigest,
           decision: normalized.decision,
@@ -6068,6 +6084,18 @@ export class CollabScheduler {
       const turnId = `turn-${node.nodeId}-r${node.nodeRevision}-a${attempt}`;
       const dispatchId = `dispatch-${randomUUID()}`;
       const inputSnapshot = inputSnapshotFor(run, node, messages);
+      if (!managed && isReviewRole(participant.role)) {
+        const candidate = run.candidates.find(item =>
+          item.candidateId === run.currentCandidateId && item.status === 'frozen');
+        if (candidate) {
+          inputSnapshot.reviewCandidate = {
+            candidateId: candidate.candidateId,
+            approvalDigest: candidate.approvalDigest,
+            treeSha: candidate.treeSha || null,
+            evidenceDigest: candidate.evidenceDigest,
+          };
+        }
+      }
       if (managed) {
         inputSnapshot.candidate = delivery.candidate;
         inputSnapshot.resultIds = delivery.results.map((result) => result.resultId);
