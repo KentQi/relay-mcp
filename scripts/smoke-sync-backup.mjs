@@ -2,7 +2,7 @@
 // T032 冒烟:relay_sync/onboard 的漂移备份(*.relay-bak-*)不得被自动提交。
 // 红线:制造入口漂移 → relay_sync 重写并留下可恢复备份;备份不得出现在 git status / git add -A 暂存区;
 // 旧项目(基线缺该行)运行 relay_sync 后基线被幂等补齐;重复 sync 不产生多余备份;嵌套 .relay 备份同样忽略。
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -93,6 +93,89 @@ try {
     ok(backupsOf(dir).length === before, '无漂移时不产生多余备份', `before=${before}, after=${backupsOf(dir).length}`);
   }
 
+  console.log('\n== 3b. manifest 补 collab 时保留原有 JSON 格式与幂等 ==');
+  {
+    const dir = fresh('sync-effective-collab');
+    const manifestPath = path.join(dir, '.relay', 'manifest.json');
+    const initial = JSON.parse(read(manifestPath));
+    delete initial.collab;
+    const prefix = JSON.stringify(initial).slice(0, -1)
+      + ',"collab":{"old":true},"nested":{"collab":{}},"coll\\u0061b":';
+    const body = '{ "user" : ["}", {"x":1}]';
+    write(manifestPath, prefix + body + '}}\r\n');
+    const result = cli('relay_sync', { root: dir });
+    ok(result.status === 0 && read(manifestPath) === prefix + body + ',"legacyWriterGuardVersion":1}}\r\n',
+      'N-41: 更新最后生效的顶层 collab，保留重复键和对象内已有字节', out(result));
+  }
+  {
+    const cases = [
+      { name: 'compact + 无尾随换行', indent: null, eol: '', trailing: '' },
+      { name: '2 空格 + LF + 尾随换行', indent: 2, eol: '\n', trailing: '\n' },
+      { name: '4 空格 + CRLF + 尾随 CRLF', indent: 4, eol: '\r\n', trailing: '\r\n' },
+      { name: '2 空格 + LF + 无尾随换行', indent: 2, eol: '\n', trailing: '' },
+      { name: 'compact 既有 collab 缺子字段', indent: null, eol: '', trailing: '', collab: { mode: 'legacy' } },
+      {
+        name: '4 空格 CRLF 既有 collab 缺子字段',
+        indent: 4,
+        eol: '\r\n',
+        trailing: '\r\n',
+        collab: { mode: 'legacy', nested: { keep: true } },
+      },
+    ];
+    for (const formatCase of cases) {
+      const dir = fresh(`sync-manifest-format-${formatCase.name}`);
+      const manifestPath = path.join(dir, '.relay', 'manifest.json');
+      const manifest = JSON.parse(read(manifestPath));
+      if (formatCase.collab) manifest.collab = formatCase.collab;
+      else delete manifest.collab;
+      const before = `${JSON.stringify(manifest, null, formatCase.indent)
+        .replace(/\n/g, formatCase.eol)}${formatCase.trailing}`;
+      write(manifestPath, before);
+      const beforeBackups = readdirSync(path.join(dir, '.relay'))
+        .filter((f) => f.startsWith('manifest.json.relay-bak-')).length;
+      const synced = cli('relay_sync', { root: dir });
+      ok(synced.status === 0, `N-41: relay_sync 成功(${formatCase.name})`, out(synced).slice(0, 500));
+
+      const after = read(manifestPath);
+      let expected;
+      if (formatCase.collab) {
+        const renderNested = (value) => JSON.stringify(value, null, formatCase.indent)
+          .replace(/\n/g, `${formatCase.eol}${' '.repeat(formatCase.indent)}`);
+        const collabBefore = renderNested(formatCase.collab);
+        const collabAfter = renderNested({
+          ...formatCase.collab,
+          legacyWriterGuardVersion: 1,
+        });
+        ok(before.includes(collabBefore), `N-41: 测试夹具包含原 collab(${formatCase.name})`);
+        expected = before.replace(collabBefore, collabAfter);
+      } else {
+        const close = before.lastIndexOf('}');
+        const beforeClose = before.slice(0, close);
+        const trailingWhitespace = beforeClose.match(/[ \t\r\n]*$/)?.[0] || '';
+        const insertAt = beforeClose.length - trailingWhitespace.length;
+        const insertion = formatCase.indent == null
+          ? ',"collab":{"legacyWriterGuardVersion":1}'
+          : `,${formatCase.eol}${' '.repeat(formatCase.indent)}"collab": {${formatCase.eol}`
+            + `${' '.repeat(formatCase.indent * 2)}"legacyWriterGuardVersion": 1${formatCase.eol}`
+            + `${' '.repeat(formatCase.indent)}}`;
+        expected = `${before.slice(0, insertAt)}${insertion}${before.slice(insertAt)}`;
+      }
+      ok(after === expected, `N-41: 只插入缺失字段，保留 ${formatCase.name}`, after);
+      ok(after.endsWith(`}${formatCase.trailing}`), `N-41: 保留末尾换行形状(${formatCase.name})`, JSON.stringify(after.slice(-8)));
+      ok(JSON.parse(after).collab?.legacyWriterGuardVersion === 1, `N-41: collab guard 可解析(${formatCase.name})`);
+
+      const afterBackups = readdirSync(path.join(dir, '.relay'))
+        .filter((f) => f.startsWith('manifest.json.relay-bak-')).length;
+      const repeated = cli('relay_sync', { root: dir });
+      ok(repeated.status === 0 && read(manifestPath) === after,
+        `N-41: 第二次 sync 字节幂等(${formatCase.name})`, out(repeated).slice(0, 500));
+      ok(readdirSync(path.join(dir, '.relay'))
+        .filter((f) => f.startsWith('manifest.json.relay-bak-')).length === afterBackups,
+      `N-41: 幂等重跑不新增 manifest 备份(${formatCase.name})`,
+      `before=${beforeBackups}, after=${afterBackups}`);
+    }
+  }
+
   console.log('\n== 4. .relay 下的 manifest 备份同样被忽略(嵌套路径)==');
   {
     const dir = fresh('sync-backup-nested');
@@ -157,10 +240,7 @@ try {
     const dir = fresh('sync-missing-template');
     const engine = mkdtempSync(path.join(tmpdir(), 'relay-sync-engine-'));
     tmpDirs.push(engine);
-    mkdirSync(path.join(engine, 'src', 'engines'), { recursive: true });
-    cpSync(path.join(RELAY, 'src', 'util.mjs'), path.join(engine, 'src', 'util.mjs'));
-    cpSync(path.join(RELAY, 'src', 'config.mjs'), path.join(engine, 'src', 'config.mjs'));
-    cpSync(path.join(RELAY, 'src', 'engines', 'sync.mjs'), path.join(engine, 'src', 'engines', 'sync.mjs'));
+    cpSync(path.join(RELAY, 'src'), path.join(engine, 'src'), { recursive: true });
     cpSync(path.join(RELAY, 'templates'), path.join(engine, 'templates'), { recursive: true });
     rmSync(path.join(engine, 'templates', 'AGENTS.md.tpl'));
     const importUrl = pathToFileURL(path.join(engine, 'src', 'engines', 'sync.mjs')).href;

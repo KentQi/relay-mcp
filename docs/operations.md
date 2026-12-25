@@ -142,7 +142,7 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
 
 旧版本引擎一次只能记一个完成任务，多任务交付会缺逐任务完成条目。补这种缺口时不手写普通完成条目（那与引擎产物不可区分），而是写成独立证据类型：
 
-- 归档 `docs/archive/LOG-*.md` 中标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`；
+- 归档 `docs/archive/LOG-*.md` 中标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>`；
 - `DECISIONS.md` 追加一条标题以 `(T###)` 结尾、状态「现行」的批准条目，含 `- 历史校正批准: T001,T002 | 依据: <sha>;<证据> | 决定: …`。
 
 R9 与 doctor D8 只认这类校正：形状非法或未批准 → ERROR；校正被删除 → ERROR（不再回落成不阻断的 WARN）。校正标题不匹配完成语义，因此不进入 R10/R7 的对账窗口，也不写事实行/worktree 行。
@@ -204,6 +204,7 @@ node src/cli.mjs relay_rescue --root /path/to/project --json action=scan
 ```
 
 - 「在哪找、怎么读」全部由**格式描述符**声明：内置只有两份通用参考格式——`jsonl-agent`（kind `jsonl-message`，记录型）与 `json-meta`（kind `json-metadata`，元数据型），核心引擎不认识任何具体 harness 的安装路径或字段名；**没有内置的 Claude Code / ZCode 适配器**。加一个新 harness = 在 `manifest.rescue.profiles` 加一份描述（`jsonl-message` / `json-metadata` / `sqlite-conversation`），不改核心代码。
+- `sqlite-conversation` 需要当前运行时提供 `node:sqlite`。在 Node 22 系列中，22.13 起默认提供该模块。模块不可用时，Relay 会报告受影响的 SQLite 来源。 [Node.js SQLite 文档](https://nodejs.org/download/release/v22.23.0/docs/api/sqlite.html)
 - `sources` 每条是 `{ profile?, root }` 或裸路径；**为空时不扫描任何目录**（不读 home、不猜安装位置）。描述符里的 `roots` 不会被扫描器读取——来源只来自 `sources` 或显式 `source`，`roots` 不能绕过 `rescue.sources`。
 - 显式 `source` 的归属由调用者确认：卡片记录 `ownership: "explicit"` 并附警告，不伪装成自动发现。
 - `maxAgeDays` / `maxBytes` 非法时回退默认。
@@ -250,3 +251,11 @@ Card v2 固定字段：
 本仓库也用 Relay 管理任务。运行 `./verify` 检查协议，运行 `npm test` 做完整回归。复盘可参考[多模型交接案例](04-test/08-handoff-case-study-v1.0.md)。
 
 `relay_verify` 的单轮成本是可观测的：只读一次 LOG/TASKS/manifest，git 子进程收敛到必要数量；设 `RELAY_TRACE_FILE=<path>` 可让进程退出时写出 `{reads, git, sync}` 计数（测试用，生产无行为变化）。
+
+### 本机 CI 与托管环境切换
+
+仓库变量 `CI_RUNNER` 可填写自托管 Linux x64 runner 的专用标签，例如 `ci-local`。请先确认对应 runner 已联机、能检出仓库并支持 Node 22、24、26，再设置变量。已设置但没有匹配的在线 runner 时，作业会排队。删除变量即可让后续作业恢复使用 `ubuntu-24.04`。
+
+- 仅本仓库 `main` 的 push 事件会将 Linux x64 的三项核心测试切换到该标签。原有的手动维护工作流也使用该变量。
+- 拉取请求、合并队列、macOS、Windows 和其他测试作业使用各自的托管环境。每项核心测试继续核对实际平台、架构和 Node 主版本。
+- 旧工具的兼容性测试接受两种固定定义。原始 15 项保持原样，T095 集成后仅允许 `relay_session_start` 增加指定说明和可选布尔参数 `readOnly`。无需手动改写旧夹具。

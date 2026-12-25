@@ -159,10 +159,63 @@ export const isGitRepoAsync = async (root) => {
   return (await real(r.stdout.trim())) === (await real(root));
 };
 
+export const LITERAL_GIT_ENV = Object.freeze({
+  GIT_NO_REPLACE_OBJECTS: '1',
+  GIT_OPTIONAL_LOCKS: '0',
+});
+export const gitNullDevicePath = (platform = process.platform) =>
+  platform === 'win32' ? 'NUL' : '/dev/null';
+export const NO_HOOKS_PATH = gitNullDevicePath();
+export const NULL_CONFIG_PATH = gitNullDevicePath();
+
+const TRUSTED_PROCESS_ENV_KEYS = new Set([
+  'PATH', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'XDG_CONFIG_HOME',
+  'TMPDIR', 'TMP', 'TEMP', 'PROGRAMDATA',
+  'SHELL', 'COMSPEC', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR',
+  'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TZ',
+  'USER', 'LOGNAME', 'USERNAME',
+  'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM',
+  'GNUPGHOME', 'GPG_AGENT_INFO', 'GPG_TTY',
+  'SSH_AUTH_SOCK', 'SSH_AGENT_PID', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE',
+  'PINENTRY_USER_DATA', 'DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS',
+  'XAUTHORITY', 'TERM',
+  'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE',
+  'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_COMMITTER_DATE',
+  'GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF',
+  'GIT_TRACE2_BRIEF',
+  'RELAY_GIT_TRACE',
+].map((key) => key.toUpperCase()));
+
+const TRUSTED_GIT_OVERRIDE_ENV_KEYS = new Set([
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+].map((key) => key.toUpperCase()));
+
+const trustedProcessEnvironment = () => Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => TRUSTED_PROCESS_ENV_KEYS.has(key.toUpperCase())),
+);
+
+const trustedGitOverrideEnvironment = (extra) => Object.fromEntries(
+  Object.entries(extra || {}).filter(([key]) => TRUSTED_GIT_OVERRIDE_ENV_KEYS.has(key.toUpperCase())),
+);
+
+export const trustedGitEnvironment = (
+  extra = {},
+  _options = {},
+) => {
+  const overrides = trustedGitOverrideEnvironment(extra);
+  return {
+    ...trustedProcessEnvironment(),
+    ...overrides,
+    ...LITERAL_GIT_ENV,
+  };
+};
+
 // execFile('git', ['-C', root, ...args]) 包装:8 秒超时,永不抛错
 // 返回 {ok, stdout, stderr};ok = exit 0
-// env 只用于给单条 git 命令追加环境(如抢救快照的临时 GIT_INDEX_FILE),不读也不改全局配置。
-export const gitRun = async (root, ...rest) => {
+// env 只用于给单条 git 命令追加环境(如抢救快照的临时 GIT_INDEX_FILE);默认全局配置保留只读语义。
+const rawGitRun = async (root, ...rest) => {
   const last = rest[rest.length - 1];
   const opts = last && typeof last === 'object' && !Array.isArray(last) && last.__gitOpts === true ? last : null;
   const args = opts ? rest.slice(0, -1) : rest;
@@ -176,7 +229,7 @@ export const gitRun = async (root, ...rest) => {
         // 调用方可以按内容预算放宽采集上限(抢救快照的完整 diff 可远大于默认 10MB,审计 I-7)。
         maxBuffer: (opts && Number.isFinite(opts.maxBuffer) && opts.maxBuffer > 0) ? opts.maxBuffer : 10 * 1024 * 1024,
         encoding: 'utf8',
-        ...(opts && opts.env ? { env: { ...process.env, ...opts.env } } : {}),
+        ...(opts && opts.env ? { env: opts.env } : {}),
       },
     );
     return { ok: true, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
@@ -184,9 +237,278 @@ export const gitRun = async (root, ...rest) => {
     return {
       ok: false,
       stdout: String(e?.stdout ?? ''),
-      stderr: String(e?.stderr ?? '') || String(e?.message ?? 'git failed'),
+      stderr: String(e?.stderr ?? ''),
+      message: String(e?.message ?? 'git failed'),
+      exitCode: e?.code ?? null,
     };
   }
+};
+
+export const disabledFilterArgs = async (
+  root,
+  {
+    env = trustedGitEnvironment(),
+    globalArgs = [],
+  } = {},
+) => {
+  const configured = await rawGitRun(
+    root,
+    ...globalArgs,
+    'config',
+    '--includes',
+    '--name-only',
+    '--get-regexp',
+    '^filter\\..*\\.(clean|smudge|process)$',
+    { __gitOpts: true, env },
+  );
+  // `git config --get-regexp` exits 1 without output when no driver is configured.
+  if (!configured.ok && configured.exitCode === 1 && !configured.stdout && !configured.stderr) return [];
+  if (!configured.ok) {
+    throw Object.assign(
+      new Error(`Git filter discovery failed closed: ${configured.stderr || configured.stdout}`),
+      { code: 'git_filter_discovery_failed' },
+    );
+  }
+  const drivers = new Set();
+  for (const key of configured.stdout.split('\n').map((line) => line.trim()).filter(Boolean)) {
+    const match = key.match(/^filter\.(.+)\.(?:clean|smudge|process)$/);
+    if (match) drivers.add(match[1]);
+  }
+  return [...drivers].flatMap((driver) => [
+    '-c', `filter.${driver}.clean=`,
+    '-c', `filter.${driver}.smudge=`,
+    '-c', `filter.${driver}.process=`,
+    '-c', `filter.${driver}.required=false`,
+  ]);
+};
+
+export const trustedGitArgs = async (
+  root,
+  {
+    discoverFilters = true,
+    env = trustedGitEnvironment(),
+    globalArgs = [],
+    gitHooksPath = NO_HOOKS_PATH,
+  } = {},
+) => [
+  '-c', `core.hooksPath=${gitHooksPath}`,
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.untrackedCache=false',
+  '-c', `core.attributesFile=${NULL_CONFIG_PATH}`,
+  '-c', 'submodule.recurse=false',
+  ...(discoverFilters ? await disabledFilterArgs(root, { env, globalArgs }) : []),
+];
+
+const FILTER_FREE_GIT_COMMANDS = new Set([
+  'branch',
+  'cat-file',
+  'check-ref-format',
+  'commit-tree',
+  'config',
+  'for-each-ref',
+  'log',
+  'ls-files',
+  'ls-tree',
+  'merge-base',
+  'name-rev',
+  'rev-list',
+  'rev-parse',
+  'show-ref',
+  'symbolic-ref',
+  'update-ref',
+]);
+
+const GLOBAL_GIT_FLAGS_WITHOUT_VALUE = new Set([
+  '-p',
+  '-P',
+  '--bare',
+  '--glob-pathspecs',
+  '--icase-pathspecs',
+  '--literal-pathspecs',
+  '--no-advice',
+  '--no-lazy-fetch',
+  '--no-optional-locks',
+  '--no-pager',
+  '--no-replace-objects',
+  '--noglob-pathspecs',
+  '--paginate',
+]);
+
+const GLOBAL_GIT_OPTIONS_WITH_VALUE = new Set([
+  '-C',
+  '--attr-source',
+  '--config-env',
+  '--git-dir',
+  '--namespace',
+  '--shallow-file',
+  '--super-prefix',
+  '--work-tree',
+]);
+
+const GLOBAL_GIT_TERMINAL_FLAGS = new Set([
+  '-h',
+  '-v',
+  '--exec-path',
+  '--help',
+  '--html-path',
+  '--info-path',
+  '--man-path',
+  '--version',
+]);
+
+const requireGitOptionValue = (args, index, option) => {
+  if (index + 1 >= args.length) {
+    throw new Error(`Git global option ${option} requires a value`);
+  }
+  return String(args[index + 1]);
+};
+
+const parseGitInvocation = (args) => {
+  const globalArgs = [];
+  let index = 0;
+  try {
+    while (index < args.length) {
+      const token = String(args[index]);
+      if (GLOBAL_GIT_TERMINAL_FLAGS.has(token) || token.startsWith('--list-cmds=')) {
+        const commandArgs = args.slice(index);
+        return {
+          ok: true,
+          globalArgs,
+          commandArgs,
+          command: token,
+          commandTail: commandArgs,
+        };
+      }
+      if (token === '-c' || token === '-C') {
+        const value = requireGitOptionValue(args, index, token);
+        globalArgs.push(token, value);
+        index += 2;
+        continue;
+      }
+      if (token.startsWith('-c') && token.length > 2) {
+        const value = token.slice(2);
+        globalArgs.push('-c', value);
+        index += 1;
+        continue;
+      }
+      if (token.startsWith('-C') && token.length > 2) {
+        globalArgs.push('-C', token.slice(2));
+        index += 1;
+        continue;
+      }
+      if (token.startsWith('--')) {
+        const equals = token.indexOf('=');
+        const option = equals < 0 ? token : token.slice(0, equals);
+        if (option === '--exec-path' && equals >= 0) {
+          globalArgs.push(token);
+          index += 1;
+          continue;
+        }
+        if (GLOBAL_GIT_OPTIONS_WITH_VALUE.has(option)) {
+          const value = equals < 0
+            ? requireGitOptionValue(args, index, option)
+            : token.slice(equals + 1);
+          if (equals < 0) {
+            globalArgs.push(option, value);
+            index += 2;
+          } else {
+            globalArgs.push(token);
+            index += 1;
+          }
+          continue;
+        }
+      }
+      if (GLOBAL_GIT_FLAGS_WITHOUT_VALUE.has(token)) {
+        globalArgs.push(token);
+        index += 1;
+        continue;
+      }
+      if (token.startsWith('-')) {
+        throw new Error(`Unsupported Git global option: ${token}`);
+      }
+      break;
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error,
+    };
+  }
+  const commandArgs = args.slice(index);
+  return {
+    ok: true,
+    globalArgs,
+    commandArgs,
+    command: commandArgs[0],
+    commandTail: commandArgs,
+  };
+};
+
+// status, diff, add, and write-tree are absent deliberately: each may hash
+// worktree bytes through a clean filter even when it does not look like a write.
+const commandMayRunFilters = (command, commandTail) => {
+  if (!command) return true;
+  if (command === 'worktree' && commandTail[1] === 'list') return false;
+  return !FILTER_FREE_GIT_COMMANDS.has(command);
+};
+
+export const gitRun = async (root, ...input) => {
+  const args = [...input];
+  const options = args.at(-1)?.__gitOpts === true ? args.pop() : {};
+  const invocation = parseGitInvocation(args);
+  if (!invocation.ok) {
+    return {
+      ok: false,
+      stdout: '',
+      stderr: invocation.error?.message || 'Git global options are invalid',
+    };
+  }
+  const environment = trustedGitEnvironment(options.env || {}, { literalLast: true });
+  let safetyArgs;
+  let filterArgs;
+  try {
+    safetyArgs = await trustedGitArgs(root, {
+      discoverFilters: false,
+      env: environment,
+      gitHooksPath: options.gitHooksPath ?? NO_HOOKS_PATH,
+    });
+    filterArgs = (
+      !['init', 'clone', '--version', '--help'].includes(invocation.command)
+      && commandMayRunFilters(invocation.command, invocation.commandTail)
+    )
+      ? await disabledFilterArgs(root, { env: environment, globalArgs: invocation.globalArgs })
+      : [];
+  } catch (error) {
+    return {
+      ok: false,
+      stdout: '',
+      stderr: error?.message || String(error),
+    };
+  }
+  const commandArgs = [...invocation.commandArgs];
+  if (
+    ['diff', 'diff-tree', 'diff-index', 'log', 'show'].includes(invocation.command)
+    && !commandArgs.includes('--no-ext-diff')
+  ) {
+    const separator = commandArgs.indexOf('--');
+    const insertAt = separator < 0 ? commandArgs.length : separator;
+    commandArgs.splice(insertAt, 0, '--no-ext-diff');
+  }
+  const result = await rawGitRun(
+    root,
+    ...invocation.globalArgs,
+    ...safetyArgs,
+    ...filterArgs,
+    ...commandArgs,
+    {
+    ...options,
+    __gitOpts: true,
+    env: environment,
+    },
+  );
+  const { exitCode, message, ...publicResult } = result;
+  if (!publicResult.ok && !publicResult.stderr) publicResult.stderr = message;
+  return publicResult;
 };
 
 // NUL 分隔保留文件名原样;关闭 rename 推断使重命名的两端各自成为独立记录。
@@ -387,7 +709,14 @@ export const assertNotSymlinkFile = async (p, label = '') => {
 export const writeFileAtomic = async (
   target,
   content,
-  { fencing = null, label = '', createOnly = false, expectedHash = null, mode = null } = {},
+  {
+    fencing = null,
+    label = '',
+    createOnly = false,
+    expectedHash = null,
+    mode = null,
+    returnIdentity = false,
+  } = {},
 ) => {
   await assertNotSymlinkFile(target, label);
   const dir = path.dirname(target);
@@ -395,7 +724,7 @@ export const writeFileAtomic = async (
   if (dirStat && dirStat.isSymbolicLink()) {
     throw new Error(`${label || target} 所在目录是符号链接(${dir}),拒绝写入`);
   }
-  const initialStat = expectedHash == null ? null : await lstat(target).catch((e) => {
+  const initialStat = expectedHash == null ? null : await lstat(target, lockStatOptions()).catch((e) => {
     if (e?.code === 'ENOENT') return null;
     throw e;
   });
@@ -410,6 +739,17 @@ export const writeFileAtomic = async (
   const tmp = path.join(dir, `.${path.basename(target)}.relay-tmp-${process.pid}-${randomUUID()}`);
   try {
     await writeFile(tmp, content, { encoding: 'utf8', ...(mode == null ? {} : { mode }) });
+      let publishedIdentity = null;
+      if (returnIdentity) {
+        const tempStat = await lstat(tmp, lockStatOptions());
+      if (!tempStat.isFile() || tempStat.isSymbolicLink()) {
+        throw new Error(`${label || target}临时发布 inode 不是稳定普通文件`);
+      }
+      publishedIdentity = portableFileIdentity(tempStat);
+      if (!publishedIdentity) {
+        throw new Error(`${label || target}临时发布 inode 无法证明稳定的 dev/inode 身份`);
+      }
+    }
     if (fencing) {
       const verdict = await fencing();
       if (!verdict || verdict.ok !== true) {
@@ -420,7 +760,7 @@ export const writeFileAtomic = async (
       // 便携式 Node 没有原子的内容 compare-and-swap。这里在发布前重读内容、inode、
       // mtime 与 size,把 check→rename 窗口压到最小;非协作写入仍可能在最后一条指令前抢入,
       // 但正常编辑器和并发 relay 进程会在确定性测试覆盖的窗口内被拒绝。
-      const finalStat = await lstat(target).catch((e) => {
+      const finalStat = await lstat(target, lockStatOptions()).catch((e) => {
         if (e?.code === 'ENOENT') return null;
         throw e;
       });
@@ -447,7 +787,7 @@ export const writeFileAtomic = async (
       try { await link(tmp, target); }
       catch (e) { if (e?.code === 'EEXIST') return false; throw e; }
     }
-    return true;
+    return returnIdentity ? Object.freeze({ identity: publishedIdentity }) : true;
   } finally {
     await unlink(tmp).catch(() => { /* 已 rename 或写失败 */ });
   }
@@ -519,6 +859,9 @@ export const writeProtocolFile = async (root, name, content, { token = '', lockL
 export const REPO_LOCK_REL = '.relay/relay.lock';
 export const STALE_REPO_LOCK_MS = 120_000;
 export const LOCK_VERSION = 2;
+const frameworkLockHandles = new WeakMap();
+const frameworkReleaseProofs = new WeakSet();
+const repoAdmissionMint = Symbol('repo-admission-mint');
 // 心跳:持锁期间定期刷新锁文件 mtime,长任务(cleanup 逐 worktree git status 等)不会被 120s 判死;
 // 空/半初始化锁的接管宽限:远大于 open→write 的窗口,避免把「刚创建还没写完」的锁误判为崩溃残留。
 const numEnv = (name, fallback, min) => {
@@ -600,7 +943,7 @@ export const claimLockExpiry = (info, { now = Date.now(), defaultTtlMinutes = DE
 const readLockSnapshot = async (file) => {
   // 锁路径必须是稳定普通文件。读取前后各取一次 lstat,把 symlink/inode 替换
   // 和边读边改写压成 fail-closed,供 acquire/check/release 共用。
-  const before = await lstat(file).catch(() => null);
+  const before = await lstat(file, lockStatOptions()).catch(() => null);
   if (!before) return null;
   if (before.isSymbolicLink()) {
     return { unsafe: 'symlink', raw: '', info: { holder: '(符号链接)', token: '', acquiredAt: '', legacy: false, empty: false, corrupt: true }, ageMs: 0 };
@@ -615,7 +958,7 @@ const readLockSnapshot = async (file) => {
     if (e && e.code === 'ENOENT') return null;
     throw e;
   }
-  const after = await lstat(file).catch(() => null);
+  const after = await lstat(file, lockStatOptions()).catch(() => null);
   if (!after || after.isSymbolicLink() || !after.isFile()) {
     return {
       unsafe: !after ? 'disappeared' : (after.isSymbolicLink() ? 'symlink' : 'not-file'),
@@ -627,13 +970,13 @@ const readLockSnapshot = async (file) => {
     && before.size === after.size
     && before.mtimeMs === after.mtimeMs;
   if (!sameIdentity) {
-    return { unsafe: 'changed', raw: '', info: parseLockContent(raw), ageMs: Math.max(0, Date.now() - after.mtimeMs) };
+    return { unsafe: 'changed', raw: '', info: parseLockContent(raw), ageMs: Math.max(0, Date.now() - Number(after.mtimeMs)) };
   }
   const info = parseLockContent(raw);
-  const ageMs = Math.max(0, Date.now() - after.mtimeMs);
+  const ageMs = Math.max(0, Date.now() - Number(after.mtimeMs));
   return {
     raw, info, ageMs,
-    dev: after.dev, ino: after.ino, size: after.size, mtimeMs: after.mtimeMs,
+    dev: after.dev, ino: after.ino, size: after.size, mtimeMs: Number(after.mtimeMs),
   };
 };
 
@@ -653,6 +996,32 @@ const sameLockSnapshot = (a, b) => !!a && !!b
   && a.mtimeMs === b.mtimeMs
   && a.raw === b.raw;
 
+const portableFileIdentity = (snapshot) => {
+  const dev = snapshot?.dev;
+  const ino = snapshot?.ino;
+  const validDev = (
+    (typeof dev === 'number' && Number.isSafeInteger(dev))
+    || typeof dev === 'bigint'
+  );
+  const validIno = (
+    (typeof ino === 'number' && Number.isSafeInteger(ino) && ino !== 0)
+    || (typeof ino === 'bigint' && ino !== 0n)
+  );
+  return validDev && validIno
+    ? Object.freeze({ dev, ino })
+    : null;
+};
+
+// Windows 的 Number 型 stat().ino 对超出 2^53 的文件 ID 会失真(常见为 0),
+// 仓库锁身份因此无法证明。锁路径的 stat 在 win32 一律走 bigint;其余平台维持
+// Number。快照内与身份间的比较全部同源同型,不存在跨类型相等比较。
+const lockStatOptions = () => (process.platform === 'win32' ? { bigint: true } : {});
+
+const sameFileIdentity = (snapshot, identity) => !!snapshot && !!identity
+  && !snapshot.unsafe
+  && snapshot.dev === identity.dev
+  && snapshot.ino === identity.ino;
+
 // 通用文件锁(仓库写锁 / 认领锁共用):
 //   · O_EXCL 创建后立刻写 JSON;写失败清理锁文件(不留空锁)
 //   · 旧文本格式兼容读取,token 取最后一行非空行
@@ -660,7 +1029,7 @@ const sameLockSnapshot = (a, b) => !!a && !!b
 //   · 持锁心跳(默认 20s,unref,可用 heartbeat:false 关闭):长临界区不会被 120s stale 规则判死;
 //     认领锁刻意关闭心跳以保留 240min TTL 的崩溃恢复语义
 //   · check()/fencing:写前复核 token 仍是自己的,被接管时拒绝写入
-export const acquireFileLock = async (root, relPath, holder, {
+const acquireFileLockInternal = async (root, relPath, holder, {
   staleMs = STALE_REPO_LOCK_MS,
   waitMs = 0,
   sameHolder = null,
@@ -669,7 +1038,7 @@ export const acquireFileLock = async (root, relPath, holder, {
   heartbeat = true,
   ttlMinutes = null,
   mode = null,
-} = {}) => {
+} = {}, mint = null) => {
   const rootAbs = path.resolve(root);
   const file = path.join(rootAbs, relPath);
   // 目录链(排除锁文件本身)不得含符号链接;锁文件本身若已存在必须是普通文件(不能是 symlink/目录)。
@@ -688,10 +1057,44 @@ export const acquireFileLock = async (root, relPath, holder, {
     try {
       handle = await fsOpen2(file, 'wx', mode == null ? undefined : mode);
       opened = true;
-      await handle.writeFile(serializeLock({ holder, token, acquiredAt, ttlMinutes: newLockTtl }), 'utf8');
+      const lockContent = serializeLock({ holder, token, acquiredAt, ttlMinutes: newLockTtl });
+      await handle.writeFile(lockContent, 'utf8');
+      const descriptorIdentity = portableFileIdentity(await handle.stat(lockStatOptions()));
+      if (relPath === REPO_LOCK_REL && !descriptorIdentity) {
+        throw new Error(`${label}所在平台无法证明稳定的 dev/inode 身份`);
+      }
       await handle.close();
       handle = null;
-      return makeLockHandle({ root: rootAbs, relPath, file, token, holder, created: true, tookOver, label, heartbeat });
+      // 内容已完整落盘:此后(含 mint 身份失败)不再按路径 unlink,避免误删已被替换的锁文件。
+      opened = false;
+      if (
+        process.env.RELAY_TEST_HOOKS === '1'
+        && process.env.RELAY_TEST_LOCK_MINT_SIGNAL
+      ) {
+        await writeFile(process.env.RELAY_TEST_LOCK_MINT_SIGNAL, '', 'utf8');
+        const waitUntil = Date.now() + 10_000;
+        while (Date.now() < waitUntil) {
+          if (
+            process.env.RELAY_TEST_LOCK_MINT_GO
+            && await pathExists(process.env.RELAY_TEST_LOCK_MINT_GO)
+          ) break;
+          await new Promise((done) => setTimeout(done, 10));
+        }
+      }
+      return await makeLockHandle({
+        root: rootAbs,
+        relPath,
+        file,
+        token,
+        holder,
+        created: true,
+        tookOver,
+        label,
+        heartbeat,
+        repoAdmissionMinted: mint === repoAdmissionMint,
+        sourceIdentity: descriptorIdentity,
+        sourceRaw: lockContent,
+      });
     } catch (e) {
       if (handle) { await handle.close().catch(() => {}); handle = null; }
       if (!e || e.code !== 'EEXIST') {
@@ -729,13 +1132,49 @@ export const acquireFileLock = async (root, relPath, holder, {
     if (sameHolder && sameHolder(snap.info.holder)) {
       // 同持有者幂等:沿用既有 token;旧格式缺 token 时原子补写(不再用非原子 writeFile)
       let adoptToken = snap.info.token;
+      let sourceIdentity = portableFileIdentity(snap);
+      let sourceRaw = snap.raw;
       if (!adoptToken) {
         adoptToken = token;
-        await writeFileAtomic(file, serializeLock({
+        sourceRaw = serializeLock({
           holder: lockHolder, token: adoptToken, acquiredAt: snap.info.acquiredAt || acquiredAt, ttlMinutes: newLockTtl,
-        }), { label, expectedHash: sha256Hex(snap.raw), mode });
+        });
+        const publication = await writeFileAtomic(file, sourceRaw, {
+          label,
+          expectedHash: sha256Hex(snap.raw),
+          mode,
+          returnIdentity: true,
+        });
+        sourceIdentity = publication?.identity || null;
+        if (
+          process.env.RELAY_TEST_HOOKS === '1'
+          && process.env.RELAY_TEST_LOCK_ADOPT_SIGNAL
+        ) {
+          await writeFile(process.env.RELAY_TEST_LOCK_ADOPT_SIGNAL, '', 'utf8');
+          const waitUntil = Date.now() + 10_000;
+          while (Date.now() < waitUntil) {
+            if (
+              process.env.RELAY_TEST_LOCK_ADOPT_GO
+              && await pathExists(process.env.RELAY_TEST_LOCK_ADOPT_GO)
+            ) break;
+            await new Promise((done) => setTimeout(done, 10));
+          }
+        }
       }
-      return makeLockHandle({ root: rootAbs, relPath, file, token: adoptToken, holder: lockHolder, created: false, tookOver: '', label, heartbeat });
+      return await makeLockHandle({
+        root: rootAbs,
+        relPath,
+        file,
+        token: adoptToken,
+        holder: lockHolder,
+        created: false,
+        tookOver: '',
+        label,
+        heartbeat,
+        repoAdmissionMinted: mint === repoAdmissionMint,
+        sourceIdentity,
+        sourceRaw,
+      });
     }
     const halfInitialized = !snap.info.token;
     // 空锁仍走 mtime 宽限期(acquiredAt 不存在);完整认领锁只按 acquiredAt 的精确毫秒裁决。
@@ -780,7 +1219,46 @@ export const acquireFileLock = async (root, relPath, holder, {
   }
 };
 
-const makeLockHandle = ({ root, relPath, file, token, holder, created, tookOver, label, heartbeat = true }) => {
+export const acquireFileLock = async (root, relPath, holder, options = {}) =>
+  acquireFileLockInternal(root, relPath, holder, options);
+
+const makeLockHandle = async ({
+  root,
+  relPath,
+  file,
+  token,
+  holder,
+  created,
+  tookOver,
+  label,
+  heartbeat = true,
+  repoAdmissionMinted = false,
+  sourceIdentity = null,
+  sourceRaw = '',
+}) => {
+  const initialSnapshot = await readLockSnapshot(file);
+  if (!initialSnapshot || initialSnapshot.unsafe) {
+    throw new Error(`${label}在获取后无法建立稳定文件身份`);
+  }
+  if (
+    initialSnapshot.raw !== sourceRaw
+    || initialSnapshot.info.token !== token
+    || initialSnapshot.info.holder !== holder
+    || (sourceIdentity && !sameFileIdentity(initialSnapshot, sourceIdentity))
+  ) {
+    throw new Error(`${label}在获取后路径身份或内容已变化`);
+  }
+  const identity = sourceIdentity || portableFileIdentity(initialSnapshot);
+  if (relPath === REPO_LOCK_REL && !identity) {
+    throw new Error(`${label}所在平台无法证明稳定的 dev/inode 身份`);
+  }
+  const acquiredContent = initialSnapshot.raw;
+  const releaseProof = Object.freeze({
+    identity,
+    raw: acquiredContent,
+    holder,
+  });
+  frameworkReleaseProofs.add(releaseProof);
   let lost = false;
   let heartbeatTimer = null;
   let heartbeatInFlight = null;
@@ -794,8 +1272,21 @@ const makeLockHandle = ({ root, relPath, file, token, holder, created, tookOver,
       lost = true;
       return { ok: false, held: false, warning: `${label}路径在复核期间变为${lockUnsafeReason(snap.unsafe)}` };
     }
-    if (snap.info.token !== token) {
-      // 兼容:旧格式/半初始化锁若已被同持有者补写 token,以内容为准
+    if (identity && !sameFileIdentity(snap, identity)) {
+      lost = true;
+      return {
+        ok: false,
+        held: false,
+        holder: snap.info.holder,
+        warning: `${label}文件身份已变化,拒绝沿用旧持有权`,
+      };
+    }
+    if (
+      snap.info.token !== token
+      || snap.info.holder !== holder
+      || snap.raw !== acquiredContent
+    ) {
+      // token/holder/正文任一变化都按「已被接管」fail-closed(不再只认 token)。
       lost = true;
       return { ok: false, held: false, holder: snap.info.holder, warning: `${label}已被 ${snap.info.holder || '(未知持有者)'} 接管` };
     }
@@ -821,23 +1312,99 @@ const makeLockHandle = ({ root, relPath, file, token, holder, created, tookOver,
     stopHeartbeat();
     // 等已在途的心跳结算,避免 release 首个快照后又发生 utimes,把自家的正常释放误判为替换。
     if (heartbeatInFlight) await heartbeatInFlight;
-    return releaseFileLock(root, relPath, token, label);
+    return releaseFileLock(root, relPath, token, label, releaseProof);
   };
-  return {
+  const handle = {
     ok: true, created, tookOver, token, holder, label, file, relPath,
     check, release, stopHeartbeat,
     get lost() { return lost; },
   };
+  // 归属凭据只存 framework 私有 WeakMap:克隆/JSON 往返/调用方自造对象都拿不到它。
+  frameworkLockHandles.set(handle, Object.freeze({
+    relPath,
+    token,
+    holder,
+    identity,
+    raw: acquiredContent,
+    repoAdmissionMinted,
+  }));
+  return handle;
+};
+
+// 仓库锁目标按物理身份判定:realpath 归一化相同,或与 canonical 仓库锁同 dev:ino,
+// 都视为仓库锁(大小写折叠、符号链接根/父目录、junction、8.3 短名、bind 别名)。
+const isRepoLockTarget = async (rootAbs, file, snapshot) => {
+  const canonicalLock = path.resolve(rootAbs, REPO_LOCK_REL);
+  if (file === canonicalLock) return true;
+  const canonicalize = async (target) => {
+    try { return await realpath(target); } catch { return null; }
+  };
+  const [fileReal, canonicalReal] = await Promise.all([
+    canonicalize(file),
+    canonicalize(canonicalLock),
+  ]);
+  if (fileReal && canonicalReal) {
+    if (fileReal === canonicalReal) return true;
+    if (process.platform === 'win32' && fileReal.toLowerCase() === canonicalReal.toLowerCase()) return true;
+  }
+  const canonicalStat = await stat(canonicalLock, lockStatOptions()).catch(() => null);
+  const canonicalIdentity = canonicalStat ? portableFileIdentity(canonicalStat) : null;
+  return !!(snapshot && canonicalIdentity && sameFileIdentity(snapshot, canonicalIdentity));
 };
 
 // 释放:token 不匹配(被接管)/锁文件异常时返回 ok:false + warning;锁不在场视为已释放(ok:true, released:false)。
-export const releaseFileLock = async (root, relPath, token, label = '文件锁') => {
+export const releaseFileLock = async (
+  root,
+  relPath,
+  token,
+  label = '文件锁',
+  expected = null,
+) => {
   if (!token) return { ok: false, released: false, warning: `${label}释放缺少 token,拒绝按归属不明删除` };
-  const file = path.isAbsolute(relPath) ? relPath : path.join(path.resolve(root), relPath);
+  const rootAbs = path.resolve(root);
+  const file = path.isAbsolute(relPath)
+    ? path.resolve(relPath)
+    : path.resolve(rootAbs, relPath);
   const snap = await readLockSnapshot(file).catch((e) => ({ error: e }));
   if (snap && snap.error) return { ok: false, released: false, warning: `${label}释放失败:${snap.error?.message || String(snap.error)}` };
   if (!snap) return { ok: true, released: false, warning: '' };
   if (snap.unsafe) return { ok: false, released: false, warning: `${label}路径在读取期间变为${lockUnsafeReason(snap.unsafe)},拒绝释放:${file}` };
+  const repoLockTarget = await isRepoLockTarget(rootAbs, file, snap);
+  if (
+    repoLockTarget
+    && (
+      !frameworkReleaseProofs.has(expected)
+      || !expected?.identity
+      || typeof expected.raw !== 'string'
+      || typeof expected.holder !== 'string'
+    )
+  ) {
+    return {
+      ok: false,
+      released: false,
+      warning: `${label}必须由已获取的 handle 携带身份凭据释放,拒绝仅凭 token 删除`,
+    };
+  }
+  if (expected?.identity && !sameFileIdentity(snap, expected.identity)) {
+    return {
+      ok: false,
+      released: false,
+      warning: `${label}文件身份已变化,未删除他人锁`,
+    };
+  }
+  if (
+    (typeof expected?.raw === 'string' && snap.raw !== expected.raw)
+    || (
+      typeof expected?.holder === 'string'
+      && snap.info.holder !== expected.holder
+    )
+  ) {
+    return {
+      ok: false,
+      released: false,
+      warning: `${label}内容或 holder 已变化,未删除他人锁`,
+    };
+  }
   if (snap.info.token !== token) {
     return { ok: false, released: false, warning: `${label}未释放:token 不匹配(当前持有者 ${snap.info.holder || '(未知)'}),锁可能已被接管` };
   }
@@ -863,7 +1430,18 @@ export const releaseFileLock = async (root, relPath, token, label = '文件锁')
   if (finalSnap.unsafe) {
     return { ok: false, released: false, warning: `${label}路径在释放前变为${lockUnsafeReason(finalSnap.unsafe)},拒绝删除:${file}` };
   }
-  if (!sameLockSnapshot(snap, finalSnap) || finalSnap.info.token !== token) {
+  if (
+    !sameLockSnapshot(snap, finalSnap)
+    || finalSnap.info.token !== token
+    || (
+      expected?.identity
+      && !sameFileIdentity(finalSnap, expected.identity)
+    )
+    || (
+      typeof expected?.raw === 'string'
+      && finalSnap.raw !== expected.raw
+    )
+  ) {
     return {
       ok: false,
       released: false,
@@ -890,11 +1468,83 @@ export const verifyRepoLock = async (root, token) => {
   return { ok: true, held: true, holder: snap.info.holder };
 };
 
+export const verifyRepoLockHandle = async (root, lock, { holderPrefix = '' } = {}) => {
+  // 归属只认真实 acquisition 铸造的 handle(WeakMap,不可序列化/克隆);调用方字段与自带 check() 一律不信。
+  const provenance = lock && typeof lock === 'object'
+    ? frameworkLockHandles.get(lock)
+    : null;
+  if (
+    !provenance
+    || provenance.relPath !== REPO_LOCK_REL
+    || provenance.repoAdmissionMinted !== true
+    || (holderPrefix && !provenance.holder.startsWith(holderPrefix))
+  ) {
+    return {
+      ok: false,
+      held: false,
+      warning: '仓库锁 handle 缺少当前 framework acquisition provenance',
+    };
+  }
+  // 以「本 controlRoot 的锁路径上的文件身份」绑定,而不是路径字符串相等:
+  // 符号链接等价的根指向同一个 inode,仍然必须被识别为同一把锁;别的根必然是别的文件。
+  const snap = await readLockSnapshot(path.join(path.resolve(root), REPO_LOCK_REL)).catch(() => null);
+  if (!snap) return { ok: true, held: false, warning: '仓库锁不在场' };
+  if (snap.unsafe) {
+    return {
+      ok: false,
+      held: false,
+      warning: `仓库锁路径在读取期间变为${lockUnsafeReason(snap.unsafe)},拒绝校验归属`,
+    };
+  }
+  if (
+    snap.info.token !== provenance.token
+    || snap.info.holder !== provenance.holder
+    || !provenance.identity
+    || !sameFileIdentity(snap, provenance.identity)
+    || snap.raw !== provenance.raw
+  ) {
+    return {
+      ok: false,
+      held: false,
+      holder: snap.info.holder,
+      warning: `仓库锁现持有者 ${snap.info.holder || '(未知)'}`,
+    };
+  }
+  return { ok: true, held: true, holder: provenance.holder };
+};
+
 // —— 仓库级写锁(H-C):序列化一切 TASKS/LOG 的读改写(session_end / claim / restructure / sync)——
 // 单任务认领锁不覆盖 TASKS.md 本体;两个会话并发读改写会互相吞更新(实测复现过)。
-export const acquireRepoLock = async (root, holder, { waitMs = 15_000 } = {}) => acquireFileLock(
-  root, REPO_LOCK_REL, holder, { staleMs: STALE_REPO_LOCK_MS, waitMs, label: '仓库写锁' },
+export const acquireRepoLock = async (root, holder, { waitMs = 15_000 } = {}) => acquireFileLockInternal(
+  root,
+  REPO_LOCK_REL,
+  holder,
+  { staleMs: STALE_REPO_LOCK_MS, waitMs, label: '仓库写锁' },
+  repoAdmissionMint,
 );
 
-// 兼容旧调用方:返回 {ok,released,warning}(原先布尔值);旧 token 不能释放新持有者的锁。
-export const releaseRepoLock = async (root, token) => releaseFileLock(root, REPO_LOCK_REL, token, '仓库写锁');
+// 仓库写锁只接受本模块铸造且身份仍匹配的 handle;token 字符串不再构成释放凭据。
+export const releaseRepoLock = async (root, lock) => {
+  const provenance = lock && typeof lock === 'object'
+    ? frameworkLockHandles.get(lock)
+    : null;
+  if (
+    !provenance
+    || provenance.relPath !== REPO_LOCK_REL
+    || provenance.repoAdmissionMinted !== true
+  ) {
+    return {
+      ok: false,
+      released: false,
+      warning: '仓库写锁释放必须传入已获取的 repository lock handle,拒绝仅凭 token 删除',
+    };
+  }
+  const current = await verifyRepoLockHandle(root, lock);
+  if (!current.ok) {
+    return { ok: false, released: false, warning: current.warning };
+  }
+  if (!current.held) {
+    return { ok: true, released: false, warning: current.warning || '' };
+  }
+  return lock.release();
+};

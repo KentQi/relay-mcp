@@ -29,7 +29,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from './fixtures/optional-node-sqlite.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
@@ -349,7 +349,8 @@ try {
   // ==========================================================================
   console.log('\n== 7. SQLite maxAgeMs + 物化时间戳确定性 ==');
   // ==========================================================================
-  {
+  if (!DatabaseSync) console.log('BLOCKED: SQLite time-window and materialization checks require node:sqlite.');
+  if (DatabaseSync) {
     const repo = freshRepo('sqlite-age');
     const dbPath = path.join(mkTmp('sqlite-age-db'), 'conversations.sqlite');
     const now = Date.now();
@@ -362,7 +363,7 @@ try {
     ok(/sess-new/.test(scan), '窗口内 session 被 SQLite discover 发现', scan.slice(0, 700));
     ok(!/sess-old/.test(scan), '超窗 session 不得出现(maxAgeMs 未应用)', scan.slice(0, 700));
   }
-  {
+  if (DatabaseSync) {
     const repo = freshRepo('sqlite-det');
     const dbPath = path.join(mkTmp('sqlite-det-db'), 'conversations.sqlite');
     buildSqlite(dbPath, [{
@@ -381,7 +382,7 @@ try {
     ok(c2.status === 0 && /幂等重试/.test(out(c2)), '重复 capture 幂等(物化时间戳确定性)', out(c2).slice(0, 700));
     ok(idsOf(repo).length === 1 && idsOf(repo)[0] === firstId, '重复 capture 不新增接力单', idsOf(repo).join(','));
   }
-  {
+  if (DatabaseSync) {
     // 长会话:消息数 > maxRows,最早的 maxRows+1 条都在窗口外,最后一条在窗口内。
     // 旧实现按 sequence 升序 LIMIT maxRows+1 取时间 → 得到旧时间 → 把活跃会话静默过滤。
     const repo = freshRepo('sqlite-long');

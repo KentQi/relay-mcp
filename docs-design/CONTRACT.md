@@ -170,8 +170,9 @@ export const startServer = async ({ onInit, onMethod }) => {
   "onboardedAt": "ISO", "relayHome": "<relay-mcp 绝对路径>" }
 ```
 - onboard 时 `allowedTopLevel` = 已有顶层条目 ∪ 默认集(不破坏现状),`docsPhases` 若项目已有 docs/ 布局则记实际布局
-- 完整配置面(行为由 `src/config.mjs` 与各检查器读取,缺省 = v1.0.0 行为):`codeRoots` / `docsRoots` / `docsIgnore` / `strictDocs` / `protectedPaths` / `acceptance.commands` / `acceptance.timeoutMs` / `commitMessageTemplate` / `autoCommit` / `entryFilesTakeover` / `facts` / `logBoundary` / `structure` / `contextBudget` / `rescue` / `worktree` / `runtimeTopLevel`;未知键静默忽略但 `relay_doctor` 会点名(见 2026-11-09 补充契约)。其中 `strictDocs:true` 开启 R3 命名+frontmatter 严格模式,`structure.strict:true` 把 R13 从 WARN 升 ERROR。
+- 完整配置面(行为由 `src/config.mjs` 与各检查器读取,缺省 = v1.0.0 行为):`codeRoots` / `docsRoots` / `docsIgnore` / `strictDocs` / `protectedPaths` / `acceptance.commands` / `acceptance.timeoutMs` / `commitMessageTemplate` / `autoCommit` / `entryFilesTakeover` / `facts` / `logBoundary` / `structure` / `contextBudget` / `rescue` / `worktree` / `runtimeTopLevel` / `collab.legacyWriterGuardVersion`;未知键静默忽略但 `relay_doctor` 会点名(见 2026-11-09 补充契约)。其中 `strictDocs:true` 开启 R3 命名+frontmatter 严格模式,`structure.strict:true` 把 R13 从 WARN 升 ERROR。
 - **`runtimeTopLevel`(R2 专用)**:声明本机运行时目录(如 `.claude` / `.v2c` / `.zcode` / `out`),R2 把它们从顶层集合排除。必须写进 manifest 而非只加 `.gitignore`——R2 的顶层集合由 readdir 与 git 并集构成,靠忽略规则隐藏目录会绕过白名单。
+- **`collab.legacyWriterGuardVersion`** 表示本地 writer 守卫协议版本。初始化、接入和同步会补齐缺失的版本。启用协作写入还需活进程登记与能力校验。
 - **兼容/元数据键而非行为开关**:`docsPhases`、`restructuredAt`、`preset` 仍可出现在已知键白名单中,以兼容历史 manifest;当前检查与运行路径不读取这三项。`facts.strict` 同样已废弃、不产生行为(仅保留解析兼容)。
 
 ### verify.sh(单源指针)
@@ -217,7 +218,7 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **R2**:git 路径使用 `ls-files` 顶层并集;非 git 路径使用 `readdir` 并集。两者都排除 `.git`、`node_modules`、`*.relay-bak-*` 与明确运行时目录 `.v2c/`、`.zcode/`、`out/`,不能把这些本机工具目录误当项目宪法内容。
 - **R3**:默认宽松模式只查 YAML frontmatter 的 `title`/`status`;`strictDocs:true` 才同时强制 `NN-类型-主题-vX.Y.md` 命名。`docs/templates/`、`docs/archive/`、`docs/README.md` 与 `manifest.docsIgnore` 豁免。
 - **R4**:AGENTS.md 必查,不依赖它是否出现在 `entryFiles`;另查其余配置入口与 START.md,user-rules 保留区豁免。
-- **R9** 核对活跃 LOG 与仓库内 `docs/archive/LOG-*.md` 的完成标题，和 D8 共用证据读取。**历史校正**是独立证据类(T075):标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`,且 DECISIONS 有状态「现行」、标题以 `(T###)` 结尾的批准条目;校正标题不匹配 `DONE_TASK_RE`,因此不进入 R7/R10 的完成语义。
+- **R9** 核对活跃 LOG 与仓库内 `docs/archive/LOG-*.md` 的完成标题，和 D8 共用证据读取。**历史校正**是独立证据类(T075):标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条 `- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>`,且 DECISIONS 有状态「现行」、标题以 `(T###)` 结尾的批准条目;校正标题不匹配 `DONE_TASK_RE`,因此不进入 R7/R10 的完成语义。
 - **R10** 受管模式从注册表取 `baseSha`，从同一 LOG 条目唯一的 `worktree` 成对证据取代码提交。单根模式在控制分支上查找修改 LOG 的唯一完成提交并使用其父代。两种模式都用独立的 Git 范围重算事实。
 - **R11**:扫描协议 8 文件与 `docs/archive/*.md` 单层全部 `.md`。`relay:secret-ok` 只影响 R11 检测,协议写入路径不接受该豁免。
 - **R12**:只认第一个有效归档指针;目标须是 `docs/archive/LOG-*.md`、真实存在且非空、realpath 在仓库内且目录组件非符号链接。失效指针使活跃区按全文计算并明确 WARN。
@@ -253,7 +254,7 @@ export const startServer = async ({ onInit, onMethod }) => {
   - 10.5 **无法定位提交 → WARN,永不 PASS**(fail-open 修复:未验证的确信比空白更危险);
   - 10.6 `facts.enabled` 和 `facts.since` 启用对账。`since` 之前的条目只有在引入提交是 `facts.baselineSha` 的祖先时才豁免，仍检查范围内最新的完成条目。提交时间与标题时间都不作为信任锚。
 - **配置**(`.relay/manifest.json`):
-  `"facts": { "enabled": true, "since": "YYYY-MM-DD HH:mm", "baselineSha": "<40-hex|null>" }`。
+  `"facts": { "enabled": true, "since": "YYYY-MM-DD HH:mm", "baselineSha": "<SHA-1 40 位或 SHA-256 64 位 hex|null>" }`。
   `relay_init` / `relay_onboard` 默认写入 `enabled:true`、启用时刻 `since` 与启用前 HEAD 的 `baselineSha`(空仓库为 `null`);缺 `baselineSha` 的旧项目不会按时间戳猜历史,须在 onboard 或人工升级时补拓扑锚点。
 - **为何拆段而不是全对账**:验收结果/verify 汇总/耗时是写时快照,检查时点重算不出;强行全对账只能产假绿或死锁。机检段必须可复算,叙述段显式不构成证据。
 - **冒烟**:`scripts/smoke-facts.mjs` 覆盖 v2 写入、机检段篡改、叙述段不误红、伪造 sha、managed ±、升级 SKIP、CONTRACT 一致性,已接入 `npm test` 链。
@@ -488,11 +489,11 @@ export const startServer = async ({ onInit, onMethod }) => {
 ## 2026-11-29 T075 补充契约(历史校正证据)
 
 - **第三类证据**:完成证据此前只有两类——引擎写出的完成条目(`task=T### 完成`)与归档里的同名条目。新增「历史校正」:`task=T### 历史校正`,用于「代码已交付、但旧引擎一次只能记一个完成任务」造成的历史缺口。
-- **形状**:`model` 必须带 `(历史校正)` 后缀;正文恰有一条 `- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>`;只写 `docs/archive/LOG-*.md`,**不写 live LOG**(否则会成为 R10 的最新完成目标并逼出假事实行),不写 `事实(v2)` / `worktree:` 行。
+- **形状**:`model` 必须带 `(历史校正)` 后缀;正文恰有一条 `- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>`;只写 `docs/archive/LOG-*.md`,**不写 live LOG**(否则会成为 R10 的最新完成目标并逼出假事实行),不写 `事实(v2)` / `worktree:` 行。
 - **批准锚点**:DECISIONS 条目标题以 `(T###)` 结尾、含 `- 状态: 现行`、未标「已废弃」,且含 `- 历史校正批准: <T###,…> | 依据: <含 evidence sha 的文本> | 决定: <文本>`。条目的 `decision=` 必须等于锚点标题的任务号,`evidence` 必须出现在锚点的依据文本里。
 - **执法**:形状非法、缺锚点、锚点已废弃、锚点与条目不一致、同一任务多条校正 → R9 ERROR(阻断出场);校正被删除或改名 → 缺口 → R9 ERROR(不再回落成不阻断的 WARN)。D8 用同一份证据面,缺口与无效校正都点名报告。
 - **不越界**:校正标题不匹配 `DONE_TASK_RE`,因此不进入 R7 发散窗口、R10 事实对账、recall 的完成语义与 registry 收尾检查;机器校验的是批准锚点与证据形状,**不能证明人工批准本身**,证据 commit 的存在性由校正任务自带的验收脚本核对。
-- **机检**:`scripts/smoke-history-correction.mjs`(21 断言)覆盖有效校正、缺批准行、决定不存在/已废弃、evidence 与依据不一致、model 缺后缀、重复校正、反向对账、删除/改名后 ERROR、校正不进入完成语义,以及真实仓库的证据 commit 存在性;接入 `npm test`(32 套)。
+- **机检**:`scripts/smoke-history-correction.mjs`(23 断言)覆盖 SHA-1/SHA-256 有效校正、缺批准行、决定不存在/已废弃、evidence 与依据不一致、model 缺后缀、重复校正、反向对账、删除/改名后 ERROR、校正不进入完成语义,以及真实仓库的证据 commit 存在性;接入 `npm test`(32 套)。
 
 ## 2026-12-02 T079–T087 补充契约(跨 harness 接力:Card v2 / receiver / liveness / 幂等)
 
@@ -508,5 +509,18 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **未知副作用**:卡片含 `outcome:'unknown'` 且动作 `idempotent!==true` 时,自动派发默认拒绝;卡片 `handoff.replayPolicy:'allowed'`、receiver `capabilities.idempotentReplay` 或 `idempotentActions` 点名可放行,否则需 `force:true`。当前 `force` 同时充当该显式确认开关,专用开关列为 follow-up。
 - **幂等派发**:`dispatchId = dsp-<sha256('relay-rescue-dispatch:'+handoff.idempotencyKey)[:24]>`;同一卡片重复 takeover 只启动一个 worker。`dispatch.json` 记录 `dispatchId/receiver/receiverVersion/model/accountAlias/mode/idempotencyKey/sourceLiveness`。运行中/损坏 dispatch 拒绝 takeover/report/drop;`failed|timed_out` 终态允许同 model 显式重试。
 - **验收硬拒绝(T077 裁决)**:takeover 登记**新任务**时必须提供可执行 `acceptance`(`test:<js/ts 路径>` 或 `manifest.acceptance.commands` 整串白名单命令),缺失即硬拒绝,不再回退自由文本默认值。卡片已关联 task 时从 TASKS 继承该任务的验收;任务存在但缺验收行时,可用本次 `acceptance` 补齐。
-- **兼容**:旧 state v1、`state.harness=claude|zcode`(映射 `jsonl-agent`/`json-meta`)仍支持 show/takeover/report;旧 autoLaunch 的 `{{prompt}}` 路径保留;不含新字段的调用行为不变;MCP 工具仍 15 个。
+- **兼容**:旧 state v1、`state.harness=claude|zcode`(映射 `jsonl-agent`/`json-meta`)仍支持 show/takeover/report;旧 autoLaunch 的 `{{prompt}}` 路径保留;不含新字段的调用行为不变;MCP 共 16 个工具,旧 15 个名称与 schema 保持基线。
 - **已知限制**:真实 harness 接手全部待验证(本环境只探测到 Claude Code 2.1.325);Card 的 `source.harness` 仍是描述符 kind/id 占位;MCP 传输不做未知键校验(CLI 按 `inputSchema` 拒绝),为预存缺口。各产品能力以 `docs/04-test/14-rescue-harness-capability-matrix-v1.0.md` 为唯一真相源。
+
+## 2026-12-10 T088 补充契约(协作安全、兼容与离线总验收)
+
+- **公开兼容面**:`relay_collab` 是第 16 个工具;旧 15 个工具的名称、参数 schema 和代表性回执继续与 `scripts/fixtures/collab/legacy-tools-v1.json` / `legacy-receipts-v1.json` 对账。`tools/list` 预算沿用约 4096 tokens。
+- **离线总入口**:`scripts/smoke-collab.mjs` 固定运行 15 套协作测试,必跑集合与平台能力策略以 `scripts/fixtures/collab/collab-gate-cases-v1.json` 为准。套件或用例缺失、未登记用例、失败、超时、异常退出、非洁净进程回收及结构化证据缺失均失败;只有平台能力确实不可用时,清单中绑定该能力的用例才允许跳过。
+- **真实边界**:默认与 `npm test` 都不启动真实 Codex / Kimi Code / Claude Code。只有显式 `node scripts/smoke-collab.mjs --real` 才允许转交 P8 的 `scripts/e2e-collab.mjs --real`。
+- **安全断言**:安全套件覆盖签名约束被篡改、旧批准、跨 run 调用、提示注入数据化、协作运行时目录权限、账本中的凭据/用户路径不进入已跟踪文件、`.relay/collab/` 忽略和 R11 命中阻断。
+- **Broker 连接生命周期**:`createBrokerClient().invoke`、`invokeCoordinator` 与 host 预检每次 `broker_connect` 后都发送兼容的 `broker_disconnect`,成功、业务失败和超时路径都释放连接;需要多次调用的客户端可传 `{persistent:true}` 显式持有连接,并在 `close()` 时释放。daemon 对重复或陈旧 token 的 disconnect 按幂等成功处理。活动连接全局上限为 64,新 connect 先清理过期项,容量耗尽返回 `broker_connection_capacity`,不得为接纳新客户端驱逐存活连接。错误 PID 的 invoke/disconnect 都保留原 owner 连接。新客户端连接旧 daemon 时,旧 daemon 的未知 `broker_disconnect` 回执不改写 invoke 结果,残留 token 由旧 daemon 的 10 分钟 TTL 回收。
+- **本机运行时**:`.relay/collab/` 加入统一 `.gitignore` 基线。协作账本可保留本机绝对路径和短期凭据,但仓库摘要只接收结构化、脱敏且可复算的内容;R11 继续扫描协议面与 `docs/archive/*.md`。
+- **新旧链路复核**:普通 claim/出场、单根/双根提交、认领 TTL 接管、旧 rescue state、入口 projection 与 ignored worktree cleanup 继续由既有 `npm test` 套件验证。
+- **安装与升级**:插件与打包入口精确暴露旧 15 个工具加 `relay_collab`;开发验收脚本不作为安装包运行依赖。`relay_sync` 对旧配置、未启用和空目录只补静态 guard 版本,空目录不构成绑定。活跃 run 下只允许该向后兼容配置迁移,入口投影与其他协议写入继续阻断;活跃绑定、已结算摘要、claim 和 writer 代次不得改写,结算后重跑 sync 完成其余对账。禁用先停派并排空,降级先核对旧版能否识别写权,卸载只移除客户端注册;均不得删除账本或强杀不明进程来绕过保护。
+- **P5 产物接线**:Runtime 只准备隔离工作区并把账本权威的 `baseSha`、`executionBranch`、`executionRoot` 传给 worktree manager。Scheduler 在适配器返回当前轮官方结果后先持久化 `capturing` result、由 Store 签发 capture capability,再调用真实 manager 捕获 Git tree;只有 artifact 验证、ref CAS 和 ledger 复核通过后才写 accepted result、下游唤醒与回执。Finalize 只消费 accepted result 的 `artifactId`、`artifactDigest`、`artifactIds` 与已登记 tree,不得重新解释调用方状态或自行捕获。
+- **P5 恢复与迁移**:workspace record 与 Git-tree artifact 必须携带 `baseSha`、`executionBranch`、`executionRoot`、`planRevision`、`nodeRevision`、`attempt`、`inputSnapshot`、`resultId`、`resultDigest`。旧记录缺字段时 fail-closed,需重规划或重新捕获;deterministic durable ref 是发布意图,registry 缺失但 ref 内容一致时按 CAS 证据补登记,ref 冲突时保留原 ref 并拒绝覆盖。

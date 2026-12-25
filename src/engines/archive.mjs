@@ -11,6 +11,7 @@ import {
 } from '../util.mjs';
 import { join, dirname } from 'node:path';
 import { resolveRelayRoots } from './worktree.mjs';
+import { checkLegacyWriter } from './collab/store.mjs';
 import {
   LOG_TITLE_RE, findArchiveBoundary, LOG_ARCHIVE_POINTER_RE, isTaskSession, stripHtmlCommentsKeepLines,
 } from './verify.mjs';
@@ -18,6 +19,16 @@ import {
 const POINTER_RE = LOG_ARCHIVE_POINTER_RE;
 const DEFAULT_KEEP = 8;
 const MIN_KEEP = 3;
+
+const collabWriteBlocked = (guard) => textResult([
+  '# relay_archive_log — 被协作绑定阻止',
+  '',
+  guard?.message || 'active collaboration binding owns the control plane',
+  '',
+  `- runId: ${guard?.runId || '(未知)'}`,
+  `- 绑定任务: ${guard?.task || '(根级协议面)'}`,
+  '修复:由受管协作 run 完成该写入,或在 run 结算后重试。',
+].join('\n'), true);
 
 // 解析活跃区条目(标题行 + 到下一个标题/指针之前的正文行),返回行号区间。
 const parseEntries = async (root, lines) => {
@@ -48,6 +59,13 @@ export const relayArchiveLog = async (args = {}) => {
   const notes = [];
   if (roots.executionRoot !== roots.controlRoot) {
     notes.push(`- 注意:输入根是任务 worktree;归档只操作 controlRoot(${root})的 LOG.md(任务树里的 LOG 是 baseSha 快照)。`);
+  }
+  if (confirm) {
+    const guard = await checkLegacyWriter({
+      controlRoot: root,
+      operation: 'legacy_protocol_write',
+    });
+    if (!guard.allowed) return collabWriteBlocked(guard);
   }
   const logPath = join(root, 'LOG.md');
   const safe = await checkProtocolFilesSafe(root);
@@ -141,6 +159,11 @@ export const relayArchiveLog = async (args = {}) => {
   const lock = await acquireRepoLock(root, 'archive-log');
   if (!lock.ok) return textResult(`归档被拒:仓库写锁被 ${lock.holder} 持有,请稍后重试。`, true);
   try {
+    const guard = await checkLegacyWriter({
+      controlRoot: root,
+      operation: 'legacy_protocol_write',
+    });
+    if (!guard.allowed) return collabWriteBlocked(guard);
     const hits = [...scanSecrets(archiveContent), ...scanSecrets(newLog)];
     if (hits.length) return textResult(`归档被拒:搬移或保留内容含疑似密钥(${hits.length} 处),拒绝写盘。`, true);
     // 写盘前布局安全闸:docs/archive 的既有组件不得是符号链接,否则归档文件会被写到仓库外

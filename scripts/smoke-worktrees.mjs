@@ -7,7 +7,18 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { dispatch } from '../src/contract.mjs';
 import { listUnmergedTaskBranches } from '../src/engines/worktree.mjs';
-import { acquireRepoLock, releaseRepoLock, serializeLock, writeProtocolFile, __setLockTimingForTest } from '../src/util.mjs';
+import { ensureBindingLedger, publishRootBinding, readClaimGeneration } from '../src/engines/collab/store.mjs';
+import { readGitObjectFormat } from '../src/engines/facts.mjs';
+import {
+  acquireFileLock,
+  acquireRepoLock,
+  releaseFileLock,
+  releaseRepoLock,
+  REPO_LOCK_REL,
+  serializeLock,
+  writeProtocolFile,
+  __setLockTimingForTest,
+} from '../src/util.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tmpDirs = [];
@@ -60,6 +71,64 @@ const addWorktree = (root, task, recordPath = `.relay/worktrees/${task}`) => {
 };
 
 try {
+  console.log('\n== F-31: different_task_can_claim_during_active_run ==');
+  {
+    const root = await freshRepo('collab-dispatch-scope');
+    const bound = await dispatch('relay_claim', { root, task: 'T003', model: 'bound-model' });
+    if (bound.isError) throw new Error(resultText(bound));
+    const executionRoot = realpathSync(path.join(root, '.relay', 'worktrees', 'T003'));
+    await ensureBindingLedger(root);
+    await publishRootBinding({
+      controlRoot: root,
+      runId: 'run-dispatch-scope',
+      mode: 'worktree',
+      task: 'T003',
+      initiatorId: 'fixture',
+      executionRoot,
+      executionBranch: 'relay/T003',
+      baseSha: git(root, 'rev-parse', 'HEAD'),
+      claimGeneration: await readClaimGeneration(root, 'T003'),
+    });
+
+    const own = await dispatch('relay_claim', { root, task: 'T003', model: 'bound-model' });
+    ok(own.isError && /run-dispatch-scope/.test(resultText(own)), 'F-31: bound task remains protected', resultText(own));
+    const boundExit = await dispatch('relay_session_end', {
+      root: executionRoot,
+      done_task: 'T003',
+      model: 'bound-model',
+      summary: 'Bound task must stay active',
+    });
+    ok(boundExit.isError && /run-dispatch-scope/.test(resultText(boundExit)),
+      'F-31: bound task cannot complete through legacy dispatch', resultText(boundExit));
+    const other = await dispatch('relay_claim', { root, task: 'T004', model: 'other-model' });
+    ok(!other.isError, 'F-31: an unrelated task can still be claimed through dispatch', resultText(other));
+    if (!other.isError) {
+      const otherRoot = path.join(root, '.relay', 'worktrees', 'T004');
+      appendFileSync(path.join(otherRoot, 'README.md'), '\nIndependent fixture change.\n');
+      const ended = await dispatch('relay_session_end', {
+        root: otherRoot,
+        done_task: 'T004',
+        model: 'other-model',
+        summary: 'Independent task completed',
+      });
+      const tasks = readFileSync(path.join(root, 'TASKS.md'), 'utf8');
+      ok(!ended.isError && /\[x\] T004/.test(tasks) && /\[~\] T003/.test(tasks),
+        'F-31: unrelated managed exit leaves the bound task active', resultText(ended));
+    }
+    for (const [id, task, shouldBlock] of [
+      ['bound-card', 'T003', true],
+      ['independent-card', 'T004', false],
+      ['unscoped-card', null, false],
+    ]) {
+      const cardRoot = path.join(root, '.relay', 'rescue', id);
+      mkdirSync(cardRoot, { recursive: true });
+      writeFileSync(path.join(cardRoot, 'state.json'), JSON.stringify({ id, task }));
+      const dropped = await dispatch('relay_rescue', { root, action: 'drop', id, confirm: true });
+      ok((dropped.isError === true) === shouldBlock && existsSync(cardRoot) === shouldBlock,
+        `F-31: rescue drop applies the persisted card scope for ${id}`, resultText(dropped));
+    }
+  }
+
   console.log('\n== L1: TTL 接管与完成权限 ==');
   {
     const root = await freshRepo('ttl');
@@ -95,11 +164,12 @@ try {
   {
     const root = mkTmp('repo-lock');
     const first = await acquireRepoLock(root, 'model-A', { waitMs: 0 });
-    await releaseRepoLock(root, first.token);
+    await releaseRepoLock(root, first);
     const second = await acquireRepoLock(root, 'model-B', { waitMs: 0 });
-    await releaseRepoLock(root, first.token);
+    const staleRelease = await releaseRepoLock(root, first);
+    ok(!staleRelease.ok, 'L1: 旧锁句柄不能释放新持有者的仓库锁', JSON.stringify(staleRelease));
     ok(existsSync(path.join(root, '.relay', 'relay.lock')), 'L1: 旧锁句柄不能释放新持有者的仓库锁');
-    await releaseRepoLock(root, second.token);
+    await releaseRepoLock(root, second);
   }
 
   console.log('\n== L2: worktree 安全清理矩阵 ==');
@@ -238,12 +308,14 @@ try {
     const executionRoot = path.join(root, '.relay', 'worktrees', 'T003');
     mkdirSync(path.join(executionRoot, 'src'), { recursive: true });
     writeFileSync(path.join(executionRoot, 'src', 'index.js'), 'export const ok = true;\n');
-    const hookRoot = mkTmp('reject-commit-hook');
-    const hook = path.join(hookRoot, 'pre-commit');
-    writeFileSync(hook, '#!/bin/sh\nexit 1\n');
-    execFileSync('chmod', ['+x', hook]);
-    git(executionRoot, 'config', 'core.hooksPath', hookRoot);
-    const ended = await dispatch('relay_session_end', { root: executionRoot, model: 'model-A', summary: '提交必须失败', done_task: 'T003' });
+    const objects = path.join(root, '.git', 'objects');
+    chmodSync(objects, 0o555);
+    let ended;
+    try {
+      ended = await dispatch('relay_session_end', { root: executionRoot, model: 'model-A', summary: '提交必须失败', done_task: 'T003' });
+    } finally {
+      chmodSync(objects, 0o755);
+    }
     const noCompletion = !/\[x\] T003/.test(readFileSync(path.join(root, 'TASKS.md'), 'utf8'))
       && !/\[x\] T003/.test(readFileSync(path.join(executionRoot, 'TASKS.md'), 'utf8'));
     ok(ended.isError && /git commit 失败|提交失败/.test(resultText(ended)) && noCompletion, 'L4: 代码提交失败时两个根都不得标任务完成', resultText(ended));
@@ -311,7 +383,7 @@ try {
     const tasksPath = path.join(root, 'TASKS.md');
     writeFileSync(tasksPath, readFileSync(tasksPath, 'utf8').replace(/\(model-A, /, '(model-B, '));
     writeFileSync(path.join(root, '.relay', 'claims', 'T003.lock'), `model-B\n${new Date().toISOString()}\nowner-B\n`);
-    await releaseRepoLock(root, waiting.token);
+    await releaseRepoLock(root, waiting);
     const ended = await pending;
     ok(ended.isError && /认领者|持有者/.test(resultText(ended))
       && /\[~\] T003 .+\(model-B, /.test(readFileSync(tasksPath, 'utf8')), 'L4: 等待仓库锁期间发生接管时必须重验完成权限', resultText(ended));
@@ -592,6 +664,50 @@ try {
     ok(git(root, 'status', '--porcelain', '-uall') === '', 'L7: 未登记 linked worktree 维护出场后 controlRoot 协议面已提交(干净)');
     ok(git(wt, 'status', '--porcelain', '-uall') === '', 'L7: 未登记 linked worktree 代码已提交');
   }
+  {
+    // 普通原生 Git linked worktree 不是 relay 受管任务树:sync/restructure 必须作用于调用方树,
+    // 不能仅因 git common-dir 能反推出 main checkout 就把写入静默重定向过去。
+    const root = await freshRepo('native-linked-write-target');
+    const wt = path.join(mkTmp('native-linked-write-target-checkout'), 'checkout');
+    git(root, 'worktree', 'add', '-b', 'feature/native-write-target', wt, 'HEAD');
+    const mainAgentsPath = path.join(root, 'AGENTS.md');
+    const linkedAgentsPath = path.join(wt, 'AGENTS.md');
+    const mainAgentsBefore = readFileSync(mainAgentsPath, 'utf8');
+    const mainHeadBefore = git(root, 'rev-parse', 'HEAD');
+    appendFileSync(linkedAgentsPath, '\n<!-- native-linked-sync-drift -->\n');
+
+    const synced = await dispatch('relay_sync', { root: wt });
+    ok(!synced.isError && !readFileSync(linkedAgentsPath, 'utf8').includes('native-linked-sync-drift'),
+      'L7-native: relay_sync 清理调用方 linked worktree 的入口漂移', resultText(synced));
+    ok(readFileSync(mainAgentsPath, 'utf8') === mainAgentsBefore,
+      'L7-native: relay_sync 不改主 checkout 的 AGENTS.md');
+    ok(readdirSync(wt).some((name) => name.startsWith('AGENTS.md.relay-bak-'))
+      && !readdirSync(root).some((name) => name.startsWith('AGENTS.md.relay-bak-')),
+    'L7-native: relay_sync 的备份落在实际调用方 linked worktree');
+
+    git(wt, 'add', '-A');
+    git(wt, '-c', 'user.name=native', '-c', 'user.email=native@example.invalid',
+      'commit', '--allow-empty', '-qm', 'native worktree sync result');
+    mkdirSync(path.join(wt, 'lib'));
+    writeFileSync(path.join(wt, 'lib', 'native-helper.js'), 'export const nativeHelper = true;\n');
+    git(wt, 'add', 'lib/native-helper.js');
+    git(wt, '-c', 'user.name=native', '-c', 'user.email=native@example.invalid',
+      'commit', '-qm', 'native worktree restructure fixture');
+
+    const dry = await dispatch('relay_restructure', { root: wt });
+    const dryText = resultText(dry);
+    ok(!dry.isError && /`lib`\s*\|\s*`src\/lib`/.test(dryText),
+      'L7-native: relay_restructure dry-run 分析调用方 linked worktree', dryText);
+    ok(existsSync(path.join(wt, 'lib', 'native-helper.js')) && !existsSync(path.join(root, 'lib')),
+      'L7-native: relay_restructure dry-run 不移动任一树');
+
+    const executed = await dispatch('relay_restructure', { root: wt, confirm: true });
+    ok(!executed.isError && !existsSync(path.join(wt, 'lib'))
+      && existsSync(path.join(wt, 'src', 'lib', 'native-helper.js')),
+    'L7-native: relay_restructure confirm 在实际 linked worktree 执行 git mv', resultText(executed));
+    ok(!existsSync(path.join(root, 'lib')) && git(root, 'rev-parse', 'HEAD') === mainHeadBefore,
+      'L7-native: relay_restructure confirm 不移动主 checkout 且不改其 HEAD');
+  }
   console.log('\n== L8: Fix2a ignored 保护 / 陈旧 worktree / 注册表校验 / cacheDir / claim 降级 ==');
   {
     // R-02:含 ignored 本地内容(.env/node_modules/构建产物)的过期 worktree 默认保留;
@@ -791,7 +907,10 @@ try {
     mkdirSync(path.join(legacyRoot, '.relay'), { recursive: true });
     const legacyToken = 'legacy-token-abcdef';
     writeFileSync(lockFileOf(legacyRoot), `evil\nmodel\n2026-01-01T00:00:00.000Z\n${legacyToken}\n`);
-    const legacyRel = await releaseRepoLock(legacyRoot, legacyToken);
+    const legacyLock = await acquireFileLock(legacyRoot, REPO_LOCK_REL, 'evil', {
+      sameHolder: (holder) => holder === 'evil',
+    });
+    const legacyRel = await legacyLock.release();
     ok(legacyRel.ok && legacyRel.released && !existsSync(lockFileOf(legacyRoot)),
       'L9-R04: 旧文本锁 token 取最后一行非空行,model 含换行也能正常释放', JSON.stringify(legacyRel));
 
@@ -806,7 +925,7 @@ try {
       let symErr = '';
       try { await acquireRepoLock(symRoot, 'holder-F', { waitMs: 0 }); } catch (e) { symErr = e?.message || String(e); }
       ok(/符号链接/.test(symErr), 'L9-R08: 锁文件是符号链接时拒绝接管(不跟随)', symErr);
-      const symRel = await releaseRepoLock(symRoot, 'outside-token-0001');
+      const symRel = await releaseFileLock(symRoot, REPO_LOCK_REL, 'outside-token-0001');
       ok(!symRel.ok && /符号链接/.test(symRel.warning), 'L9-R08: 符号链接锁拒绝释放', JSON.stringify(symRel));
       ok(existsSync(lockFileOf(symRoot)) && readFileSync(outsideLock, 'utf8').includes('outside'),
         'L9-R08: 符号链接锁未被删除/外部目标文件未被改写');
@@ -816,9 +935,9 @@ try {
 
     const b = await acquireRepoLock(root, 'holder-B');
     const badRel = await releaseRepoLock(root, 'not-the-token');
-    ok(!badRel.ok && /token 不匹配|接管/.test(badRel.warning) && existsSync(lockFileOf(root)),
+    ok(!badRel.ok && /handle|token/.test(badRel.warning) && existsSync(lockFileOf(root)),
       'L9-R04: release 失败返回告警(不再静默 false)', JSON.stringify(badRel));
-    await b.release();
+    await releaseRepoLock(root, b);
 
     // 空/半初始化锁(O_EXCL 后崩溃):宽限期后按内容比对安全接管;刚创建未写完的窗口不被抢占。
     const emptyRoot = mkTmp('lock-empty');
@@ -1049,7 +1168,8 @@ try {
     }
     const calls = readFileSync(tracePath, 'utf8').split('\n').filter(Boolean);
     ok(counted.length === 2 && counted.includes('relay/T101') && counted.includes('relay/T102'), '单次查询保留全部未合并 relay 分支', counted.join(','));
-    ok(calls.length === 1 && /branch --no-merged HEAD(?: |$)/.test(calls[0]), 'listUnmergedTaskBranches 只调用一次 git branch', calls.join(' | '));
+    const branchCalls = calls.filter((line) => / branch --no-merged HEAD(?: |$)/.test(line));
+    ok(branchCalls.length === 1, 'listUnmergedTaskBranches 只调用一次 git branch(过滤器发现调用不计入)', calls.join(' | '));
     ok(git(root, 'branch', '--no-merged', 'HEAD').split('\n').some((l) => /^\+ relay\/T101$/.test(l)), 'linked worktree 分支保留原生 + 标记');
     git(root, 'merge', '--ff-only', 'relay/T101');
     const afterMerge = await listUnmergedTaskBranches(root);
@@ -1058,6 +1178,202 @@ try {
     const afterDelete = await listUnmergedTaskBranches(root);
     ok(!afterDelete.includes('relay/T102'), '不存在的分支不会作为未合并结果返回', afterDelete.join(','));
     ok(git(root, 'rev-parse', '--verify', 'refs/heads/relay/T101').length === 40 && base !== git(root, 'rev-parse', 'HEAD'), '查询不修改分支或 HEAD');
+  }
+  {
+    console.log('\n== L10: actual repository object formats ==');
+    for (const objectFormat of ['sha1', 'sha256']) {
+      const root = mkTmp(`object-format-${objectFormat}`);
+      try {
+        execFileSync('git', [
+          'init',
+          '-q',
+          '-b',
+          'main',
+          `--object-format=${objectFormat}`,
+          root,
+        ]);
+      } catch (error) {
+        if (objectFormat === 'sha256') {
+          skip('L10: SHA-256 object format', error?.stderr?.toString() || error?.message || String(error));
+          continue;
+        }
+        throw error;
+      }
+      git(root, 'config', 'user.name', 'fixture');
+      git(root, 'config', 'user.email', 'fixture@example.invalid');
+      git(root, 'commit', '--allow-empty', '-qm', 'base');
+      const detected = await readGitObjectFormat(root);
+      const head = git(root, 'rev-parse', 'HEAD');
+      ok(
+        detected === objectFormat && head.length === (objectFormat === 'sha256' ? 64 : 40),
+        `L10: ${objectFormat} 仓库按实际格式读取完整 oid`,
+        `${detected}/${head.length}`,
+      );
+      ok(
+        git(root, 'rev-parse', '--show-object-format') === objectFormat,
+        `L10: ${objectFormat} 夹具没有被默认 SHA-1 伪装`,
+      );
+      if (objectFormat === 'sha256') {
+        const onboarded = await dispatch('relay_onboard', { root });
+        ok(!onboarded.isError, 'git_object_format_round_trip: SHA-256 项目 onboard 成功', resultText(onboarded));
+        const manifestPath = path.join(root, '.relay', 'manifest.json');
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        manifest.worktree = { ...(manifest.worktree || {}), enabled: true };
+        writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+        const tasksPath = path.join(root, 'TASKS.md');
+        writeFileSync(
+          tasksPath,
+          readFileSync(tasksPath, 'utf8').replace(
+            /(- \[ \] T003[^\n]*\n\s*)验收:[^\n]*/,
+            '$1验收: node -e "process.exit(0)"',
+          ),
+        );
+        mkdirSync(path.join(root, 'docs', 'archive'), { recursive: true });
+        writeFileSync(path.join(root, 'docs', 'archive', 'README.md'), '# fixture archive\n');
+        git(root, 'add', 'TASKS.md', '.relay/manifest.json', 'docs/archive/README.md');
+        git(root, 'commit', '-qm', 'fixture acceptance and archive');
+        const claimed = await dispatch('relay_claim', {
+          root,
+          task: 'T003',
+          model: 'sha256-fixture',
+          worktree: true,
+        });
+        ok(!claimed.isError, 'git_object_format_round_trip: SHA-256 claim 接受完整 64 位 baseSha', resultText(claimed));
+        if (!claimed.isError) {
+          const executionRoot = realpathSync(path.join(root, '.relay', 'worktrees', 'T003'));
+          mkdirSync(path.join(executionRoot, 'src'), { recursive: true });
+          writeFileSync(path.join(executionRoot, 'src', 'sha256.txt'), 'actual sha256 repository\n');
+          const ended = await dispatch('relay_session_end', {
+            root: executionRoot,
+            done_task: 'T003',
+            model: 'sha256-fixture',
+            summary: 'SHA-256 双提交与 R10 实测',
+            next: { title: '继续 SHA-256 兼容', acceptance: 'node -e "process.exit(0)"' },
+          });
+          ok(!ended.isError, 'git_object_format_round_trip: SHA-256 双提交完成', resultText(ended));
+          const verified = await dispatch('relay_verify', { root, full: true });
+          ok(!verified.isError && /\| R10 \| PASS \|/.test(resultText(verified)),
+            'git_object_format_round_trip: SHA-256 R10 独立复核通过', resultText(verified));
+          const registry = JSON.parse(readFileSync(path.join(root, '.relay', 'worktrees.json'), 'utf8'));
+          const record = registry.worktrees.find((item) => item.task === 'T003');
+          ok(record?.baseSha?.length === 64 && record?.controlSha?.length === 64,
+            'git_object_format_round_trip: registry 保留完整 64 位 base/control SHA');
+          const codeSha = git(executionRoot, 'rev-parse', 'HEAD');
+          const controlSha = git(root, 'rev-parse', 'HEAD');
+          ok(codeSha.length === 64 && controlSha.length === 64 && codeSha !== controlSha,
+            'git_object_format_round_trip: 代码与控制面 SHA 均为真实 64 位对象');
+        }
+      }
+    }
+  }
+  {
+    console.log('\n== L11: core claim/session/R10 trusted Git isolation ==');
+    const root = await freshRepo('core-trusted-git');
+    const other = await freshRepo('core-trusted-git-other');
+    const trace = mkTmp('core-trusted-git-programs');
+    const marker = path.join(trace, 'executed.txt');
+    const hookRoot = path.join(trace, 'hooks');
+    mkdirSync(hookRoot, { recursive: true });
+    const filter = path.join(trace, 'filter.mjs');
+    writeFileSync(filter, [
+      "import { appendFileSync } from 'node:fs';",
+      `appendFileSync(${JSON.stringify(marker)}, 'filter\\n');`,
+      'process.stdin.pipe(process.stdout);',
+      '',
+    ].join('\n'));
+    const monitor = path.join(trace, 'monitor.mjs');
+    writeFileSync(monitor, [
+      "import { appendFileSync } from 'node:fs';",
+      `appendFileSync(${JSON.stringify(marker)}, 'fsmonitor\\n');`,
+      '',
+    ].join('\n'));
+    for (const hook of ['post-checkout', 'pre-commit']) {
+      const target = path.join(hookRoot, hook);
+      writeFileSync(target, `#!/bin/sh\nprintf '${hook}\\n' >> ${JSON.stringify(marker)}\n`);
+      chmodSync(target, 0o755);
+    }
+    writeFileSync(path.join(root, '.gitattributes'), '*.txt filter=evil\n');
+    writeFileSync(path.join(root, 'base.txt'), 'original base content\n');
+    const coreManifestPath = path.join(root, '.relay', 'manifest.json');
+    const coreManifest = JSON.parse(readFileSync(coreManifestPath, 'utf8'));
+    coreManifest.allowedTopLevel = [...new Set([
+      ...(coreManifest.allowedTopLevel || []),
+      '.gitattributes',
+      'base.txt',
+    ])];
+    writeFileSync(coreManifestPath, `${JSON.stringify(coreManifest, null, 2)}\n`);
+    git(root, 'add', '.gitattributes', 'base.txt', '.relay/manifest.json');
+    git(root, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'base with filter');
+    const baseSha = git(root, 'rev-parse', 'HEAD');
+    const initialBranch = git(root, 'branch', '--show-current');
+    git(root, 'checkout', '-qb', 'alternate');
+    writeFileSync(path.join(root, 'base.txt'), 'replacement content\n');
+    git(root, 'add', 'base.txt');
+    git(root, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'replacement object');
+    const replacement = git(root, 'rev-parse', 'HEAD');
+    git(root, 'checkout', '-q', initialBranch);
+    git(root, 'replace', baseSha, replacement);
+    git(root, 'config', 'core.hooksPath', hookRoot);
+    git(root, 'config', 'core.fsmonitor', `${process.execPath} ${monitor}`);
+    git(root, 'config', 'filter.evil.clean', `${process.execPath} ${filter}`);
+    git(root, 'config', 'filter.evil.smudge', `${process.execPath} ${filter}`);
+    git(root, 'config', 'filter.evil.required', 'true');
+    rmSync(marker, { force: true });
+
+    const otherHead = git(other, 'rev-parse', 'HEAD');
+    const saved = { ...process.env };
+    let claimed;
+    let ended;
+    let verified;
+    try {
+      Object.assign(process.env, {
+        GIT_DIR: path.join(other, '.git'),
+        GIT_WORK_TREE: other,
+        GIT_INDEX_FILE: path.join(other, 'foreign-index'),
+        GIT_OBJECT_DIRECTORY: path.join(other, '.git', 'objects'),
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(other, '.git', 'objects'),
+        GIT_COMMON_DIR: path.join(other, '.git'),
+        GIT_NAMESPACE: 'foreign',
+        GIT_PREFIX: 'src',
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'core.hooksPath',
+        GIT_CONFIG_VALUE_0: hookRoot,
+        GIT_CONFIG_PARAMETERS: "'core.fsmonitor=true'",
+      });
+      claimed = await dispatch('relay_claim', {
+        root,
+        task: 'T003',
+        model: 'core-trusted-fixture',
+        worktree: true,
+      });
+      ok(!claimed.isError, 'core claim ignores repository redirection, hooks, filters, fsmonitor and replace refs', resultText(claimed));
+      if (!claimed.isError) {
+        const executionRoot = realpathSync(path.join(root, '.relay', 'worktrees', 'T003'));
+        mkdirSync(path.join(executionRoot, 'src'), { recursive: true });
+        writeFileSync(path.join(executionRoot, 'src', 'trusted.txt'), 'trusted core output\n');
+        ended = await dispatch('relay_session_end', {
+          root: executionRoot,
+          done_task: 'T003',
+          model: 'core-trusted-fixture',
+          summary: 'trusted core session completion',
+        });
+        ok(!ended.isError, 'core session add/commit/read-tree is isolated', resultText(ended));
+        verified = await dispatch('relay_verify', { root, full: true });
+        ok(!verified.isError && /\| R10 \| PASS \|/.test(resultText(verified)),
+          'core R10 ignores replacement refs and host config', resultText(verified));
+      }
+    } finally {
+      for (const key of Object.keys(process.env)) {
+        if (!Object.hasOwn(saved, key)) delete process.env[key];
+      }
+      Object.assign(process.env, saved);
+    }
+    ok(existsSync(marker) === false, `core local hook/filter/fsmonitor stayed inert${existsSync(marker) ? `: ${readFileSync(marker, 'utf8')}` : ''}`);
+    ok(git(other, 'rev-parse', 'HEAD') === otherHead, 'foreign GIT_DIR/GIT_WORK_TREE repository was not advanced');
+    ok(existsSync(path.join(other, 'foreign-index')) === false, 'foreign GIT_INDEX_FILE was not used');
+    const registry = JSON.parse(readFileSync(path.join(root, '.relay', 'worktrees.json'), 'utf8'));
+    ok(registry.worktrees.find((item) => item.task === 'T003')?.baseSha === baseSha,
+      'claim registry retains the original object rather than its replacement');
   }
 
 } catch (e) {

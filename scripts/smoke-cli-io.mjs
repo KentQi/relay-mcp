@@ -34,6 +34,19 @@ try {
   ok(/未知.*bogus|bogus.*未知/.test(out(unknown)) && /ids/.test(out(unknown)), '错误列出未知键与可用键', out(unknown).slice(0, 300));
   const unknownNoArgs = sync(['relay_rules', '--json', 'bogus=value']);
   ok(unknownNoArgs.status === 2 && /bogus/.test(out(unknownNoArgs)) && /不接受参数/.test(out(unknownNoArgs)), '空 schema 也拒绝未知键', out(unknownNoArgs).slice(0, 300));
+  const collabUnknown = sync([
+    'relay_collab',
+    '--json',
+    'action=status',
+    'runId=run-1',
+    'bogus=value',
+  ]);
+  ok(collabUnknown.status === 2, 'relay_collab 未知键 → 用法错误 exit 2', String(collabUnknown.status));
+  ok(
+    /未知.*bogus|bogus.*未知/.test(out(collabUnknown)) && /root/.test(out(collabUnknown)),
+    'relay_collab 错误列出未知键与 inputSchema 可用键',
+    out(collabUnknown).slice(0, 300),
+  );
 
   // 单值同样按自然数组处理;object 的标量错误见下一项。
   const scalarObject = sync(['relay_session_end', '--root', tmp, '--json', 'next=oops']);

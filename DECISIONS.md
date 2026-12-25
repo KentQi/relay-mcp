@@ -26,6 +26,17 @@
 - 边界: 机器校验的是批准锚点与证据形状,**不能证明人工批准本身**;证据 commit 的存在性由校正任务自身的验收脚本核对,引擎不额外起 git 子进程。
 - 状态: 现行
 
+## 2026-12-10 — 批准受限的本机跨 harness 协作通道(P1)
+
+- 背景: 用户于 2026-12-10 批准按 TDD 实施 `docs/superpowers/plans/2026-12-10-relay-harness-collaboration.md`。仓库接力仍是跨会话持久事实源;新协作只在同一规范化 `controlRoot` 的本机协调进程中处理活动 run,P1 只冻结公共契约,不提前实现协调器。
+- 决定: 新增公共工具 `relay_collab`,沿用 `root + action`,支持 `start / plan / status / send / inbox / report / confirm / authorize / resume / cancel`。所有机器回执带 `schemaVersion: 1`、稳定错误码和状态;`accepted / completed / effect_unknown` 分别表示已接纳、已完成与副作用未知。MCP 与 CLI 走同一 action/schema 校验,`relay_collab` 顶层未知字段在两种入口均返回同义 machine receipt;实际执行必须经受信本机绑定。
+- 身份与约束: 模型名、参与者名、路径和回执字段只用于配置与寻址。发起方、执行者和用户授权者身份来自协调器校验后的受信上下文;用户约束只能经用户通道更新。模型发起方可用用户签出的短期 `startGrant` 在不可修改的 constraints 快照内创建 run;grant 至少绑定用户、发起身份、规范控制根、constraints digest、有效期和代次,任一不匹配或过期即拒绝。职责、adapter、用户指定的先后关系、模型/effort 和可写范围不得被计划覆盖;同名参与者以唯一 `participantId` 区分。writeScope 按仓库相对路径规范化后做 glob containment,绝对路径、`..` 越界和不支持的模式 fail-closed。任务图必须是 DAG,`report` 只接纳当前活动轮次,`confirm` 只接受 run 当前且 `status=frozen` 的候选并匹配 `evidenceDigest`。
+- 能力边界: 模型和 effort 只有在 adapter profile 带有实际版本、非空 `evidenceRef`、必要 session/turn operations 及实测枚举时才可启用。`efforts` 是请求 effort 的白名单,模型也必须在 `models` 实测枚举内。Kimi Code 2.9.1 未公开 effort 参数,请求 effort 必须返回 `capability_unsupported` 并暂停;不得用模型默认值冒充生效配置,也不得把待验证能力写成真实支持。
+- 仓库职责: 活动协作原始记录只写 `.relay/collab/<runId>/`。`worktree` 模式的代码交付仍走既有 claim、`executionRoot`、验收和代码/控制面双提交,只有它更新根任务完成状态;`result` 模式按冻结结果与验收证据结算,仓库最多生成一条受控维护摘要。发起方确认候选,Relay 执行验收,权限、候选或确认依据变化时重新确认。
+- 兼容与边界: P1 保持旧 15 个工具的名称和参数 schema 逐项不变,新增后实际暴露 16 个工具,`tools/list` 预算继续按约 4096 tokens 守护。旧 15 的代表性回执另以 `c7db361` 生成稳定、脱敏、规范化 fixture,测试只读 fixture 并与当前出口比较。P1 未附协调器时,合法请求只返回 `coordinator_unavailable`,不伪造接纳或 harness 能力。coordinator/store/scheduler/adapters/delivery 留给后续任务。
+- 否决: 信任请求里的模型自报角色或用户身份;把活动 transcript/完整协作记录直接入库;模型/effort 无证据时静默取默认值;以本机协作通道替代仓库验收与接力事实;为容纳新字段修改旧 15 个工具 schema。
+- 状态: 现行。
+
 ## 2026-12-02 — T078 首批跨 harness 接力组合:同族与跨族 fresh 各一条,ZCode 为第二来源族候选
 
 - 背景: Task 1 完成七 harness 能力矩阵(`docs/04-test/14-rescue-harness-capability-matrix-v1.0.md`)与机器校验(`scripts/smoke-rescue-matrix.mjs`)。矩阵显示:七项 relay 接管当前都只能手动;autoLaunch 仅有合成 Node worker 冒烟;除 Kimi Code 的 `kimi import-sessions` 外,没有产品文档化 foreign-session import,而它只导入 Claude Code/Codex **父会话**并跳过 subagent。Codex app-server、Kimi KAP/ACP、MiniMax/dsh SDK/ACP 是控制面,不是 foreign-session 格式导入器。
@@ -52,7 +63,7 @@
 
 - 历史校正批准: T055,T056,T057 | 依据: 0e7a544f1ae0ec1ccb6de47e1b8089a9c463e734;TASKS 完成戳(2026-11-26);T054 批量完成条目 | 决定: 承认为历史校正证据
 - 理由: T054–T057 在同一提交 `0e7a544` 交付,但当时 `relay_session_end` 只支持单个 `done_task`,只有 T054 留下完成条目。T061 保留 WARN 是有意的诚实偏差;用户已明确批准按 T046 先例补记并在本文件记录校正依据,本次以独立的「历史校正」证据类型补齐。
-- 形式: 校正条目只写 `docs/archive/LOG-*.md`,标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条「- 校正批准: decision=T075 | evidence=<40位hex> | source=<文本>」;不写事实行/worktree 行,不冒充引擎完成条目,也不写进 live LOG(否则会成为 R10 的最新完成目标并逼出假事实行)。
+- 形式: 校正条目只写 `docs/archive/LOG-*.md`,标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文恰有一条「- 校正批准: decision=T075 | evidence=<40 或 64 位 hex> | source=<文本>」;不写事实行/worktree 行,不冒充引擎完成条目,也不写进 live LOG(否则会成为 R10 的最新完成目标并逼出假事实行)。
 - 机检: R9/D8 只认「形状合法 + 本条为现行批准 + 锚点与条目一致」的校正;形状非法或未批准 → R9 ERROR(阻断出场);删除或改名校正 → R9 ERROR(不再回落成不阻断的 WARN)。
 - 减法: 不新增工具、不放宽完成取证口径、不改 R10/R7/R13;只新增一类证据与一种批准锚点格式,并移除 R9 里 T055–T057 的硬编码例外。
 - 边界: 机器校验的是批准锚点与证据形状,**不能证明人工批准本身**;证据 commit 的存在性由校正任务自身的验收脚本核对,引擎不额外起 git 子进程。

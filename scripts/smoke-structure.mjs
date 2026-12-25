@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { expandScript } from './fixtures/npm-script-chain.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tmpDirs = [];
@@ -123,7 +124,7 @@ try {
         name + ' 的 R13 行包含结构键/WARN/任务', text.slice(0, 220));
     }
     const pkg = JSON.parse(readFileSync(path.join(RELAY, 'package.json'), 'utf8'));
-    ok(String(pkg.scripts.test || '').includes('scripts/smoke-structure.mjs'), 'npm test 链包含 smoke-structure');
+    ok(expandScript(pkg.scripts, 'test').includes('node scripts/smoke-structure.mjs'), 'npm test 链包含 smoke-structure');
   }
 } catch (e) {
   fail += 1;

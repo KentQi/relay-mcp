@@ -13,7 +13,7 @@
 ## 进行中
 - [~] T088 实现 relay_collab 跨 harness 协作与三端真实验收  (codex-review-gate-088, 2026-12-22 22:51)
   验收: test:scripts/smoke-collab.mjs
-  备注: 按 docs/superpowers/plans/2026-12-10-relay-harness-collaboration.md v1.2 执行；保留旧 15 工具契约，TDD 覆盖协议、协调器、调度、三端 adapter、权限、worktree 结算和兼容；真实 Kimi/Claude 验收不得以离线夹具替代。
+  备注: 按 docs/superpowers/plans/2026-12-10-relay-harness-collaboration.md v1.3 执行；保留旧 15 工具契约，TDD 覆盖协议、协调器、调度、三端 adapter、权限、worktree 结算和兼容；真实 Kimi/Claude 验收不得以离线夹具替代。
 
 ## 待办
 - [ ] T096 在 PR #15(relay/T088)修 G-15:写入者清点因进程表变动失败时有界重试,让协调器在开发机上能启动
