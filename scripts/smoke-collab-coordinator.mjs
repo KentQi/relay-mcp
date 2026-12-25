@@ -10190,6 +10190,74 @@ test('writer_inventory_does_not_retry_permanent_coverage_failures', async () => 
   }
 });
 
+test('writer_inventory_preserves_each_transient_failure_diagnostic', async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  try {
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const failure = await assertLegacyWriterCoverage(root, {
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        throw Object.assign(new Error(`transient inventory failure ${inventoryCalls}`), {
+          code: 'writer_coverage_unknown',
+          retryable: false,
+          stage: `inventory-stage-${inventoryCalls}`,
+          difference: { added: [inventoryCalls], removed: [] },
+        });
+      },
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.equal(inventoryCalls, 3);
+    assert.equal(failure?.inventoryAttempts, 3);
+    assert.deepEqual(
+      failure?.inventoryFailures?.map(({ attempt, message, stage }) => ({ attempt, message, stage })),
+      [1, 2, 3].map((attempt) => ({
+        attempt,
+        message: `transient inventory failure ${attempt}`,
+        stage: `inventory-stage-${attempt}`,
+      })),
+    );
+    assert.deepEqual(failure?.inventoryRetryDelaysMs, [100, 200]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_waits_with_bounded_backoff_between_attempts', async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  let firstFailedAt = 0;
+  let secondStartedAt = 0;
+  try {
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const result = await assertLegacyWriterCoverage(root, {
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        if (inventoryCalls > 1) {
+          secondStartedAt = Date.now();
+          return [];
+        }
+        firstFailedAt = Date.now();
+        throw Object.assign(new Error('process table changed before closure'), {
+          code: 'writer_coverage_unknown',
+          retryable: false,
+          difference: { added: [424242], removed: [] },
+        });
+      },
+    });
+    assert.equal(result?.ok, true);
+    assert.equal(inventoryCalls, 2);
+    assert.ok(
+      secondStartedAt - firstFailedAt >= 80,
+      `retry began after ${secondStartedAt - firstFailedAt}ms instead of bounded backoff`,
+    );
+    assert.deepEqual(result?.inventoryRetryDelaysMs, [100]);
+    assert.equal(result?.inventoryAttempts, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('writer_inventory_retries_one_transient_process_table_change_and_starts', async () => {
   const root = await makeRoot();
   let handle = null;
