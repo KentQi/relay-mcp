@@ -10190,6 +10190,74 @@ test('writer_inventory_does_not_retry_permanent_coverage_failures', async () => 
   }
 });
 
+test('writer_inventory_preserves_each_transient_failure_diagnostic', async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  try {
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const failure = await assertLegacyWriterCoverage(root, {
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        throw Object.assign(new Error(`transient inventory failure ${inventoryCalls}`), {
+          code: 'writer_coverage_unknown',
+          retryable: false,
+          stage: `inventory-stage-${inventoryCalls}`,
+          difference: { added: [inventoryCalls], removed: [] },
+        });
+      },
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.equal(inventoryCalls, 3);
+    assert.equal(failure?.inventoryAttempts, 3);
+    assert.deepEqual(
+      failure?.inventoryFailures?.map(({ attempt, message, stage }) => ({ attempt, message, stage })),
+      [1, 2, 3].map((attempt) => ({
+        attempt,
+        message: `transient inventory failure ${attempt}`,
+        stage: `inventory-stage-${attempt}`,
+      })),
+    );
+    assert.deepEqual(failure?.inventoryRetryDelaysMs, [100, 200]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_waits_with_bounded_backoff_between_attempts', async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  let firstFailedAt = 0;
+  let secondStartedAt = 0;
+  try {
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const result = await assertLegacyWriterCoverage(root, {
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        if (inventoryCalls > 1) {
+          secondStartedAt = Date.now();
+          return [];
+        }
+        firstFailedAt = Date.now();
+        throw Object.assign(new Error('process table changed before closure'), {
+          code: 'writer_coverage_unknown',
+          retryable: false,
+          difference: { added: [424242], removed: [] },
+        });
+      },
+    });
+    assert.equal(result?.ok, true);
+    assert.equal(inventoryCalls, 2);
+    assert.ok(
+      secondStartedAt - firstFailedAt >= 80,
+      `retry began after ${secondStartedAt - firstFailedAt}ms instead of bounded backoff`,
+    );
+    assert.deepEqual(result?.inventoryRetryDelaysMs, [100]);
+    assert.equal(result?.inventoryAttempts, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('writer_inventory_retries_one_transient_process_table_change_and_starts', async () => {
   const root = await makeRoot();
   let handle = null;
@@ -10411,6 +10479,36 @@ test('writer_inventory_unknown_retry_has_a_bounded_attempt_count', async () => {
     if (started && typeof started.close === 'function') await started.close();
     assert.equal(started?.code, 'writer_coverage_unknown');
     assert.equal(inventoryCalls, 3);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_startup_has_a_shared_attempt_budget', async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        if (inventoryCalls <= 6 && inventoryCalls % 3 === 0) return [];
+        throw Object.assign(new Error(`transient startup inventory change ${inventoryCalls}`), {
+          code: 'writer_coverage_unknown',
+          retryable: false,
+          stage: `startup-attempt-${inventoryCalls}`,
+          difference: { added: [424242], removed: [] },
+        });
+      },
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') await started.close();
+    assert.equal(started?.code, 'writer_coverage_unknown');
+    assert.equal(inventoryCalls, 6, 'startup must not begin a seventh inventory attempt');
+    assert.equal(started?.inventoryBudgetExhausted, true, JSON.stringify(started));
+    assert.equal(started?.inventoryTotalAttempts, 6);
+    assert.match(started?.cause?.message || '', /attempt budget exhausted/i);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -12121,6 +12219,82 @@ test('writer_inventory_compares_raw_argv_at_the_final_decision', {
   } finally {
     restoreProcessInventory?.();
     if (handle) await handle.close().catch(() => {});
+    if (child && child.exitCode == null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_rejects_raw_argv_changes_on_every_attempt', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer persistent raw argv ');
+  const viewer = path.join(root, 'viewer.mjs');
+  let child = null;
+  let argvVersion = 0;
+  let inventoryCalls = 0;
+  let restoreProcessInventory = null;
+  const argvFailures = [];
+  try {
+    await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
+    child = spawn(process.execPath, [viewer, 'stable-argument'], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    await sleep(50);
+    restoreProcessInventory = await installLiveProcessInventory(root, [child.pid]);
+    const {
+      discoverLegacyWriterInventory,
+      startCoordinator,
+    } = await load(COORDINATOR_MODULE);
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory: async (options) => {
+        inventoryCalls += 1;
+        try {
+          return await discoverLegacyWriterInventory({
+            ...options,
+            argvProbe: async (pid) => (
+              pid === child.pid
+                ? {
+                    state: 'ok',
+                    argv: [
+                      process.execPath,
+                      viewer,
+                      argvVersion === 0 ? 'stable-argument' : `argument-${argvVersion}`,
+                    ],
+                  }
+                : { state: 'unsupported' }
+            ),
+            onInventoryBarrier: async (stage) => {
+              if (stage === 'classification-false') argvVersion += 1;
+            },
+          });
+        } catch (error) {
+          argvFailures.push(error);
+          throw error;
+        }
+      },
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') await started.close();
+    assert.equal(started?.code, 'writer_coverage_unknown');
+    assert.equal(inventoryCalls, 3);
+    assert.equal(argvFailures.length, 3);
+    assert.ok(argvFailures.every((error) => /raw argv/i.test(error?.message || '')));
+    assert.match(started?.inventoryFailures?.[0]?.message || '', /raw argv/i);
+    assert.equal(started?.inventoryFailures?.[0]?.attempt, 1);
+  } finally {
+    restoreProcessInventory?.();
     if (child && child.exitCode == null) {
       child.kill('SIGTERM');
       await new Promise((resolve) => child.once('exit', resolve));

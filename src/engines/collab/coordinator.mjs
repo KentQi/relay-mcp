@@ -4649,6 +4649,7 @@ export const startCoordinator = async ({
   ...options
 } = {}) => {
   const paths = await endpointPaths(controlRoot, runtimeBaseDir);
+  const inventoryBudget = { attempts: 0, maxAttempts: 6 };
   const runStartupStage = async (stage, operation) => {
     if (!startupId) return operation();
     await writeStartupProgress(paths, { startupId, stage });
@@ -4686,7 +4687,7 @@ export const startCoordinator = async ({
   }
   await runStartupStage(
     'inventory-initial',
-    () => assertLegacyWriterCoverage(paths.controlRoot, { writerInventory }),
+    () => assertLegacyWriterCoverage(paths.controlRoot, { writerInventory, inventoryBudget }),
   );
   await runStartupStage('binding-ledger', () => ensureBindingLedger(paths.controlRoot));
   const admissionLock = await runStartupStage(
@@ -4708,13 +4709,13 @@ export const startCoordinator = async ({
   try {
     await runStartupStage(
       'inventory-admission',
-      () => assertLegacyWriterCoverage(paths.controlRoot, { writerInventory }),
+      () => assertLegacyWriterCoverage(paths.controlRoot, { writerInventory, inventoryBudget }),
     );
     // This post-return scan closes the inventory callback boundary.
     // File-backed writes remain blocked by the same admission lock beyond it.
     await runStartupStage(
       'inventory-post-return',
-      () => assertLegacyWriterCoverage(paths.controlRoot, { writerInventory }),
+      () => assertLegacyWriterCoverage(paths.controlRoot, { writerInventory, inventoryBudget }),
     );
     ownerStartToken = await runStartupStage(
       'ownership',

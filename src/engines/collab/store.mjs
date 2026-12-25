@@ -17,6 +17,7 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_LEGACY_WRITER_GUARD_VERSION, readManifestConfig } from '../../config.mjs';
 import {
   acquireRepoLock,
@@ -52,6 +53,7 @@ export const COLLAB_BINDING_VERSION = 1;
 export const LEGACY_WRITER_GUARD_VERSION = DEFAULT_LEGACY_WRITER_GUARD_VERSION;
 const WRITER_INVENTORY_MAX_ATTEMPTS = 3;
 const WRITER_INVENTORY_RETRY_BUDGET_MS = 4_000;
+const WRITER_INVENTORY_RETRY_BACKOFF_MS = 100;
 export const COLLAB_WRITER_REGISTRY_VERSION = 1;
 export const COLLAB_SETTLEMENT_INDEX_VERSION = 1;
 export const MAX_SETTLEMENT_INDEX_ENTRIES = 256;
@@ -4838,8 +4840,19 @@ const isTransientWriterInventoryError = (error) => {
     && (added.length > 0 || removed.length > 0);
 };
 
+const writerInventoryFailureDetails = (error, attempt) => ({
+  attempt,
+  message: error?.message || String(error),
+  code: error?.code || null,
+  stage: error?.stage || null,
+  reason: error?.reason || null,
+  difference: error?.difference || null,
+  unresolved: Array.isArray(error?.unresolved) ? error.unresolved : null,
+});
+
 export const assertLegacyWriterCoverage = async (controlRoot, {
   writerInventory = null,
+  inventoryBudget = null,
 } = {}) => {
   const root = await canonicalRoot(controlRoot);
   const cfg = await readManifestConfig(root);
@@ -4864,6 +4877,8 @@ export const assertLegacyWriterCoverage = async (controlRoot, {
   let inventoryAttempts = 0;
   let lastInventoryError = null;
   let retryStartedAt = null;
+  const inventoryFailures = [];
+  const inventoryRetryDelaysMs = [];
   const failInventory = (error, details = {}) => {
     fail(
       'writer_coverage_unknown',
@@ -4872,6 +4887,9 @@ export const assertLegacyWriterCoverage = async (controlRoot, {
         retryable: false,
         cause: error,
         inventoryAttempts,
+        inventoryTotalAttempts: inventoryBudget?.attempts ?? inventoryAttempts,
+        inventoryFailures: [...inventoryFailures],
+        inventoryRetryDelaysMs: [...inventoryRetryDelaysMs],
         ...(error?.inventoryTimedOut
           ? { inventoryTimedOut: true, stage: error.stage }
           : {}),
@@ -4881,24 +4899,44 @@ export const assertLegacyWriterCoverage = async (controlRoot, {
     );
   };
   for (let attempt = 1; attempt <= WRITER_INVENTORY_MAX_ATTEMPTS; attempt += 1) {
+    if (inventoryBudget && inventoryBudget.attempts >= inventoryBudget.maxAttempts) {
+      const error = Object.assign(
+        new Error('writer inventory startup attempt budget exhausted before a new coverage attempt'),
+        { code: 'writer_coverage_unknown', stage: 'inventory-startup-budget' },
+      );
+      failInventory(error, { inventoryBudgetExhausted: true });
+    }
     const timeoutMs = attempt === 1
       ? null
       : WRITER_INVENTORY_RETRY_BUDGET_MS - (performance.now() - retryStartedAt);
     if (timeoutMs !== null && timeoutMs <= 0) break;
     inventoryAttempts = attempt;
+    if (inventoryBudget) inventoryBudget.attempts += 1;
     try {
       activeWriters = await runWriterInventoryAttempt(writerInventory, root, timeoutMs);
       inventoryClosed = true;
       break;
     } catch (error) {
       lastInventoryError = error;
+      inventoryFailures.push(writerInventoryFailureDetails(error, attempt));
       if (
         !isTransientWriterInventoryError(error)
         || attempt === WRITER_INVENTORY_MAX_ATTEMPTS
       ) {
         failInventory(error);
       }
+      if (inventoryBudget && inventoryBudget.attempts >= inventoryBudget.maxAttempts) {
+        failInventory(error, { inventoryBudgetExhausted: true });
+      }
       if (attempt === 1) retryStartedAt = performance.now();
+      const remainingMs = WRITER_INVENTORY_RETRY_BUDGET_MS - (performance.now() - retryStartedAt);
+      const retryDelayMs = Math.min(
+        WRITER_INVENTORY_RETRY_BACKOFF_MS * (2 ** (attempt - 1)),
+        Math.max(0, Math.ceil(remainingMs)),
+      );
+      if (retryDelayMs <= 0) break;
+      inventoryRetryDelaysMs.push(retryDelayMs);
+      await delay(retryDelayMs);
     }
   }
   if (!inventoryClosed && lastInventoryError) {
@@ -4943,6 +4981,10 @@ export const assertLegacyWriterCoverage = async (controlRoot, {
     ok: true,
     version,
     inventoriedWriters: sameRootWriters.length,
+    inventoryAttempts,
+    inventoryTotalAttempts: inventoryBudget?.attempts ?? inventoryAttempts,
+    inventoryFailures: [...inventoryFailures],
+    inventoryRetryDelaysMs: [...inventoryRetryDelaysMs],
   };
 };
 
