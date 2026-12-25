@@ -85,6 +85,9 @@ const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const MODULE_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_WAIT_MS = 5_000;
+export const DEFAULT_STARTUP_PROGRESS_WAIT_MS = DEFAULT_WAIT_MS + 15_000;
+const STARTUP_HEARTBEAT_MS = 250;
+const MAX_DAEMON_STDERR_CHARS = 16 * 1024;
 const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 const COORDINATOR_CONTROL_RUN = 'coordinator-control';
 const DEFAULT_ENDPOINT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -151,6 +154,7 @@ const endpointPaths = async (controlRoot, runtimeBaseDir = null) => {
     credentialPath: path.join(layout.runtimeDir, 'cred.json'),
     infoPath: path.join(layout.runtimeDir, 'endpoint'),
     lockPath: path.join(layout.runtimeDir, 'owner'),
+    startupPath: path.join(layout.runtimeDir, 'startup'),
   };
 };
 
@@ -349,6 +353,57 @@ const readJsonPrivate = async (target, code) => {
   }
 };
 
+const writeStartupProgress = async (paths, {
+  startupId,
+  stage,
+  error = null,
+}) => {
+  if (!startupId) return;
+  await atomicPrivateWrite(paths.startupPath, {
+    version: 1,
+    startupId,
+    pid: process.pid,
+    stage,
+    updatedAt: new Date().toISOString(),
+    ...(error ? {
+      error: {
+        code: String(error?.code || 'coordinator_unavailable'),
+        message: String(error?.message || error).slice(0, 2_000),
+        retryable: error?.retryable === true,
+      },
+    } : {}),
+  });
+};
+
+const readStartupProgress = async (paths) => {
+  try {
+    const record = await readJsonPrivate(paths.startupPath, 'coordinator_unavailable');
+    if (
+      record?.version !== 1
+      || typeof record.startupId !== 'string'
+      || !record.startupId
+      || !Number.isSafeInteger(record.pid)
+      || record.pid <= 0
+      || typeof record.stage !== 'string'
+      || !Number.isFinite(Date.parse(record.updatedAt))
+    ) {
+      return null;
+    }
+    return record;
+  } catch {
+    return null;
+  }
+};
+
+const removeStartupProgress = async (paths, startupId) => {
+  if (!startupId) return;
+  const record = await readStartupProgress(paths);
+  if (record?.startupId !== startupId) return;
+  await unlink(paths.startupPath).catch((error) => {
+    if (error?.code !== 'ENOENT') throw error;
+  });
+};
+
 const processAlive = (pid) => {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -359,27 +414,65 @@ const processAlive = (pid) => {
   }
 };
 
-const spawnCapture = async (command, args, { timeoutMs = 5_000, env = process.env } = {}) => new Promise((resolve) => {
+const inventoryAbortError = (signal) => {
+  const error = new Error('writer inventory was aborted');
+  error.name = 'AbortError';
+  error.cause = signal?.reason;
+  return error;
+};
+
+const throwIfInventoryAborted = (signal) => {
+  if (signal?.aborted) throw inventoryAbortError(signal);
+};
+
+const spawnCapture = async (command, args, {
+  timeoutMs = 5_000,
+  env = process.env,
+  signal = null,
+} = {}) => new Promise((resolve) => {
+  if (signal?.aborted) {
+    resolve({ ok: false, output: '', failureKind: 'aborted' });
+    return;
+  }
   const child = spawn(command, args, {
     stdio: ['ignore', 'pipe', 'ignore'],
     env,
   });
   let output = '';
   let settled = false;
+  let failureKind = null;
+  let timer = null;
   const finish = (result) => {
     if (settled) return;
     settled = true;
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
     resolve(result);
   };
-  const timer = setTimeout(() => {
-    child.kill('SIGKILL');
-    finish({ ok: false, output });
-  }, timeoutMs);
+  const terminate = (kind) => {
+    if (settled) return;
+    failureKind = kind;
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      finish({ ok: false, output, failureKind: kind });
+    }
+  };
+  const onAbort = () => terminate('aborted');
+  signal?.addEventListener('abort', onAbort, { once: true });
+  timer = setTimeout(() => terminate('timeout'), timeoutMs);
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => { output += chunk; });
-  child.on('error', () => finish({ ok: false, output }));
-  child.on('close', (code) => finish({ ok: code === 0, output }));
+  child.on('error', () => finish({
+    ok: false,
+    output,
+    failureKind: failureKind || 'spawn',
+  }));
+  child.on('close', (code) => finish({
+    ok: !failureKind && code === 0,
+    output,
+    ...(failureKind ? { failureKind } : {}),
+  }));
 });
 
 const processStartToken = async (pid) => {
@@ -390,15 +483,21 @@ const processStartToken = async (pid) => {
 
 const strongProcessIdentityInventory = async (
   pids,
-  { platform = process.platform } = {},
+  { platform = process.platform, signal = null } = {},
 ) => {
+  throwIfInventoryAborted(signal);
   const tokens = new Map();
   if (pids.length === 0) return { tokens, trusted: true };
-  if (platform === 'darwin') return readDarwinProcessStartTokens(pids);
+  if (platform === 'darwin') {
+    const inventory = await readDarwinProcessStartTokens(pids, { signal });
+    throwIfInventoryAborted(signal);
+    return inventory;
+  }
   if (platform === 'linux') {
     await Promise.all(pids.map(async (pid) => {
       tokens.set(pid, await readLinuxProcessStartToken(pid));
     }));
+    throwIfInventoryAborted(signal);
     return { tokens, trusted: true };
   }
   if (platform === 'win32' && isNativeWindows()) {
@@ -430,7 +529,8 @@ const processTableEnvironment = () => (
     : process.env
 );
 
-const processListSnapshot = async () => {
+const processListSnapshot = async (signal = null) => {
+  throwIfInventoryAborted(signal);
   if (isNativeWindows()) {
     const snapshot = await readWindowsInventorySnapshot();
     if (!snapshot.ok) return { ok: false, processes: [], pids: [] };
@@ -445,7 +545,9 @@ const processListSnapshot = async () => {
   }
   const result = await spawnCapture('ps', ['-axo', 'pid=,command='], {
     env: processTableEnvironment(),
+    signal,
   });
+  throwIfInventoryAborted(signal);
   if (!result.ok) return { ok: false, processes: [], pids: [] };
   const processes = [];
   for (const line of result.output.split('\n')) {
@@ -471,7 +573,8 @@ const processListSnapshot = async () => {
   };
 };
 
-const processKernelNameSnapshot = async () => {
+const processKernelNameSnapshot = async (signal = null) => {
+  throwIfInventoryAborted(signal);
   if (isNativeWindows()) {
     const snapshot = latestWindowsInventorySnapshot() || await readWindowsInventorySnapshot();
     if (!snapshot.ok) {
@@ -491,7 +594,9 @@ const processKernelNameSnapshot = async () => {
   }
   const result = await spawnCapture('ps', ['-axo', 'pid=,ucomm='], {
     env: processTableEnvironment(),
+    signal,
   });
+  throwIfInventoryAborted(signal);
   if (!result.ok) {
     return { ok: false, names: new Map(), pids: [] };
   }
@@ -558,10 +663,13 @@ const requireArgvObservation = ({
 }) => {
   const normalized = normalizeArgvObservation(observation);
   if (platform === 'linux' && normalized.state !== 'ok') {
+    const reason = ['ENOENT', 'ESRCH', 'process_exited'].includes(normalized.reason)
+      ? 'process_exited'
+      : normalized.reason || normalized.state;
     coordinatorFailure(
       'writer_coverage_unknown',
       `Node process argv is ${normalized.state} for pid ${pid} on Linux; writer coverage is unknown`,
-      { retryable: false, pid, reason: normalized.reason || normalized.state },
+      { retryable: false, pid, reason },
     );
   }
   if (platform !== 'darwin' && normalized.state === 'unsupported') {
@@ -574,7 +682,8 @@ const requireArgvObservation = ({
   return normalized;
 };
 
-const processArgv = async (pid, { platform = process.platform } = {}) => {
+const processArgv = async (pid, { platform = process.platform, signal = null } = {}) => {
+  throwIfInventoryAborted(signal);
   if (platform === 'win32' && isNativeWindows()) {
     const snapshot = latestWindowsInventorySnapshot() || await readWindowsInventorySnapshot();
     if (!snapshot?.ok) return { state: 'missing', reason: 'windows_inventory_unavailable' };
@@ -590,8 +699,9 @@ const processArgv = async (pid, { platform = process.platform } = {}) => {
   }
   let source;
   try {
-    source = await readFile(`/proc/${pid}/cmdline`);
+    source = await readFile(`/proc/${pid}/cmdline`, signal ? { signal } : undefined);
   } catch (error) {
+    if (signal?.aborted) throw inventoryAbortError(signal);
     return { state: 'missing', reason: error?.code || error?.message || 'unreadable' };
   }
   if (!source || source.length === 0) {
@@ -843,9 +953,19 @@ const lsofPathMap = (output) => {
   return paths;
 };
 
+const darwinCwdObservation = (result, pid) => {
+  const cwd = lsofPathMap(result.output).get(pid);
+  if (cwd && path.isAbsolute(cwd)) return { state: 'ok', cwd };
+  let reason = 'lsof_cwd_unavailable';
+  if (result.failureKind === 'timeout') reason = 'lsof_cwd_timeout';
+  else if (result.ok) reason = 'lsof_cwd_miss';
+  else if (result.failureKind !== 'spawn' && !processAlive(pid)) reason = 'process_exited';
+  return { state: 'missing', reason };
+};
+
 const macExecutableMap = async (
   pids,
-  { command = '/usr/bin/python3' } = {},
+  { command = '/usr/bin/python3', signal = null } = {},
 ) => {
   if (pids.length === 0) return { executables: new Map(), trusted: true };
   const source = [
@@ -859,7 +979,8 @@ const macExecutableMap = async (
     "  if size>0: out[value]=buffer.value.decode('utf-8','replace')",
     'print(json.dumps(out))',
   ].join('\n');
-  const result = await spawnCapture(command, ['-c', source, ...pids.map(String)]);
+  const result = await spawnCapture(command, ['-c', source, ...pids.map(String)], { signal });
+  throwIfInventoryAborted(signal);
   if (!result.ok) return { executables: new Map(), trusted: false };
   try {
     const parsed = JSON.parse(result.output.trim() || '{}');
@@ -875,12 +996,15 @@ const macExecutableMap = async (
   }
 };
 
-const psExecutableMap = async (pids) => {
+const psExecutableMap = async (pids, signal = null) => {
+  throwIfInventoryAborted(signal);
   const executables = new Map();
   if (pids.length === 0) return { executables, trusted: true };
   const result = await spawnCapture('ps', ['-axo', 'pid=,ucomm='], {
     env: processTableEnvironment(),
+    signal,
   });
+  throwIfInventoryAborted(signal);
   if (!result.ok) return { executables, trusted: false };
   const requested = new Set(pids);
   for (const line of result.output.split('\n')) {
@@ -892,13 +1016,15 @@ const psExecutableMap = async (pids) => {
   return { executables, trusted: true };
 };
 
-const controlledExecutableInventory = async (pids, executableProbe) => {
+const controlledExecutableInventory = async (pids, executableProbe, signal = null) => {
   const executables = new Map();
   const observations = new Map();
   const misses = new Map();
   await Promise.all(pids.map(async (pid) => {
+    throwIfInventoryAborted(signal);
     try {
-      const observed = await executableProbe(pid);
+      const observed = await executableProbe(pid, { signal });
+      throwIfInventoryAborted(signal);
       if (typeof observed === 'string' && observed.trim()) {
         executables.set(pid, observed.trim());
         observations.set(pid, { source: 'controlled' });
@@ -929,6 +1055,7 @@ const controlledExecutableInventory = async (pids, executableProbe) => {
         );
       }
     } catch (error) {
+      if (signal?.aborted) throw inventoryAbortError(signal);
       misses.set(pid, error?.code || 'executable_probe_error');
     }
   }));
@@ -945,8 +1072,10 @@ const processExecutableInventory = async (pids, {
   platform = process.platform,
   darwinLsofCommand = DARWIN_LSOF,
   darwinLibprocCommand = '/usr/bin/python3',
+  signal = null,
 } = {}) => {
-  if (executableProbe) return controlledExecutableInventory(pids, executableProbe);
+  throwIfInventoryAborted(signal);
+  if (executableProbe) return controlledExecutableInventory(pids, executableProbe, signal);
   const executables = new Map();
   const observations = new Map();
   const misses = new Map();
@@ -972,16 +1101,21 @@ const processExecutableInventory = async (pids, {
   if (platform === 'linux') {
     await Promise.all(pids.map(async (pid) => {
       try {
-        const executable = await readlink(`/proc/${pid}/exe`);
+        const executable = await readlink(
+          `/proc/${pid}/exe`,
+          signal ? { signal } : undefined,
+        );
         if (executable) {
           executables.set(pid, executable);
           observations.set(pid, { source: 'proc-exe' });
         }
         else misses.set(pid, 'proc_exe_empty');
       } catch (error) {
+        if (signal?.aborted) throw inventoryAbortError(signal);
         misses.set(pid, error?.code || 'proc_exe_unreadable');
       }
     }));
+    throwIfInventoryAborted(signal);
     return { executables, observations, misses, trusted: true };
   }
   if (platform === 'darwin') {
@@ -994,7 +1128,8 @@ const processExecutableInventory = async (pids, {
         '-p',
         chunk.join(','),
         '-Fn',
-      ]);
+      ], { signal });
+      throwIfInventoryAborted(signal);
       if (result.output) {
         for (const [pid, executable] of lsofPathMap(result.output)) {
           executables.set(pid, executable);
@@ -1005,13 +1140,14 @@ const processExecutableInventory = async (pids, {
     const missing = pids.filter((pid) => !executables.has(pid));
     const fallback = await macExecutableMap(missing, {
       command: darwinLibprocCommand,
+      signal,
     });
     for (const [pid, executable] of fallback.executables) {
       executables.set(pid, executable);
       observations.set(pid, { source: 'libproc' });
     }
     const stillMissing = pids.filter((pid) => !executables.has(pid));
-    const psFallback = await psExecutableMap(stillMissing);
+    const psFallback = await psExecutableMap(stillMissing, signal);
     for (const [pid, executable] of psFallback.executables) {
       executables.set(pid, executable);
       observations.set(pid, { source: 'darwin-ucomm' });
@@ -1060,7 +1196,11 @@ const normalizeCwdObservation = (observation) => {
   };
 };
 
-const processCwdObservation = async (pid, { platform = process.platform } = {}) => {
+const processCwdObservation = async (pid, {
+  platform = process.platform,
+  signal = null,
+} = {}) => {
+  throwIfInventoryAborted(signal);
   if (platform === 'win32' && isNativeWindows()) {
     const snapshot = latestWindowsInventorySnapshot() || await readWindowsInventorySnapshot();
     if (!snapshot?.ok) return { state: 'missing', reason: 'windows_inventory_unavailable' };
@@ -1071,11 +1211,12 @@ const processCwdObservation = async (pid, { platform = process.platform } = {}) 
   }
   if (platform === 'linux') {
     try {
-      const cwd = await readlink(`/proc/${pid}/cwd`);
+      const cwd = await readlink(`/proc/${pid}/cwd`, signal ? { signal } : undefined);
       return path.isAbsolute(cwd)
         ? { state: 'ok', cwd }
         : { state: 'missing', reason: 'invalid_procfs_cwd' };
     } catch (error) {
+      if (signal?.aborted) throw inventoryAbortError(signal);
       return { state: 'missing', reason: error?.code || error?.message || 'unreadable_cwd' };
     }
   }
@@ -1087,11 +1228,9 @@ const processCwdObservation = async (pid, { platform = process.platform } = {}) 
       '-p',
       String(pid),
       '-Fn',
-    ]);
-    const cwd = lsofPathMap(result.output).get(pid);
-    return result.ok && cwd && path.isAbsolute(cwd)
-      ? { state: 'ok', cwd }
-      : { state: 'missing', reason: result.ok ? 'lsof_cwd_miss' : 'lsof_cwd_unavailable' };
+    ], { signal });
+    throwIfInventoryAborted(signal);
+    return darwinCwdObservation(result, pid);
   }
   return { state: 'unsupported', platform };
 };
@@ -1099,10 +1238,20 @@ const processCwdObservation = async (pid, { platform = process.platform } = {}) 
 const requireCwdObservation = ({ observation, pid, platform }) => {
   const normalized = normalizeCwdObservation(observation);
   if (normalized.state !== 'ok') {
+    const reason = ['ENOENT', 'ESRCH', 'lsof_cwd_miss', 'process_exited'].includes(
+      normalized.reason,
+    )
+      ? 'process_exited'
+      : normalized.reason || normalized.state;
     coordinatorFailure(
       'writer_coverage_unknown',
       `Node process cwd is ${normalized.state} for pid ${pid} on ${platform}; writer coverage is unknown`,
-      { retryable: false, pid, reason: normalized.reason || normalized.state },
+      {
+        retryable: false,
+        pid,
+        reason,
+        ...(reason === 'lsof_cwd_timeout' ? { transient: true } : {}),
+      },
     );
   }
   return normalized;
@@ -1165,6 +1314,8 @@ const commandLooksLikeNode = (command) => {
   }
 };
 
+const NPM_WRAPPER_TITLE_RE = /^(?:npm|npx)(?:\s|$)/;
+
 const isDirectRelayEntryExecution = async (command, {
   cwd,
   executable,
@@ -1182,7 +1333,13 @@ const isDirectRelayEntryExecution = async (command, {
       )
     );
   if (!visibleFromArgv && !visibleNodeCommand(rawCommand, executable)) {
-    return { ambiguous: true, writer: true };
+    // npm and npx replace their command line with `npm …` / `npx …`. The wrapper never writes
+    // the repository itself (relay does not set a process title) and whatever it starts is a
+    // separate process with a command line of its own. Any other hidden command line stays a
+    // possible writer.
+    return NPM_WRAPPER_TITLE_RE.test(rawCommand)
+      ? { ambiguous: false, writer: false }
+      : { ambiguous: true, writer: true };
   }
   const tokens = Array.isArray(argv) && argv.length > 0
     ? argv.map((value) => ({ value: String(value) }))
@@ -1276,12 +1433,15 @@ export const discoverLegacyWriterInventory = async ({
   executableProbe = null,
   platform = process.platform,
   darwinLsofCommand = DARWIN_LSOF,
+  darwinCwdCommand = DARWIN_LSOF,
   darwinLibprocCommand = '/usr/bin/python3',
   strongIdentityInventory = strongProcessIdentityInventory,
   argvProbe = processArgv,
   cwdProbe = processCwdObservation,
   onInventoryBarrier = null,
+  signal = null,
 } = {}) => {
+  throwIfInventoryAborted(signal);
   if (platform === 'win32' && !isNativeWindows()) {
     coordinatorFailure(
       'writer_coverage_unknown',
@@ -1290,14 +1450,17 @@ export const discoverLegacyWriterInventory = async ({
     );
   }
   const fireBarrier = async (stage, details = {}) => {
+    throwIfInventoryAborted(signal);
     if (typeof onInventoryBarrier === 'function') {
       await onInventoryBarrier(stage, details);
     }
+    throwIfInventoryAborted(signal);
   };
   // Parse capabilities before taking the first PID snapshot. Otherwise the
   // one-shot `node --help` probe appears as transient process churn.
   await nodeOptionCapabilities();
-  const initialList = await processListSnapshot();
+  throwIfInventoryAborted(signal);
+  const initialList = await processListSnapshot(signal);
   if (!initialList.ok) {
     coordinatorFailure(
       'writer_coverage_unknown',
@@ -1310,7 +1473,7 @@ export const discoverLegacyWriterInventory = async ({
   );
   const inventoriedPids = initialList.pids;
   const inventoriedPidSet = new Set(inventoriedPids);
-  const initialKernelNames = await processKernelNameSnapshot();
+  const initialKernelNames = await processKernelNameSnapshot(signal);
   if (!initialKernelNames.ok) {
     coordinatorFailure(
       'writer_coverage_unknown',
@@ -1360,6 +1523,7 @@ export const discoverLegacyWriterInventory = async ({
         .join(',')}] removed=[]`,
       {
         retryable: false,
+        transient: true,
         difference: {
           added: addedInitialNodePids.map(({ pid }) => pid),
           removed: [],
@@ -1405,6 +1569,7 @@ export const discoverLegacyWriterInventory = async ({
           .join(',')}]`,
         {
           retryable: false,
+          transient: true,
           difference: {
             added: added.map(({ pid }) => pid),
             removed,
@@ -1419,7 +1584,7 @@ export const discoverLegacyWriterInventory = async ({
       coordinatorFailure(
         'writer_coverage_unknown',
         `command fingerprint changed at ${stage} for pid ${pid}`,
-        { retryable: false, pid, stage },
+        { retryable: false, transient: true, pid, stage },
       );
     }
     return commands;
@@ -1469,6 +1634,7 @@ export const discoverLegacyWriterInventory = async ({
         .join(',')}]`,
       {
         retryable: false,
+        transient: true,
         difference: {
           added: added.map(({ pid }) => pid),
           removed,
@@ -1598,7 +1764,7 @@ export const discoverLegacyWriterInventory = async ({
           coordinatorFailure(
             'writer_coverage_unknown',
             `Darwin process owner uid changed at ${stage} for pid ${pid}`,
-            { retryable: false, stage, pid },
+            { retryable: false, transient: true, stage, pid },
           );
         }
       } else if (initialOwnerUids.has(pid)) {
@@ -1606,14 +1772,14 @@ export const discoverLegacyWriterInventory = async ({
           coordinatorFailure(
             'writer_coverage_unknown',
             `Darwin process owner uid changed at ${stage} for pid ${pid}`,
-            { retryable: false, stage, pid },
+            { retryable: false, transient: true, stage, pid },
           );
         }
       } else if (excluded) {
         coordinatorFailure(
           'writer_coverage_unknown',
           `Darwin process owner uid changed at ${stage} for pid ${pid}`,
-          { retryable: false, stage, pid },
+          { retryable: false, transient: true, stage, pid },
         );
       }
     }
@@ -1624,32 +1790,23 @@ export const discoverLegacyWriterInventory = async ({
     if (cwdProbe === processCwdObservation && platform === 'darwin') {
       for (let offset = 0; offset < pids.length; offset += 128) {
         const chunk = pids.slice(offset, offset + 128);
-        const result = await spawnCapture(DARWIN_LSOF, [
+        const result = await spawnCapture(darwinCwdCommand, [
           '-a',
           '-d',
           'cwd',
           '-p',
           chunk.join(','),
           '-Fn',
-        ]);
-        const paths = result.ok ? lsofPathMap(result.output) : new Map();
+        ], { signal });
+        throwIfInventoryAborted(signal);
         for (const pid of chunk) {
-          const cwd = paths.get(pid);
-          observations.set(
-            pid,
-            result.ok && cwd && path.isAbsolute(cwd)
-              ? { state: 'ok', cwd }
-              : {
-                  state: 'missing',
-                  reason: result.ok ? 'lsof_cwd_miss' : 'lsof_cwd_unavailable',
-                },
-          );
+          observations.set(pid, darwinCwdObservation(result, pid));
         }
       }
       return observations;
     }
     for (const pid of pids) {
-      observations.set(pid, await cwdProbe(pid, { platform }));
+      observations.set(pid, await cwdProbe(pid, { platform, signal }));
     }
     return observations;
   };
@@ -1658,7 +1815,7 @@ export const discoverLegacyWriterInventory = async ({
   });
   const initialIdentity = await strongIdentityInventory(
     initialNodePids,
-    { platform },
+    { platform, signal },
   );
   if (!initialIdentity.trusted) {
     coordinatorFailure(
@@ -1676,6 +1833,7 @@ export const discoverLegacyWriterInventory = async ({
     platform,
     darwinLsofCommand,
     darwinLibprocCommand,
+    signal,
   });
   if (!executableInventory.trusted) {
     coordinatorFailure(
@@ -1684,16 +1842,16 @@ export const discoverLegacyWriterInventory = async ({
       { retryable: false },
     );
   }
-  const probedList = await processListSnapshot();
+  const probedList = await processListSnapshot(signal);
   assertProcessListClosed(probedList, 'post-executable-probe');
-  const probedKernelNames = await processKernelNameSnapshot();
+  const probedKernelNames = await processKernelNameSnapshot(signal);
   assertKernelNamesClosed(
     probedKernelNames,
     'post-executable-probe-kernel-identity',
   );
   const probedIdentity = await strongIdentityInventory(
     initialNodePids,
-    { platform },
+    { platform, signal },
   );
   if (!probedIdentity.trusted) {
     coordinatorFailure(
@@ -1712,14 +1870,13 @@ export const discoverLegacyWriterInventory = async ({
     const afterToken = probedIdentity.tokens.get(pid);
     const observation = executableInventory.observations.get(pid);
     if (!executable) {
+      const reason = processAlive(pid)
+        ? executableInventory.misses.get(pid) || 'executable_identity_unknown'
+        : 'process_exited_before_executable_probe';
       coordinatorFailure(
         'writer_coverage_unknown',
-        `process executable identity is unavailable for live pid ${pid}: ${
-          processAlive(pid)
-            ? executableInventory.misses.get(pid) || 'executable_identity_unknown'
-            : 'process_exited_before_executable_probe'
-        }`,
-        { retryable: false, pid },
+        `process executable identity is unavailable for live pid ${pid}: ${reason}`,
+        { retryable: false, pid, reason },
       );
     }
     let reason = null;
@@ -1752,7 +1909,7 @@ export const discoverLegacyWriterInventory = async ({
   ));
   const finalIdentity = await strongIdentityInventory(
     initialNodePids,
-    { platform },
+    { platform, signal },
   );
   if (!finalIdentity.trusted) {
     coordinatorFailure(
@@ -1788,12 +1945,12 @@ export const discoverLegacyWriterInventory = async ({
     );
   }
 
-  const classificationList = await processListSnapshot();
+  const classificationList = await processListSnapshot(signal);
   const classificationCommands = assertProcessListClosed(
     classificationList,
     'before-writer-classification',
   );
-  const classificationKernelNames = await processKernelNameSnapshot();
+  const classificationKernelNames = await processKernelNameSnapshot(signal);
   assertKernelNamesClosed(
     classificationKernelNames,
     'before-writer-classification-kernel-identity',
@@ -1806,12 +1963,13 @@ export const discoverLegacyWriterInventory = async ({
     const command = classificationCommands.get(pid) || null;
     if (!command) {
       await fireBarrier('command-miss', { pid, command });
-      const rebindIdentity = await strongIdentityInventory([pid], { platform });
+      const rebindIdentity = await strongIdentityInventory([pid], { platform, signal });
       const rebindExecutable = await processExecutableInventory([pid], {
         executableProbe,
         platform,
         darwinLsofCommand,
         darwinLibprocCommand,
+        signal,
       });
       coordinatorFailure(
         'writer_coverage_unknown',
@@ -1831,7 +1989,7 @@ export const discoverLegacyWriterInventory = async ({
     });
     const cwd = cwdObservation.cwd;
     const argvObservation = requireArgvObservation({
-      observation: await argvProbe(pid, { platform }),
+      observation: await argvProbe(pid, { platform, signal }),
       pid,
       platform,
     });
@@ -1870,12 +2028,12 @@ export const discoverLegacyWriterInventory = async ({
     pids: [...verifiedExecutables.keys()],
   });
 
-  const finalList = await processListSnapshot();
+  const finalList = await processListSnapshot(signal);
   const finalCommands = assertProcessListClosed(
     finalList,
     'before-final-identity-rebind',
   );
-  const finalKernelNames = await processKernelNameSnapshot();
+  const finalKernelNames = await processKernelNameSnapshot(signal);
   assertKernelNamesClosed(
     finalKernelNames,
     'before-final-identity-rebind-kernel-identity',
@@ -1883,13 +2041,14 @@ export const discoverLegacyWriterInventory = async ({
   const decisionPids = [...verifiedExecutables.keys()];
   const decisionIdentity = await strongIdentityInventory(
     initialNodePids,
-    { platform },
+    { platform, signal },
   );
   const decisionExecutables = await processExecutableInventory(verifiedNodePids, {
     executableProbe,
     platform,
     darwinLsofCommand,
     darwinLibprocCommand,
+    signal,
   });
   if (!decisionIdentity.trusted || !decisionExecutables.trusted) {
     coordinatorFailure(
@@ -1954,19 +2113,20 @@ export const discoverLegacyWriterInventory = async ({
     });
     const cwd = cwdObservation.cwd;
     const argvObservation = requireArgvObservation({
-      observation: await argvProbe(pid, { platform }),
+      observation: await argvProbe(pid, { platform, signal }),
       pid,
       platform,
     });
     const argv = argvObservation.state === 'ok' ? argvObservation.argv : null;
     if (!command) {
       await fireBarrier('command-miss', { pid, command: null });
-      const rebindIdentity = await strongIdentityInventory([pid], { platform });
+      const rebindIdentity = await strongIdentityInventory([pid], { platform, signal });
       const rebindExecutable = await processExecutableInventory([pid], {
         executableProbe,
         platform,
         darwinLsofCommand,
         darwinLibprocCommand,
+        signal,
       });
       coordinatorFailure(
         'writer_coverage_unknown',
@@ -1983,7 +2143,7 @@ export const discoverLegacyWriterInventory = async ({
       coordinatorFailure(
         'writer_coverage_unknown',
         `raw argv changed at the inventory decision boundary for pid ${pid}`,
-        { retryable: false, pid },
+        { retryable: false, transient: true, pid },
       );
     }
     if (cwdObservation.cwd !== initialCwdObservation.cwd) {
@@ -2025,7 +2185,7 @@ export const discoverLegacyWriterInventory = async ({
 
   const postDecisionIdentity = await strongIdentityInventory(
     initialNodePids,
-    { platform },
+    { platform, signal },
   );
   if (!postDecisionIdentity.trusted) {
     coordinatorFailure(
@@ -2040,6 +2200,7 @@ export const discoverLegacyWriterInventory = async ({
     platform,
     darwinLsofCommand,
     darwinLibprocCommand,
+    signal,
   });
   if (!postDecisionExecutables.trusted) {
     coordinatorFailure(
@@ -2056,7 +2217,7 @@ export const discoverLegacyWriterInventory = async ({
     const nodeRecord = isNodeExecutablePath(record.executable);
     let reason = null;
     if (!isStrongProcessStartToken(token, { platform })) {
-      reason = 'process_identity_unavailable';
+      reason = processAlive(pid) ? 'process_identity_unavailable' : 'process_exited';
     } else if (token && token !== record.startToken) {
       reason = 'process_identity_changed';
     } else if (nodeRecord && !executable) {
@@ -2079,12 +2240,12 @@ export const discoverLegacyWriterInventory = async ({
     }
   }
 
-  const postDecisionList = await processListSnapshot();
+  const postDecisionList = await processListSnapshot(signal);
   const postDecisionCommands = assertProcessListClosed(
     postDecisionList,
     'post-decision',
   );
-  const postDecisionKernelNames = await processKernelNameSnapshot();
+  const postDecisionKernelNames = await processKernelNameSnapshot(signal);
   assertKernelNamesClosed(
     postDecisionKernelNames,
     'post-decision-kernel-identity',
@@ -2118,7 +2279,7 @@ export const discoverLegacyWriterInventory = async ({
     });
     const postCwd = postCwdObservation.cwd;
     const postArgvObservation = requireArgvObservation({
-      observation: await argvProbe(pid, { platform }),
+      observation: await argvProbe(pid, { platform, signal }),
       pid,
       platform,
     });
@@ -2151,9 +2312,9 @@ export const discoverLegacyWriterInventory = async ({
     }
   }
 
-  const previousClosingList = await processListSnapshot();
+  const previousClosingList = await processListSnapshot(signal);
   assertProcessListClosed(previousClosingList, 'previous-closing-snapshot');
-  const previousClosingKernelNames = await processKernelNameSnapshot();
+  const previousClosingKernelNames = await processKernelNameSnapshot(signal);
   assertKernelNamesClosed(
     previousClosingKernelNames,
     'previous-closing-kernel-identity',
@@ -2161,19 +2322,19 @@ export const discoverLegacyWriterInventory = async ({
   await fireBarrier('after-previous-closing-pid-kernel-snapshot', {
     pids: [...verifiedExecutables.keys()],
   });
-  const closingList = await processListSnapshot();
+  const closingList = await processListSnapshot(signal);
   const closingCommands = assertProcessListClosed(
     closingList,
     'authoritative-closure',
   );
-  const closingKernelNames = await processKernelNameSnapshot();
+  const closingKernelNames = await processKernelNameSnapshot(signal);
   assertKernelNamesClosed(
     closingKernelNames,
     'authoritative-closure-kernel-identity',
   );
   const closingIdentity = await strongIdentityInventory(
     initialNodePids,
-    { platform },
+    { platform, signal },
   );
   if (!closingIdentity.trusted) {
     coordinatorFailure(
@@ -2188,6 +2349,7 @@ export const discoverLegacyWriterInventory = async ({
     platform,
     darwinLsofCommand,
     darwinLibprocCommand,
+    signal,
   });
   if (!closingExecutables.trusted) {
     coordinatorFailure(
@@ -2208,7 +2370,7 @@ export const discoverLegacyWriterInventory = async ({
   const closingArgv = new Map();
   for (const pid of finalNodePids) {
     closingArgv.set(pid, requireArgvObservation({
-      observation: await argvProbe(pid, { platform }),
+      observation: await argvProbe(pid, { platform, signal }),
       pid,
       platform,
     }));
@@ -2297,7 +2459,7 @@ export const discoverLegacyWriterInventory = async ({
 
   const terminalIdentity = await strongIdentityInventory(
     initialNodePids,
-    { platform },
+    { platform, signal },
   );
   if (!terminalIdentity.trusted) {
     coordinatorFailure(
@@ -2312,6 +2474,7 @@ export const discoverLegacyWriterInventory = async ({
     platform,
     darwinLsofCommand,
     darwinLibprocCommand,
+    signal,
   });
   if (!terminalExecutables.trusted) {
     coordinatorFailure(
@@ -2330,13 +2493,13 @@ export const discoverLegacyWriterInventory = async ({
       platform,
     }));
     terminalArgv.set(pid, requireArgvObservation({
-      observation: await argvProbe(pid, { platform }),
+      observation: await argvProbe(pid, { platform, signal }),
       pid,
       platform,
     }));
   }
-  const terminalKernelNames = await processKernelNameSnapshot();
-  const terminalList = await processListSnapshot();
+  const terminalKernelNames = await processKernelNameSnapshot(signal);
+  const terminalList = await processListSnapshot(signal);
   assertKernelNamesClosed(
     terminalKernelNames,
     'terminal-seal-kernel-identity',
@@ -2349,7 +2512,7 @@ export const discoverLegacyWriterInventory = async ({
   if (platform === 'darwin') {
     terminalSealIdentity = await strongIdentityInventory(
       initialNodePids,
-      { platform },
+      { platform, signal },
     );
     if (!terminalSealIdentity.trusted) {
       coordinatorFailure(
@@ -4482,9 +4645,27 @@ export const startCoordinator = async ({
   endpointTtlMs = DEFAULT_ENDPOINT_TTL_MS,
   store = null,
   writerInventory = discoverLegacyWriterInventory,
+  startupId = null,
   ...options
 } = {}) => {
   const paths = await endpointPaths(controlRoot, runtimeBaseDir);
+  const runStartupStage = async (stage, operation) => {
+    if (!startupId) return operation();
+    await writeStartupProgress(paths, { startupId, stage });
+    let heartbeatWrite = null;
+    const heartbeat = setInterval(() => {
+      if (heartbeatWrite) return;
+      heartbeatWrite = writeStartupProgress(paths, { startupId, stage })
+        .catch(() => {})
+        .finally(() => { heartbeatWrite = null; });
+    }, STARTUP_HEARTBEAT_MS);
+    try {
+      return await operation();
+    } finally {
+      clearInterval(heartbeat);
+      if (heartbeatWrite) await heartbeatWrite;
+    }
+  };
   const generation = randomUUID();
   const boundedEndpointTtlMs = Number.isFinite(endpointTtlMs)
     ? Math.max(1_000, Math.min(endpointTtlMs, 7 * 24 * 60 * 60 * 1000))
@@ -4503,11 +4684,17 @@ export const startCoordinator = async ({
       { retryable: true, ownerPid: legacyOwner.ownerPid },
     );
   }
-  await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
-  await ensureBindingLedger(paths.controlRoot);
-  const admissionLock = await acquireRepoLock(
-    paths.controlRoot,
-    `collab-coordinator-admission:${process.pid}`,
+  await runStartupStage(
+    'inventory-initial',
+    () => assertLegacyWriterCoverage(paths.controlRoot, { writerInventory }),
+  );
+  await runStartupStage('binding-ledger', () => ensureBindingLedger(paths.controlRoot));
+  const admissionLock = await runStartupStage(
+    'admission-lock',
+    () => acquireRepoLock(
+      paths.controlRoot,
+      `collab-coordinator-admission:${process.pid}`,
+    ),
   );
   if (!admissionLock.ok) {
     coordinatorFailure(
@@ -4519,18 +4706,27 @@ export const startCoordinator = async ({
   let ownerStartToken;
   let admissionOperationError = null;
   try {
-    await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
-    // This bounded post-return scan closes the inventory callback boundary.
+    await runStartupStage(
+      'inventory-admission',
+      () => assertLegacyWriterCoverage(paths.controlRoot, { writerInventory }),
+    );
+    // This post-return scan closes the inventory callback boundary.
     // File-backed writes remain blocked by the same admission lock beyond it.
-    await assertLegacyWriterCoverage(paths.controlRoot, { writerInventory });
-    ownerStartToken = await collabStore.withCoordinatorAdmission({
-      controlRoot: paths.controlRoot,
-      lock: admissionLock,
-    }, async () => acquireOwnership(paths, generation, {
-      expiresAt,
-      ownerPrincipal: principalIdentity.id,
-      rootId,
-    }));
+    await runStartupStage(
+      'inventory-post-return',
+      () => assertLegacyWriterCoverage(paths.controlRoot, { writerInventory }),
+    );
+    ownerStartToken = await runStartupStage(
+      'ownership',
+      () => collabStore.withCoordinatorAdmission({
+        controlRoot: paths.controlRoot,
+        lock: admissionLock,
+      }, async () => acquireOwnership(paths, generation, {
+        expiresAt,
+        ownerPrincipal: principalIdentity.id,
+        rootId,
+      })),
+    );
   } catch (error) {
     admissionOperationError = error;
     throw error;
@@ -4558,9 +4754,14 @@ export const startCoordinator = async ({
     }
   }
   try {
-    return await startOwnedCoordinator({
-      paths, generation, ownerStartToken, expiresAt, principalIdentity, collabStore,
-    }, options);
+    const handle = await runStartupStage(
+      'endpoint-publication',
+      () => startOwnedCoordinator({
+        paths, generation, ownerStartToken, expiresAt, principalIdentity, collabStore,
+      }, options),
+    );
+    await removeStartupProgress(paths, startupId).catch(() => {});
+    return handle;
   } catch (error) {
     try {
       await removeEndpointFiles(paths, generation);
@@ -5090,7 +5291,7 @@ const startOwnedCoordinator = async ({
 };
 
 export const ensureCoordinator = async (controlRoot, {
-  timeoutMs = DEFAULT_WAIT_MS,
+  timeoutMs = DEFAULT_STARTUP_PROGRESS_WAIT_MS,
   autoStart = true,
   runtimeBaseDir = null,
   writerInventory = discoverLegacyWriterInventory,
@@ -5131,10 +5332,28 @@ export const ensureCoordinator = async (controlRoot, {
     );
   }
 
+  let spawnedChild = null;
+  let spawnedStartupId = null;
+  let daemonExit = null;
+  let daemonError = null;
+  let daemonStderr = '';
+  let followAnyStartup = Boolean(existingOwner);
+  let lastProgressAt = Date.now();
+  let lastProgressKey = null;
+  let lastStartupStage = null;
+
   // A concurrent start can publish ownership before it publishes the socket.
   // Give the existing process the same readiness window without launching a rival.
   if (!existingOwner) {
-    const args = [MODULE_PATH, '--serve', '--root', paths.controlRoot];
+    spawnedStartupId = randomUUID();
+    const args = [
+      MODULE_PATH,
+      '--serve',
+      '--root',
+      paths.controlRoot,
+      '--startup-id',
+      spawnedStartupId,
+    ];
     if (process.env.RELAY_COLLAB_HOST_CONFIG) {
       args.push('--host-config', process.env.RELAY_COLLAB_HOST_CONFIG);
     }
@@ -5143,16 +5362,95 @@ export const ensureCoordinator = async (controlRoot, {
     delete daemonEnv.RELAY_COLLAB_BROKER_TOKEN;
     delete daemonEnv.RELAY_COLLAB_HOST_CONFIG;
     delete daemonEnv.RELAY_COLLAB_HOST_CONFIG_GENERATION;
-    const child = spawn(process.execPath, args, {
+    spawnedChild = spawn(process.execPath, args, {
       detached: true,
-      stdio: 'ignore',
+      stdio: ['ignore', 'ignore', 'pipe'],
       env: daemonEnv,
     });
-    child.unref();
+    spawnedChild.stderr.setEncoding('utf8');
+    spawnedChild.stderr.on('data', (chunk) => {
+      daemonStderr = `${daemonStderr}${chunk}`.slice(-MAX_DAEMON_STDERR_CHARS);
+    });
+    spawnedChild.once('error', (error) => { daemonError = error; });
+    spawnedChild.once('close', (code, signal) => {
+      daemonExit = { code, signal };
+    });
+    spawnedChild.unref();
+    spawnedChild.stderr.unref?.();
+    lastProgressAt = Date.now();
   }
 
-  while (Date.now() - startedAt < timeoutMs) {
+  while (Date.now() - lastProgressAt < timeoutMs) {
     await sleep(20);
+    const progress = await readStartupProgress(paths);
+    const ownProgress = progress?.startupId === spawnedStartupId;
+    const followedProgress = ownProgress || followAnyStartup;
+    if (daemonError) {
+      coordinatorFailure(
+        'coordinator_unavailable',
+        `coordinator daemon could not start: ${daemonError.message}`,
+        {
+          retryable: true,
+          daemonPid: spawnedChild?.pid || null,
+          daemonExitCode: null,
+          daemonStderr: daemonStderr.trim(),
+          cause: daemonError,
+        },
+      );
+    }
+    if (daemonExit && daemonExit.code !== 0) {
+      const diagnostic = ownProgress && progress?.stage === 'failed'
+        ? progress.error?.message
+        : null;
+      coordinatorFailure(
+        'coordinator_unavailable',
+        `coordinator daemon ${spawnedChild?.pid || 'unknown'} exited with code ${daemonExit.code}: ${
+          diagnostic || daemonStderr.trim() || 'no daemon diagnostic was written'
+        }`,
+        {
+          retryable: true,
+          daemonPid: spawnedChild?.pid || null,
+          daemonExitCode: daemonExit.code,
+          daemonSignal: daemonExit.signal || null,
+          daemonStderr: daemonStderr.trim(),
+          startupStage: progress?.stage || lastStartupStage,
+        },
+      );
+    }
+    if (daemonExit?.code === 0) {
+      followAnyStartup = true;
+      spawnedChild = null;
+      daemonExit = null;
+    }
+    if (progress && followedProgress) {
+      lastStartupStage = progress.stage;
+      if (
+        progress.stage === 'failed'
+        && !spawnedChild
+        && (ownProgress || processAlive(progress.pid))
+      ) {
+        coordinatorFailure(
+          'coordinator_unavailable',
+          `coordinator startup failed at ${progress.stage}: ${
+            progress.error?.message || 'unknown daemon error'
+          }`,
+          {
+            retryable: true,
+            daemonPid: progress.pid,
+            daemonExitCode: null,
+            daemonStderr: daemonStderr.trim(),
+            startupStage: progress.stage,
+          },
+        );
+      }
+      if (processAlive(progress.pid)) {
+        const progressKey = `${progress.startupId}:${progress.updatedAt}:${progress.stage}`;
+        if (progressKey !== lastProgressKey) {
+          lastProgressKey = progressKey;
+          lastProgressAt = Date.now();
+        }
+      }
+    }
     try {
       const endpoint = await readCoordinatorEndpoint(controlRoot, { runtimeBaseDir });
       const ping = await callCoordinator(controlRoot, { kind: 'ping' }, {
@@ -5166,10 +5464,15 @@ export const ensureCoordinator = async (controlRoot, {
   }
   coordinatorFailure(
     'coordinator_unavailable',
-    existingOwner
-      ? `coordinator endpoint for pid ${ownership.ownerPid} did not become ready before the timeout`
-      : lastError?.message || 'coordinator did not become ready before the timeout',
-    { retryable: true, ...(existingOwner ? { ownerPid: ownership.ownerPid } : {}) },
+    `coordinator did not become ready; no startup progress for ${timeoutMs}ms${
+      lastStartupStage ? ` at ${lastStartupStage}` : ''
+    }${lastError?.message ? `: ${lastError.message}` : ''}`,
+    {
+      retryable: true,
+      ...(existingOwner ? { ownerPid: ownership.ownerPid } : {}),
+      startupStage: lastStartupStage,
+      ...(spawnedChild ? { daemonPid: spawnedChild.pid } : {}),
+    },
   );
 };
 
@@ -5178,6 +5481,7 @@ export const invokeCoordinator = async (controlRoot, {
   brokerToken = process.env.RELAY_COLLAB_BROKER_TOKEN || null,
 }, {
   timeoutMs = 5_000,
+  startupTimeoutMs = DEFAULT_STARTUP_PROGRESS_WAIT_MS,
   runtimeBaseDir = null,
   autoStart = process.env.RELAY_COLLAB_HOST_MANAGED !== '1',
 } = {}) => {
@@ -5194,7 +5498,7 @@ export const invokeCoordinator = async (controlRoot, {
     };
   }
   await ensureCoordinator(controlRoot, {
-    timeoutMs,
+    timeoutMs: startupTimeoutMs,
     autoStart,
     runtimeBaseDir,
   });
@@ -5284,6 +5588,7 @@ const parseArgs = (argv) => {
     else if (token === '--root') parsed.root = argv[++index];
     else if (token === '--host-config') parsed.hostConfig = argv[++index];
     else if (token === '--runtime-base-dir') parsed.runtimeBaseDir = argv[++index];
+    else if (token === '--startup-id') parsed.startupId = argv[++index];
   }
   return parsed;
 };
@@ -5307,11 +5612,13 @@ if (isMain) {
       handle = await startCoordinator({
         ...hostOptions,
         runtimeBaseDir: args.runtimeBaseDir || null,
+        startupId: args.startupId || null,
       });
     } else {
       handle = await startCoordinator({
         controlRoot: args.root,
         runtimeBaseDir: args.runtimeBaseDir || null,
+        startupId: args.startupId || null,
       });
     }
     const shutdown = async () => {
@@ -5322,6 +5629,17 @@ if (isMain) {
     process.on('SIGINT', shutdown);
   } catch (error) {
     if (error?.retryable && error?.code === 'coordinator_owned') process.exit(0);
+    if (args.startupId) {
+      const paths = await endpointPaths(args.root, args.runtimeBaseDir || null)
+        .catch(() => null);
+      if (paths) {
+        await writeStartupProgress(paths, {
+          startupId: args.startupId,
+          stage: 'failed',
+          error,
+        }).catch(() => {});
+      }
+    }
     process.stderr.write(`[relay-collab-coordinator] ${error?.message || String(error)}\n`);
     process.exit(1);
   }

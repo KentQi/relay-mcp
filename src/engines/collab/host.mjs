@@ -1215,12 +1215,13 @@ const runBrokerCommand = async ({
   process.env[COLLAB_HOST_CONFIG_ENV] = state.configPath;
   try {
     const {
+      DEFAULT_STARTUP_PROGRESS_WAIT_MS,
       callCoordinator,
       ensureCoordinator,
     } = await import('./coordinator.mjs');
     const endpoint = await ensureCoordinator(state.controlRoot, {
       runtimeBaseDir,
-      timeoutMs: 5_000,
+      timeoutMs: DEFAULT_STARTUP_PROGRESS_WAIT_MS,
     });
     const broker = await callCoordinator(state.controlRoot, {
       kind: 'broker_connect',

@@ -321,7 +321,7 @@ const installLiveProcessInventory = async (root, pids, { ucommOverride = null } 
     'if [ "$1" = "-axo" ] && [ "$2" = "pid=,ucomm=" ]; then',
     ...(ucommOverride
       ? [
-        `  for pid in ${pidList.replaceAll(' ', ',')}; do`,
+        `  for pid in ${pidList}; do`,
         `    echo "$pid ${ucommOverride}"`,
         '  done',
         '  exit 0',
@@ -2586,7 +2586,7 @@ test('coordinator_waits_for_a_live_owner_to_publish_the_endpoint', {
   skip: process.platform === 'win32'
     ? 'POSIX endpoint fixture (/bin/sleep sentinel) requires a POSIX kernel'
     : false,
-  timeout: 30_000,
+  timeout: 60_000,
 }, async () => {
   const root = await makeRoot();
   const { ensureCoordinator, stopCoordinatorDaemon } = await load(COORDINATOR_MODULE);
@@ -2604,15 +2604,15 @@ test('coordinator_waits_for_a_live_owner_to_publish_the_endpoint', {
       name: 'sleep',
       command: '/bin/sleep 30',
     }]);
-    const endpoint = await ensureCoordinator(root, { timeoutMs: 5_000 });
+    const endpoint = await ensureCoordinator(root);
     const heldPath = `${endpoint.infoPath}.held`;
     await rename(endpoint.infoPath, heldPath);
     restoreEndpoint = (async () => {
-      await sleep(250);
+      await sleep(6_000);
       await rename(heldPath, endpoint.infoPath);
     })();
 
-    const observed = await ensureCoordinator(root, { timeoutMs: 5_000 });
+    const observed = await ensureCoordinator(root);
     assert.equal(observed.ownerPid, endpoint.ownerPid);
     assert.equal(observed.generation, endpoint.generation);
   } finally {
@@ -2623,6 +2623,110 @@ test('coordinator_waits_for_a_live_owner_to_publish_the_endpoint', {
       const exited = new Promise((resolve) => sentinel.once('exit', resolve));
       sentinel.kill('SIGKILL');
       await Promise.race([exited, sleep(1_000)]);
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_startup_progress_survives_repo_lock_wait', {
+  skip: process.platform === 'win32'
+    ? 'POSIX endpoint fixture (/bin/sleep sentinel) requires a POSIX kernel'
+    : false,
+  timeout: 15_000,
+}, async () => {
+  const root = await makeRoot();
+  const { ensureCoordinator, stopCoordinatorDaemon } = await load(COORDINATOR_MODULE);
+  const clientInventoryEntered = deferred();
+  const releaseClientInventory = deferred();
+  let restoreProcessInventory = null;
+  let sentinel = null;
+  let lock = null;
+  let startup = null;
+  try {
+    sentinel = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await waitForSpawn(sentinel);
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: sentinel.pid,
+      name: 'sleep',
+      command: '/bin/sleep 30',
+    }]);
+    startup = ensureCoordinator(root, {
+      timeoutMs: 500,
+      writerInventory: async () => {
+        clientInventoryEntered.resolve();
+        await releaseClientInventory.promise;
+        return [];
+      },
+    }).then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+    await clientInventoryEntered.promise;
+    lock = await acquireRepoLock(root, 'coordinator-startup-progress-test');
+    assert.equal(lock.ok, true, lock.warning);
+    releaseClientInventory.resolve();
+    await sleep(1_200);
+    await lock.release();
+    lock = null;
+    const outcome = await startup;
+    assert.equal(outcome.error, undefined, String(outcome.error?.stack || outcome.error));
+    assert.ok(outcome.value?.ownerPid > 0);
+  } finally {
+    releaseClientInventory.resolve();
+    if (lock) await lock.release().catch(() => {});
+    if (startup) await startup;
+    await ensureCoordinator(root, {
+      timeoutMs: 5_000,
+      writerInventory: async () => [],
+    }).catch(() => {});
+    await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
+    restoreProcessInventory?.();
+    if (sentinel && sentinel.exitCode == null && sentinel.signalCode == null) {
+      sentinel.kill('SIGKILL');
+      await new Promise((resolve) => sentinel.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('coordinator_spawned_daemon_exit_fails_fast', {
+  skip: process.platform === 'win32'
+    ? 'POSIX endpoint fixture (/bin/sleep sentinel) requires a POSIX kernel'
+    : false,
+  timeout: 10_000,
+}, async () => {
+  const root = await makeRoot();
+  const { ensureCoordinator, stopCoordinatorDaemon } = await load(COORDINATOR_MODULE);
+  const previousHostConfig = process.env.RELAY_COLLAB_HOST_CONFIG;
+  let restoreProcessInventory = null;
+  let sentinel = null;
+  try {
+    sentinel = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await waitForSpawn(sentinel);
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: sentinel.pid,
+      name: 'sleep',
+      command: '/bin/sleep 30',
+    }]);
+    process.env.RELAY_COLLAB_HOST_CONFIG = path.join(root, 'missing-host-config.json');
+    const startedAt = Date.now();
+    const failure = await ensureCoordinator(root, {
+      timeoutMs: 3_000,
+      writerInventory: async () => [],
+    }).catch((error) => error);
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(failure?.code, 'coordinator_unavailable');
+    assert.ok(elapsedMs < 2_500, `daemon death took ${elapsedMs}ms to reach the caller`);
+    assert.equal(failure?.daemonExitCode, 1, JSON.stringify(failure));
+    assert.match(failure?.daemonStderr || '', /host|config|ENOENT|missing/i);
+  } finally {
+    if (previousHostConfig === undefined) delete process.env.RELAY_COLLAB_HOST_CONFIG;
+    else process.env.RELAY_COLLAB_HOST_CONFIG = previousHostConfig;
+    await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
+    restoreProcessInventory?.();
+    if (sentinel && sentinel.exitCode == null && sentinel.signalCode == null) {
+      sentinel.kill('SIGKILL');
+      await new Promise((resolve) => sentinel.once('exit', resolve));
     }
     await rm(root, { recursive: true, force: true });
   }
@@ -4730,10 +4834,7 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
 
     // The client drops its connection long before the response arrives. The command
     // stays delayed long enough for the replay below to be answered while the
-    // original is still in flight, and durable acceptance is observed through the
-    // store (as the control-plane part below does) instead of being guessed with a
-    // fixed sleep: on a loaded host the store write can outlast the disconnect, and
-    // a replay sent too early correctly answers `not_found`.
+    // original is still in flight.
     const disconnectTiming = process.platform === 'win32'
       ? { destroyAfterMs: 1_500, delayMs: 5_000 }
       : { destroyAfterMs: 150, delayMs: 2_000 };
@@ -4760,26 +4861,37 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
       },
     }).catch((error) => ({ ok: false, transportError: error?.message || String(error) }));
     assert.equal(disconnectedAccept.disconnected, true, JSON.stringify(disconnectedAccept));
-    let disconnectAcceptedAfterMs = -1;
-    // Poll no longer than the delay itself: once it has elapsed the replay is no
-    // longer answered in flight, which the next assertion reports.
-    const disconnectAcceptDeadline = Date.now() + disconnectTiming.delayMs;
-    while (disconnectAcceptedAfterMs < 0 && Date.now() < disconnectAcceptDeadline) {
-      const recovered = await store.recover('run-coordinator').catch(() => null);
-      if (
-        recovered?.state?.acceptedCommands?.['accepted-before-disconnect']?.receipt?.requestId
-        === 'request-disconnect'
-      ) {
-        disconnectAcceptedAfterMs = performance.now() - disconnectSentAt;
-      } else {
-        await sleep(5);
+    if (process.platform === 'win32') {
+      // Windows keeps the original fixed pause. On hosted Windows the slow command of
+      // the control-plane part below was not accepted in 2 of 4 CI runs with the store
+      // poll and in 1 of 2 with this pause, so the poll is not what makes it fail; the
+      // failure notes in that part record which step stalls.
+      await sleep(20);
+    } else {
+      // On a loaded host the store write can outlast the disconnect, and a replay
+      // sent too early correctly answers `not_found`: observe durable acceptance
+      // through the store instead of guessing with a fixed sleep.
+      let disconnectAcceptedAfterMs = -1;
+      // Poll no longer than the delay itself: once it has elapsed the replay is no
+      // longer answered in flight, which the next assertion reports.
+      const disconnectAcceptDeadline = Date.now() + disconnectTiming.delayMs;
+      while (disconnectAcceptedAfterMs < 0 && Date.now() < disconnectAcceptDeadline) {
+        const recovered = await store.recover('run-coordinator').catch(() => null);
+        if (
+          recovered?.state?.acceptedCommands?.['accepted-before-disconnect']?.receipt?.requestId
+          === 'request-disconnect'
+        ) {
+          disconnectAcceptedAfterMs = performance.now() - disconnectSentAt;
+        } else {
+          await sleep(5);
+        }
       }
+      assert.ok(disconnectAcceptedAfterMs >= 0, 'disconnected test command was not accepted durably');
+      assert.ok(
+        disconnectAcceptedAfterMs < disconnectTiming.delayMs,
+        `durable acceptance took ${disconnectAcceptedAfterMs.toFixed(1)}ms; the ${disconnectTiming.delayMs}ms delay has to outlast it so the replay is answered in flight`,
+      );
     }
-    assert.ok(disconnectAcceptedAfterMs >= 0, 'disconnected test command was not accepted durably');
-    assert.ok(
-      disconnectAcceptedAfterMs < disconnectTiming.delayMs,
-      `durable acceptance took ${disconnectAcceptedAfterMs.toFixed(1)}ms; the ${disconnectTiming.delayMs}ms delay has to outlast it so the replay is answered in flight`,
-    );
     const replayed = await callCoordinator(root, {
       kind: 'test_receipt',
       runId: 'run-coordinator',
@@ -4809,6 +4921,8 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
     const controlBudgetMs = windowsHost
       ? (process.env.CI ? 2_500 : 1_500)
       : 1_000;
+    const slowSentAt = performance.now();
+    const slowNotes = [];
     const slow = connectOnce({
       socketPath: endpoint.socketPath,
       token: endpoint.token,
@@ -4828,14 +4942,32 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
         },
         delayMs: slowDelayMs,
       },
-    });
+    }).then(
+      (value) => {
+        slowNotes.push(`answered after ${Math.round(performance.now() - slowSentAt)}ms`);
+        return value;
+      },
+      (error) => {
+        slowNotes.push(`failed after ${Math.round(performance.now() - slowSentAt)}ms: ${error?.code || ''} ${error?.message || error}`);
+        throw error;
+      },
+    );
     // Wait until the slow command is durably accepted (and therefore sleeping
     // on its delay) before starting the responsiveness measurement. Read the
     // store directly so the probe itself is not part of the control-plane load.
     let slowAccepted = false;
+    let slowProbes = 0;
+    let slowProbeNote = 'none';
+    let slowAcceptedKeys = '';
     const slowAcceptDeadline = Date.now() + (process.env.CI ? 5_000 : 2_000);
     while (!slowAccepted && Date.now() < slowAcceptDeadline) {
-      const recovered = await store.recover('run-coordinator').catch(() => null);
+      slowProbes += 1;
+      const recovered = await store.recover('run-coordinator').catch((error) => {
+        slowProbeNote = `${error?.code || ''} ${error?.message || error}`.trim();
+        return null;
+      });
+      const acceptedKeys = Object.keys(recovered?.state?.acceptedCommands || {}).join(',');
+      if (acceptedKeys !== slowAcceptedKeys) slowAcceptedKeys = acceptedKeys;
       if (
         recovered?.state?.acceptedCommands?.['slow-command']?.receipt?.requestId
         === 'request-slow'
@@ -4845,7 +4977,21 @@ test('coordinator_persists_accepted_commands_before_disconnect_and_control_plane
         await sleep(5);
       }
     }
-    assert.equal(slowAccepted, true, 'slow test command was not accepted before the control-plane probe');
+    // On failure the notes say which step stalled: the store reads, the
+    // connection, or the coordinator's acceptance write. A read half a second after
+    // the probes stopped tells whether the probes themselves were in its way.
+    if (!slowAccepted) {
+      await sleep(500);
+      const after = await store.recover('run-coordinator').catch(() => null);
+      slowNotes.push(`accepted 500ms after the probes stopped: ${
+        after?.state?.acceptedCommands?.['slow-command']?.receipt?.requestId === 'request-slow'
+      }`);
+    }
+    assert.equal(
+      slowAccepted,
+      true,
+      `slow test command was not accepted before the control-plane probe; probes=${slowProbes}; last probe error=${slowProbeNote}; accepted command keys=${slowAcceptedKeys || 'none'}; slow connection: ${slowNotes.join('; ') || 'still pending'}`,
+    );
     const startedAt = performance.now();
     const controlCall = (label, body) => callCoordinator(root, body, {
       timeoutMs: controlBudgetMs,
@@ -4890,9 +5036,11 @@ test('broker_connections_release_after_one_shot_calls_timeouts_and_stale_tokens'
   let handle = null;
   try {
     const {
+      DEFAULT_STARTUP_PROGRESS_WAIT_MS,
       invokeCoordinator,
       startCoordinator,
     } = await load(COORDINATOR_MODULE);
+    assert.equal(DEFAULT_STARTUP_PROGRESS_WAIT_MS, 20_000);
     const { CollabStore } = await load(STORE_MODULE);
     const store = new CollabStore({ controlRoot: root });
     await store.initializeRun('run-connection-lifecycle', {
@@ -5154,6 +5302,26 @@ test('broker_connections_release_after_one_shot_calls_timeouts_and_stale_tokens'
     });
     assert.equal(publicCall.ok, true, JSON.stringify(publicCall));
     assert.equal(handle.connectionCount(), 0, 'invokeCoordinator must release its connection');
+
+    const pendingPublicStatus = deferred();
+    handle.scheduler.status = async () => pendingPublicStatus.promise;
+    const publicStartedAt = Date.now();
+    const publicTimeout = await invokeCoordinator(root, {
+      request,
+      brokerToken: handle.brokerTokens.initiator,
+    }, {
+      startupTimeoutMs: 60,
+    }).catch((error) => error);
+    const publicElapsedMs = Date.now() - publicStartedAt;
+    pendingPublicStatus.resolve();
+    handle.scheduler.status = originalStatus;
+    await sleep(20);
+    assert.equal(publicTimeout?.code, 'coordinator_unavailable', JSON.stringify(publicTimeout));
+    assert.ok(
+      publicElapsedMs >= 4_500 && publicElapsedMs < 7_000,
+      `request timeout must remain its independent 5s default, observed ${publicElapsedMs}ms`,
+    );
+    assert.equal(handle.connectionCount(), 0, 'public timeout must release its connection');
   } finally {
     if (handle) await handle.close().catch(() => {});
     await rm(root, { recursive: true, force: true });
@@ -9971,20 +10139,301 @@ test('unknown_legacy_writer_coverage_pauses_collaboration_start', async () => {
   }
 });
 
+test('writer_inventory_retries_process_exit_races', async () => {
+  const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+  const exitShapes = [
+    { reason: 'process_exited_before_executable_probe' },
+    { unresolved: [{ pid: 424242, reason: 'process_exited' }] },
+  ];
+  for (const details of exitShapes) {
+    const root = await makeRoot();
+    let inventoryCalls = 0;
+    try {
+      const result = await assertLegacyWriterCoverage(root, {
+        writerInventory: async () => {
+          inventoryCalls += 1;
+          if (inventoryCalls > 1) return [];
+          throw Object.assign(new Error('a Node process exited during inventory'), {
+            code: 'writer_coverage_unknown',
+            retryable: false,
+            ...details,
+          });
+        },
+      }).catch((error) => error);
+      assert.equal(result?.ok, true, JSON.stringify({ details, result }));
+      assert.equal(inventoryCalls, 2);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('writer_inventory_does_not_retry_permanent_coverage_failures', async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  try {
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const inventoryError = new Error('process inventory is unavailable');
+    inventoryError.code = 'writer_coverage_unknown';
+    inventoryError.retryable = false;
+    const failure = await assertLegacyWriterCoverage(root, {
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        throw inventoryError;
+      },
+    }).catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.equal(failure?.cause, inventoryError);
+    assert.equal(inventoryCalls, 1, 'a permanent inventory failure must not be retried');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_retries_one_transient_process_table_change_and_starts', async () => {
+  const root = await makeRoot();
+  let handle = null;
+  let inventoryCalls = 0;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const writerInventory = async () => {
+      inventoryCalls += 1;
+      if (inventoryCalls > 1) return [];
+      const error = new Error(
+        'process Node writer candidate PID set is not safely closed: added=[424242] removed=[]',
+      );
+      error.code = 'writer_coverage_unknown';
+      error.retryable = false;
+      error.difference = { added: [424242], removed: [] };
+      error.stage = 'before-final-closure';
+      throw error;
+    };
+
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory,
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') handle = started;
+    assert.ok(started && typeof started.close === 'function', JSON.stringify({
+      code: started?.code,
+      message: started?.message,
+    }));
+    assert.equal(inventoryCalls, 4, 'the first coverage check must rerun the whole inventory once');
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_allows_slow_first_closed_proof', {
+  timeout: 10_000,
+}, async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  try {
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const startedAt = Date.now();
+    const result = await assertLegacyWriterCoverage(root, {
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        await sleep(4_100);
+        return [];
+      },
+    }).catch((error) => error);
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(result?.ok, true, JSON.stringify(result));
+    assert.equal(inventoryCalls, 1);
+    assert.ok(elapsedMs >= 4_000, `slow closed inventory returned too early at ${elapsedMs}ms`);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_retry_timeout_aborts_and_waits_for_cleanup', {
+  timeout: 10_000,
+}, async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  let secondActive = false;
+  let secondAborted = false;
+  let secondCleaned = false;
+  let subsequentSawOverlap = false;
+  try {
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const writerInventory = async ({ signal } = {}) => {
+      inventoryCalls += 1;
+      if (inventoryCalls === 1) {
+        const error = new Error('process PID set changed before final closure');
+        error.code = 'writer_coverage_unknown';
+        error.retryable = false;
+        error.difference = { added: [424242], removed: [] };
+        throw error;
+      }
+      if (!signal) throw new Error('retry attempt requires an AbortSignal');
+      secondActive = true;
+      try {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, 6_000);
+          signal.addEventListener('abort', () => {
+            secondAborted = true;
+            clearTimeout(timer);
+            setTimeout(() => reject(signal.reason || new Error('aborted')), 100);
+          }, { once: true });
+        });
+        throw new Error('retry attempt should have been aborted');
+      } finally {
+        await sleep(50);
+        secondActive = false;
+        secondCleaned = true;
+      }
+    };
+    const failure = await assertLegacyWriterCoverage(root, { writerInventory })
+      .catch((error) => error);
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.equal(failure?.inventoryTimedOut, true, JSON.stringify(failure));
+    assert.equal(inventoryCalls, 2, 'the exhausted retry budget must not start another attempt');
+    assert.equal(secondAborted, true, 'retry deadline must abort the active inventory');
+    assert.equal(secondCleaned, true);
+    const subsequent = await assertLegacyWriterCoverage(root, {
+      writerInventory: async () => {
+        subsequentSawOverlap = secondActive;
+        return [];
+      },
+    });
+    assert.equal(subsequent.ok, true);
+    assert.equal(subsequentSawOverlap, false, 'a later request must not overlap cancelled cleanup');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_abort_kills_and_reaps_process_probe', {
+  skip: process.platform === 'win32' ? 'POSIX process probe fixture' : false,
+  timeout: 5_000,
+}, async () => {
+  const root = await makeRoot('relay writer abort probe ');
+  const fakeBin = path.join(root, 'abort-process-bin');
+  const pidPath = path.join(root, 'abort-process-pid');
+  const previousPath = process.env.PATH;
+  const previousPidPath = process.env.RELAY_ABORT_PID_PATH;
+  const controller = new AbortController();
+  let discovery = null;
+  let probePid = null;
+  try {
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(path.join(fakeBin, 'ps'), [
+      '#!/bin/sh',
+      'echo $$ > "$RELAY_ABORT_PID_PATH"',
+      'exec /bin/sleep 3600',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath}`;
+    process.env.RELAY_ABORT_PID_PATH = pidPath;
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    discovery = discoverLegacyWriterInventory({
+      controlRoot: root,
+      signal: controller.signal,
+    }).catch((error) => error);
+    await waitForPath(pidPath, { timeoutMs: 1_000 });
+    probePid = Number(await readFile(pidPath, 'utf8'));
+    controller.abort();
+    const outcome = await Promise.race([
+      discovery,
+      sleep(1_000).then(() => null),
+    ]);
+    assert.equal(outcome?.name, 'AbortError', String(outcome?.stack || outcome));
+    assert.throws(() => process.kill(probePid, 0), (error) => error?.code === 'ESRCH');
+  } finally {
+    controller.abort();
+    if (probePid) {
+      try { process.kill(probePid, 'SIGKILL'); } catch { /* already reaped */ }
+    }
+    process.env.PATH = previousPath;
+    if (previousPidPath === undefined) delete process.env.RELAY_ABORT_PID_PATH;
+    else process.env.RELAY_ABORT_PID_PATH = previousPidPath;
+    if (discovery) await discovery;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_retry_budget_times_out_bounded_third_attempt', {
+  timeout: 10_000,
+}, async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  try {
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const startedAt = Date.now();
+    const failure = await assertLegacyWriterCoverage(root, {
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        await sleep(2_100);
+        const error = new Error('process PID set changed before final closure');
+        error.code = 'writer_coverage_unknown';
+        error.retryable = false;
+        error.difference = { added: [424242], removed: [] };
+        throw error;
+      },
+    }).catch((error) => error);
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.equal(inventoryCalls, 3, 'the first attempt must not consume the retry-phase budget');
+    assert.equal(failure?.inventoryAttempts, 3);
+    assert.equal(failure?.inventoryTimedOut, true, 'the third attempt must be cut off by the shared retry budget');
+    assert.equal(failure?.retryBudgetExhausted, true);
+    assert.equal(failure?.cause?.stage, 'inventory-retry-budget');
+    assert.match(failure?.cause?.message || '', /retry budget exhausted/i);
+    assert.doesNotMatch(failure?.cause?.message || '', /timed out after \d+ms/i);
+    assert.ok(elapsedMs < 8_000, `coverage retry returned after ${elapsedMs}ms instead of its 8s bound`);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_unknown_retry_has_a_bounded_attempt_count', async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        const error = new Error('process PID set changed before final closure');
+        error.code = 'writer_coverage_unknown';
+        error.retryable = false;
+        error.difference = { added: [424242], removed: [] };
+        throw error;
+      },
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') await started.close();
+    assert.equal(started?.code, 'writer_coverage_unknown');
+    assert.equal(inventoryCalls, 3);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('runtime_writer_inventory_blocks_unregistered_active_relay_processes', async () => {
   const root = await makeRoot();
   let handle = null;
+  let inventoryCalls = 0;
   try {
     const {
       registerLegacyWriter,
     } = await load(STORE_MODULE);
     const { startCoordinator } = await load(COORDINATOR_MODULE);
-    const writerInventory = async () => ([{
-      pid: 424242,
-      startToken: 'fixture-start-token',
-      cwd: root,
-      command: 'node relay-mcp/src/index.mjs',
-    }]);
+    const writerInventory = async () => {
+      inventoryCalls += 1;
+      return [{
+        pid: 424242,
+        startToken: 'fixture-start-token',
+        cwd: root,
+        command: 'node relay-mcp/src/index.mjs',
+      }];
+    };
 
     const blockedStartup = await startCoordinator({
       controlRoot: root,
@@ -9995,6 +10444,7 @@ test('runtime_writer_inventory_blocks_unregistered_active_relay_processes', asyn
       await blockedStartup.close();
     }
     assert.equal(blockedStartup?.code, 'writer_coverage_unknown');
+    assert.equal(inventoryCalls, 1, 'a known unguarded writer must not be retried');
 
     await registerLegacyWriter(root, {
       pid: 424242,
@@ -10316,6 +10766,74 @@ test('writer_inventory_uses_node_executable_and_real_script_paths', {
     await rm(root, { recursive: true, force: true });
     await rm(spacedRoot, { recursive: true, force: true });
     await rm(checkRoot, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_leaves_out_npm_wrappers_and_keeps_other_rewritten_command_lines', {
+  skip: process.platform === 'win32'
+    ? 'POSIX process inventory fixture'
+    : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer npm wrapper ');
+  const children = [];
+  const restoreFns = [];
+  try {
+    const entry = path.join(root, 'src', 'index.mjs');
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
+    // npm 与 npx 会把自己的命令行改写成 `npm …` / `npx …`,ps 里不再以 node 开头;夹具用 --title 复现。
+    // spawn 事件可能在等待前一个子进程时就已经发出,所以监听要紧跟启动登记,逐个启动。
+    const spawnTitled = async (title) => {
+      const child = spawn(process.execPath, ['--title', title, entry], {
+        cwd: root,
+        stdio: 'ignore',
+      });
+      children.push(child);
+      await new Promise((resolve, reject) => {
+        child.once('spawn', resolve);
+        child.once('error', reject);
+      });
+      return child;
+    };
+    // macOS 上这些进程的 ucomm 仍是 node;夹具在任何 POSIX 平台复现同一形态。
+    const showOnlyChildren = async () => {
+      restoreFns.push(await installLiveProcessInventory(root, children.map((child) => child.pid), {
+        ucommOverride: 'node',
+      }));
+    };
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+
+    await spawnTitled('npm test');
+    await spawnTitled('npx relay-mcp');
+    await sleep(150);
+    await showOnlyChildren();
+    assert.deepEqual(
+      (await discoverLegacyWriterInventory({ controlRoot: root })).map((writer) => writer.pid),
+      [],
+    );
+    // `npm test` 自己的包装进程不能让同一仓库的协调器拒绝启动。
+    const coverage = await assertLegacyWriterCoverage(root, {
+      writerInventory: discoverLegacyWriterInventory,
+    });
+    assert.equal(coverage.inventoriedWriters, 0);
+
+    // 换成别的标题仍然是「可能是写入者」。
+    const disguised = await spawnTitled('relay writer title');
+    await sleep(150);
+    await showOnlyChildren();
+    const writers = await discoverLegacyWriterInventory({ controlRoot: root });
+    assert.deepEqual(writers.map((writer) => writer.pid), [disguised.pid]);
+  } finally {
+    for (const restore of restoreFns.reverse()) restore();
+    for (const child of children) {
+      if (child.exitCode == null) {
+        child.kill('SIGKILL');
+        await new Promise((resolve) => child.once('exit', resolve)).catch(() => {});
+      }
+    }
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -10942,6 +11460,7 @@ test('writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision'
       let child = null;
       let handle = null;
       let transitionObserved = false;
+      let initialClosureFailure = null;
       let restoreProcessInventory = null;
       try {
         const entry = path.join(root, 'src', 'index.mjs');
@@ -10988,28 +11507,35 @@ test('writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision'
           discoverLegacyWriterInventory,
           startCoordinator,
         } = await load(COORDINATOR_MODULE);
-        const writerInventory = async (options) => discoverLegacyWriterInventory({
-          ...options,
-          onInventoryBarrier: async (stage) => {
-            const barrierStage = mode === 'classification-false'
-              ? 'classification-false'
-              : 'non-node-skip';
-            if (stage !== barrierStage) return;
-            await writeFile(trigger, 'transition\n', 'utf8');
-            if (mode === 'non-node-skip') {
-              await waitForTransition(child.pid, (output) => (
-                /(?:^|[\\/])node(?:js)?\b/im.test(output)
-                && output.includes(entry)
-              ));
-            } else {
-              await waitForTransition(child.pid, (output) => (
-                output.includes(entry)
-                && !output.includes('viewer.mjs')
-              ));
-            }
-            transitionObserved = true;
-          },
-        });
+        const writerInventory = async (options) => {
+          try {
+            return await discoverLegacyWriterInventory({
+              ...options,
+              onInventoryBarrier: async (stage) => {
+                const barrierStage = mode === 'classification-false'
+                  ? 'classification-false'
+                  : 'non-node-skip';
+                if (stage !== barrierStage) return;
+                await writeFile(trigger, 'transition\n', 'utf8');
+                if (mode === 'non-node-skip') {
+                  await waitForTransition(child.pid, (output) => (
+                    /(?:^|[\\/])node(?:js)?\b/im.test(output)
+                    && output.includes(entry)
+                  ));
+                } else {
+                  await waitForTransition(child.pid, (output) => (
+                    output.includes(entry)
+                    && !output.includes('viewer.mjs')
+                  ));
+                }
+                transitionObserved = true;
+              },
+            });
+          } catch (error) {
+            if (!initialClosureFailure) initialClosureFailure = error;
+            throw error;
+          }
+        };
         const started = await startCoordinator({
           controlRoot: root,
           writerInventory,
@@ -11032,9 +11558,14 @@ test('writer_inventory_rechecks_real_same_pid_changes_before_each_skip_decision'
           `${mode}: a fixture timeout cannot count as a production rejection`,
         );
         assert.match(
-          started?.cause?.message || started?.message || '',
+          initialClosureFailure?.message || '',
           /process|identity|classification|inventory|fingerprint/i,
-          `${mode}: failure must come from the inventory decision barrier`,
+          `${mode}: the first inventory must detect the transition at the decision barrier`,
+        );
+        assert.match(
+          started?.cause?.message || started?.message || '',
+          /active relay writers without the current collaboration guard/i,
+          `${mode}: the retried inventory must reject the now-active writer`,
         );
       } finally {
         restoreProcessInventory?.();
@@ -11201,6 +11732,7 @@ test('writer_inventory_fails_closed_when_excluded_foreign_owner_uid_changes', {
     }).catch((error) => error);
     assert.equal(failure?.code, 'writer_coverage_unknown');
     assert.match(failure?.message || '', /owner uid/i);
+    assert.equal(failure?.transient, true, 'an owner change caused by process churn must allow a fresh closed inventory');
   } finally {
     restoreProcessInventory?.();
     await rm(root, { recursive: true, force: true });
@@ -11532,6 +12064,7 @@ test('writer_inventory_compares_raw_argv_at_the_final_decision', {
   let child = null;
   let handle = null;
   let argvChanged = false;
+  let argvFailure = null;
   let restoreProcessInventory = null;
   try {
     await writeFile(viewer, 'setInterval(() => {}, 1000);\n', 'utf8');
@@ -11549,32 +12082,42 @@ test('writer_inventory_compares_raw_argv_at_the_final_decision', {
       discoverLegacyWriterInventory,
       startCoordinator,
     } = await load(COORDINATOR_MODULE);
-    const writerInventory = async (options) => discoverLegacyWriterInventory({
-      ...options,
-      argvProbe: async (pid) => (
-        pid === child.pid
-          ? {
-              state: 'ok',
-              argv: [
-                process.execPath,
-                viewer,
-                argvChanged ? 'changed-argument' : 'stable-argument',
-              ],
-            }
-          : { state: 'unsupported' }
-      ),
-      onInventoryBarrier: async (stage) => {
-        if (stage === 'classification-false') argvChanged = true;
-      },
-    });
+    const writerInventory = async (options) => {
+      try {
+        return await discoverLegacyWriterInventory({
+          ...options,
+          argvProbe: async (pid) => (
+            pid === child.pid
+              ? {
+                  state: 'ok',
+                  argv: [
+                    process.execPath,
+                    viewer,
+                    argvChanged ? 'changed-argument' : 'stable-argument',
+                  ],
+                }
+              : { state: 'unsupported' }
+          ),
+          onInventoryBarrier: async (stage) => {
+            if (stage === 'classification-false') argvChanged = true;
+          },
+        });
+      } catch (error) {
+        if (!argvFailure) argvFailure = error;
+        throw error;
+      }
+    };
     const started = await startCoordinator({
       controlRoot: root,
       writerInventory,
       brokers: [initiatorBroker()],
     }).catch((error) => error);
     if (started && typeof started.close === 'function') handle = started;
-    assert.equal(started?.code, 'writer_coverage_unknown');
-    assert.match(started?.cause?.message || started?.message || '', /raw argv/i);
+    assert.ok(started && typeof started.close === 'function', JSON.stringify({
+      code: started?.code,
+      message: started?.message,
+    }));
+    assert.match(argvFailure?.message || '', /raw argv/i);
   } finally {
     restoreProcessInventory?.();
     if (handle) await handle.close().catch(() => {});
@@ -11624,7 +12167,7 @@ test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_execu
     }]);
     const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
     const token = 'relay-process-start-v1:linux:1234abcd-0000-4000-8000-123456789abc:123';
-    const failure = await discoverLegacyWriterInventory({
+    const inventoryOptions = {
       platform: 'linux',
       executableProbe: async () => ({
         ok: true,
@@ -11636,10 +12179,20 @@ test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_execu
         tokens: new Map(pids.map((pid) => [pid, token])),
       }),
       cwdProbe: async () => ({ state: 'ok', cwd: root }),
-      argvProbe: async () => ({ state: 'missing', reason: 'EACCES' }),
-    }).catch((error) => error);
-    assert.equal(failure?.code, 'writer_coverage_unknown');
-    assert.match(failure?.message || '', /argv.*missing|missing.*argv|cmdline.*missing/i);
+    };
+    for (const reason of ['EACCES', 'ENOENT']) {
+      const failure = await discoverLegacyWriterInventory({
+        ...inventoryOptions,
+        argvProbe: async () => ({ state: 'missing', reason }),
+      }).catch((error) => error);
+      assert.equal(failure?.code, 'writer_coverage_unknown');
+      assert.match(failure?.message || '', /argv.*missing|missing.*argv|cmdline.*missing/i);
+      assert.equal(
+        failure?.reason,
+        reason === 'ENOENT' ? 'process_exited' : 'EACCES',
+      );
+      assert.notEqual(failure?.transient, true);
+    }
   } finally {
     restoreProcessInventory?.();
     if (child && child.exitCode == null) {
@@ -11662,42 +12215,50 @@ test('writer_inventory_rejects_direct_writer_created_after_previous_closing_pid_
   let barrierReached = false;
   let writerObserved = false;
   let barrierCount = 0;
+  let closureFailure = null;
   let handle = null;
   try {
     await mkdir(path.dirname(entry), { recursive: true });
     await writeFile(entry, 'setInterval(() => {}, 1000);\n', 'utf8');
     const { discoverLegacyWriterInventory, startCoordinator } = await load(COORDINATOR_MODULE);
-    const writerInventory = async (options) => discoverLegacyWriterInventory({
-      ...options,
-      onInventoryBarrier: async (stage) => {
-        if (stage !== 'after-previous-closing-pid-kernel-snapshot') return;
-        barrierCount += 1;
-        if (barrierCount < 2 || writer) return;
-        barrierReached = true;
-        writer = spawn(process.execPath, [entry], {
-          cwd: root,
-          stdio: 'ignore',
+    const writerInventory = async (options) => {
+      try {
+        return await discoverLegacyWriterInventory({
+          ...options,
+          onInventoryBarrier: async (stage) => {
+            if (stage !== 'after-previous-closing-pid-kernel-snapshot') return;
+            barrierCount += 1;
+            if (barrierCount < 2 || writer) return;
+            barrierReached = true;
+            writer = spawn(process.execPath, [entry], {
+              cwd: root,
+              stdio: 'ignore',
+            });
+            await new Promise((resolve, reject) => {
+              writer.once('spawn', resolve);
+              writer.once('error', reject);
+            });
+            const deadline = Date.now() + 5_000;
+            while (Date.now() < deadline) {
+              const observed = await execFile('/bin/ps', [
+                '-o',
+                'command=',
+                '-p',
+                String(writer.pid),
+              ]).catch(() => ({ stdout: '' }));
+              if (observed.stdout.includes(entry)) {
+                writerObserved = true;
+                break;
+              }
+              await sleep(20);
+            }
+          },
         });
-        await new Promise((resolve, reject) => {
-          writer.once('spawn', resolve);
-          writer.once('error', reject);
-        });
-        const deadline = Date.now() + 5_000;
-        while (Date.now() < deadline) {
-          const observed = await execFile('/bin/ps', [
-            '-o',
-            'command=',
-            '-p',
-            String(writer.pid),
-          ]).catch(() => ({ stdout: '' }));
-          if (observed.stdout.includes(entry)) {
-            writerObserved = true;
-            break;
-          }
-          await sleep(20);
-        }
-      },
-    });
+      } catch (error) {
+        if (!closureFailure) closureFailure = error;
+        throw error;
+      }
+    };
     const started = await startCoordinator({
       controlRoot: root,
       writerInventory,
@@ -11713,9 +12274,10 @@ test('writer_inventory_rejects_direct_writer_created_after_previous_closing_pid_
     );
     assert.equal(writerObserved, true, 'the direct Relay writer was not observable');
     assert.equal(started?.code, 'writer_coverage_unknown');
+    assert.match(closureFailure?.message || '', /PID set is not safely closed/i);
     assert.match(
       started?.cause?.message || started?.message || '',
-      /PID set is not safely closed/i,
+      /active relay writers without the current collaboration guard/i,
     );
   } finally {
     if (handle) await handle.close().catch(() => {});
@@ -12659,12 +13221,233 @@ test('writer_inventory_fails_closed_when_node_cwd_observation_is_missing_or_unsu
     }).catch((error) => error);
     assert.equal(unsupported?.code, 'writer_coverage_unknown');
     assert.match(unsupported?.message || '', /cwd.*unsupported|unsupported.*cwd/i);
+    assert.notEqual(unsupported?.transient, true);
+    for (const [reason, expectedReason, transient] of [
+      ['ENOENT', 'process_exited', false],
+      ['lsof_cwd_miss', 'process_exited', false],
+      ['lsof_cwd_timeout', 'lsof_cwd_timeout', true],
+      ['lsof_cwd_unavailable', 'lsof_cwd_unavailable', false],
+    ]) {
+      const failure = await discoverLegacyWriterInventory({
+        cwdProbe: async () => ({ state: 'missing', reason }),
+      }).catch((error) => error);
+      assert.equal(failure?.code, 'writer_coverage_unknown');
+      assert.equal(failure?.reason, expectedReason, reason);
+      assert.equal(failure?.transient === true, transient, reason);
+    }
   } finally {
     restoreProcessInventory?.();
     if (child && child.exitCode == null) {
       child.kill('SIGTERM');
       await new Promise((resolve) => child.once('exit', resolve));
     }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_distinguishes_transient_lsof_timeout_from_tool_failure', {
+  skip: process.platform === 'win32' ? 'POSIX lsof fixture' : false,
+  timeout: 20_000,
+}, async () => {
+  const root = await makeRoot('relay writer lsof failure classification ');
+  const viewer = path.join(root, 'viewer.mjs');
+  const fakeLsof = path.join(root, 'fake-lsof');
+  const previousMode = process.env.RELAY_TEST_LSOF_MODE;
+  let restoreProcessInventory = null;
+  let child = null;
+  try {
+    await writeFile(viewer, 'export {};\n', 'utf8');
+    await writeFile(fakeLsof, [
+      '#!/bin/sh',
+      'if [ "$RELAY_TEST_LSOF_MODE" = "timeout" ]; then',
+      '  exec /bin/sleep 6',
+      'fi',
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o700 });
+    child = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await waitForSpawn(child);
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: child.pid,
+      name: 'node',
+      command: `node ${viewer}`,
+    }]);
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const token = 'relay-process-start-v1:darwin:1700000000:123456';
+    for (const mode of ['timeout', 'failure']) {
+      process.env.RELAY_TEST_LSOF_MODE = mode;
+      const failure = await discoverLegacyWriterInventory({
+        controlRoot: root,
+        platform: 'darwin',
+        darwinCwdCommand: fakeLsof,
+        executableProbe: async () => ({
+          ok: true,
+          executable: '/usr/local/bin/node',
+          source: 'controlled',
+        }),
+        strongIdentityInventory: async (pids) => ({
+          trusted: true,
+          tokens: new Map(pids.map((pid) => [pid, token])),
+        }),
+        argvProbe: async () => ({ state: 'unsupported', platform: 'darwin' }),
+      }).catch((error) => error);
+      assert.equal(failure?.code, 'writer_coverage_unknown');
+      assert.equal(
+        failure?.reason,
+        mode === 'timeout' ? 'lsof_cwd_timeout' : 'lsof_cwd_unavailable',
+        JSON.stringify(failure),
+      );
+      assert.equal(failure?.transient === true, mode === 'timeout');
+    }
+  } finally {
+    restoreProcessInventory?.();
+    if (previousMode === undefined) delete process.env.RELAY_TEST_LSOF_MODE;
+    else process.env.RELAY_TEST_LSOF_MODE = previousMode;
+    if (child && child.exitCode == null && child.signalCode == null) {
+      child.kill('SIGKILL');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_recovers_from_real_darwin_lsof_process_exit', {
+  skip: process.platform !== 'darwin' ? 'real Darwin lsof fixture' : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer real darwin lsof exit ');
+  const viewer = path.join(root, 'viewer.mjs');
+  let live = null;
+  let dying = null;
+  let restoreProcessInventory = null;
+  try {
+    await writeFile(viewer, 'export {};\n', 'utf8');
+    live = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    await waitForSpawn(live);
+    dying = spawn('/bin/sleep', ['0.05'], { stdio: 'ignore' });
+    const dyingExited = new Promise((resolve) => dying.once('exit', resolve));
+    await waitForSpawn(dying);
+    await dyingExited;
+    const liveEntry = {
+      pid: live.pid,
+      name: 'node',
+      command: `node ${viewer}`,
+    };
+    const deadEntry = {
+      pid: dying.pid,
+      name: 'node',
+      command: `node ${viewer}`,
+    };
+    restoreProcessInventory = await installStableProcessInventory(
+      root,
+      [liveEntry, deadEntry],
+    );
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const { assertLegacyWriterCoverage } = await load(STORE_MODULE);
+    const token = 'relay-process-start-v1:darwin:1700000000:123456';
+    const options = {
+      platform: 'darwin',
+      executableProbe: async () => ({
+        ok: true,
+        executable: '/usr/local/bin/node',
+        source: 'controlled',
+      }),
+      strongIdentityInventory: async (pids) => ({
+        trusted: true,
+        tokens: new Map(pids.map((pid) => [pid, token])),
+      }),
+      argvProbe: async () => ({ state: 'unsupported', platform: 'darwin' }),
+    };
+    let inventoryCalls = 0;
+    let firstFailure = null;
+    const result = await assertLegacyWriterCoverage(root, {
+      writerInventory: async ({ controlRoot, signal } = {}) => {
+        inventoryCalls += 1;
+        if (inventoryCalls === 2) {
+          await writeStableProcessInventory(restoreProcessInventory, [liveEntry]);
+        }
+        try {
+          return await discoverLegacyWriterInventory({
+            ...options,
+            controlRoot,
+            ...(signal ? { signal } : {}),
+          });
+        } catch (error) {
+          if (inventoryCalls === 1) firstFailure = error;
+          throw error;
+        }
+      },
+    }).catch((error) => error);
+    assert.equal(firstFailure?.reason, 'process_exited', JSON.stringify(firstFailure));
+    assert.equal(result?.ok, true, JSON.stringify(result));
+    assert.equal(inventoryCalls, 2, 'a clean second snapshot must be attempted');
+
+    await writeStableProcessInventory(restoreProcessInventory, [deadEntry]);
+    const singleDead = await discoverLegacyWriterInventory({
+      ...options,
+      controlRoot: root,
+    }).catch((error) => error);
+    assert.equal(singleDead?.reason, 'process_exited', JSON.stringify(singleDead));
+  } finally {
+    restoreProcessInventory?.();
+    for (const child of [live, dying]) {
+      if (child && child.exitCode == null && child.signalCode == null) {
+        child.kill('SIGKILL');
+        await new Promise((resolve) => child.once('exit', resolve));
+      }
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('writer_inventory_normalizes_post_decision_process_exit', {
+  skip: process.platform === 'win32' ? 'POSIX process inventory fixture' : false,
+  timeout: 30_000,
+}, async () => {
+  const root = await makeRoot('relay writer post decision exit ');
+  const viewer = path.join(root, 'viewer.mjs');
+  let restoreProcessInventory = null;
+  try {
+    await writeFile(viewer, 'export {};\n', 'utf8');
+    const dying = spawn('/bin/sleep', ['0.05'], { stdio: 'ignore' });
+    const dyingExited = new Promise((resolve) => dying.once('exit', resolve));
+    await waitForSpawn(dying);
+    await dyingExited;
+    restoreProcessInventory = await installStableProcessInventory(root, [{
+      pid: dying.pid,
+      name: 'node',
+      command: `node ${viewer}`,
+    }]);
+    const { discoverLegacyWriterInventory } = await load(COORDINATOR_MODULE);
+    const token = 'relay-process-start-v1:darwin:1700000000:123456';
+    let identityCalls = 0;
+    const failure = await discoverLegacyWriterInventory({
+      controlRoot: root,
+      platform: 'darwin',
+      executableProbe: async () => ({
+        ok: true,
+        executable: '/usr/local/bin/node',
+        source: 'controlled',
+      }),
+      cwdProbe: async () => ({ state: 'ok', cwd: root }),
+      argvProbe: async () => ({ state: 'unsupported', platform: 'darwin' }),
+      strongIdentityInventory: async (pids) => {
+        identityCalls += 1;
+        return {
+          trusted: true,
+          tokens: new Map(pids.map((pid) => [
+            pid,
+            identityCalls === 5 ? null : token,
+          ])),
+        };
+      },
+    }).catch((error) => error);
+    assert.equal(identityCalls, 5, JSON.stringify(failure));
+    assert.equal(failure?.code, 'writer_coverage_unknown');
+    assert.match(failure?.message || '', /post-decision/i);
+    assert.equal(failure?.reason, 'process_exited');
+  } finally {
+    restoreProcessInventory?.();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -12831,6 +13614,7 @@ test('writer_inventory_closes_node_candidate_set_around_inventory_decisions', {
     await t.test(stageName, async () => {
       const root = await makeRoot('relay writer pid closure ');
       let writer = null;
+      let closureFailure = null;
       let handle = null;
       try {
         const entry = path.join(root, 'src', 'index.mjs');
@@ -12840,21 +13624,28 @@ test('writer_inventory_closes_node_candidate_set_around_inventory_decisions', {
           discoverLegacyWriterInventory,
           startCoordinator,
         } = await load(COORDINATOR_MODULE);
-        const writerInventory = async (options) => discoverLegacyWriterInventory({
-          ...options,
-          onInventoryBarrier: async (stage) => {
-            if (stage !== stageName || writer) return;
-            writer = spawn(process.execPath, [entry], {
-              cwd: root,
-              stdio: 'ignore',
+        const writerInventory = async (options) => {
+          try {
+            return await discoverLegacyWriterInventory({
+              ...options,
+              onInventoryBarrier: async (stage) => {
+                if (stage !== stageName || writer) return;
+                writer = spawn(process.execPath, [entry], {
+                  cwd: root,
+                  stdio: 'ignore',
+                });
+                await new Promise((resolve, reject) => {
+                  writer.once('spawn', resolve);
+                  writer.once('error', reject);
+                });
+                await sleep(50);
+              },
             });
-            await new Promise((resolve, reject) => {
-              writer.once('spawn', resolve);
-              writer.once('error', reject);
-            });
-            await sleep(50);
-          },
-        });
+          } catch (error) {
+            if (!closureFailure) closureFailure = error;
+            throw error;
+          }
+        };
         const started = await startCoordinator({
           controlRoot: root,
           writerInventory,
@@ -12867,9 +13658,14 @@ test('writer_inventory_closes_node_candidate_set_around_inventory_decisions', {
           `${stageName}: a new live PID in the inventory window must fail closed`,
         );
         assert.match(
-          started?.cause?.message || started?.message || '',
+          closureFailure?.message || '',
           /process|pid|identity|inventory|closed/i,
-          `${stageName}: failure must come from the inventory closure barrier`,
+          `${stageName}: the first inventory must fail at the closure barrier`,
+        );
+        assert.match(
+          started?.cause?.message || started?.message || '',
+          /active relay writers without the current collaboration guard/i,
+          `${stageName}: the retried inventory must reject the active writer`,
         );
       } finally {
         if (handle) await handle.close().catch(() => {});
