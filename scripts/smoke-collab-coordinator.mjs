@@ -12303,6 +12303,29 @@ test('writer_inventory_rejects_raw_argv_changes_on_every_attempt', {
   }
 });
 
+test('writer_inventory_treats_linux_zombie_stat_as_exited', async () => {
+  const { processAlive } = await load(COORDINATOR_MODULE);
+  assert.equal(typeof processAlive, 'function');
+  for (const state of ['Z', 'X']) {
+    assert.equal(
+      processAlive(process.pid, {
+        platform: 'linux',
+        readStat: () => `123 (node) ${state} 0 0 0`,
+      }),
+      false,
+      `Linux ${state} state must not count as a live writer`,
+    );
+  }
+  assert.equal(processAlive(process.pid, {
+    platform: 'linux',
+    readStat: () => '123 (node) R 0 0 0',
+  }), true);
+  assert.equal(processAlive(process.pid, {
+    platform: 'darwin',
+    readStat: () => { throw new Error('procfs must not be read on Darwin'); },
+  }), true);
+});
+
 test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_executing_node', {
   skip: process.platform === 'win32'
     ? 'POSIX process inventory fixture'
@@ -12354,7 +12377,7 @@ test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_execu
       }),
       cwdProbe: async () => ({ state: 'ok', cwd: root }),
     };
-    for (const reason of ['EACCES', 'ENOENT']) {
+    for (const reason of ['EACCES', 'ENOENT', 'empty_cmdline']) {
       const failure = await discoverLegacyWriterInventory({
         ...inventoryOptions,
         argvProbe: async () => ({ state: 'missing', reason }),
@@ -12363,7 +12386,7 @@ test('writer_inventory_fails_closed_when_linux_argv_is_missing_for_a_relay_execu
       assert.match(failure?.message || '', /argv.*missing|missing.*argv|cmdline.*missing/i);
       assert.equal(
         failure?.reason,
-        reason === 'ENOENT' ? 'process_exited' : 'EACCES',
+        ['ENOENT', 'empty_cmdline'].includes(reason) ? 'process_exited' : 'EACCES',
       );
       assert.notEqual(failure?.transient, true);
     }

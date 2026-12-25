@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import {
   chmod,
   lstat,
@@ -404,14 +405,27 @@ const removeStartupProgress = async (paths, startupId) => {
   });
 };
 
-const processAlive = (pid) => {
+export const processAlive = (pid, {
+  platform = process.platform,
+  readStat = readFileSync,
+} = {}) => {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     return error?.code !== 'ESRCH';
   }
+  if (platform === 'linux') {
+    try {
+      const source = String(readStat(`/proc/${pid}/stat`, 'utf8'));
+      const closeParen = source.lastIndexOf(')');
+      const state = closeParen < 0 ? null : source.slice(closeParen + 1).trim().split(/\s+/)[0];
+      if (state === 'Z' || state === 'X') return false;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return false;
+    }
+  }
+  return true;
 };
 
 const inventoryAbortError = (signal) => {
@@ -663,7 +677,7 @@ const requireArgvObservation = ({
 }) => {
   const normalized = normalizeArgvObservation(observation);
   if (platform === 'linux' && normalized.state !== 'ok') {
-    const reason = ['ENOENT', 'ESRCH', 'process_exited'].includes(normalized.reason)
+    const reason = ['ENOENT', 'ESRCH', 'process_exited', 'empty_cmdline'].includes(normalized.reason)
       ? 'process_exited'
       : normalized.reason || normalized.state;
     coordinatorFailure(
