@@ -440,16 +440,18 @@ const throwIfInventoryAborted = (signal) => {
   if (signal?.aborted) throw inventoryAbortError(signal);
 };
 
-const spawnCapture = async (command, args, {
+export const spawnCapture = async (command, args, {
   timeoutMs = 5_000,
   env = process.env,
   signal = null,
+  spawnProcess = spawn,
+  killSettleMs = 2_000,
 } = {}) => new Promise((resolve) => {
   if (signal?.aborted) {
     resolve({ ok: false, output: '', failureKind: 'aborted' });
     return;
   }
-  const child = spawn(command, args, {
+  const child = spawnProcess(command, args, {
     stdio: ['ignore', 'pipe', 'ignore'],
     env,
   });
@@ -457,21 +459,38 @@ const spawnCapture = async (command, args, {
   let settled = false;
   let failureKind = null;
   let timer = null;
+  let killSettleTimer = null;
   const finish = (result) => {
     if (settled) return;
     settled = true;
     if (timer) clearTimeout(timer);
+    if (killSettleTimer) clearTimeout(killSettleTimer);
     signal?.removeEventListener('abort', onAbort);
     resolve(result);
   };
   const terminate = (kind) => {
-    if (settled) return;
+    if (settled || failureKind) return;
     failureKind = kind;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    let killAccepted = false;
     try {
-      child.kill('SIGKILL');
+      killAccepted = child.kill('SIGKILL');
     } catch {
       finish({ ok: false, output, failureKind: kind });
+      return;
     }
+    if (!killAccepted) {
+      finish({ ok: false, output, failureKind: kind });
+      return;
+    }
+    killSettleTimer = setTimeout(() => finish({
+      ok: false,
+      output,
+      failureKind: kind,
+    }), killSettleMs);
   };
   const onAbort = () => terminate('aborted');
   signal?.addEventListener('abort', onAbort, { once: true });

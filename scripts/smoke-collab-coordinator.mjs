@@ -10429,6 +10429,37 @@ test('writer_inventory_retry_timeout_aborts_and_waits_for_cleanup', {
   }
 });
 
+test('writer_inventory_capture_settles_when_killed_process_never_closes', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { spawnCapture } = await load(COORDINATOR_MODULE);
+  assert.equal(typeof spawnCapture, 'function');
+  for (const mode of ['timeout', 'aborted']) {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stdout.setEncoding = () => {};
+    let killCalls = 0;
+    child.kill = () => {
+      killCalls += 1;
+      return true;
+    };
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const capture = spawnCapture('unused', [], {
+      spawnProcess: () => child,
+      timeoutMs: 20,
+      killSettleMs: 40,
+      signal: controller.signal,
+    });
+    if (mode === 'aborted') setTimeout(() => controller.abort(), 10);
+    const result = await capture;
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(result?.ok, false);
+    assert.equal(result?.failureKind, mode);
+    assert.equal(killCalls, 1);
+    assert.ok(elapsedMs < 200, `${mode} settlement took ${elapsedMs}ms`);
+  }
+});
+
 test('writer_inventory_abort_kills_and_reaps_process_probe', {
   skip: process.platform === 'win32' ? 'POSIX process probe fixture' : false,
   timeout: 5_000,
