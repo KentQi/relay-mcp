@@ -11,14 +11,11 @@
 -->
 
 ## 进行中
-- [~] T088 实现 relay_collab 跨 harness 协作与三端真实验收  (codex-review-gate-088, 2026-12-22 22:51)
+- [~] T088 实现 relay_collab 跨 harness 协作与三端真实验收  (kimi-code-closeout-1225, 2026-12-25 13:52)
   验收: test:scripts/smoke-collab.mjs
   备注: 按 docs/superpowers/plans/2026-12-10-relay-harness-collaboration.md v1.3 执行；保留旧 15 工具契约，TDD 覆盖协议、协调器、调度、三端 adapter、权限、worktree 结算和兼容；真实 Kimi/Claude 验收不得以离线夹具替代。
 
 ## 待办
-- [ ] T096 在 PR #15(relay/T088)修 G-15:写入者清点因进程表变动失败时有界重试,让协调器在开发机上能启动
-  验收: test:scripts/smoke-collab-coordinator.mjs
-  备注: 在独立克隆里 checkout relay/T088 修,不要用主仓库,也不要用 .relay/worktrees/T088(落后且带 13 个未提交修改)。先读 .relay/audits/2026-12-23-pr15-16-17-round2-atomic-audit/REPORT.md §10.8:机制、5 次带诊断的单跑、候选位置(store.mjs 的 assertLegacyWriterCoverage)和冲突点(12 处 onInventoryBarrier 测试)。先写红灯用例再动手;保持「必须有一次完整闭合的证明」,不重试已查明不安全的结论。修完跑协调器套件、宿主套件、机器安静时的完整 npm test,再推送看 CI;验收命令(在 relay/T088 的检出里跑):for i in 1 2 3; do npm exec -- node --test --test-name-pattern='installed host config survives daemon restart' scripts/smoke-collab-host.mjs || exit 1; done
 
   T069/T070 曾用于提示队列为空。发布和 harness 注册的实际记录见 T068/T066。
 
@@ -26,6 +23,9 @@
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T096 在 PR #15(relay/T088)修 G-15:写入者清点因进程表变动失败时有界重试,让协调器在开发机上能启动  (2026-12-25)
+  验收: test:scripts/smoke-collab-coordinator.mjs
+  备注: 在独立克隆里 checkout relay/T088 修,不要用主仓库,也不要用 .relay/worktrees/T088(落后且带 13 个未提交修改)。先读 .relay/audits/2026-12-23-pr15-16-17-round2-atomic-audit/REPORT.md §10.8:机制、5 次带诊断的单跑、候选位置(store.mjs 的 assertLegacyWriterCoverage)和冲突点(12 处 onInventoryBarrier 测试)。先写红灯用例再动手;保持「必须有一次完整闭合的证明」,不重试已查明不安全的结论。修完跑协调器套件、宿主套件、机器安静时的完整 npm test,再推送看 CI;验收命令(在 relay/T088 的检出里跑):for i in 1 2 3; do npm exec -- node --test --test-name-pattern='installed host config survives daemon restart' scripts/smoke-collab-host.mjs || exit 1; done
 - [x] T095 提供只读进场简报并保留清理后的 R10 完成证据  (2026-12-22)
   验收: test:scripts/smoke-worktrees.mjs
 - [x] T094 修复项目首页章节编号与标题重叠，并补多视口回归检查  (2026-12-21)

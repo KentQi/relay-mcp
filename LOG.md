@@ -1,5 +1,9 @@
 # 会话日志(最新在上)
 
+## 2026-12-25 14:58 | model=kimi-code-closeout-1225 | task=T096 完成
+- 摘要: G-15 已修复并随 PR #15 合并，最终代码 d7fe85e；协调器 230 例、宿主 23/23、指定 npm exec 验收 3/3、完整 npm test 与 main CI 15/15 均通过。本次完成 T096 控制面结算。
+- 事实(v2): mode=single | 文件 0 | ± +0/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 9·WARN 3·ERROR 0 | 耗时: 1619s
+
 ## 2026-12-24 18:50 | model=opencode-pr151617-relay-1224 | task=维护
 - 摘要: 维护出场,接力记录:三个 PR 的修复已全部推送、CI 全绿(#15 c769708 15/15、#17 6a28928 15/15、#16 3657983 6/6),未合并;新发现 G-15 未修:#15 的写入者清点在 macOS 上有 34 个子进程、约 1 秒的窗口,期间任一 node 进程出现或退出就整体拒绝(retryable:false),本机完整 npm test 失败、单跑宿主用例 5 次失败 4 次;主仓库和 T088 工作树未被写入。机制、证据、打算的修法见 .relay/audits/2026-12-23-pr15-16-17-round2-atomic-audit/REPORT.md §10.8。
 - 事实(v2): mode=single | 文件 0 | ± +0/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 10·WARN 2·ERROR 0 | 耗时: 144s
