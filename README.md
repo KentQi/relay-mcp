@@ -86,7 +86,7 @@ node src/cli.mjs relay_session_start --root /path/to/project
 
 ## 工具速查
 
-MCP 和 CLI 共用以下 15 个工具。CLI 参数可用 `node src/cli.mjs --help` 查看。
+MCP 和 CLI 共用以下 16 个工具。CLI 参数可用 `node src/cli.mjs --help` 查看。
 
 | 场景 | 工具 |
 | --- | --- |
@@ -94,9 +94,43 @@ MCP 和 CLI 共用以下 15 个工具。CLI 参数可用 `node src/cli.mjs --hel
 | 日常开发 | `relay_session_start` 读简报 · `relay_claim` 领任务 · `relay_session_end` 验收并交接 |
 | 核对项目 | `relay_doctor` 查环境 · `relay_verify` 查规则 · `relay_rules` 看 R1–R13 说明 |
 | 追溯历史 | `relay_recall` 搜索任务 · `relay_get` 取回详情 · `relay_archive_log` 预览日志归档 |
+| 本机协作 | `relay_collab` 规划、派发、复核与恢复受邀参与者的任务 |
 | 处理中断 | `relay_rescue` 查找现场和交接记录 · `relay_worktree_cleanup` 预览过期工作树清理 |
 
 **助手中途退出了？** 先用 `relay_recall` 和 `relay_get` 找已登记的工作。需要取回未提交的现场时，按[中断恢复指南](docs/operations.md#中断恢复)配置来源。默认不扫描个人目录。接力单可能包含敏感信息，请勿上传 `.relay/rescue/` 或把原始记录粘贴到公开 Issue。
+
+<details>
+<summary>本机协作的启用、验收与升级</summary>
+
+`relay_collab` 在同一项目内协调受邀的编程助手。需要受信的本机宿主和用户授权。
+
+- 身份来自受保护的连接绑定，模型名、参与者名、回执参数和 Git 路径只用于配置与寻址。用户约束只能经受信用户通道签出、更新或批准。
+- `start` 返回 `runId`。完整活动记录和结果位置在该 run 的本机 `.relay/collab/<runId>/`，发起方用 `status` 按 `runId` 查看进度、结果、候选和实际回传状态。
+- 恢复优先续跑官方原生会话。原生入口不可达时，按当前有效输入重建会话并标记历史重放；权限、工作目录、模型或 effort 不匹配时暂停。
+- 权限请求绑定用户、动作摘要、节点/轮次、授权版本和有效期。批准只续跑对应请求，权限变化、过期、跨 run 引用或重复使用均被拒绝。
+- `worktree` 交付仍走既有 `relay_claim` 与双提交。代码和测试只在 `executionRoot` 写入；验收后先提交 `relay/T###` 代码，再由 `controlRoot` 只提交 `TASKS.md` / `LOG.md`。中断后先核对已有代码 SHA、控制面 SHA 和 LOG 成对证据，再重跑同一补交。
+- 协作原始账本、socket、凭据、租约、transcript 和用户路径只保存在本机并受 `.relay/collab/` 忽略规则保护。仓库投影只允许结构化 ID、脱敏概况、内容哈希和验收证据，R11 仍负责协议面入库扫描。
+
+离线闸门固定执行 15 套协作测试，覆盖协议、协调器、调度、适配器、运行时、围栏、产物集成和证据校验。必跑套件或用例缺失、失败、超时或异常退出均会使闸门失败。P1–P7 证据绑定本次运行的 nonce、HEAD、Git tree、套件摘要、结果摘要和新鲜度。Linux 与 macOS CI 运行完整闸门。Windows CI 不运行核心回归套件和完整闸门,单独运行核心可行性检查、协作协议契约、围栏边界检查和 Windows 专项协作套件。
+
+```sh
+node scripts/smoke-collab.mjs
+node scripts/e2e-collab.mjs --plan
+```
+
+P8 三个真实 harness 的验收当前不可用。验收入口会等待外部进程执行和网络隔离得到验证；离线闸门通过只提供 P1–P7 证据。可以用 `--plan` 查看真实验收场景和前置条件。
+
+运行 `node scripts/e2e-collab.mjs --check-p8` 可查看当前机器的阻断项，不读取账号配置或启动模型。Windows 11 x64 和 Ubuntu 24.04 的普通用户可按[实机验收说明](docs/04-test/24-acceptance-pr15-native-v1.0.md)执行 `node scripts/accept-collab-platform.mjs`。Windows 的支持范围取决于实机结果。Linux 的 bubblewrap 后端仅用于冻结候选副本，不能给参与者授予写权限或网络权限。
+
+#### 启用、升级、禁用与卸载
+
+- **启用**：`relay_sync` 只补齐静态 `collab.legacyWriterGuardVersion`，不会自行启动协调器或取得写权。空 `.relay/collab/` 目录不等于存在绑定；实际 `start` 仍需受信 host 配置、用户 `startGrant` 和逐参与者能力证据，成功后以返回的 `runId` 查询。
+- **升级**：先在本机备份 `.relay/manifest.json` 与 `.relay/collab/`，再运行 `relay_sync`。旧配置、未启用和空目录只补兼容字段；存在活跃 run 时仅允许这项静态配置迁移，入口投影与其他仓库写入仍暂停到 run 结算后。活跃绑定、已结算摘要、claim 和 writer 代次逐字节保留，结算后再跑一次 `relay_sync` 完成其余对账。
+- **禁用**：先在宿主停止新的 `start`，再按 `runId` 取消或等待活动节点进入可核对的终态，用 `status` 确认没有待验收、待确认或未补交证据。不要删除 `.relay/collab/` 来“禁用”，也不要强杀无法确认归属的历史 PID。
+- **降级**：先停派、核对并排空活跃 run 和未补交证据，再切换旧版本。旧版无法识别当前活跃写权时不得继续写入；不得通过清理账本、claim 或不明 worktree 消除阻断。
+- **卸载**：确认没有活跃 run 后，从客户端移除 MCP server 或插件注册。仓库中的 `TASKS.md` / `LOG.md` 与本机 `.relay/collab/` 默认保留；只有在另行备份并明确不再需要历史证据后，才由用户手工删除。
+
+</details>
 
 ## 技术路线
 
@@ -111,6 +145,7 @@ MCP 服务通过标准输入输出接收请求，命令行直接调用同一套[
 ## 参与项目
 
 - [贡献指南](CONTRIBUTING.md) · [设计契约](docs-design/CONTRACT.md) · [交接案例](docs/04-test/08-handoff-case-study-v1.0.md) · [变更日志](CHANGELOG.md)
+- 补记[历史校正证据](docs/operations.md#历史校正证据人工批准的历史回填)时，请使用完整提交 ID。SHA-1 为 40 位十六进制，SHA-256 为 64 位。
 - 提交前运行 `npm test` 和 `./verify`。本地检查只覆盖约定范围，仍需 CI 与人工复核。
 - 公开反馈请先删除个人路径、凭据和会话原文。安全问题请按[安全政策](SECURITY.md)私下报告。
 
@@ -125,6 +160,18 @@ MCP 服务通过标准输入输出接收请求，命令行直接调用同一套[
 5. Review the project's scripts before calling `relay_session_end`. It runs configured checks and can create local commits. When worktrees are enabled, review the task branch before merging. Relay leaves merging and pushing to you.
 
 Session recovery needs explicitly configured sources. Keep local rescue cards and transcripts private. See [contributing](CONTRIBUTING.md) and [security reporting](SECURITY.md).
+
+<details>
+<summary>Local collaboration and upgrades</summary>
+
+`relay_collab` coordinates invited assistants in one project. Native sessions resume when possible and pause on permission changes. Run `node scripts/e2e-collab.mjs --check-p8` to inspect prerequisites without starting a model. Real three-harness acceptance is pending verified execution and network isolation.
+
+- An empty `.relay/collab/` directory or the static `collab.legacyWriterGuardVersion` key does not activate collaboration. `start` requires trusted host configuration, a user grant, and participant capability evidence; use the returned `runId` with `status`.
+- Back up `.relay/manifest.json` and `.relay/collab/` before upgrading, then run `relay_sync`. With an active run, sync only adds the backward-compatible guard version and leaves bindings, settled records, claims, writer generations, and entry projections untouched. Run it again after settlement for the remaining projection checks.
+- To disable collaboration, stop new starts, cancel or drain active runs, and confirm that no acceptance, confirmation, or publication evidence is pending. To downgrade, stop dispatch and drain those records before switching versions. Never erase ledgers or kill unidentified processes to bypass a guard.
+- To uninstall, remove the MCP server or plugin registration after all runs settle. Keep repository history and local collaboration evidence by default; delete them only after a separate backup and an explicit user decision.
+
+</details>
 
 ## License
 

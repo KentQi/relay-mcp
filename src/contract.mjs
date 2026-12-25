@@ -1,7 +1,16 @@
 // relay-mcp — src/contract.mjs: tool/resource/prompt definitions and dispatch.
 // Definitions use English descriptions; engines are lazy-loaded so integration failures stay isolated.
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { templatesDir, readFileSafe, toolText } from './util.mjs';
+import {
+  COLLAB_AUTHORIZATION_DECISIONS,
+  COLLAB_CANCEL_EFFECT_RESOLUTIONS,
+  COLLAB_CONFIRM_DECISIONS,
+  COLLAB_PUBLIC_ACTIONS,
+  COLLAB_TERMINAL_SOURCES,
+  COLLAB_TERMINAL_STATUSES,
+} from './engines/collab/contract.mjs';
 
 /* ------------------------------- TOOLS ------------------------------- */
 
@@ -257,6 +266,77 @@ export const TOOLS = [
       'session_end). Read this when a verify failure is unclear, or for the full rule set without running verify.',
     inputSchema: { type: 'object', properties: {} },
   },
+  {
+    name: 'relay_collab',
+    description:
+      'Local multi-participant collaboration contract. Strict root+action validation and machine receipts; ' +
+      'execution requires the trusted local coordinator.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        root: { type: 'string', description: ROOT_DESC },
+        action: { type: 'string', enum: [...COLLAB_PUBLIC_ACTIONS], description: 'Collaboration action.' },
+        runId: { type: 'string' },
+        requestId: { type: 'string', description: 'Idempotency key.' },
+        mode: { type: 'string', enum: ['worktree', 'result'] },
+        task: { type: 'string' },
+        constraints: { type: 'object', description: 'User-approved hard constraints.' },
+        expectedPlanRevision: { type: 'integer', minimum: 0 },
+        participants: {
+          type: 'array',
+          items: { type: 'object' },
+        },
+        nodes: {
+          type: 'array',
+          items: { type: 'object' },
+        },
+        to: { type: 'string', description: 'Recipient participantId.' },
+        body: { type: 'string' },
+        inReplyTo: { type: 'string' },
+        recipient: { type: 'string' },
+        cursor: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+        nodeId: { type: 'string' },
+        attempt: { type: 'integer', minimum: 1 },
+        turnId: { type: 'string' },
+        outcome: { type: 'string', enum: ['wait', 'propose', 'fail'] },
+        evidenceDigest: { type: 'string' },
+        candidateId: { type: 'string' },
+        decision: {
+          type: 'string',
+          enum: [...COLLAB_CONFIRM_DECISIONS, ...COLLAB_AUTHORIZATION_DECISIONS],
+        },
+        approvalId: { type: 'string' },
+        effectGeneration: { type: 'string' },
+        resolution: {
+          type: 'string',
+          enum: [...COLLAB_CANCEL_EFFECT_RESOLUTIONS],
+        },
+        evidence: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            terminalStatus: {
+              type: 'string',
+              enum: [...COLLAB_TERMINAL_STATUSES],
+            },
+            source: {
+              type: 'string',
+              enum: [...COLLAB_TERMINAL_SOURCES],
+            },
+            identifier: { type: 'string' },
+            processIdentifier: { type: 'string' },
+            adapterId: { type: 'string' },
+            reason: { type: 'string' },
+          },
+        },
+        evidenceIdentifier: { type: 'string' },
+        confirm: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  },
 ];
 
 /* ------------------------------ RESOURCES ------------------------------ */
@@ -480,6 +560,7 @@ const ENGINE_OF = {
   relay_get: { module: './engines/recall.mjs', fn: 'relayGet' },
   relay_archive_log: { module: './engines/archive.mjs', fn: 'relayArchiveLog' },
   relay_rescue: { module: './engines/rescue.mjs', fn: 'relayRescue' },
+  relay_collab: { module: './engines/collab/contract.mjs', fn: 'relayCollab' },
 };
 
 const engineModuleCache = new Map();
@@ -496,6 +577,22 @@ const loadEngineModule = async (specifier) => {
 };
 
 const textResult = toolText;
+
+const legacyProtocolWrite = (name, args) => {
+  // Claim, session end and task-scoped rescue writes resolve their target in the engine.
+  if (['relay_init', 'relay_onboard', 'relay_sync'].includes(name)) {
+    return name;
+  }
+  if (name === 'relay_restructure') return args.confirm === true ? name : null;
+  if (name === 'relay_worktree_cleanup') return args.confirm === true ? name : null;
+  if (name === 'relay_archive_log') return args.confirm === true ? name : null;
+  if (name === 'relay_rescue') {
+    return args.confirm === true && ['capture', 'checkpoint', 'export'].includes(args.action)
+      ? name
+      : null;
+  }
+  return null;
+};
 
 const engineUnavailable = (name, spec, err) => {
   const why = err && err.code === 'ERR_MODULE_NOT_FOUND'
@@ -533,6 +630,34 @@ export const dispatch = async (name, args) => {
   }
 
   try {
+    const writeTool = legacyProtocolWrite(name, callArgs);
+    if (writeTool && existsSync(callArgs.root)) {
+      const [
+        { checkLegacyWriter },
+        { resolveRelayRoots, selectRelayWriteRoot },
+      ] = await Promise.all([
+        import('./engines/collab/store.mjs'),
+        import('./engines/worktree.mjs'),
+      ]);
+      const roots = await resolveRelayRoots(callArgs.root);
+      const writeRoot = selectRelayWriteRoot(roots);
+      const guard = await checkLegacyWriter({
+        controlRoot: writeRoot,
+        operation: 'legacy_protocol_write',
+      });
+      const collabConfigUpgrade = name === 'relay_sync' && guard.code === 'managed_binding_active';
+      if (!guard.allowed && !collabConfigUpgrade) {
+        return textResult([
+          `**${name} 被协作绑定阻止**`,
+          '',
+          guard.message,
+          '',
+          `- runId: ${guard.runId || '(未知)'}`,
+          `- 绑定任务: ${guard.task || '(根级协议面)'}`,
+          '修复:由受管协作 run 完成该写入,或在 run 结算后重试。',
+        ].join('\n'), true);
+      }
+    }
     const mod = await loadEngineModule(spec.module);
     const fn = mod[spec.fn];
     if (typeof fn !== 'function') {

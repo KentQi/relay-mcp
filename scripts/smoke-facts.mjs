@@ -6,7 +6,13 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseFactLine, changedPathsFromStatus } from '../src/engines/facts.mjs';
+import {
+  changedPathsFromStatus,
+  deriveFacts,
+  formatFactLine,
+  parseFactLine,
+  recomputeCommitStats,
+} from '../src/engines/facts.mjs';
 
 const RELAY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RELAY, 'src', 'cli.mjs');
@@ -124,6 +130,86 @@ try {
   ok(pPipe && pPipe.verifyPass === 1 && pPipe.acceptance === '通过', "含 '|' 的分支名不影响叙述段解析");
   const pNarr = parseFactLine('- 事实(v2): mode=single | 文件 0 | ± +0/-0 | base=- | sha=- | branch=main || 验收: 通过 || 备注: x | verify: PASS 2·WARN 1·ERROR 0 | 耗时: 3s');
   ok(pNarr && pNarr.branch === 'main' && pNarr.verifyPass === 2 && pNarr.verifyWarn === 1, "叙述段含 '||' 时保留其后内容", JSON.stringify(pNarr));
+  const pSha256 = parseFactLine(`- 事实(v2): mode=managed | 文件 1 | ± +1/-0 | base=${'a'.repeat(64)} | sha=${'b'.repeat(64)} | branch=main || 验收: 通过 | verify: PASS 1·WARN 0·ERROR 0 | 耗时: 1s`);
+  ok(
+    pSha256 && pSha256.base.length === 64 && pSha256.sha.length === 64,
+    '事实解析器保留完整的 SHA-256 oid,不截成 40 位',
+    JSON.stringify(pSha256),
+  );
+  const pWrongWidth = parseFactLine(`- 事实(v2): mode=managed | 文件 1 | ± +1/-0 | base=${'a'.repeat(48)} | sha=${'b'.repeat(48)} | branch=main || 验收: 通过 | verify: PASS 1·WARN 0·ERROR 0 | 耗时: 1s`);
+  ok(pWrongWidth === null, '事实解析器拒绝 40–64 之间的任意 oid 长度', JSON.stringify(pWrongWidth));
+
+  for (const objectFormat of ['sha1', 'sha256']) {
+    const formatRoot = mkdtempSync(path.join(tmpdir(), `relay-facts-${objectFormat}-`));
+    try {
+      const g = (...a) => gitAt(formatRoot, ...a);
+      const init = g('init', '-q', '-b', 'main', `--object-format=${objectFormat}`);
+      if (init.status !== 0) {
+        if (objectFormat === 'sha256') {
+          ok(true, '当前 Git 不支持 SHA-256,记录平台缺证');
+          continue;
+        }
+        ok(false, `${objectFormat} 仓库初始化`, init.stderr);
+        continue;
+      }
+      g('config', 'user.name', 'facts-fixture');
+      g('config', 'user.email', 'facts@example.invalid');
+      writeFileSync(path.join(formatRoot, 'seed.txt'), 'seed\n', 'utf8');
+      g('add', 'seed.txt');
+      g('commit', '-q', '-m', 'base');
+      const formatBase = g('rev-parse', 'HEAD').stdout.trim();
+      mkdirSync(path.join(formatRoot, 'src'), { recursive: true });
+      writeFileSync(path.join(formatRoot, 'src', 'result.txt'), 'result\n', 'utf8');
+      g('add', 'src/result.txt');
+      g('commit', '-q', '-m', 'T901 完成 · object format');
+      const formatSha = g('rev-parse', 'HEAD').stdout.trim();
+      const facts = await deriveFacts({
+        executionRoot: formatRoot,
+        managed: true,
+        baseSha: formatBase,
+        statusPaths: ['src/result.txt'],
+        verifyResults: [],
+        acceptance: null,
+        branch: 'main',
+        codeSha: formatSha,
+      });
+      const parsed = parseFactLine(formatFactLine(facts));
+      const width = objectFormat === 'sha256' ? 64 : 40;
+      ok(
+        parsed
+          && parsed.base.length === width
+          && parsed.sha.length === width
+          && formatBase.length === width
+          && formatSha.length === width,
+        `${objectFormat}: claim/fact 使用仓库实际 oid 宽度`,
+        JSON.stringify(parsed),
+      );
+      const recomputed = await recomputeCommitStats(formatRoot, parsed, {
+        isRepo: true,
+        registryBaseSha: formatBase,
+        taskId: 'T901',
+        codeSha: formatSha,
+      });
+      ok(
+        recomputed
+          && recomputed.files === 1
+          && recomputed.base === formatBase
+          && recomputed.sha === formatSha,
+        `${objectFormat}: R10 范围按实际对象格式独立重算`,
+        JSON.stringify(recomputed),
+      );
+      const changedTail = formatBase.at(-1) === '0' ? '1' : '0';
+      const wrongWidth = await recomputeCommitStats(formatRoot, parsed, {
+        isRepo: true,
+        registryBaseSha: `${formatBase.slice(0, width - 1)}${changedTail}`,
+        taskId: 'T901',
+        codeSha: formatSha,
+      });
+      ok(wrongWidth === null, `${objectFormat}: 长度或对象不匹配不会被当作有效范围`);
+    } finally {
+      rmSync(formatRoot, { recursive: true, force: true });
+    }
+  }
 
   console.log('\n== single 模式 branch 只校验存在性(P1-3) ==');
   writeFileSync(logPath, log.replace(/branch=[^|]+/, 'branch=zzz/zzz'));

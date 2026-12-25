@@ -11,6 +11,7 @@
 //   8) 不可信文本:围栏 + 「数据非指令」横幅,密钥样式串脱敏;
 //   9) 接续链与同签名告警、简报「待接力」小节。
 // 夹具走 scripts/fixtures/rescue/ 下的 ZCode / Claude Code 等价布局。
+import { legacyToolsFor } from './fixtures/collab/legacy-tools.mjs';
 import { spawnSync } from 'node:child_process';
 import {
   mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync, readdirSync, symlinkSync, statSync, readlinkSync,
@@ -773,8 +774,14 @@ try {
     const pkg = JSON.parse(read(path.join(RELAY, 'package.json')));
     const plugin = JSON.parse(read(path.join(RELAY, 'plugin.json')));
     ok(pkg.version === plugin.version, 'package.json 与 plugin.json 版本一致', `${pkg.version} vs ${plugin.version}`);
-    ok(/15 个 relay_\* 工具/.test(plugin.description), 'plugin 描述的工具数与实际一致(15)');
-    ok(TOOLS.length === 15, '工具数确为 15', String(TOOLS.length));
+    ok(/16 个 relay_\* 工具/.test(plugin.description), 'plugin 描述的工具数与实际一致(16)', plugin.description);
+    ok(
+      TOOLS.length === 16
+        && JSON.stringify(TOOLS.slice(0, 15)) === JSON.stringify(legacyToolsFor(TOOLS))
+        && TOOLS.at(-1)?.name === 'relay_collab',
+      '工具数确为 16，旧 15 个 schema 匹配原始或 T095 基线，末尾新增 relay_collab',
+      String(TOOLS.length),
+    );
   }
 
   // ==========================================================================
@@ -1338,6 +1345,96 @@ try {
     });
     ok(missing.status === 1 && /可用 id:visible-0/.test(out(missing)),
       'capture 未命中时仍保留有界的可用 id 诊断', out(missing).slice(0, 800));
+  }
+  // ==========================================================================
+  console.log('\n== 14. taskless takeover 必须受 active worktree binding 约束 ==');
+  // ==========================================================================
+  {
+    const repo = freshRepo('taskless-binding', 'taskless binding guard');
+    const sourceRoot = path.join(mkTmp('taskless-binding-source'), 'agents');
+    const agentDir = path.join(sourceRoot, 'parent', 'taskless-binding-agent');
+    const spec = {
+      id: 'taskless-binding-ref',
+      kind: 'json-metadata',
+      metaFile: 'metadata.json',
+    };
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(path.join(agentDir, 'metadata.json'), JSON.stringify({
+      agentId: 'taskless-binding-agent',
+      cwd: repo,
+      prompt: 'taskless recovery must not bypass a managed binding',
+      status: 'failed',
+      error: 'quota 429',
+      createdAt: '2026-12-14T00:00:00.000Z',
+      updatedAt: '2026-12-14T00:00:01.000Z',
+    }));
+    setRescueSources(repo, [{ profile: spec.id, root: sourceRoot }], [spec]);
+
+    const captured = cli(repo, 'relay_rescue', {
+      action: 'capture',
+      id: 'taskless-binding-agent',
+      confirm: true,
+    });
+    ok(captured.status === 0, 'taskless 红测夹具可 capture', out(captured).slice(0, 700));
+    const id = rescueIds(repo)[0];
+    const statePath = path.join(rescueRootOf(repo), id, 'state.json');
+    ok(JSON.parse(read(statePath)).task === '', '红测接力单确实没有 task id');
+
+    const executionRoot = path.join(repo, '.relay', 'worktrees', 'T003');
+    mkdirSync(executionRoot, { recursive: true });
+    const collabDir = path.join(repo, '.relay', 'collab');
+    mkdirSync(collabDir, { recursive: true });
+    writeFileSync(path.join(collabDir, 'bindings.json'), `${JSON.stringify({
+      version: 1,
+      bindings: [{
+        version: 1,
+        bindingId: 'binding-taskless-rescue',
+        runId: 'run-taskless-rescue',
+        mode: 'worktree',
+        controlRoot: repo,
+        initiatorId: 'taskless-red-witness',
+        status: 'active',
+        task: 'T003',
+        executionRoot,
+        executionBranch: 'relay/T003',
+        baseSha: 'a'.repeat(40),
+        claimGeneration: `claim:${'b'.repeat(64)}`,
+        createdAt: '2026-12-14T00:00:02.000Z',
+        settledAt: null,
+        settleReason: null,
+      }],
+    }, null, 2)}\n`);
+
+    const tasksBefore = read(path.join(repo, 'TASKS.md'));
+    const takeover = cli(repo, 'relay_rescue', {
+      action: 'takeover',
+      id,
+      model: 'taskless-binding-taker',
+      confirm: true,
+      acceptance: TAKEOVER_ACCEPTANCE,
+    });
+    ok(takeover.status === 1 && /managed_binding_active|协作 run|协作绑定/.test(out(takeover)),
+      'taskless takeover 被 active managed binding 拒绝', out(takeover).slice(0, 900));
+    const hintedTakeover = cli(repo, 'relay_rescue', {
+      action: 'takeover',
+      id,
+      model: 'taskless-binding-hinted-taker',
+      confirm: true,
+      task: 'T999',
+      acceptance: TAKEOVER_ACCEPTANCE,
+    });
+    ok(
+      hintedTakeover.status === 1
+        && /managed_binding_active|协作 run|协作绑定/.test(out(hintedTakeover)),
+      'taskless takeover 不得用任意 task hint 降级为 T999 scope',
+      out(hintedTakeover).slice(0, 900),
+    );
+    ok(read(path.join(repo, 'TASKS.md')) === tasksBefore,
+      '被拒绝的 taskless takeover 不改写 TASKS.md');
+    ok(!JSON.parse(read(statePath)).takeover,
+      '被拒绝的 taskless takeover 不取得派发权');
+    ok(!existsSync(path.join(rescueRootOf(repo), id, 'takeover.lock')),
+      '被拒绝的 taskless takeover 不遗留接力锁');
   }
 } catch (e) {
   fail += 1;

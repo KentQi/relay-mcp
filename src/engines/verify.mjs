@@ -6,7 +6,7 @@ import {
   readTextOrNull as readText, isGitRepoAsync, gitRun, scanSecrets, formatSecretHits, SECRET_OK_MARKER,
   assertNoSymlinkComponents,
 } from '../util.mjs';
-import { FACT_LINE_RE, parseFactLine, recomputeCommitStats } from './facts.mjs';
+import { FACT_LINE_RE, GIT_OBJECT_ID_RE, parseFactLine, recomputeCommitStats } from './facts.mjs';
 import { readManifestConfig, underRoots, matchesIgnore, DEFAULT_CODE_ROOTS, DEFAULT_DOCS_ROOTS } from '../config.mjs';
 import { readdir, lstat, realpath } from 'node:fs/promises';
 import { join, sep } from 'node:path';
@@ -68,7 +68,7 @@ const collectGit = async (root, { commits = true } = {}) => {
       const sha = fields[0] || '';
       const parents = fields[1] || '';
       const subject = fields[2] || '';
-      if (!/^[0-9a-f]{40}$/.test(sha)) continue;
+      if (!GIT_OBJECT_ID_RE.test(sha)) continue;
       const files = fields.slice(3)
         .map((file, i) => (i === 0 && file.startsWith('\n') ? file.slice(1) : file))
         .filter(Boolean);
@@ -334,7 +334,7 @@ export const DONE_TASK_RE = /^T\d+\s*完成$/;
 const isDoneTaskField = (t) => DONE_TASK_RE.test(String(t || '').trim());
 export const isTaskSession = (task) => !/^(维护|无)/.test(String(task || '').trim());
 const taskIdOfEntry = (entry) => (String(entry?.task || '').match(/^T\d+/) || [''])[0];
-const WORKTREE_PAIR_RE = /^- worktree: branch=(relay\/T\d+); sha=([0-9a-f]{40});/;
+const WORKTREE_PAIR_RE = /^- worktree: branch=(relay\/T\d+); sha=([0-9a-f]{40}|[0-9a-f]{64});/;
 
 export const completionWorktreePair = (logText, taskId) => {
   const blocks = stripHtmlComments(logText).split(/\r?\n(?=## )/).map((block) => block.split(/\r?\n/));
@@ -351,7 +351,7 @@ export const completionWorktreePair = (logText, taskId) => {
 // 形状非法或未批准 → R9 ERROR(阻断出场),不留 WARN 缺口。
 export const CORRECTION_TASK_RE = /^T(\d+)\s*历史校正$/;
 export const CORRECTION_MODEL_SUFFIX = '(历史校正)';
-const CORRECTION_APPROVAL_RE = /^- 校正批准:\s*decision=(T\d+)\s*\|\s*evidence=([0-9a-f]{40})\s*\|\s*source=(.+)$/;
+const CORRECTION_APPROVAL_RE = /^- 校正批准:\s*decision=(T\d+)\s*\|\s*evidence=([0-9a-f]{40}|[0-9a-f]{64})\s*\|\s*source=(.+)$/;
 const APPROVAL_RECORD_RE = /^- 历史校正批准:\s*(.+?)\s*\|\s*依据:\s*(.+?)\s*\|\s*决定:\s*(.+)$/;
 
 // LOG 条目按块切分(标题 + 正文行):校正证据要读正文,只解析标题不够用。
@@ -403,7 +403,7 @@ const correctionProblem = (block, id, approvals) => {
   const lines = block.lines.filter((l) => /^- 校正批准:/.test(String(l)));
   if (lines.length !== 1) return `校正批准行数量异常(${lines.length},应为 1)`;
   const m = lines[0].match(CORRECTION_APPROVAL_RE);
-  if (!m) return '校正批准行格式非法(应为 decision=T### | evidence=<40位hex> | source=<文本>)';
+  if (!m) return '校正批准行格式非法(应为 decision=T### | evidence=<40 或 64 位 hex> | source=<文本>)';
   const [, decisionId, evidence] = m;
   const approval = approvals.get(id);
   if (!approval) return `DECISIONS 中没有现行的 ${id} 历史校正批准`;
@@ -487,7 +487,7 @@ const checkR9 = async (root, snap, pendingTasks = []) => {
   if (evidence.invalidCorrections.length) {
     const detail = evidence.invalidCorrections.map((c) => `${c.id}(${c.file}):${c.reason}`).join('; ');
     return bad('R9', 'ERROR', `归档中的历史校正条目无效:${detail}`,
-      '修正校正条目:标题 task=T### 历史校正、model 带 (历史校正) 后缀、正文恰有一条「- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>」,且 DECISIONS 有状态「现行」并以 (T###) 结尾的批准条目');
+      '修正校正条目:标题 task=T### 历史校正、model 带 (历史校正) 后缀、正文恰有一条「- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>」,且 DECISIONS 有状态「现行」并以 (T###) 结尾的批准条目');
   }
   if (missing.length || evidence.archiveUnreadable) {
     return bad('R9', 'ERROR', `已完成任务缺少 LOG/归档完成证据:${missing.join(', ') || '(归档不可完整读取)'}`,
@@ -601,8 +601,8 @@ const checkR10 = async (root, cfg, snap) => {
   let scoped = firstCompletion.time >= facts.since;
   if (!scoped && snap?.git?.isRepo) {
     const blame = await gitRun(root, 'blame', '--line-porcelain', '-L', `${firstStart + 1},${firstStart + 1}`, 'HEAD', '--', 'LOG.md');
-    const introduced = blame.ok ? (blame.stdout.match(/^\^?([0-9a-f]{40})\s+/m) || [])[1] : '';
-    const baseline = /^[0-9a-f]{40}$/.test(facts.baselineSha || '') ? facts.baselineSha : '';
+    const introduced = blame.ok ? (blame.stdout.match(/^\^?([0-9a-f]{40}|[0-9a-f]{64})\s+/m) || [])[1] : '';
+    const baseline = GIT_OBJECT_ID_RE.test(facts.baselineSha || '') ? facts.baselineSha : '';
     const historical = introduced && baseline
       ? await gitRun(root, 'merge-base', '--is-ancestor', introduced, baseline)
       : null;
@@ -683,7 +683,7 @@ const checkR10 = async (root, cfg, snap) => {
     catch (e) { return unavailable(`worktree.cacheDir 无法校验:${e?.message || e}`); }
     const shapeError = managedRecordShapeError(record, wtCfg.cacheDir);
     if (shapeError) return bad('R10', 'ERROR', `受管注册记录无效:${shapeError}`, repair);
-    if (!/^[0-9a-f]{40}$/.test(record.baseSha || '')) return unavailable('registry.baseSha 无效');
+    if (!GIT_OBJECT_ID_RE.test(record.baseSha || '')) return unavailable('registry.baseSha 无效');
     if (record.branch !== parsed.branch) {
       return bad('R10', 'ERROR', 'worktree 成对证据的 branch 与 registry.branch 不一致', repair);
     }
@@ -692,7 +692,7 @@ const checkR10 = async (root, cfg, snap) => {
       return bad('R10', 'ERROR', 'worktree 成对证据的 sha 与 registry.commitSha 不一致', repair);
     }
     if (record.controlSha) {
-      if (!/^[0-9a-f]{40}$/.test(record.controlSha)) return unavailable('registry.controlSha 无效');
+      if (!GIT_OBJECT_ID_RE.test(record.controlSha)) return unavailable('registry.controlSha 无效');
       const committedLog = await gitRun(root, 'show', `${record.controlSha}:LOG.md`);
       if (!committedLog.ok) return unavailable('registry.controlSha 的 LOG 不可读取');
       const committedPair = completionWorktreePair(committedLog.stdout, taskId);
