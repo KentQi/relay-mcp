@@ -62,6 +62,7 @@
   "onboardedAt": "2026-09-29T03:38:22.077Z",
   "runtimeTopLevel": [
     ".claude",
+    ".codegraph",
     ".superpowers",
     ".v2c",
     ".zcode",
