@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { cleanupWorktrees, readWorktreeRegistryState } from '../src/engines/worktree.mjs';
 import { dispatch, TOOLS } from '../src/contract.mjs';
@@ -932,7 +933,12 @@ try {
       'L8-R06: 无可用 HEAD 时 claim 降级单根并 WARN', resultText(noHead));
 
     const noGitRoot = await freshRepo('no-git');
-    rmSync(path.join(noGitRoot, '.git'), { recursive: true, force: true });
+    await rm(path.join(noGitRoot, '.git'), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 20,
+    });
     const noGit = await dispatch('relay_claim', { root: noGitRoot, task: 'T003', model: 'model-A' });
     ok(!noGit.isError && /降级单根/.test(resultText(noGit))
       && !existsSync(path.join(noGitRoot, '.relay', 'worktrees', 'T003')),

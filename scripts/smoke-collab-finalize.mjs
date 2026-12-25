@@ -17,6 +17,7 @@ import {
   statSync,
   symlinkSync,
   truncateSync,
+  watch,
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
@@ -5958,12 +5959,17 @@ test('failed_control_commit_is_recovered_once', async () => {
   const codeHeadBefore = git(fixture.executionRoot, 'rev-parse', 'HEAD');
   const commonDir = git(fixture.controlRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir');
   const objects = path.join(commonDir, 'objects');
+  const branch = git(fixture.executionRoot, 'branch', '--show-current');
+  const refPath = path.join(commonDir, 'refs', 'heads', ...branch.split('/'));
+  const refDirectory = path.dirname(refPath);
+  const refName = path.basename(refPath);
   let readOnly = false;
-  const watcher = setInterval(() => {
-    if (readOnly || git(fixture.executionRoot, 'rev-parse', 'HEAD') === codeHeadBefore) return;
+  const watcher = watch(refDirectory, (_eventType, filename) => {
+    if (readOnly || (filename && filename.toString() !== refName)) return;
+    if (git(fixture.executionRoot, 'rev-parse', 'HEAD') === codeHeadBefore) return;
     readOnly = true;
     chmodSync(objects, 0o555);
-  }, 1);
+  });
   let failed;
   try {
     failed = await finalizer.finalize({
@@ -5973,7 +5979,7 @@ test('failed_control_commit_is_recovered_once', async () => {
       ...finalizeRequest,
     });
   } finally {
-    clearInterval(watcher);
+    watcher.close();
     if (readOnly) chmodSync(objects, 0o755);
   }
   assert.equal(failed.ok, false, JSON.stringify(failed));

@@ -701,9 +701,14 @@ const startFixtureHost = async ({ configPath, binaries }, root) => {
   });
 };
 
-const stopDaemon = async (root) => {
+const stopDaemon = async (root, { strict = false } = {}) => {
   const { stopCoordinatorDaemon } = await import(COORDINATOR_URL);
-  await stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
+  if (strict) {
+    const stopped = await stopCoordinatorDaemon(root, { timeoutMs: 5_000 });
+    assert.ok(stopped.stopped || stopped.alreadyOffline, JSON.stringify(stopped));
+    return stopped;
+  }
+  return stopCoordinatorDaemon(root, { timeoutMs: 2_000 }).catch(() => {});
 };
 
 test('installed host config survives daemon restart and rejects unbound starts', async () => {
@@ -844,7 +849,7 @@ test('installed host config survives daemon restart and rejects unbound starts',
     assert.equal(participantStart.receipt?.status, 'rejected');
     assert.equal(participantStart.receipt?.code, 'unauthorized');
 
-    await stopDaemon(root);
+    await stopDaemon(root, { strict: true });
 
     await startFixtureHost(fixture, root);
     const restartedStatus = await runHostedCli({
