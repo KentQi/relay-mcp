@@ -82,6 +82,6 @@ status: 现行
 - Consumes: actual offline test and Host configuration behavior.
 
 - [ ] Document `kimi-acp`, `minimax-acp`, and `dsh-acp`, explicitly labeling MiniMax/dsh versions as offline fixture values and linking only verified official references.
-- [ ] Run `node scripts/collab-gate-cases.mjs --check`, dual-root `./verify`, focused integration suites, and complete `npm test` through the relay exit gate.
+- [ ] Run `node --test --test-name-pattern='^gate_plan_binds_static_case_inventory_and_platform_policy$' scripts/smoke-collab-gate.mjs`, dual-root `./verify`, focused integration suites, and complete `npm test` through the relay exit gate.
 - [ ] Self-review the final diff for unintended Kimi behavior changes, stale comments, case-list drift, and unsupported real-handshake claims.
 - [ ] Merge `relay/T100` with `--no-ff`, push main, and require final 15/15 CI together with the T099 Windows evidence.

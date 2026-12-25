@@ -25,7 +25,9 @@ import {
   KIMI_ACP_ADAPTER_ID,
   KIMI_ACP_TRANSPORT,
   createKimiAcpAdapter,
-} from './adapters/kimi-acp.mjs';
+  createMiniMaxAcpAdapter,
+  createDshAcpAdapter,
+} from './adapters/acp.mjs';
 import { minimalAdapterEnvironment } from './adapters/registry.mjs';
 import {
   adapterOwnOperation,
@@ -69,6 +71,20 @@ const OFFICIAL_ADAPTER_FACTORIES = Object.freeze({
     fields: new Set(['factory', 'binary', 'profile', 'workspaceRoot']),
     create: (options) => createKimiAcpAdapter(options),
   }),
+  'minimax-acp': Object.freeze({
+    kind: 'minimax-acp',
+    adapterId: 'minimax-code',
+    transport: 'minimax-acp-jsonl',
+    fields: new Set(['factory', 'binary', 'profile', 'workspaceRoot']),
+    create: createMiniMaxAcpAdapter,
+  }),
+  'dsh-acp': Object.freeze({
+    kind: 'dsh-acp',
+    adapterId: 'dsh',
+    transport: 'dsh-acp-jsonl',
+    fields: new Set(['factory', 'binary', 'profile', 'workspaceRoot']),
+    create: createDshAcpAdapter,
+  }),
   'claude-permission-host': Object.freeze({
     kind: 'claude-permission-host',
     adapterId: 'claude-code-permission-host',
@@ -80,6 +96,8 @@ const OFFICIAL_ADAPTER_FACTORIES = Object.freeze({
 const OFFICIAL_EVIDENCE_ORIGINS = Object.freeze({
   'codex-app-server': 'https://learn.chatgpt.com',
   'kimi-acp': 'https://moonshotai.github.io',
+  'minimax-acp': 'https://agent.minimaxi.com',
+  'dsh-acp': 'https://github.com/deepseek-ai/deepseek-harness/',
   'claude-permission-host': 'https://code.claude.com',
 });
 
@@ -110,10 +128,9 @@ const PROFILE_FIELDS_BY_FACTORY = Object.freeze({
     'ok',
     'permissionProfile',
   ]),
-  'kimi-acp': new Set([
-    ...COMMON_PROFILE_FIELDS,
-    'ok',
-  ]),
+  'kimi-acp': new Set([...COMMON_PROFILE_FIELDS, 'ok']),
+  'minimax-acp': new Set([...COMMON_PROFILE_FIELDS, 'ok']),
+  'dsh-acp': new Set([...COMMON_PROFILE_FIELDS, 'ok']),
   'claude-permission-host': new Set([
     ...COMMON_PROFILE_FIELDS,
     'allowedTools',
@@ -304,6 +321,7 @@ const expectedInstallCapability = (profile, definition, label) => {
 
 const assertOfficialEvidenceRef = (value, label, officialOrigin) => {
   const evidence = assertString(value, label);
+  const allowed = new URL(officialOrigin);
   let parsed;
   try {
     parsed = new URL(evidence);
@@ -315,7 +333,8 @@ const assertOfficialEvidenceRef = (value, label, officialOrigin) => {
     || parsed.username !== ''
     || parsed.password !== ''
     || parsed.port !== ''
-    || parsed.origin !== officialOrigin
+    || parsed.origin !== allowed.origin
+    || !parsed.pathname.startsWith(allowed.pathname)
   ) {
     hostFailure(
       'invalid_host_config',

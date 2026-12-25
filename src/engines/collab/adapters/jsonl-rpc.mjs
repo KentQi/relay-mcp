@@ -155,7 +155,9 @@ export const createJsonlRpc = (options = {}) => {
     if (closed || closing || !child.stdin.writable) {
       throw new JsonlRpcError('rpc_closed', 'JSONL RPC process is closed');
     }
-    const payload = `${JSON.stringify(message)}\n`;
+    // ACP requires a JSON-RPC version on every frame. Codex app-server omits it.
+    const frame = options.jsonRpc2 === true ? { ...message, jsonrpc: '2.0' } : message;
+    const payload = `${JSON.stringify(frame)}\n`;
     await new Promise((resolve, reject) => {
       const finish = (error) => {
         if (!writes.delete(finish)) return;
