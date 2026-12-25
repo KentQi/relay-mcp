@@ -10484,6 +10484,36 @@ test('writer_inventory_unknown_retry_has_a_bounded_attempt_count', async () => {
   }
 });
 
+test('writer_inventory_startup_has_a_shared_attempt_budget', async () => {
+  const root = await makeRoot();
+  let inventoryCalls = 0;
+  try {
+    const { startCoordinator } = await load(COORDINATOR_MODULE);
+    const started = await startCoordinator({
+      controlRoot: root,
+      writerInventory: async () => {
+        inventoryCalls += 1;
+        if (inventoryCalls <= 6 && inventoryCalls % 3 === 0) return [];
+        throw Object.assign(new Error(`transient startup inventory change ${inventoryCalls}`), {
+          code: 'writer_coverage_unknown',
+          retryable: false,
+          stage: `startup-attempt-${inventoryCalls}`,
+          difference: { added: [424242], removed: [] },
+        });
+      },
+      brokers: [initiatorBroker()],
+    }).catch((error) => error);
+    if (started && typeof started.close === 'function') await started.close();
+    assert.equal(started?.code, 'writer_coverage_unknown');
+    assert.equal(inventoryCalls, 6, 'startup must not begin a seventh inventory attempt');
+    assert.equal(started?.inventoryBudgetExhausted, true, JSON.stringify(started));
+    assert.equal(started?.inventoryTotalAttempts, 6);
+    assert.match(started?.cause?.message || '', /attempt budget exhausted/i);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('runtime_writer_inventory_blocks_unregistered_active_relay_processes', async () => {
   const root = await makeRoot();
   let handle = null;
