@@ -10463,7 +10463,12 @@ test('writer_inventory_abort_kills_and_reaps_process_probe', {
       controlRoot: root,
       signal: controller.signal,
     }).catch((error) => error);
-    await waitForPath(pidPath, { timeoutMs: 1_000 });
+    await Promise.race([
+      waitForPath(pidPath),
+      discovery.then((result) => {
+        throw new Error(`inventory ended before the abort probe was observed: ${result?.stack || result}`);
+      }),
+    ]);
     probePid = Number(await readFile(pidPath, 'utf8'));
     controller.abort();
     const outcome = await Promise.race([
