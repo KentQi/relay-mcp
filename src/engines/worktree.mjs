@@ -182,7 +182,7 @@ export const ensureWorktreeGitignore = async (root, cfg) => {
   return ensureGitignoreBaseline(root, [cacheLine, WORKTREE_REGISTRY_REL]);
 };
 
-const emptyRegistry = () => ({ version: 1, worktrees: [] });
+const emptyRegistry = () => ({ version: 1, worktrees: [], completed: [] });
 
 // fail-closed 读取:把「缺失 / 损坏」与「合法但为空」区分开。
 // 受管身份完全依赖该 gitignored 文件,不能把不可读一律当作 managed=false 静默降级。
@@ -199,7 +199,10 @@ export const readWorktreeRegistryState = async (controlRoot) => {
     }
     return {
       state: 'ok',
-      registry: { version: 1, worktrees: parsed.worktrees.filter((w) => w && typeof w === 'object') },
+      registry: {
+        version: 1, worktrees: parsed.worktrees.filter((w) => w && typeof w === 'object'),
+        completed: Array.isArray(parsed.completed) ? parsed.completed.filter((w) => w && typeof w === 'object') : [],
+      },
       error: '',
     };
   } catch (e) {
@@ -234,7 +237,7 @@ export const writeWorktreeRegistry = async (controlRoot, registry, { fencing = n
   await ensureDir(path.dirname(target));
   const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    await writeFile(tmp, `${JSON.stringify({ version: 1, worktrees: registry.worktrees || [] }, null, 2)}\n`, 'utf8');
+    await writeFile(tmp, `${JSON.stringify({ version: 1, worktrees: registry.worktrees || [], completed: registry.completed }, null, 2)}\n`, 'utf8');
     if (fencing) {
       const verdict = await fencing();
       if (!verdict || verdict.ok !== true) {
@@ -254,6 +257,9 @@ export const upsertWorktreeRecord = async (controlRoot, task, patch = {}, { fenc
   const record = { ...previous, ...patch, task, lastUsedAt: patch.lastUsedAt || nowIso() };
   if (idx >= 0) registry.worktrees[idx] = record;
   else registry.worktrees.push(record);
+  // 重新认领已清理的任务时,`completed` 区里是上一次完成的旧证据。同一任务在两区各有一行会让 R10 因
+  // 「不唯一」拒绝复核,任务再次完成后也无法恢复:认领即以新记录为准,旧证据行移除。
+  registry.completed = (registry.completed || []).filter((w) => w.task !== task);
   await writeWorktreeRegistry(controlRoot, registry, { fencing });
   return record;
 };
@@ -855,10 +861,10 @@ export const cleanupWorktrees = async (controlRoot, options = {}) => {
       // P2-11:写回前重新读取注册表并按记录合并,而不是整文件覆盖 hold 锁时读到的旧快照——
       // 只移除「本次确实删除/回收、且内容与快照一致」的记录;期间被并发修改/重建的记录保留。
       const latestState = await readWorktreeRegistryState(controlRoot);
-      if (latestState.state === 'corrupt') {
+      if (latestState.state !== 'ok') {
         report.errors.push({
           task: '(registry)', path: WORKTREE_REGISTRY_REL,
-          reason: `写回注册表前发现注册表损坏:${latestState.error};本次未改写注册表(已删除目录需人工核对)`,
+          reason: `写回注册表前发现注册表缺失或损坏:${latestState.error || latestState.state};本次未改写注册表(已删除目录需人工核对)`,
         });
         return report;
       }
@@ -881,7 +887,14 @@ export const cleanupWorktrees = async (controlRoot, options = {}) => {
       latest.worktrees = latest.worktrees.filter((w) => {
         const key = keyOf(w);
         if (!removedKeys.has(key) && !droppedKeys.has(key)) return true; // 非本次删除项:原样保留
-        return snapshot.get(key) !== JSON.stringify(w); // 与快照不一致(并发更新):保留
+        if (snapshot.get(key) !== JSON.stringify(w)) return true;
+        // 已清理的目录不再参与工作树管理，R10 仍需独立基点和双提交证据。
+        if (w.status === 'completed' && w.controlCommitted === true && w.commitSha && w.controlSha) {
+          // 同一任务只保留最新一份完成证据,避免历史重复行让 R10 判「不唯一」
+          latest.completed = latest.completed.filter((kept) => kept.task !== w.task);
+          latest.completed.push(w);
+        }
+        return false;
       });
       await writeWorktreeRegistry(controlRoot, latest, {
         fencing: async () => {

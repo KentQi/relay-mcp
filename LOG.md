@@ -1,5 +1,11 @@
 # 会话日志(最新在上)
 
+## 2026-12-22 22:51 | model=codex-review-fix-095 | task=T095 完成
+- 摘要: 复核进场支持 readOnly，跳过工作树续期和清理。清理时将双提交证据转存至注册表 completed，R10 独立复算。覆盖双根只读及清理后对账。
+- 事实(v2): mode=managed | 文件 6 | ± +39/-13 | base=e5bfb965409e9874e4f7c6cb7fdd506d3dc2c72d | sha=079a4e57b49574435751fd2554d005f25badf072 | branch=relay/T095 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 144s
+- worktree: branch=relay/T095; sha=079a4e57b49574435751fd2554d005f25badf072; 已验收,未合并(是否合并由人工决定)
+- 负结果: 原先读取进场简报会自动回收过期登记，使 R10 失去独立锚点。
+
 ## 2026-12-21 16:18 | model=codex-homepage-layout-094 | task=T094 完成
 - 摘要: 修复项目首页章节编号与标题重叠：将只适用于双栏 section-header 网格的负 margin-bottom 收窄到 .section-header .section-index，消除对 architecture-head、install-head、safety-intro 单栏编号的样式泄漏；在 smoke-compat 中按 CSS 选择器解析规则，断言基础类无负边距且负边距只允许用于标题网格。Playwright 实测 320/390/768/1024/1440 五个视口，六个章节编号与标题间距均为正且无横向溢出；npm test 全绿、双根 verify 无 ERROR。
 - 事实(v2): mode=managed | 文件 2 | ± +21/-1 | base=355871d587630650a76a99bbbc1d4070195b0a9f | sha=b0994fed2a01e2dc0759ea42b838c99984c742df | branch=relay/T094 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 119s
