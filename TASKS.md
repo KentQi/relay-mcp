@@ -13,9 +13,6 @@
 ## 进行中
 
 ## 待办
-- [ ] T098 收口协调器与守护进程的四项 minor 边界
-  验收: test:scripts/smoke-collab-coordinator.mjs
-  备注: 对应 N-2～N-5：Linux 僵尸进程归一、心跳窗口语义、信号死亡文案、abort/timeout 的 kill-settle 兜底。各项补行为回归，不放宽 fail-closed 判定。
 - [ ] T099 定位完整套件与 Windows 协调器的时序偶发
   验收: npm test
   备注: 跟踪 finalize `failed_control_commit_is_recovered_once`、宿主 daemon restart 用例，以及 Windows G-14 `coordinator_persists_accepted_commands_before_disconnect...`。先保存完整失败日志并做事件级定位，不再盲调等待时间；Windows 以真实 CI 证据复核。
@@ -29,6 +26,9 @@
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T098 收口协调器与守护进程的四项 minor 边界  (2026-12-25)
+  验收: test:scripts/smoke-collab-coordinator.mjs
+  备注: 对应 N-2～N-5：Linux 僵尸进程归一、心跳窗口语义、信号死亡文案、abort/timeout 的 kill-settle 兜底。各项补行为回归，不放宽 fail-closed 判定。
 - [x] T097 收口写入者清点重试的诊断、退避、工作量与 raw argv 拒绝侧覆盖  (2026-12-25)
   验收: test:scripts/smoke-collab-coordinator.mjs
   备注: 对应 PR #15 审计 M-5～M-9：保留首次失败诊断、定义有界退避与启动级工作量上限、增强重试可观测性，并补 raw argv 持续变化的永久拒绝用例。保持完整闭合证明与永久错误不重试语义。

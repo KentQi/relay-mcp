@@ -1,5 +1,11 @@
 # 会话日志(最新在上)
 
+## 2026-12-25 20:12 | model=kimi-code-t097-t100-1225 | task=T098 完成
+- 摘要: 收口 N-2～N-5：Linux Z/X 与空 cmdline 归一退出，新增 20 秒心跳常量兼容别名和准确诊断，信号死亡报告 signal，进程捕获在 kill 后无 close 时有界结算且避免重复 kill。聚焦用例全绿，宿主 23/23、闸门 39/39，双根 ERROR 0。
+- 事实(v2): mode=managed | 文件 4 | ± +242/-12 | base=bb68111ec6de8dea6d38c476e0599149035dea1e | sha=39368a45404bce9c17b564a70116796fb109edfb | branch=relay/T098 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 1644s
+- worktree: branch=relay/T098; sha=39368a45404bce9c17b564a70116796fb109edfb; 已验收,未合并(是否合并由人工决定)
+- 负结果: 完整协调器一次在既有 writer_inventory_abort_kills_and_reaps_process_probe 假 ps PID 文件 1 秒等待处超时，233 通过 4 跳过 1 失败；精确单跑随即通过。该等待发生在 abort 前，根因纳入 T099。
+
 ## 2026-12-25 19:20 | model=kimi-code-t097-t100-1225 | task=T097 完成
 - 摘要: 收口写入者清点重试：保留逐次失败诊断，100/200ms 有界退避计入原 4 秒预算；三次启动覆盖共享 6 次清点上限；补 raw argv 持续变化拒绝与诊断回归。协调器 234 例 230 通过 4 跳过，闸门自测 39/39，双根 ERROR 0。
 - 事实(v2): mode=managed | 文件 5 | ± +302/-4 | base=5035866a66363c9e3b6ae1e1828bfff1711938ea | sha=5e4c0794d440f2f3a0f80177ded4bb5c160ab481 | branch=relay/T097 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 1681s
