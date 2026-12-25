@@ -13,9 +13,6 @@
 ## 进行中
 
 ## 待办
-- [ ] T097 收口写入者清点重试的诊断、退避、工作量与 raw argv 拒绝侧覆盖
-  验收: test:scripts/smoke-collab-coordinator.mjs
-  备注: 对应 PR #15 审计 M-5～M-9：保留首次失败诊断、定义有界退避与启动级工作量上限、增强重试可观测性，并补 raw argv 持续变化的永久拒绝用例。保持完整闭合证明与永久错误不重试语义。
 - [ ] T098 收口协调器与守护进程的四项 minor 边界
   验收: test:scripts/smoke-collab-coordinator.mjs
   备注: 对应 N-2～N-5：Linux 僵尸进程归一、心跳窗口语义、信号死亡文案、abort/timeout 的 kill-settle 兜底。各项补行为回归，不放宽 fail-closed 判定。
@@ -32,6 +29,9 @@
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T097 收口写入者清点重试的诊断、退避、工作量与 raw argv 拒绝侧覆盖  (2026-12-25)
+  验收: test:scripts/smoke-collab-coordinator.mjs
+  备注: 对应 PR #15 审计 M-5～M-9：保留首次失败诊断、定义有界退避与启动级工作量上限、增强重试可观测性，并补 raw argv 持续变化的永久拒绝用例。保持完整闭合证明与永久错误不重试语义。
 - [x] T088 实现 relay_collab 跨 harness 协作与三端真实验收  (2026-12-25)
   验收: test:scripts/smoke-collab.mjs
   备注: 按 docs/superpowers/plans/2026-12-10-relay-harness-collaboration.md v1.3 执行；保留旧 15 工具契约，TDD 覆盖协议、协调器、调度、三端 adapter、权限、worktree 结算和兼容；真实 Kimi/Claude 验收不得以离线夹具替代。代码随 PR #15 合并；完成证据为 2026-12-25 历史校正，批准与分别验收记录见 DECISIONS(T088)。

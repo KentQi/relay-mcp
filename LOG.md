@@ -1,5 +1,12 @@
 # 会话日志(最新在上)
 
+## 2026-12-25 19:20 | model=kimi-code-t097-t100-1225 | task=T097 完成
+- 摘要: 收口写入者清点重试：保留逐次失败诊断，100/200ms 有界退避计入原 4 秒预算；三次启动覆盖共享 6 次清点上限；补 raw argv 持续变化拒绝与诊断回归。协调器 234 例 230 通过 4 跳过，闸门自测 39/39，双根 ERROR 0。
+- 事实(v2): mode=managed | 文件 5 | ± +302/-4 | base=5035866a66363c9e3b6ae1e1828bfff1711938ea | sha=5e4c0794d440f2f3a0f80177ded4bb5c160ab481 | branch=relay/T097 || 验收: 通过 | verify: PASS 14·WARN 1·ERROR 0 | 耗时: 1681s
+- worktree: branch=relay/T097; sha=5e4c0794d440f2f3a0f80177ded4bb5c160ab481; 已验收,未合并(是否合并由人工决定)
+- 负结果: 两次独立完整 npm test 分别在未改动的 smoke-worktrees 临时 .git 删除 ENOTEMPTY、writer_inventory_abort_kills_and_reaps_process_probe 假 ps PID 文件等待超时处失败；精确单跑分别 227/227 和 1/1 通过，根因纳入 T099。
+- 负结果: raw argv 持续变化用例在隔离基线 5035866 因缺 inventoryFailures 红灯，在实现树通过；未修改 raw argv 守卫。
+
 ## 2026-12-25 16:52 | model=kimi-code-closeout-1225 | task=无
 - 摘要: PR #15/#17/#16 已全部合并，merge commits 依次为 4ec1ec8、75bfb5d、dd6f272；三份正文已更新。T096 由引擎完成出场，T088 按用户批准以真实 merge commit 和分别通过的验收做历史校正。登记 T097–T100 覆盖剩余 minor、时序偶发与 ACP 快照迁移。
 - 事实(v2): mode=single | 文件 1 | ± +9/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 10·WARN 2·ERROR 0 | 耗时: 1431s
