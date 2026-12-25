@@ -23,6 +23,6 @@
   - 状态: 现行
   说明:标题必须以 (T###) 结尾且状态为「现行」;归档里的对应条目写
   「## … | model=…(历史校正) | task=T### 历史校正」+ 一行
-  「- 校正批准: decision=T### | evidence=<40位hex> | source=<文本>」;
+  「- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>」;
   任务号、决定号、evidence 三者必须一致,否则 R9 判 ERROR。
 -->
