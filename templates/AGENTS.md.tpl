@@ -14,6 +14,8 @@
 ## 六步会话协议(一句话版)
 进场简报(session_start)→ 领任务/定验收(claim,启用 worktree 时返回 controlRoot/executionRoot)→ 小步实现(红灯优先,代码只在 executionRoot 写)→ 自验(verify)→ 出场绿闸(session_end:全绿才双提交——executionRoot 任务分支代码 + controlRoot 仅 TASKS/LOG)→ 留给下一个(LOG 记负结果与下一步)。
 
+- **绿闸验收执行范围**:session_end 自动执行验收仅限 `test:` 指向 js/ts 文件(`node --test`)、逐字符命中 `manifest.acceptance.commands` 白名单的 `test:<命令>`、以及 `package.json` 的 `scripts.test`；非 `test:` 自由文本命令(如 Python 项目的 pytest 行)绿闸**不自动执行**，只强制 R 系列机检——pytest 验收须写明确命令并在完成前人工跑绿、把结果记入 LOG／完成说明。
+
 ## 任务级 worktree(启用时)
 - **双根**:`relay_claim` 返回 controlRoot(协议控制面:TASKS/LOG/认领锁/注册表)与 executionRoot(独立检出:代码/测试/任务分支提交);代码与测试只在 executionRoot 执行。
 - **独立依赖**:executionRoot 是独立 checkout,`node_modules`/`.env` 不与主工作树共享;在其中装好依赖再跑 R8/测试。
