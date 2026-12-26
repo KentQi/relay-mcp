@@ -14,6 +14,12 @@
 
 ## 待办
 
+- [ ] T101 收口验收执行与同步投影的既有机制缺口
+  验收: test:scripts/smoke.mjs
+  备注: 依据 PR #18 复核 I1/I3/M2：done_tasks 额外任务必须有自己的实执行验收；next 白名单命令的红灯核验不得重复执行；relay_sync 对 START.md 模板漂移给出手工合并提示且不自动改写；跨日仅生成日期变化时不重写入口或新增备份。先补红灯行为用例，同步操作手册、契约与 CHANGELOG。
+- [ ] T102 定版并发布 v3.0.0，验证用户分发与升级路径
+  验收: npm test && ./verify
+  备注: 当前 v2.1.3 之后包含 relay_collab、Rescue Card v2、许可迁移与验收行为破坏性变更。同步 package/plugin/CHANGELOG，完整测试与 main CI 全绿后创建 tag 和 GitHub Release；npm 冻结不变。从干净临时克隆验证 MCP 握手、16 工具、初始化/简报和公开 Pages。
   T069/T070 曾用于提示队列为空。发布和 harness 注册的实际记录见 T068/T066。
 
 ## 已冻结
