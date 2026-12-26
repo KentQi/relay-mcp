@@ -101,9 +101,11 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
 出场前必须同时满足：
 
 1. `relay_verify` 全量 R 系列规则无 ERROR；
-2. 任务的可执行验收真实通过（`test:` 路径运行 `node --test`；逐字符命中 `manifest.acceptance.commands` 的 `test:<命令>` 经 shell 执行；项目声明 `scripts.test` 时运行 `npm test`）。
+2. 自动验收入口实际通过：`test:` 指向 `.js/.mjs/.cjs` 文件时运行 `node --test`；逐字符命中 `manifest.acceptance.commands` 的 `test:<命令>` 经 shell 执行；项目声明 `scripts.test` 时运行 `npm test`。
 
 任一条件不满足：不更新 TASKS/LOG、不提交、保留认领锁。
+
+`.ts/.tsx/.jsx/.mts/.cts` 等其他 JS/TS 后缀只检查文件存在，不执行，不构成该测试通过的机器证据。`test:` 后既不是可识别的测试文件路径、也未命中白名单时，出场直接被拒。不带 `test:` 的自由文本（如 `pytest -q`）本身不执行；若没有其他已执行入口，LOG 事实行记 `验收: 未要求`。要让 pytest 等外部命令成为硬门，必须先把完整命令逐字符登记进 `manifest.acceptance.commands`，再写 `验收: test:<命令>`；不走白名单时须人工跑绿并把实测命令与结果写进 LOG。
 
 每个验收命令默认最多运行 180 秒，仓库属主可通过 `manifest.acceptance.timeoutMs` 调整毫秒数。单根模式可用 `done_tasks: ["T012", "T013"]` 一次完成多项任务。每项分别执行自己的 `test:`，共享一次项目级 `npm test`。任务工作树模式只用 `done_task` 完成当前任务。
 
@@ -126,7 +128,7 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
 }
 ```
 
-示例命令是占位命名：替换为项目里真实存在、已锁版本的命令（也可以是工具自身 CLI）。relay 只按白名单执行，不负责安装；不存在或写错的命令会在出场门失败。
+示例命令是占位命名：替换为项目里真实存在、已锁版本的命令（也可以是工具自身 CLI）。relay 只按白名单执行，不负责安装。命令非零退出会阻断出场；单根模式下命令无法启动只记人工确认注记，候选/协作执行器模式下阻断。
 
 任务里对应写（缩进两空格）：
 
@@ -135,12 +137,13 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
   验收: test:npm run quality:complexity
 ```
 
-约束（写错会静默不生效）：
+约束：
 
-- 只有 `验收: test:<值>` 会被执行；自由文本验收不会执行。
-- 值不能以 `.js/.mjs/.cjs/.ts/.tsx` 结尾——那会被当成测试文件走 `node --test`，到不了白名单。
+- 只有 `验收: test:<值>` 会进入验收门；不带 `test:` 的自由文本本身不执行。
+- 值以 `.js/.mjs/.cjs/.ts/.tsx/.jsx/.mts/.cts` 等受识别后缀结尾时按测试文件路径处理，到不了白名单；其中只有 `.js/.mjs/.cjs` 会运行 `node --test`，其他后缀只查文件存在、不执行。
+- `test:` 后既不是受识别测试路径、又未命中白名单时，出场直接被拒，不写 TASKS/LOG、不提交。
 - 值不能以 `-` 开头；匹配是**整串逐字符相等**，不做前缀或正则。
-- 白名单为空时只接受 js/ts 测试文件。命中的命令经 shell 执行，时限取 `manifest.acceptance.timeoutMs`，缺省 180 秒。
+- 命中的命令经 shell 执行，时限取 `manifest.acceptance.timeoutMs`，缺省 180 秒。
 - 外部工具请锁版本、在 CI 或容器里运行；relay 不会自动安装它们。
 - 本仓库自身未启用（`.relay/**` 是受保护路径，启用需人类批准后单独提交）。
 
@@ -235,7 +238,7 @@ Card v2 固定字段：
 - 接手适配器在 `manifest.rescue.receivers` 声明（纯 JSON；声明式只支持 `fresh`）。argv 必须引用卡片路径或 `RELAY_RESCUE_CARD`，不得内联完整 prompt；env 强制携带 `RELAY_RESCUE_CARD / SNAPSHOT_REF / DISPATCH_ID / TASK / MODEL / ACCOUNT_ALIAS`。native 恢复只能由宿主注入的函数式 receiver 提供，且要求可核验的版本锁（`receiverVersion` 必须提供并匹配 `versions`）；缺失或不匹配时拒绝并建议 `fresh`。relay 不内置任何产品 receiver。
 - liveness：来源描述符可提供探针。`alive` 默认拒绝 takeover，只有 `force:true` 且 `confirm:true` 同时具备才允许；`unknown` 绝不当成 dead，自动派发在元数据状态为 `running/active` 且探针未证明 dead 时必须显式 `force:true`。元数据已声明 `failed`/429 等终态时，`unknown` 本身不要求 force。
 - 幂等：派发身份由卡片的 `handoff.idempotencyKey` 派生 `dispatchId`，同一张卡片重复 takeover 只启动一个 worker；`dispatch.json` 记录 `dispatchId / receiver / receiverVersion / model / accountAlias / mode / idempotencyKey / sourceLiveness`。卡片含 `outcome:"unknown"` 的动作时，自动派发默认拒绝，除非卡片策略 `allowed`、receiver 声明幂等或显式 `force:true`（当前 `force` 同时充当该确认开关）。
-- 验收：takeover 登记**新任务**必须提供可执行验收（`test:<js/ts 路径>` 或 `manifest.acceptance.commands` 白名单命令），缺失即硬拒绝；卡片已关联任务时从 TASKS 继承该任务的验收。
+- 验收：takeover 登记**新任务**必须提供 `acceptance`（`test:<js/ts 路径>` 或 `manifest.acceptance.commands` 白名单命令），缺失即硬拒绝；`.js/.mjs/.cjs` 文件会在出场时执行，其他受识别 JS/TS 后缀只查文件存在，硬门应使用前者或白名单命令。卡片已关联任务时从 TASKS 继承该任务的验收。
 - 自动拉起与 receiver 共用同一 worker 生命周期；注入 argv 的 prompt 等值按**卡片级脱敏规则**处理（含 `sk-or-v1-*` OpenRouter 形态），未知 `{{...}}` 占位符在配置校验期 fail-closed。
 
 各客户端的来源格式、接手能力和验证范围见[能力矩阵](04-test/14-rescue-harness-capability-matrix-v1.0.md)。能读取记录不等于已验证原生恢复或自动派发。

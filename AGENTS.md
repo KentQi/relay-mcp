@@ -1,7 +1,7 @@
 <!-- relay:generated v1 -->
 # relay-mcp — 规范入口(canonical)
 
-本文件由 relay-mcp 单源投影生成(2026-11-29);CLAUDE.md 与 GEMINI.md 只是它的指针副本。
+本文件由 relay-mcp 单源投影生成(2026-12-26);CLAUDE.md 与 GEMINI.md 只是它的指针副本。
 规则要改:改 relay 引擎模板后运行 `relay_sync` 重投影;不要只手改其中一份(会漂移,R1 拦)。
 
 ## 项目身份
@@ -13,6 +13,10 @@
 
 ## 六步会话协议(一句话版)
 进场简报(session_start)→ 领任务/定验收(claim,启用 worktree 时返回 controlRoot/executionRoot)→ 小步实现(红灯优先,代码只在 executionRoot 写)→ 自验(verify)→ 出场绿闸(session_end:全绿才双提交——executionRoot 任务分支代码 + controlRoot 仅 TASKS/LOG)→ 留给下一个(LOG 记负结果与下一步)。
+
+- **绿闸验收执行范围**:session_end 只自动执行三类入口——`验收: test:<路径>` 指向 `.js/.mjs/.cjs` 文件(跑 `node --test`)、`验收: test:<命令>` 逐字符命中 `manifest.acceptance.commands` 白名单(经 shell 执行)、项目 `package.json` 的 `scripts.test`(跑 `npm test`)。`.ts/.tsx/.jsx/.mts/.cts` 等其他 JS/TS 后缀只查文件存在、不执行,不构成该测试通过的机器证据。
+  `test:` 后既不是可识别的测试文件路径、也未命中白名单 → 出场直接被拒:不写 TASKS/LOG、不提交。不带 `test:` 的自由文本(如 `pytest -q`)本身不执行;若没有其他已执行入口,LOG 事实行记 `验收: 未要求`。
+  要让 pytest 等外部命令成为硬门:先把完整命令逐字符登记进 `manifest.acceptance.commands`,再写 `验收: test:<命令>`;不走白名单时须人工跑绿并把实测命令与结果写进 LOG。验收不可执行或跑不绿 → 写负结果、换路或拆任务。
 
 ## 任务级 worktree(启用时)
 - **双根**:`relay_claim` 返回 controlRoot(协议控制面:TASKS/LOG/认领锁/注册表)与 executionRoot(独立检出:代码/测试/任务分支提交);代码与测试只在 executionRoot 执行。
