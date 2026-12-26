@@ -20,9 +20,9 @@ const out = (r) => `${r.stdout || ''}${r.stderr || ''}`;
 const git = (root, ...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
 let pass = 0;
 const check = (name, fn) => { fn(); pass++; console.log(`  ✓ ${name}`); };
-const addTask = (root, id, title) => {
+const addTask = (root, id, title, acceptance = 'npm test && ./verify') => {
   const p = path.join(root, 'TASKS.md');
-  writeFileSync(p, readFileSync(p, 'utf8').replace('## 待办', `## 待办\n- [ ] ${id} ${title}\n  验收: npm test && ./verify`));
+  writeFileSync(p, readFileSync(p, 'utf8').replace('## 待办', `## 待办\n- [ ] ${id} ${title}\n  验收: ${acceptance}`));
 };
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -133,7 +133,9 @@ try {
     const init = run('relay_init', { root, name: 'acceptance limits', preset: 'minimal' });
     assert.equal(init.status, 0, out(init));
     addTask(root, 'T904', '批量测试一');
-    addTask(root, 'T905', '批量测试二');
+    addTask(root, 'T905', '批量测试二', 'test:src/extra-acceptance.mjs');
+    mkdirSync(path.join(root, 'src'), { recursive: true });
+    writeFileSync(path.join(root, 'src', 'extra-acceptance.mjs'), "import test from 'node:test'; test('extra acceptance', () => {});\n");
     const pkg = path.join(root, 'package.json');
     const mf = path.join(root, '.relay', 'manifest.json');
     const manifest = JSON.parse(readFileSync(mf, 'utf8'));
