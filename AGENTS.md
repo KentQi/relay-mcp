@@ -26,10 +26,10 @@
 - **根错配(严格)**:任务仍有 registry 未完成记录时,从 controlRoot 完成**一律被拒**(无空树例外),须在 executionRoot 出场;注册表缺失/损坏/记录丢失时用 `git worktree list` 反查 `relay/<task>` checkout 与受管缓存路径,命中同样拒绝;未登记 linked worktree 完成出场 fail-closed。
 - **未合并语义**:任务分支验收通过 ≠ 已合并;relay 不自动 merge/rebase/push/删分支。人工流程:`git log <controlRoot>..relay/T###` 复核 → `git merge --no-ff relay/T###` → 需要时 `git branch -d`。
 - **清理保护**:`relay_worktree_cleanup` 默认 dry-run;含未跟踪/ignored 本地内容(`.env`、`node_modules`、构建产物)的 worktree 默认保留;只删干净、过期、非活跃、已登记的目录,分支保留。
-- **升级/迁移**:旧项目先跑 `relay_sync`(重投影入口 + 幂等补 .gitignore 运行时基线 + AGENTS 迁移指引);`relay_onboard` 保留既有 manifest 配置;无标记 AGENTS.md 用 onboard 接管或手工加标记后 sync。
+- **升级/迁移**:旧项目先跑 `relay_sync`(重投影入口 + 幂等补 .gitignore 运行时基线 + AGENTS 迁移指引);仅生成日期跨日变化不改写入口、不新增备份;`START.md` 由项目手工维护,与模板有差异时输出人工合并提示且不自动改写。`relay_onboard` 保留既有 manifest 配置;无标记 AGENTS.md 用 onboard 接管或手工加标记后 sync。
 - **配置面**:`manifest.worktree.enabled` 只认 JSON 布尔 `true`;`cacheDir` 只允许 controlRoot 内相对路径;未知/拼错字段静默忽略(不报错,改完建议跑一次 claim/cleanup 验证)。
 - **锁语义**:仓库写锁 `.relay/relay.lock` 约 20s 心跳 + 写前 fencing(长 cleanup/出场不被 120s 误判);任务认领锁 `.relay/claims/T###.lock` **不心跳**,保留 240min TTL 崩溃恢复(agent 崩溃后到期可接管);model 含换行/控制字符会被拒收。
-- **能力边界**:暂无 claim 的 abort/release、按任务查询 status、sessionId;恢复靠认领锁 240min TTL 到期接管 / relay_session_end 释放 / relay_worktree_cleanup。并发会话必须用不同 model 标识。一次交付多个任务用 `relay_session_end` 的 `done_tasks: ["T0xx","T0yy"]`(仅单根):每个任务各得独立 LOG 完成条目与 `[x]`;只写在摘要正文里 D8/R9 不认。
+- **能力边界**:暂无 claim 的 abort/release、按任务查询 status、sessionId;恢复靠认领锁 240min TTL 到期接管 / relay_session_end 释放 / relay_worktree_cleanup。并发会话必须用不同 model 标识。一次交付多个任务用 `relay_session_end` 的 `done_tasks: ["T0xx","T0yy"]`(仅单根):每个任务各得独立 LOG 完成条目与 `[x]`;额外任务必须有自己的实执行通过的 `test:` 验收,主任务测试与共享 `npm test` 不代替;只写在摘要正文里 D8/R9 不认。
 - **子代理抢救**:被额度上限 / 429 / 悬空杀死的子代理用 `relay_rescue` 抢救——现场 transcript + 未提交改动的 git 快照落本机接力单 `.relay/rescue/`(**永不入库**),另一个模型 `takeover` 接管续跑;`scan` 只读,写操作需 `confirm`。
 
 ## 规则速查(R 编号即规则 ID)

@@ -34,7 +34,7 @@
 - **未合并分支可见性与人工合并**:任务分支验收通过 ≠ 已合并;relay 不自动 merge/rebase/push、不删分支。claim/session_start/cleanup 输出未合并 `relay/T###` 清单;人工流程 `git log <控制面分支>..relay/T###` → `git merge --no-ff relay/T###` → 可选 `git branch -d`。
 - **清理保护(ignored)**:清理前用 `git status --porcelain --ignored=matching -uall` 检查;含未跟踪或 ignored 本地内容(`.env`、`node_modules`、构建产物)的 worktree 默认保留并给出理由,不自动删除;删除只走非强制 `git worktree remove`,分支保留。
 - **executionRoot 依赖隔离**:任务 worktree 是独立 checkout,`node_modules`/`.env` 不共享;R8 与测试前需在 executionRoot 内单独安装依赖,claim/session_start 输出包含该提示。
-- **旧项目升级路径**:先 `relay_sync`(重投影入口 + 幂等补 `.gitignore` 运行时基线 + 无标记 AGENTS.md 的可执行迁移指引);`relay_onboard` 以既有 manifest 为基合并,只协调 version/projectName/entryFiles/allowedTopLevel/docsPhases/onboardedAt/relayHome,保留 worktree/autoCommit/acceptance/protectedPaths/entryFilesTakeover 等自定义配置并在报告中列出;claim 启用 worktree 时同样幂等补 .gitignore 基线。`relay_restructure` 提交前也补一次基线。
+- **旧项目升级路径**:先 `relay_sync`(重投影入口 + 幂等补 `.gitignore` 运行时基线 + 无标记 AGENTS.md 的可执行迁移指引);仅生成日期跨日差异在 sync 模式归一化比较,不改写、不备份;现存 `START.md` 继续由项目手工维护,与当前渲染模板有差异时报告「START.md 手工合并」与模板路径,绝不自动覆盖。`relay_onboard` 以既有 manifest 为基合并,只协调 version/projectName/entryFiles/allowedTopLevel/docsPhases/onboardedAt/relayHome,保留 worktree/autoCommit/acceptance/protectedPaths/entryFilesTakeover 等自定义配置并在报告中列出;claim 启用 worktree 时同样幂等补 .gitignore 基线。`relay_restructure` 提交前也补一次基线。
   - `docsPhases` 是 onboard 写入的既有布局快照,后续检查器不读取;当前 R3 只使用 `docsIgnore`、`strictDocs` 与内置豁免。
 - **AGENTS.md 迁移**:R1 无条件要求 AGENTS.md 存在且首行带 `<!-- relay:generated`。缺失 → `relay_sync` 重建;已存在无标记 → `relay_onboard`(备份 + 原正文包进 user-rules)、manifest `entryFilesTakeover:true` 后 `relay_sync`、或手工加标记;verify/sync 输出给出上述可执行选项,不再让修复指令空转。
 - **worktree 配置真值表**:`enabled` 只认 JSON 布尔 `true`(字符串 `"true"`/数字 1 静默按 false);`cacheDir` 只允许 controlRoot 内相对路径(绝对路径、`..`、盘符、控制字符、`.git` 前缀非法,在任何目录创建之前校验);`ttlHours` 非有限数/负数回退 24;`autoCleanup` 仅显式布尔 false 关闭;未知/拼错字段静默忽略(解析行为不变,但 v1.7.0 起 `relay_doctor` 会点名并给最近似键建议);单次 `worktree:true/false` 覆盖配置。无可用 HEAD/git 时 claim 降级为单根并 WARN,不硬失败。
@@ -400,7 +400,7 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **定位**:relay 不内置任何语言/生态特定的质量工具(零依赖是分发底线);CRAP、重复率、变异测试等确定性门由项目以**外部命令**接入,relay 只负责"人类签字 + 逐字符执行 + 失败阻断"。
 - **接线格式**:仅有 `验收: test:<值>` 的任务验收行会进入白名单判定(`src/engines/session.mjs` 的 `acceptanceGate`);自由文本验收不执行。`<值>` 与 `manifest.acceptance.commands` 中的条目**整串逐字符相等**才放行,不做前缀、通配或正则。
 - **格式约束**:值以 `.js/.mjs/.cjs/.ts/.tsx/.jsx/.mts/.cts` 等受识别后缀结尾时按测试文件路径处理,到不了白名单;其中只有 `.js/.mjs/.cjs` 会走 `node --test`,其他后缀只查文件存在、不执行。值不能以 `-` 开头;既不是受识别测试路径、又未命中白名单时,出场直接被拒。
-- **信任边界** 白名单命令经 shell 执行，由仓库属主授权。每个验收进程默认最多运行 180 秒。`manifest.acceptance.timeoutMs` 可指定 1 到 2147483647 的整数毫秒；无效值用默认。批量任务共享一次项目级 npm test。D9 检查路径型命令的落点。
+- **信任边界** 白名单命令经 shell 执行，由仓库属主授权。每个验收进程默认最多运行 180 秒。`manifest.acceptance.timeoutMs` 可指定 1 到 2147483647 的整数毫秒；无效值用默认。主任务的项目级 npm test 共享一次；`done_tasks` 的每个额外任务必须有自己的实执行通过的 `test:` 验收，自由文本、只查存在的后缀或无法启动的命令不构成证据。`next.acceptance` 的白名单命令只做登记与安检，交接时不执行。D9 检查路径型命令的落点。
 - **失败语义**:命令非零退出 → 验收门失败 → `relay_session_end` 不写 TASKS/LOG、不提交、保留认领锁,与测试文件验收失败完全同权。
 - **回归**:新增 `scripts/smoke-budget.mjs`(23 断言:体积预算、工具形状、规则条文仍可由 `relay_rules`/`relay://protocol` 取得)与 `scripts/smoke-meta.mjs`(套件不得假绿),接入 `npm test`;`smoke-compat` C4 文案断言改为"描述保留操作语义 + 规则表承载条文"。
 - **relay_doctor 扩为九检**:新增 D8 完成状态收敛(TASKS `[x]` ↔ LOG + `docs/archive/LOG-*.md` 完成条目 ↔ registry `controlCommitted`,不一致 → WARN;归档指针悬空/越界 → WARN,fail-closed 不静默 PASS)与 D9 白名单命令落点(路径型首 token 指向仓库外 → WARN);只读语义不变。
@@ -480,7 +480,7 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **`done_tasks[]`**:`relay_session_end` 新增可选 `done_tasks: string[]`,用于「一个会话交付多个任务」。语义:
   - 每个任务都会得到自己的 TASKS `[x]` 行、自己的认领锁释放、以及**独立的 LOG 完成条目**(标题 `task=T### 完成`)。
   - 必须如此的原因:D8/R9 的取证只读 LOG **标题行**的 `task=` 字段(`DONE_TASK_RE = /^T\d+\s*完成$/`,`verify.mjs:305`),摘要正文里提到别的任务号**不构成证据**。这正是 T055–T057 缺口的根因。
-  - 每个额外任务都要各自通过它自己的 `验收:` 行——不能借主任务的测试蒙混。
+  - 每个额外任务都要各自通过它自己的 `验收:` 行——不能借主任务的测试或共享项目级 `npm test` 蒙混；至少一个 `test:` 入口必须实际执行并通过，自由文本、只查存在的 TypeScript 路径和无法启动的命令均拒绝。
   - **仅单根模式**:受管 worktree 的成对证据是「一个任务 = 一条任务分支 + 一条 registry 记录」,多个任务无法在同一次出场里各自凑齐,因此 `managed` 下传 `done_tasks[]` 直接 isError 并说明原因。
   - 非法输入(非数组、非 `T\d+` 形态)在任何写入之前拒收。
 - **autoLaunch prompt 脱敏**:注入 argv 的每个占位符变量(含 transcript 派生的 `prompt`)在替换前统一过 `redactSecrets`;argv 会出现在 `ps`/进程审计里,比 `.relay/rescue/` 更难清理。脱敏发生了几处会在 takeover 输出里显式报告(不静默改写注入内容)。

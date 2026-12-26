@@ -69,6 +69,10 @@ status: 现行
 
 **Files:**
 - Modify: `README.md`
+- Modify: `START.md`
+- Modify: `AGENTS.md`
+- Modify: `templates/AGENTS.md.tpl`
+- Modify: `skills/relay-protocol/SKILL.md`
 - Modify: `docs/operations.md`
 - Modify: `docs-design/CONTRACT.md`
 - Modify: `CHANGELOG.md`

@@ -3,7 +3,8 @@
 // - 入口文件模板在运行时从 templates/<name>.tpl 读取,占位符
 //   {{PROJECT_NAME}} / {{TODAY}} / __RELAY_HOME__ 由本引擎替换,.tpl 去后缀落盘;
 // - relay 标记 = `<!-- relay:generated`(R1 只认这个前缀);
-// - sync:对 manifest.entryFiles 逐个对账,缺失→重建,漂移/缺标记→先备份再重写并给差异摘要;
+// - sync:对 manifest.entryFiles 逐个对账,缺失→重建,真实漂移/缺标记→先备份再重写并给差异摘要;
+//   仅生成日期不同保持原字节;START.md 由项目手工维护,sync 只报告模板漂移,不自动改写;
 // - 非破坏:任何重写前先 backupFile,永不删除用户文件;manifest 缺失/损坏 → isError。
 // 零依赖:仅 node: 内置。
 
@@ -162,8 +163,7 @@ const buildVars = (root, ctx = {}) => ({
   relayHome: ctx.relayHome || dirname(templatesDir()),
 });
 
-// check 模式(relay_doctor)比较前把日期归一化:模板里的 {{TODAY}} 会让健康仓库从次日起每天报漂移,
-// 而 D3 的修复建议(relay_sync 重投影)会重写 AGENTS.md 并留下 .relay-bak 备份。
+// check / sync 比较前把日期归一化:模板里的 {{TODAY}} 不应让健康仓库每天报漂移、重写并留下备份。
 const normalizeDates = (s) => String(s ?? '').replace(/\d{4}-\d{2}-\d{2}/g, '<DATE>');
 
 const render = (raw, vars) => raw
@@ -388,7 +388,7 @@ export const relaySync = async (args = {}) => {
     const startCurrent = await readFileSafe(join(root, 'START.md'), null);
     const startGenerated = await renderTemplate('START.md', buildVars(root, projectionOptions));
     const startDrift = startCurrent !== null && startGenerated !== null
-      && startCurrent !== startGenerated.replace(/\r?\n/g, existingEol(startCurrent));
+      && normalizeDates(startCurrent) !== normalizeDates(startGenerated.replace(/\r?\n/g, existingEol(startCurrent)));
 
     const rows = [];
     for (const f of res.created) rows.push(`| ${f} | 重建(原缺失) |`);

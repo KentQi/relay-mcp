@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+### Fixed（验收执行与同步投影 T101）
+
+- 单根 `done_tasks` 的每个额外任务必须有自己的实执行通过的 `test:` 验收；自由文本、只查存在的 TypeScript 路径或无法启动的命令不再能借主任务测试和共享 `npm test` 盖章。拒绝时不写 TASKS/LOG、不提交并保留认领锁。
+- `next.acceptance` 中的白名单命令只核验登记与安检，交接时不再为红灯检查重复执行；下一任务完成时仍须实际运行并通过。
+- `relay_sync` 对只有生成日期不同的入口保持字节不变且不新增备份；真实内容漂移仍备份后重投影。
+- 现存 `START.md` 与当前渲染模板有差异时，同步报告人工合并小节和模板路径，不自动改写项目文件。本仓 START 已合并现行模板说明。
+
 ### Added（只读进场与完成证据 T095）
 
 - `relay_session_start` 新增可选布尔参数 `readOnly`，开启后跳过工作树续期和自动清理。进场查询 Git 状态时禁用可选锁。
@@ -54,7 +61,7 @@
 
 ### Breaking
 
-- **takeover 登记新任务缺少 `acceptance` 改为硬拒绝**：此前只给可见警告并回退到自由文本默认验收；现在必须提供可执行验收（`test:<js/ts 路径>` 或 `manifest.acceptance.commands` 白名单命令）。卡片已关联任务时从 TASKS 继承该任务的验收，不受此变更影响。
+- **takeover 登记新任务缺少 `acceptance` 改为硬拒绝**：此前只给可见警告并回退到自由文本默认验收；现在必须提供可执行验收（`test:<测试路径>` 或 `manifest.acceptance.commands` 白名单命令）。卡片已关联任务时从 TASKS 继承该任务的验收，不受此变更影响。
 
 ### Fixed（接力基线 T080/T082）
 
@@ -76,7 +83,7 @@
 ### Compatibility
 
 - 旧 `state.json` v1（`state.harness=claude|zcode`、无 `card.json`）仍支持 show/takeover/report；v1 的 `export` 显式失败并提示重新 capture/checkpoint（没有卡片锚点，不伪造可复核导出）。
-- 不含新字段的旧 `relay_rescue` 调用行为不变；MCP 工具数仍为 15。
+- 不含新字段的旧 `relay_rescue` 调用行为不变；新增 `relay_collab` 后 MCP 工具总数为 16，旧 15 个名称与 schema 保持兼容。
 
 ### Known limitations
 

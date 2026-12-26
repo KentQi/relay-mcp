@@ -47,7 +47,7 @@ node scripts/smoke-plugin.mjs           # 合规 + 真实 initialize/tools/list 
 
 ### 升级旧项目
 
-1. 运行 `relay_sync {root}`：重投影入口文件、补齐 `.gitignore` 运行时基线、输出 `AGENTS.md` 迁移步骤。
+1. 运行 `relay_sync {root}`：重投影入口文件、补齐 `.gitignore` 运行时基线、输出 `AGENTS.md` 迁移步骤。只有生成日期跨日变化时保持入口字节不变且不新增备份；`START.md` 由项目手工维护，若与当前渲染模板不同，报告「START.md 手工合并」和模板路径，原文件不被自动改写。
 2. 若 `AGENTS.md` 已存在但无 relay 标记：运行 `relay_onboard {root}` 接管，或在 manifest 设置 `"entryFilesTakeover": true` 后重跑 `relay_sync`，或手工添加首行标记。
 3. `relay_onboard` 保留既有 manifest 配置（worktree、autoCommit、acceptance、protectedPaths、entryFilesTakeover 等）。
 
@@ -107,7 +107,7 @@ worktree 清理默认 dry-run：只删除已登记、已过期、非活跃、干
 
 `.ts/.tsx/.jsx/.mts/.cts` 等其他 JS/TS 后缀只检查文件存在，不执行，不构成该测试通过的机器证据。`test:` 后既不是可识别的测试文件路径、也未命中白名单时，出场直接被拒。不带 `test:` 的自由文本（如 `pytest -q`）本身不执行；若没有其他已执行入口，LOG 事实行记 `验收: 未要求`。要让 pytest 等外部命令成为硬门，必须先把完整命令逐字符登记进 `manifest.acceptance.commands`，再写 `验收: test:<命令>`；不走白名单时须人工跑绿并把实测命令与结果写进 LOG。
 
-每个验收命令默认最多运行 180 秒，仓库属主可通过 `manifest.acceptance.timeoutMs` 调整毫秒数。单根模式可用 `done_tasks: ["T012", "T013"]` 一次完成多项任务。每项分别执行自己的 `test:`，共享一次项目级 `npm test`。任务工作树模式只用 `done_task` 完成当前任务。
+每个验收命令默认最多运行 180 秒，仓库属主可通过 `manifest.acceptance.timeoutMs` 调整毫秒数。单根模式可用 `done_tasks: ["T012", "T013"]` 一次完成多项任务。主任务执行自己的 `test:` 与项目级 `npm test`；每个额外任务只用自己的 `test:` 取证，且必须至少有一项实际执行并通过，不能借主任务测试或共享 `npm test` 盖章。自由文本、只查存在的 TypeScript 路径、无法启动的命令均不满足额外任务要求，整次出场拒绝且不写 TASKS/LOG。`next.acceptance` 的白名单命令只核验登记与安检，交接时不执行。任务工作树模式只用 `done_task` 完成当前任务。
 
 **简报有界（T015）**：入场简报的每条 LOG 摘要硬上限 200 字符（负结果/交接提示 120），超长条目只截断展示并标注"全文见 LOG.md"；总长超过 `manifest.contextBudget`（默认 6000）时追加显式告警而**不裁剪任何段落**（裁剪即静默降级）。
 

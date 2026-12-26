@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // T032 冒烟:relay_sync/onboard 的漂移备份(*.relay-bak-*)不得被自动提交。
 // 红线:制造入口漂移 → relay_sync 重写并留下可恢复备份;备份不得出现在 git status / git add -A 暂存区;
-// 旧项目(基线缺该行)运行 relay_sync 后基线被幂等补齐;重复 sync 不产生多余备份;嵌套 .relay 备份同样忽略。
+// 旧项目(基线缺该行)运行 relay_sync 后基线被幂等补齐;重复或跨日 sync 不产生多余备份;嵌套 .relay 备份同样忽略;
+// START.md 由项目手工维护,真实模板漂移只提示不覆盖,初始化日期与换行差异不误报。
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -290,11 +291,11 @@ try {
   {
     const dir = fresh('sync-start-crlf');
     const startPath = path.join(dir, 'START.md');
-    const current = read(startPath).replace(/\r?\n/g, '\r\n');
+    const current = read(startPath).replace(/\d{4}-\d{2}-\d{2}/, '2000-01-01').replace(/\r?\n/g, '\r\n');
     write(startPath, current);
     const synced = cli('relay_sync', { root: dir });
     ok(synced.status === 0 && !out(synced).includes('START.md 手工合并'),
-      '与渲染模板一致的 CRLF START 不误报漂移', out(synced).slice(0, 500));
+      '与渲染模板一致的跨日 CRLF START 不误报漂移', out(synced).slice(0, 500));
     ok(read(startPath) === current, '一致 CRLF START 保持字节不变');
   }
 } catch (e) {

@@ -82,7 +82,7 @@ node src/cli.mjs relay_session_start --root /path/to/project
   验收: test:tests/export.test.mjs
 ```
 
-**提交前请检查执行范围。** 出场会执行 `.js/.mjs/.cjs` 测试文件、白名单命令和项目的 `npm test`；其他 JS/TS 后缀只查文件存在。未登记白名单的 `test:<命令>` 会阻断出场，裸自由文本验收本身不会执行。只在信任项目脚本和命令白名单后使用。详情见[验收与安全边界](docs/operations.md#出场绿闸)。
+**提交前请检查执行范围。** 出场会执行 `.js/.mjs/.cjs` 测试文件、白名单命令和项目的 `npm test`；其他 JS/TS 后缀只查文件存在。未登记白名单的 `test:<命令>` 会阻断出场，裸自由文本验收本身不会执行。单根 `done_tasks` 的每个额外任务必须有自己的实执行通过的 `test:` 验收，不能借主任务测试或共享 `npm test` 盖章；下一棒的白名单命令只核验登记与安检，交接时不执行。只在信任项目脚本和命令白名单后使用。详情见[验收与安全边界](docs/operations.md#出场绿闸)。
 
 ## 工具速查
 
