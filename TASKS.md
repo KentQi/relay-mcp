@@ -13,11 +13,16 @@
 ## 进行中
 
 ## 待办
+- [ ] T104 人工审核并合并 T103，决定是否发布补丁版本
+  验收: npm test
 
 ## 已冻结
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T103 修复符号链接路径下脚本入口判断失效  (2026-12-26)
+  验收: npm test
+  备注: `validate-plugin.mjs` 与 `collab-gate-cases.mjs` 经符号链接调用时主程序被跳过并静默 exit 0，`official-host-process.mjs` 经符号链接 fork 时不发送 ready。先补真实路径与符号链接路径行为一致的红灯用例，再用 realpath 统一入口比较；不得运行 `collab-gate-cases.mjs --write`。
 - [x] T102 定版并发布 v3.0.0，验证用户分发与升级路径  (2026-12-26)
   验收: npm test && ./verify
   备注: 当前 v2.1.3 之后包含 relay_collab、Rescue Card v2、许可迁移与验收行为破坏性变更。同步 package/plugin/CHANGELOG，完整测试与 main CI 全绿后创建 tag 和 GitHub Release；npm 冻结不变。从干净临时克隆验证 MCP 握手、16 工具、初始化/简报和公开 Pages。

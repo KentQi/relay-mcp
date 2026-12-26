@@ -1,5 +1,12 @@
 # 会话日志(最新在上)
 
+## 2026-12-26 13:50 | model=kimi-code-t103-symlink-entry | task=T103 完成
+- 摘要: 修复 validate-plugin、collab-gate-cases 与 official-host fixture 的符号链接入口：realpath 后比较模块 URL，校验与 usage 不再静默退出 0，宿主可发送 ready。插件 61/61、闸门 40/40、宿主 24/24，完整 npm test 24 分 49 秒通过。
+- 事实(v2): mode=managed | 文件 9 | ± +91/-7 | base=226aa1b401d69b051749e8fe2007ba10dd3a08d1 | sha=69143661ac4a61f5dc5f9435efb5ae75e01c561c | branch=relay/T103 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 1453s
+- worktree: branch=relay/T103; sha=69143661ac4a61f5dc5f9435efb5ae75e01c561c; 已验收,未合并(是否合并由人工决定)
+- 负结果: 旧实现的红灯已复现：插件两条断言失败、闸门实际退出 0、宿主子进程未 ready 即退出 0；未运行 collab-gate-cases.mjs --write，两个协作用例已手工登记。
+- 负结果: 本机实测 macOS；Windows 仅在缺少符号链接权限时显式跳过，Linux 与 Windows 仍需合并后的 CI 证据。
+
 ## 2026-12-26 11:56 | model=kimi-code-final-release-1226 | task=T102 完成
 - 摘要: 定版 v3.0.0：package/plugin/CHANGELOG 同步，明确 done_tasks 独立验收的 Breaking 语义。CLI 与插件版本 3.0.0，插件 59/59、兼容 172/172、公开树 267 文件通过，dry-run 制品 93 文件且边界合规；出场后合并推送，main CI 全绿再创建 tag 与 GitHub Release。
 - 事实(v2): mode=managed | 文件 3 | ± +5/-2 | base=5792208500adbf237e024e48be5188355fe84d17 | sha=a8d6fa0caf07a48cecb9c21e0354943c1ec82522 | branch=relay/T102 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 1423s
