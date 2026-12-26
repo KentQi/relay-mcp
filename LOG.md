@@ -1,5 +1,14 @@
 # 会话日志(最新在上)
 
+## 2026-12-26 15:22 | model=kimi-code-t104-release-1226 | task=T104 完成
+- 摘要: T103 人工复核通过后已本地合并为 373349c；T104 决定发布补丁并定版 v3.0.1，package、plugin 与 CHANGELOG 同步。独立完整 npm test 26 分 28 秒退出 0；本次出场绿闸结果以事实行为准。
+- 事实(v2): mode=managed | 文件 3 | ± +4/-2 | base=373349cfe2b7145674010c344556fc22759bdf4a | sha=37785b05e1b5d53fd2c12ab631c7fe600ee0763a | branch=relay/T104 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 1560s
+- worktree: branch=relay/T104; sha=37785b05e1b5d53fd2c12ab631c7fe600ee0763a; 已验收,未合并(是否合并由人工决定)
+- 负结果: 远端 push 未获明确授权，T104 发布链停在本地双提交；main CI、tag 与 GitHub Release 均未执行，发布门禁 P1/P2 未闭合。
+- 负结果: 审计 F1、F2、F3、F4 不并入已定版的 T104 WIP，转入下一任务统一处理；F5 清理与 F6 文案可同批收口。
+- 负结果: npm 分发继续冻结，未执行 npm publish。
+- 留给下一个: 依据 .relay/audits/2026-12-26-t103-t104-atomic-audit/REPORT.md §5：用统一主模块 helper（raw 与 realpath 双比较并加 try/catch）修复 F1 preserve-symlinks-main 与 F2 import ENOENT；同批修复四处 F3 同类残留和 templates/presets/node/src/index.js 的 F4 特殊路径、symlink 与 Windows 启动失效，先补红灯行为测试。顺带收 F5 测试清理与 F6 CHANGELOG 措辞。不得运行 collab-gate-cases.mjs --write；用例清单有变化须手工同步并核能力豁免。远端 v3.0.1 发布另行授权：T104 合并并 push main、CI 全绿后，仍须人类明确授权才创建 tag 和 GitHub Release；npm 发布冻结不变。
+
 ## 2026-12-26 13:50 | model=kimi-code-t103-symlink-entry | task=T103 完成
 - 摘要: 修复 validate-plugin、collab-gate-cases 与 official-host fixture 的符号链接入口：realpath 后比较模块 URL，校验与 usage 不再静默退出 0，宿主可发送 ready。插件 61/61、闸门 40/40、宿主 24/24，完整 npm test 24 分 49 秒通过。
 - 事实(v2): mode=managed | 文件 9 | ± +91/-7 | base=226aa1b401d69b051749e8fe2007ba10dd3a08d1 | sha=69143661ac4a61f5dc5f9435efb5ae75e01c561c | branch=relay/T103 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 1453s
