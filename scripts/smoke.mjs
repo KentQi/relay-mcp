@@ -383,15 +383,23 @@ try {
     const tmpD = mkdtempSync(path.join(tmpdir(), 'relay-donetasks-'));
     const jc2 = (o) => ['--json', JSON.stringify(o)];
     await tool('relay_init', { root: tmpD, name: '多任务出场' });
+    const acceptanceRuns = path.join(tmpD, '.git', 'acceptance-runs.jsonl');
+    for (const id of ['901', '902', '904', '905']) {
+      writeFileSync(path.join(tmpD, 'src', `acceptance-${id}.mjs`), [
+        "import test from 'node:test';",
+        "import { appendFileSync } from 'node:fs';",
+        `test('acceptance ${id}', () => appendFileSync(${JSON.stringify(acceptanceRuns)}, '${id}\\n'));`,
+      ].join('\n'));
+    }
     // 造两个待办任务并分别认领(单根模式)
     const tasksPath = path.join(tmpD, 'TASKS.md');
     const t0 = readFileSync(tasksPath, 'utf8');
     const injected = t0.replace(/^## 待办$/m, [
       '## 待办',
       '- [ ] T901 多任务出场甲',
-      '  验收: npm test',
+      '  验收: test:src/acceptance-901.mjs',
       '- [ ] T902 多任务出场乙',
-      '  验收: npm test',
+      '  验收: test:src/acceptance-902.mjs',
     ].join('\n'));
     writeFileSync(tasksPath, injected);
     await tool('relay_claim', { root: tmpD, task: 'T901', model: 'multi-model', worktree: false });
@@ -407,6 +415,8 @@ try {
     ok(/task=T901 完成/.test(logNow), 'D5: LOG 有 T901 完成条目');
     ok(/task=T902 完成/.test(logNow), 'D5: LOG 有 T902 独立完成条目(D8 才认)', logNow.slice(0, 800));
     ok(!/\[T902\]/.test(logNow.replace(/task=T902 完成/, '')), 'D5: 额外任务不是只写在正文里');
+    ok((existsSync(acceptanceRuns) ? readFileSync(acceptanceRuns, 'utf8') : '').trim().split('\n').join(',') === '901,902',
+      'D5: 主任务与额外任务各自的真实测试均执行', existsSync(acceptanceRuns) ? readFileSync(acceptanceRuns, 'utf8') : 'acceptance-runs.jsonl 不存在');
 
     // 非法输入:非数组 / 非任务号 → 拒收且不写盘
     const before = readFileSync(path.join(tmpD, 'LOG.md'), 'utf8');
@@ -449,9 +459,9 @@ try {
       writeFileSync(tasksPath, tasksNow3.replace(/^## 待办$/m, [
         '## 待办',
         '- [ ] T904 多任务提交甲',
-        '  验收: npm test',
+        '  验收: test:src/acceptance-904.mjs',
         '- [ ] T905 多任务提交乙',
-        '  验收: npm test',
+        '  验收: test:src/acceptance-905.mjs',
       ].join('\n')));
       await tool('relay_claim', { root: tmpD, task: 'T904', model: 'multi-model', worktree: false });
       await tool('relay_claim', { root: tmpD, task: 'T905', model: 'multi-model', worktree: false });
@@ -464,6 +474,69 @@ try {
       ok(gMain.status === 0 && gMain.stdout.trim().length > 0, 'F3: 主任务提交可被 --grep 反查');
       ok(gExtra.status === 0 && gExtra.stdout.trim().length > 0,
         'F3: 额外任务提交也可被 --grep 反查(R10 不退化为 WARN)', gExtra.stdout.slice(0, 200));
+      ok(readFileSync(acceptanceRuns, 'utf8').trim().split('\n').slice(-2).join(',') === '904,905',
+        'F3: 第二组主任务与额外任务也各自执行真实测试');
+    }
+
+    // 额外任务不能借主任务测试或项目 scripts.test 盖章:没有实际执行的验收必须拒绝。
+    {
+      const tasksBeforeClaims = readFileSync(tasksPath, 'utf8');
+      writeFileSync(tasksPath, tasksBeforeClaims.replace(/^## 待办$/m, [
+        '## 待办',
+        '- [ ] T906 有独立验收的主任务',
+        '  验收: test:src/acceptance-901.mjs',
+        '- [ ] T907 没有独立执行入口的额外任务',
+        '  验收: npm test',
+      ].join('\n')));
+      await tool('relay_claim', { root: tmpD, task: 'T906', model: 'multi-model', worktree: false });
+      await tool('relay_claim', { root: tmpD, task: 'T907', model: 'multi-model', worktree: false });
+      const tasksBefore = readFileSync(tasksPath, 'utf8');
+      const logBefore = readFileSync(path.join(tmpD, 'LOG.md'), 'utf8');
+      const rejected = await tool('relay_session_end', {
+        root: tmpD, model: 'multi-model', summary: '额外任务没有实际验收', done_task: 'T906', done_tasks: ['T907'],
+      });
+      ok(rejected.isError && rejected.text.includes('T907') && /实际执行|实执行/.test(rejected.text),
+        'D5: 额外任务零实执行验收被拒绝', rejected.text.slice(0, 500));
+      ok(readFileSync(tasksPath, 'utf8') === tasksBefore, 'D5: 零验收拒绝后 TASKS 逐字节未变');
+      ok(readFileSync(path.join(tmpD, 'LOG.md'), 'utf8') === logBefore, 'D5: 零验收拒绝后 LOG 逐字节未变');
+      ok(existsSync(path.join(tmpD, '.relay', 'claims', 'T906.lock'))
+        && existsSync(path.join(tmpD, '.relay', 'claims', 'T907.lock')),
+      'D5: 零验收拒绝后两个认领锁均保留');
+    }
+
+    // 下一棒的白名单命令只核对登记与安检,不为红灯核验再次产生副作用。
+    {
+      const tmpRed = mkdtempSync(path.join(tmpdir(), 'relay-next-command-'));
+      await tool('relay_init', { root: tmpRed, name: '下一棒命令核验' });
+      writeFileSync(path.join(tmpRed, 'src', 'acceptance.mjs'), "import test from 'node:test'; test('ok', () => {});\n");
+      writeFileSync(path.join(tmpRed, 'src', 'run-next'), [
+        "import { appendFileSync } from 'node:fs';",
+        "appendFileSync(new URL('./red-light-ran', import.meta.url), 'ran\\n');",
+        'process.exitCode = 1;',
+      ].join('\n'));
+      const manifestPath = path.join(tmpRed, '.relay', 'manifest.json');
+      const manifest = require0(manifestPath);
+      manifest.acceptance = { ...(manifest.acceptance || {}), commands: ['node src/run-next'] };
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+      const redLightMarker = path.join(tmpRed, 'src', 'red-light-ran');
+      const probe = spawnSync(process.execPath, ['src/run-next'], { cwd: tmpRed, encoding: 'utf8' });
+      ok(probe.status === 1 && existsSync(redLightMarker), '红灯命令: 夹具直接运行会写副作用标记');
+      rmSync(redLightMarker, { force: true });
+      const redTasksPath = path.join(tmpRed, 'TASKS.md');
+      writeFileSync(redTasksPath, readFileSync(redTasksPath, 'utf8').replace(/^## 待办$/m,
+        '## 待办\n- [ ] T910 当前任务\n  验收: test:src/acceptance.mjs'));
+      await tool('relay_claim', { root: tmpRed, task: 'T910', model: 'red-light-model', worktree: false });
+      const handedOff = await tool('relay_session_end', {
+        root: tmpRed,
+        model: 'red-light-model',
+        summary: '登记下一棒白名单命令',
+        done_task: 'T910',
+        next: { title: '下一棒运行白名单命令', acceptance: 'test:node src/run-next' },
+      });
+      ok(!handedOff.isError, '红灯命令: 当前任务正常出场', handedOff.text.slice(0, 500));
+      ok(!existsSync(redLightMarker), '红灯命令: 白名单命令在交接时不重复执行');
+      ok(/不执行|未执行/.test(handedOff.text), '红灯命令: 输出明确说明仅核验登记而不执行', handedOff.text.slice(-800));
+      rmSync(tmpRed, { recursive: true, force: true });
     }
     rmSync(tmpD, { recursive: true, force: true });
   }
