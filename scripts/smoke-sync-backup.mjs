@@ -263,6 +263,40 @@ try {
     ok(/有模板缺失被跳过/.test(text), '摘要明确说明存在跳过项', text.slice(-500));
     ok(!/全部入口文件与模板再生内容一致,无漂移/.test(text), '同一次输出不再谎报全部一致');
   }
+
+  console.log('\n== 6. 跨日幂等与 START.md 手工维护漂移 ==');
+  {
+    const dir = fresh('sync-cross-day');
+    const agentsPath = path.join(dir, 'AGENTS.md');
+    const dated = read(agentsPath).replace(/\d{4}-\d{2}-\d{2}/, '2000-01-01');
+    write(agentsPath, dated);
+    const beforeBackups = backupsOf(dir).length;
+    const synced = cli('relay_sync', { root: dir });
+    ok(synced.status === 0, '跨日 sync 成功', out(synced).slice(0, 500));
+    ok(read(agentsPath) === dated, '仅生成日期跨日时 AGENTS.md 字节不变');
+    ok(backupsOf(dir).length === beforeBackups, '仅生成日期跨日时不新增备份',
+      `before=${beforeBackups}, after=${backupsOf(dir).length}`);
+  }
+  {
+    const dir = fresh('sync-start-drift');
+    const startPath = path.join(dir, 'START.md');
+    const stale = read(startPath) + '\n<!-- stale-start-fixture -->\n';
+    write(startPath, stale);
+    const synced = cli('relay_sync', { root: dir });
+    ok(synced.status === 0, 'START 漂移时 sync 成功', out(synced).slice(0, 500));
+    ok(out(synced).includes('START.md 手工合并'), 'START 漂移给出手工合并小节', out(synced).slice(0, 800));
+    ok(read(startPath) === stale, 'START 漂移提示不自动改写用户文件');
+  }
+  {
+    const dir = fresh('sync-start-crlf');
+    const startPath = path.join(dir, 'START.md');
+    const current = read(startPath).replace(/\r?\n/g, '\r\n');
+    write(startPath, current);
+    const synced = cli('relay_sync', { root: dir });
+    ok(synced.status === 0 && !out(synced).includes('START.md 手工合并'),
+      '与渲染模板一致的 CRLF START 不误报漂移', out(synced).slice(0, 500));
+    ok(read(startPath) === current, '一致 CRLF START 保持字节不变');
+  }
 } catch (e) {
   fail += 1;
   console.log('\n✗ FATAL: 套件中途未捕获异常,判失败\n' + (e && e.stack ? e.stack : e));

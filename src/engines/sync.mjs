@@ -248,6 +248,10 @@ export const generateEntryFiles = async (root, ctx = {}) => {
       result.kept.push({ file: name, reason: '与模板再生内容一致(含用户保留区)' });
       continue;
     }
+    if (mode === 'sync' && normalizeDates(current) === normalizeDates(projection)) {
+      result.kept.push({ file: name, reason: '与模板投影一致(仅生成日期不同,已归一化)' });
+      continue;
+    }
     if (mode === 'check') { // 只读模式(relay_doctor):报告漂移,绝不落盘
       if (normalizeDates(current) === normalizeDates(projection)) {
         result.kept.push({ file: name, reason: '与模板投影一致(仅生成日期不同,已归一化)' });
@@ -369,15 +373,22 @@ export const relaySync = async (args = {}) => {
       );
       collabConfigNote = `manifest 补入 collab.legacyWriterGuardVersion=${manifest.collab.legacyWriterGuardVersion}(备份: ${relOf(root, backup)})`;
     }
-    const res = await generateEntryFiles(root, {
-      mode: 'sync',
-      entryFiles,
-      takeover,
+    const projectionOptions = {
       projectName: typeof manifest.projectName === 'string' && manifest.projectName
         ? manifest.projectName : undefined,
       relayHome: typeof manifest.relayHome === 'string' && manifest.relayHome
         ? manifest.relayHome : undefined,
+    };
+    const res = await generateEntryFiles(root, {
+      mode: 'sync',
+      entryFiles,
+      takeover,
+      ...projectionOptions,
     });
+    const startCurrent = await readFileSafe(join(root, 'START.md'), null);
+    const startGenerated = await renderTemplate('START.md', buildVars(root, projectionOptions));
+    const startDrift = startCurrent !== null && startGenerated !== null
+      && startCurrent !== startGenerated.replace(/\r?\n/g, existingEol(startCurrent));
 
     const rows = [];
     for (const f of res.created) rows.push(`| ${f} | 重建(原缺失) |`);
@@ -408,6 +419,11 @@ export const relaySync = async (args = {}) => {
     }
     if (gi.status !== 'unchanged') {
       lines.push('  - 旧项目升级提示:worktree 配置缺省关闭,需要时在 `.relay/manifest.json` 的 `worktree.enabled` 显式开启(**只认 JSON 布尔 true**);claim 时也会再补一次基线。');
+    }
+    if (startDrift) {
+      lines.push('', '### START.md 手工合并', '',
+        '`START.md` 是手工维护文件,与当前模板存在差异;`relay_sync` 未改写它。',
+        `请人工对照 \`${join(templatesDir(), 'START.md')}\` 合并需要的更新,保留项目自定义内容;模板占位符按本项目配置替换。`);
     }
     if (res.drift.length) {
       lines.push('', '### 未接管(已存在、无 relay 标记)—— relay 未改写这些文件', '',
