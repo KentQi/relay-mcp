@@ -624,12 +624,14 @@ const classifyAcceptance = (raw, cfg) => {
 // 返回 { lines: string[](已执行并通过), fails: string[](任何一条即拒绝出场), executed: number, notes: string[] }
 const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
   runProjectTest = true,
+  requireExecution = false,
   commandRunner = null,
 } = {}) => {
   const lines = [];
   const fails = [];
   const notes = [];
   let executed = 0;
+  let succeeded = 0;
   let testPath = null;
   let structuredCode = null;
   const timeoutMs = cfg.acceptanceTimeoutMs;
@@ -704,7 +706,10 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
       if (r.ok === null && !commandRunner) {
         notes.push(`验收 test:${testPath} 命中白名单,但无法执行(${r.out})——人工确认`);
       } else if (!r.ok) recordFailure(verdict.cmd, '验收 test: 不绿', r);
-      else lines.push(`- 验收 \`test:\`:\`${verdict.cmd}\`(manifest.acceptance.commands 白名单)通过`);
+      else {
+        succeeded += 1;
+        lines.push(`- 验收 \`test:\`:\`${verdict.cmd}\`(manifest.acceptance.commands 白名单)通过`);
+      }
     } else if (verdict.bad) {
       fails.push(`验收 test: 安检未通过——${verdict.bad}(裁判只执行真正的测试文件)`);
     } else if (!(await existsFile(chk.abs))) {
@@ -724,7 +729,10 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
       } else if (!r.ok) {
         recordFailure(`node --test ${testPath}`, '验收 test: 不绿', r);
       }
-      else lines.push(`- 验收 \`test:\`:node --test ${testPath} 通过`);
+      else {
+        succeeded += 1;
+        lines.push(`- 验收 \`test:\`:node --test ${testPath} 通过`);
+      }
     } else {
       lines.push(`- 验收 \`test:\`:${testPath} 存在(ts 系测试,未自动执行,人工确认其通过)`);
     }
@@ -757,7 +765,13 @@ const acceptanceGate = async (root, doneTask, cfg, executionRoot = root, {
     if (r.ok === null && !commandRunner) {
       notes.push(`发现 scripts.test 但无法执行(${r.out})——人工跑测试后手动提交`);
     } else if (!r.ok) recordFailure('npm test', '项目测试入口不绿', r);
-    else lines.push('- 项目测试入口:`npm test` 通过');
+    else {
+      succeeded += 1;
+      lines.push('- 项目测试入口:`npm test` 通过');
+    }
+  }
+  if (requireExecution && !succeeded && !fails.length) {
+    fails.push(`额外任务 ${doneTask || '(未知)'} 没有实际执行并通过的独立验收——请在 TASKS.md 为该任务配置 test:<.js/.mjs/.cjs 路径> 或白名单 test:<命令>`);
   }
   if (runProjectTest && !executed) notes.push('未发现可执行验收(无 test: 路径、无 package.json scripts.test)——本次绿闸仅做结构检查,代码事实由人工验收兜底');
   if (fails.length && typeof commandRunner === 'function' && structuredCode == null) {
@@ -786,10 +800,7 @@ const redLightCheck = async (root, next, cfg, executionRoot = root, {
   if (!chk.isPath) {
     const v = classifyAcceptance(chk.raw, cfg);
     if (v.bad) return [`- 红灯 \`${p}\`:安检未通过(${v.bad})——请先修正 TASKS 中的验收行`];
-    const r = await runCommand('red-light', v.cmd, [], executionRoot, undefined, true);
-    if (r.ok === true) return [`- 红灯 \`${p}\`(\`${v.cmd}\`):当前是绿的——下一任务可能已被完成,请人工确认意图`];
-    if (r.ok === null) return [`- 红灯 \`${p}\`(\`${v.cmd}\`):无法执行(${r.out})——人工确认意图`];
-    return [`- 红灯 \`${p}\`(\`${v.cmd}\`):确认当前为失败状态(接班者以让它变绿为目标)`];
+    return [`- 红灯 \`${p}\`(\`${v.cmd}\`):已命中白名单,交接时不执行(避免重复副作用)——接班者完成时必须实际运行并通过`];
   }
   if (!(await existsFile(chk.abs))) {
     return [`- 红灯 \`${p}\`:测试文件尚不存在——接班者第一件事是编写该失败测试(先红后绿)`];
@@ -2187,6 +2198,7 @@ const relaySessionEndInternal = async (args = {}, internal = null) => {
     const extraAcc = await acceptanceGate(root, t, cfg, gateExecutionRoot, {
       ...acceptanceOptions,
       runProjectTest: false,
+      requireExecution: true,
     });
     if (extraAcc.fails.length) {
       out.push('## 验收执行门:未通过 — 未提交', '',

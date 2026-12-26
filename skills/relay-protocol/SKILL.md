@@ -25,7 +25,7 @@ relay-mcp 把交接状态写进仓库文件(START / SPEC / DECISIONS / TASKS / L
 2. **认领**:`relay_claim {root, task, model}` → TASKS 标 `[~]` 并加认领锁;启用 worktree 时返回 controlRoot / executionRoot,代码只在 executionRoot 写。
 3. **实现**:小步改代码,红灯优先;一轮只做一个任务,边做边写负结果。
 4. **自验**:`relay_verify {root, full:true}` → 全量 R 系列无 ERROR;错误行以「修复:」开头,照做即可。
-5. **出场**:`relay_session_end {root, model, summary, done_task?, done_tasks?, next?}` → 绿闸 + 可执行验收都通过才提交;失败不写 TASKS/LOG、不提交、保留认领锁。一次交付多个任务用 `done_tasks: ["T055","T056"]`(仅单根):每个任务各得独立 LOG 完成条目与 `[x]`,否则 D8/R9 不认。
+5. **出场**:`relay_session_end {root, model, summary, done_task?, done_tasks?, next?}` → 绿闸 + 可执行验收都通过才提交;失败不写 TASKS/LOG、不提交、保留认领锁。一次交付多个任务用 `done_tasks: ["T055","T056"]`(仅单根):每个任务各得独立 LOG 完成条目与 `[x]`,否则 D8/R9 不认;每个额外任务必须有自己的实执行通过的 `test:` 验收,不能借主任务测试或共享 `npm test` 盖章。`next.acceptance` 的白名单命令只核验登记与安检,交接时不执行。
 6. **交接**:LOG 记录负结果与下一步;下一个会话从简报恢复,而不是从聊天记录恢复。
 
 **历史校正(人工批准的历史回填)**:任务在旧版本引擎里已交付、但没有逐任务完成条目时,不手写普通完成条目,而是写成独立证据类型——归档 `docs/archive/LOG-*.md` 里标题 `task=T### 历史校正`、`model` 带 `(历史校正)` 后缀、正文一条 `- 校正批准: decision=T### | evidence=<40 或 64 位 hex> | source=<文本>`,并由 DECISIONS 里状态「现行」、标题以 `(T###)` 结尾的条目批准。R9/D8 只认这种校正:形状非法或未批准 → ERROR,校正被删 → ERROR。它不匹配 `DONE_TASK_RE`,因此不进入 R7/R10 的完成语义。

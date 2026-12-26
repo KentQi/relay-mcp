@@ -3,7 +3,8 @@
 // - 入口文件模板在运行时从 templates/<name>.tpl 读取,占位符
 //   {{PROJECT_NAME}} / {{TODAY}} / __RELAY_HOME__ 由本引擎替换,.tpl 去后缀落盘;
 // - relay 标记 = `<!-- relay:generated`(R1 只认这个前缀);
-// - sync:对 manifest.entryFiles 逐个对账,缺失→重建,漂移/缺标记→先备份再重写并给差异摘要;
+// - sync:对 manifest.entryFiles 逐个对账,缺失→重建,真实漂移/缺标记→先备份再重写并给差异摘要;
+//   仅生成日期不同保持原字节;START.md 由项目手工维护,sync 只报告模板漂移,不自动改写;
 // - 非破坏:任何重写前先 backupFile,永不删除用户文件;manifest 缺失/损坏 → isError。
 // 零依赖:仅 node: 内置。
 
@@ -162,8 +163,7 @@ const buildVars = (root, ctx = {}) => ({
   relayHome: ctx.relayHome || dirname(templatesDir()),
 });
 
-// check 模式(relay_doctor)比较前把日期归一化:模板里的 {{TODAY}} 会让健康仓库从次日起每天报漂移,
-// 而 D3 的修复建议(relay_sync 重投影)会重写 AGENTS.md 并留下 .relay-bak 备份。
+// check / sync 比较前把日期归一化:模板里的 {{TODAY}} 不应让健康仓库每天报漂移、重写并留下备份。
 const normalizeDates = (s) => String(s ?? '').replace(/\d{4}-\d{2}-\d{2}/g, '<DATE>');
 
 const render = (raw, vars) => raw
@@ -246,6 +246,10 @@ export const generateEntryFiles = async (root, ctx = {}) => {
     const projection = composeProjection(generated.replace(/\r?\n/g, eol), current, eol);
     if (current === projection) {
       result.kept.push({ file: name, reason: '与模板再生内容一致(含用户保留区)' });
+      continue;
+    }
+    if (mode === 'sync' && normalizeDates(current) === normalizeDates(projection)) {
+      result.kept.push({ file: name, reason: '与模板投影一致(仅生成日期不同,已归一化)' });
       continue;
     }
     if (mode === 'check') { // 只读模式(relay_doctor):报告漂移,绝不落盘
@@ -369,15 +373,22 @@ export const relaySync = async (args = {}) => {
       );
       collabConfigNote = `manifest 补入 collab.legacyWriterGuardVersion=${manifest.collab.legacyWriterGuardVersion}(备份: ${relOf(root, backup)})`;
     }
-    const res = await generateEntryFiles(root, {
-      mode: 'sync',
-      entryFiles,
-      takeover,
+    const projectionOptions = {
       projectName: typeof manifest.projectName === 'string' && manifest.projectName
         ? manifest.projectName : undefined,
       relayHome: typeof manifest.relayHome === 'string' && manifest.relayHome
         ? manifest.relayHome : undefined,
+    };
+    const res = await generateEntryFiles(root, {
+      mode: 'sync',
+      entryFiles,
+      takeover,
+      ...projectionOptions,
     });
+    const startCurrent = await readFileSafe(join(root, 'START.md'), null);
+    const startGenerated = await renderTemplate('START.md', buildVars(root, projectionOptions));
+    const startDrift = startCurrent !== null && startGenerated !== null
+      && normalizeDates(startCurrent) !== normalizeDates(startGenerated.replace(/\r?\n/g, existingEol(startCurrent)));
 
     const rows = [];
     for (const f of res.created) rows.push(`| ${f} | 重建(原缺失) |`);
@@ -408,6 +419,11 @@ export const relaySync = async (args = {}) => {
     }
     if (gi.status !== 'unchanged') {
       lines.push('  - 旧项目升级提示:worktree 配置缺省关闭,需要时在 `.relay/manifest.json` 的 `worktree.enabled` 显式开启(**只认 JSON 布尔 true**);claim 时也会再补一次基线。');
+    }
+    if (startDrift) {
+      lines.push('', '### START.md 手工合并', '',
+        '`START.md` 是手工维护文件,与当前模板存在差异;`relay_sync` 未改写它。',
+        `请人工对照 \`${join(templatesDir(), 'START.md')}\` 合并需要的更新,保留项目自定义内容;模板占位符按本项目配置替换。`);
     }
     if (res.drift.length) {
       lines.push('', '### 未接管(已存在、无 relay 标记)—— relay 未改写这些文件', '',

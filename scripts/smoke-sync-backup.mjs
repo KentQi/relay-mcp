@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // T032 冒烟:relay_sync/onboard 的漂移备份(*.relay-bak-*)不得被自动提交。
 // 红线:制造入口漂移 → relay_sync 重写并留下可恢复备份;备份不得出现在 git status / git add -A 暂存区;
-// 旧项目(基线缺该行)运行 relay_sync 后基线被幂等补齐;重复 sync 不产生多余备份;嵌套 .relay 备份同样忽略。
+// 旧项目(基线缺该行)运行 relay_sync 后基线被幂等补齐;重复或跨日 sync 不产生多余备份;嵌套 .relay 备份同样忽略;
+// START.md 由项目手工维护,真实模板漂移只提示不覆盖,初始化日期与换行差异不误报。
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -262,6 +263,40 @@ try {
     ok(/templates\/AGENTS\.md\.tpl 缺失/.test(text), '报告缺失的是引擎自身模板', text.slice(0, 500));
     ok(/有模板缺失被跳过/.test(text), '摘要明确说明存在跳过项', text.slice(-500));
     ok(!/全部入口文件与模板再生内容一致,无漂移/.test(text), '同一次输出不再谎报全部一致');
+  }
+
+  console.log('\n== 6. 跨日幂等与 START.md 手工维护漂移 ==');
+  {
+    const dir = fresh('sync-cross-day');
+    const agentsPath = path.join(dir, 'AGENTS.md');
+    const dated = read(agentsPath).replace(/\d{4}-\d{2}-\d{2}/, '2000-01-01');
+    write(agentsPath, dated);
+    const beforeBackups = backupsOf(dir).length;
+    const synced = cli('relay_sync', { root: dir });
+    ok(synced.status === 0, '跨日 sync 成功', out(synced).slice(0, 500));
+    ok(read(agentsPath) === dated, '仅生成日期跨日时 AGENTS.md 字节不变');
+    ok(backupsOf(dir).length === beforeBackups, '仅生成日期跨日时不新增备份',
+      `before=${beforeBackups}, after=${backupsOf(dir).length}`);
+  }
+  {
+    const dir = fresh('sync-start-drift');
+    const startPath = path.join(dir, 'START.md');
+    const stale = read(startPath) + '\n<!-- stale-start-fixture -->\n';
+    write(startPath, stale);
+    const synced = cli('relay_sync', { root: dir });
+    ok(synced.status === 0, 'START 漂移时 sync 成功', out(synced).slice(0, 500));
+    ok(out(synced).includes('START.md 手工合并'), 'START 漂移给出手工合并小节', out(synced).slice(0, 800));
+    ok(read(startPath) === stale, 'START 漂移提示不自动改写用户文件');
+  }
+  {
+    const dir = fresh('sync-start-crlf');
+    const startPath = path.join(dir, 'START.md');
+    const current = read(startPath).replace(/\d{4}-\d{2}-\d{2}/, '2000-01-01').replace(/\r?\n/g, '\r\n');
+    write(startPath, current);
+    const synced = cli('relay_sync', { root: dir });
+    ok(synced.status === 0 && !out(synced).includes('START.md 手工合并'),
+      '与渲染模板一致的跨日 CRLF START 不误报漂移', out(synced).slice(0, 500));
+    ok(read(startPath) === current, '一致 CRLF START 保持字节不变');
   }
 } catch (e) {
   fail += 1;
