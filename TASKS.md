@@ -14,9 +14,6 @@
 
 ## 待办
 
-- [ ] T101 收口验收执行与同步投影的既有机制缺口
-  验收: test:scripts/smoke.mjs
-  备注: 依据 PR #18 复核 I1/I3/M2：done_tasks 额外任务必须有自己的实执行验收；next 白名单命令的红灯核验不得重复执行；relay_sync 对 START.md 模板漂移给出手工合并提示且不自动改写；跨日仅生成日期变化时不重写入口或新增备份。先补红灯行为用例，同步操作手册、契约与 CHANGELOG。
 - [ ] T102 定版并发布 v3.0.0，验证用户分发与升级路径
   验收: npm test && ./verify
   备注: 当前 v2.1.3 之后包含 relay_collab、Rescue Card v2、许可迁移与验收行为破坏性变更。同步 package/plugin/CHANGELOG，完整测试与 main CI 全绿后创建 tag 和 GitHub Release；npm 冻结不变。从干净临时克隆验证 MCP 握手、16 工具、初始化/简报和公开 Pages。
@@ -26,6 +23,9 @@
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T101 收口验收执行与同步投影的既有机制缺口  (2026-12-26)
+  验收: test:scripts/smoke.mjs
+  备注: 依据 PR #18 复核 I1/I3/M2：done_tasks 额外任务必须有自己的实执行验收；next 白名单命令的红灯核验不得重复执行；relay_sync 对 START.md 模板漂移给出手工合并提示且不自动改写；跨日仅生成日期变化时不重写入口或新增备份。先补红灯行为用例，同步操作手册、契约与 CHANGELOG。
 - [x] T100 评审并迁移 T088 遗留 ACP 适配器重构快照  (2026-12-25)
   验收: test:scripts/smoke-collab-kimi-acp.mjs
   备注: 原工作树的 13 个修改和 1 个未跟踪文件已完整保存在本地分支 `local/T088-acp-snapshot-20261225`（快照提交 5fba9a950d02aa4260e1f8d57a3f415d2c47aa75）。先审查拆分通用 ACP 模块的意图与差异，再基于当前 main 重做红灯验证；不得直接从旧基线继续开发。
