@@ -224,6 +224,26 @@ try {
     });
     ok(r.code === 0 && /合规\(0 fatal\)/.test(r.out), 'validate-plugin.mjs 对本仓库退出码 0');
   }
+  {
+    const dir = mkTmp('relay-plugin-entry-symlink-');
+    const link = join(dir, 'validate-plugin.mjs');
+    let linked = true;
+    try {
+      symlinkSync(join(ROOT, 'scripts', 'validate-plugin.mjs'), link, 'file');
+    } catch (error) {
+      if (process.platform === 'win32' && error?.code === 'EPERM') linked = false;
+      else throw error;
+    }
+    if (linked) {
+      const valid = spawnSync(process.execPath, [link, ROOT], { encoding: 'utf8' });
+      ok(valid.status === 0 && /合规\(0 fatal\)/.test(valid.stdout), 'validate-plugin.mjs 经符号链接执行真实校验', valid.stdout + valid.stderr);
+      const invalidRoot = writeFixture(baseManifest({ name: 'Invalid-Name' }));
+      const invalid = spawnSync(process.execPath, [link, invalidRoot], { encoding: 'utf8' });
+      ok(invalid.status === 1 && /name 不合规/.test(invalid.stdout), 'validate-plugin.mjs 经符号链接拒绝无效插件', invalid.stdout + invalid.stderr);
+    } else {
+      console.log('  ↷ SKIP validate-plugin.mjs 符号链接入口(2 断言) — 本机无符号链接特权;由 Linux CI 覆盖');
+    }
+  }
 } catch (e) {
   fail += 1;
   console.log(`\n✗ FATAL: 套件中途未捕获异常,判失败\n${e?.stack || e}`);

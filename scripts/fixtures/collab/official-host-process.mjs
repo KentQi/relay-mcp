@@ -1,4 +1,5 @@
 import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { loadConfiguredCoordinatorOptions } from '../../../src/engines/collab/host.mjs';
 import { startCoordinator } from '../../../src/engines/collab/coordinator.mjs';
@@ -36,7 +37,7 @@ export const fixtureHostOptions = async (fixture, root) => {
   });
 };
 
-if (process.send && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.send && process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   process.once('message', async ({ fixture, root }) => {
     const options = await fixtureHostOptions(fixture, root);
     const handle = await startCoordinator(options);
