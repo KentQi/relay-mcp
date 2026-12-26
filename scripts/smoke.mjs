@@ -504,6 +504,26 @@ try {
       'D5: 零验收拒绝后两个认领锁均保留');
     }
 
+    // 只查存在的 TypeScript 文件也不能给额外任务提供实执行证据。
+    {
+      writeFileSync(path.join(tmpD, 'src', 'extra-acceptance.ts'), "throw new Error('TypeScript acceptance must not execute');\n");
+      const tasksBeforeClaims = readFileSync(tasksPath, 'utf8');
+      writeFileSync(tasksPath, tasksBeforeClaims.replace(/^## 待办$/m, [
+        '## 待办',
+        '- [ ] T908 TypeScript 额外任务的主任务',
+        '  验收: test:src/acceptance-901.mjs',
+        '- [ ] T909 只查存在的 TypeScript 额外任务',
+        '  验收: test:src/extra-acceptance.ts',
+      ].join('\n')));
+      await tool('relay_claim', { root: tmpD, task: 'T908', model: 'multi-model', worktree: false });
+      await tool('relay_claim', { root: tmpD, task: 'T909', model: 'multi-model', worktree: false });
+      const rejected = await tool('relay_session_end', {
+        root: tmpD, model: 'multi-model', summary: 'TypeScript 额外任务未执行', done_task: 'T908', done_tasks: ['T909'],
+      });
+      ok(rejected.isError && rejected.text.includes('T909') && /实际执行|实执行/.test(rejected.text),
+        'D5: TypeScript 额外任务因未实际执行而拒绝', rejected.text.slice(0, 500));
+    }
+
     // 下一棒的白名单命令只核对登记与安检,不为红灯核验再次产生副作用。
     {
       const tmpRed = mkdtempSync(path.join(tmpdir(), 'relay-next-command-'));
