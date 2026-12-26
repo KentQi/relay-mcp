@@ -3,6 +3,7 @@
 // The offline gate stays the check: it fails a suite that executes an
 // unregistered case or skips a registered one.
 import { spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -102,7 +103,7 @@ export const regenerateCaseInventory = async ({
 };
 
 const isMain = process.argv[1]
-  && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  && import.meta.url === pathToFileURL(realpathSync(path.resolve(process.argv[1]))).href;
 
 if (isMain) {
   if (!process.argv.includes('--write')) {

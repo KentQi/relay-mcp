@@ -392,7 +392,7 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **不打包可执行文件**:stdio command 用裸 `node`(客户端按平台搜索解析);不引入 `./bin` 包装,避免 Windows 可执行位/解释器差异(规范 §7.2.1 允许裸名;若将来打包可执行文件则必须改插件相对 command)。
 - **技能合规**:`skills/` 的马上级子目录含 `SKILL.md` 才算 skill;frontmatter 仅 name/description/license/compatibility/metadata/allowed-tools,name 必须等于目录名、≤64 且小写连字符,description 1–1024;不递归搜索更深层。
 - **失败隔离**(规范 §6.2/§7.2.2):manifest 除未知顶层字段/非对象 extensions 外任一 schema 违规 → 拒绝整个插件;mcp.json 无效只禁用 MCP;单个 server/skill 无效只跳过该组件,其他组件继续加载。
-- **校验器**:`scripts/validate-plugin.mjs`(零依赖)按规范做静态校验(manifest 闭集/MCP 变体与占位符/skills frontmatter/realpath 不逃出插件根),`node scripts/validate-plugin.mjs` 退出码 0/1;`scripts/smoke-plugin.mjs`(51 断言,含规范负例与真实 initialize/tools/list 握手;无符号链接特权的 Windows 显式跳过 1 条)接入 `npm test`。
+- **校验器**:`scripts/validate-plugin.mjs`(零依赖)按规范做静态校验(manifest 闭集/MCP 变体与占位符/skills frontmatter/realpath 不逃出插件根),`node scripts/validate-plugin.mjs` 退出码 0/1;`scripts/smoke-plugin.mjs`(61 断言,含规范负例与真实 initialize/tools/list 握手;无符号链接特权的 Windows 显式跳过 3 条)接入 `npm test`。
 - **打包面**:`package.json files` 加入 `plugin.json` / `mcp.json` / `skills/` / `scripts/validate-plugin.mjs`;`smoke-pack` 断言插件文件进包、开发文档不进包。
 - **修宪**:`.relay/manifest.json allowedTopLevel` 增加 `plugin.json` / `mcp.json` / `skills`(受保护路径,单独提交,人类可审计)。
 ## 2026-11-09 外部质量门白名单契约(acceptance.commands)

@@ -677,8 +677,12 @@ const runHostedMcp = async (args, options) => {
   };
 };
 
-const startFixtureHost = async ({ configPath, binaries }, root) => {
-  const child = fork(new URL('./fixtures/collab/official-host-process.mjs', import.meta.url), [], {
+const startFixtureHost = async (
+  { configPath, binaries },
+  root,
+  entryPath = new URL('./fixtures/collab/official-host-process.mjs', import.meta.url),
+) => {
+  const child = fork(entryPath, [], {
     cwd: ROOT,
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
@@ -1083,6 +1087,32 @@ test('host profile rejects secret-like metadata and non-official evidence', asyn
     await stopDaemon(root);
     await rm(root, { recursive: true, force: true });
     await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('official host fixture becomes ready through a symlink entry', async (t) => {
+  const aliasRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-host-entry-'));
+  const aliasPath = path.join(aliasRoot, 'official-host-process.mjs');
+  const sourcePath = fileURLToPath(new URL('./fixtures/collab/official-host-process.mjs', import.meta.url));
+  try {
+    await symlink(sourcePath, aliasPath, 'file');
+  } catch (error) {
+    await rm(aliasRoot, { recursive: true, force: true });
+    if (process.platform === 'win32' && error?.code === 'EPERM') {
+      t.skip('Windows symbolic-link privilege is unavailable');
+      return;
+    }
+    throw error;
+  }
+  const root = await makeRoot('relay-collab-host-entry-root-');
+  const fixture = await makeHostFixture({ root });
+  try {
+    await startFixtureHost(fixture, root, aliasPath);
+  } finally {
+    await stopDaemon(root);
+    await rm(root, { recursive: true, force: true });
+    await rm(fixture.home, { recursive: true, force: true });
+    await rm(aliasRoot, { recursive: true, force: true });
   }
 });
 

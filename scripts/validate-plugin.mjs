@@ -346,7 +346,7 @@ export const validatePlugin = (rootArg = process.cwd()) => {
   return { ok: pluginValid && mcpValid && skillsValid, root: rootReal, pluginValid, mcpValid, skillsValid, manifest: manifestRes.data, mcp: mcpRes.data, skills: skillsRes.skills, issues };
 };
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href;
 if (isMain) {
   const r = validatePlugin(process.argv[2] || process.cwd());
   const status = (valid) => (valid ? 'PASS' : 'FAIL');

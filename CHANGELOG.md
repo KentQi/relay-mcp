@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Fixed（符号链接脚本入口 T103）
+
+- `validate-plugin.mjs`、`collab-gate-cases.mjs` 与协作宿主 fixture 经符号链接路径调用时，先解析入口真实路径再判断是否执行主程序；插件校验和 usage 错误不再静默退出 0，宿主 fixture 能正常发送 `ready`。
+
 ## [3.0.0] - 2026-12-26
 
 ### Fixed（验收执行与同步投影 T101）

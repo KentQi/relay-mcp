@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, readFile, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -308,6 +308,30 @@ test('gate_case_writer_keeps_manifest_when_suite_evidence_is_incomplete', async 
     assert.equal(result.ok, false);
     assert.deepEqual(result.incompleteSuites, [incompleteSuite]);
     assert.equal(await readFile(manifestPath, 'utf8'), source);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('gate_case_writer_symlink_entry_preserves_usage_and_exit_code', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-case-entry-'));
+  const source = path.join(ROOT, 'scripts', 'collab-gate-cases.mjs');
+  const link = path.join(root, 'collab-gate-cases.mjs');
+  try {
+    try {
+      await symlink(source, link, 'file');
+    } catch (error) {
+      if (process.platform === 'win32' && error?.code === 'EPERM') {
+        t.skip('Windows symbolic-link privilege is unavailable');
+        return;
+      }
+      throw error;
+    }
+    const direct = run([source]);
+    assert.equal(direct.status, 2, direct.stderr);
+    const aliased = run([link]);
+    assert.equal(aliased.status, 2, aliased.stderr);
+    assert.match(aliased.stderr, /usage: node scripts\/collab-gate-cases\.mjs --write/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
