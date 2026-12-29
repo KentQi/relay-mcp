@@ -16,6 +16,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMainEntry } from '../../main-entry.mjs';
 import { acquireRepoLock, gitRun } from '../../util.mjs';
 import {
   COLLAB_ERROR_CODES,
@@ -5630,7 +5631,7 @@ const parseArgs = (argv) => {
   return parsed;
 };
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(MODULE_PATH);
+const isMain = isMainEntry(import.meta);
 if (isMain) {
   const args = parseArgs(process.argv.slice(2));
   if (!args.serve || !args.root) {

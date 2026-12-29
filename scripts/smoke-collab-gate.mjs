@@ -23,6 +23,7 @@ import {
 } from './collab-gate-evidence.mjs';
 import * as gateEvidenceApi from './collab-gate-evidence.mjs';
 import { regenerateCaseInventory } from './collab-gate-cases.mjs';
+import { sanitizedChildEnv } from './fixtures/collab/node-options-env.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const GATE = path.join(ROOT, 'scripts', 'smoke-collab.mjs');
@@ -54,11 +55,10 @@ if (requiredSuite && requiredCases.length > 0) {
 }
 
 const run = (args, env = {}) => {
-  const childEnv = {
-    ...process.env,
+  const childEnv = sanitizedChildEnv({
     NODE_TEST_CONTEXT: '',
     ...env,
-  };
+  });
   if (childEnv.NODE_TEST_CONTEXT === '') delete childEnv.NODE_TEST_CONTEXT;
   return spawnSync(process.execPath, args, {
     cwd: ROOT,

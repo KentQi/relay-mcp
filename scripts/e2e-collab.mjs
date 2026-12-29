@@ -25,6 +25,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isMainEntry } from '../src/main-entry.mjs';
 import {
   COLLAB_GATE_SUITES,
   OFFLINE_CONTAINMENT,
@@ -7956,6 +7957,6 @@ const main = async () => {
   process.exitCode = report.acceptance.passed ? 0 : 1;
 };
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(SELF)) {
+if (isMainEntry(import.meta)) {
   await main();
 }

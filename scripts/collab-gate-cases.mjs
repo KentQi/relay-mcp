@@ -3,17 +3,17 @@
 // The offline gate stays the check: it fails a suite that executes an
 // unregistered case or skips a registered one.
 import { spawn } from 'node:child_process';
-import { realpathSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import {
   CASE_MANIFEST_RELATIVE_PATH,
   NODE_TEST_RUNNER_CONTRACT,
   NODE_TEST_RUNNER_RELATIVE_PATH,
   mergeObservedCaseInventory,
 } from './collab-gate-evidence.mjs';
+import { isMainEntry } from '../src/main-entry.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -102,8 +102,7 @@ export const regenerateCaseInventory = async ({
   return { ok: true, failedSuites, incompleteSuites, observed };
 };
 
-const isMain = process.argv[1]
-  && import.meta.url === pathToFileURL(realpathSync(path.resolve(process.argv[1]))).href;
+const isMain = isMainEntry(import.meta);
 
 if (isMain) {
   if (!process.argv.includes('--write')) {

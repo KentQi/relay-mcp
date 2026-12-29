@@ -61,6 +61,110 @@ try {
   }
   check('runCmd 清洗 NODE_TEST_CONTEXT 且总输出有界', () => {});
 
+  console.log('\n== NODE_OPTIONS 测试上下文清理保留无关参数 ==');
+  {
+    const root = mk();
+    // 在 POSIX 也覆盖双引号内的反斜杠转义，Windows 路径分隔符天然覆盖此场景。
+    const preloadDir = path.join(root, 'pre  load\\fixture');
+    mkdirSync(preloadDir, { recursive: true });
+    const preload = path.join(preloadDir, 'preload.cjs');
+    writeFileSync(preload, 'globalThis.__relayPreload = true;\n');
+    const script = path.join(root, 'node-options-check.mjs');
+    writeFileSync(script, [
+      'if (!globalThis.__relayPreload) process.exit(8);',
+      "console.log('PRELOAD-OK');",
+      "console.log('OPTIONS=' + Buffer.from(process.env.NODE_OPTIONS || '').toString('base64'));",
+    ].join('\n'));
+    const previous = process.env.NODE_OPTIONS;
+    const requireOption = `--require ${JSON.stringify(preload)}`;
+    const separateValueOptions = [
+      ['--test-concurrency', '1'],
+      ['--test-timeout', '1000'],
+      ['--test-coverage-branches', '0'],
+      ['--test-coverage-functions', '0'],
+      ['--test-coverage-lines', '0'],
+      ['--test-coverage-include', 'src/**/*.mjs'],
+      ['--test-coverage-exclude', 'test/**'],
+      ['--test-isolation', 'none'],
+      ['--experimental-test-isolation', 'none'],
+      ['--test-name-pattern', 'foo'],
+      ['--test-reporter', 'spec'],
+      ['--test-reporter-destination', 'stdout'],
+      ['--test-shard', '1/1'],
+      ['--test-skip-pattern', 'bar'],
+      ['--experimental-test-tag-filter', 'tag'],
+      ['--test-global-setup', './setup.mjs'],
+      ['--test-random-seed', '1234'],
+      ['--test-rerun-failures', './rerun.json'],
+    ];
+    const cases = [
+      ['无 test 选项时原样保留', requireOption, requireOption],
+      ['内联 test-name-pattern', `--test-name-pattern=x ${requireOption}`, requireOption],
+      ['experimental test-isolation', `--experimental-test-isolation=none ${requireOption}`, requireOption],
+      ...separateValueOptions.map(([option, value]) => [
+        `分离值 ${option}`,
+        `${option} ${value} ${requireOption}`,
+        requireOption,
+      ]),
+      ['分离值带引号空格', `--test-skip-pattern "a  b" ${requireOption}`, requireOption],
+      ['下划线选项名分离值', `--test_skip_pattern foo ${requireOption}`, requireOption],
+    ];
+    try {
+      for (const [label, input, expected] of cases) {
+        process.env.NODE_OPTIONS = input;
+        const r = await __runAcceptanceForTest.runCmd(process.execPath, [script], root, 5000);
+        assert.equal(r.ok, true, `${label}: ${r.out}`);
+        assert.match(r.out, /PRELOAD-OK/, label);
+        const optionsLine = r.out.split('\n').find((line) => line.startsWith('OPTIONS='));
+        assert.ok(optionsLine, `${label}: ${r.out}`);
+        const actual = Buffer.from(optionsLine.slice('OPTIONS='.length), 'base64').toString('utf8');
+        assert.equal(actual, expected, label);
+      }
+    } finally {
+      if (previous == null) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = previous;
+    }
+  }
+  check('验收门清理 NODE_OPTIONS test 选项且保留带连续空格参数', () => {});
+
+  console.log('\n== 转义引号 NODE_OPTIONS 不得跳过失败测试 ==');
+  {
+    const root = mk();
+    const init = run('relay_init', { root, name: 'escaped env failure', preset: 'minimal' });
+    assert.equal(init.status, 0, out(init));
+    addTask(root, 'T907', '失败测试必须真实执行', 'test:src/failing-acceptance.mjs');
+    mkdirSync(path.join(root, 'src'), { recursive: true });
+    const executed = path.join(root, 'src', 'failing-executed.txt');
+    writeFileSync(path.join(root, 'src', 'failing-acceptance.mjs'), [
+      "import test from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      "import { writeFileSync } from 'node:fs';",
+      "test('must fail when executed', () => {",
+      `  writeFileSync(${JSON.stringify(executed)}, 'executed');`,
+      '  assert.equal(1, 2);',
+      '});',
+    ].join('\n'));
+    const headBefore = git(root, 'rev-parse', 'HEAD');
+    const result = run('relay_session_end', {
+      root,
+      model: 'escaped-env',
+      summary: '转义引号环境不得跳过失败测试',
+      done_task: 'T907',
+    }, {
+      NODE_OPTIONS: '--title="a\\"b" --test-only',
+    });
+    assert.notEqual(result.status, 0, out(result));
+    assert.match(out(result), /验收执行门:未通过|failing-acceptance/);
+    assert.equal(existsSync(executed), true, '失败测试正文必须实际执行');
+    assert.doesNotMatch(
+      readFileSync(path.join(root, 'TASKS.md'), 'utf8'),
+      /^- \[x\] T907 /m,
+      '验收失败不得勾选任务',
+    );
+    assert.equal(git(root, 'rev-parse', 'HEAD'), headBefore, '验收失败不得产生提交');
+  }
+  check('真实 session_end 不得被转义引号 NODE_OPTIONS 绕过', () => {});
+
   console.log('\n== session_end manifest 单次读取 + 损坏早退 ==');
   {
     const root = mk();

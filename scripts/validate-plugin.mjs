@@ -6,7 +6,7 @@
 // 本文件既是 CLI,也是可被冒烟脚本 import 的校验库(validatePlugin / expandPlaceholders / parseFrontmatter)。
 import { readFileSync, readdirSync, lstatSync, realpathSync, existsSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 export const PLUGIN_SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
 export const MCP_SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json';
@@ -346,7 +346,21 @@ export const validatePlugin = (rootArg = process.cwd()) => {
   return { ok: pluginValid && mcpValid && skillsValid, root: rootReal, pluginValid, mcpValid, skillsValid, manifest: manifestRes.data, mcp: mcpRes.data, skills: skillsRes.skills, issues };
 };
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href;
+// 保持零依赖自包含（npm files 单列本脚本），逻辑与 src/main-entry.mjs 一致。
+const isMain = typeof import.meta.main === 'boolean'
+  ? import.meta.main
+  : (() => {
+      const entry = process.argv[1];
+      if (!entry || entry === '-') return false;
+      if (process.execArgv.some((arg) => (
+        arg === '-e' || arg === '--eval' || arg === '-p' || arg === '--print'
+        || arg.startsWith('--eval=') || arg.startsWith('--print=')
+        || (/^-[^-]/.test(arg) && /[ep]/.test(arg.slice(1)))
+      ))) return false;
+      const selfPath = fileURLToPath(import.meta.url);
+      if (resolve(entry) === resolve(selfPath)) return true;
+      try { return realpathSync(resolve(entry)) === realpathSync(selfPath); } catch { return false; }
+    })();
 if (isMain) {
   const r = validatePlugin(process.argv[2] || process.cwd());
   const status = (valid) => (valid ? 'PASS' : 'FAIL');

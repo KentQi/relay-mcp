@@ -84,6 +84,7 @@ const ORIGINAL_TEST_COMMANDS = [
   'node scripts/smoke-rescue-cross-harness.mjs',
   'node scripts/smoke-rescue-compat.mjs',
   'node scripts/smoke-rescue-audit-fixes.mjs',
+  'node scripts/smoke-entrypoints.mjs',
 ];
 
 const REQUIRED_WORKFLOW_JOBS = Object.freeze({
@@ -482,8 +483,8 @@ test('npm test composes test:core and runs workflow checks before the complete c
     'node --test scripts/smoke-ci-workflow.mjs',
     COLLAB_GATE,
   ]);
-  assert.equal(testCommands.length, 43);
-  assert.equal(new Set(testCommands).size, 43);
+  assert.equal(testCommands.length, 44);
+  assert.equal(new Set(testCommands).size, 44);
   assert.match(packageJson.scripts.test, /^npm run test:core && npm run test:collab$/);
 });
 
@@ -1252,7 +1253,11 @@ test('Ruby YAML fallback enforces one marker-free untagged document', async (t) 
 
 test('node-test mode runs the complete collaboration gate and all planned cases', {
   timeout: 35 * 60_000,
-}, async () => {
+}, async (t) => {
+  if (process.env.RELAY_SKIP_FULL_GATE === '1') {
+    t.skip('RELAY_SKIP_FULL_GATE=1（完整 gate 另由 node scripts/smoke-collab.mjs 单独执行）');
+    return;
+  }
   const probeRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-node-test-gate-'));
   const evidencePath = path.join(probeRoot, 'offline-evidence.json');
   const cleanEnv = { ...process.env };

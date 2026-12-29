@@ -21,6 +21,7 @@ import {
   basename, dirname, join, resolve, sep, isAbsolute as pathIsAbsolute,
 } from 'node:path';
 import { spawn } from 'node:child_process';
+import { rebuildNodeOptions, tokenizeNodeOptions } from '../node-options.mjs';
 import { runChecks, formatChecks, runTaskTreeChecks, TASK_LINE_RE, LOG_TITLE_RE, parseLogEntries, collectCompletionEvidence, completedTaskIds, completionWorktreePair } from './verify.mjs';
 import { readManifestConfig, DEFAULT_ACCEPTANCE_TIMEOUT_MS, DEFAULT_COMMIT_TEMPLATE } from '../config.mjs';
 import {
@@ -188,16 +189,68 @@ const findProtectedChanges = (statusPaths, extra = []) => {
 //     伪装/失败的测试文件反而变绿(实测),整道 H-A 防线失效;
 //   · NODE_OPTIONS 里的 --test / --experimental-test-*:同样能把子进程拉回测试上下文。
 // 这里显式清理,只保留与 node 常规运行相关的选项。
+// 与 Node 22/24/26 选项表对齐：这些测试选项未写 =value 时，下一个 token 是独立值。
+const TEST_CONTEXT_VALUE_OPTIONS = new Set([
+  '--experimental-test-isolation',
+  '--experimental-test-tag-filter',
+  '--test-concurrency',
+  '--test-coverage-branches',
+  '--test-coverage-exclude',
+  '--test-coverage-functions',
+  '--test-coverage-include',
+  '--test-coverage-lines',
+  '--test-global-setup',
+  '--test-isolation',
+  '--test-name-pattern',
+  '--test-random-seed',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-rerun-failures',
+  '--test-shard',
+  '--test-skip-pattern',
+  '--test-timeout',
+]);
+
+const normalizeNodeOptionName = (value) => {
+  const eq = value.indexOf('=');
+  return (eq === -1 ? value : value.slice(0, eq)).replaceAll('_', '-');
+};
+
+const isTestContextOptionName = (name) => (
+  /^--test(?:-|$)/.test(name) || /^--experimental-test-/.test(name)
+);
+
+const sanitizeAcceptanceNodeOptions = (raw) => {
+  const tokens = tokenizeNodeOptions(raw);
+  if (tokens === null) return raw;
+  if (tokens.length === 0) return '';
+  const keep = new Array(tokens.length).fill(true);
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (!keep[index]) continue;
+    const value = tokens[index].value;
+    const name = normalizeNodeOptionName(value);
+    if (!isTestContextOptionName(name)) continue;
+    keep[index] = false;
+    if (!value.includes('=') && TEST_CONTEXT_VALUE_OPTIONS.has(name)) {
+      const next = tokens[index + 1];
+      if (next && !next.value.startsWith('--')) {
+        keep[index + 1] = false;
+        index += 1;
+      }
+    }
+  }
+  return rebuildNodeOptions(raw, tokens, keep);
+};
+
 const sanitizeAcceptanceEnv = () => {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
-  if (typeof env.NODE_OPTIONS === 'string' && /--test\b|--experimental-test-/.test(env.NODE_OPTIONS)) {
-    const kept = env.NODE_OPTIONS
-      .split(/\s+/)
-      .filter(Boolean)
-      .filter((f) => !/^--test\b/.test(f) && !/^--experimental-test-/.test(f));
-    if (kept.length) env.NODE_OPTIONS = kept.join(' ');
-    else delete env.NODE_OPTIONS;
+  if (typeof env.NODE_OPTIONS === 'string') {
+    const cleaned = sanitizeAcceptanceNodeOptions(env.NODE_OPTIONS);
+    if (cleaned !== env.NODE_OPTIONS) {
+      if (cleaned) env.NODE_OPTIONS = cleaned;
+      else delete env.NODE_OPTIONS;
+    }
   }
   return env;
 };
