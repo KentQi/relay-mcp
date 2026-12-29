@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { isMainEntry } from '../../../main-entry.mjs';
 import { createTurnObservations, guardTurnStart } from './turn-observations.mjs';
 import { createAdapterCapabilityFacade } from '../adapter-facade.mjs';
 import {
@@ -2201,7 +2202,7 @@ export const registeredClaudePermissionHostAdapterAuthority = (adapter) =>
     : null;
 
 if (
-  process.argv[1] === MODULE_PATH
+  isMainEntry(import.meta)
   && process.argv.slice(2).includes('--mcp-broker')
 ) {
   await runPermissionMcpBroker();

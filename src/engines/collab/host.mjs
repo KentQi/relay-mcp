@@ -11,7 +11,7 @@ import {
   stat,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isMainEntry } from '../../main-entry.mjs';
 import {
   collabConstraintsDigest,
   normalizeAdapterCapability,
@@ -55,7 +55,6 @@ const MAX_CONFIG_BYTES = 1024 * 1024;
 const BROKER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const ROLES = new Set(['user', 'initiator', 'participant']);
 const START_MODES = new Set(['result', 'worktree']);
-const MODULE_PATH = fileURLToPath(import.meta.url);
 const OFFICIAL_ADAPTER_FACTORIES = Object.freeze({
   'codex-app-server': Object.freeze({
     kind: 'codex-app-server',
@@ -1327,7 +1326,7 @@ const parseEntryArgs = (argv) => {
   return parsed;
 };
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(MODULE_PATH);
+const isMain = isMainEntry(import.meta);
 if (isMain) {
   try {
     const args = parseEntryArgs(process.argv.slice(2));

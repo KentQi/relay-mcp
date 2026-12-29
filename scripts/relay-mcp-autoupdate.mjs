@@ -46,7 +46,7 @@ import { homedir } from 'node:os';
 
 // 仓库根:显式 argv[2] 优先;缺省按本文件位置推导(scripts/../)。
 // 这样 harness 配置只依赖「脚本在仓库内」这一事实,仓库移动时不用改配置里的第二个参数。
-const SELF_DIR = dirname(fileURLToPath(import.meta.url));
+const SELF_DIR = dirname(realpathSync(fileURLToPath(import.meta.url)));
 const REPO = resolvePath(process.argv[2] || join(SELF_DIR, '..'));
 
 const SUCCESS_TTL_MS = 6 * 60 * 60 * 1000;   // 成功后 6 小时内静默

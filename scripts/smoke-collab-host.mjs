@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile as execFileCallback, fork } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import {
   chmod,
   mkdir,
@@ -22,6 +22,10 @@ import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fixtureHostOptions } from './fixtures/collab/official-host-process.mjs';
 import { canonicalClaudeFixtureStdout } from './fixtures/collab/claude-fixture-stdout.mjs';
+import {
+  sanitizedChildEnv,
+  sanitizedChildExecArgv,
+} from './fixtures/collab/node-options-env.mjs';
 import { ADAPTER_OPERATIONS } from '../src/engines/collab/contract.mjs';
 import { loadSyntheticFencedWorktrees } from './fixtures/collab/collab-boundary-loader.mjs';
 import { createSyntheticAdapter } from './fixtures/collab/synthetic-adapter.mjs';
@@ -176,48 +180,68 @@ const createOfficialClaudeHostFixture = (runCommand) => createClaudeAdapter({
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const makeRoot = async (prefix = 'relay-collab-host-') => {
+const removeTempTree = (target) => rm(target, {
+  recursive: true,
+  force: true,
+  maxRetries: process.platform === 'win32' ? 5 : 0,
+  retryDelay: 100,
+});
+
+const removeTempTreeAfterFailure = async (target, error) => {
+  try {
+    await removeTempTree(target);
+  } catch (cleanupError) {
+    if (error && typeof error === 'object') error.cleanupError = cleanupError;
+  }
+};
+
+const makeRoot = async (prefix = 'relay-collab-host-', runGit = execFile) => {
   const root = await mkdtemp(path.join(os.tmpdir(), prefix));
-  await mkdir(path.join(root, '.relay'), { recursive: true });
-  await writeFile(
-    path.join(root, '.relay', 'manifest.json'),
-    `${JSON.stringify({
-      version: 1,
-      projectName: 'collab-host-fixture',
-      entryFiles: ['AGENTS.md'],
-      allowedTopLevel: ['.relay', 'AGENTS.md', 'LOG.md', 'TASKS.md', 'src'],
-      worktree: {
-        enabled: true,
-        cacheDir: '.relay/worktrees',
-      },
-      collab: {
-        legacyWriterGuardVersion: 1,
-      },
-    }, null, 2)}\n`,
-    'utf8',
-  );
-  await writeFile(path.join(root, 'AGENTS.md'), '<!-- relay:generated v1 -->\n# fixture\n', 'utf8');
-  await writeFile(path.join(root, 'LOG.md'), '# fixture log\n', 'utf8');
-  await writeFile(
-    path.join(root, 'TASKS.md'),
-    [
-      '# fixture tasks',
-      '',
-      '## 待办',
-      '- [ ] T910 host primary task',
-      '  验收: node --test fixture.mjs',
-      '- [ ] T911 host other task',
-      '  验收: node --test fixture.mjs',
-      '',
-    ].join('\n'),
-    'utf8',
-  );
-  await execFile('git', ['init', '-q', root]);
-  await execFile('git', ['-C', root, 'config', 'user.name', 'Relay Fixture']);
-  await execFile('git', ['-C', root, 'config', 'user.email', 'relay@example.invalid']);
-  await execFile('git', ['-C', root, 'add', '.']);
-  await execFile('git', ['-C', root, 'commit', '-qm', 'host fixture baseline']);
-  return realpath(root);
+  try {
+    await mkdir(path.join(root, '.relay'), { recursive: true });
+    await writeFile(
+      path.join(root, '.relay', 'manifest.json'),
+      `${JSON.stringify({
+        version: 1,
+        projectName: 'collab-host-fixture',
+        entryFiles: ['AGENTS.md'],
+        allowedTopLevel: ['.relay', 'AGENTS.md', 'LOG.md', 'TASKS.md', 'src'],
+        worktree: {
+          enabled: true,
+          cacheDir: '.relay/worktrees',
+        },
+        collab: {
+          legacyWriterGuardVersion: 1,
+        },
+      }, null, 2)}\n`,
+      'utf8',
+    );
+    await writeFile(path.join(root, 'AGENTS.md'), '<!-- relay:generated v1 -->\n# fixture\n', 'utf8');
+    await writeFile(path.join(root, 'LOG.md'), '# fixture log\n', 'utf8');
+    await writeFile(
+      path.join(root, 'TASKS.md'),
+      [
+        '# fixture tasks',
+        '',
+        '## 待办',
+        '- [ ] T910 host primary task',
+        '  验收: node --test fixture.mjs',
+        '- [ ] T911 host other task',
+        '  验收: node --test fixture.mjs',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await runGit('git', ['init', '-q', root]);
+    await runGit('git', ['-C', root, 'config', 'user.name', 'Relay Fixture']);
+    await runGit('git', ['-C', root, 'config', 'user.email', 'relay@example.invalid']);
+    await runGit('git', ['-C', root, 'add', '.']);
+    await runGit('git', ['-C', root, 'commit', '-qm', 'host fixture baseline']);
+    return await realpath(root);
+  } catch (error) {
+    await removeTempTreeAfterFailure(root, error);
+    throw error;
+  }
 };
 
 const constraints = (adapterId = 'codex') => ({
@@ -240,62 +264,67 @@ const makeHostFixture = async ({
   additionalParticipants = [],
 } = {}) => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-host-config-'));
-  const configPath = path.join(home, 'collab-host.json');
-  const binaries = await officialAdapterBinaries(home, root);
-  const { codex: adapterBinary } = binaries;
-  const profiles = officialHostProfiles(root);
-  const fixedConstraints = constraints(participantAdapterId);
-  const install = participantAdapter === undefined
-    ? {
-        factory: 'codex-app-server',
-        binary: adapterBinary,
-        profile: profiles.codex,
-        workspaceRoot: root,
-        permissionProfile: 'relay_p0',
-      }
-    : participantAdapter;
-  const config = {
-    version: 1,
-    controlRoot: root,
-    bindings: [
-      {
-        id: 'local-user',
-        version: 1,
-        role: 'user',
-      },
-      {
-        id: 'codex-initiator',
-        version: 1,
-        role: 'initiator',
-        userId: 'local-user',
-        preAuthorizedStarts: [{
-          mode: 'result',
-          task: 'T910',
-          taskTitle: 'host primary task',
-          constraints: fixedConstraints,
-        }],
-      },
-      {
-        id: 'worker-a',
-        version: 1,
-        role: 'participant',
-        participantId: 'worker-a',
-        adapterId: participantAdapterId,
-        ...(install ? { adapter: install } : {}),
-      },
-      ...additionalParticipants,
-    ],
-  };
-  await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
-  await chmod(configPath, 0o600);
-  return {
-    config,
-    configPath,
-    adapterBinary,
-    binaries,
-    fixedConstraints,
-    home,
-  };
+  try {
+    const configPath = path.join(home, 'collab-host.json');
+    const binaries = await officialAdapterBinaries(home, root);
+    const { codex: adapterBinary } = binaries;
+    const profiles = officialHostProfiles(root);
+    const fixedConstraints = constraints(participantAdapterId);
+    const install = participantAdapter === undefined
+      ? {
+          factory: 'codex-app-server',
+          binary: adapterBinary,
+          profile: profiles.codex,
+          workspaceRoot: root,
+          permissionProfile: 'relay_p0',
+        }
+      : participantAdapter;
+    const config = {
+      version: 1,
+      controlRoot: root,
+      bindings: [
+        {
+          id: 'local-user',
+          version: 1,
+          role: 'user',
+        },
+        {
+          id: 'codex-initiator',
+          version: 1,
+          role: 'initiator',
+          userId: 'local-user',
+          preAuthorizedStarts: [{
+            mode: 'result',
+            task: 'T910',
+            taskTitle: 'host primary task',
+            constraints: fixedConstraints,
+          }],
+        },
+        {
+          id: 'worker-a',
+          version: 1,
+          role: 'participant',
+          participantId: 'worker-a',
+          adapterId: participantAdapterId,
+          ...(install ? { adapter: install } : {}),
+        },
+        ...additionalParticipants,
+      ],
+    };
+    await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+    await chmod(configPath, 0o600);
+    return {
+      config,
+      configPath,
+      adapterBinary,
+      binaries,
+      fixedConstraints,
+      home,
+    };
+  } catch (error) {
+    await removeTempTreeAfterFailure(home, error);
+    throw error;
+  }
 };
 
 const officialHostProfiles = (workspaceRoot) => ({
@@ -498,66 +527,71 @@ process.exit(2);
 
 const makeOfficialAdaptersHostFixture = async (root) => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-host-official-'));
-  const configPath = path.join(home, 'collab-host.json');
-  const binaries = await officialAdapterBinaries(home, root);
-  const profiles = officialHostProfiles(root);
-  const config = {
-    version: 1,
-    controlRoot: root,
-    bindings: [
-      { id: 'local-user', version: 1, role: 'user' },
-      {
-        id: 'codex-initiator',
-        version: 1,
-        role: 'initiator',
-        userId: 'local-user',
-        preAuthorizedStarts: [],
-      },
-      {
-        id: 'codex-participant',
-        version: 1,
-        role: 'participant',
-        participantId: 'codex-participant',
-        adapterId: 'codex',
-        adapter: {
-          factory: 'codex-app-server',
-          binary: binaries.codex,
-          profile: profiles.codex,
-          workspaceRoot: root,
-          permissionProfile: 'relay_p0',
+  try {
+    const configPath = path.join(home, 'collab-host.json');
+    const binaries = await officialAdapterBinaries(home, root);
+    const profiles = officialHostProfiles(root);
+    const config = {
+      version: 1,
+      controlRoot: root,
+      bindings: [
+        { id: 'local-user', version: 1, role: 'user' },
+        {
+          id: 'codex-initiator',
+          version: 1,
+          role: 'initiator',
+          userId: 'local-user',
+          preAuthorizedStarts: [],
         },
-      },
-      {
-        id: 'kimi-participant',
-        version: 1,
-        role: 'participant',
-        participantId: 'kimi-participant',
-        adapterId: 'kimi-code',
-        adapter: {
-          factory: 'kimi-acp',
-          binary: binaries.kimi,
-          profile: profiles.kimi,
-          workspaceRoot: root,
+        {
+          id: 'codex-participant',
+          version: 1,
+          role: 'participant',
+          participantId: 'codex-participant',
+          adapterId: 'codex',
+          adapter: {
+            factory: 'codex-app-server',
+            binary: binaries.codex,
+            profile: profiles.codex,
+            workspaceRoot: root,
+            permissionProfile: 'relay_p0',
+          },
         },
-      },
-      {
-        id: 'claude-participant',
-        version: 1,
-        role: 'participant',
-        participantId: 'claude-participant',
-        adapterId: 'claude-code-permission-host',
-        adapter: {
-          factory: 'claude-permission-host',
-          binary: binaries.claude,
-          profile: profiles.claude,
-          workspaceRoot: root,
+        {
+          id: 'kimi-participant',
+          version: 1,
+          role: 'participant',
+          participantId: 'kimi-participant',
+          adapterId: 'kimi-code',
+          adapter: {
+            factory: 'kimi-acp',
+            binary: binaries.kimi,
+            profile: profiles.kimi,
+            workspaceRoot: root,
+          },
         },
-      },
-    ],
-  };
-  await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
-  await chmod(configPath, 0o600);
-  return { config, configPath, home, binaries, profiles };
+        {
+          id: 'claude-participant',
+          version: 1,
+          role: 'participant',
+          participantId: 'claude-participant',
+          adapterId: 'claude-code-permission-host',
+          adapter: {
+            factory: 'claude-permission-host',
+            binary: binaries.claude,
+            profile: profiles.claude,
+            workspaceRoot: root,
+          },
+        },
+      ],
+    };
+    await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+    await chmod(configPath, 0o600);
+    return { config, configPath, home, binaries, profiles };
+  } catch (error) {
+    await removeTempTreeAfterFailure(home, error);
+    throw error;
+  }
 };
 
 const writeFixtureConfig = async (fixture) => {
@@ -601,10 +635,8 @@ const runHostedArgv = (argv, {
   ];
   const child = fork(HOST_PATH, childArgs, {
     cwd: ROOT,
-    env: {
-      ...process.env,
-      ...env,
-    },
+    env: sanitizedChildEnv(env),
+    execArgv: sanitizedChildExecArgv(),
     stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
   });
   let stdout = '';
@@ -677,6 +709,69 @@ const runHostedMcp = async (args, options) => {
   };
 };
 
+const FIXTURE_HOST_START_TIMEOUT_MS = 10_000;
+const FIXTURE_HOST_TERM_GRACE_MS = 1_000;
+const FIXTURE_HOST_KILL_WAIT_MS = 1_000;
+
+const fixtureHostExited = (child) => Boolean(
+  child && (child.exitCode !== null || child.signalCode !== null),
+);
+
+const waitForFixtureHostExit = (child, timeoutMs) => new Promise((resolve) => {
+  if (fixtureHostExited(child)) {
+    resolve(true);
+    return;
+  }
+  let settled = false;
+  let timer = null;
+  const finish = (exited) => {
+    if (settled) return;
+    settled = true;
+    if (timer) clearTimeout(timer);
+    child.off('exit', onExit);
+    child.off('close', onClose);
+    resolve(exited);
+  };
+  const onExit = () => finish(true);
+  const onClose = () => finish(true);
+  child.once('exit', onExit);
+  child.once('close', onClose);
+  timer = setTimeout(() => finish(false), Math.max(25, timeoutMs));
+});
+
+const signalFixtureHost = (child, signal) => {
+  if (!child?.pid || fixtureHostExited(child)) return false;
+  try {
+    return child.kill(signal);
+  } catch {
+    return false;
+  }
+};
+
+const terminateFixtureHost = async (child) => {
+  if (!child || !child.pid || fixtureHostExited(child)) return true;
+  const graceful = waitForFixtureHostExit(child, FIXTURE_HOST_TERM_GRACE_MS);
+  if (child.connected) {
+    try {
+      child.disconnect();
+    } catch {
+      // IPC 通道可能已被子进程关闭
+    }
+  }
+  signalFixtureHost(child, 'SIGTERM');
+  if (await graceful) return true;
+  const forced = waitForFixtureHostExit(child, FIXTURE_HOST_KILL_WAIT_MS);
+  signalFixtureHost(child, 'SIGKILL');
+  if (await forced) return true;
+  try {
+    child.unref();
+    child.channel?.unref?.();
+  } catch {
+    // 极端不可杀场景释放 IPC 句柄，避免拖住测试进程退出
+  }
+  return false;
+};
+
 const startFixtureHost = async (
   { configPath, binaries },
   root,
@@ -684,24 +779,66 @@ const startFixtureHost = async (
 ) => {
   const child = fork(entryPath, [], {
     cwd: ROOT,
+    env: sanitizedChildEnv(),
+    execArgv: sanitizedChildExecArgv(),
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error('fixture host did not become ready'));
-    }, 10000);
-    child.once('error', reject);
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error('fixture host exited before readiness: ' + code));
-    });
-    child.once('message', (message) => {
-      clearTimeout(timer);
-      if (message === 'ready') resolve();
-      else reject(new Error('invalid fixture host readiness'));
-    });
-    child.send({ fixture: { configPath, binaries }, root });
+    let settled = false;
+    let timer = null;
+    const swallowLateError = () => {};
+    const attachErrorSink = () => {
+      child.on('error', swallowLateError);
+      child.once('close', () => child.off('error', swallowLateError));
+    };
+    const cleanupStartup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      child.off('error', onError);
+      child.off('exit', onExit);
+      child.off('message', onMessage);
+    };
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      cleanupStartup();
+      attachErrorSink();
+      resolve();
+    };
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanupStartup();
+      attachErrorSink();
+      void terminateFixtureHost(child).then(
+        () => reject(error),
+        () => reject(error),
+      );
+    };
+    const onError = (error) => fail(error);
+    const onExit = (code, signal) => fail(
+      new Error(`fixture host exited before readiness: ${code ?? signal}`),
+    );
+    const onMessage = (message) => {
+      if (message === 'ready') succeed();
+      else fail(new Error('invalid fixture host readiness'));
+    };
+    timer = setTimeout(
+      () => fail(new Error('fixture host did not become ready')),
+      FIXTURE_HOST_START_TIMEOUT_MS,
+    );
+    child.on('error', onError);
+    child.on('exit', onExit);
+    child.on('message', onMessage);
+    try {
+      child.send({ fixture: { configPath, binaries }, root }, (error) => {
+        if (error) fail(error);
+      });
+    } catch (error) {
+      fail(error);
+    }
   });
 };
 
@@ -875,6 +1012,8 @@ test('installed host config survives daemon restart and rejects unbound starts',
         JSON.stringify({ root, action: 'status', runId }),
       ], {
         cwd: ROOT,
+        env: sanitizedChildEnv(),
+        execArgv: sanitizedChildExecArgv(),
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
       let stdout = '';
@@ -1090,28 +1229,41 @@ test('host profile rejects secret-like metadata and non-official evidence', asyn
   }
 });
 
+test('make root removes temporary directory when fixture setup fails', async () => {
+  const prefix = `relay-collab-host-setup-failure-${process.pid}-`;
+  await assert.rejects(
+    makeRoot(prefix, async () => {
+      throw new Error('simulated git init failure');
+    }),
+    /simulated git init failure/,
+  );
+  const leftovers = (await readdir(os.tmpdir())).filter((name) => name.startsWith(prefix));
+  assert.deepEqual(leftovers, []);
+});
+
 test('official host fixture becomes ready through a symlink entry', async (t) => {
   const aliasRoot = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-host-entry-'));
-  const aliasPath = path.join(aliasRoot, 'official-host-process.mjs');
-  const sourcePath = fileURLToPath(new URL('./fixtures/collab/official-host-process.mjs', import.meta.url));
+  let root = null;
+  let fixture = null;
   try {
-    await symlink(sourcePath, aliasPath, 'file');
-  } catch (error) {
-    await rm(aliasRoot, { recursive: true, force: true });
-    if (process.platform === 'win32' && error?.code === 'EPERM') {
-      t.skip('Windows symbolic-link privilege is unavailable');
-      return;
+    const aliasPath = path.join(aliasRoot, 'official-host-process.mjs');
+    const sourcePath = fileURLToPath(new URL('./fixtures/collab/official-host-process.mjs', import.meta.url));
+    try {
+      await symlink(sourcePath, aliasPath, 'file');
+    } catch (error) {
+      if (process.platform === 'win32' && error?.code === 'EPERM') {
+        t.skip('Windows symbolic-link privilege is unavailable');
+        return;
+      }
+      throw error;
     }
-    throw error;
-  }
-  const root = await makeRoot('relay-collab-host-entry-root-');
-  const fixture = await makeHostFixture({ root });
-  try {
+    root = await makeRoot('relay-collab-host-entry-root-');
+    fixture = await makeHostFixture({ root });
     await startFixtureHost(fixture, root, aliasPath);
   } finally {
-    await stopDaemon(root);
-    await rm(root, { recursive: true, force: true });
-    await rm(fixture.home, { recursive: true, force: true });
+    if (root) await stopDaemon(root);
+    if (fixture) await rm(fixture.home, { recursive: true, force: true });
+    if (root) await rm(root, { recursive: true, force: true });
     await rm(aliasRoot, { recursive: true, force: true });
   }
 });
@@ -2286,5 +2438,83 @@ test('host rejects conflicting installs for the same adapter id', async () => {
     await stopDaemon(root);
     await rm(root, { recursive: true, force: true });
     await rm(fixture.home, { recursive: true, force: true });
+  }
+});
+
+test('fixture host startup failure terminates and waits for the child', async () => {
+  let dir = null;
+  let pidFile = null;
+  let pid = null;
+  try {
+    dir = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-host-startup-failure-'));
+    pidFile = path.join(dir, 'child.pid');
+    const stubPath = path.join(dir, 'stub-host.mjs');
+    await writeFile(
+      stubPath,
+      [
+        "import { renameSync, writeFileSync } from 'node:fs';",
+        "process.on('SIGTERM', () => {});",
+        "process.on('SIGINT', () => {});",
+        `const tmpPid = ${JSON.stringify(`${pidFile}.tmp`)};`,
+        'writeFileSync(tmpPid, String(process.pid));',
+        `renameSync(tmpPid, ${JSON.stringify(pidFile)});`,
+        'setInterval(() => {}, 1000);',
+      ].join('\n'),
+      'utf8',
+    );
+    const serializationFails = {
+      toJSON() {
+        const deadline = Date.now() + 5000;
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        while (!existsSync(pidFile) && Date.now() < deadline) {
+          Atomics.wait(sleeper, 0, 0, 10);
+        }
+        if (!existsSync(pidFile)) throw new Error('stub host did not start');
+        const circular = {};
+        circular.self = circular;
+        return circular;
+      },
+    };
+    const startedAt = Date.now();
+    await assert.rejects(
+      startFixtureHost({
+        configPath: serializationFails,
+        binaries: { codex: 'x', kimi: 'y', claude: 'z' },
+      }, dir, stubPath),
+      /circular/i,
+    );
+    assert.ok(Date.now() - startedAt < 12000, 'startup failure cleanup must be bounded');
+    pid = Number((await readFile(pidFile, 'utf8')).trim());
+    assert.ok(Number.isInteger(pid) && pid > 0, 'stub host must record its pid');
+    assert.throws(
+      () => process.kill(pid, 0),
+      (error) => error?.code === 'ESRCH',
+      `fixture host child ${pid} must be terminated before rejection`,
+    );
+  } finally {
+    if (!pid && pidFile && existsSync(pidFile)) {
+      try {
+        pid = Number((await readFile(pidFile, 'utf8')).trim()) || null;
+      } catch {
+        pid = null;
+      }
+    }
+    if (pid) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          break;
+        }
+        await sleep(20);
+      }
+    }
+    if (dir) await removeTempTree(dir);
   }
 });
