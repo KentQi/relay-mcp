@@ -1,5 +1,14 @@
 # 会话日志(最新在上)
 
+## 2026-12-30 01:04 | model=codex-t106-merge-1229 | task=T106 完成
+- 摘要: 复核 T105 成对证据与 PR diff，推送 main 和 relay/T105，创建并合并 PR #19（merge 13a73aa），本地 main 已同步。
+- 事实(v2): mode=single | 文件 1 | ± +0/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 11·WARN 0·ERROR 0 | 耗时: 1605s
+- 负结果: 远端 main 原落后 7 个本地提交，本次按用户 push 授权一并推送 T103/T104 与 T105 控制面，PR 范围收敛为 62d1311 单提交。
+- 负结果: PR CI 14 项成功；macOS fence 首次排队后取消，重跑在合并时仍 queued。按用户明确合并指令完成合并，未将该 fence 记为通过。
+- 负结果: main push run e638a1a 的 macOS core/fence 因排队取消而使 run 为 failure，其余任务成功；未观察到测试断言失败。
+- 负结果: 首次 T106 出场期间，out/pr19-audit 的临时 T903 现场把认领改动误提交为 a18d249；未推送，已保留 relay/T903 供追查，并将本地 main 恢复到 13a73aa，T106 认领记录保留。
+- 留给下一个: tag、GitHub Release 与 npm 发布仍需另行授权。
+
 ## 2026-12-29 23:13 | model=codex-t105-repair-1229 | task=T105 完成
 - 摘要: 统一主模块入口判定，修复符号链接、eval/stdin、特殊路径与 Node preset 启动；清理验收 NODE_OPTIONS，补齐宿主夹具回收及入口回归。
 - 事实(v2): mode=managed | 文件 21 | ± +1636/-222 | base=bc2f51c0cf5fc774c7f5e489f9e179793f5192a7 | sha=62d13117b47b657866502407689bc4d3d68ee335 | branch=relay/T105 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 1426s
