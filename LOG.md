@@ -1,5 +1,14 @@
 # 会话日志(最新在上)
 
+## 2026-12-29 23:13 | model=codex-t105-repair-1229 | task=T105 完成
+- 摘要: 统一主模块入口判定，修复符号链接、eval/stdin、特殊路径与 Node preset 启动；清理验收 NODE_OPTIONS，补齐宿主夹具回收及入口回归。
+- 事实(v2): mode=managed | 文件 21 | ± +1636/-222 | base=bc2f51c0cf5fc774c7f5e489f9e179793f5192a7 | sha=62d13117b47b657866502407689bc4d3d68ee335 | branch=relay/T105 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 1426s
+- worktree: branch=relay/T105; sha=62d13117b47b657866502407689bc4d3d68ee335; 已验收,未合并(是否合并由人工决定)
+- 负结果: 并行运行 smoke-collab-host 与其他 Node 测试会触发 writer_coverage_unknown；串行复跑 26/26 通过。
+- 负结果: 首次完整 npm test 在 smoke-autoupdate 的 premerge-budget 时序断言失败 1 项；该套件单独 126/126、第二次完整 npm test 通过，未改动无关自更新逻辑。
+- 负结果: npm test 尾段报告 strict real acceptance 因平台 fence 正例未运行而 blocked；本次证据为离线契约与完整测试退出 0。
+- 留给下一个: 代码只在 relay/T105，需人工复核合并；远端发布与 npm 发布不在本任务授权内。
+
 ## 2026-12-26 15:22 | model=kimi-code-t104-release-1226 | task=T104 完成
 - 摘要: T103 人工复核通过后已本地合并为 373349c；T104 决定发布补丁并定版 v3.0.1，package、plugin 与 CHANGELOG 同步。独立完整 npm test 26 分 28 秒退出 0；本次出场绿闸结果以事实行为准。
 - 事实(v2): mode=managed | 文件 3 | ± +4/-2 | base=373349cfe2b7145674010c344556fc22759bdf4a | sha=37785b05e1b5d53fd2c12ab631c7fe600ee0763a | branch=relay/T104 || 验收: 通过 | verify: PASS 15·WARN 0·ERROR 0 | 耗时: 1560s

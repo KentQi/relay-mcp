@@ -13,14 +13,17 @@
 ## 进行中
 
 ## 待办
-- [ ] T105 统一主模块入口守卫并修复模板 preset 启动入口
+- [ ] T106 人工复核并合并 T105
   验收: npm test
-  备注: 依据 .relay/audits/2026-12-26-t103-t104-atomic-audit/REPORT.md §5：用统一主模块 helper（raw 与 realpath 双比较并加 try/catch）修复 F1 preserve-symlinks-main 与 F2 import ENOENT；同批修复四处 F3 同类残留和 templates/presets/node/src/index.js 的 F4 特殊路径、symlink 与 Windows 启动失效，先补红灯行为测试。顺带收 F5 测试清理与 F6 CHANGELOG 措辞。不得运行 collab-gate-cases.mjs --write；用例清单有变化须手工同步并核能力豁免。远端 v3.0.1 发布另行授权：T104 合并并 push main、CI 全绿后，仍须人类明确授权才创建 tag 和 GitHub Release；npm 发布冻结不变。
+  备注: 代码只在 relay/T105，需人工复核合并；远端发布与 npm 发布不在本任务授权内。
 
 ## 已冻结
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T105 统一主模块入口守卫并修复模板 preset 启动入口  (2026-12-29)
+  验收: npm test
+  备注: 依据 .relay/audits/2026-12-26-t103-t104-atomic-audit/REPORT.md §5：用统一主模块 helper（raw 与 realpath 双比较并加 try/catch）修复 F1 preserve-symlinks-main 与 F2 import ENOENT；同批修复四处 F3 同类残留和 templates/presets/node/src/index.js 的 F4 特殊路径、symlink 与 Windows 启动失效，先补红灯行为测试。顺带收 F5 测试清理与 F6 CHANGELOG 措辞。不得运行 collab-gate-cases.mjs --write；用例清单有变化须手工同步并核能力豁免。远端 v3.0.1 发布另行授权：T104 合并并 push main、CI 全绿后，仍须人类明确授权才创建 tag 和 GitHub Release；npm 发布冻结不变。
 - [x] T104 人工审核并合并 T103，决定是否发布补丁版本  (2026-12-26)
   验收: npm test
 - [x] T103 修复符号链接路径下脚本入口判断失效  (2026-12-26)
