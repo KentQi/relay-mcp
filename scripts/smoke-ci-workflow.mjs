@@ -12,10 +12,40 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import nodeTest from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { hasTestContextNodeOptions } from '../src/node-options.mjs';
 import { evaluateRequiredWorkflowJob } from './collab-gate-evidence.mjs';
 import { expandScript } from './fixtures/npm-script-chain.mjs';
+
+// NODE_OPTIONS 的 name/skip-pattern 会在模块加载前过滤测试。即使所有正文
+// 都被过滤，Node 仍可能把文件本身记为 pass，因此必须在本文件出口对账。
+const requireCompleteNodeTestRun = hasTestContextNodeOptions(process.env.NODE_OPTIONS);
+const registeredNodeTests = new Set();
+const executedNodeTests = new Set();
+const test = (name, optionsOrFn, maybeFn) => {
+  const hasOptions = typeof optionsOrFn !== 'function';
+  const fn = hasOptions ? maybeFn : optionsOrFn;
+  if (requireCompleteNodeTestRun) registeredNodeTests.add(name);
+  const wrapped = async (t) => {
+    if (requireCompleteNodeTestRun) executedNodeTests.add(name);
+    return fn(t);
+  };
+  return hasOptions
+    ? nodeTest(name, optionsOrFn, wrapped)
+    : nodeTest(name, wrapped);
+};
+if (requireCompleteNodeTestRun) {
+  process.on('exit', () => {
+    const missing = [...registeredNodeTests].filter((name) => !executedNodeTests.has(name));
+    if (missing.length === 0) return;
+    console.error(
+      `NODE_OPTIONS test filters suppressed ${missing.length} CI workflow tests; `
+      + 'clear test filters instead of accepting a file-level green.',
+    );
+    process.exitCode = 1;
+  });
+}
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKFLOW_DIR = path.join(ROOT, '.github', 'workflows');
@@ -119,6 +149,11 @@ const REQUIRED_WORKFLOW_JOBS = Object.freeze({
       if: "runner.os == 'Windows'",
       run: 'node --test scripts/smoke-windows-core-feasibility.mjs',
     }),
+    Object.freeze({
+      name: 'Node preset and entrypoint regression',
+      if: "runner.os == 'Windows'",
+      run: 'node scripts/smoke-entrypoints.mjs',
+    }),
   ]),
   'sqlite-boundary': Object.freeze([
     Object.freeze({ uses: CHECKOUT_ACTION }),
@@ -126,6 +161,11 @@ const REQUIRED_WORKFLOW_JOBS = Object.freeze({
     Object.freeze({
       name: 'Exercise the expected SQLite capability',
       run: 'node scripts/smoke-rescue-zcode-db.mjs',
+    }),
+    Object.freeze({
+      name: 'Legacy main-entry regression',
+      if: "matrix.node == '22.0.0'",
+      run: 'node scripts/smoke-entrypoints.mjs',
     }),
   ]),
   'collab-protocol': Object.freeze([

@@ -9,24 +9,34 @@ export function main() {
   return '{{PROJECT_NAME}} ready';
 }
 
-const isMainEntry = () => {
-  if (typeof import.meta.main === 'boolean') return import.meta.main;
-  const entry = process.argv[1];
-  if (!entry || entry === '-') return false;
-  if (process.execArgv.some((arg) => (
+// 生成项目需要自包含；与 src/main-entry.mjs 同源，由入口回归逐用例核对。
+export const isMainEntry = (
+  importMeta,
+  argvEntry = process.argv[1],
+  execArgv = process.execArgv,
+) => {
+  if (typeof importMeta?.main === 'boolean') return importMeta.main;
+  const metaUrl = typeof importMeta === 'string' ? importMeta : importMeta?.url;
+  if (!metaUrl || !argvEntry || argvEntry === '-') return false;
+  if (execArgv.some((arg) => (
     arg === '-e' || arg === '--eval' || arg === '-p' || arg === '--print'
     || arg.startsWith('--eval=') || arg.startsWith('--print=')
     || (/^-[^-]/.test(arg) && /[ep]/.test(arg.slice(1)))
   ))) return false;
-  const selfPath = fileURLToPath(import.meta.url);
-  if (resolve(entry) === resolve(selfPath)) return true;
+  let selfPath;
   try {
-    return realpathSync(resolve(entry)) === realpathSync(selfPath);
+    selfPath = fileURLToPath(metaUrl);
+  } catch {
+    return false;
+  }
+  if (resolve(argvEntry) === resolve(selfPath)) return true;
+  try {
+    return realpathSync(resolve(argvEntry)) === realpathSync(selfPath);
   } catch {
     return false;
   }
 };
 
-if (isMainEntry()) {
+if (isMainEntry(import.meta)) {
   console.log(main());
 }

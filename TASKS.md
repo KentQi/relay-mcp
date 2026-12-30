@@ -13,14 +13,17 @@
 ## 进行中
 
 ## 待办
-- [ ] T106 人工复核并合并 T105
-  验收: npm test
-  备注: 代码只在 relay/T105，需人工复核合并；远端发布与 npm 发布不在本任务授权内。
 
 ## 已冻结
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T107 修复 PR#19 审计的 P1 与优先 P2 缺口  (2026-12-30)
+  验收: npm test
+  备注: 依据 docs/04-test/27-audit-pr19-relay-t105-entry-guards-v1.0.md：P1-1 makeHostFixture 失败同时回收 root/home；P1-2 增加 Windows preset 真实入口 CI；P1-3 增加 Node 22.0–22.17 legacy 真实运行覆盖；P1-4 对账 verify 口径；优先 P2 统一脚本侧与产品侧 NODE_OPTIONS 清洗，并让 symlink skip 可审计。
+- [x] T106 人工复核并合并 T105  (2026-12-30)
+  验收: npm test
+  备注: 代码只在 relay/T105，需人工复核合并；远端发布与 npm 发布不在本任务授权内。
 - [x] T105 统一主模块入口守卫并修复模板 preset 启动入口  (2026-12-29)
   验收: npm test
   备注: 依据 .relay/audits/2026-12-26-t103-t104-atomic-audit/REPORT.md §5：用统一主模块 helper（raw 与 realpath 双比较并加 try/catch）修复 F1 preserve-symlinks-main 与 F2 import ENOENT；同批修复四处 F3 同类残留和 templates/presets/node/src/index.js 的 F4 特殊路径、symlink 与 Windows 启动失效，先补红灯行为测试。顺带收 F5 测试清理与 F6 CHANGELOG 措辞。不得运行 collab-gate-cases.mjs --write；用例清单有变化须手工同步并核能力豁免。远端 v3.0.1 发布另行授权：T104 合并并 push main、CI 全绿后，仍须人类明确授权才创建 tag 和 GitHub Release；npm 发布冻结不变。
@@ -315,3 +318,5 @@
   备注: 已本地预演两步全绿;badge 待 CI 绿后补进 README
 - [x] T003 CI workflow 真机验证(模板仅本地推演,未在 GitHub Actions 实跑)  (2026-09-29)
   验收: 推送 GitHub 后 Actions 双版本矩阵(node 22/24)全绿
+
+<!-- relay:maintenance-next: tag、GitHub Release 与 npm 发布仍需另行授权。 -->
