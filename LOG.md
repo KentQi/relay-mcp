@@ -1,5 +1,13 @@
 # 会话日志(最新在上)
 
+## 2026-12-30 10:50 | model=codex-t107-review-1230 | task=T107 完成
+- 摘要: 复核并完成 PR #19 审计修复，回收失败夹具，增加 Windows 与 Node 22.0.0 入口 CI，对齐三份守卫及测试选项清洗，事实行标明核验范围与跳过数。
+- 事实(v2): mode=managed | 文件 17 | ± +339/-148 | base=10ff02b05da78c64024fc5ee01ea12158d24e3cb | sha=43787c97a79e584befb9d3a35f1504f0a92b7ffa | branch=relay/T107 || 验收: 通过 | verify: 双根合计 PASS 16·WARN 0·ERROR 0·SKIP 2 | 耗时: 1427s
+- worktree: branch=relay/T107; sha=43787c97a79e584befb9d3a35f1504f0a92b7ffa; 已验收,未合并(是否合并由人工决定)
+- 负结果: T106 单独检出时公开文件检查因审计报告含本机临时目录失败，T107 已将路径改为通用占位符。
+- 负结果: Windows 运行结果以 PR CI 为准。其余 P2 和既有 X-1、X-2 仍待跟进。
+- 负结果: 首次 npm test 在 test:collab 阶段退出 1，输出截断，未能确认具体断言；独立 node --test scripts/smoke-ci-workflow.mjs 27/27 通过，无跳过。
+
 ## 2026-12-30 01:04 | model=codex-t106-merge-1229 | task=T106 完成
 - 摘要: 复核 T105 成对证据与 PR diff，推送 main 和 relay/T105，创建并合并 PR #19（merge 13a73aa），本地 main 已同步。
 - 事实(v2): mode=single | 文件 1 | ± +0/-0 | base=- | sha=- | branch=main || 验收: 通过 | verify: PASS 11·WARN 0·ERROR 0 | 耗时: 1605s

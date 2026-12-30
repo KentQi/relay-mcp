@@ -18,6 +18,9 @@
   冻结任务 T030:发布 npm — 决策冻结,不执行(见 DECISIONS 2026-11-18 Tier 2);原发布面已移除,分发改为 git clone / Agent Plugins / GitHub Release。冻结任务不进入 session_start 派发;解冻需先在 DECISIONS 记录新决定并恢复为 [ ] 任务行。
 
 ## 已完成
+- [x] T107 修复 PR#19 审计的 P1 与优先 P2 缺口  (2026-12-30)
+  验收: npm test
+  备注: 依据 docs/04-test/27-audit-pr19-relay-t105-entry-guards-v1.0.md：P1-1 makeHostFixture 失败同时回收 root/home；P1-2 增加 Windows preset 真实入口 CI；P1-3 增加 Node 22.0–22.17 legacy 真实运行覆盖；P1-4 对账 verify 口径；优先 P2 统一脚本侧与产品侧 NODE_OPTIONS 清洗，并让 symlink skip 可审计。
 - [x] T106 人工复核并合并 T105  (2026-12-30)
   验收: npm test
   备注: 代码只在 relay/T105，需人工复核合并；远端发布与 npm 发布不在本任务授权内。
