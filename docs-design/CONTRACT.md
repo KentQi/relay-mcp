@@ -238,7 +238,7 @@ export const startServer = async ({ onInit, onMethod }) => {
 - **写入**:`relay_session_end` 在 LOG 条目「摘要」之后追加一行 `- 事实(v2): …`,由引擎确定性派生,**模型不得手写或改写**。
 - **两段式(v2,以 `||` 分隔)**:
   - **机检段**:`mode=<managed|single> | 文件 N | ± +x/-y | base=<sha|-> | sha=<sha|-> | branch=<name|->`——检查时点可从 git 重算:文件数恒可复算,± 仅 managed 可复算(单根写 ± 时未跟踪文件还没进 numstat),branch 由「是否包含声明 sha」复算;
-  - **叙述段**:`验收: … | verify: PASS a·WARN b·ERROR c | 耗时: Ns`——写时快照,检查时点不可重算,仅结构校验、不构成交接证据。
+  - **叙述段**:`验收: … | verify: <单根|双根合计> PASS a·WARN b·ERROR c·SKIP d | 耗时: Ns`——明确测量范围与跳过数；写时快照,检查时点不可重算,仅结构校验、不构成交接证据。
 - **口径**:
   - managed(受管 worktree):`git diff --numstat --no-renames <baseSha>..HEAD`(文件数与 ± 都可对账);
   - 单根:文件数取 `git status`(含未跟踪文件),± 取工作区 vs HEAD(未跟踪不计入 ±,故 single 的 ± 只是写时近似、不构成机检字段,只对 managed 对账 ±);

@@ -1,5 +1,6 @@
 import {
   rebuildNodeOptions,
+  stripTestContextFromNodeOptions,
   tokenizeNodeOptions,
 } from '../../../src/node-options.mjs';
 
@@ -26,7 +27,8 @@ export const sanitizedChildEnv = (overrides = {}, baseEnv = process.env) => {
   const env = { ...baseEnv, ...overrides };
   if (!Object.hasOwn(overrides, 'NODE_OPTIONS')) {
     const cleaned = stripSymlinkFlagsFromNodeOptions(env.NODE_OPTIONS);
-    if (cleaned) env.NODE_OPTIONS = cleaned;
+    const withoutTestFilters = stripTestContextFromNodeOptions(cleaned);
+    if (withoutTestFilters) env.NODE_OPTIONS = withoutTestFilters;
     else delete env.NODE_OPTIONS;
   }
   return env;

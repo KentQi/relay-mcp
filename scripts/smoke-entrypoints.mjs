@@ -60,6 +60,7 @@ const parseJson = (value) => {
   try { return JSON.parse(value); } catch { return null; }
 };
 const makeFileLink = (target, link) => {
+  if (process.env.RELAY_TEST_SIMULATE_SYMLINK_UNAVAILABLE === '1') return false;
   try {
     symlinkSync(target, link, 'file');
     return true;
@@ -71,6 +72,7 @@ const makeFileLink = (target, link) => {
   }
 };
 const makeDirLink = (target, link) => {
+  if (process.env.RELAY_TEST_SIMULATE_SYMLINK_UNAVAILABLE === '1') return false;
   try {
     symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
     return true;
@@ -729,6 +731,25 @@ try {
       explicitEnv.NODE_OPTIONS === '--preserve-symlinks-main',
       'sanitizedChildEnv 保留显式传入的 NODE_OPTIONS',
     );
+    const inheritedTestFilter = sanitizedChildEnv({}, {
+      NODE_OPTIONS: '--test_name_pattern=zz_no_such_test --require ./fixture.cjs',
+    });
+    ok(
+      inheritedTestFilter.NODE_OPTIONS === '--require ./fixture.cjs',
+      'sanitizedChildEnv 清除继承的测试过滤器并保留无关参数',
+      JSON.stringify(inheritedTestFilter.NODE_OPTIONS),
+    );
+    const filteredCi = run(['--test', 'scripts/smoke-ci-workflow.mjs'], {
+      env: {
+        NODE_OPTIONS: '--test_name_pattern=zz_no_such_test',
+        RELAY_SKIP_FULL_GATE: '1',
+      },
+    });
+    ok(
+      filteredCi.status !== 0 && /suppressed 27 CI workflow tests|not allowed in NODE_OPTIONS/.test(combined(filteredCi)),
+      'NODE_OPTIONS 过滤 CI workflow 时必须失败而非文件级假绿',
+      combined(filteredCi),
+    );
     const helperUrl = pathToFileURL(path.join(ROOT, 'src', 'main-entry.mjs')).href;
     const targetPath = path.join(SCRIPTS, 'collab-gate-cases.mjs');
     const targetUrl = pathToFileURL(targetPath).href;
@@ -736,74 +757,60 @@ try {
     const linkLinked = makeFileLink(targetPath, linkPath);
     const missingPath = tempPath('fallback-missing-target.mjs');
     const cases = [
-      [
-        'authoritative main=true 优先',
-        `isMainEntry({ url: ${JSON.stringify(targetUrl)}, main: true }, ${JSON.stringify(missingPath)}, ['-e'])`,
-        true,
-      ],
-      [
-        'authoritative main=false 优先',
-        `isMainEntry({ url: ${JSON.stringify(targetUrl)}, main: false }, ${JSON.stringify(targetPath)}, [])`,
-        false,
-      ],
-      [
-        'legacy 原始路径',
-        `isMainEntry({ url: ${JSON.stringify(targetUrl)} }, ${JSON.stringify(targetPath)}, [])`,
-        true,
-      ],
-      [
-        'legacy eval -e',
-        `isMainEntry({ url: ${JSON.stringify(targetUrl)} }, ${JSON.stringify(targetPath)}, ['-e', 'code'])`,
-        false,
-      ],
-      [
-        'legacy eval --eval=',
-        `isMainEntry({ url: ${JSON.stringify(targetUrl)} }, ${JSON.stringify(targetPath)}, ['--eval=code'])`,
-        false,
-      ],
-      [
-        'legacy print -p',
-        `isMainEntry({ url: ${JSON.stringify(targetUrl)} }, ${JSON.stringify(targetPath)}, ['-p', 'code'])`,
-        false,
-      ],
-      [
-        'legacy stdin -',
-        `isMainEntry({ url: ${JSON.stringify(targetUrl)} }, '-', [])`,
-        false,
-      ],
-      [
-        'legacy 不可解析路径',
-        `isMainEntry({ url: ${JSON.stringify(targetUrl)} }, ${JSON.stringify(missingPath)}, [])`,
-        false,
-      ],
+      { name: 'authoritative main=true 优先', meta: { url: targetUrl, main: true }, argv: missingPath, execArgv: ['-e'], expected: true },
+      { name: 'authoritative main=false 优先', meta: { url: targetUrl, main: false }, argv: targetPath, execArgv: [], expected: false },
+      { name: 'legacy 原始路径', meta: { url: targetUrl }, argv: targetPath, execArgv: [], expected: true },
+      { name: 'legacy eval -e', meta: { url: targetUrl }, argv: targetPath, execArgv: ['-e', 'code'], expected: false },
+      { name: 'legacy eval --eval=', meta: { url: targetUrl }, argv: targetPath, execArgv: ['--eval=code'], expected: false },
+      { name: 'legacy print -p', meta: { url: targetUrl }, argv: targetPath, execArgv: ['-p', 'code'], expected: false },
+      { name: 'legacy stdin -', meta: { url: targetUrl }, argv: '-', execArgv: [], expected: false },
+      { name: 'legacy 不可解析路径', meta: { url: targetUrl }, argv: missingPath, execArgv: [], expected: false },
     ];
     if (linkLinked) {
-      cases.push([
-        'legacy realpath 符号链接',
-        `isMainEntry({ url: ${JSON.stringify(targetUrl)} }, ${JSON.stringify(linkPath)}, [])`,
-        true,
-      ]);
+      cases.push({
+        name: 'legacy realpath 符号链接', meta: { url: targetUrl }, argv: linkPath, execArgv: [], expected: true,
+      });
     }
+    const implementationUrls = [
+      helperUrl,
+      pathToFileURL(path.join(SCRIPTS, 'validate-plugin.mjs')).href,
+      pathToFileURL(path.join(ROOT, 'templates', 'presets', 'node', 'src', 'index.js')).href,
+    ];
     const fallbackCode = [
-      `const { isMainEntry } = await import(${JSON.stringify(helperUrl)});`,
-      `const results = [${cases.map(([name, expr]) => (
-        `[${JSON.stringify(name)}, Boolean(${expr})]`
-      )).join(', ')}];`,
+      'const implementations = [];',
+      `for (const url of ${JSON.stringify(implementationUrls)}) implementations.push((await import(url)).isMainEntry);`,
+      `const cases = ${JSON.stringify(cases)};`,
+      'const results = cases.map(({ name, meta, argv, execArgv }) => [name, implementations.map((isMainEntry) => Boolean(isMainEntry(meta, argv, execArgv)))]);',
       'console.log(JSON.stringify(results));',
     ].join('\n');
     const fallbackRun = run(['--input-type=module', '-e', fallbackCode]);
     const fallbackResults = parseJson(fallbackRun.stdout);
     if (fallbackRun.status === 0 && Array.isArray(fallbackResults)) {
-      for (const [name, expected] of cases.map(([caseName, , caseExpected]) => [caseName, caseExpected])) {
+      for (const { name, expected } of cases) {
         const entry = fallbackResults.find((item) => item[0] === name);
         ok(
-          Boolean(entry) && entry[1] === expected,
-          `main-entry legacy 回退：${name}`,
-          combined(fallbackRun),
+          Boolean(entry) && entry[1].length === implementationUrls.length
+            && entry[1].every((value) => value === expected),
+          `main-entry 三实现等价：${name}`,
+          `${JSON.stringify(entry)}\n${combined(fallbackRun)}`,
         );
       }
     } else {
       ok(false, 'main-entry legacy 回退逻辑探针', combined(fallbackRun));
+    }
+    if (process.env.RELAY_ENTRYPOINT_SKIP_SELF_TEST !== '1') {
+      const skippedSymlinks = run([path.join(SCRIPTS, 'smoke-entrypoints.mjs')], {
+        env: {
+          RELAY_ENTRYPOINT_SKIP_SELF_TEST: '1',
+          RELAY_REQUIRE_SYMLINK_ENTRY_TESTS: '1',
+          RELAY_TEST_SIMULATE_SYMLINK_UNAVAILABLE: '1',
+        },
+      });
+      ok(
+        skippedSymlinks.status !== 0 && /required symlink coverage was skipped/.test(combined(skippedSymlinks)),
+        '符号链接覆盖被跳过不得静默假绿',
+        combined(skippedSymlinks).slice(-1600),
+      );
     }
   }
 } catch (error) {
@@ -830,6 +837,12 @@ try {
   if (cleanupErrors.length > 0) {
     fail += cleanupErrors.length;
     console.log(`\n  ✗ FAIL cleanup — ${cleanupErrors.join('; ').slice(0, 600)}`);
+  }
+  const requireSymlinkCoverage = process.platform !== 'win32'
+    || process.env.RELAY_REQUIRE_SYMLINK_ENTRY_TESTS === '1';
+  if (requireSymlinkCoverage && skipped > 0) {
+    fail += 1;
+    console.log(`\n  ✗ FAIL required symlink coverage was skipped (${skipped} cases)`);
   }
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   process.exitCode = fail === 0 ? 0 : 1;

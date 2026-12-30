@@ -925,6 +925,7 @@
         "host rejects trusted profile authentication, capability drift, and missing evidence before start",
         "hosted CLI and MCP release broker connections after preflight and invoke",
         "installed host config survives daemon restart and rejects unbound starts",
+        "make host fixture removes root and home when config setup fails",
         "make root removes temporary directory when fixture setup fails",
         "official adapter factory pauses an unverified profile",
         "official host fixture becomes ready through a symlink entry",
