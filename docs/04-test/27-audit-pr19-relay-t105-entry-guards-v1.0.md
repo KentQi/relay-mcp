@@ -85,14 +85,14 @@ no tests ran in 34.63s        # pytest 退出码 5（无测试可收集）
 ```
 # smoke-collab-gate.log
 Error: git init -q failed: git: error: couldn't create cache file
-'/var/folders/5w/.../T/xcrun_db-gQcZwijk' (errno=Operation not permitted)
+'$TMPDIR/xcrun_db-gQcZwijk' (errno=Operation not permitted)
 
 # smoke-collab-host.log
 code: 'EPERM', syscall: 'mkdir',
 path: '/private/tmp/relay-ipc-dbf226aa/p-dbf226aa/ca08c220'
 ```
 
-探针复现同一限制：`node` 在 `os.tmpdir()`（被沙箱改写为 `.../mcode-sandbox/runtime-.../session-...`）内可写，但 `platformTemporaryDirectory()`（先删 `TMPDIR`）回落到的 `/var/folders/...` 与 `/private/tmp` 被拒写；`git commit` 亦被拒 → `smoke-session-recovery.mjs` 新增用例第 147 行 `git rev-parse HEAD` 报 “not a git repository”。
+探针复现同一限制：`node` 在 `os.tmpdir()`（被沙箱改写为 `.../mcode-sandbox/runtime-.../session-...`）内可写，但 `platformTemporaryDirectory()`（先删 `TMPDIR`）回落到的系统临时目录与 `/private/tmp` 被拒写；`git commit` 亦被拒 → `smoke-session-recovery.mjs` 新增用例第 147 行 `git rev-parse HEAD` 报 “not a git repository”。
 
 **结论**：是审计环境限制，**不能记为 PR#19 的缺陷**，也**不能据此宣称它们通过**。
 
@@ -307,7 +307,7 @@ path: '/private/tmp/relay-ipc-dbf226aa/p-dbf226aa/ca08c220'
 
 **审计环境限制**（不是 PR 缺陷，但影响结论强度）：
 
-1. 沙箱禁止写入 `/private/tmp` 与真实 `/var/folders/.../T` → `smoke-collab-host.mjs`、`smoke-collab-gate.mjs`、`smoke-session-recovery.mjs` 无法在本机完整跑完；`git commit` 亦被拒。
+1. 沙箱禁止写入 `/private/tmp` 与真实系统临时目录 → `smoke-collab-host.mjs`、`smoke-collab-gate.mjs`、`smoke-session-recovery.mjs` 无法在本机完整跑完；`git commit` 亦被拒。
 2. 本机仅 Node v26.12.1（另有一个缺 `libsimdjson.29.dylib` 的 node@22 副本无法启动）→ **Node 22 / 24 的运行期行为未本地实测**；相关结论取自官方源码与官方文档（`import.meta.main` = v24.2.0 / v22.18.0；`ParseNodeOptionsEnvVar` 三版逐字节相同）。
 3. 无 Windows 环境 → preset 的 Windows 启动路径只做静态推演（这正是 P1-2 的核心）。
 4. `npm pack --dry-run` 在主代理侧因 npm 缓存目录权限失败，packaging 结论采信 E5 的实测（95 文件）。

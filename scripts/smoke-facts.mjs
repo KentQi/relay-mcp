@@ -82,7 +82,11 @@ try {
   ok(/文件 \d+/.test(fact[0]) && /± \+\d+\/-\d+/.test(fact[0]), '机检段含文件数与 ± 行数');
   ok(/base=- \| sha=- \| branch=/.test(fact[0]), '机检段含 base/sha/branch(单根无提交时为 -)');
   ok(/\|\| 验收: 通过/.test(fact[0]), '叙述段以 || 分隔并记录验收结果');
-  ok(/verify: PASS \d+/.test(fact[0]), '叙述段记录 verify 汇总');
+  ok(
+    /verify: 单根 PASS \d+·WARN \d+·ERROR \d+·SKIP \d+/.test(fact[0]),
+    '叙述段记录带测量范围与 SKIP 的 verify 汇总',
+    fact[0],
+  );
 
   console.log('\n== R10 存在性:删除事实行 → WARN(不锁死出场) ==');
   writeFileSync(logPath, log.replace(/^- 事实\(v2\): .*\n/m, ''));

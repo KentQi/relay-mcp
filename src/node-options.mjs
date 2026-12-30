@@ -64,3 +64,64 @@ export const rebuildNodeOptions = (input, tokens, keep) => {
   }
   return output.trim() === '' ? '' : output;
 };
+
+// Node 22/24/26 中未写 =value 时，下一个 token 是独立值的测试选项。
+const TEST_CONTEXT_VALUE_OPTIONS = new Set([
+  '--experimental-test-isolation',
+  '--experimental-test-tag-filter',
+  '--test-concurrency',
+  '--test-coverage-branches',
+  '--test-coverage-exclude',
+  '--test-coverage-functions',
+  '--test-coverage-include',
+  '--test-coverage-lines',
+  '--test-global-setup',
+  '--test-isolation',
+  '--test-name-pattern',
+  '--test-random-seed',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-rerun-failures',
+  '--test-shard',
+  '--test-skip-pattern',
+  '--test-timeout',
+]);
+
+export const normalizeNodeOptionName = (value) => {
+  const eq = value.indexOf('=');
+  return (eq === -1 ? value : value.slice(0, eq)).replaceAll('_', '-');
+};
+
+export const isTestContextOptionName = (name) => (
+  /^--test(?:-|$)/.test(name) || /^--experimental-test-/.test(name)
+);
+
+export const hasTestContextNodeOptions = (raw) => {
+  if (typeof raw !== 'string') return false;
+  const tokens = tokenizeNodeOptions(raw);
+  return tokens !== null && tokens.some((token) => (
+    isTestContextOptionName(normalizeNodeOptionName(token.value))
+  ));
+};
+
+// --test 本身会被 Node 拒绝；过滤类选项及其下划线别名可能真实筛掉用例。
+export const stripTestContextFromNodeOptions = (raw) => {
+  const tokens = tokenizeNodeOptions(raw);
+  if (tokens === null) return raw;
+  if (tokens.length === 0) return '';
+  const keep = new Array(tokens.length).fill(true);
+  for (let index = 0; index < tokens.length; index += 1) {
+    const value = tokens[index].value;
+    const name = normalizeNodeOptionName(value);
+    if (!isTestContextOptionName(name)) continue;
+    keep[index] = false;
+    if (!value.includes('=') && TEST_CONTEXT_VALUE_OPTIONS.has(name)) {
+      const next = tokens[index + 1];
+      if (next && !next.value.startsWith('--')) {
+        keep[index + 1] = false;
+        index += 1;
+      }
+    }
+  }
+  return rebuildNodeOptions(raw, tokens, keep);
+};

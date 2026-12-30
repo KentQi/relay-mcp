@@ -70,6 +70,9 @@ jobs:
         env:
           RELAY_WINDOWS_FEASIBILITY_REQUIRE_NATIVE: '1'
         run: node --test scripts/smoke-windows-core-feasibility.mjs
+      - name: Node preset and entrypoint regression
+        if: runner.os == 'Windows'
+        run: node scripts/smoke-entrypoints.mjs
 
   sqlite-boundary:
     name: relay-sqlite-linux-x64-node${{ matrix.node }}
@@ -92,6 +95,9 @@ jobs:
         env:
           RELAY_TEST_SQLITE: ${{ matrix.sqlite }}
         run: node scripts/smoke-rescue-zcode-db.mjs
+      - name: Legacy main-entry regression
+        if: matrix.node == '22.0.0'
+        run: node scripts/smoke-entrypoints.mjs
 
   collab-protocol:
     name: relay-collab-protocol-${{ matrix.os }}-${{ matrix.arch }}-node${{ matrix.node }}

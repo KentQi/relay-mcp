@@ -137,7 +137,7 @@ export const deriveFacts = async ({
   if (!stat) {
     stat = { files: changed.length, insertions: 0, deletions: 0 };
   }
-  const counts = { PASS: 0, WARN: 0, ERROR: 0 };
+  const counts = { PASS: 0, WARN: 0, ERROR: 0, SKIP: 0 };
   for (const r of verifyResults || []) counts[r.result] = (counts[r.result] || 0) + 1;
   const accText = !acceptance
     ? '未要求'
@@ -152,6 +152,7 @@ export const deriveFacts = async ({
     verifyPass: counts.PASS || 0,
     verifyWarn: counts.WARN || 0,
     verifyError: counts.ERROR || 0,
+    verifySkip: counts.SKIP || 0,
     acceptance: accText,
     mode: managed ? 'managed' : 'single',
     branch: branch || (git ? '' : '无 git'),
@@ -164,14 +165,15 @@ export const deriveFacts = async ({
 /** 事实行(v2):由引擎写入,模型不得手写或改写(R10 会拦)。
  *  机检段 = mode/文件数/base/sha/branch(检查时点可从 git 重算;± 仅 managed 可复算——
  *  单根写 ± 时未跟踪文件还没进 numstat,提交后才可得,故 single 的 ± 不构成机检字段);
- *  叙述段 = 验收结果/verify 汇总/耗时(写时快照,重算不出,不构成交接证据)。 */
+ *  叙述段 = 验收结果/verify 汇总(明确单根或双根合计并含 SKIP)/耗时(写时快照,不构成交接证据)。 */
 export const formatFactLine = (f) => {
   const mode = f.mode === 'managed' ? 'managed' : 'single';
   const branch = f.branch || (f.git ? '未知' : '无 git');
   const sha = f.sha ? String(f.sha) : '-';
   const base = f.base ? String(f.base) : '-';
+  const verifyScope = mode === 'managed' ? '双根合计' : '单根';
   return `${FACT_LINE_PREFIX} mode=${mode} | 文件 ${f.files} | ± +${f.insertions}/-${f.deletions} | base=${base} | sha=${sha} | branch=${branch}`
-    + ` || 验收: ${f.acceptance} | verify: PASS ${f.verifyPass}·WARN ${f.verifyWarn}·ERROR ${f.verifyError} | 耗时: ${f.durationSec}s`;
+    + ` || 验收: ${f.acceptance} | verify: ${verifyScope} PASS ${f.verifyPass}·WARN ${f.verifyWarn}·ERROR ${f.verifyError}·SKIP ${f.verifySkip || 0} | 耗时: ${f.durationSec}s`;
 };
 
 export const parseFactLine = (text) => {
@@ -221,6 +223,7 @@ export const parseFactLine = (text) => {
       verifyPass: num(/PASS (\d+)/, narrative) || 0,
       verifyWarn: num(/WARN (\d+)/, narrative) || 0,
       verifyError: num(/ERROR (\d+)/, narrative) || 0,
+      verifySkip: num(/SKIP (\d+)/, narrative) || 0,
       durationSec: num(/耗时:\s*(\d+)s/, narrative) || 0,
     };
   }

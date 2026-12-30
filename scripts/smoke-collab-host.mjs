@@ -262,9 +262,11 @@ const makeHostFixture = async ({
   participantAdapterId = 'codex',
   participantAdapter = undefined,
   additionalParticipants = [],
+  writeConfigFile = writeFile,
 } = {}) => {
-  const home = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-host-config-'));
+  let home = '';
   try {
+    home = await mkdtemp(path.join(os.tmpdir(), 'relay-collab-host-config-'));
     const configPath = path.join(home, 'collab-host.json');
     const binaries = await officialAdapterBinaries(home, root);
     const { codex: adapterBinary } = binaries;
@@ -311,7 +313,7 @@ const makeHostFixture = async ({
         ...additionalParticipants,
       ],
     };
-    await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+    await writeConfigFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
     await chmod(configPath, 0o600);
     return {
       config,
@@ -322,7 +324,8 @@ const makeHostFixture = async ({
       home,
     };
   } catch (error) {
-    await removeTempTreeAfterFailure(home, error);
+    if (home) await removeTempTreeAfterFailure(home, error);
+    await removeTempTreeAfterFailure(root, error);
     throw error;
   }
 };
@@ -1239,6 +1242,30 @@ test('make root removes temporary directory when fixture setup fails', async () 
   );
   const leftovers = (await readdir(os.tmpdir())).filter((name) => name.startsWith(prefix));
   assert.deepEqual(leftovers, []);
+});
+
+test('make host fixture removes root and home when config setup fails', async () => {
+  const root = await makeRoot('relay-collab-host-config-failure-');
+  const injected = new Error('simulated host config write failure');
+  let home = '';
+  try {
+    await assert.rejects(
+      makeHostFixture({
+        root,
+        writeConfigFile: async (configPath) => {
+          home = path.dirname(configPath);
+          throw injected;
+        },
+      }),
+      (error) => error === injected,
+    );
+    assert.ok(home, 'failure injection reached the host config write');
+    assert.equal(existsSync(root), false, 'fixture root must be removed');
+    assert.equal(existsSync(home), false, 'fixture home must be removed');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    if (home) await rm(home, { recursive: true, force: true });
+  }
 });
 
 test('official host fixture becomes ready through a symlink entry', async (t) => {
